@@ -930,7 +930,7 @@ impl Marker {
         Ok(bytes)
     }
 
-    fn parse(bytes: &[u8]) -> Option<Marker> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Marker> {
         let value = parse_json_bytes(bytes).ok()?;
         let o = value.as_object()?;
         Some(Marker {

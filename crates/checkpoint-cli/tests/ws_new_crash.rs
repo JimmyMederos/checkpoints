@@ -66,6 +66,9 @@ fn finish_and_check(w: &World, seam: &str) {
 const CASES: &[(&str, bool)] = &[
     ("ws-new:intent-recorded", false),
     ("ws-new:staged-unplaced", false),
+    // The sentinel is durable, the rename not made (as after a power loss
+    // that undid an unsynced one): the next run places it.
+    ("ws-new:placing-recorded", false),
     ("ws-new:placed-git-unattached", true),
     ("ws-new:attached-record-unfinished", true),
 ];
@@ -204,30 +207,6 @@ fn a_branch_taken_after_the_tree_was_placed_keeps_the_files() {
     assert_eq!(w.git(&w.proj(), &["rev-parse", "agent"]), one);
 }
 
-/// The staging directory is removed only before placement: a record in any
-/// other phase refuses, and the container stays.
-#[test]
-fn staging_is_removed_only_before_placement() {
-    let w = World::new("staging-phase");
-    kill(&w, "ws-new:staged-unplaced", &[]);
-    let record = creating(&w).remove(0);
-    let id = text(&record, &["workspace_id"]).to_string();
-    let file = w.store().join("workspaces").join(format!("{id}.json"));
-    let edited = std::fs::read_to_string(&file)
-        .unwrap()
-        .replace("\"phase\":\"intent\"", "\"phase\":\"placed-elsewhere\"");
-    assert!(edited.contains("placed-elsewhere"), "{edited}");
-    std::fs::write(&file, edited).unwrap();
-    let before = w.ws_root_names();
-    assert_eq!(before.len(), 1, "{before:?}");
-    for flag in ["--abandon", "--continue"] {
-        let out = w.ckpt(&["ws", "new", "agent", flag]);
-        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
-        assert_eq!(out.code_word(), "ws/new-staging-refused", "{flag}");
-        assert_eq!(w.ws_root_names(), before, "{flag}: the container stays");
-    }
-}
-
 /// A second `--continue` or `--abandon` while one runs is refused, not
 /// interleaved (review finding 8).
 #[test]
@@ -317,4 +296,203 @@ fn a_registration_left_in_the_scratch_keeps_the_record() {
     assert_eq!(creating(&w).len(), 1, "the record names what is left");
     assert!(w.ws("agent").join(".checkpoint-workspace").is_file());
     finish_and_check(&w, "after git answered again");
+}
+
+/// A git that fails `worktree add` the way `wrapper` says (a shell snippet
+/// run instead of git for that subcommand, `$real` being the real git), on
+/// PATH for one command.
+fn with_wrapped_git(w: &World, wrapper: &str) -> Vec<(&'static str, String)> {
+    let bin = w.base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let script = bin.join("git");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nreal={real}\ncase \" $* \" in *\" worktree add \"*) {wrapper} ;; \
+             *) exec \"$real\" \"$@\" ;; esac\n",
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    vec![(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    )]
+}
+
+/// Review 4, finding 4: a placement whose rename did not land (the run
+/// stopped right after recording it, or a power loss undid an unsynced one)
+/// leaves the tree, with whatever was written into it, in the staging
+/// container under the placing sentinel. It is placed, never deleted; a
+/// target taken meanwhile refuses with both kept.
+#[test]
+fn a_tree_whose_placement_did_not_land_is_placed_not_deleted() {
+    let staged = |w: &World| -> std::path::PathBuf {
+        let record = creating(w).remove(0);
+        std::path::PathBuf::from(text(&record, &["create", "staging"])).join("tree")
+    };
+    let w = World::new("placing-continue");
+    kill(&w, "ws-new:placing-recorded", &[]);
+    write(&staged(&w), "mine.txt", "owner data\n");
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let ws = w.ws("agent");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("mine.txt")).unwrap(),
+        "owner data\n"
+    );
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "?? mine.txt\n");
+    assert_eq!(w.ws_root_names(), ["agent"]);
+
+    let w = World::new("placing-abandon");
+    kill(&w, "ws-new:placing-recorded", &[]);
+    write(&staged(&w), "mine.txt", "owner data\n");
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        std::fs::read_to_string(w.ws("agent").join("mine.txt")).unwrap(),
+        "owner data\n"
+    );
+    assert!(w.records().is_empty());
+    assert_eq!(w.ws_root_names(), ["agent"], "nothing in staging");
+
+    let w = World::new("placing-blocked");
+    kill(&w, "ws-new:placing-recorded", &[]);
+    let tree = staged(&w);
+    write(&w.ws("agent"), "other.txt", "someone else\n");
+    for flag in ["--continue", "--abandon"] {
+        let out = w.ckpt(&["ws", "new", "agent", flag]);
+        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/new-placing-blocked", "{flag}");
+        assert!(
+            tree.join("README.md").is_file(),
+            "{flag}: the staged tree stays"
+        );
+        assert!(w.ws("agent").join("other.txt").is_file());
+    }
+}
+
+/// Review 4, finding 1: the owner's `git init` in a placed tree is not
+/// git registering it: the tree is let go of (every file, their `.git`
+/// included, kept), not stuck as `creating`.
+#[test]
+fn an_owners_git_init_in_the_tree_does_not_strand_it() {
+    for flag in ["--continue", "--abandon"] {
+        let w = World::new("foreign-git");
+        kill(&w, "ws-new:placed-git-unattached", &[]);
+        let ws = w.ws("agent");
+        w.git(&ws, &["init", "-q"]);
+        let out = w.ckpt(&["ws", "new", "agent", flag]);
+        let said = format!("{}{}", out.stdout, out.stderr);
+        assert!(
+            said.contains("not a git worktree") && said.contains("a .git of its own"),
+            "{flag}: {said}"
+        );
+        assert!(!said.contains("git has registered it"), "{flag}: {said}");
+        assert!(w.records().is_empty(), "{flag}: unregistered");
+        assert!(
+            ws.join(".git").is_dir() && ws.join("README.md").is_file(),
+            "{flag}"
+        );
+    }
+}
+
+/// Review 4, finding 2: a registered tree whose marker went (`git clean
+/// -fdx` after git attached it): `--abandon` keeps the record (git has it),
+/// and `--continue` recognises it and finishes.
+#[test]
+fn a_registered_tree_without_its_marker_is_finished_not_dropped() {
+    let w = World::new("cleaned");
+    kill(&w, "ws-new:attached-record-unfinished", &[]);
+    let ws = w.ws("agent");
+    w.git(&ws, &["clean", "-q", "-fdx"]);
+    assert!(!ws.join(".checkpoint-workspace").exists());
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-abandon-placed");
+    assert!(
+        format!("{}{}", out.stdout, out.stderr).contains("registered as a worktree"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(creating(&w).len(), 1);
+    finish_and_check(&w, "after git clean");
+}
+
+/// Review 4, finding 3: `--abandon` always says where a tree it keeps is,
+/// even one whose marker is gone.
+#[test]
+fn abandon_names_a_kept_tree_without_its_marker() {
+    let w = World::new("markerless");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    let ws = w.ws("agent");
+    std::fs::remove_file(ws.join(".checkpoint-workspace")).unwrap();
+    write(&ws, "mine.txt", "owner data\n");
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(ws.to_str().unwrap()), "{}", out.stdout);
+    assert!(out.stdout.contains("is kept"), "{}", out.stdout);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("mine.txt")).unwrap(),
+        "owner data\n"
+    );
+}
+
+/// Review 4, finding 6: a refusal another attempt may not meet (here a git
+/// that fails without writing anything) keeps the record; the next
+/// `--continue` finishes.
+#[test]
+fn a_transient_git_failure_keeps_the_record() {
+    let w = World::new("transient");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    let env = with_wrapped_git(
+        &w,
+        "echo 'fatal: Unable to create index.lock: File busy' >&2; exit 128",
+    );
+    let out = w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-git-failed");
+    assert_eq!(creating(&w).len(), 1, "the record stays");
+    assert!(w.ws("agent").join(".checkpoint-workspace").is_file());
+    finish_and_check(&w, "after git answered again");
+}
+
+/// Review 4, finding 7: a branch an interrupted `git worktree add` made
+/// (before it registered anything) is named, and left alone.
+#[test]
+fn a_branch_left_by_an_interrupted_worktree_add_is_named() {
+    let w = World::new("branch-left");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    let env = with_wrapped_git(
+        &w,
+        "\"$real\" branch agent HEAD; echo 'fatal: killed after the branch' >&2; exit 128",
+    );
+    let out = w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        format!("{}{}", out.stdout, out.stderr).contains("The branch agent exists"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("The branch agent exists"),
+        "{}",
+        out.stdout
+    );
+    assert!(w
+        .git(&w.proj(), &["branch", "--list", "agent"])
+        .contains("agent"));
 }

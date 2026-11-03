@@ -948,13 +948,23 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   again, `--abandon` removes both (nothing else was made: git is touched
   only after the rename). After it, the whole tree is at the target with its
   marker: `--continue` finishes git (its index then comes from `git
-  read-tree`) and the record; `--abandon` of a tree git has not got to lets
-  go of it (unregistered, ckpt's marker removed, every file kept where it is,
-  and says so: remove it yourself or keep it), and of one git has registered
-  refuses (`ws/new-abandon-placed`): finish it with `--continue`. A failure,
-  not a crash, before the rename removes its staging and its record. The only
-  thing `ws new` ever deletes is the staging of a tree that was never placed
-  (a record in any other phase refuses `ws/new-staging-refused`). A staging
+  read-tree`) and the record (a registered tree whose marker went, after a
+  `git clean -fdx`, is recognised and its marker written again);
+  `--abandon` of a tree git holds nothing of lets go of it (unregistered,
+  ckpt's marker removed, every file kept where it is, and says so: remove it
+  yourself or keep it), and of one git has registered refuses
+  (`ws/new-abandon-placed`, saying what git has): finish it with
+  `--continue`. The owner's own `git init` in the tree is not a
+  registration. A placement is recorded (a `placing` sentinel in the staging
+  directory, synced) before its rename, and the rename is synced in every
+  mode; a run that finds the sentinel places the tree first (or, when the
+  target is taken, refuses `ws/new-placing-blocked` with both kept). A
+  failure, not a crash, before the rename removes its staging and its
+  record; a git refusal another attempt may not meet (a timeout, a lock)
+  keeps the record for another `--continue`. The only things `ws new` ever
+  deletes are the staging of a tree that was never placed (a container
+  holding the sentinel refuses `ws/new-staging-refused`) and its own marker
+  in a tree it lets go of. A staging
   directory no record names (a crash in the moment before the record was
   durable) is named by the next `ws new` there with its `rm -rf` (HAZARDS.md
   H148).

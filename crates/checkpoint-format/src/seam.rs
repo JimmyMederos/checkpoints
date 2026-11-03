@@ -123,6 +123,7 @@ pub const CRASH_POINTS: &[&str] = &[
     // in checkpoint-cli's `ws_new_crash.rs` (see WS_NEW_CRASH_POINTS).
     "ws-new:intent-recorded",
     "ws-new:staged-unplaced",
+    "ws-new:placing-recorded",
     "ws-new:placed-git-unattached",
     "ws-new:attached-record-unfinished",
     // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
@@ -180,6 +181,7 @@ pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
 pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:intent-recorded",
     "ws-new:staged-unplaced",
+    "ws-new:placing-recorded",
     "ws-new:placed-git-unattached",
     "ws-new:attached-record-unfinished",
 ];

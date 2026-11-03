@@ -1193,6 +1193,59 @@ impl Run<'_> {
                 && m.marker_nonce == self.create().marker_nonce)
     }
 
+    /// A placement this operation began (its sentinel is in the staging
+    /// container) is finished before anything else: a tree still in the
+    /// container (the run stopped at the rename, or a power loss undid an
+    /// unsynced one) is renamed to the target when the target is free, and
+    /// refused, both kept and named, when it is not. Never deletes a file.
+    fn recover_placing(&self) -> Result<Option<String>, CheckpointError> {
+        let Some(sname) = self.staging_name() else {
+            return Ok(None);
+        };
+        let Ok(parent) = PlatformRootedDir::open(&self.parent_path()) else {
+            return Ok(None);
+        };
+        let sentinel = format!("{sname}/{PLACING}");
+        if matches!(parent.metadata(&sentinel), Ok(None)) {
+            return Ok(None);
+        }
+        let staged = format!("{sname}/tree");
+        let target = self.target_name();
+        let mut note = None;
+        if !matches!(parent.metadata(&staged), Ok(None)) {
+            if !matches!(parent.metadata(&target), Ok(None)) {
+                return Err(fail(
+                    "ws/new-placing-blocked",
+                    format!(
+                        "this workspace's tree was being placed and is still in {}, and {} is \
+                         taken meanwhile; nothing was touched. Move one of them, then run the \
+                         command again",
+                        self.parent_path().join(&staged).display(),
+                        self.plan.target.display()
+                    ),
+                ));
+            }
+            parent.rename_noreplace(&staged, &target)?;
+            parent.sync_directory("").map_err(|err| {
+                fail(
+                    "ws/new-placed-not-durable",
+                    format!(
+                        "the tree was placed at {} but the directory could not be synced ({})",
+                        self.plan.target.display(),
+                        err.message
+                    ),
+                )
+            })?;
+            note = Some(format!(
+                "the placement an earlier run began was finished: the tree is at {}",
+                self.plan.target.display()
+            ));
+        }
+        parent.remove_entry(&sentinel)?;
+        let _ = parent.remove_empty_dir(&sname);
+        Ok(note)
+    }
+
     /// Remove this operation's staging container, through handles, when it
     /// is there. `Ok(false)`: nothing was there.
     ///
@@ -1222,6 +1275,20 @@ impl Run<'_> {
             }
             return Ok(false);
         }
+        if let (Some(name), Ok(parent)) = (
+            self.staging_name(),
+            PlatformRootedDir::open(&self.parent_path()),
+        ) {
+            if !matches!(parent.metadata(&format!("{name}/{PLACING}")), Ok(None)) {
+                return Err(fail(
+                    "ws/new-staging-refused",
+                    format!(
+                        "{} holds a tree that was being placed; it is not removed",
+                        self.parent_path().join(&name).display()
+                    ),
+                ));
+            }
+        }
         let Some(name) = self.staging_name() else {
             return Ok(false);
         };
@@ -1240,24 +1307,144 @@ impl Run<'_> {
     }
 }
 
-/// A placed tree git did not take: ckpt lets go of it and keeps every file
+/// The name of the sentinel written (durably) into the staging container
+/// just before the placement rename: while it is there, the container's
+/// `tree` is a tree being placed, never staging to delete (H148).
+const PLACING: &str = "placing";
+
+/// What git holds of this run's target.
+struct GitHolds {
+    /// The target's `.git` is a registration of this repository (a
+    /// worktree's `gitdir:` file into its `worktrees/`).
+    registered: bool,
+    /// The target holds a `.git` that is not one (the owner's `git init`).
+    foreign_git: bool,
+    /// `git worktree add` made a registration in the scratch whose `.git`
+    /// was not moved in yet.
+    scratch: bool,
+    /// The new branch exists (made by an interrupted `worktree add`, or by
+    /// someone else), though git holds nothing of the tree: left alone and
+    /// reported.
+    branch_left: Option<String>,
+}
+
+impl GitHolds {
+    fn has_it(&self) -> bool {
+        self.registered || self.scratch
+    }
+
+    /// The sentences that tell the owner what git still has.
+    fn told(&self, run: &Run<'_>) -> String {
+        let mut out = String::new();
+        if self.registered {
+            out.push_str(&format!(
+                " git has it registered as a worktree of {}.",
+                run.plan.common_dir.display()
+            ));
+        }
+        if self.scratch {
+            out.push_str(&format!(
+                " git registered a worktree for it in {} (its .git was not moved in yet).",
+                run.parent_path().join(run.git_temp_name()).display()
+            ));
+        }
+        if self.foreign_git {
+            out.push_str(
+                " It holds a .git of its own, which is not this repository's; it is kept.",
+            );
+        }
+        if let Some(branch) = &self.branch_left {
+            out.push_str(&format!(
+                " The branch {branch} exists in {} (an interrupted `git worktree add` may have made \
+                 it); it is left alone: `git -C {} branch -D {}` removes it if it is not wanted.",
+                run.plan.common_dir.display(),
+                crate::restore::git::q(&run.plan.common_dir.to_string_lossy()),
+                crate::restore::git::q(branch)
+            ));
+        }
+        out
+    }
+}
+
+/// Look at what git holds of the target (and the scratch, and the branch).
+fn git_holds(run: &Run<'_>) -> GitHolds {
+    let dotgit = run.plan.target.join(".git");
+    let present = std::fs::symlink_metadata(&dotgit).is_ok();
+    let registered =
+        present && crate::restore::git::registration_of(&dotgit, &run.plan.common_dir).is_some();
+    let scratch = PlatformRootedDir::open(&run.parent_path())
+        .map(|parent| {
+            !matches!(
+                parent.metadata(&format!(
+                    "{}/{}/.git",
+                    run.git_temp_name(),
+                    run.target_name()
+                )),
+                Ok(None)
+            )
+        })
+        .unwrap_or(false);
+    let branch_left = match (&run.plan.branch, run.plan.new_branch, registered || scratch) {
+        (Some(branch), true, false) => {
+            let full = format!("refs/heads/{branch}");
+            git_run(
+                &run.plan.common_dir,
+                &["rev-parse", "--verify", "--quiet", &full],
+            )
+            .ok()
+            .map(|_| branch.clone())
+        }
+        _ => None,
+    };
+    GitHolds {
+        registered,
+        foreign_git: present && !registered,
+        scratch,
+        branch_left,
+    }
+}
+
+/// Remove ckpt's marker from `tree` only if it is still the one this run
+/// wrote: judged on the open handle of the very entry the unlink acts on
+/// (anything else, swapped in meanwhile, is put back untouched).
+fn remove_own_marker(run: &Run<'_>, tree: &PlatformRootedDir) -> bool {
+    let id = run.record.workspace_id.clone();
+    let nonce = run.create().marker_nonce.clone();
+    let guard = |existing: checkpoint_fs::Existing<'_>| -> Result<(), CheckpointError> {
+        use std::io::Read as _;
+        let not_ours = || fail("ws/new-marker-not-ours", "the marker is not this run's");
+        match existing {
+            checkpoint_fs::Existing::File(file) => {
+                let mut bytes = Vec::new();
+                file.take(16 * 1024)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| not_ours())?;
+                match crate::registry::Marker::parse(&bytes) {
+                    Some(m) if m.workspace_id == id && m.marker_nonce == nonce => Ok(()),
+                    _ => Err(not_ours()),
+                }
+            }
+            _ => Err(not_ours()),
+        }
+    };
+    tree.remove_entry_no_xdev_guarded(MARKER_FILE, &guard)
+        .is_ok()
+        && !matches!(tree.metadata(MARKER_FILE), Ok(Some(_)))
+}
+
+/// A placed tree git does not hold: ckpt lets go of it and keeps every file
 /// (H148). Its own marker is removed when it is still the one this run wrote
 /// (a marker of this store in an unregistered tree would make every `ckpt`
 /// run inside it act on this store as a workspace of it); anything else in
-/// the tree, the owner's files included, is never touched. Returns what the
-/// owner is told.
-fn release_placed(run: &Run<'_>, git_said_text: Option<&str>) -> String {
+/// the tree, the owner's files and a `.git` of their own included, is never
+/// touched. Returns what the owner is told.
+fn release_placed(run: &Run<'_>, holds: &GitHolds, git_said_text: Option<&str>) -> String {
     let marker_removed = PlatformRootedDir::open(&run.plan.target)
-        .ok()
-        .filter(|tree| {
-            matches!(read_marker_at(tree), Ok(Some(m))
-                if m.workspace_id == run.record.workspace_id
-                    && m.marker_nonce == run.create().marker_nonce)
-        })
-        .is_some_and(|tree| tree.remove_entry(MARKER_FILE).is_ok());
+        .map(|tree| remove_own_marker(run, &tree))
+        .unwrap_or(false);
     format!(
         "{} holds the files of {} but is not a git worktree{}; nothing in it was removed{} \
-         and it is not a registered workspace. Remove it yourself, or keep it",
+         and it is not a registered workspace. Remove it yourself, or keep it.{}",
         run.plan.target.display(),
         run.plan.rev,
         git_said_text
@@ -1267,23 +1454,27 @@ fn release_placed(run: &Run<'_>, git_said_text: Option<&str>) -> String {
             " but ckpt's own marker"
         } else {
             ""
-        }
+        },
+        holds.told(run)
     )
 }
 
-/// Whether git holds (or half holds) a registration of the placed tree: a
-/// `.git` in it, or one `git worktree add` made in the scratch and that was
-/// not moved in yet.
-fn git_has_it(run: &Run<'_>) -> bool {
-    let Ok(parent) = PlatformRootedDir::open(&run.parent_path()) else {
-        return true;
-    };
-    let target = run.target_name();
-    !matches!(parent.metadata(&format!("{target}/.git")), Ok(None))
-        || !matches!(
-            parent.metadata(&format!("{}/{target}/.git", run.git_temp_name())),
-            Ok(None)
-        )
+/// git refusals that another attempt cannot change: the tree is let go of.
+/// Anything else (a timeout, a lock, a full disk) keeps the record for
+/// another `--continue`.
+fn permanent_git_refusal(detail: &str) -> bool {
+    [
+        "already exists",
+        "is not a valid branch name",
+        "already checked out",
+        "is already used by worktree",
+        "already registered",
+        "not a valid object name",
+        "invalid reference",
+        "holds a .git that is not the worktree registration",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
 }
 
 /// What git said, out of an attach outcome's detail.
@@ -1518,38 +1709,46 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
     };
     let mut notes = Vec::new();
     let create = run.create().clone();
-    // A placed tree is never deleted (H148). One git has (or half has) is
-    // kept registered as `creating`, for --continue; one git never got to is
-    // let go of: unregistered, every file kept where it is.
-    let mut released = false;
-    if run.placed() {
-        if git_has_it(&run) {
-            return Err(fail(
-                "ws/new-abandon-placed",
-                format!(
-                    "the workspace tree is in place at {} and git has registered it, so it is \
-                     kept and nothing was removed. Finish it with `ckpt ws new {} --continue`, \
-                     then `ckpt ws reclaim {} --yes` if it is not wanted",
-                    run.plan.target.display(),
-                    run.record.name,
-                    run.record.name
-                ),
-            ));
-        }
-        notes.push(release_placed(&run, None));
-        released = true;
+    // A placement an earlier run began is finished first (its tree is
+    // never treated as staging).
+    if let Some(note) = run.recover_placing()? {
+        notes.push(note);
     }
-    if !released && create.method == "git" && std::fs::symlink_metadata(&run.plan.target).is_ok() {
+    // What git holds is asked whatever the tree looks like now (its marker
+    // may be gone: `git clean -fdx`). A registration keeps the record, for
+    // --continue (H148).
+    let holds = git_holds(&run);
+    let target_exists = std::fs::symlink_metadata(&run.plan.target).is_ok();
+    if holds.has_it() && create.method == "fast" {
         return Err(fail(
             "ws/new-abandon-placed",
             format!(
-                "{} exists (an interrupted `git worktree add`); nothing was removed. Look at \
-                 it, then `git -C {} worktree remove --force {}` and run --abandon again",
+                "{} is kept and nothing was removed:{} Finish it with `ckpt ws new {} \
+                 --continue`, then `ckpt ws reclaim {} --yes` if it is not wanted",
                 run.plan.target.display(),
-                crate::restore::git::q(&create.common_dir),
-                crate::restore::git::q(&run.plan.target.to_string_lossy())
+                holds.told(&run),
+                run.record.name,
+                run.record.name
             ),
         ));
+    }
+    // A placed tree is never deleted: one git does not hold is let go of,
+    // every file kept where it is.
+    let mut released = false;
+    if run.placed() {
+        notes.push(release_placed(&run, &holds, None));
+        released = true;
+    } else if target_exists && create.method == "fast" {
+        notes.push(format!(
+            "{} exists and is kept as it is (it holds no marker of this run, so it may be this \
+             workspace's tree with its marker removed, or something else); nothing in it was \
+             touched and it is not a registered workspace. Remove it yourself, or keep it.{}",
+            run.plan.target.display(),
+            holds.told(&run)
+        ));
+        released = true;
+    } else if holds.branch_left.is_some() {
+        notes.push(holds.told(&run).trim().to_string());
     }
     // After placement the container is empty (the rename took its tree):
     // at most an `rmdir`.
@@ -1584,7 +1783,7 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
         resumed: true,
         git: GitOutcome {
             kind: "none",
-            detail: "abandoned before git was touched".to_string(),
+            detail: "git holds nothing of this workspace's tree".to_string(),
             commands: Vec::new(),
         },
         index_prepared: false,
@@ -1693,6 +1892,29 @@ fn fast(
     let mut bytes = 0;
     let mut synced = false;
     let mut prepared: Option<Arc<Vec<u8>>> = None;
+    if resumed {
+        if let Some(note) = run.recover_placing()? {
+            run.notes.push(note);
+        }
+        // This run's tree, registered with git, whose marker went (a `git
+        // clean -fdx` in it): it is still this workspace's tree; the marker is
+        // written again and the run finishes.
+        if !run.placed() && std::fs::symlink_metadata(&run.plan.target).is_ok() {
+            let holds = git_holds(run);
+            if holds.registered {
+                let tree = PlatformRootedDir::open(&run.plan.target)?;
+                let marker = run
+                    .registry
+                    .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
+                tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
+                run.notes.push(format!(
+                    "{} is registered with git as this workspace but had lost its marker; it was \
+                     written again",
+                    run.plan.target.display()
+                ));
+            }
+        }
+    }
     let placed_before = resumed && run.placed();
     let checkpoint;
     if placed_before {
@@ -1708,8 +1930,10 @@ fn fast(
             return Err(fail(
                 "ws/new-target-exists",
                 format!(
-                    "{} now holds something that is not this workspace's tree; nothing was \
-                     touched. Move it away, or `ckpt ws new {} --abandon`",
+                    "{} exists but holds no marker of this run and git has no registration of \
+                     it, so nothing tells it is this workspace's tree; nothing was touched. Move \
+                     it away and run --continue again, or `ckpt ws new {} --abandon` (which \
+                     keeps it)",
                     run.plan.target.display(),
                     run.record.name
                 ),
@@ -1864,6 +2088,8 @@ fn fast(
         }
         let (report, index_bytes, laps) = match written {
             Ok(done) => done,
+            // Placed, not synced: the record stays `creating` (--continue).
+            Err(err) if err.code == "ws/new-placed-not-durable" => return Err(err),
             Err(err) => {
                 // A stored tree that is not git's is forgotten: the next run
                 // imports it again.
@@ -1922,12 +2148,15 @@ fn fast(
     let git = crate::restore::git::attach(&attach, &parent, &run.plan.target, &scratch);
     run.timings.push(("git", t.elapsed().as_millis() as u64));
     if git.kind != "attached" {
-        // Git refused before it held anything of the tree (a branch made
-        // meanwhile, say): ckpt lets go of it and keeps every file where it
-        // is (H148). A registration git made but did not hand over keeps
-        // the record, so --continue can finish it.
-        if !git_has_it(run) {
-            let told = release_placed(run, Some(git_said(&git.detail)));
+        // Git refused for good before it held anything of the tree (a
+        // branch made meanwhile, a `.git` of the owner's in it): ckpt lets
+        // go of the tree and keeps every file where it is (H148). A
+        // registration git made but did not hand over, or a refusal another
+        // attempt may not meet (a timeout, a lock), keeps the record, so
+        // --continue can finish.
+        let holds = git_holds(run);
+        if !holds.has_it() && permanent_git_refusal(&git.detail) {
+            let told = release_placed(run, &holds, Some(git_said(&git.detail)));
             let op = run.create().op.clone();
             let _ = run.registry.discard_create(&run.record.workspace_id, &op);
             return Err(refusal(
@@ -1939,11 +2168,12 @@ fn fast(
                 )]),
             ));
         }
+        let told = holds.told(run);
         return Err(refusal(
             "ws/new-git-failed",
             format!(
                 "the files are in place at {}, but registering them with git did not finish: \
-                 {}. The workspace is recorded as `creating`; fix what git reported, then \
+                 {}.{told} The workspace is recorded as `creating`; fix what git reported, then \
                  `ckpt ws new {} --continue`, or `--abandon`",
                 run.plan.target.display(),
                 git.detail,
@@ -2166,9 +2396,17 @@ fn stage_and_place(
     // before the tree can appear at the target.
     before_place()?;
     crash_point("ws-new:staged-unplaced");
+    // The sentinel says, durably, that the tree is being placed: from here
+    // on nothing treats the container's tree as staging to delete; a run
+    // that finds it finishes the placement instead (H148).
+    container.durable_write(PLACING, b"placing\n", PublishOptions::DURABLE)?;
+    crash_point("ws-new:placing-recorded");
     // Place: one no-replace rename. Whatever appeared at the target wins.
     let target_name = run.target_name();
     if let Err(err) = container.rename_noreplace_into("tree", &parent, &target_name) {
+        // The rename did not happen: the tree was never placed, and the
+        // sentinel goes so its staging can be removed as such.
+        let _ = container.remove_entry(PLACING);
         return Err(match std::fs::symlink_metadata(&run.plan.target) {
             Ok(_) => fail(
                 "ws/new-target-appeared",
@@ -2184,10 +2422,23 @@ fn stage_and_place(
             ),
         });
     }
-    drop(container);
-    if durable {
-        let _ = parent.sync_directory("");
+    // The rename is made durable in every mode: under --no-sync the tree's
+    // bytes may tear, but the state ckpt's next run reads (placed, or still
+    // staged under the sentinel) must not.
+    if let Err(err) = parent.sync_directory("") {
+        return Err(fail(
+            "ws/new-placed-not-durable",
+            format!(
+                "the tree was placed at {} but its directory could not be synced ({}); the \
+                 workspace is recorded as `creating`: run `ckpt ws new {} --continue`",
+                run.plan.target.display(),
+                err.message,
+                run.record.name
+            ),
+        ));
     }
+    let _ = container.remove_entry(PLACING);
+    drop(container);
     let _ = parent.remove_empty_dir(&sname);
     laps.lap("write.place");
     Ok((

@@ -7,9 +7,10 @@
 //! ckpt ws new <name> --continue | --abandon
 //! ```
 //!
-//! Creates; never replaces, never deletes (except, for `--abandon`, the
-//! staging an interrupted run left). No `--yes`: nothing existing is at
-//! stake. Exit 0 done (for `--dry-run`: "this would go ahead"), 1 a refusal,
+//! Creates; never replaces. It deletes only what it made and nobody else
+//! saw: the staging of a tree that was never placed, and its own marker in
+//! a tree it lets go of (every other file of a placed tree is kept). No
+//! `--yes`: nothing existing is at stake. Exit 0 done (for `--dry-run`: "this would go ahead"), 1 a refusal,
 //! 2 usage. The protocol is in `checkpoint_workspace::create`; the `--json`
 //! documents are `NewPlan::to_json` and `NewReport::to_json`.
 
