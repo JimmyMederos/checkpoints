@@ -367,6 +367,16 @@ impl<D: DirHandle> RootedDir<D> {
     /// child from an actor allowed to rename entries in its parent; callers
     /// requiring non-clobbering writes must also publish leaves no-replace.
     pub fn create_child_root_exclusive(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        self.create_child_root_exclusive_with_mode(name, 0o777)
+    }
+
+    /// [`Self::create_child_root_exclusive`] with the permission bits given
+    /// to the creating call (minus the umask; Windows ignores them).
+    pub(super) fn create_child_root_exclusive_with_mode(
+        &self,
+        name: &str,
+        mode: u32,
+    ) -> Result<RootedDir<D>, CheckpointError> {
         let components = validate_rel_path(name)?;
         if components.len() != 1 {
             return Err(checkpoint_format::error::refusal(
@@ -377,7 +387,7 @@ impl<D: DirHandle> RootedDir<D> {
         }
         self.check_not_forbidden(&self.root, name)?;
         self.root
-            .create_dir(OsStr::new(&components[0]))
+            .create_dir_with_mode(OsStr::new(&components[0]), mode)
             .map_err(|error| io_err(error, "create exclusive child directory", name))?;
         let mut child = if self.no_cross_mounts {
             self.open_child_root_no_xdev(name)?
@@ -463,7 +473,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// One directory open on a walk: plain no-follow, or also refusing to
     /// cross a mount when this authority was told to.
-    fn open_dir_step(&self, dir: &D, name: &OsStr) -> io::Result<D> {
+    pub(super) fn open_dir_step(&self, dir: &D, name: &OsStr) -> io::Result<D> {
         if self.no_cross_mounts {
             dir.open_subdir_no_xdev(name)
         } else {
@@ -472,7 +482,7 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// The typed form of a failed [`Self::open_dir_step`].
-    fn step_err(&self, e: io::Error, rel: &str) -> CheckpointError {
+    pub(super) fn step_err(&self, e: io::Error, rel: &str) -> CheckpointError {
         if self.no_cross_mounts {
             no_xdev_err(e, rel)
         } else {

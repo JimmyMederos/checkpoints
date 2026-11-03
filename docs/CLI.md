@@ -766,6 +766,86 @@ back.
 Exit 0, or 3 when any row or action is `cannot_tell` or a registry file is
 damaged.
 
+## Writing a checkpoint out as a new directory: `materialize`
+
+```
+ckpt materialize <ref> <new-dir> [--no-sync] [--threads <n>] [--store <dir>] [--json]
+```
+
+`materialize` writes the files of a checkpoint into a directory that does not
+exist yet. It is the primitive a second working tree (an agent's workspace) is
+made with, and it is as fast as `git worktree add` (`scripts/bench-materialize.sh`
+measures both on any git repository). It never writes into, replaces or
+deletes anything that exists, takes no store lock, moves no head and makes no
+rescue: there is nothing to rescue.
+
+- **The target.** `<new-dir>` must not exist (anything at it, an empty
+  directory, a file or a dangling link included, refuses
+  `materialize/target-exists`, exit 1, nothing written). Its parent must exist
+  (`materialize/no-parent`: materialize creates no parents), is resolved to its
+  real path (symlinks too, like any path you type), and must not be one other
+  users can rename entries in (owned by another user, or writable by everyone
+  without the sticky bit: `materialize/parent-unsafe`; a group-writable parent
+  is accepted, as by `ws restore`, since a user-private group is the common
+  case; Windows does not check the owner or permissions). A target inside the
+  store refuses `materialize/target-in-store`.
+- **How.** The tree is built in a private directory beside the target,
+  `<parent>/.ckpt-materialize-<pid>-<random>/tree` (created mode 700; on
+  Windows, which has no POSIX modes, it inherits the parent's permissions),
+  every directory created once, every file created at its final name with
+  `O_CREAT|O_EXCL|O_NOFOLLOW` and its mode (always set again on the open file,
+  so neither the umask nor a default ACL changes it), every link with
+  `symlinkat`, on up to `--threads` writers (default: the machine's cores, at
+  most 8), each holding one directory open at a time (a tree with more
+  directories than the open-file limit is fine). Every blob
+  is hashed against its address as it is read (packed or loose): a damaged or
+  missing object stops the run (`cas/corrupt-object`, `cas/missing-object`,
+  exit 1) and nothing is placed. The finished tree is placed with one
+  `renameat2(RENAME_NOREPLACE)` between the held parent and staging handles:
+  anything that appeared at the target meanwhile wins
+  (`materialize/target-appeared`, nothing at it touched), and a parent whose
+  path no longer leads to the directory held since the start, or leads there
+  through a link, refuses `materialize/parent-moved`. On every refusal the
+  staging directory is removed; the message names it if it could not be.
+- **What is written.** What `restore-files` into an empty directory would
+  write: the checkpoint's files and links, judged by the same planner and the
+  same name rules of the destination filesystem (Windows-unwritable names,
+  8.3 aliases and case collisions refuse the whole run before anything is
+  written, HAZARDS.md W23/W24). A path inside `.git`, the store or another
+  protected boundary is not written, and the report says so (`not_written`).
+  A checkpoint that holds a path below another of its entries (a file or link
+  `a` and a file `a/x`) refuses `materialize/path-under-entry`, and an object
+  whose size disagrees with the checkpoint's claim refuses
+  `materialize/size-mismatch`, both before anything is placed.
+  Manifests record no directories: an empty directory does not come back,
+  and directories get the umask's mode.
+- **Durability.** By default the staged tree is synced to disk with one
+  barrier (`syncfs` on the staging tree's own handle on Linux; elsewhere each
+  file and directory is synced) before the rename, and the parent after it,
+  so a tree that was reported survives a power loss. `--no-sync` skips both:
+  for a tree that can be made again from the store, which holds every byte of
+  it (a power loss shortly after can lose or tear files in a tree that was
+  reported). Nothing else changes with it. If the parent cannot be synced
+  after the rename, the tree is in place but the run refuses
+  `materialize/placed-not-durable` (`details.placed: true`). On Windows files
+  are flushed one by one and directories cannot be synced, so `synced` is
+  `false` there even without `--no-sync`.
+- **Crashes.** A run killed before the rename leaves only its
+  `.ckpt-materialize-*` directory, which nothing reads; remove it. After the
+  rename the whole tree is at the target (HAZARDS.md H144). `ws reclaim`
+  treats such a name like its other private names.
+- **Output.** Text: one line with the counts, size and time, and one about
+  durability. `--json`: `schema` (1), `checkpoint` (full id), `target`,
+  `files`, `links`, `directories`, `bytes`, `durable`, `synced`,
+  `not_written` (`[{path, boundary}]`), `staging_left` (a path or `null`) and
+  `elapsed_ms`.
+- **`restore-files` is unchanged.** It still makes an existing directory match
+  a checkpoint, with its rescue, intent record and root identity; into an
+  empty `--root` it is several times slower than `materialize` and is not
+  routed to it, because it changes a directory that exists (and keeps its
+  identity) rather than creating one. `prove` keeps rehearsing the real
+  restore executor; `ws restore` builds its staged tree with this writer.
+
 ## Bringing a workspace back: `ws restore`
 
 `ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--dry-run] [--yes]`

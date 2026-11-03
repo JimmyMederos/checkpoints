@@ -196,6 +196,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/budget-override-invalid",
         "fs/file-identity-changed",
         "fs/forbidden-identity",
+        "fs/fresh-tree-changed",
         "fs/held-open",
         "fs/link-unsupported",
         "fs/mount-boundary",

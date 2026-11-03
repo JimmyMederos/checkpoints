@@ -1499,3 +1499,37 @@ fn a_purged_stale_workspace_comes_back_and_a_quarantined_one_is_moved_back() {
         .get("released_at")
         .is_none());
 }
+
+/// Review item 1: the fresh-tree writer held one descriptor per directory
+/// for the whole build, so a workspace with more directories than the open
+/// file limit could be parked and never unparked (EMFILE). Under `ulimit -n
+/// 1024`, 2,100 directories come back exactly.
+#[test]
+fn a_tree_with_more_directories_than_open_files_comes_back() {
+    let sb = Sandbox::new("restore-many-dirs");
+    let tree = sb.tree("alpha");
+    for i in 0..2100 {
+        write(
+            &tree,
+            &format!("many/d{:02}/e{i:04}/f.txt", i % 30),
+            &format!("{i}\n"),
+        );
+    }
+    sb.adopt(&tree);
+    let expected = project_snapshot(&tree, &["target"]);
+    reclaim_yes(&sb, "alpha");
+    let output = support::with_fd_limit(
+        &support::ckpt_command(&sb, &["ws", "restore", "alpha", "--yes", "--json"]),
+        1024,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(project_snapshot(&tree, &[]), expected);
+    assert_eq!(staging_in(&sb.ws_dir()), Vec::<String>::new());
+}

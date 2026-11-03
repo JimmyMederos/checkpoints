@@ -119,6 +119,24 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+    // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
+    // built in a staging container beside the target and placed with one
+    // rename. Proven in checkpoint-cli's `materialize_crash.rs` (see
+    // FRESH_TREE_CRASH_POINTS).
+    "fresh-tree:mid-write",
+    "fresh-tree:written-unplaced",
+    "fresh-tree:placed-staging-left",
+];
+
+/// The fresh-tree (`ckpt materialize`) slice of [`CRASH_POINTS`]: proven in
+/// exactly one suite (`crates/checkpoint-cli/tests/materialize_crash.rs`),
+/// through the compiled binary. Before the rename the target is absent and
+/// only the staging container is left; after it the whole tree is at the
+/// target.
+pub const FRESH_TREE_CRASH_POINTS: &[&str] = &[
+    "fresh-tree:mid-write",
+    "fresh-tree:written-unplaced",
+    "fresh-tree:placed-staging-left",
 ];
 
 /// The `ckpt upgrade` slice of [`CRASH_POINTS`]: proven in exactly one suite
@@ -347,7 +365,17 @@ pub const PAUSE_POINTS: &[&str] = &[
     // FS_BACKEND_PAUSE_POINTS).
     "fs:rename-prepared-before-call",
     "fs:enumerate-opened-before-read",
+    // `ckpt materialize`: the new tree is complete (and synced) in its
+    // staging container and not yet renamed into place. A harness that
+    // swaps the parent or plants the target here proves the rename never
+    // replaces anything and the tree is never placed where the path no
+    // longer leads (see FRESH_TREE_PAUSE_POINTS).
+    "fresh-tree:staged-before-place",
 ];
+
+/// The fresh-tree (`ckpt materialize`) slice of [`PAUSE_POINTS`], proven
+/// through the compiled CLI in `crates/checkpoint-cli/tests/materialize.rs`.
+pub const FRESH_TREE_PAUSE_POINTS: &[&str] = &["fresh-tree:staged-before-place"];
 
 /// The `restore-files` pause-seam slice of [`PAUSE_POINTS`], proven through
 /// the compiled CLI in `crates/checkpoint-cli/tests/ws_reclaim_mounts.rs`.

@@ -30,6 +30,14 @@
 //! attacks to fail with unresolved/private-symbol errors while the
 //! sanctioned facade builds.
 //!
+//! One deliberate second writer exists, for a different job:
+//! [`crate::fresh`] builds a NEW tree in a directory it has just created
+//! (`ckpt materialize`, `ws restore`'s staged tree). It never replaces or
+//! deletes anything, so it needs none of this engine's rename-over, guards
+//! or modes-after-the-fact; it shares the planner, the name rules and the
+//! integrity law (no unverified byte is written), and its authority is
+//! creation (`checkpoint_fs::FreshTree`), never a handle to an existing tree.
+//!
 //! Consent, rescue, durable intent, and resume sequencing remain the
 //! orchestration's duty ABOVE the engine: the only public destructive
 //! operations (`execute_restore` and the verb compositions above it)

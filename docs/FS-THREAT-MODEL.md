@@ -440,6 +440,24 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   prove_refuses_a_symlinked_alias_of_the_store`; `salvage/tests/race.rs ::
   symlink_swap_race_never_escapes_the_acquired_destination`.
 
+- A FRESH TREE (`checkpoint_fs::FreshTree`, used by `ckpt materialize` and
+  `ws restore`) is the same acquisition by creation, held tighter: its root is
+  created exclusively (`RootedDir::create_fresh_tree`, inside a private
+  container from `RootedDir::create_private_dir`), each directory below it is
+  created once with `mkdirat`, opened no-follow and its identity recorded
+  (depth first, holding only the handles on the current path), and every file
+  and link is created exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`, `symlinkat`) at
+  its final name through its parent, reopened from the tree's root in one
+  `openat2(RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH)` and refused unless it is the
+  inode recorded (`fs/fresh-tree-changed`): one open per directory batch, not
+  per file, and descriptors bounded by the writer count. Nothing is walked
+  per file, no staging name or rename-over is used, and nothing that exists is
+  ever opened for writing, because nothing can be there that this build did
+  not make; anything that is fails the build. The finished tree is placed by
+  one no-replace rename between held handles (`rename_noreplace_into`) after
+  the parent's binding is revalidated (R2). Tests:
+  `fs/tests/fresh_tree.rs` (all), `reconcile/tests/fresh_tree.rs` (all).
+
 ### 4.4 LiveProjectAuthority
 
 - ACQUIRED by a consented plan token bound to: the exact store identity; the

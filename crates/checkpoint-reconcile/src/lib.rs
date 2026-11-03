@@ -45,6 +45,7 @@ pub mod consequence_json;
 pub mod describe;
 pub mod engine;
 pub mod execute;
+pub mod fresh;
 mod glob;
 pub mod manifest;
 pub mod materialize;
@@ -81,6 +82,11 @@ pub use engine::{default_write_threads, engine_effect_applications, parallel_map
 pub use execute::{
     confirm_plan, execute_restore, execute_restore_with, ConsentToken, ExecuteArgs, ExecuteOutcome,
     RestoreContext, RestorePlan, RootOverrideEvidence,
+};
+pub use fresh::{
+    fresh_plan, materialize_new_tree, stage_new_tree, write_fresh_tree, Durability, FreshOptions,
+    FreshReport, Rehashing, StagedTree, VerifiedBlobs, DEFAULT_BYTES_IN_FLIGHT,
+    STAGING_PREFIX as FRESH_STAGING_PREFIX,
 };
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,

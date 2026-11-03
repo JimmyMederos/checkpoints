@@ -7,6 +7,14 @@ warm, unchanged `save --json` and clean `diff --json` wall-clock latency. It is
 separate from `scripts/bench.sh`, which copies a supplied tree and measures
 additional operations using Bash.
 
+`scripts/bench-materialize.sh <git repo> [runs]` compares writing a checkpoint
+out as a new directory (`ckpt materialize`, synced and `--no-sync`) with `git
+worktree add` and `git clone --local --no-checkout` + `checkout` of the same
+tree, on the filesystem `BENCH_DIR` names; `BENCH_RESTORE_FILES=1` adds the
+older `restore-files --root <empty dir>`. It reports the median and minimum of
+`runs` warm rounds (default 7) and files/s; `sync` runs before every timed
+command, so a synced variant pays only for its own writes.
+
 There are no timing thresholds or performance pass/fail gates. Shared runners
 are suitable for correctness smoke tests, but their timing noise must be
 reported when interpreting results.
