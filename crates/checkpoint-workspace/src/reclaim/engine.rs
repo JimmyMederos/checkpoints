@@ -526,7 +526,12 @@ impl<'a> Run<'a> {
             due_at: self.stale.as_ref().map(|stale| iso_after(stale.grace)),
             git: git_record_for(&plan.vcs, &canonical),
             rescue_checkpoints: vec![tip.clone()],
-            parent_identity: Some(identity_text(trash.parent.identity())),
+            // With its birth time where the filesystem has one: a directory
+            // made later can be handed the same inode number (review N4).
+            parent_identity: canonical
+                .parent()
+                .and_then(crate::restore::dir_identity)
+                .or_else(|| Some(identity_text(trash.parent.identity()))),
             inside_workspace: self.outer_workspace(&canonical),
         };
         self.write_intent(info)?;
@@ -920,25 +925,10 @@ impl<'a> Run<'a> {
                         match r.reclaim.as_mut() {
                             Some(info) if info.op == self.op && r.state == STATE_RECLAIMING => {
                                 info.phase = PHASE_DELETING.to_string();
-                                info.rescue_checkpoint = Some(tip_now.clone());
-                                if resumed_deleting {
-                                    // What was deleted before is only in the
-                                    // earlier checkpoints: kept, never dropped.
-                                    if info.rescue_checkpoints.is_empty() {
-                                        info.rescue_checkpoints = vec![recorded_tip.clone()];
-                                    }
-                                    if !info.rescue_checkpoints.contains(&tip_now) {
-                                        info.rescue_checkpoints.push(tip_now.clone());
-                                    }
-                                } else {
-                                    // Nothing deleted yet: this tip holds the
-                                    // whole tree, as the counts now say.
-                                    info.rescue_checkpoints = vec![tip_now.clone()];
-                                    if let Some((files, bytes)) = totals.as_ref() {
-                                        info.saved_files = *files;
-                                        info.saved_bytes = *bytes;
-                                    }
-                                }
+                                // Resumed: what was deleted before is only in
+                                // the earlier parts (kept). Fresh: nothing is
+                                // deleted yet, this tip is the whole tree.
+                                info.record_rescue_tip(&tip_now, !resumed_deleting, totals);
                                 if let Some(note) = &note {
                                     info.add_note(note);
                                 }
@@ -1458,6 +1448,7 @@ impl<'a> Run<'a> {
         purged_tip: Option<&str>,
     ) -> Result<(), CheckpointError> {
         let op = self.op.clone();
+        let purged_totals = purged_tip.and_then(|tip| manifest_totals(&self.store, tip));
         let (updated, ()) = self
             .registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
@@ -1473,7 +1464,9 @@ impl<'a> Run<'a> {
                                 ));
                             }
                             info.phase = PHASE_DELETING.to_string();
-                            info.rescue_checkpoint = Some(tip.to_string());
+                            // Nothing is deleted yet: the purge's tip is the
+                            // whole tree the delete is verified against.
+                            info.record_rescue_tip(tip, true, purged_totals);
                         }
                         info.delete_started = true;
                         info.history_snapshot = snapshot.map(str::to_string);
@@ -1930,6 +1923,7 @@ impl<'a> Run<'a> {
             };
         drop(tree);
         let tip = settled.tip;
+        let quarantined_totals = manifest_totals(&self.store, &tip);
         let now = now_iso();
         let (record, ()) = self
             .registry
@@ -1941,7 +1935,7 @@ impl<'a> Run<'a> {
                             && info.phase == PHASE_INTENT =>
                     {
                         info.phase = PHASE_QUARANTINED.to_string();
-                        info.rescue_checkpoint = Some(tip.clone());
+                        info.record_rescue_tip(&tip, true, quarantined_totals);
                         info.bytes_freed = Some(freed.bytes);
                         r.state = STATE_QUARANTINED.to_string();
                         r.last_seen_at = now.clone();

@@ -436,6 +436,38 @@ fn claims_of(other: &Record) -> Vec<(PathBuf, &'static str)> {
     out
 }
 
+/// `device:inode[:birth ns]` of the directory at `dir` (see [`identity_of`]),
+/// read through its parent.
+pub(crate) fn dir_identity(dir: &Path) -> Option<String> {
+    let (parent, name) = (dir.parent()?, dir.file_name()?.to_str()?);
+    identity_of(&PlatformRootedDir::open(parent).ok()?, name)
+}
+
+/// Two identity texts name the same directory: equal, or (one of them
+/// without a birth time, as a record can be) the same `device:inode`.
+fn same_identity(a: &str, b: &str) -> bool {
+    let (pa, pb): (Vec<&str>, Vec<&str>) = (a.split(':').collect(), b.split(':').collect());
+    if pa.len() == pb.len() {
+        return a == b;
+    }
+    pa.len() >= 2 && pb.len() >= 2 && pa[..2] == pb[..2]
+}
+
+/// The directory at `path` is owned by the user running this.
+fn owned_by_me(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && Some(m.uid()) == me)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Files (and links) and bytes `manifest` holds.
 fn totals_of(manifest: &checkpoint_reconcile::TreeManifest) -> (u64, u64) {
     let mut files = 0_u64;
@@ -751,6 +783,7 @@ pub fn plan(
     let mut blockers: Vec<Blocker> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
+    let info = record.reclaim.as_ref();
     // ---- the target ---------------------------------------------------
     // Every target is judged by where it REALLY leads: its parent resolved
     // (symlinks too), the name kept. The recorded path was canonical when it
@@ -785,41 +818,50 @@ pub fn plan(
         }
     }
     if asked.is_none() && !placed {
+        let to_command = format!(
+            "ckpt ws restore {} --to {} --dry-run",
+            record.workspace_id,
+            git::q(&target.to_string_lossy())
+        );
         if target != recorded_target {
             blockers.push(Blocker::verdict(
                 "ws/restore-parent-moved",
                 format!(
                     "{} now leads to {} (a directory on the way was replaced, by a symbolic \
                      link or otherwise), so it is not the place the workspace was reclaimed \
-                     from. Nothing was written. If {} is where it belongs, say so with --to {}",
+                     from. Nothing was written. If that is where it belongs, say so: \
+                     `{to_command}` (then --yes)",
                     recorded_target.display(),
                     target.display(),
-                    target.display(),
-                    target.display()
                 ),
             ));
-        } else if let Some(want) = record
-            .reclaim
-            .as_ref()
-            .and_then(|i| i.parent_identity.as_deref())
-        {
-            let now = target
-                .parent()
-                .and_then(|p| PlatformRootedDir::open(p).ok())
-                .map(|dir| crate::reclaim::identity_text(dir.identity()));
-            if now.as_deref() != Some(want) {
-                blockers.push(Blocker::verdict(
-                    "ws/restore-parent-moved",
-                    format!(
+        } else if let Some(want) = info.and_then(|i| i.parent_identity.as_deref()) {
+            // The same real path, but maybe another directory: tooling that
+            // empties and recreates `.worktrees/`, say (review N4). One that is
+            // yours alone (and passes the parent rule below) is accepted, with
+            // a note; any other refuses, with the exact command.
+            let parent = target.parent().unwrap_or(Path::new("/"));
+            let now = dir_identity(parent);
+            let same = now.as_deref().is_some_and(|now| same_identity(want, now));
+            if !same {
+                if owned_by_me(parent) {
+                    notes.push(format!(
                         "{} is not the directory the workspace was reclaimed from (it was \
-                         replaced since). Nothing was written. If that is where it belongs, \
-                         say so with --to {}",
-                        target
-                            .parent()
-                            .map_or_else(String::new, |p| p.display().to_string()),
-                        target.display()
-                    ),
-                ));
+                         made again since, at the same path); it is yours, so the workspace \
+                         goes back into it",
+                        parent.display()
+                    ));
+                } else {
+                    blockers.push(Blocker::verdict(
+                        "ws/restore-parent-moved",
+                        format!(
+                            "{} is not the directory the workspace was reclaimed from (it was \
+                             replaced since) and it is not yours. Nothing was written. If that \
+                             is where it belongs, say so: `{to_command}` (then --yes)",
+                            parent.display()
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -853,7 +895,6 @@ pub fn plan(
             &record,
         )
     })?;
-    let info = record.reclaim.as_ref();
     let checkpoints: Vec<String> = match (&resume, info) {
         (Some(op), _) if !op.checkpoints.is_empty() => op.checkpoints.clone(),
         (Some(op), _) => vec![op.checkpoint.clone()],
@@ -952,7 +993,9 @@ pub fn plan(
         notes.push(format!(
             "the rescue is split over {} checkpoints ({}): files changed while its delete was \
              under way, so a later checkpoint saved what was left then. They are restored as \
-             one tree, the later checkpoint winning where both hold a path",
+             one tree, the later checkpoint winning where both hold a path. A file a writer \
+             deleted (or renamed) between them comes back too (the old name beside the new): \
+             look before you build on it",
             checkpoints.len(),
             checkpoints
                 .iter()
@@ -961,24 +1004,59 @@ pub fn plan(
                 .join(", ")
         ));
     }
-    // The first part is the tree the reclaim verified whole: its counts are
-    // the ones the reclaim recorded. Anything else is not that rescue.
-    if let (Some(info), Some(first)) = (info.filter(|_| resume.is_none()), checkpoints.first()) {
-        let held = crate::reclaim::manifest_totals(&store, first);
-        if held != Some((info.saved_files, info.saved_bytes)) {
+    // The record's tip is the checkpoint its delete was verified against: it
+    // must be the last part, or the parts are not the rescue (review N1).
+    if let Some(info) = info.filter(|i| resume.is_none() && !i.rescue_checkpoints.is_empty()) {
+        if info.rescue_checkpoint.as_deref() != info.rescue_checkpoints.last().map(String::as_str) {
             blockers.push(Blocker::verdict(
                 "ws/restore-rescue-mismatch",
                 by_hand(&format!(
-                    "checkpoint {} holds {}, but the reclaim recorded saving {} file(s), {} \
-                     byte(s), so it cannot be shown to be the whole rescue",
-                    short(first),
-                    held.map_or("nothing readable".to_string(), |(f, b)| format!(
-                        "{f} file(s), {b} byte(s)"
-                    )),
-                    info.saved_files,
-                    info.saved_bytes
+                    "the reclaim's rescue tip {} is not the last of its recorded parts ({}), so \
+                     which checkpoints make the tree cannot be told",
+                    info.rescue_checkpoint.as_deref().map_or("(none)", short),
+                    info.rescue_checkpoints
+                        .iter()
+                        .map(|c| short(c))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             ));
+        }
+    }
+    // The first part is the tree the reclaim verified whole: its counts are
+    // the ones the reclaim recorded. Anything else is not that rescue. A
+    // record from before the parts were listed kept its intent-time counts
+    // even when the tip legitimately moved before anything was deleted
+    // (review N3): there, only FEWER files than recorded refuses (the half
+    // of a split looks like that); more, or other bytes, is a caution.
+    if let (Some(info), Some(first)) = (info.filter(|_| resume.is_none()), checkpoints.first()) {
+        let held = crate::reclaim::manifest_totals(&store, first);
+        let recorded = (info.saved_files, info.saved_bytes);
+        let legacy_ok = legacy && held.is_some_and(|(files, _)| files >= recorded.0);
+        if held != Some(recorded) {
+            let what = format!(
+                "checkpoint {} holds {}, but the reclaim recorded saving {} file(s), {} byte(s)",
+                short(first),
+                held.map_or("nothing readable".to_string(), |(f, b)| format!(
+                    "{f} file(s), {b} byte(s)"
+                )),
+                recorded.0,
+                recorded.1
+            );
+            if legacy_ok {
+                notes.push(format!(
+                    "{what}; the record predates the list of rescue parts, and a tree that \
+                     changed between its rescue and its move explains that. Look at the plan \
+                     before --yes (`ckpt log {head}` lists the head's checkpoints)"
+                ));
+            } else {
+                blockers.push(Blocker::verdict(
+                    "ws/restore-rescue-mismatch",
+                    by_hand(&format!(
+                        "{what}, so it cannot be shown to be the whole rescue"
+                    )),
+                ));
+            }
         }
     }
 

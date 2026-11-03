@@ -318,6 +318,32 @@ impl ReclaimInfo {
         }
     }
 
+    /// THE ONE WRITER of `rescue_checkpoint` once a reclaim is under way
+    /// (review N1): record `tip` as the checkpoint the delete is verified
+    /// against, keeping `rescue_checkpoints` ending with it. `whole`: nothing
+    /// has been deleted yet, so `tip` alone is the rescue, and `totals` (its
+    /// manifest's files and bytes, when known) become the saved counts.
+    /// Otherwise `tip` is added after the earlier parts, which hold what was
+    /// deleted before it was saved.
+    pub fn record_rescue_tip(&mut self, tip: &str, whole: bool, totals: Option<(u64, u64)>) {
+        let previous = self.rescue_checkpoint.replace(tip.to_string());
+        if whole {
+            self.rescue_checkpoints = vec![tip.to_string()];
+            if let Some((files, bytes)) = totals {
+                self.saved_files = files;
+                self.saved_bytes = bytes;
+            }
+            return;
+        }
+        if self.rescue_checkpoints.is_empty() {
+            self.rescue_checkpoints.extend(previous);
+        }
+        if self.rescue_checkpoints.last().map(String::as_str) != Some(tip) {
+            self.rescue_checkpoints.retain(|c| c != tip);
+            self.rescue_checkpoints.push(tip.to_string());
+        }
+    }
+
     /// Add `note` to what the record says, keeping what it said before
     /// (an earlier note can be the only account of a split rescue).
     pub fn add_note(&mut self, note: &str) {
