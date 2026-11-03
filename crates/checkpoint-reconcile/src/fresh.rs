@@ -294,11 +294,13 @@ where
             if start >= effects.len() {
                 break;
             }
-            for index in start..(start + CLAIM).min(effects.len()) {
+            let end = (start + CLAIM).min(effects.len());
+            for (offset, effect) in effects[start..end].iter().enumerate() {
+                let index = start + offset;
                 if stop.load(Ordering::Relaxed) {
                     break 'claims;
                 }
-                match write_one(tree, &effects[index], blobs, options, &gate, sync_each) {
+                match write_one(tree, effect, blobs, options, &gate, sync_each) {
                     Ok(Written::File(bytes)) => {
                         mine.files += 1;
                         mine.bytes += bytes;
@@ -308,7 +310,7 @@ where
                         stop.store(true, Ordering::Relaxed);
                         let mut first = failure.lock().unwrap_or_else(|p| p.into_inner());
                         if first.as_ref().is_none_or(|(at, _)| index < *at) {
-                            *first = Some((index, at_path(err, effects[index].path())));
+                            *first = Some((index, at_path(err, effect.path())));
                         }
                         break 'claims;
                     }
@@ -667,9 +669,8 @@ fn remove_staged<D: DirHandle>(
     let mut dirs: Vec<&str> = dirs.into_iter().collect();
     dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
     for dir in dirs {
-        match tree.metadata(dir)? {
-            Some(_) => tree.remove_empty_dir(dir)?,
-            None => {}
+        if tree.metadata(dir)?.is_some() {
+            tree.remove_empty_dir(dir)?;
         }
     }
     drop(tree);
