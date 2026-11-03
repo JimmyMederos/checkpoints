@@ -72,6 +72,7 @@ fn record_round_trips_through_json() {
         marker_nonce: "n".into(),
         reclaim: None,
         restore: None,
+        create: None,
     };
     assert_eq!(Record::from_json(&record.to_json()).unwrap(), record);
     assert!(Record::from_json(&JsonValue::Int(3)).is_err());

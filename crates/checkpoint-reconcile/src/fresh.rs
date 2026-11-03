@@ -187,6 +187,11 @@ pub struct FreshOptions {
     /// Blob bytes read but not yet written, at most (one larger blob runs
     /// alone).
     pub bytes_in_flight: u64,
+    /// Give every file this modification time (instead of the time it was
+    /// written). `ws new` pins the last instant of the second before the
+    /// write began, so the git index written after it is never "racily
+    /// clean" (HAZARDS H147).
+    pub mtime: Option<std::time::SystemTime>,
 }
 
 impl Default for FreshOptions {
@@ -197,6 +202,7 @@ impl Default for FreshOptions {
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
             mode_observable: MODE_OBSERVABLE,
             bytes_in_flight: DEFAULT_BYTES_IN_FLIGHT,
+            mtime: None,
         }
     }
 }
@@ -488,7 +494,7 @@ where
                 return Err(size_mismatch(&hash, expected, bytes.len() as u64));
             }
             let mode = mode.filter(|_| options.mode_observable);
-            dir.write_file(path, &bytes, mode, sync_each)?;
+            dir.write_file_at(path, &bytes, mode, sync_each, options.mtime)?;
             Ok(Written::File(bytes.len() as u64))
         }
         other => Err(error::refusal(

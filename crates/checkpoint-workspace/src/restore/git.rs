@@ -66,6 +66,15 @@ pub struct Attach {
     /// The branch to check out (it points at `head`); `None`: detached.
     pub branch: Option<String>,
     pub head: String,
+    /// `ws new`: create `branch` at `head` (`worktree add -b`) instead of
+    /// checking out an existing one.
+    pub new_branch: bool,
+    /// `ws new`: the index to install instead of `git read-tree HEAD` (built
+    /// from the blob ids and the stat of every file just written), written
+    /// only when the registration has no index yet.
+    pub prepared_index: Option<std::sync::Arc<Vec<u8>>>,
+    /// Sync the prepared index before it is renamed into place.
+    pub durable: bool,
 }
 
 impl GitPlan {
@@ -266,6 +275,9 @@ pub fn resume_plan(git: Option<&GitRecord>) -> Option<GitPlan> {
         common_dir: PathBuf::from(record.common_dir.as_deref()?),
         branch: record.branch.clone(),
         head: record.head.clone()?,
+        new_branch: false,
+        prepared_index: None,
+        durable: true,
     }))
 }
 
@@ -333,6 +345,9 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
             common_dir: common,
             branch: None,
             head: head.clone(),
+            new_branch: false,
+            prepared_index: None,
+            durable: true,
         });
     };
     let full = format!("refs/heads/{branch}");
@@ -376,6 +391,9 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
         common_dir: common,
         branch: Some(branch.clone()),
         head: head.clone(),
+        new_branch: false,
+        prepared_index: None,
+        durable: true,
     })
 }
 
@@ -525,15 +543,17 @@ pub(crate) fn attach(
             common_dir: Some(attach.common_dir.to_string_lossy().into_owned()),
             remote: None,
         };
-        if let GitPlan::FilesOnly {
-            reason, commands, ..
-        } = plan_linked(&record, target)
-        {
-            return GitOutcome {
-                kind: "files_only",
-                detail: reason,
-                commands,
-            };
+        if !attach.new_branch {
+            if let GitPlan::FilesOnly {
+                reason, commands, ..
+            } = plan_linked(&record, target)
+            {
+                return GitOutcome {
+                    kind: "files_only",
+                    detail: reason,
+                    commands,
+                };
+            }
         }
         // The registration itself. The scratch is made here, empty; a
         // leftover from a crashed run is reused only while it is empty
@@ -563,6 +583,11 @@ pub(crate) fn attach(
         let registered = registered.to_string_lossy().into_owned();
         let mut args = vec!["worktree", "add", "--no-checkout"];
         let what = match &attach.branch {
+            Some(branch) if attach.new_branch => {
+                args.push("-b");
+                args.push(branch.as_str());
+                attach.head.as_str()
+            }
             Some(branch) => branch.as_str(),
             None => {
                 args.push("--detach");
@@ -626,7 +651,12 @@ pub(crate) fn attach(
     // run's `read-tree`, or by the owner since (staged work): never replaced.
     let admin = admin.or_else(|| registration_of(&target.join(".git"), &attach.common_dir));
     let indexed = admin.as_ref().is_some_and(|a| a.join("index").exists());
-    if !indexed {
+    let installed = !indexed
+        && match (&attach.prepared_index, &admin) {
+            (Some(bytes), Some(admin)) => install_index(admin, bytes, attach.durable).is_ok(),
+            _ => false,
+        };
+    if !indexed && !installed {
         if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
             return step_failed(
                 "filling the worktree's index",
@@ -658,9 +688,42 @@ pub(crate) fn attach(
     }
 }
 
+/// Install `bytes` as `<admin>/index` the way git does: create
+/// `index.lock` exclusively (another git holding it wins), write, optionally
+/// sync, rename over `index`. Never replaces an index that appeared since
+/// the caller looked: the rename happens only when there is still none.
+fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let lock = admin.join("index.lock");
+    let index = admin.join("index");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)?;
+    let written =
+        file.write_all(bytes)
+            .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&lock);
+        return Err(err);
+    }
+    if std::fs::symlink_metadata(&index).is_ok() {
+        let _ = std::fs::remove_file(&lock);
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(&lock, &index)?;
+    if durable {
+        if let Ok(dir) = std::fs::File::open(admin) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
 /// The worktree registration `dotgit` (a `.git` FILE) points at, when it is
 /// one of `common`'s: `gitdir: <common>/worktrees/<name>`, a directory.
-fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
+pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(dotgit).ok()?;
     if !meta.is_file() {
         return None;

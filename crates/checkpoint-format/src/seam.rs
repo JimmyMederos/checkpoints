@@ -119,6 +119,12 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+    // `ws new`: the windows between the intent and the ready record. Proven
+    // in checkpoint-cli's `ws_new_crash.rs` (see WS_NEW_CRASH_POINTS).
+    "ws-new:intent-recorded",
+    "ws-new:staged-unplaced",
+    "ws-new:placed-git-unattached",
+    "ws-new:attached-record-unfinished",
     // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
     // built in a staging container beside the target and placed with one
     // rename. Proven in checkpoint-cli's `materialize_crash.rs` (see
@@ -163,6 +169,19 @@ pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+];
+
+/// The `ws new` slice of [`CRASH_POINTS`]: proven in exactly one suite
+/// (`crates/checkpoint-cli/tests/ws_new_crash.rs`), through the compiled
+/// binary. Before the rename the target is absent and the record says
+/// `creating`; after it the whole tree is at the target with its marker, and
+/// `ws new <name> --continue` finishes (or `--abandon` undoes an unplaced
+/// one).
+pub const WS_NEW_CRASH_POINTS: &[&str] = &[
+    "ws-new:intent-recorded",
+    "ws-new:staged-unplaced",
+    "ws-new:placed-git-unattached",
+    "ws-new:attached-record-unfinished",
 ];
 
 /// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly

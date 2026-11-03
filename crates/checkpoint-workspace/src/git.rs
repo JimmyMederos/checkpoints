@@ -252,6 +252,10 @@ pub(crate) fn output_within(
         buf
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    // Polled, starting fine and backing off to 10 ms: most git calls finish
+    // in a few milliseconds, and a fixed 10 ms step added up to that much
+    // to every one of them.
+    let mut step = std::time::Duration::from_micros(250);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -273,7 +277,8 @@ pub(crate) fn output_within(
                     drop((out_thread, err_thread));
                     return Err(Bounded::TimedOut { seconds });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(step);
+                step = (step * 2).min(std::time::Duration::from_millis(10));
             }
             Err(err) => return Err(Bounded::Wait(err.to_string())),
         }

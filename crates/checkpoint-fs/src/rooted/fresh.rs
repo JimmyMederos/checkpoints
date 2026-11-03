@@ -483,6 +483,19 @@ impl<D: DirHandle> FreshDir<'_, D> {
         mode: Option<u32>,
         sync: bool,
     ) -> Result<(), CheckpointError> {
+        self.write_file_at(rel, bytes, mode, sync, None)
+    }
+
+    /// [`Self::write_file`], with the file's modification time set to
+    /// `mtime` (on the open handle, after the bytes are written) when given.
+    pub fn write_file_at(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        sync: bool,
+        mtime: Option<std::time::SystemTime>,
+    ) -> Result<(), CheckpointError> {
         let os = OsStr::new(self.name_in(rel)?);
         let dir = self.handle.get();
         let mut file = match mode {
@@ -498,6 +511,10 @@ impl<D: DirHandle> FreshDir<'_, D> {
         }
         file.write_all(bytes)
             .map_err(|e| io_err(e, "write file", rel))?;
+        if let Some(mtime) = mtime {
+            file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .map_err(|e| io_err(e, "set file time", rel))?;
+        }
         if sync {
             file.sync_all().map_err(|e| io_err(e, "sync file", rel))?;
         }
