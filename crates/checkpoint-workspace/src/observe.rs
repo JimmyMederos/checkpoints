@@ -231,13 +231,31 @@ pub(crate) fn is_metadata_name(name: &str) -> bool {
 /// A name the guarded removal or a restore gives an entry it has moved
 /// aside (`ckpt-aside-<pid>-<random>.tmp`), or one it could not put back
 /// (`ckpt-recovered-...`), or a staging directory a `ws restore` left
-/// (`.ckpt-restore-<workspace>-<op>`, H139). Such an entry holds bytes whose
+/// (`.ckpt-restore-<workspace>-<op>`, H139) or a `ckpt materialize` left
+/// (`.ckpt-materialize-<pid>-<random>`, H144). Such an entry holds bytes whose
 /// original name is recorded nowhere in this tree, so no rescue may hold them
 /// as themselves and no ignore rule may make them disposable (H136).
 pub(crate) fn is_aside_name(name: &str) -> bool {
     name.starts_with("ckpt-aside-")
         || name.starts_with("ckpt-recovered-")
         || name.starts_with(crate::restore::STAGING_PREFIX)
+        || name.starts_with(checkpoint_reconcile::FRESH_STAGING_PREFIX)
+}
+
+#[cfg(test)]
+mod aside_name_tests {
+    #[test]
+    fn staging_left_by_a_restore_or_a_materialize_is_private() {
+        for name in [
+            "ckpt-aside-1-ab.tmp",
+            "ckpt-recovered-x",
+            ".ckpt-restore-ws-0001-ab",
+            ".ckpt-materialize-1f-0123456789abcdef",
+        ] {
+            assert!(super::is_aside_name(name), "{name}");
+        }
+        assert!(!super::is_aside_name("ckpt-materialize"));
+    }
 }
 
 /// Every private aside name in the tree `walked` describes, rooted at
