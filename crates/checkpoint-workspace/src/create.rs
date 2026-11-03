@@ -560,6 +560,27 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
             })?;
             match import::read_tree(&repo, commit)? {
                 TreeVerdict::Ok(tree) => {
+                    // A tree not yet written is judged again: a conversion
+                    // configured since the interrupted run would make the
+                    // fast path write the wrong bytes now.
+                    let placed = PlatformRootedDir::open(Path::new(&record.path))
+                        .ok()
+                        .and_then(|t| read_marker_at(&t).ok().flatten())
+                        .is_some_and(|m| m.workspace_id == record.workspace_id);
+                    if !placed {
+                        if let Some(why) =
+                            checkout_transforms(&plan.request.project_root, &repo, &tree)
+                        {
+                            return Err(fail(
+                                "ws/new-resume-changed",
+                                format!(
+                                    "a checkout of this commit would now be converted ({why}); \
+                                     `ckpt ws new {} --abandon`, then run ws new again",
+                                    record.name
+                                ),
+                            ));
+                        }
+                    }
                     plan.cached = import::lookup(&plan.request.store, &repo, &tree);
                     plan.tree = Some(tree);
                 }
