@@ -841,11 +841,18 @@ pub fn plan(
         }
     }
 
-    let git = git::plan(
-        record.reclaim.as_ref().and_then(|i| i.git.as_ref()),
-        record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
-        &target,
-    );
+    let recorded_git = record.reclaim.as_ref().and_then(|i| i.git.as_ref());
+    let attaching = resume
+        .as_ref()
+        .is_some_and(|op| placed && op.phase == RESTORE_ATTACHING);
+    let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
+        Some(resumed) => resumed,
+        None => git::plan(
+            recorded_git,
+            record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
+            &target,
+        ),
+    };
     let op = match &resume {
         Some(op) => op.op.clone(),
         None => new_hex(8)?,
@@ -1429,6 +1436,12 @@ impl Run<'_> {
             self.registry.write_locked(&record)?;
             Ok(record)
         })?;
+        // A container an interrupted attempt left EMPTY (it crashed after
+        // its rename) goes: `rmdir` cannot remove content. Anything else is
+        // named and left.
+        for path in &op.staging {
+            let _ = std::fs::remove_dir(path);
+        }
         let leftovers: Vec<String> = op
             .staging
             .iter()
@@ -1548,7 +1561,7 @@ fn verify_tree(
     let root = lexical_resolve(tree_path);
     let policy = Policy {
         ignore: IgnoreSet::explicit(None, Vec::new()),
-        boundary: Boundary::new(&root).with_store_root(&lexical_resolve(store)),
+        boundary: Boundary::new(&root).with_store_root(lexical_resolve(store)),
     };
     let walked = observe_files(tree, &policy)?;
     if let Some(first) = walked.cannot_tell.first() {

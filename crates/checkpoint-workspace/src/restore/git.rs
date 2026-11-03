@@ -256,6 +256,19 @@ pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path
     }
 }
 
+/// The registration an interrupted run of this restore began: its own
+/// scratch registration holds the branch now, so the checks of [`plan`]
+/// would read it as "checked out elsewhere". [`attach`] finds where that run
+/// got to and finishes it.
+pub fn resume_plan(git: Option<&GitRecord>) -> Option<GitPlan> {
+    let record = git.filter(|g| g.layout == "linked_worktree")?;
+    Some(GitPlan::Attach(Attach {
+        common_dir: PathBuf::from(record.common_dir.as_deref()?),
+        branch: record.branch.clone(),
+        head: record.head.clone()?,
+    }))
+}
+
 fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
     let files_only = |reason: String, commands: Vec<String>| GitPlan::FilesOnly {
         layout: "linked_worktree",
