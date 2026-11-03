@@ -253,11 +253,14 @@ fn a_gitlink_is_an_empty_directory_as_git_makes_it() {
     assert_exact(&w, &ws, &commit);
 }
 
+/// Prepares a repository for one case.
+type Setup = dyn Fn(&World);
+
 /// Each conversion `git checkout` would apply takes the slow path, and the
 /// result is still exactly git's.
 #[test]
 fn checkout_conversions_take_the_git_path_and_stay_exact() {
-    let cases: &[(&str, &dyn Fn(&World))] = &[
+    let cases: &[(&str, &Setup)] = &[
         ("crlf-attribute", &|w: &World| {
             write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
             write(&w.proj(), "lines.txt", "a\nb\n");

@@ -70,7 +70,7 @@ use std::time::{Duration, Instant};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir, PublishOptions};
-use checkpoint_gitread::{GitRepo, Limits, Oid, Reason, MODE_EXEC, MODE_GITLINK, MODE_LINK};
+use checkpoint_gitread::{GitRepo, Limits, Oid, Reason, MODE_GITLINK, MODE_LINK};
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_reconcile::{fresh_plan, write_fresh_tree, Durability, FreshOptions, TreeManifest};
@@ -1018,13 +1018,24 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
     let mut timings: Vec<(&'static str, u64)> = std::iter::once(("plan", plan.plan_ms))
         .chain(plan.plan_steps.iter().copied())
         .collect();
-    let notes = plan.notes.clone();
+    let mut notes = plan.notes.clone();
     // The fast path's checkpoint comes first: the record names it, and an
     // import touches nothing outside the store.
     let mut source = None;
     if plan.method == Method::Fast && !resumed {
         let t = Instant::now();
-        source = Some(source_for(&mut plan)?);
+        match source_for(&mut plan) {
+            Ok(found) => source = Some(found),
+            // Nothing outside the store was touched yet: a tree the reader
+            // could list but not read (a blob over the size cap, a link
+            // target that is not text, ...) is git's to check out.
+            Err(err) if err.code == "ws/new-import-failed" => {
+                let reason = format!("the import failed ({})", err.message);
+                notes.push(format!("{reason}; git does the checkout"));
+                plan.method = Method::Git { reason };
+            }
+            Err(err) => return Err(err),
+        }
         timings.push(("import", t.elapsed().as_millis() as u64));
     }
     let record = match &plan.resume {
@@ -1083,6 +1094,10 @@ fn checkpoint_for(
     notes.push(import_note(tree, &done));
     Ok((done.checkpoint, manifest, true))
 }
+
+/// What the record writer of a fresh fast run did: the record as written
+/// (with its checkpoint), and the import it published, if any.
+type IntentDone = Result<(Record, Option<import::Imported>), CheckpointError>;
 
 /// Where a fresh fast run's files come from.
 enum Source {
@@ -1278,7 +1293,8 @@ fn stat_rows(
                             MODE_GITLINK => meta.is_dir(),
                             m => {
                                 meta.file_type().is_file()
-                                    && (meta.permissions().mode() & 0o111 != 0) == (m == MODE_EXEC)
+                                    && (meta.permissions().mode() & 0o111 != 0)
+                                        == (m == checkpoint_gitread::MODE_EXEC)
                             }
                         };
                         if !kind_ok || size.is_some_and(|n| n != meta.len()) {
@@ -1410,7 +1426,7 @@ fn fast(
         let registry = run.registry.clone();
         let mut record = run.record.clone();
         let request = run.plan.request.clone();
-        let intent_work = move || -> Result<(Record, Option<import::Imported>), CheckpointError> {
+        let intent_work = move || -> IntentDone {
             match source {
                 Source::Cached(id, _) => {
                     record.base_checkpoint = Some(id.clone());
@@ -1444,10 +1460,7 @@ fn fast(
         // thread, so each seam names one state (and a seam never fires on a
         // thread that cannot write its announcement).
         let armed = std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1");
-        let mut serial: Option<(
-            Result<(Record, Option<import::Imported>), CheckpointError>,
-            u64,
-        )> = None;
+        let mut serial: Option<(IntentDone, u64)> = None;
         let mut pending = Some(intent_work);
         if armed {
             let t = Instant::now();
