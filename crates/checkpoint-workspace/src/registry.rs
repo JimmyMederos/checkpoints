@@ -77,6 +77,12 @@ pub const REGISTRY_DIR: &str = "workspaces";
 /// The in-tree marker file.
 pub const MARKER_FILE: &str = checkpoint_format::layout::WORKSPACE_MARKER;
 pub const REGISTRY_SCHEMA: i64 = 1;
+/// The schema a `restoring` record is written with. A binary that predates
+/// `ws restore` reads only schema 1, so it lists such a record as damaged and
+/// refuses to act on or rewrite it (it would otherwise drop the `restore`
+/// object and strand the restore, H141). Every other state is written as
+/// schema 1, readable by every binary.
+pub const RESTORING_SCHEMA: i64 = 2;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";
 pub const STATE_READY: &str = "ready";
@@ -175,8 +181,13 @@ pub struct RestoreInfo {
     pub target: String,
     /// The name the workspace will carry.
     pub name: String,
-    /// The checkpoint the files come from.
+    /// The checkpoint the files come from (the last of `checkpoints`).
     pub checkpoint: String,
+    /// Every checkpoint combined, oldest first (a split rescue: the later
+    /// one wins where both hold a path).
+    pub checkpoints: Vec<String>,
+    /// The reclaim this restore undid, kept on the ready record.
+    pub from_reclaim: Option<ReclaimInfo>,
     /// The nonce of the marker written into the restored tree; the record
     /// takes it when the restore finishes.
     pub marker_nonce: String,
@@ -280,6 +291,42 @@ pub struct ReclaimInfo {
     /// `ws restore` (`None` for a tree without git, and in records written
     /// before it existed).
     pub git: Option<GitRecord>,
+    /// Every checkpoint the rescue is made of, oldest first: one, unless a
+    /// delete under way had to save what changed (then the later ones hold
+    /// only what was left in the tree, and only all of them together are
+    /// the tree). Never shortened once a delete has begun. Empty in records
+    /// written before it existed (then `rescue_checkpoint` alone).
+    pub rescue_checkpoints: Vec<String>,
+    /// `device:inode[:birth ns]` of the tree's parent directory when the
+    /// reclaim began: a restore to the recorded path refuses a parent that is
+    /// now another directory (a symlink put in its place).
+    pub parent_identity: Option<String>,
+    /// The id of the live workspace the tree lay inside when it was
+    /// reclaimed (`ws adopt` allows nesting): a restore may put it back
+    /// inside that same workspace, at its own path, and nowhere else inside
+    /// one.
+    pub inside_workspace: Option<String>,
+}
+
+impl ReclaimInfo {
+    /// The checkpoints a restore must combine, oldest first.
+    pub fn rescue_parts(&self) -> Vec<String> {
+        if self.rescue_checkpoints.is_empty() {
+            self.rescue_checkpoint.iter().cloned().collect()
+        } else {
+            self.rescue_checkpoints.clone()
+        }
+    }
+
+    /// Add `note` to what the record says, keeping what it said before
+    /// (an earlier note can be the only account of a split rescue).
+    pub fn add_note(&mut self, note: &str) {
+        self.note = Some(match self.note.take() {
+            Some(old) if old.contains(note) => old,
+            Some(old) => format!("{old}; then: {note}"),
+            None => note.to_string(),
+        });
+    }
 }
 
 /// Reclaim began; the tree may still stand at the record's path.
@@ -310,10 +357,33 @@ fn opt(value: &Option<String>) -> JsonValue {
     value.as_deref().map_or(JsonValue::Null, JsonValue::from)
 }
 
+fn strings_json(items: &[String]) -> JsonValue {
+    JsonValue::Array(items.iter().map(|p| JsonValue::from(p.as_str())).collect())
+}
+
+fn strings_from(value: Option<&JsonValue>, what: &str) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .ok_or(format!("{what}: a list holds a non-string")),
+        Some(_) => Err(format!("{what}: not a list")),
+    }
+}
+
 impl Record {
     pub fn to_json(&self) -> JsonValue {
         let mut o = JsonObject::new();
-        o.set("schema", JsonValue::Int(REGISTRY_SCHEMA));
+        o.set(
+            "schema",
+            JsonValue::Int(if self.state == STATE_RESTORING {
+                RESTORING_SCHEMA
+            } else {
+                REGISTRY_SCHEMA
+            }),
+        );
         o.set("workspace_id", JsonValue::from(self.workspace_id.as_str()));
         o.set("name", JsonValue::from(self.name.as_str()));
         o.set("path", JsonValue::from(self.path.as_str()));
@@ -361,7 +431,7 @@ impl Record {
     pub fn from_json(value: &JsonValue) -> Result<Record, String> {
         let o = value.as_object().ok_or("not a JSON object")?;
         let schema = o.get("schema").and_then(JsonValue::as_int);
-        if schema != Some(REGISTRY_SCHEMA) {
+        if schema != Some(REGISTRY_SCHEMA) && schema != Some(RESTORING_SCHEMA) {
             return Err(format!("unsupported schema {schema:?}"));
         }
         let req = |key: &str| -> Result<String, String> {
@@ -435,16 +505,12 @@ impl RestoreInfo {
         o.set("target", JsonValue::from(self.target.as_str()));
         o.set("name", JsonValue::from(self.name.as_str()));
         o.set("checkpoint", JsonValue::from(self.checkpoint.as_str()));
+        o.set("checkpoints", strings_json(&self.checkpoints));
+        if let Some(reclaim) = &self.from_reclaim {
+            o.set("from_reclaim", reclaim.to_json());
+        }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
-        o.set(
-            "staging",
-            JsonValue::Array(
-                self.staging
-                    .iter()
-                    .map(|p| JsonValue::from(p.as_str()))
-                    .collect(),
-            ),
-        );
+        o.set("staging", strings_json(&self.staging));
         o.set("tree_identity", opt(&self.tree_identity));
         o.set("git_temp", opt(&self.git_temp));
         o.set("reclaim_op", opt(&self.reclaim_op));
@@ -466,21 +532,18 @@ impl RestoreInfo {
         let maybe = |key: &str| -> Option<String> {
             o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
         };
-        let staging = match o.get("staging") {
-            None | Some(JsonValue::Null) => Vec::new(),
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .map(|v| v.as_str().map(str::to_owned))
-                .collect::<Option<Vec<String>>>()
-                .ok_or("restore: `staging` holds a non-string")?,
-            Some(_) => return Err("restore: `staging` is not a list".to_string()),
-        };
+        let staging = strings_from(o.get("staging"), "restore: staging")?;
         Ok(RestoreInfo {
             op: req("op")?,
             phase: req("phase")?,
             target: req("target")?,
             name: req("name")?,
             checkpoint: req("checkpoint")?,
+            checkpoints: strings_from(o.get("checkpoints"), "restore: checkpoints")?,
+            from_reclaim: match o.get("from_reclaim") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(ReclaimInfo::from_json(value)?),
+            },
             marker_nonce: req("marker_nonce")?,
             staging,
             tree_identity: maybe("tree_identity"),
@@ -565,6 +628,15 @@ impl ReclaimInfo {
         if let Some(git) = &self.git {
             o.set("git", git.to_json());
         }
+        if !self.rescue_checkpoints.is_empty() {
+            o.set("rescue_checkpoints", strings_json(&self.rescue_checkpoints));
+        }
+        if self.parent_identity.is_some() {
+            o.set("parent_identity", opt(&self.parent_identity));
+        }
+        if self.inside_workspace.is_some() {
+            o.set("inside_workspace", opt(&self.inside_workspace));
+        }
         JsonValue::Object(o)
     }
 
@@ -616,6 +688,9 @@ impl ReclaimInfo {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(GitRecord::from_json(value)?),
             },
+            rescue_checkpoints: strings_from(o.get("rescue_checkpoints"), "reclaim")?,
+            parent_identity: maybe("parent_identity"),
+            inside_workspace: maybe("inside_workspace"),
         })
     }
 }

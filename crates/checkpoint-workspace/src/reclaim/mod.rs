@@ -54,7 +54,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 pub use engine::{
     execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
 };
-pub(crate) use engine::{identity_text, SPLIT_RESCUE_NOTE};
+pub(crate) use engine::{identity_text, manifest_totals, SPLIT_RESCUE_NOTE};
 pub(crate) use rescue::verify_objects;
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,

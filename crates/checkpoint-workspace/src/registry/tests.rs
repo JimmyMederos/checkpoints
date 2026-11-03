@@ -114,6 +114,9 @@ fn record_round_trips_through_json() {
             common_dir: Some("/r/.git".into()),
             remote: None,
         }),
+        rescue_checkpoints: vec!["c".repeat(64), "d".repeat(64)],
+        parent_identity: Some("1:2:3".into()),
+        inside_workspace: Some("ws-0aa0".into()),
     });
     assert_eq!(
         Record::from_json(&reclaiming.to_json()).unwrap(),
@@ -130,6 +133,8 @@ fn record_round_trips_through_json() {
         target: "/x/a".into(),
         name: "a".into(),
         checkpoint: "c".repeat(64),
+        checkpoints: vec!["c".repeat(64)],
+        from_reclaim: reclaiming.reclaim.clone(),
         marker_nonce: "m".repeat(32),
         staging: vec!["/x/.ckpt-restore-ws-00ff-0011".into()],
         tree_identity: Some("1:2:3".into()),

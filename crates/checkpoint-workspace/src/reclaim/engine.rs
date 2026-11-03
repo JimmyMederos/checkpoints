@@ -525,6 +525,9 @@ impl<'a> Run<'a> {
             // reclaim after a crash quarantines it and never deletes early.
             due_at: self.stale.as_ref().map(|stale| iso_after(stale.grace)),
             git: git_record_for(&plan.vcs, &canonical),
+            rescue_checkpoints: vec![tip.clone()],
+            parent_identity: Some(identity_text(trash.parent.identity())),
+            inside_workspace: self.outer_workspace(&canonical),
         };
         self.write_intent(info)?;
         crash_point("ws-reclaim:intent-recorded-tree-in-place");
@@ -908,6 +911,9 @@ impl<'a> Run<'a> {
         // an ordinary reclaim, which saves a change and deletes (H116).
         if !self.purging && (!resumed_deleting || note.is_some()) {
             let tip_now = tip.clone();
+            let totals = (!resumed_deleting && tip != recorded_tip)
+                .then(|| manifest_totals(&self.store, &tip))
+                .flatten();
             let (updated, ()) =
                 self.registry
                     .update("ws-reclaim", &self.record.workspace_id, |r| {
@@ -915,8 +921,26 @@ impl<'a> Run<'a> {
                             Some(info) if info.op == self.op && r.state == STATE_RECLAIMING => {
                                 info.phase = PHASE_DELETING.to_string();
                                 info.rescue_checkpoint = Some(tip_now.clone());
+                                if resumed_deleting {
+                                    // What was deleted before is only in the
+                                    // earlier checkpoints: kept, never dropped.
+                                    if info.rescue_checkpoints.is_empty() {
+                                        info.rescue_checkpoints = vec![recorded_tip.clone()];
+                                    }
+                                    if !info.rescue_checkpoints.contains(&tip_now) {
+                                        info.rescue_checkpoints.push(tip_now.clone());
+                                    }
+                                } else {
+                                    // Nothing deleted yet: this tip holds the
+                                    // whole tree, as the counts now say.
+                                    info.rescue_checkpoints = vec![tip_now.clone()];
+                                    if let Some((files, bytes)) = totals.as_ref() {
+                                        info.saved_files = *files;
+                                        info.saved_bytes = *bytes;
+                                    }
+                                }
                                 if let Some(note) = &note {
-                                    info.note = Some(note.clone());
+                                    info.add_note(note);
                                 }
                                 Ok(())
                             }
@@ -977,6 +1001,25 @@ impl<'a> Run<'a> {
             removed.bytes
         };
         self.finish(measured)
+    }
+
+    /// The live workspace `tree` lies inside, if any (`ws adopt` allows
+    /// nesting): recorded so a restore may put it back there and nowhere
+    /// else inside a workspace.
+    fn outer_workspace(&self, tree: &Path) -> Option<String> {
+        self.registry
+            .list()
+            .ok()?
+            .records
+            .into_iter()
+            .filter(|r| {
+                r.workspace_id != self.record.workspace_id
+                    && r.state != STATE_RECLAIMED
+                    && Path::new(&r.path) != tree
+                    && tree.starts_with(&r.path)
+            })
+            .max_by_key(|r| r.path.len())
+            .map(|r| r.workspace_id)
     }
 
     fn current(&self) -> Record {
@@ -1261,7 +1304,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                     }
                 }
                 Ok(())
@@ -1458,7 +1501,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                     }
                 }
                 Ok(())
@@ -1514,7 +1557,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                     }
                 }
                 Ok(())
@@ -1547,7 +1590,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                         r.state = STATE_DAMAGED.to_string();
                     }
                 }
@@ -1940,7 +1983,7 @@ impl<'a> Run<'a> {
                     .filter(|i| i.op == op && holdable && !i.delete_started)
                 {
                     info.phase = PHASE_HELD.to_string();
-                    info.note = Some(note.clone());
+                    info.add_note(&note);
                     r.state = STATE_HELD.to_string();
                 }
                 Ok(())
@@ -2413,6 +2456,21 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
         Ok(())
     })?;
     Ok(record)
+}
+
+/// Files and bytes the manifest of `checkpoint` holds (what `saved_files`
+/// and `saved_bytes` count).
+pub(crate) fn manifest_totals(store: &Path, checkpoint: &str) -> Option<(u64, u64)> {
+    let manifest = load_manifest(&StoreReader::new(store), checkpoint).ok()?;
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for entry in manifest.entries() {
+        files += 1;
+        if let ManifestEntry::File { size, .. } = entry {
+            bytes = bytes.saturating_add(size.unwrap_or(0));
+        }
+    }
+    Some((files, bytes))
 }
 
 /// How the note on a reclaim whose rescue is split over two checkpoints
