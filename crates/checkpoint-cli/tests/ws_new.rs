@@ -655,3 +655,96 @@ fn a_sha256_repository_takes_the_git_path() {
     assert_eq!(text(&doc, &["commit"]), commit);
     assert_eq!(w.git(&w.ws("w"), &["status", "--porcelain"]), "");
 }
+
+// ---------------------------------------------------------------- review 2
+
+/// Review 2, finding 3: a condition holding `=` (`onbranch:agent=*`) is
+/// still a condition.
+#[test]
+fn an_include_condition_with_an_equals_sign_takes_the_git_path() {
+    let w = World::new("onbranch-eq");
+    write(
+        &w.base.join("home"),
+        "crlf.inc",
+        "[core]\n\tautocrlf = true\n",
+    );
+    let inc = w.base.join("home/crlf.inc");
+    fs::write(
+        w.base.join("home/.gitconfig"),
+        format!(
+            "[includeIf \"onbranch:agent=*\"]\n\tpath = {}\n",
+            inc.display()
+        ),
+    )
+    .unwrap();
+    let doc = w.new_ws(&["w1", "--branch", "agent=1"]);
+    assert_eq!(method(&doc), "git", "{doc:?}");
+    let ws = w.ws("w1");
+    assert_eq!(
+        fs::read(ws.join("README.md")).unwrap(),
+        git_branch_checkout(&w, "agent=2", "README.md")
+    );
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}
+
+/// Review 2, finding 4: from a linked-worktree project with per-worktree
+/// configuration, the new worktree gets what `git worktree add` run in the
+/// project gives it (git copies the current worktree's config.worktree),
+/// not the main worktree's.
+#[test]
+fn a_linked_worktree_project_passes_on_its_own_worktree_config() {
+    let w = World::new("wtconfig");
+    let main = w.proj();
+    w.git(&main, &["config", "extensions.worktreeConfig", "true"]);
+    w.git(&main, &["config", "--worktree", "user.name", "main-only"]);
+    let linked = w.base.join("linked");
+    w.git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lin",
+            linked.to_str().unwrap(),
+        ],
+    );
+    w.git(
+        &linked,
+        &["config", "--worktree", "user.name", "linked-only"],
+    );
+    let out = w.ckpt_in(
+        &linked,
+        &[
+            "init",
+            "--project",
+            "lin",
+            "--root",
+            linked.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let exclude = main.join(".git/info/exclude");
+    let mut excluded = fs::read_to_string(&exclude).unwrap();
+    excluded.push_str("/.checkpoints/\n/.ckptignore\n");
+    fs::write(&exclude, excluded).unwrap();
+    let out = w.ckpt_in(&linked, &["ws", "new", "agent", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&out.json(), &["method"]), "fast");
+    let ws = w.base.join("linked.ws/agent");
+    let ours = w.git(&ws, &["config", "--worktree", "--get", "user.name"]);
+    let reference = w.base.join("ref-linked");
+    w.git(
+        &linked,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            reference.to_str().unwrap(),
+        ],
+    );
+    let theirs = w.git(&reference, &["config", "--worktree", "--get", "user.name"]);
+    assert_eq!(ours, theirs);
+    assert_eq!(ours.trim(), "linked-only");
+}

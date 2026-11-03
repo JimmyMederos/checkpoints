@@ -80,7 +80,8 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 use crate::git::{run as git_run, run_writing};
 use crate::registry::{
     now_iso, read_marker_at, validate_name, CreateInfo, Record, Registry, BACKEND_CREATED,
-    CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY, STATE_RECLAIMED,
+    CREATE_DONE, CREATE_INTENT, CREATE_TAKING_BACK, MARKER_FILE, STATE_CREATING, STATE_READY,
+    STATE_RECLAIMED,
 };
 use crate::restore::git::{Attach, GitOutcome, Scratch};
 use import::{GitTree, TreeVerdict};
@@ -944,8 +945,8 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
 }
 
 /// Why a `git checkout` of `tree` could write something other than the raw
-/// blobs, or `None`. The configuration comes from `git var -l` (see
-/// [`attrs::parse_git_var`]); the attributes from git itself ([`AttrCheck`]:
+/// blobs, or `None`. The configuration comes from `git config -l -z` (see
+/// [`attrs::parse_git_config`]); the attributes from git itself ([`AttrCheck`]:
 /// `git check-attr --cached` over every path of the tree, through a private
 /// index of exactly that tree), so every source git reads (each
 /// `.gitattributes` of the tree, `info/attributes`, the global and system
@@ -959,8 +960,8 @@ fn checkout_transforms(
     if std::env::var_os("GIT_ATTR_SOURCE").is_some() {
         return Some("GIT_ATTR_SOURCE is set".to_string());
     }
-    let config = match git_run(project, &["var", "-l"]) {
-        Ok(out) => attrs::parse_git_var(&String::from_utf8_lossy(&out), common_dir),
+    let config = match git_run(project, &["config", "-l", "-z", "--includes"]) {
+        Ok(out) => attrs::parse_git_config(&String::from_utf8_lossy(&out), common_dir),
         Err(err) => {
             return Some(format!(
                 "git's configuration could not be read ({})",
@@ -1187,9 +1188,75 @@ impl Run<'_> {
                 && m.marker_nonce == self.create().marker_nonce)
     }
 
+    /// Record `phase` in this operation's `create` object (durably, under the
+    /// store lock); refuses when the record is no longer this operation's.
+    fn set_phase(&mut self, phase: &str) -> Result<(), CheckpointError> {
+        let op = self.create().op.clone();
+        let (record, ()) = self
+            .registry
+            .update("ws-new", &self.record.workspace_id, |r| {
+                if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
+                    return Err(fail("ws/busy", "the ws new record changed under this run"));
+                }
+                if let Some(c) = r.create.as_mut() {
+                    c.phase = phase.to_string();
+                }
+                Ok(())
+            })?;
+        self.record = record;
+        Ok(())
+    }
+
+    /// A take-back that stopped part way (a crash, a failed put-back) left
+    /// the placed tree in the staging container: it goes back to the target,
+    /// whatever is in it, and the phase back to `intent`. Nothing is deleted.
+    /// When the target is taken meanwhile, both are kept and the run refuses.
+    fn recover_take_back(&mut self) -> Result<Option<String>, CheckpointError> {
+        if self.create().phase != CREATE_TAKING_BACK {
+            return Ok(None);
+        }
+        let parent = PlatformRootedDir::open(&self.parent_path())?;
+        let target = self.target_name();
+        let aside = self.staging_name().map(|s| format!("{s}/tree"));
+        let mut note = None;
+        if let Some(aside) = aside.filter(|a| parent.metadata(a).ok().flatten().is_some()) {
+            if parent.metadata(&target)?.is_some() {
+                return Err(fail(
+                    "ws/new-take-back-stranded",
+                    format!(
+                        "an interrupted take-back left the workspace's tree in {} and something \
+                         else is now at {}; nothing was touched. Move one of them away, then run \
+                         the command again",
+                        self.parent_path().join(&aside).display(),
+                        self.plan.target.display()
+                    ),
+                ));
+            }
+            parent.rename_noreplace(&aside, &target)?;
+            if let Some(sname) = self.staging_name() {
+                let _ = parent.remove_empty_dir(&sname);
+            }
+            note = Some(format!(
+                "an interrupted take-back had moved the tree aside; it is back at {}",
+                self.plan.target.display()
+            ));
+        }
+        self.set_phase(CREATE_INTENT)?;
+        Ok(note)
+    }
+
     /// Remove this operation's staging container, through handles, when it
-    /// is there. `Ok(false)`: nothing was there.
+    /// is there. `Ok(false)`: nothing was there. Only ever a tree that was
+    /// never placed: while a take-back is recorded the container's `tree` is
+    /// the placed one, and this refuses (see [`Self::recover_take_back`]).
     fn remove_staging(&self) -> Result<bool, CheckpointError> {
+        if self.create().phase == CREATE_TAKING_BACK {
+            return Err(fail(
+                "ws/new-take-back-stranded",
+                "the staging directory holds a placed tree a take-back moved aside; it is not \
+                 removed",
+            ));
+        }
         let Some(name) = self.staging_name() else {
             return Ok(false);
         };
@@ -1208,16 +1275,19 @@ impl Run<'_> {
     }
 }
 
-/// Whether the tree under `tree` holds exactly `manifest`'s files and links,
-/// byte for byte (modes are not compared: they can be made again), and
-/// nothing else but the workspace marker and empty directories. Every file
-/// is hashed.
-fn tree_is_exactly(
+/// The accounting a take-back may delete by, when the tree under `tree`
+/// holds exactly `manifest`'s files and links, byte for byte (modes are not
+/// compared: they can be made again), and nothing else but the workspace
+/// marker and empty directories; `None` otherwise. Every file is hashed; the
+/// witnesses (each file's stat and digest, each link's target) are what the
+/// delete compares every entry with again, on its handle, just before it
+/// unlinks it.
+fn exact_import(
     tree_path: &Path,
     tree: &PlatformRootedDir,
     store: &Path,
     manifest: &TreeManifest,
-) -> Result<bool, CheckpointError> {
+) -> Result<Option<crate::reclaim::delete::Known>, CheckpointError> {
     let root = lexical_resolve(tree_path);
     let policy = crate::classify::Policy {
         ignore: checkpoint_capture::IgnoreSet::explicit(None, Vec::new()),
@@ -1226,10 +1296,12 @@ fn tree_is_exactly(
     let walked = crate::observe::observe_files(tree, &policy)?;
     if !walked.cannot_tell.is_empty()
         || !walked.mounts.is_empty()
+        || !walked.ignored_roots.is_empty()
         || walked.protected.iter().any(|p| p != MARKER_FILE)
     {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut hashes = std::collections::HashMap::new();
     let modeless = TreeManifest::new(
         None,
         Vec::new(),
@@ -1240,12 +1312,17 @@ fn tree_is_exactly(
             .map(|e| match e {
                 ManifestEntry::File {
                     path, hash, size, ..
-                } => ManifestEntry::File {
-                    path: path.clone(),
-                    hash: hash.clone(),
-                    size: *size,
-                    mode: None,
-                },
+                } => {
+                    if let Some(hash) = hash {
+                        hashes.insert(path.clone(), hash.clone());
+                    }
+                    ManifestEntry::File {
+                        path: path.clone(),
+                        hash: hash.clone(),
+                        size: *size,
+                        mode: None,
+                    }
+                }
                 other => other.clone(),
             })
             .collect(),
@@ -1265,43 +1342,96 @@ fn tree_is_exactly(
         .collect()
     };
     let comparison = crate::saved::compare(&walked.entries, &modeless, &policy, &mut hasher);
-    Ok(comparison.changes.is_empty() && comparison.unreadable.is_empty())
+    if !comparison.changes.is_empty() || !comparison.unreadable.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::reclaim::delete::Known::from_walk(
+        &walked, &hashes,
+    )))
 }
 
-/// Take a placed tree that git never got to (no `.git` in it) back out:
-/// renamed into this run's private container first, compared there with the
-/// import, and deleted only when it is exactly the import (nothing in it is
-/// anyone's work: rescue-before-destroy holds with nothing to rescue).
-/// Anything else is put back where it was and kept. `Ok(true)`: removed.
-fn take_back_unattached(run: &Run<'_>, manifest: &TreeManifest) -> Result<bool, CheckpointError> {
+/// What a take-back did.
+enum TakeBack {
+    /// The tree was exactly the import and is gone.
+    Removed,
+    /// The tree is at the target, kept; why.
+    Kept(String),
+}
+
+/// Take a placed tree that git never got to back out (HAZARDS H148): no
+/// `.git` in it and none in the git scratch. The phase `taking-back` is
+/// recorded first; the tree is renamed into this run's private container,
+/// compared there with the import (every file hashed), and deleted only
+/// through the witnesses of that comparison (`remove_known`: every entry is
+/// looked at again on its handle just before it is unlinked, and anything
+/// the comparison did not see, written meanwhile by a process with a handle
+/// inside, stops the delete). A tree that is not exactly the import, or a
+/// delete that met something new, is put back at the target with whatever
+/// remains, and kept. A crash anywhere in between leaves the phase recorded,
+/// and the next run puts the tree back before anything else
+/// ([`Run::recover_take_back`]).
+fn take_back_unattached(
+    run: &mut Run<'_>,
+    manifest: &TreeManifest,
+) -> Result<TakeBack, CheckpointError> {
     let parent_path = run.parent_path();
     let parent = PlatformRootedDir::open(&parent_path)?;
     let target = run.target_name();
-    if parent.metadata(&format!("{target}/.git"))?.is_some() || !run.placed() {
-        return Ok(false);
+    if !run.placed() {
+        return Ok(TakeBack::Kept(
+            "it is not the tree this run placed".to_string(),
+        ));
+    }
+    if parent.metadata(&format!("{target}/.git"))?.is_some() {
+        return Ok(TakeBack::Kept("git has registered it".to_string()));
+    }
+    let scratch_git = format!("{}/{target}/.git", run.git_temp_name());
+    if parent.metadata(&scratch_git)?.is_some() {
+        return Ok(TakeBack::Kept(format!(
+            "git registered a worktree for it in {} (its .git was not moved in yet)",
+            parent_path.join(run.git_temp_name()).display()
+        )));
     }
     let Some(sname) = run.staging_name() else {
-        return Ok(false);
+        return Ok(TakeBack::Kept(
+            "the record names no staging directory".to_string(),
+        ));
     };
+    run.set_phase(CREATE_TAKING_BACK)?;
     let _ = parent.remove_empty_dir(&sname);
     let container = parent.create_child_root_exclusive(&sname)?;
     parent.chmod_dir(&sname, 0o700)?;
     drop(container);
     parent.rename_noreplace(&target, &format!("{sname}/tree"))?;
+    crash_point("ws-new:taking-back-aside");
     let aside = parent_path.join(&sname).join("tree");
     let held = PlatformRootedDir::open(&aside)?;
-    let exact = tree_is_exactly(&aside, &held, &run.plan.request.store, manifest).unwrap_or(false);
-    if !exact {
+    let put_back = |run: &mut Run<'_>, held: PlatformRootedDir| -> Result<(), CheckpointError> {
         drop(held);
         parent.rename_noreplace(&format!("{sname}/tree"), &target)?;
         let _ = parent.remove_empty_dir(&sname);
-        return Ok(false);
+        run.set_phase(CREATE_INTENT)
+    };
+    let known = exact_import(&aside, &held, &run.plan.request.store, manifest).unwrap_or(None);
+    let Some(known) = known else {
+        put_back(run, held)?;
+        return Ok(TakeBack::Kept(
+            "it is no longer exactly what was written".to_string(),
+        ));
+    };
+    checkpoint_store::seam::pause_point("ws-new:taking-back-compared");
+    if let Err(err) = crate::reclaim::delete::remove_known(&held, &known, &mut |_| {}) {
+        put_back(run, held)?;
+        return Ok(TakeBack::Kept(format!(
+            "something was written into it while it was being taken back ({}); what remains, \
+             that included, is back at the target",
+            err.message
+        )));
     }
-    crate::reclaim::delete::remove_contents(&held, &mut |_| {})?;
     drop(held);
     parent.remove_empty_dir(&format!("{sname}/tree"))?;
     parent.remove_empty_dir(&sname)?;
-    Ok(true)
+    Ok(TakeBack::Removed)
 }
 
 /// What git said, out of an attach outcome's detail.
@@ -1532,29 +1662,40 @@ fn new_record(plan: &NewPlan, checkpoint: Option<&str>) -> Result<Record, Checkp
 /// `--abandon`: undo an interrupted `ws new` that placed nothing.
 fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointError> {
     let record = plan.resume.clone().expect("abandon plans carry the record");
-    let run = Run {
+    let mut run = Run {
         registry,
         timings: Vec::new(),
         notes: Vec::new(),
         plan,
         record,
     };
+    // A take-back an earlier run left half done is undone first: the tree
+    // goes back to the target, and is judged again below.
+    let mut notes = Vec::new();
+    if let Some(note) = run.recover_take_back()? {
+        notes.push(note);
+    }
     let create = run.create().clone();
     let mut taken_back = false;
+    let mut kept_because = None;
     if run.placed() && create.method == "fast" {
-        if let Some(manifest) = recorded_manifest(&run) {
-            taken_back = take_back_unattached(&run, &manifest)?;
+        match recorded_manifest(&run) {
+            Some(manifest) => match take_back_unattached(&mut run, &manifest)? {
+                TakeBack::Removed => taken_back = true,
+                TakeBack::Kept(why) => kept_because = Some(why),
+            },
+            None => kept_because = Some("the checkpoint it came from cannot be read".to_string()),
         }
     }
     if !taken_back && run.placed() {
         return Err(fail(
             "ws/new-abandon-placed",
             format!(
-                "the workspace tree is in place at {} and is either registered with git or no \
-                 longer exactly what was written, so it is kept and nothing was removed. Finish \
-                 it with `ckpt ws new {} --continue`, then `ckpt ws reclaim {} --yes` if it is \
-                 not wanted",
+                "the workspace tree is in place at {} and is kept ({}); nothing of it was \
+                 removed. Finish it with `ckpt ws new {} --continue`, then `ckpt ws reclaim {} \
+                 --yes` if it is not wanted",
                 run.plan.target.display(),
+                kept_because.unwrap_or_else(|| "git has it".to_string()),
                 run.record.name,
                 run.record.name
             ),
@@ -1572,9 +1713,9 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
             ),
         ));
     }
-    let removed = run.remove_staging()?;
+    // A tree just taken back already took its container with it.
+    let removed = !taken_back && run.remove_staging()?;
     registry.discard_create(&run.record.workspace_id, &create.op)?;
-    let mut notes = Vec::new();
     if removed {
         notes.push("removed the staging directory the interrupted run left".to_string());
     }
@@ -1710,6 +1851,11 @@ fn fast(
     let mut bytes = 0;
     let mut synced = false;
     let mut prepared: Option<Arc<Vec<u8>>> = None;
+    if resumed {
+        if let Some(note) = run.recover_take_back()? {
+            run.notes.push(note);
+        }
+    }
     let placed_before = resumed && run.placed();
     let written_manifest: Option<TreeManifest>;
     let checkpoint;
@@ -1933,6 +2079,7 @@ fn fast(
         new_branch,
         prepared_index: prepared.clone(),
         durable,
+        cwd: Some(run.plan.request.project_root.clone()),
     };
     let scratch = Scratch {
         name: run.git_temp_name(),
@@ -1944,27 +2091,35 @@ fn fast(
         // Git refused before the tree had its `.git` (a branch created
         // meanwhile, say): the tree is exactly the import and nobody's work,
         // so it is taken back out and the run leaves nothing behind.
+        let mut kept = None;
         if let Some(manifest) = written_manifest.as_ref() {
-            if take_back_unattached(run, manifest).unwrap_or(false) {
-                let op = run.create().op.clone();
-                let _ = run.registry.discard_create(&run.record.workspace_id, &op);
-                return Err(refusal(
-                    "ws/new-git-failed",
-                    format!(
-                        "git refused to register the new worktree ({}). The tree was taken back \
-                         out and nothing of this run is left",
-                        git_said(&git.detail)
-                    ),
-                    JsonObject::new(),
-                ));
+            match take_back_unattached(run, manifest) {
+                Ok(TakeBack::Removed) => {
+                    let op = run.create().op.clone();
+                    let _ = run.registry.discard_create(&run.record.workspace_id, &op);
+                    return Err(refusal(
+                        "ws/new-git-failed",
+                        format!(
+                            "git refused to register the new worktree ({}). The tree was taken \
+                             back out and nothing of this run is left",
+                            git_said(&git.detail)
+                        ),
+                        JsonObject::new(),
+                    ));
+                }
+                Ok(TakeBack::Kept(why)) => kept = Some(why),
+                Err(err) => kept = Some(format!("taking it back failed: {}", err.message)),
             }
         }
+        let kept = kept
+            .map(|why| format!(" The tree is kept ({why})."))
+            .unwrap_or_default();
         return Err(refusal(
             "ws/new-git-failed",
             format!(
                 "the files are in place at {}, but registering them with git did not finish: \
-                 {}. The workspace is recorded as `creating`; fix what git reported, then \
-                 `ckpt ws new {} --continue`",
+                 {}.{kept} The workspace is recorded as `creating`; fix what git reported, then \
+                 `ckpt ws new {} --continue`, or `--abandon`",
                 run.plan.target.display(),
                 git.detail,
                 run.record.name

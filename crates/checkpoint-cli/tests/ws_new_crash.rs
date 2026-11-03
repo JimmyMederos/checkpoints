@@ -14,6 +14,8 @@
 #[path = "cli/ws_new_support.rs"]
 mod support;
 
+#[allow(unused_imports)]
+use std::os::unix::fs::PermissionsExt as _;
 use support::{snapshot, text, write, World};
 
 fn creating(w: &World) -> Vec<checkpoint_format::JsonValue> {
@@ -91,6 +93,48 @@ fn every_ws_new_seam_is_killed_and_recovered() {
         finish_and_check(&w, seam);
         executed.push(seam);
     }
+    // The take-back's own window (review 2, finding 1): a tree with the
+    // owner's work in it, moved aside by an --abandon that was killed there.
+    let seam = "ws-new:taking-back-aside";
+    let w = World::new("crash-taking-back");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    write(&w.ws("agent"), "NOTES.md", "precious work\n");
+    let out = w.ckpt_crash(seam, &["ws", "new", "agent", "--abandon"]);
+    assert!(
+        out.stdout.contains(&format!("CRASH-POINT {seam}")),
+        "{}",
+        out.stdout
+    );
+    assert!(!w.ws("agent").exists(), "the tree was moved aside");
+    // Whatever runs next puts it back first and deletes none of it.
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-abandon-placed");
+    assert_eq!(
+        std::fs::read_to_string(w.ws("agent").join("NOTES.md")).unwrap(),
+        "precious work\n"
+    );
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        std::fs::read_to_string(w.ws("agent").join("NOTES.md")).unwrap(),
+        "precious work\n"
+    );
+    assert_eq!(
+        w.git(&w.ws("agent"), &["status", "--porcelain"]),
+        "?? NOTES.md\n"
+    );
+    // Killed there with nothing changed, then --continue: back and finished.
+    let w = World::new("crash-taking-back-2");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    let out = w.ckpt_crash(seam, &["ws", "new", "agent", "--abandon"]);
+    assert!(
+        out.stdout.contains(&format!("CRASH-POINT {seam}")),
+        "{}",
+        out.stdout
+    );
+    finish_and_check(&w, seam);
+    executed.push(seam);
     executed.sort_unstable();
     let mut declared: Vec<&str> = checkpoint_store::seam::WS_NEW_CRASH_POINTS.to_vec();
     declared.sort_unstable();
@@ -212,4 +256,89 @@ fn the_git_path_recovers_too() {
         assert_eq!(creating(&w).len(), 1, "{seam}");
         finish_and_check(&w, seam);
     }
+}
+
+/// Review 2, finding 2: a file written into the tree after the take-back
+/// compared it (a process with its working directory inside) is never
+/// deleted: the delete looks at every entry again and stops, and what
+/// remains goes back to the target.
+#[test]
+fn a_file_written_during_the_take_back_survives() {
+    let w = World::new("take-back-race");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    let paused = support::Paused::start(
+        &w,
+        "ws-new:taking-back-compared",
+        &["ws", "new", "agent", "--abandon"],
+    );
+    let root = w.base.join("proj.ws");
+    let container = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".ckpt-wsnew-")
+        })
+        .expect("the tree is in its container");
+    write(&container.join("tree"), "notes.txt", "agent work\n");
+    let out = paused.release();
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-abandon-placed");
+    assert_eq!(
+        std::fs::read_to_string(w.ws("agent").join("notes.txt")).unwrap(),
+        "agent work\n"
+    );
+    assert_eq!(creating(&w).len(), 1, "the record stays");
+}
+
+/// Review 2, finding 5: git registered the worktree (its `.git` is in the
+/// scratch) but did not answer in time: the tree is not taken back and the
+/// record is kept, so the branch and registration are not stranded; with
+/// git answering again, `--continue` finishes.
+#[test]
+fn a_registration_left_in_the_scratch_keeps_the_record() {
+    let w = World::new("slow-git");
+    let bin = w.base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" worktree add \"*) {real} \"$@\"; s=$?; sleep 4; exit $s ;; \
+             *) exec {real} \"$@\" ;; esac\n",
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = w.ckpt_env(
+        &[("PATH", path), ("CKPT_GIT_TIMEOUT_SECS", "1".to_string())],
+        &["ws", "new", "agent", "--no-sync"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        !out.stdout.contains("nothing of this run is left")
+            && !out.stderr.contains("nothing of this run is left"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(creating(&w).len(), 1, "the record names what is left");
+    assert!(w.ws("agent").join(".checkpoint-workspace").is_file());
+    finish_and_check(&w, "after git answered again");
 }

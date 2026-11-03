@@ -899,7 +899,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   700) with git's file modes under your umask, the empty directory git makes
   for each submodule (gitlink), and the workspace marker; placed with one
   no-replace rename; then registered with git (`git worktree add
-  --no-checkout` into a scratch beside it, its `.git` moved in, `git worktree
+  --no-checkout`, run in the project so the new worktree gets the project's
+  per-worktree configuration as git would give it, into a scratch beside it, its `.git` moved in, `git worktree
   repair`) with an index `ws new` writes itself from the blob ids and the
   `lstat` of every file it just wrote. `git status` right after is clean and
   reads no file. No filter or hook of the repository runs. Every file carries
@@ -946,9 +947,13 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   only after the rename). After it, the whole tree is at the target with its
   marker: `--continue` finishes git (its index then comes from `git
   read-tree`) and the record; `--abandon` takes the tree back out while git
-  has not got to it and it is still exactly what was written (compared file
-  by file first), and otherwise refuses (`ws/new-abandon-placed`) and keeps
-  it. A failure, not a crash, before the rename removes
+  has not got to it and it is still exactly what was written (moved into the
+  private staging directory, compared file by file, and each file looked at
+  again just before it is removed; anything written into it meanwhile is
+  kept and put back with the rest), and otherwise refuses
+  (`ws/new-abandon-placed`, saying why) and keeps it. A take-back that was
+  interrupted is put back at the target by whatever runs next, before
+  anything else. A failure, not a crash, before the rename removes
   its staging and its record. A staging directory no record names (a crash in
   the moment before the record was durable) is named by the next `ws new`
   there with its `rm -rf` (HAZARDS.md H148).

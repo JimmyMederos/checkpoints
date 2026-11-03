@@ -75,6 +75,13 @@ pub struct Attach {
     pub prepared_index: Option<std::sync::Arc<Vec<u8>>>,
     /// Sync the prepared index before it is renamed into place.
     pub durable: bool,
+    /// Where `git worktree add` runs (default: the common directory). git
+    /// copies the CURRENT worktree's `config.worktree` (and sparse settings)
+    /// into the new one, so `ws new` runs it from the project, whose
+    /// configuration its plan judged (review 2, finding 4). `ws restore`
+    /// keeps the common directory: the main worktree's, as `git -C <repo>
+    /// worktree add` gives.
+    pub cwd: Option<PathBuf>,
 }
 
 impl GitPlan {
@@ -278,6 +285,7 @@ pub fn resume_plan(git: Option<&GitRecord>) -> Option<GitPlan> {
         new_branch: false,
         prepared_index: None,
         durable: true,
+        cwd: None,
     }))
 }
 
@@ -348,6 +356,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
             new_branch: false,
             prepared_index: None,
             durable: true,
+            cwd: None,
         });
     };
     let full = format!("refs/heads/{branch}");
@@ -394,6 +403,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
         new_branch: false,
         prepared_index: None,
         durable: true,
+        cwd: None,
     })
 }
 
@@ -596,7 +606,8 @@ pub(crate) fn attach(
         };
         args.push(&registered);
         args.push(what);
-        if let Err(err) = run_writing(&attach.common_dir, &args) {
+        let cwd = attach.cwd.as_deref().unwrap_or(&attach.common_dir);
+        if let Err(err) = run_writing(cwd, &args) {
             let _ = parent.remove_empty_dir(&scratch.registered_rel());
             let _ = parent.remove_empty_dir(&scratch.name);
             return GitOutcome {

@@ -174,7 +174,7 @@ impl World {
         }
     }
 
-    fn ckpt_command(&self, args: &[&str]) -> Command {
+    pub fn ckpt_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         command.current_dir(self.proj()).args(args);
         self.env(&mut command);
@@ -187,6 +187,18 @@ impl World {
         for (k, v) in env {
             command.env(k, v);
         }
+        let output = command.output().expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// [`Self::ckpt`] run in `dir` instead of the project.
+    pub fn ckpt_in(&self, dir: &Path, args: &[&str]) -> Out {
+        let mut command = self.ckpt_command(args);
+        command.current_dir(dir);
         let output = command.output().expect("spawn ckpt");
         Out {
             code: output.status.code().unwrap_or(-1),
@@ -348,4 +360,70 @@ pub fn snapshot(dir: &Path) -> Vec<(String, Entry)> {
     let mut out = Vec::new();
     walk(dir, dir, &mut out);
     out
+}
+
+/// A `ckpt` held at a pause seam until released.
+pub struct Paused {
+    child: Option<std::process::Child>,
+    release: PathBuf,
+}
+
+impl Paused {
+    pub fn start(w: &World, point: &str, args: &[&str]) -> Paused {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let signal = w.base.join(format!("pause-{n}.signal"));
+        let release = w.base.join(format!("pause-{n}.release"));
+        let child = w
+            .ckpt_command(args)
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env("CHECKPOINT_PAUSE_AT", point)
+            .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+            .env("CHECKPOINT_PAUSE_RELEASE", &release)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ckpt");
+        let mut paused = Paused {
+            child: Some(child),
+            release,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !signal.exists() {
+            if let Some(status) = paused.child.as_mut().unwrap().try_wait().unwrap() {
+                let out = paused.child.take().unwrap().wait_with_output().unwrap();
+                panic!(
+                    "ckpt exited ({status}) before the pause seam {point} engaged:\n{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pause seam never engaged"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        paused
+    }
+
+    pub fn release(mut self) -> Out {
+        fs::write(&self.release, b"go\n").unwrap();
+        let output = self.child.take().unwrap().wait_with_output().unwrap();
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = fs::write(&self.release, b"go\n");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }

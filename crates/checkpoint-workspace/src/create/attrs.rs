@@ -6,8 +6,8 @@
 //! LF-to-CRLF conversion, symlinks written as links, no sparse checkout, no
 //! submodule recursion. The attributes themselves are asked of git (`git
 //! check-attr`, see `create::AttrCheck`); this module judges git's answers
-//! ([`checked_reason`]) and the configuration as `git var -l` reports it
-//! ([`parse_git_var`]). A false alarm costs time, a miss would cost bytes.
+//! ([`checked_reason`]) and the configuration as `git config -l -z` reports it
+//! ([`parse_git_config`]). A false alarm costs time, a miss would cost bytes.
 //!
 //! What counts as harmless, so the common pinning rules (`* text=auto`,
 //! `*.md text eol=lf`, `*.png binary`) keep the fast path on a platform whose
@@ -25,7 +25,7 @@
 /// Why the fast path is off, in words for the output.
 pub type Reason = String;
 
-/// The configuration facts that matter, read from `git var -l`.
+/// The configuration facts that matter, read from `git config -l -z`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckoutConfig {
     /// `core.autocrlf` is true somewhere (or holds a value not understood).
@@ -48,26 +48,35 @@ fn truthy(value: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Parse `git var -l` output. Each line is `name=value` (or a bare `name`);
-/// a value with a newline in it can make a later line look like another key,
-/// which can only add reasons or attribute files here, never remove one.
+/// Parse `git config -l -z` output: entries end in NUL, each `name` LF
+/// `value` (or a bare `name`, a boolean true). Unambiguous: a name holds no
+/// LF and a value is read whole, `=` included (review 2, finding 3: the
+/// line form `name=value` of `git var -l` cut `includeIf.onbranch:a=*.path`
+/// at its first `=`).
 ///
-/// `git var -l` reports the configuration as the PROJECT sees it. The new
+/// The configuration is the one the PROJECT sees. The new
 /// worktree has another git directory and another branch, so a conditional
 /// include that could apply to one and not the other (`onbranch:`, a
 /// `gitdir:` pattern that is not a plain directory prefix outside the common
 /// directory, any condition this does not know) is a reason; so is
 /// `attr.tree` (attributes read from another tree).
-pub fn parse_git_var(text: &str, common_dir: &std::path::Path) -> CheckoutConfig {
+pub fn parse_git_config(text: &str, common_dir: &std::path::Path) -> CheckoutConfig {
     let mut config = CheckoutConfig::default();
-    for line in text.lines() {
-        let (key, value) = match line.split_once('=') {
+    for entry in text.split('\0').filter(|e| !e.is_empty()) {
+        let (key, value) = match entry.split_once('\n') {
             Some((k, v)) => (k, Some(v)),
-            None => (line, None),
+            None => (entry, None),
         };
         let lower = key.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("includeif.") {
-            if let Some(condition) = rest.strip_suffix(".path") {
+            let Some(condition) = rest.strip_suffix(".path") else {
+                config.other = Some(format!(
+                    "the configuration has a conditional include key this check does not \
+                     read ({key})"
+                ));
+                continue;
+            };
+            {
                 // The condition keeps its case in the original key.
                 let original = &key["includeif.".len()..key.len() - ".path".len()];
                 if !include_is_worktree_neutral(original, condition, common_dir) {
@@ -222,8 +231,28 @@ pub fn checked_reason(attr: &str, value: &str, eol_crlf: bool) -> Option<Reason>
 mod tests {
     use super::*;
 
+    /// Lines `name=value` as `git config -l -z` would print them.
     fn parse_git_var_t(text: &str) -> CheckoutConfig {
-        parse_git_var(text, std::path::Path::new("/nonexistent/repo/.git"))
+        let z: String = text
+            .lines()
+            .map(|l| match l.split_once('=') {
+                Some((k, v)) => format!("{k}\n{v}\0"),
+                None => format!("{l}\0"),
+            })
+            .collect();
+        parse_git_config(&z, std::path::Path::new("/nonexistent/repo/.git"))
+    }
+
+    #[test]
+    fn a_condition_with_an_equals_sign_is_still_a_condition() {
+        let z = "includeif.onbranch:agent=*.path\n/inc\0";
+        let c = parse_git_config(z, std::path::Path::new("/nonexistent/repo/.git"));
+        assert!(c.other.is_some());
+        let c = parse_git_config(
+            "includeif.gitdir:/x/.where\n/inc\0",
+            std::path::Path::new("/r"),
+        );
+        assert!(c.other.is_some(), "an include key that is not .path");
     }
 
     #[test]

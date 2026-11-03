@@ -119,6 +119,10 @@ pub const STATE_CREATING: &str = "creating";
 pub const BACKEND_CREATED: &str = "created";
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
+/// `create.phase` while a take-back has (or may have) moved the placed tree
+/// into the staging container: written BEFORE the move, so the container's
+/// `tree` is then a placed tree to put back, never staging to delete.
+pub const CREATE_TAKING_BACK: &str = "taking-back";
 /// `create.phase` once the record is ready.
 pub const CREATE_DONE: &str = "done";
 
@@ -1378,15 +1382,13 @@ impl Registry {
         .to_bytes(&store_real)
     }
 
-    /// The lock one `ws restore` of `workspace_id` holds for its whole run
-    /// (`workspaces/.restore-<id>.lock`, an advisory file lock the kernel
-    /// releases when the process dies): a second restore of the same
-    /// workspace refuses `ws/restore-busy` instead of racing it, and a
-    /// `restoring` record whose lock is free is one a crashed run left.
     /// The lock one `ws new` of a workspace holds from its intent (or, for
     /// `--continue` / `--abandon`, from before it looks again) until it ends,
     /// so a second run of the same name never removes or rebuilds what the
-    /// first is making. `ws/new-busy` when another run holds it.
+    /// first is making. `ws/new-busy` when another run holds it. The file
+    /// (`workspaces/.new-<id>.lock`, empty) is left in place when the run
+    /// ends, as `ws restore`'s is: removing a lock file another process may
+    /// have open would let two runs hold "the" lock at once.
     pub fn create_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
         let dir = self.store.join(REGISTRY_DIR);
         let busy = |why: String| {
@@ -1416,6 +1418,11 @@ impl Registry {
         }
     }
 
+    /// The lock one `ws restore` of `workspace_id` holds for its whole run
+    /// (`workspaces/.restore-<id>.lock`, an advisory file lock the kernel
+    /// releases when the process dies): a second restore of the same
+    /// workspace refuses `ws/restore-busy` instead of racing it, and a
+    /// `restoring` record whose lock is free is one a crashed run left.
     pub fn restore_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
         let dir = self.store.join(REGISTRY_DIR);
         let busy = |why: String| {
