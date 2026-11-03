@@ -46,6 +46,7 @@ mod head_verbs;
 mod heads_view;
 pub mod help;
 mod log_view;
+mod materialize_verb;
 pub mod mutations;
 mod platform_scope;
 pub mod refusal;
@@ -185,6 +186,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         "upgrade" => upgrade_verb::cmd_upgrade(&parsed, stdout),
         "ws" => ws_verbs::cmd_ws(&parsed, stdout),
         "restore-files" => restore_files_verb::cmd_restore_files(&parsed, stdout),
+        "materialize" => materialize_verb::cmd_materialize(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
             let against = parsed.flag("against").unwrap_or("main");

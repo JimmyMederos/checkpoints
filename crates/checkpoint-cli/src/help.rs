@@ -481,6 +481,42 @@ would replace on a new rescue head first. They take no <ref> and no --root.",
         ],
     },
     Verb {
+        name: "materialize",
+        group: Group::Travel,
+        summary: "write a checkpoint out as a NEW directory (fast; never overwrites)",
+        usage: &["ckpt materialize <ref> <new-dir> [--no-sync] [--threads <n>]"],
+        about: "\
+Writes the files of a checkpoint into <new-dir>, which must not exist (its
+parent must). Nothing that exists is written, replaced or deleted, and no
+head moves: the tree is built in a private .ckpt-materialize-* directory
+beside <new-dir>, every file checked against its hash as it is read, and
+moved into place with one rename that never replaces anything. A damaged
+object, or anything appearing at <new-dir> meanwhile, stops it with
+nothing placed. This is how a second working tree (an agent's) is made;
+it is as fast as `git worktree add`.
+
+The tree is synced to disk before it is placed. --no-sync skips that: for
+a tree you can make again from the store (a power loss right after can
+lose or tear files in it). Like a restore, what the checkpoint holds
+inside .git, the store or another protected name is not written, and it
+says so.",
+        flags: &[
+            (
+                "--no-sync",
+                "do not sync the tree to disk (it can be made again from the store)",
+            ),
+            (
+                "--threads <n>",
+                "writer threads, 1 to 64 (default: the machine's cores, at most 8)",
+            ),
+        ],
+        exit: "",
+        examples: &[
+            "ckpt materialize main ../agent-1",
+            "ckpt materialize 3fa9c1d2 /work/review --no-sync",
+        ],
+    },
+    Verb {
         name: "restore",
         group: Group::Travel,
         summary: "re-apply the saved environment values of a checkpoint",
@@ -1300,6 +1336,7 @@ mod tests {
         let sources: Vec<(&str, &[&str])> = vec![
             (include_str!("mutations.rs"), &["init", "save"]),
             (include_str!("restore_files_verb.rs"), &["restore-files"]),
+            (include_str!("materialize_verb.rs"), &["materialize"]),
             (
                 include_str!("file_verbs/resolve.rs"),
                 &["load", "take", "restore-files"],

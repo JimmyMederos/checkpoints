@@ -49,9 +49,9 @@ pub use path::{
     MAX_PATH_COMPONENTS,
 };
 pub use rooted::{
-    ContentExpectation, Existing, ExistingGuard, FileObservation, PublishOptions, PublishOutcome,
-    RemovalWitness, RootedDir, StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome,
-    MODE_MASK,
+    ContentExpectation, Existing, ExistingGuard, FileObservation, FreshTree, PublishOptions,
+    PublishOutcome, RemovalWitness, RootedDir, StagedPublication, StagedRemoval, StreamOutcome,
+    SymlinkOutcome, MODE_MASK,
 };
 
 /// Whether this platform's production backend ([`PlatformRootedDir`]) makes

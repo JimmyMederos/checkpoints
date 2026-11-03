@@ -463,7 +463,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// One directory open on a walk: plain no-follow, or also refusing to
     /// cross a mount when this authority was told to.
-    fn open_dir_step(&self, dir: &D, name: &OsStr) -> io::Result<D> {
+    pub(super) fn open_dir_step(&self, dir: &D, name: &OsStr) -> io::Result<D> {
         if self.no_cross_mounts {
             dir.open_subdir_no_xdev(name)
         } else {
@@ -472,7 +472,7 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// The typed form of a failed [`Self::open_dir_step`].
-    fn step_err(&self, e: io::Error, rel: &str) -> CheckpointError {
+    pub(super) fn step_err(&self, e: io::Error, rel: &str) -> CheckpointError {
         if self.no_cross_mounts {
             no_xdev_err(e, rel)
         } else {

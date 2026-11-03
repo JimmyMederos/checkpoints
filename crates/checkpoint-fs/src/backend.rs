@@ -509,6 +509,24 @@ pub trait DirHandle: Sized {
     /// no-follow — it must be impossible to stage through an existing link.
     fn create_staging(&self, name: &OsStr) -> io::Result<File>;
 
+    /// Create a NEW regular file `name` like [`Self::create_staging`]
+    /// (exclusive, no-follow, write-only), born with the permission bits
+    /// `mode` where the create call can carry them (the umask still applies;
+    /// the caller sets the mode again on the handle when the umask may have
+    /// stripped a bit). The default creates the file and sets `mode` on the
+    /// open handle.
+    fn create_file_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<File> {
+        let file = self.create_staging(name)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(file)
+    }
+
     /// Atomically rename `from` in THIS directory to `to` in `dest_dir`.
     /// Both handles pin their directories, so the rename is
     /// destination-local by construction (C7).

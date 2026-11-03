@@ -660,6 +660,7 @@ fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
 }
 
 mod displace;
+mod fresh;
 mod identity;
 mod legacy_tests;
 mod publication;
@@ -668,3 +669,5 @@ mod replace_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 mod tree;
+
+pub use fresh::FreshTree;
