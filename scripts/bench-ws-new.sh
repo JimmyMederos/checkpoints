@@ -15,6 +15,10 @@
 #                    (the import of the commit's tree is included); git status
 #   ckpt-warm        ckpt ws new <name> --rev <rev>, tree already imported;
 #                    git status
+#   ckpt-incremental ckpt ws new <name> --rev <rev> into a store that holds
+#                    an import of an older commit only (BENCH_OLD_REV, default
+#                    <rev>~20): the fleet case, where most blobs are stored
+#                    and only the changed ones are imported; git status
 #
 # ckpt variants run twice: synced (the default) and --no-sync. git does not
 # fsync a checkout by default (core.fsync), so the --no-sync rows are the
@@ -52,6 +56,8 @@ export GIT_COMMITTER_NAME=bench GIT_COMMITTER_EMAIL=bench@example.com
 git clone -q --no-local --no-checkout "$src_repo" "$scratch/src"
 git -C "$scratch/src" checkout -q --detach "$rev"
 commit=$(git -C "$scratch/src" rev-parse HEAD)
+old_rev=$(git -C "$scratch/src" rev-parse "${BENCH_OLD_REV:-$commit~20}")
+changed=$(git -C "$scratch/src" diff --name-only "$old_rev" "$commit" | wc -l | tr -d ' ')
 files=$(git -C "$scratch/src" ls-files | wc -l | tr -d ' ')
 kib=$(du -sk --exclude=.git "$scratch/src" | cut -f1)
 printf '/.checkpoints/\n/.ckptignore\n' >>"$scratch/src/.git/info/exclude"
@@ -100,10 +106,16 @@ run_variant() {
     mkdir -p "$scratch/src.ws"
     make=$(timed git -C "$scratch/src" worktree add -q -b "$name" "$out" "$commit")
     ;;
-  ckpt-cold* | ckpt-warm*)
+  ckpt-cold* | ckpt-warm* | ckpt-incremental*)
     local sync=()
     if [[ $variant == *-no-sync ]]; then sync=(--no-sync); fi
     if [[ $variant == ckpt-cold* ]]; then fresh_store; fi
+    if [[ $variant == ckpt-incremental* ]]; then
+      # Untimed: a store that holds only the older commit's tree.
+      fresh_store
+      (cd "$scratch/src" && "$bin" ws new "old$n" --rev "$old_rev" --detach --no-sync >/dev/null)
+      discard_all
+    fi
     make=$(cd "$scratch/src" && timed "$bin" ws new "$name" --rev "$commit" "${sync[@]}")
     if ! grep -q "from the store" "$scratch/last.log"; then
       echo "bench: ws new did not take the fast path:" >&2
@@ -124,7 +136,8 @@ discard_all() {
   rm -f "$scratch/src/.checkpoints/workspaces/"ws-*.json
 }
 
-variants=(git ckpt-cold-no-sync ckpt-warm-no-sync ckpt-cold ckpt-warm)
+variants=(git ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm
+  ckpt-incremental)
 declare -A made status ready
 for round in $(seq 0 "$runs"); do
   for variant in "${variants[@]}"; do
@@ -142,7 +155,8 @@ done
 median() { sort -n | awk 'NF {a[++n]=$1} END {print a[int((n+1)/2)]}'; }
 minimum() { sort -n | awk 'NF {print; exit}'; }
 
-echo "tree: $src_repo at ${commit:0:12}: $files files, $((kib / 1024)) MiB"
+echo "tree: $src_repo at ${commit:0:12}: $files files, $((kib / 1024)) MiB; incremental from ${old_rev:0:12} ($changed paths differ)"
+echo "load average at the end: $(cut -d' ' -f1-3 /proc/loadavg)"
 echo "scratch: $scratch ($(df -P "$scratch" | awk 'NR==2 {print $1}')), $runs runs after one warm-up, ckpt $profile"
 printf '%-20s %12s %12s %12s %12s\n' variant make_median status_med ready_median ready_min
 for variant in "${variants[@]}"; do
