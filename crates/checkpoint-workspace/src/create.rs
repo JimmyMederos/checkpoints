@@ -529,7 +529,11 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
             new_branch: create.new_branch,
             common_dir: PathBuf::from(&create.common_dir),
             target: PathBuf::from(&record.path),
-            make_parent: false,
+            // The default workspaces directory, if the interrupted run did
+            // not get as far as making it.
+            make_parent: Path::new(&record.path)
+                .parent()
+                .is_some_and(|p| std::fs::symlink_metadata(p).is_err()),
             method,
             tree: None,
             cached: None,
@@ -1341,14 +1345,22 @@ fn fast(
         let tree = run.plan.tree.clone().expect("a fast plan has its tree");
         let registry = run.registry.clone();
         let record = run.record.clone();
+        // With crash seams armed the record is written first, on this
+        // thread, so each seam names one state (and a seam never fires on a
+        // thread that cannot write its announcement).
+        let armed = std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1");
+        let mut serial_ms = None;
+        if armed && !resumed {
+            let t = Instant::now();
+            registry.begin_create(&record)?;
+            serial_ms = Some(t.elapsed().as_millis() as u64);
+            crash_point("ws-new:intent-recorded");
+        }
         let (written, intent_ms) = std::thread::scope(|scope| {
-            let intent = (!resumed).then(|| {
+            let intent = (!resumed && !armed).then(|| {
                 scope.spawn(move || {
                     let t = Instant::now();
                     let done = registry.begin_create(&record);
-                    if done.is_ok() {
-                        crash_point("ws-new:intent-recorded");
-                    }
                     (done, t.elapsed().as_millis() as u64)
                 })
             });
@@ -1370,7 +1382,7 @@ fn fast(
             let _ = before_place();
             (written, intent_ms)
         });
-        if let Some(ms) = intent_ms {
+        if let Some(ms) = intent_ms.or(serial_ms) {
             run.timings.push(("intent", ms));
         }
         let (report, index_bytes, laps) = match written {

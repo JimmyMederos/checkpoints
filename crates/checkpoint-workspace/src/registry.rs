@@ -1720,6 +1720,22 @@ impl Registry {
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));
         }
+        // A path `ws new` is creating a workspace at belongs to that run.
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_CREATING
+                && (r.path == tree_text
+                    || matches!(&marker, MarkerRead::Valid(m) if m.workspace_id == r.workspace_id))
+        }) {
+            return Err(refusal(
+                "ws/creating",
+                format!(
+                    "{} is being created there by `ckpt ws new` ({}); finish it with `ckpt ws \
+                     new {} --continue`",
+                    busy.name, busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
         // 1. Already registered at this path. (A reclaimed record is
         // history: a new tree at the same path is a new workspace.)
         if let Some(existing) = listing
