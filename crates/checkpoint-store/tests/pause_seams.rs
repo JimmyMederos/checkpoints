@@ -331,6 +331,7 @@ fn main() {
                 && !checkpoint_format::seam::SAVE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::LOCK_TAKEOVER_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::WS_PAUSE_POINTS.contains(&name.as_str())
+                && !checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::RESTORE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS.contains(&name.as_str())
         })
