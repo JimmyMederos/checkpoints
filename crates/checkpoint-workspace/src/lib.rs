@@ -18,6 +18,9 @@
 //!   data, by reading and comparing its content.
 //! - [`status`]: the three together, and the stable `--json` document.
 //! - [`starter`]: the `.ckptignore` that `ckpt init` offers a new project.
+//! - [`restore`]: `ws restore`, the way back from a reclaim: the rescue is
+//!   verified, staged beside the target, compared with the checkpoint
+//!   exactly and renamed into place without replacing anything.
 //! - [`reclaim`]: the one part that acts. `ws save` onto the workspace's own
 //!   head, and `ws reclaim`: rescue, verify, move to trash, delete, record,
 //!   as a resumable state machine.
@@ -37,6 +40,7 @@ pub mod observe;
 pub mod policy;
 pub mod reclaim;
 pub mod registry;
+pub mod restore;
 pub mod saved;
 pub mod session;
 pub mod starter;

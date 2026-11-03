@@ -524,6 +524,15 @@ impl<'a> Run<'a> {
             // Recorded BEFORE the tree moves, so a run that resumes this
             // reclaim after a crash quarantines it and never deletes early.
             due_at: self.stale.as_ref().map(|stale| iso_after(stale.grace)),
+            git: git_record_for(&plan.vcs, &canonical),
+            rescue_checkpoints: vec![tip.clone()],
+            // With its birth time where the filesystem has one: a directory
+            // made later can be handed the same inode number (review N4).
+            parent_identity: canonical
+                .parent()
+                .and_then(crate::restore::dir_identity)
+                .or_else(|| Some(identity_text(trash.parent.identity()))),
+            inside_workspace: self.outer_workspace(&canonical),
         };
         self.write_intent(info)?;
         crash_point("ws-reclaim:intent-recorded-tree-in-place");
@@ -679,6 +688,20 @@ impl<'a> Run<'a> {
                         format!(
                             "{} is {}; another reclaim has it. Run `ckpt ws list`",
                             r.name, r.state
+                        ),
+                        JsonObject::new(),
+                    ));
+                }
+                // A record with another marker nonce is another incarnation
+                // of the workspace (reclaimed and restored since this run
+                // planned): what was judged is not what stands there now.
+                if r.marker_nonce != self.record.marker_nonce {
+                    return Err(refusal(
+                        "ws/busy",
+                        format!(
+                            "{} was reclaimed and restored after this reclaim looked at it; \
+                             nothing was written. Run it again",
+                            r.name
                         ),
                         JsonObject::new(),
                     ));
@@ -880,7 +903,7 @@ impl<'a> Run<'a> {
         // only what was left in the tree then.
         let note = (resumed_deleting && tip != recorded_tip).then(|| {
             format!(
-                "files changed after the rescue was verified and a delete was already under \
+                "{SPLIT_RESCUE_NOTE} a delete was already under \
                  way, so a second checkpoint {tip} saved what was still in the tree then; \
                  checkpoint {recorded_tip} holds the tree as it was first verified (restore \
                  both to get everything)"
@@ -893,15 +916,21 @@ impl<'a> Run<'a> {
         // an ordinary reclaim, which saves a change and deletes (H116).
         if !self.purging && (!resumed_deleting || note.is_some()) {
             let tip_now = tip.clone();
+            let totals = (!resumed_deleting && tip != recorded_tip)
+                .then(|| manifest_totals(&self.store, &tip))
+                .flatten();
             let (updated, ()) =
                 self.registry
                     .update("ws-reclaim", &self.record.workspace_id, |r| {
                         match r.reclaim.as_mut() {
                             Some(info) if info.op == self.op && r.state == STATE_RECLAIMING => {
                                 info.phase = PHASE_DELETING.to_string();
-                                info.rescue_checkpoint = Some(tip_now.clone());
+                                // Resumed: what was deleted before is only in
+                                // the earlier parts (kept). Fresh: nothing is
+                                // deleted yet, this tip is the whole tree.
+                                info.record_rescue_tip(&tip_now, !resumed_deleting, totals);
                                 if let Some(note) = &note {
-                                    info.note = Some(note.clone());
+                                    info.add_note(note);
                                 }
                                 Ok(())
                             }
@@ -962,6 +991,25 @@ impl<'a> Run<'a> {
             removed.bytes
         };
         self.finish(measured)
+    }
+
+    /// The live workspace `tree` lies inside, if any (`ws adopt` allows
+    /// nesting): recorded so a restore may put it back there and nowhere
+    /// else inside a workspace.
+    fn outer_workspace(&self, tree: &Path) -> Option<String> {
+        self.registry
+            .list()
+            .ok()?
+            .records
+            .into_iter()
+            .filter(|r| {
+                r.workspace_id != self.record.workspace_id
+                    && r.state != STATE_RECLAIMED
+                    && Path::new(&r.path) != tree
+                    && tree.starts_with(&r.path)
+            })
+            .max_by_key(|r| r.path.len())
+            .map(|r| r.workspace_id)
     }
 
     fn current(&self) -> Record {
@@ -1246,7 +1294,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                     }
                 }
                 Ok(())
@@ -1400,6 +1448,7 @@ impl<'a> Run<'a> {
         purged_tip: Option<&str>,
     ) -> Result<(), CheckpointError> {
         let op = self.op.clone();
+        let purged_totals = purged_tip.and_then(|tip| manifest_totals(&self.store, tip));
         let (updated, ()) = self
             .registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
@@ -1415,7 +1464,9 @@ impl<'a> Run<'a> {
                                 ));
                             }
                             info.phase = PHASE_DELETING.to_string();
-                            info.rescue_checkpoint = Some(tip.to_string());
+                            // Nothing is deleted yet: the purge's tip is the
+                            // whole tree the delete is verified against.
+                            info.record_rescue_tip(tip, true, purged_totals);
                         }
                         info.delete_started = true;
                         info.history_snapshot = snapshot.map(str::to_string);
@@ -1443,7 +1494,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                     }
                 }
                 Ok(())
@@ -1499,7 +1550,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                     }
                 }
                 Ok(())
@@ -1532,7 +1583,7 @@ impl<'a> Run<'a> {
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if let Some(info) = r.reclaim.as_mut() {
                     if info.op == op {
-                        info.note = Some(note.clone());
+                        info.add_note(&note);
                         r.state = STATE_DAMAGED.to_string();
                     }
                 }
@@ -1872,6 +1923,7 @@ impl<'a> Run<'a> {
             };
         drop(tree);
         let tip = settled.tip;
+        let quarantined_totals = manifest_totals(&self.store, &tip);
         let now = now_iso();
         let (record, ()) = self
             .registry
@@ -1883,7 +1935,7 @@ impl<'a> Run<'a> {
                             && info.phase == PHASE_INTENT =>
                     {
                         info.phase = PHASE_QUARANTINED.to_string();
-                        info.rescue_checkpoint = Some(tip.clone());
+                        info.record_rescue_tip(&tip, true, quarantined_totals);
                         info.bytes_freed = Some(freed.bytes);
                         r.state = STATE_QUARANTINED.to_string();
                         r.last_seen_at = now.clone();
@@ -1925,7 +1977,7 @@ impl<'a> Run<'a> {
                     .filter(|i| i.op == op && holdable && !i.delete_started)
                 {
                     info.phase = PHASE_HELD.to_string();
-                    info.note = Some(note.clone());
+                    info.add_note(&note);
                     r.state = STATE_HELD.to_string();
                 }
                 Ok(())
@@ -2398,6 +2450,51 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
         Ok(())
     })?;
     Ok(record)
+}
+
+/// Files and bytes the manifest of `checkpoint` holds (what `saved_files`
+/// and `saved_bytes` count).
+pub(crate) fn manifest_totals(store: &Path, checkpoint: &str) -> Option<(u64, u64)> {
+    let manifest = load_manifest(&StoreReader::new(store), checkpoint).ok()?;
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for entry in manifest.entries() {
+        files += 1;
+        if let ManifestEntry::File { size, .. } = entry {
+            bytes = bytes.saturating_add(size.unwrap_or(0));
+        }
+    }
+    Some((files, bytes))
+}
+
+/// How the note on a reclaim whose rescue is split over two checkpoints
+/// begins (`ws restore` refuses such a rescue rather than restore half).
+pub(crate) const SPLIT_RESCUE_NOTE: &str = "files changed after the rescue was verified and";
+
+/// The git facts `ws restore` needs to put version control back: the
+/// layout, the branch and commit, the shared repository, and for a
+/// standalone clone the URL of `origin` (best effort).
+fn git_record_for(vcs: &VcsReclaim, root: &Path) -> Option<crate::registry::GitRecord> {
+    let VcsReclaim::Git(git) = vcs else {
+        return None;
+    };
+    let layout = match (git.storage, git.linked) {
+        (Storage::InsideTree, _) => "standalone_clone",
+        (Storage::Outside, true) => "linked_worktree",
+        (Storage::Outside, false) => "external_repository",
+    };
+    let remote = (git.storage == Storage::InsideTree)
+        .then(|| crate::git::run(root, &["config", "--get", "remote.origin.url"]).ok())
+        .flatten()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|url| !url.is_empty());
+    Some(crate::registry::GitRecord {
+        layout: layout.to_string(),
+        branch: git.branch.clone(),
+        head: git.head.clone(),
+        common_dir: Some(git.common_dir.to_string_lossy().into_owned()),
+        remote,
+    })
 }
 
 fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {

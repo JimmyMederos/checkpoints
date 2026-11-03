@@ -71,6 +71,7 @@ fn record_round_trips_through_json() {
         }),
         marker_nonce: "n".into(),
         reclaim: None,
+        restore: None,
     };
     assert_eq!(Record::from_json(&record.to_json()).unwrap(), record);
     assert!(Record::from_json(&JsonValue::Int(3)).is_err());
@@ -106,11 +107,48 @@ fn record_round_trips_through_json() {
         }),
         note: None,
         due_at: Some("2026-10-22T00:00:00.000Z".into()),
+        git: Some(GitRecord {
+            layout: "linked_worktree".into(),
+            branch: Some("feature".into()),
+            head: Some("a".repeat(40)),
+            common_dir: Some("/r/.git".into()),
+            remote: None,
+        }),
+        rescue_checkpoints: vec!["c".repeat(64), "d".repeat(64)],
+        parent_identity: Some("1:2:3".into()),
+        inside_workspace: Some("ws-0aa0".into()),
     });
     assert_eq!(
         Record::from_json(&reclaiming.to_json()).unwrap(),
         reclaiming
     );
+
+    // A record mid-restore round-trips with the operation the next run
+    // resumes or finishes.
+    let mut restoring = reclaiming.clone();
+    restoring.state = STATE_RESTORING.into();
+    restoring.restore = Some(RestoreInfo {
+        op: "fedcba9876543210".into(),
+        phase: RESTORE_STAGED.into(),
+        target: "/x/a".into(),
+        name: "a".into(),
+        checkpoint: "c".repeat(64),
+        checkpoints: vec!["c".repeat(64)],
+        from_reclaim: reclaiming.reclaim.clone(),
+        marker_nonce: "m".repeat(32),
+        staging: vec!["/x/.ckpt-restore-ws-00ff-0011".into()],
+        tree_identity: Some("1:2:3".into()),
+        git_temp: None,
+        reclaim_op: Some("0123456789abcdef".into()),
+        started_at: "2026-10-23T00:00:00.000Z".into(),
+        restored_at: None,
+        git: None,
+        note: None,
+    });
+    assert_eq!(Record::from_json(&restoring.to_json()).unwrap(), restoring);
+    let mut broken_restore = restoring.to_json().into_object().unwrap();
+    broken_restore.set("restore", JsonValue::from("nope"));
+    assert!(Record::from_json(&JsonValue::Object(broken_restore)).is_err());
     let mut broken = reclaiming.to_json().into_object().unwrap();
     broken.set("reclaim", JsonValue::from("nope"));
     assert!(Record::from_json(&JsonValue::Object(broken)).is_err());

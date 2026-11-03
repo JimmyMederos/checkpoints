@@ -197,6 +197,7 @@ fn row_health(row: &Row) -> &'static str {
     match row.record.state.as_str() {
         STATE_RECLAIMING => "reclaiming",
         STATE_RECLAIMED => "reclaimed",
+        checkpoint_workspace::registry::STATE_RESTORING => "restoring",
         STATE_PRESERVED => "preserved",
         STATE_DAMAGED => "damaged",
         _ => health(&row.live),
@@ -418,6 +419,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         let word = match row.record.state.as_str() {
             STATE_RECLAIMING => "RECLAIMING",
             STATE_RECLAIMED => "RECLAIMED",
+            checkpoint_workspace::registry::STATE_RESTORING => "RESTORING",
             STATE_PRESERVED => "PRESERVED",
             STATE_DAMAGED => "DAMAGED",
             checkpoint_workspace::registry::STATE_QUARANTINED => "QUARANTINED",

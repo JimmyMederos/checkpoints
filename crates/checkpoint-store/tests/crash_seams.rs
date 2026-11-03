@@ -674,6 +674,13 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // `ws restore` windows are proven by checkpoint-cli's ws_restore_crash.rs
+    // through the compiled binary.
+    all.extend(
+        checkpoint_store::seam::WS_RESTORE_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // `ckpt upgrade`'s windows are proven by checkpoint-cli's upgrade_crash.rs
     // through the compiled binary.
     all.extend(

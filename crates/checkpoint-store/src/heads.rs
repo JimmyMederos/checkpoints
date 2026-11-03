@@ -357,6 +357,34 @@ impl<'a> HeadStore<'a> {
         Ok(head)
     }
 
+    /// The inverse of [`Self::stamp_workspace_rescue`], for a workspace that
+    /// is being restored: remove `rescue` and `reclaimed_at`, so retention no
+    /// longer ages the head out (an unstamped workspace head is a live save
+    /// line, which GC never closes). The head keeps its `workspace` id.
+    /// Idempotent; refuses `head/workspace-mismatch` for a head that names
+    /// another workspace and changes nothing for a head that names none.
+    pub fn unstamp_workspace_rescue(
+        &self,
+        name: &str,
+        workspace_id: &str,
+    ) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let mut head = self.read_raw(name)?;
+        match head.get("workspace").and_then(JsonValue::as_str) {
+            Some(existing) if existing == workspace_id => {}
+            Some(other) => return Err(workspace_mismatch(name, other)),
+            None => return Ok(head),
+        }
+        if head.get("rescue").is_none() && head.get("reclaimed_at").is_none() {
+            return Ok(head);
+        }
+        head.remove("rescue");
+        head.remove("reclaimed_at");
+        head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
     /// Delete ONE NAME and nothing else:
     /// plain force-remove of the file after the `head/missing` read-back.
     /// Every checkpoint the head reached stays reachable by id until GC;

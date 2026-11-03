@@ -49,6 +49,14 @@
 //! `reclaimed` keeps the record (with the rescue head and the bytes freed)
 //! so the rescue can be found and restored. See `reclaim` for the protocol.
 //!
+//! `reclaimed -> restoring -> ready` is the way back (`ws restore`, see
+//! [`crate::restore`]): `restoring` is the durable statement "a restore of
+//! this rescue was started", its `restore` object names the operation, the
+//! target, the checkpoint, the fresh marker nonce the restored tree carries
+//! and every staging directory an attempt made. The workspace keeps its id;
+//! the fresh nonce makes the restored tree a new incarnation that nothing
+//! planned against the old one can mistake for it.
+//!
 //! # Marker (schema 1)
 //!
 //! ```text
@@ -69,6 +77,12 @@ pub const REGISTRY_DIR: &str = "workspaces";
 /// The in-tree marker file.
 pub const MARKER_FILE: &str = checkpoint_format::layout::WORKSPACE_MARKER;
 pub const REGISTRY_SCHEMA: i64 = 1;
+/// The schema a `restoring` record is written with. A binary that predates
+/// `ws restore` reads only schema 1, so it lists such a record as damaged and
+/// refuses to act on or rewrite it (it would otherwise drop the `restore`
+/// object and strand the restore, H141). Every other state is written as
+/// schema 1, readable by every binary.
+pub const RESTORING_SCHEMA: i64 = 2;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";
 pub const STATE_READY: &str = "ready";
@@ -92,6 +106,24 @@ pub const STATE_HELD: &str = "held";
 /// A reclaim whose tree is gone and whose rescue could not be verified: the
 /// record says so instead of `reclaimed`, and `ws reclaim` will not retry it.
 pub const STATE_DAMAGED: &str = "damaged";
+/// A restore (`ws restore`) of a reclaimed workspace was started and has not
+/// finished: the record's `restore` object says where it stands. Nothing but
+/// `ws restore` acts on it.
+pub const STATE_RESTORING: &str = "restoring";
+
+/// Phases of a restore, in `restore.phase`.
+pub const RESTORE_INTENT: &str = "intent";
+/// The tree is staged, verified and marked; its identity is recorded.
+pub const RESTORE_STAGED: &str = "staged";
+/// The tree is at the target; version control and the record are left.
+pub const RESTORE_PLACED: &str = "placed";
+/// `git worktree add` is about to run or ran (`restore.git_temp` names its
+/// scratch directory); see `crate::restore`.
+pub const RESTORE_ATTACHING: &str = "attaching";
+/// Finished: the record is `ready` and keeps this as the last restore.
+pub const RESTORE_DONE: &str = "done";
+/// Stopped before anything was placed; the record went back to `reclaimed`.
+pub const RESTORE_ABANDONED: &str = "abandoned";
 
 const RECORD_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-record",
@@ -132,6 +164,64 @@ pub struct Record {
     pub marker_nonce: String,
     /// Present from the moment a reclaim starts.
     pub reclaim: Option<ReclaimInfo>,
+    /// Present from the moment a restore starts; kept (`phase: done`) on the
+    /// ready record as the last restore. A binary that predates it drops it
+    /// when it rewrites the record.
+    pub restore: Option<RestoreInfo>,
+}
+
+/// What a restore has done and is about to do, durable in the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreInfo {
+    /// The operation id.
+    pub op: String,
+    /// [`RESTORE_INTENT`] ... [`RESTORE_DONE`], or [`RESTORE_ABANDONED`].
+    pub phase: String,
+    /// Where the tree goes (canonical parent joined with the name).
+    pub target: String,
+    /// The name the workspace will carry.
+    pub name: String,
+    /// The checkpoint the files come from (the last of `checkpoints`).
+    pub checkpoint: String,
+    /// Every checkpoint combined, oldest first (a split rescue: the later
+    /// one wins where both hold a path).
+    pub checkpoints: Vec<String>,
+    /// The reclaim this restore undid, kept on the ready record.
+    pub from_reclaim: Option<ReclaimInfo>,
+    /// The nonce of the marker written into the restored tree; the record
+    /// takes it when the restore finishes.
+    pub marker_nonce: String,
+    /// Every staging directory an attempt of this operation created (written
+    /// BEFORE the directory is made), so one a crash left is always named.
+    pub staging: Vec<String>,
+    /// `device:inode[:birth ns]` of the staged tree's root, recorded before
+    /// it is renamed into place: how a later run knows the tree at the
+    /// target is the one this operation placed.
+    pub tree_identity: Option<String>,
+    /// The scratch directory `git worktree add` registers into before the
+    /// worktree's `.git` is moved into the restored tree.
+    pub git_temp: Option<String>,
+    /// The reclaim this restore undoes.
+    pub reclaim_op: Option<String>,
+    pub started_at: String,
+    pub restored_at: Option<String>,
+    /// How version control came back (`attached`, `files_only`, ...).
+    pub git: Option<String>,
+    pub note: Option<String>,
+}
+
+/// Version-control facts a reclaim records so a restore can put git back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRecord {
+    /// `linked_worktree`, `standalone_clone` or `external_repository`.
+    pub layout: String,
+    pub branch: Option<String>,
+    /// The commit HEAD named.
+    pub head: Option<String>,
+    /// The shared repository's git directory.
+    pub common_dir: Option<String>,
+    /// Standalone clone: the URL of `origin`, when there is one.
+    pub remote: Option<String>,
 }
 
 /// A `ws run` session: the systemd user scope its processes live in.
@@ -197,6 +287,72 @@ pub struct ReclaimInfo {
     /// ends. A run that resumes this reclaim finishes the quarantine and
     /// never deletes before this time (`None` for an ordinary reclaim).
     pub due_at: Option<String>,
+    /// The tree's git layout, branch and commit when the reclaim began, for
+    /// `ws restore` (`None` for a tree without git, and in records written
+    /// before it existed).
+    pub git: Option<GitRecord>,
+    /// Every checkpoint the rescue is made of, oldest first: one, unless a
+    /// delete under way had to save what changed (then the later ones hold
+    /// only what was left in the tree, and only all of them together are
+    /// the tree). Never shortened once a delete has begun. Empty in records
+    /// written before it existed (then `rescue_checkpoint` alone).
+    pub rescue_checkpoints: Vec<String>,
+    /// `device:inode[:birth ns]` of the tree's parent directory when the
+    /// reclaim began: a restore to the recorded path refuses a parent that is
+    /// now another directory (a symlink put in its place).
+    pub parent_identity: Option<String>,
+    /// The id of the live workspace the tree lay inside when it was
+    /// reclaimed (`ws adopt` allows nesting): a restore may put it back
+    /// inside that same workspace, at its own path, and nowhere else inside
+    /// one.
+    pub inside_workspace: Option<String>,
+}
+
+impl ReclaimInfo {
+    /// The checkpoints a restore must combine, oldest first.
+    pub fn rescue_parts(&self) -> Vec<String> {
+        if self.rescue_checkpoints.is_empty() {
+            self.rescue_checkpoint.iter().cloned().collect()
+        } else {
+            self.rescue_checkpoints.clone()
+        }
+    }
+
+    /// THE ONE WRITER of `rescue_checkpoint` once a reclaim is under way
+    /// (review N1): record `tip` as the checkpoint the delete is verified
+    /// against, keeping `rescue_checkpoints` ending with it. `whole`: nothing
+    /// has been deleted yet, so `tip` alone is the rescue, and `totals` (its
+    /// manifest's files and bytes, when known) become the saved counts.
+    /// Otherwise `tip` is added after the earlier parts, which hold what was
+    /// deleted before it was saved.
+    pub fn record_rescue_tip(&mut self, tip: &str, whole: bool, totals: Option<(u64, u64)>) {
+        let previous = self.rescue_checkpoint.replace(tip.to_string());
+        if whole {
+            self.rescue_checkpoints = vec![tip.to_string()];
+            if let Some((files, bytes)) = totals {
+                self.saved_files = files;
+                self.saved_bytes = bytes;
+            }
+            return;
+        }
+        if self.rescue_checkpoints.is_empty() {
+            self.rescue_checkpoints.extend(previous);
+        }
+        if self.rescue_checkpoints.last().map(String::as_str) != Some(tip) {
+            self.rescue_checkpoints.retain(|c| c != tip);
+            self.rescue_checkpoints.push(tip.to_string());
+        }
+    }
+
+    /// Add `note` to what the record says, keeping what it said before
+    /// (an earlier note can be the only account of a split rescue).
+    pub fn add_note(&mut self, note: &str) {
+        self.note = Some(match self.note.take() {
+            Some(old) if old.contains(note) => old,
+            Some(old) => format!("{old}; then: {note}"),
+            None => note.to_string(),
+        });
+    }
 }
 
 /// Reclaim began; the tree may still stand at the record's path.
@@ -227,10 +383,33 @@ fn opt(value: &Option<String>) -> JsonValue {
     value.as_deref().map_or(JsonValue::Null, JsonValue::from)
 }
 
+fn strings_json(items: &[String]) -> JsonValue {
+    JsonValue::Array(items.iter().map(|p| JsonValue::from(p.as_str())).collect())
+}
+
+fn strings_from(value: Option<&JsonValue>, what: &str) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(Vec::new()),
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<String>>>()
+            .ok_or(format!("{what}: a list holds a non-string")),
+        Some(_) => Err(format!("{what}: not a list")),
+    }
+}
+
 impl Record {
     pub fn to_json(&self) -> JsonValue {
         let mut o = JsonObject::new();
-        o.set("schema", JsonValue::Int(REGISTRY_SCHEMA));
+        o.set(
+            "schema",
+            JsonValue::Int(if self.state == STATE_RESTORING {
+                RESTORING_SCHEMA
+            } else {
+                REGISTRY_SCHEMA
+            }),
+        );
         o.set("workspace_id", JsonValue::from(self.workspace_id.as_str()));
         o.set("name", JsonValue::from(self.name.as_str()));
         o.set("path", JsonValue::from(self.path.as_str()));
@@ -268,6 +447,9 @@ impl Record {
         if let Some(reclaim) = &self.reclaim {
             o.set("reclaim", reclaim.to_json());
         }
+        if let Some(restore) = &self.restore {
+            o.set("restore", restore.to_json());
+        }
         JsonValue::Object(o)
     }
 
@@ -275,7 +457,7 @@ impl Record {
     pub fn from_json(value: &JsonValue) -> Result<Record, String> {
         let o = value.as_object().ok_or("not a JSON object")?;
         let schema = o.get("schema").and_then(JsonValue::as_int);
-        if schema != Some(REGISTRY_SCHEMA) {
+        if schema != Some(REGISTRY_SCHEMA) && schema != Some(RESTORING_SCHEMA) {
             return Err(format!("unsupported schema {schema:?}"));
         }
         let req = |key: &str| -> Result<String, String> {
@@ -333,6 +515,101 @@ impl Record {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(ReclaimInfo::from_json(value)?),
             },
+            restore: match o.get("restore") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(RestoreInfo::from_json(value)?),
+            },
+        })
+    }
+}
+
+impl RestoreInfo {
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.set("op", JsonValue::from(self.op.as_str()));
+        o.set("phase", JsonValue::from(self.phase.as_str()));
+        o.set("target", JsonValue::from(self.target.as_str()));
+        o.set("name", JsonValue::from(self.name.as_str()));
+        o.set("checkpoint", JsonValue::from(self.checkpoint.as_str()));
+        o.set("checkpoints", strings_json(&self.checkpoints));
+        if let Some(reclaim) = &self.from_reclaim {
+            o.set("from_reclaim", reclaim.to_json());
+        }
+        o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
+        o.set("staging", strings_json(&self.staging));
+        o.set("tree_identity", opt(&self.tree_identity));
+        o.set("git_temp", opt(&self.git_temp));
+        o.set("reclaim_op", opt(&self.reclaim_op));
+        o.set("started_at", JsonValue::from(self.started_at.as_str()));
+        o.set("restored_at", opt(&self.restored_at));
+        o.set("git", opt(&self.git));
+        o.set("note", opt(&self.note));
+        JsonValue::Object(o)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<RestoreInfo, String> {
+        let o = value.as_object().ok_or("restore is not a JSON object")?;
+        let req = |key: &str| -> Result<String, String> {
+            o.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(format!("restore: missing string field `{key}`"))
+        };
+        let maybe = |key: &str| -> Option<String> {
+            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+        };
+        let staging = strings_from(o.get("staging"), "restore: staging")?;
+        Ok(RestoreInfo {
+            op: req("op")?,
+            phase: req("phase")?,
+            target: req("target")?,
+            name: req("name")?,
+            checkpoint: req("checkpoint")?,
+            checkpoints: strings_from(o.get("checkpoints"), "restore: checkpoints")?,
+            from_reclaim: match o.get("from_reclaim") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(ReclaimInfo::from_json(value)?),
+            },
+            marker_nonce: req("marker_nonce")?,
+            staging,
+            tree_identity: maybe("tree_identity"),
+            git_temp: maybe("git_temp"),
+            reclaim_op: maybe("reclaim_op"),
+            started_at: req("started_at")?,
+            restored_at: maybe("restored_at"),
+            git: maybe("git"),
+            note: maybe("note"),
+        })
+    }
+
+    /// Is this restore still under way (not finished, not abandoned)?
+    pub fn in_progress(&self) -> bool {
+        self.phase != RESTORE_DONE && self.phase != RESTORE_ABANDONED
+    }
+}
+
+impl GitRecord {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("layout", JsonValue::from(self.layout.as_str())),
+            ("branch", opt(&self.branch)),
+            ("head", opt(&self.head)),
+            ("common_dir", opt(&self.common_dir)),
+            ("remote", opt(&self.remote)),
+        ]))
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<GitRecord, String> {
+        let o = value.as_object().ok_or("git is not a JSON object")?;
+        let maybe = |key: &str| -> Option<String> {
+            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+        };
+        Ok(GitRecord {
+            layout: maybe("layout").ok_or("git: missing string field `layout`")?,
+            branch: maybe("branch"),
+            head: maybe("head"),
+            common_dir: maybe("common_dir"),
+            remote: maybe("remote"),
         })
     }
 }
@@ -373,6 +650,18 @@ impl ReclaimInfo {
         o.set("note", opt(&self.note));
         if self.due_at.is_some() {
             o.set("due_at", opt(&self.due_at));
+        }
+        if let Some(git) = &self.git {
+            o.set("git", git.to_json());
+        }
+        if !self.rescue_checkpoints.is_empty() {
+            o.set("rescue_checkpoints", strings_json(&self.rescue_checkpoints));
+        }
+        if self.parent_identity.is_some() {
+            o.set("parent_identity", opt(&self.parent_identity));
+        }
+        if self.inside_workspace.is_some() {
+            o.set("inside_workspace", opt(&self.inside_workspace));
         }
         JsonValue::Object(o)
     }
@@ -421,6 +710,13 @@ impl ReclaimInfo {
             },
             note: maybe("note"),
             due_at: maybe("due_at"),
+            git: match o.get("git") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(GitRecord::from_json(value)?),
+            },
+            rescue_checkpoints: strings_from(o.get("rescue_checkpoints"), "reclaim")?,
+            parent_identity: maybe("parent_identity"),
+            inside_workspace: maybe("inside_workspace"),
         })
     }
 }
@@ -641,7 +937,7 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-fn validate_name(name: &str) -> Result<(), CheckpointError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
     let bad = name.is_empty()
         || name.len() > MAX_NAME_BYTES
         || name
@@ -886,6 +1182,98 @@ impl Registry {
             Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
             Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
         }
+    }
+
+    /// The bytes of a marker naming `workspace_id` with `nonce`, for a tree
+    /// of this store (`ws restore` writes one into the tree it stages).
+    pub(crate) fn marker_bytes(
+        &self,
+        workspace_id: &str,
+        nonce: &str,
+    ) -> Result<Vec<u8>, CheckpointError> {
+        let store_real = std::fs::canonicalize(&self.store)
+            .map(strip_verbatim)
+            .unwrap_or_else(|_| self.store.clone());
+        Marker {
+            workspace_id: workspace_id.to_string(),
+            marker_nonce: nonce.to_string(),
+        }
+        .to_bytes(&store_real)
+    }
+
+    /// The lock one `ws restore` of `workspace_id` holds for its whole run
+    /// (`workspaces/.restore-<id>.lock`, an advisory file lock the kernel
+    /// releases when the process dies): a second restore of the same
+    /// workspace refuses `ws/restore-busy` instead of racing it, and a
+    /// `restoring` record whose lock is free is one a crashed run left.
+    pub fn restore_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "ws/restore-busy",
+                format!(
+                    "another `ws restore` of {workspace_id} is running ({why}); nothing was done. \
+                     Wait for it, then look with `ckpt ws list`"
+                ),
+                detail([("workspace_id", JsonValue::from(workspace_id))]),
+            )
+        };
+        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
+            return Err(busy("not a workspace id".to_string()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(format!(".restore-{workspace_id}.lock")))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+
+    /// Refuse `ws/restore-busy` when a restore of `workspace_id` holds its
+    /// lock now. Creates nothing: a look (`--dry-run`) leaves the store as it
+    /// was.
+    pub fn restore_running(&self, workspace_id: &str) -> Result<(), CheckpointError> {
+        let path = self
+            .store
+            .join(REGISTRY_DIR)
+            .join(format!(".restore-{workspace_id}.lock"));
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Ok(());
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(()),
+            Err(_) => Err(refusal(
+                "ws/restore-busy",
+                format!(
+                    "a `ws restore` of {workspace_id} is running; look again when it has \
+                     finished (`ckpt ws list`)"
+                ),
+                detail([("workspace_id", JsonValue::from(workspace_id))]),
+            )),
+        }
+    }
+
+    /// Run `f` under the store lock (the registry's own short critical
+    /// section, for a caller that must read and write several things in one
+    /// turn).
+    pub(crate) fn with_store_lock<T>(
+        &self,
+        command: &str,
+        f: impl FnOnce() -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        self.locked(command, f)
+    }
+
+    /// Write `record` as it is (the caller holds the store lock).
+    pub(crate) fn write_locked(&self, record: &Record) -> Result<(), CheckpointError> {
+        let authority = PlatformRootedDir::open(&self.store)?;
+        self.write_record(&authority, record)
     }
 
     /// Record that a `ws run` session in `unit` is about to start: the
@@ -1142,6 +1530,24 @@ impl Registry {
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));
         }
+        // A path a restore is bringing a workspace back to belongs to that
+        // restore: the tree there (or about to be) is that workspace's, with
+        // a marker the record takes only when the restore finishes.
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_RESTORING
+                && r.restore
+                    .as_ref()
+                    .is_some_and(|op| op.target == tree_text || r.path == tree_text)
+        }) {
+            return Err(refusal(
+                "ws/restoring",
+                format!(
+                    "{} is being restored there ({}); finish it with `ckpt ws restore {} --yes`",
+                    busy.name, busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
         // 1. Already registered at this path. (A reclaimed record is
         // history: a new tree at the same path is a new workspace.)
         if let Some(existing) = listing
@@ -1258,6 +1664,7 @@ impl Registry {
             session: None,
             marker_nonce: hex(&nonce_bytes),
             reclaim: None,
+            restore: None,
         };
         // Marker first: a crash between the two leaves an unclaimed marker,
         // which a later adopt treats as foreign and replaces. The other
@@ -1337,7 +1744,7 @@ pub fn liveness(record: &Record) -> Liveness {
 
 /// Keep the marker out of `git add -A`: append it to the repository's local
 /// `info/exclude` (never to a tracked `.gitignore`). Best effort.
-fn exclude_marker_from_git(tree: &Path) -> Option<bool> {
+pub(crate) fn exclude_marker_from_git(tree: &Path) -> Option<bool> {
     std::fs::symlink_metadata(tree.join(".git")).ok()?;
     let attempt = || -> Option<()> {
         let out = std::process::Command::new("git")

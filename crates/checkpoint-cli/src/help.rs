@@ -747,6 +747,46 @@ cannot-tell unless --sudo-scan reads them through sudo -n.",
             "ckpt ws reclaim --stale --yes --sudo-scan",
         ],
     },
+    Verb {
+        name: "ws restore",
+        group: Group::Workspaces,
+        summary: "bring a reclaimed workspace back from its rescue",
+        usage: &[
+            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--dry-run] [--yes]",
+            "ckpt ws restore <name|id|path> --abandon",
+        ],
+        about: "\
+Brings a reclaimed (or purged) workspace back: the way back from
+`ckpt ws reclaim`. Every object of its verified rescue is read back first;
+the tree is built in a private .ckpt-restore-* directory beside the target,
+compared with the checkpoint exactly, made durable and renamed into place
+without replacing anything. The target (its old path, or --to) must not
+exist or be an empty directory. A linked git worktree is registered again
+if its branch is still where it was and free; otherwise the files come
+back alone and the commands that re-attach them are printed. A standalone
+clone's .git was never rescued: the re-clone commands are printed. What
+.ckptignore named was never saved. A quarantined or held tree is not
+restored: --move-back returns it. Rerun to finish a restore that stopped.",
+        flags: &[
+            ("--to <dir>", "restore here instead of the old path"),
+            (
+                "--name <name>",
+                "the name it comes back under (if its own is taken)",
+            ),
+            ("--dry-run", "print the plan and change nothing"),
+            ("--yes", "go ahead (after reading the plan)"),
+            (
+                "--abandon",
+                "let go of an unfinished restore: reclaimed again, nothing deleted",
+            ),
+        ],
+        exit: "3 when something could not be read or compared.",
+        examples: &[
+            "ckpt ws restore agent-2 --dry-run",
+            "ckpt ws restore agent-2 --yes",
+            "ckpt ws restore agent-2 --to ../agent-2-back --yes",
+        ],
+    },
     // ------------------------------------------------------------ maintenance
     Verb {
         name: "verify",
@@ -1290,6 +1330,7 @@ mod tests {
                 include_str!("ws_registry_verbs.rs"),
                 &["ws adopt", "ws list"],
             ),
+            (include_str!("ws_restore_verbs.rs"), &["ws restore"]),
             (include_str!("ws_verbs.rs"), &["ws status"]),
             (
                 include_str!("lib.rs"),

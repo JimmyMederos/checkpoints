@@ -110,6 +110,15 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
     "ws-reclaim:vcs-cleaned-record-unfinished",
+    // `ws restore`: the windows between the intent and the ready record.
+    // Proven in checkpoint-cli's `ws_restore_crash.rs` (see
+    // WS_RESTORE_CRASH_POINTS).
+    "ws-restore:intent-recorded-nothing-staged",
+    "ws-restore:files-written-unverified",
+    "ws-restore:staged-recorded-unplaced",
+    "ws-restore:placed-record-unfinished",
+    "ws-restore:git-registered-unmoved",
+    "ws-restore:git-attached-record-unfinished",
 ];
 
 /// The `ckpt upgrade` slice of [`CRASH_POINTS`]: proven in exactly one suite
@@ -122,6 +131,20 @@ pub const UPGRADE_CRASH_POINTS: &[&str] = &[
     "upgrade:verified-loose-present",
     "upgrade:loose-mid-removal",
     "upgrade:loose-removed-dirs-unsynced",
+];
+
+/// The `ws restore` slice of [`CRASH_POINTS`]: proven in exactly one suite
+/// (`crates/checkpoint-cli/tests/ws_restore_crash.rs`), through the compiled
+/// binary. At each the target holds nothing of the restore or the whole
+/// verified tree, never part of one, and the next `ws restore --yes` resumes
+/// or finishes it.
+pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
+    "ws-restore:intent-recorded-nothing-staged",
+    "ws-restore:files-written-unverified",
+    "ws-restore:staged-recorded-unplaced",
+    "ws-restore:placed-record-unfinished",
+    "ws-restore:git-registered-unmoved",
+    "ws-restore:git-attached-record-unfinished",
 ];
 
 /// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly
@@ -286,6 +309,12 @@ pub const PAUSE_POINTS: &[&str] = &[
     // to be looked at one last time and `.git` has not been touched.
     "ws-reclaim:contents-deleted-git-standing",
     "ws-reclaim:intent-recorded-before-rename",
+    // ws restore: the intent is recorded (and the restore lock held) and
+    // nothing is staged; the verified tree is staged and about to be renamed
+    // into place. Proven through the compiled CLI in
+    // `crates/checkpoint-cli/tests/ws_restore.rs` (see WS_RESTORE_PAUSE_POINTS).
+    "ws-restore:intent-recorded-before-staging",
+    "ws-restore:staged-before-rename",
     // restore-files: a path has been resolved for unlinking and the unlink
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
@@ -348,6 +377,14 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
     // proves the reclaim looks at the restore record again before it
     // renames the tree (docs/HAZARDS.md R13).
     "ws-reclaim:intent-recorded-before-rename",
+];
+
+/// The `ws restore` pause-seam slice of [`PAUSE_POINTS`]: a second restore,
+/// a reclaim, and a target that appears, each met while a restore holds one
+/// of these windows, proven through the compiled CLI.
+pub const WS_RESTORE_PAUSE_POINTS: &[&str] = &[
+    "ws-restore:intent-recorded-before-staging",
+    "ws-restore:staged-before-rename",
 ];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
