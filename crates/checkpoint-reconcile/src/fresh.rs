@@ -502,10 +502,12 @@ where
     let built = fresh_plan(manifest, tree.name_semantics()).and_then(|plan| {
         let mut report = write_fresh_tree(tree, &plan, blobs, options, sync_each)?;
         if durable {
+            // Without a filesystem barrier every file was synced as it was
+            // written; the directories are synced here.
             report.synced = if barrier {
                 tree.sync_filesystem()
             } else {
-                tree.sync_directories()
+                tree.sync_directories().map(|_| true)
             }
             .map_err(|err| {
                 error::refusal(
