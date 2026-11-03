@@ -1,6 +1,7 @@
 //! The `ws` verb namespace (Workspaces v1). `status` is read-only; `adopt`
 //! and `list` (in `ws_registry_verbs`) are the registry; `save` and
-//! `reclaim` (in `ws_reclaim_verbs`) are the lifecycle.
+//! `reclaim` (in `ws_reclaim_verbs`) and `restore` (in `ws_restore_verbs`)
+//! are the lifecycle.
 //!
 //! ```text
 //! ckpt ws status [<path>] [--store <dir>] [--json]
@@ -37,6 +38,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("list") => crate::ws_registry_verbs::cmd_ws_list(parsed, stdout),
         Some("save") => crate::ws_reclaim_verbs::cmd_ws_save(parsed, stdout),
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
+        Some("restore") => crate::ws_restore_verbs::cmd_ws_restore(parsed, stdout),
         Some("release") => crate::ws_stale_verbs::cmd_ws_release(parsed, stdout),
         // The command's own stdout is passed through untouched, so no single
         // JSON document could be all that stdout holds: refused, not ignored.
@@ -50,7 +52,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed, stdout),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status`, `adopt`, `list`, `save`, `run`, `release` or `reclaim` (see `ckpt help`)",
+            "ws takes a subcommand: `ckpt ws status`, `adopt`, `list`, `save`, `run`, `release`, `reclaim` or `restore` (see `ckpt help`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),

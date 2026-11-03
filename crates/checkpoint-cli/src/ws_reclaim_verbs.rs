@@ -610,8 +610,16 @@ fn restore_lines(record: &Record) -> Vec<String> {
         row(
             "restore",
             format!(
-                "ckpt restore-files {head} --root <dir> --accept-different-root --dry-run   \
-                 (<dir> empty, or the tree's old path; then --yes)"
+                "ckpt ws restore {} --dry-run   (puts the workspace back at its path; then \
+                 --yes)",
+                record.name
+            ),
+        ),
+        row(
+            "",
+            format!(
+                "or the files alone: ckpt restore-files {head} --root <empty dir> \
+                 --accept-different-root --dry-run"
             ),
         ),
     ]
@@ -793,14 +801,24 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
         STATE_RECLAIMED => {
             let info = record.reclaim.as_ref();
             Some(format!(
-                "reclaimed{}: rescue head {}, freed {}",
+                "reclaimed{}: rescue head {}, freed {}; `ckpt ws restore {} --dry-run` shows \
+                 how it comes back",
                 info.and_then(|i| i.reclaimed_at.as_deref())
                     .map(|t| format!(" {t}"))
                     .unwrap_or_default(),
                 record.rescue_head.as_deref().unwrap_or("none"),
-                bytes(info.and_then(|i| i.bytes_freed).unwrap_or(0) as f64)
+                bytes(info.and_then(|i| i.bytes_freed).unwrap_or(0) as f64),
+                record.name
             ))
         }
+        checkpoint_workspace::registry::STATE_RESTORING => Some(format!(
+            "RESTORING to {}: a restore stopped part way; `ckpt ws restore {} --yes` finishes it",
+            record
+                .restore
+                .as_ref()
+                .map_or(record.path.as_str(), |op| op.target.as_str()),
+            record.name
+        )),
         _ => None,
     }
 }
