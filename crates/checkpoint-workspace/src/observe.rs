@@ -232,7 +232,8 @@ pub(crate) fn is_metadata_name(name: &str) -> bool {
 /// aside (`ckpt-aside-<pid>-<random>.tmp`), or one it could not put back
 /// (`ckpt-recovered-...`), or a staging directory a `ws restore` left
 /// (`.ckpt-restore-<workspace>-<op>`, H139) or a `ckpt materialize` left
-/// (`.ckpt-materialize-<pid>-<random>`, H144). Such an entry holds bytes whose
+/// (`.ckpt-materialize-<pid>-<random>`, H144) or a `ws new` left
+/// (`.ckpt-wsnew-<workspace>-<op>[-git]`, H148). Such an entry holds bytes whose
 /// original name is recorded nowhere in this tree, so no rescue may hold them
 /// as themselves and no ignore rule may make them disposable (H136).
 pub(crate) fn is_aside_name(name: &str) -> bool {
@@ -240,6 +241,7 @@ pub(crate) fn is_aside_name(name: &str) -> bool {
         || name.starts_with("ckpt-recovered-")
         || name.starts_with(crate::restore::STAGING_PREFIX)
         || name.starts_with(checkpoint_reconcile::FRESH_STAGING_PREFIX)
+        || name.starts_with(crate::create::STAGING_PREFIX)
 }
 
 #[cfg(test)]
@@ -251,6 +253,8 @@ mod aside_name_tests {
             "ckpt-recovered-x",
             ".ckpt-restore-ws-0001-ab",
             ".ckpt-materialize-1f-0123456789abcdef",
+            ".ckpt-wsnew-ws-0123456789abcdef-01234567",
+            ".ckpt-wsnew-ws-0123456789abcdef-01234567-git",
         ] {
             assert!(super::is_aside_name(name), "{name}");
         }
