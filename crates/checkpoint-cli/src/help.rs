@@ -751,7 +751,10 @@ cannot-tell unless --sudo-scan reads them through sudo -n.",
         name: "ws restore",
         group: Group::Workspaces,
         summary: "bring a reclaimed workspace back from its rescue",
-        usage: &["ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--dry-run] [--yes]"],
+        usage: &[
+            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--dry-run] [--yes]",
+            "ckpt ws restore <name|id|path> --abandon",
+        ],
         about: "\
 Brings a reclaimed (or purged) workspace back: the way back from
 `ckpt ws reclaim`. Every object of its verified rescue is read back first;
@@ -772,6 +775,10 @@ restored: --move-back returns it. Rerun to finish a restore that stopped.",
             ),
             ("--dry-run", "print the plan and change nothing"),
             ("--yes", "go ahead (after reading the plan)"),
+            (
+                "--abandon",
+                "let go of an unfinished restore: reclaimed again, nothing deleted",
+            ),
         ],
         exit: "3 when something could not be read or compared.",
         examples: &[

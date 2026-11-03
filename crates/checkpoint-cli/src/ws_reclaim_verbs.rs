@@ -812,7 +812,8 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
             ))
         }
         checkpoint_workspace::registry::STATE_RESTORING => Some(format!(
-            "RESTORING to {}: a restore stopped part way; `ckpt ws restore {} --yes` finishes it",
+            "RESTORING to {}: a restore stopped part way (its rescue is held out of GC retention \
+             until it ends); `ckpt ws restore {} --yes` finishes it, `--abandon` lets go of it",
             record
                 .restore
                 .as_ref()

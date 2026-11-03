@@ -3,6 +3,7 @@
 //! ```text
 //! ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--dry-run] [--yes]
 //!                                [--store <dir>] [--json]
+//! ckpt ws restore <name|id|path> --abandon
 //! ```
 //!
 //! Consequence-first like every verb here that writes a tree: `--dry-run`
@@ -72,7 +73,7 @@ pub(crate) fn cmd_ws_restore(
     let record = registry.resolve(selector)?;
     // One restore of a workspace at a time, held from before the plan is made
     // until the record is ready. A look only asks whether one is running.
-    let _lock = if yes {
+    let _lock = if yes || parsed.flag_bool("abandon") {
         Some(registry.restore_lock(&record.workspace_id)?)
     } else {
         registry.restore_running(&record.workspace_id)?;
@@ -80,6 +81,45 @@ pub(crate) fn cmd_ws_restore(
     };
     // The record as it is now that no other restore can be changing it.
     let record = registry.resolve(&record.workspace_id)?;
+    if parsed.flag_bool("abandon") {
+        if dry_run || parsed.flag("to").is_some() || parsed.flag("name").is_some() {
+            return Err(usage(
+                "--abandon takes no other option: it lets go of an unfinished restore",
+                String::new(),
+            ));
+        }
+        let record = restore::abandon(&registry, &record)?;
+        let mut doc = JsonObject::new();
+        doc.set("schema", JsonValue::Int(restore::RESTORE_SCHEMA));
+        doc.set("action", JsonValue::from("abandoned"));
+        doc.set(
+            "workspace",
+            JsonValue::Object(checkpoint_workspace::reclaim::public_record(&record)),
+        );
+        let left: Vec<String> = record
+            .restore
+            .iter()
+            .flat_map(|op| op.staging.iter())
+            .cloned()
+            .collect();
+        doc.set(
+            "leftovers",
+            JsonValue::Array(left.iter().map(|p| JsonValue::from(p.as_str())).collect()),
+        );
+        let mut lines = vec![format!(
+            "let go of the restore of {}: it is reclaimed again and its rescue is a rescue \
+             again (`ckpt ws restore {} --dry-run` shows how it comes back)",
+            record.name, record.name
+        )];
+        for path in &left {
+            lines.push(row(
+                "leftover",
+                format!("{path} (`{}`)", leftover_command(path)),
+            ));
+        }
+        emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+        return Ok(0);
+    }
     let name = record.name.clone();
     let plan = restore::plan(&registry, record, &options)?;
     let lines = plan_lines(&plan);
@@ -178,8 +218,13 @@ fn plan_lines(plan: &RestorePlan) -> Vec<String> {
     lines.push(row(
         "from",
         format!(
-            "checkpoint {} on head {} ({} files, {}; every object read back and verified: {})",
-            short(&plan.checkpoint),
+            "checkpoint{} {} on head {} ({} files, {}; every object read back and verified: {})",
+            if plan.checkpoints.len() > 1 { "s" } else { "" },
+            plan.checkpoints
+                .iter()
+                .map(|c| short(c))
+                .collect::<Vec<_>>()
+                .join(" + "),
             plan.head,
             plan.files,
             bytes(plan.bytes as f64),
