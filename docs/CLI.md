@@ -782,20 +782,35 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   `damaged` one `ws/reclaim-damaged`, a ready one `ws/restore-not-reclaimed`.
   A workspace whose `ws run` session is still running refuses
   `ws/session-active` (an ended session is cleared).
-- **From what.** The checkpoint the reclaim recorded as its verified rescue
-  (`reclaim.rescue_checkpoint`). Every object its manifest names is read back
-  and re-hashed before anything is written (`ws/rescue-unverified` otherwise,
-  `--dry-run` included). A rescue split over two checkpoints (files changed
-  while its delete was under way) refuses `ws/restore-split-rescue`.
+- **From what.** The checkpoints the reclaim recorded as its verified rescue
+  (`reclaim.rescue_checkpoints`): usually one; more when files changed while
+  its delete was under way and a later checkpoint saved what was left. They
+  are restored as one tree, their union, the later checkpoint winning where
+  both hold a path (`ws/restore-split-conflict` when they cannot be one tree,
+  with the by-hand commands). Every object is read back and re-hashed before
+  anything is written (`ws/rescue-unverified` otherwise, `--dry-run`
+  included), and the first checkpoint must hold exactly the files and bytes
+  the reclaim recorded saving (`ws/restore-rescue-mismatch`). A record from
+  before the list was kept, whose note tells of a split, refuses
+  `ws/restore-split-rescue`.
 - **Where.** The recorded path, or `--to` (relative to the working
-  directory). It must not exist, or be an empty directory that is not a
-  mount point (`ws/restore-target-exists`). Its parent must exist
+  directory), judged where it really leads (its parent made canonical): a
+  recorded path that now leads elsewhere, through a symlink put on it, or a
+  parent that is not the directory the reclaim recorded, refuses
+  `ws/restore-parent-moved` (`--to` that path says it is meant). It must not
+  exist, or be an empty directory that is not a mount point
+  (`ws/restore-target-exists`; one holding a workspace marker refuses
+  `ws/restore-target-adopted`, naming it). Its parent must exist
   (`ws/restore-no-parent`: nothing creates parents) and not be one another
   user can rename in: owned by you or root, and not writable by everyone
   unless sticky (`ws/restore-parent-unsafe`). It may not be the path of,
-  lie inside, or hold another live workspace (`ws/restore-path-claimed`,
-  `ws/restore-inside-workspace`, `ws/restore-contains-workspace`), nor
-  overlap the store (`ws/restore-inside-store`). `--name` gives it another
+  lie inside, or hold another live workspace, its restore target or its
+  trash area (`ws/restore-path-claimed`, `ws/restore-inside-workspace`,
+  `ws/restore-contains-workspace`), nor sit in a trash area
+  (`ws/restore-inside-trash`), nor overlap the store
+  (`ws/restore-inside-store`); these compare real paths, case-folded where
+  the filesystem folds. The one nesting allowed: a workspace adopted inside
+  another comes back to its own path inside that same workspace. `--name` gives it another
   name when its own was taken since (`ws/restore-name-taken`).
 - **How.** Under the workspace's restore lock (`workspaces/.restore-<id>.lock`;
   a second restore of it refuses `ws/restore-busy`) and the store lock, the
@@ -815,7 +830,10 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   commit, and is checked out nowhere, is registered again: `git worktree add
   --no-checkout` into a scratch beside the target, its `.git` moved into the
   tree, `git worktree repair`, `git read-tree HEAD` (no file is written;
-  `git status` shows the edits the tree had). Hooks are off for those calls.
+  `git status` shows the edits the tree had). Hooks are off for those calls
+  and nothing hashes the working files, so no filter runs. A rerun never
+  replaces an index that exists, and leaves a `.git` that is not this
+  restore's registration alone.
   Otherwise (`git.kind: files_only`) the files come back alone and the exact
   commands that re-attach them are printed. A standalone clone's `.git` was
   never rescued: nothing makes one up; the re-clone commands (`init`,
@@ -833,7 +851,15 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   container (through its handle, never across a mount) and puts the record
   back to `reclaimed` with the rescue stamped again. `ckpt ws list` shows
   `RESTORING`. `ws reclaim`, `ws adopt` of its target, `ws save`, `ws run` and
-  `ws release` refuse a restoring workspace; a stale run skips it.
+  `ws release` refuse a restoring workspace; a stale run skips it. A
+  `restoring` record is written as registry schema 2, which a ckpt that
+  predates `ws restore` lists as damaged and does not touch.
+- **Letting go.** `ckpt ws restore <ws> --abandon` puts a `restoring` record
+  (one that stopped, or one whose operation an older ckpt dropped:
+  `ws/restore-record-damaged`) back to `reclaimed` and stamps its rescue
+  again. It deletes nothing and names any staging left. Refused
+  (`ws/restore-placed`) while the tree an earlier run placed stands at the
+  target: finish that with `--yes`.
 
 `--dry-run` prints the plan (the document is
 `checkpoint_workspace::restore::RestorePlan::to_json`: `verdict`, `target`,

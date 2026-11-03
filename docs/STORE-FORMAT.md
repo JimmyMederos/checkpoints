@@ -865,20 +865,28 @@ last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?}`.
 
 `ws restore` adds the state `restoring` and the `restore` object `{op, phase
 (intent | staged | placed | attaching | done | abandoned), target, name,
-checkpoint, marker_nonce (the nonce the restored tree's marker carries; the
+checkpoint, checkpoints: [every checkpoint combined, oldest first],
+from_reclaim (the reclaim it undid, on the ready record) | absent,
+marker_nonce (the nonce the restored tree's marker carries; the
 record takes it when the restore finishes), staging: [paths of every staging
 container an attempt made, written before each is made], tree_identity
 ("device:inode[:birth ns]" of the staged tree, recorded before it is renamed
 into place) | null, git_temp | null, reclaim_op | null, started_at,
 restored_at | null, git | null, note | null}`, kept with `phase: done` on the
-ready record it ends with. A reclaim records `reclaim.git` `{layout, branch,
-head, common_dir, remote}` for it. A restore holds the advisory lock
+ready record it ends with. A `restoring` record is written with `schema: 2`
+(every other state stays schema 1), so a binary that reads only schema 1
+lists it as damaged and never rewrites it. A reclaim records for it
+`reclaim.git` `{layout, branch, head, common_dir, remote}`,
+`reclaim.rescue_checkpoints` (every checkpoint the rescue is made of, oldest
+first; only added to once a delete has begun), `reclaim.parent_identity`
+(`device:inode` of the tree's parent) and `reclaim.inside_workspace` (the
+live workspace it lay in, if any); its `note` is appended to, never
+replaced. A restore holds the advisory lock
 `workspaces/.restore-<workspace_id>.lock` (an empty file) while it runs, and
 removes the head's rescue stamp (`rescue`, `reclaimed_at`) when it begins, so
 retention never closes a rescue that is being restored (it is stamped again
 if the restore is abandoned). A binary that predates these fields drops them
-when it rewrites a record and does not act on a `restoring` record's tree:
-its reclaim refuses the marker, whose nonce is the restore's.
+when it rewrites a record.
 
 Guarantees: registering never moves or deletes anything and writes exactly one
 file into the tree (the marker) plus, for a git tree, one line in the
