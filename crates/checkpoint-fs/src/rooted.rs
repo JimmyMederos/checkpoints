@@ -670,4 +670,4 @@ mod replace_tests;
 mod tests;
 mod tree;
 
-pub use fresh::FreshTree;
+pub use fresh::{FreshDir, FreshTree};

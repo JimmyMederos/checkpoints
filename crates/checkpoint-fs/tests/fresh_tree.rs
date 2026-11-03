@@ -104,20 +104,53 @@ fn an_existing_entry_is_never_opened_truncated_or_followed() {
 }
 
 #[test]
-fn a_held_directory_renamed_away_takes_its_writes_with_it_and_nothing_escapes() {
+fn a_directory_moved_away_or_replaced_is_never_written_through() {
     let base = TempDir::new("fresh-moved");
     let root = StdRootedDir::open(base.path()).unwrap();
     let mut tree = root.create_fresh_tree("t").unwrap();
-    tree.create_dir("d").unwrap();
+    tree.create_dirs(["d", "e"]).unwrap();
     let t = base.path().join("t");
-    // The directory is moved out and a link to somewhere else put at its
-    // name: the held handle is what is written through.
+    // `d` moved out and a link to somewhere else put at its name: the
+    // reopen does not follow it.
     std::fs::rename(t.join("d"), base.path().join("moved")).unwrap();
     std::fs::create_dir(base.path().join("elsewhere")).unwrap();
     std::os::unix::fs::symlink(base.path().join("elsewhere"), t.join("d")).unwrap();
-    tree.write_file("d/x", b"x", None, false).unwrap();
-    assert_eq!(names(&base.path().join("moved")), vec!["x"]);
+    assert!(tree.write_file("d/x", b"x", None, false).is_err());
+    // `e` replaced by another real directory: refused by identity.
+    std::fs::rename(t.join("e"), base.path().join("moved-e")).unwrap();
+    std::fs::create_dir(t.join("e")).unwrap();
+    let err = tree.write_file("e/x", b"x", None, false).unwrap_err();
+    assert_eq!(err.code, "fs/fresh-tree-changed");
     assert!(names(&base.path().join("elsewhere")).is_empty());
+    assert!(names(&base.path().join("moved")).is_empty());
+    assert!(names(&t.join("e")).is_empty());
+}
+
+#[test]
+fn a_wide_tree_needs_no_descriptor_per_directory() {
+    // Creation holds only the handles on the current path; writing holds
+    // one per open directory. 3,000 sibling directories, created in one
+    // call and written one at a time, with every handle dropped in between.
+    let base = TempDir::new("fresh-wide");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let mut tree = root.create_fresh_tree("t").unwrap();
+    let dirs: Vec<String> = (0..3000).map(|i| format!("w/d{i:04}/x")).collect();
+    let mut all: Vec<String> = vec!["w".into()];
+    for d in &dirs {
+        all.push(d.rsplit_once('/').unwrap().0.to_string());
+        all.push(d.clone());
+    }
+    tree.create_dirs(all.iter().map(String::as_str)).unwrap();
+    assert_eq!(tree.directory_count(), 6001);
+    let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = fds();
+    for d in &dirs {
+        let dir = tree.open_dir(d).unwrap();
+        dir.write_file(&format!("{d}/f"), b"f", Some(0o644), false)
+            .unwrap();
+    }
+    // (A margin for the other tests of this binary running beside it.)
+    assert!(fds() < before + 64, "no descriptor is kept per directory");
 }
 
 #[test]

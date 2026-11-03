@@ -449,6 +449,11 @@ impl DirHandle for StdDir {
         rustix::fs::mkdirat(&self.file, name, Mode::from_raw_mode(0o777)).map_err(io::Error::from)
     }
 
+    fn create_dir_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        rustix::fs::mkdirat(&self.file, name, Mode::from_raw_mode(mode & 0o7777))
+            .map_err(io::Error::from)
+    }
+
     fn create_staging(&self, name: &OsStr) -> io::Result<File> {
         let fd = rustix::fs::openat(
             &self.file,

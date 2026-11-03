@@ -505,6 +505,14 @@ pub trait DirHandle: Sized {
     /// Create a direct child directory.
     fn create_dir(&self, name: &OsStr) -> io::Result<()>;
 
+    /// Create a direct child directory with the permission bits `mode` given
+    /// to the creating call (the umask still applies). The default ignores
+    /// `mode` (a backend without POSIX modes).
+    fn create_dir_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        let _ = mode;
+        self.create_dir(name)
+    }
+
     /// Create a staging file in this directory: O_CREAT|O_EXCL|O_WRONLY,
     /// no-follow — it must be impossible to stage through an existing link.
     fn create_staging(&self, name: &OsStr) -> io::Result<File>;

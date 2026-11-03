@@ -1542,7 +1542,8 @@ impl Run<'_> {
         let mut fresh = container.create_fresh_tree("tree")?;
 
         // 2. Materialize: the fresh-tree writer `ckpt materialize` uses
-        // (each directory made once with its handle held, each file created
+        // (each directory made once, entries written a directory at a time
+        // through one reopened and identity-checked handle, each file created
         // at its final name, every blob verified as it is read), under the
         // name rules of the staging tree's own filesystem.
         let reader = StoreReader::new(&self.store);

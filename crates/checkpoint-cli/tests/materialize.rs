@@ -300,3 +300,72 @@ fn the_help_page_names_the_verb_and_its_flags() {
     let overview = world.run(&["--help"]).stdout;
     assert!(overview.contains("materialize"), "{overview}");
 }
+
+/// Review item 1: one held descriptor per directory ran out at the open
+/// file limit (EMFILE). Under `ulimit -n 1024`, 2,500 directories.
+#[test]
+fn more_directories_than_open_files_is_fine() {
+    let world = World::new("many-dirs");
+    for i in 0..2500 {
+        let dir = world.proj().join(format!("many/d{:02}/e{i:04}", i % 40));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), format!("{i}\n")).unwrap();
+    }
+    let out = world.run(&["save"]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    let target = world.out().join("tree");
+    let output = support::with_fd_limit(
+        &world.command(&["materialize", "main", &arg(&target), "--threads", "8"]),
+        1024,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(snapshot(&target), world.expected());
+    assert_eq!(names(&world.out()), vec!["tree"]);
+}
+
+/// Review item 2: under a default ACL the kernel ignores the umask and
+/// masks the group bits with the ACL mask, so skipping the fchmod when the
+/// umask would not strip a bit wrote a 0775 file as 0755. Skipped where
+/// `setfacl` is not installed.
+#[test]
+fn modes_are_exact_under_a_default_acl() {
+    let world = World::new("acl");
+    fs::write(world.proj().join("tool.sh"), b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(
+        world.proj().join("tool.sh"),
+        fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    assert_eq!(world.run(&["save"]).code, 0);
+    let parent = world.out().join("acl");
+    fs::create_dir(&parent).unwrap();
+    let set = std::process::Command::new("setfacl")
+        .args(["-d", "-m", "u::rwx,g::r-x,o::r-x,m::r-x"])
+        .arg(&parent)
+        .status();
+    if !matches!(set, Ok(status) if status.success()) {
+        eprintln!("SKIP: setfacl is not available or the filesystem has no ACLs");
+        return;
+    }
+    let target = parent.join("tree");
+    let out = world.run(&["materialize", "main", &arg(&target)]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    let mode = |rel: &str| {
+        fs::symlink_metadata(target.join(rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(mode("tool.sh"), 0o775);
+    assert_eq!(mode("shared/group-writable.txt"), 0o664);
+    assert_eq!(mode("bin/tool"), 0o755);
+    assert_eq!(mode("secret/owner-only"), 0o600);
+}

@@ -15,7 +15,10 @@
 //! for every file, a randomly named staging file and a rename onto the final
 //! name, because a live tree may hold anything at that name. A directory
 //! this run created a moment ago holds nothing, so [`checkpoint_fs::FreshTree`]
-//! does none of that: each directory is created once and its handle kept;
+//! does none of that: each directory is created once (depth first, holding
+//! only the handles on the current path); entries are written a directory at
+//! a time through one reopened, identity-checked handle, so descriptors stay
+//! bounded by the writer count whatever the number of directories;
 //! each file is created at its final name with `O_CREAT|O_EXCL|O_NOFOLLOW`
 //! and its mode in its parent's held handle; each link with `symlinkat`.
 //! An entry that took a name first is an error, never overwritten or
@@ -79,7 +82,7 @@ use std::sync::{Condvar, Mutex};
 use checkpoint_format::seam::crash_point;
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
-use checkpoint_fs::{FreshTree, NameSemantics, RootedDir};
+use checkpoint_fs::{FreshDir, FreshTree, NameSemantics, RootedDir};
 
 use crate::engine::{default_write_threads, seams_armed, BlobSource, DEFAULT_MAX_BLOB_BYTES};
 use crate::manifest::{TreeManifest, TreeObservation};
@@ -94,12 +97,16 @@ pub const STAGING_PREFIX: &str = ".ckpt-materialize-";
 /// Name of the tree inside its staging container.
 const TREE: &str = "tree";
 
+#[cfg(test)]
+static FAIL_PARENT_SYNC: AtomicBool = AtomicBool::new(false);
+
 /// Default bound on blob bytes held in memory at once.
 pub const DEFAULT_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
 
-/// Files claimed by one worker at a time: neighbours in plan order share a
-/// directory, and a claim per file costs a contended atomic each.
-const CLAIM: usize = 16;
+/// Entries of one directory written under one open of it, at most: a large
+/// directory is split so several writers can share it, and each open costs
+/// a reopen from the tree's root and an identity check.
+const UNIT: usize = 64;
 
 /// Blob bytes that were hashed against their address before they were
 /// returned. Implemented for the store's reader (which re-hashes every copy
@@ -110,6 +117,14 @@ pub trait VerifiedBlobs {
     /// (`cas/corrupt-object`, `cas/missing-object`, ...). `limit` caps what
     /// is read where the source can refuse before reading.
     fn read_verified(&self, hash: &ContentHash, limit: u64) -> Result<Vec<u8>, CheckpointError>;
+
+    /// The object's size, when the source knows it without reading it (a
+    /// pack index). Lets the memory budget and the size check act before
+    /// the bytes are read.
+    fn size_hint(&self, hash: &ContentHash) -> Option<u64> {
+        let _ = hash;
+        None
+    }
 }
 
 impl VerifiedBlobs for checkpoint_cas::BlobReader {
@@ -119,6 +134,12 @@ impl VerifiedBlobs for checkpoint_cas::BlobReader {
         // caps every read at `checkpoint_cas::MAX_READ_BYTES` (the default
         // `max_blob_bytes`; a smaller cap is checked after).
         self.read_bytes(hash)
+    }
+
+    fn size_hint(&self, hash: &ContentHash) -> Option<u64> {
+        // The pack index answers with no system call; a loose object is
+        // one `lstat` (and only objects of 1 MiB and more are loose).
+        self.size(hash).ok()
     }
 }
 
@@ -231,6 +252,31 @@ pub fn fresh_plan(
             JsonObject::from([("path", JsonValue::from(other.path()))]),
         ));
     }
+    // A path below another entry (a file or link `a` and a file `a/x`)
+    // cannot both be written: refused before anything is created, never
+    // discovered half way by an EEXIST.
+    let written: std::collections::HashSet<&str> = plan.effects.iter().map(Effect::path).collect();
+    for effect in &plan.effects {
+        let mut path = effect.path();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if written.contains(parent) {
+                return Err(error::refusal(
+                    "materialize/path-under-entry",
+                    format!(
+                        "the checkpoint holds {:?} and also {parent:?} as a file or link, so \
+                         {parent:?} would have to be a directory and not be one; nothing was \
+                         written",
+                        effect.path()
+                    ),
+                    JsonObject::from([
+                        ("path", JsonValue::from(effect.path())),
+                        ("entry", JsonValue::from(parent)),
+                    ]),
+                ));
+            }
+            path = parent;
+        }
+    }
     Ok(plan)
 }
 
@@ -266,20 +312,40 @@ where
             path = parent;
         }
     }
-    for dir in &dirs {
-        tree.create_dir(dir).map_err(|e| at_path(e, dir))?;
+    // Created depth first, holding only the handles on the current path.
+    tree.create_dirs(dirs.iter().copied())?;
+
+    // Work units: up to UNIT entries of one directory, written through one
+    // open of it, so a writer holds one directory descriptor at a time
+    // whatever the number of directories. Units are in plan order of their
+    // first entry.
+    let effects = &plan.effects;
+    let mut by_dir: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    for (index, effect) in effects.iter().enumerate() {
+        let parent = effect.path().rsplit_once('/').map_or("", |(p, _)| p);
+        by_dir
+            .entry(parent)
+            .or_insert_with(|| {
+                order.push(parent);
+                Vec::new()
+            })
+            .push(index);
     }
+    let mut units: Vec<(&str, Vec<usize>)> = Vec::new();
+    for dir in order {
+        for chunk in by_dir[dir].chunks(UNIT) {
+            units.push((dir, chunk.to_vec()));
+        }
+    }
+    units.sort_by_key(|(_, indices)| indices[0]);
 
     let tree: &FreshTree<D> = tree;
-    let effects = &plan.effects;
     let armed = seams_armed();
     let threads = if armed {
         1
     } else {
-        options
-            .threads
-            .max(1)
-            .min(effects.len().div_ceil(CLAIM).max(1))
+        options.threads.max(1).min(units.len().max(1))
     };
     let gate = InFlight::new(options.bytes_in_flight);
     let next = AtomicUsize::new(0);
@@ -290,28 +356,39 @@ where
     let worker = || {
         let mut mine = FreshReport::default();
         'claims: loop {
-            let start = next.fetch_add(CLAIM, Ordering::Relaxed);
-            if start >= effects.len() {
+            let claim = next.fetch_add(1, Ordering::Relaxed);
+            let Some((dir_rel, indices)) = units.get(claim) else {
+                break;
+            };
+            let fail = |index: usize, err: CheckpointError| {
+                stop.store(true, Ordering::Relaxed);
+                let mut first = failure.lock().unwrap_or_else(|p| p.into_inner());
+                if first.as_ref().is_none_or(|(at, _)| index < *at) {
+                    *first = Some((index, at_path(err, effects[index].path())));
+                }
+            };
+            if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let end = (start + CLAIM).min(effects.len());
-            for (offset, effect) in effects[start..end].iter().enumerate() {
-                let index = start + offset;
+            let dir = match tree.open_dir(dir_rel) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    fail(indices[0], err);
+                    break;
+                }
+            };
+            for &index in indices {
                 if stop.load(Ordering::Relaxed) {
                     break 'claims;
                 }
-                match write_one(tree, effect, blobs, options, &gate, sync_each) {
+                match write_one(&dir, &effects[index], blobs, options, &gate, sync_each) {
                     Ok(Written::File(bytes)) => {
                         mine.files += 1;
                         mine.bytes += bytes;
                     }
                     Ok(Written::Link) => mine.links += 1,
                     Err(err) => {
-                        stop.store(true, Ordering::Relaxed);
-                        let mut first = failure.lock().unwrap_or_else(|p| p.into_inner());
-                        if first.as_ref().is_none_or(|(at, _)| index < *at) {
-                            *first = Some((index, at_path(err, effect.path())));
-                        }
+                        fail(index, err);
                         break 'claims;
                     }
                 }
@@ -358,7 +435,7 @@ enum Written {
 /// One creation: read, cap and re-hash the blob, then create the file at
 /// its final name; or create the link.
 fn write_one<D, S>(
-    tree: &FreshTree<D>,
+    dir: &FreshDir<'_, D>,
     effect: &Effect,
     blobs: &S,
     options: &FreshOptions,
@@ -371,7 +448,7 @@ where
 {
     match effect {
         Effect::CreateLink { path, target } => {
-            tree.create_symlink(path, target)?;
+            dir.create_symlink(path, target)?;
             Ok(Written::Link)
         }
         Effect::CreateFile {
@@ -388,22 +465,30 @@ where
                 ));
             };
             let hash = ContentHash::new(hash)?;
-            let claimed = size.unwrap_or(0).min(options.max_blob_bytes);
-            let _held = gate.reserve(claimed);
+            // What the memory budget reserves BEFORE the read: the size the
+            // manifest claims, or the store knows, or (neither) the cap. A
+            // claim the store contradicts, or the bytes contradict, is
+            // refused: the budget must not rest on a number that is wrong.
+            let known = blobs.size_hint(&hash);
+            if let (Some(claimed), Some(known)) = (size, known) {
+                if *claimed != known {
+                    return Err(size_mismatch(&hash, *claimed, known));
+                }
+            }
+            let expected = size.or(known);
+            if let Some(expected) = expected.filter(|&n| n > options.max_blob_bytes) {
+                return Err(too_large(&hash, expected, options.max_blob_bytes));
+            }
+            let _held = gate.reserve(expected.unwrap_or(options.max_blob_bytes));
             let bytes = blobs.read_verified(&hash, options.max_blob_bytes)?;
             if bytes.len() as u64 > options.max_blob_bytes {
-                return Err(error::refusal(
-                    "reconcile/blob-too-large",
-                    "blob exceeds the materialization read cap",
-                    JsonObject::from([
-                        ("hash", JsonValue::Str(hash.as_str().to_string())),
-                        ("size", JsonValue::Int(bytes.len() as i64)),
-                        ("limit", JsonValue::Int(options.max_blob_bytes as i64)),
-                    ]),
-                ));
+                return Err(too_large(&hash, bytes.len() as u64, options.max_blob_bytes));
+            }
+            if let Some(expected) = expected.filter(|&n| n != bytes.len() as u64) {
+                return Err(size_mismatch(&hash, expected, bytes.len() as u64));
             }
             let mode = mode.filter(|_| options.mode_observable);
-            tree.write_file(path, &bytes, mode, sync_each)?;
+            dir.write_file(path, &bytes, mode, sync_each)?;
             Ok(Written::File(bytes.len() as u64))
         }
         other => Err(error::refusal(
@@ -503,11 +588,13 @@ where
         let mut report = write_fresh_tree(tree, &plan, blobs, options, sync_each)?;
         if durable {
             // Without a filesystem barrier every file was synced as it was
-            // written; the directories are synced here.
+            // written and the directories are synced here; where directories
+            // cannot be synced at all (Windows) the answer is the honest
+            // `false` (R5), the files having been flushed one by one.
             report.synced = if barrier {
                 tree.sync_filesystem()
             } else {
-                tree.sync_directories().map(|_| true)
+                tree.sync_directories()
             }
             .map_err(|err| {
                 error::refusal(
@@ -603,15 +690,66 @@ impl<D: DirHandle> StagedTree<'_, D> {
             let cleaned = remove_staged(self.parent, &container, &self.container_name, &paths);
             return Err(with_leftover(err, cleaned.err(), &self.container_name));
         }
-        if self.durable {
-            // Through the held handle: the rename was into THIS directory.
-            self.parent.sync_held_directory()?;
-        }
+        let mut report = std::mem::take(&mut self.report);
+        // Through the held handle: the rename was into THIS directory.
+        let parent_synced = if self.durable {
+            #[cfg(test)]
+            if FAIL_PARENT_SYNC.load(Ordering::SeqCst) {
+                Some(Err(error::refusal(
+                    "fs/io",
+                    "injected sync failure",
+                    JsonObject::new(),
+                )))
+            } else {
+                Some(self.parent.sync_held_directory())
+            }
+            #[cfg(not(test))]
+            Some(self.parent.sync_held_directory())
+        } else {
+            None
+        };
         crash_point("fresh-tree:placed-staging-left");
         drop(container);
-        let mut report = std::mem::take(&mut self.report);
         if self.parent.remove_empty_dir(&self.container_name).is_err() {
             report.staging_left = Some(self.container_name.clone());
+        }
+        match parent_synced {
+            None => {}
+            Some(Ok(synced)) => report.synced &= synced,
+            // Placed, but the rename may not survive a power loss: the
+            // caller asked for a durable tree and is told it is not one.
+            Some(Err(err)) => {
+                let mut detail = JsonObject::from([
+                    ("target", JsonValue::from(self.target.as_str())),
+                    ("placed", JsonValue::Bool(true)),
+                    ("code", JsonValue::from(err.code)),
+                ]);
+                detail.set(
+                    "staging_left",
+                    report
+                        .staging_left
+                        .clone()
+                        .map(JsonValue::from)
+                        .unwrap_or(JsonValue::Null),
+                );
+                let left = report
+                    .staging_left
+                    .as_deref()
+                    .map(|name| {
+                        format!(" The empty staging directory {name} beside it is left; remove it.")
+                    })
+                    .unwrap_or_default();
+                return Err(error::refusal(
+                    "materialize/placed-not-durable",
+                    format!(
+                        "the new tree was placed at {:?}, complete and verified, but the \
+                         directory holding it could not be synced ({}), so the rename may not \
+                         survive a power loss.{left}",
+                        self.target, err.message
+                    ),
+                    detail,
+                ));
+            }
         }
         Ok(report)
     }
@@ -678,6 +816,34 @@ fn remove_staged<D: DirHandle>(
     drop(tree);
     container.remove_empty_dir(TREE)?;
     parent.remove_empty_dir(container_name)
+}
+
+fn too_large(hash: &ContentHash, size: u64, limit: u64) -> CheckpointError {
+    error::refusal(
+        "reconcile/blob-too-large",
+        "blob exceeds the materialization read cap",
+        JsonObject::from([
+            ("hash", JsonValue::Str(hash.as_str().to_string())),
+            ("size", JsonValue::Int(size as i64)),
+            ("limit", JsonValue::Int(limit as i64)),
+        ]),
+    )
+}
+
+fn size_mismatch(hash: &ContentHash, claimed: u64, actual: u64) -> CheckpointError {
+    error::refusal(
+        "materialize/size-mismatch",
+        format!(
+            "the checkpoint says object {} is {claimed} bytes and the store holds {actual}; \
+             nothing was placed",
+            hash.as_str()
+        ),
+        JsonObject::from([
+            ("hash", JsonValue::Str(hash.as_str().to_string())),
+            ("claimed", JsonValue::Int(claimed as i64)),
+            ("actual", JsonValue::Int(actual as i64)),
+        ]),
+    )
 }
 
 fn target_exists(target: &str, how: &str) -> CheckpointError {
@@ -785,5 +951,58 @@ impl Drop for Reservation<'_> {
         if wake {
             self.gate.freed.notify_all();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod placement_tests {
+    use super::*;
+
+    struct One(Vec<u8>);
+    impl BlobSource for &One {
+        fn read_blob(&self, _hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Review item 5: a parent sync that failed after the rename returned a
+    /// plain I/O error, with the tree placed and its container left. It is
+    /// the typed `materialize/placed-not-durable`, saying the tree is there,
+    /// and the empty container is removed first.
+    #[test]
+    fn a_failed_parent_sync_after_the_rename_says_placed_not_durable() {
+        let base = std::env::temp_dir().join(format!("ckpt-place-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let blob = One(b"x".to_vec());
+        let manifest = TreeManifest::new(
+            None,
+            Vec::new(),
+            None,
+            vec![crate::ManifestEntry::File {
+                path: "f".into(),
+                hash: Some(checkpoint_format::sha256_hex(b"x")),
+                size: Some(1),
+                mode: None,
+            }],
+        )
+        .unwrap();
+        let parent = checkpoint_fs::StdRootedDir::open(&base).unwrap();
+        FAIL_PARENT_SYNC.store(true, Ordering::SeqCst);
+        let result = materialize_new_tree(
+            &parent,
+            "out",
+            &manifest,
+            &Rehashing(&blob),
+            &FreshOptions::default(),
+        );
+        FAIL_PARENT_SYNC.store(false, Ordering::SeqCst);
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "materialize/placed-not-durable");
+        assert_eq!(err.detail.get("placed"), Some(&JsonValue::Bool(true)));
+        assert_eq!(std::fs::read(base.join("out/f")).unwrap(), b"x");
+        let names: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
+        assert_eq!(names.len(), 1, "only the placed tree");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -785,13 +785,19 @@ rescue: there is nothing to rescue.
   (`materialize/no-parent`: materialize creates no parents), is resolved to its
   real path (symlinks too, like any path you type), and must not be one other
   users can rename entries in (owned by another user, or writable by everyone
-  without the sticky bit: `materialize/parent-unsafe`). A target inside the
+  without the sticky bit: `materialize/parent-unsafe`; a group-writable parent
+  is accepted, as by `ws restore`, since a user-private group is the common
+  case; Windows does not check the owner or permissions). A target inside the
   store refuses `materialize/target-in-store`.
 - **How.** The tree is built in a private directory beside the target,
-  `<parent>/.ckpt-materialize-<pid>-<random>/tree` (mode 700), every directory
-  created once and held open, every file created at its final name with
-  `O_CREAT|O_EXCL|O_NOFOLLOW` and its mode, every link with `symlinkat`, on up
-  to `--threads` writers (default: the machine's cores, at most 8). Every blob
+  `<parent>/.ckpt-materialize-<pid>-<random>/tree` (created mode 700; on
+  Windows, which has no POSIX modes, it inherits the parent's permissions),
+  every directory created once, every file created at its final name with
+  `O_CREAT|O_EXCL|O_NOFOLLOW` and its mode (always set again on the open file,
+  so neither the umask nor a default ACL changes it), every link with
+  `symlinkat`, on up to `--threads` writers (default: the machine's cores, at
+  most 8), each holding one directory open at a time (a tree with more
+  directories than the open-file limit is fine). Every blob
   is hashed against its address as it is read (packed or loose): a damaged or
   missing object stops the run (`cas/corrupt-object`, `cas/missing-object`,
   exit 1) and nothing is placed. The finished tree is placed with one
@@ -807,6 +813,10 @@ rescue: there is nothing to rescue.
   8.3 aliases and case collisions refuse the whole run before anything is
   written, HAZARDS.md W23/W24). A path inside `.git`, the store or another
   protected boundary is not written, and the report says so (`not_written`).
+  A checkpoint that holds a path below another of its entries (a file or link
+  `a` and a file `a/x`) refuses `materialize/path-under-entry`, and an object
+  whose size disagrees with the checkpoint's claim refuses
+  `materialize/size-mismatch`, both before anything is placed.
   Manifests record no directories: an empty directory does not come back,
   and directories get the umask's mode.
 - **Durability.** By default the staged tree is synced to disk with one
@@ -815,7 +825,11 @@ rescue: there is nothing to rescue.
   so a tree that was reported survives a power loss. `--no-sync` skips both:
   for a tree that can be made again from the store, which holds every byte of
   it (a power loss shortly after can lose or tear files in a tree that was
-  reported). Nothing else changes with it.
+  reported). Nothing else changes with it. If the parent cannot be synced
+  after the rename, the tree is in place but the run refuses
+  `materialize/placed-not-durable` (`details.placed: true`). On Windows files
+  are flushed one by one and directories cannot be synced, so `synced` is
+  `false` there even without `--no-sync`.
 - **Crashes.** A run killed before the rename leaves only its
   `.ckpt-materialize-*` directory, which nothing reads; remove it. After the
   rename the whole tree is at the target (HAZARDS.md H144). `ws reclaim`

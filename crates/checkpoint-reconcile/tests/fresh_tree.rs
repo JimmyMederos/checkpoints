@@ -496,3 +496,104 @@ fn a_blob_over_the_cap_is_refused_before_it_is_written() {
     assert_eq!(err.code, "reconcile/blob-too-large");
     assert!(names_in(&tmp.0).is_empty());
 }
+
+/// Review item 3: a path under another entry (a link or a file named `a`
+/// and a file `a/x`) made the directory pass create `a`, then failed with a
+/// raw EEXIST and left the staging behind. Refused typed in the plan, before
+/// anything is created.
+#[test]
+fn a_path_under_another_entry_is_refused_before_anything_is_written() {
+    let mut blobs = MapBlobs::default();
+    let hash = sha256_hex(b"x");
+    blobs.0.insert(hash.clone(), b"x".to_vec());
+    let file = |path: &str| ManifestEntry::File {
+        path: path.into(),
+        hash: Some(hash.clone()),
+        size: Some(1),
+        mode: Some(0o644),
+    };
+    let link = ManifestEntry::Link {
+        path: "a".into(),
+        target: "/tmp".into(),
+    };
+    for entries in [vec![link, file("a/x")], vec![file("a"), file("a/b/x")]] {
+        let manifest = TreeManifest::new(None, Vec::new(), None, entries).unwrap();
+        assert_eq!(
+            fresh_plan(&manifest, NameSemantics::default())
+                .unwrap_err()
+                .code,
+            "materialize/path-under-entry"
+        );
+        let tmp = TempDir::new("under");
+        let parent = StdRootedDir::open(&tmp.0).unwrap();
+        let err = materialize_new_tree(&parent, "out", &manifest, &Rehashing(&blobs), &options(4))
+            .unwrap_err();
+        assert_eq!(err.code, "materialize/path-under-entry");
+        assert!(names_in(&tmp.0).is_empty(), "{:?}", names_in(&tmp.0));
+    }
+}
+
+/// Review item 4: the memory budget reserved the manifest's size claim, so a
+/// claim of 0 (or none) let every thread hold a whole blob regardless of
+/// `bytes_in_flight`. A claim that disagrees with the object is refused; an
+/// object with no claim reserves the cap.
+#[test]
+fn a_size_claim_that_disagrees_with_the_object_is_refused() {
+    let mut blobs = MapBlobs::default();
+    let mut entries = Vec::new();
+    for i in 0..16u8 {
+        let body = vec![i; 64 * 1024];
+        let hash = sha256_hex(&body);
+        blobs.0.insert(hash.clone(), body);
+        entries.push(ManifestEntry::File {
+            path: format!("f{i:02}"),
+            hash: Some(hash),
+            size: Some(0),
+            mode: None,
+        });
+    }
+    let manifest = TreeManifest::new(None, Vec::new(), None, entries.clone()).unwrap();
+    let tmp = TempDir::new("size-lie");
+    let parent = StdRootedDir::open(&tmp.0).unwrap();
+    let err = materialize_new_tree(
+        &parent,
+        "out",
+        &manifest,
+        &Rehashing(&blobs),
+        &FreshOptions {
+            bytes_in_flight: 1,
+            ..options(8)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "materialize/size-mismatch");
+    assert!(names_in(&tmp.0).is_empty());
+    // No claim at all: written, one at a time under a 1-byte budget.
+    let unclaimed: Vec<ManifestEntry> = entries
+        .into_iter()
+        .map(|e| match e {
+            ManifestEntry::File {
+                path, hash, mode, ..
+            } => ManifestEntry::File {
+                path,
+                hash,
+                size: None,
+                mode,
+            },
+            other => other,
+        })
+        .collect();
+    let manifest = TreeManifest::new(None, Vec::new(), None, unclaimed).unwrap();
+    let report = materialize_new_tree(
+        &parent,
+        "ok",
+        &manifest,
+        &Rehashing(&blobs),
+        &FreshOptions {
+            bytes_in_flight: 1,
+            ..options(8)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.files, 16);
+}

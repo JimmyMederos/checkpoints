@@ -245,3 +245,24 @@ pub fn stamped(sb: &Sandbox, id: &str) -> bool {
         .and_then(|h| h.as_object().and_then(|o| o.get("rescue").cloned()))
         == Some(JsonValue::Bool(true))
 }
+
+/// `command`, run by `sh` under a soft limit of `n` open files (`ulimit -n`),
+/// with the same working directory and environment.
+pub fn with_fd_limit(command: &Command, n: u32) -> Command {
+    let mut limited = Command::new("/bin/sh");
+    limited
+        .arg("-c")
+        .arg(format!("ulimit -n {n} && exec \"$0\" \"$@\""))
+        .arg(command.get_program())
+        .args(command.get_args());
+    if let Some(dir) = command.get_current_dir() {
+        limited.current_dir(dir);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => limited.env(key, value),
+            None => limited.env_remove(key),
+        };
+    }
+    limited
+}

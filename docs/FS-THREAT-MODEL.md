@@ -444,10 +444,14 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `ws restore`) is the same acquisition by creation, held tighter: its root is
   created exclusively (`RootedDir::create_fresh_tree`, inside a private
   container from `RootedDir::create_private_dir`), each directory below it is
-  created once with `mkdirat` and its no-follow handle kept, and every file
+  created once with `mkdirat`, opened no-follow and its identity recorded
+  (depth first, holding only the handles on the current path), and every file
   and link is created exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`, `symlinkat`) at
-  its final name in its parent's held handle. Nothing is walked from the root
-  again, no staging name or rename-over is used, and nothing that exists is
+  its final name through its parent, reopened from the tree's root in one
+  `openat2(RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH)` and refused unless it is the
+  inode recorded (`fs/fresh-tree-changed`): one open per directory batch, not
+  per file, and descriptors bounded by the writer count. Nothing is walked
+  per file, no staging name or rename-over is used, and nothing that exists is
   ever opened for writing, because nothing can be there that this build did
   not make; anything that is fails the build. The finished tree is placed by
   one no-replace rename between held handles (`rename_noreplace_into`) after
