@@ -116,7 +116,7 @@ Use the fresh-output recovery workflow here; consult
 [its limits](docs/SUPPORTED-WORKFLOW.md#limits) before considering destructive
 commands.
 
-## Agent boxes: `ws run`, `ws release`, `ws reclaim --stale`
+## Agent boxes: `ws run`, `ws release`, `ws reclaim --stale`, `ws restore`
 
 Linux only, and experimental. For one person's machine running many coding
 agents, each in its own adopted working tree, these commands decide when a
@@ -128,7 +128,16 @@ ckpt ws release agent                  # or say by hand that it is done (--undo 
 ckpt ws reclaim --stale --dry-run --sudo-scan   # what a run would take, and why the rest stay
 ckpt ws reclaim --stale --yes --released-only --sudo-scan
 ckpt ws reclaim agent --move-back      # return a quarantined or held tree
+ckpt ws restore agent --dry-run        # bring a reclaimed (purged) tree back
 ```
+
+Reclaiming is parking, not deleting for good: `ws restore` unparks. It
+verifies the rescue, builds the tree in a private directory beside its old
+path, checks it against the checkpoint exactly and renames it into place
+without replacing anything, under the same workspace id. A linked worktree
+whose branch did not move is registered with git again; otherwise the files
+come back with the commands that re-attach them printed. Build output
+(`.ckptignore`) was never saved and must be rebuilt.
 
 - `ws run` starts the command in the tree inside a systemd user scope. While
   any process in the scope runs, no stale run takes the tree; when systemd no

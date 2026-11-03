@@ -766,6 +766,83 @@ back.
 Exit 0, or 3 when any row or action is `cannot_tell` or a registry file is
 damaged.
 
+## Bringing a workspace back: `ws restore`
+
+`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--dry-run] [--yes]`
+is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
+--stale`): park, then unpark. The protocol and its crash seams are in
+`checkpoint_workspace::restore`; the hazards are H139-H143 in
+[HAZARDS.md](HAZARDS.md#workspace-restore-ws-restore).
+
+- **Which workspaces.** A `reclaimed` record, or a `restoring` one a run that
+  stopped left (the next run resumes or finishes it). A quarantined or held
+  workspace still has its tree in the trash area: refused with
+  `ws/restore-quarantined`, `--move-back` returns it as it is. An ordinary
+  reclaim that has not finished refuses `ws/restore-reclaim-unfinished`, a
+  `damaged` one `ws/reclaim-damaged`, a ready one `ws/restore-not-reclaimed`.
+  A workspace whose `ws run` session is still running refuses
+  `ws/session-active` (an ended session is cleared).
+- **From what.** The checkpoint the reclaim recorded as its verified rescue
+  (`reclaim.rescue_checkpoint`). Every object its manifest names is read back
+  and re-hashed before anything is written (`ws/rescue-unverified` otherwise,
+  `--dry-run` included). A rescue split over two checkpoints (files changed
+  while its delete was under way) refuses `ws/restore-split-rescue`.
+- **Where.** The recorded path, or `--to` (relative to the working
+  directory). It must not exist, or be an empty directory that is not a
+  mount point (`ws/restore-target-exists`). Its parent must exist
+  (`ws/restore-no-parent`: nothing creates parents) and not be one another
+  user can rename in: owned by you or root, and not writable by everyone
+  unless sticky (`ws/restore-parent-unsafe`). It may not be the path of,
+  lie inside, or hold another live workspace (`ws/restore-path-claimed`,
+  `ws/restore-inside-workspace`, `ws/restore-contains-workspace`), nor
+  overlap the store (`ws/restore-inside-store`). `--name` gives it another
+  name when its own was taken since (`ws/restore-name-taken`).
+- **How.** Under the workspace's restore lock (`workspaces/.restore-<id>.lock`;
+  a second restore of it refuses `ws/restore-busy`) and the store lock, the
+  record becomes `restoring` and the head's rescue stamp comes off in the
+  same turn (GC retention never closes an unstamped workspace head). The
+  tree is built in a private container `<parent>/.ckpt-restore-<id>-<rand>/`
+  (mode 700, named in the record before it is made), compared with the
+  checkpoint exactly (nothing ignored, every file re-hashed, modes and links,
+  nothing extra: `ws/restore-verify-failed`), made durable with one
+  filesystem barrier, given a marker with a fresh nonce, and renamed into
+  place with a rename that replaces nothing, between held directories. A
+  target that appeared meanwhile wins (`ws/restore-target-appeared`). Then
+  the record is `ready` at the target with the same workspace id, the fresh
+  nonce, no release and no session, and `restore` keeps what was done
+  (`phase: done`).
+- **Git.** A linked worktree whose branch still points at the recorded
+  commit, and is checked out nowhere, is registered again: `git worktree add
+  --no-checkout` into a scratch beside the target, its `.git` moved into the
+  tree, `git worktree repair`, `git read-tree HEAD` (no file is written;
+  `git status` shows the edits the tree had). Hooks are off for those calls.
+  Otherwise (`git.kind: files_only`) the files come back alone and the exact
+  commands that re-attach them are printed. A standalone clone's `.git` was
+  never rescued: nothing makes one up; the re-clone commands (`init`,
+  `remote add`, `fetch`, `reset --mixed <commit>`) are printed. A reclaim
+  recorded by an older binary has no branch or commit: files only.
+- **Not restored.** What `.ckptignore` names (never rescued), empty
+  directories, directory modes, ownership, extended attributes, timestamps.
+- **Interrupted.** A run killed before the rename leaves the target as it
+  was and the record `restoring`; the next run starts a new attempt and
+  names the container the killed one left, with `rm -rf -- <path>`: nothing
+  removes another run's staging for you. A run killed after the rename left
+  the whole verified tree; the next one recognises it by its identity
+  (device, inode and birth time) and the operation's nonce, and finishes git
+  and the record. A failure that is not a crash removes this run's own
+  container (through its handle, never across a mount) and puts the record
+  back to `reclaimed` with the rescue stamped again. `ckpt ws list` shows
+  `RESTORING`. `ws reclaim`, `ws adopt` of its target, `ws save`, `ws run` and
+  `ws release` refuse a restoring workspace; a stale run skips it.
+
+`--dry-run` prints the plan (the document is
+`checkpoint_workspace::restore::RestorePlan::to_json`: `verdict`, `target`,
+`target_state`, `checkpoint`, `git`, `blockers`, ...) and writes nothing;
+without `--yes` the plan is printed and refused (`ws/restore-needs-yes`).
+`--yes --json` prints `RestoreReport::to_json` (`action: restored`, the
+ready `workspace`, `git: { kind, detail, commands }`, `leftovers`). Exit 0,
+1 for a refusal, 3 when something could not be read.
+
 ## Agent sessions: `ws run`
 
 `ckpt ws run <workspace> -- <command> [args...]` runs the command in the
