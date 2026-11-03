@@ -909,6 +909,33 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "rename", from))
     }
 
+    /// Rename the entry `from` of THIS directory (one component) to `to` in
+    /// `dest` (one component), without replacing anything, as one
+    /// `renameat`-style call between the two directories these authorities
+    /// hold open. Unlike [`Self::rename_noreplace`] no path is resolved at
+    /// all: a directory on the way renamed aside and replaced after these
+    /// handles were opened changes nothing, the held ones are what is moved
+    /// through (`ws restore` places its staged tree this way).
+    pub fn rename_noreplace_into(
+        &self,
+        from: &str,
+        dest: &RootedDir<D>,
+        to: &str,
+    ) -> Result<(), CheckpointError> {
+        for name in [from, to] {
+            if validate_rel_path(name)?.len() != 1 {
+                return Err(io_err(
+                    io::Error::from(io::ErrorKind::InvalidInput),
+                    "rename_noreplace_into takes single names",
+                    name,
+                ));
+            }
+        }
+        self.root
+            .rename_noreplace(OsStr::new(from), &dest.root, OsStr::new(to))
+            .map_err(|e| io_err(e, "rename", from))
+    }
+
     /// [`Self::walk_parent`] one component at a time with the kernel refusing
     /// to cross any mount (`RESOLVE_NO_XDEV`); the same forbidden-identity
     /// and no-follow rules apply.
