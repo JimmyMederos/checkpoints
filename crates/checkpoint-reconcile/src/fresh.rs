@@ -33,11 +33,17 @@
 //!
 //! # Integrity
 //!
-//! Every blob is read through the [`BlobSource`] port, capped at
-//! [`FreshOptions::max_blob_bytes`] and RE-HASHED here against its content
-//! address before a byte of it is written (the engine's unconditional law,
-//! review F2): a damaged or missing object fails the materialization, the
-//! staging is removed, and no target appears. Blob bytes held in memory at
+//! Every blob is hashed against its content address exactly once before a
+//! byte of it is written, by code this workspace owns: [`VerifiedBlobs`] is
+//! implemented for the store's own [`checkpoint_cas::BlobReader`], whose
+//! every read re-hashes the copy it serves (packed or loose) and never
+//! serves one that does not match (`cas/corrupt-object`); any other
+//! [`BlobSource`] goes through [`Rehashing`], which re-hashes what the port
+//! returns (the engine's unconditional law, review F2). Hashing a second
+//! time here would double the CPU cost of the whole materialization for
+//! nothing. Every read is also capped at [`FreshOptions::max_blob_bytes`].
+//! A damaged or missing object fails the materialization, the staging is
+//! removed, and no target appears. Blob bytes held in memory at
 //! once are bounded by [`FreshOptions::bytes_in_flight`] (a blob larger than
 //! the whole budget runs alone).
 //!
@@ -94,6 +100,49 @@ pub const DEFAULT_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
 /// Files claimed by one worker at a time: neighbours in plan order share a
 /// directory, and a claim per file costs a contended atomic each.
 const CLAIM: usize = 16;
+
+/// Blob bytes that were hashed against their address before they were
+/// returned. Implemented for the store's reader (which re-hashes every copy
+/// it serves) and for [`Rehashing`] over any other [`BlobSource`]; nothing
+/// else should implement it.
+pub trait VerifiedBlobs {
+    /// The bytes at `hash`, verified, or the read's refusal
+    /// (`cas/corrupt-object`, `cas/missing-object`, ...). `limit` caps what
+    /// is read where the source can refuse before reading.
+    fn read_verified(&self, hash: &ContentHash, limit: u64) -> Result<Vec<u8>, CheckpointError>;
+}
+
+impl VerifiedBlobs for checkpoint_cas::BlobReader {
+    fn read_verified(&self, hash: &ContentHash, _limit: u64) -> Result<Vec<u8>, CheckpointError> {
+        // `read_bytes` re-hashes the stored bytes of whichever copy it
+        // serves and refuses `cas/corrupt-object` when none matches; it
+        // caps every read at `checkpoint_cas::MAX_READ_BYTES` (the default
+        // `max_blob_bytes`; a smaller cap is checked after).
+        self.read_bytes(hash)
+    }
+}
+
+/// Any [`BlobSource`], with every blob re-hashed here before it is served.
+pub struct Rehashing<S>(pub S);
+
+impl<S: BlobSource> VerifiedBlobs for Rehashing<S> {
+    fn read_verified(&self, hash: &ContentHash, _limit: u64) -> Result<Vec<u8>, CheckpointError> {
+        let bytes = self.0.read_blob(hash)?;
+        let actual = checkpoint_format::sha256_hex(&bytes);
+        if actual != hash.as_str() {
+            return Err(error::integrity_error(
+                "cas/corrupt-object",
+                "object bytes do not hash to their content address",
+                JsonObject::from([
+                    ("hash", JsonValue::Str(hash.as_str().to_string())),
+                    ("actual", JsonValue::Str(actual)),
+                    ("quarantined", JsonValue::Null),
+                ]),
+            ));
+        }
+        Ok(bytes)
+    }
+}
 
 /// Whether the placed tree must survive a power loss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +251,7 @@ pub fn write_fresh_tree<D, S>(
 ) -> Result<FreshReport, CheckpointError>
 where
     D: DirHandle + Sync,
-    S: BlobSource + Sync + ?Sized,
+    S: VerifiedBlobs + Sync + ?Sized,
 {
     // Every directory a creation needs, ancestors included, sorted so a
     // parent precedes its children ("a" < "a/b"). Manifests record no
@@ -316,7 +365,7 @@ fn write_one<D, S>(
 ) -> Result<Written, CheckpointError>
 where
     D: DirHandle,
-    S: BlobSource + ?Sized,
+    S: VerifiedBlobs + ?Sized,
 {
     match effect {
         Effect::CreateLink { path, target } => {
@@ -339,7 +388,7 @@ where
             let hash = ContentHash::new(hash)?;
             let claimed = size.unwrap_or(0).min(options.max_blob_bytes);
             let _held = gate.reserve(claimed);
-            let bytes = blobs.read_blob(&hash)?;
+            let bytes = blobs.read_verified(&hash, options.max_blob_bytes)?;
             if bytes.len() as u64 > options.max_blob_bytes {
                 return Err(error::refusal(
                     "reconcile/blob-too-large",
@@ -348,19 +397,6 @@ where
                         ("hash", JsonValue::Str(hash.as_str().to_string())),
                         ("size", JsonValue::Int(bytes.len() as i64)),
                         ("limit", JsonValue::Int(options.max_blob_bytes as i64)),
-                    ]),
-                ));
-            }
-            // RE-HASH BEFORE A BYTE IS WRITTEN, whatever the port promises.
-            let actual = checkpoint_format::sha256_hex(&bytes);
-            if actual != hash.as_str() {
-                return Err(error::integrity_error(
-                    "cas/corrupt-object",
-                    "object bytes do not hash to their content address",
-                    JsonObject::from([
-                        ("hash", JsonValue::Str(hash.as_str().to_string())),
-                        ("actual", JsonValue::Str(actual)),
-                        ("quarantined", JsonValue::Null),
                     ]),
                 ));
             }
@@ -387,7 +423,7 @@ pub fn materialize_new_tree<D, S>(
 ) -> Result<FreshReport, CheckpointError>
 where
     D: DirHandle + Sync,
-    S: BlobSource + Sync + ?Sized,
+    S: VerifiedBlobs + Sync + ?Sized,
 {
     stage_new_tree(parent, target, manifest, blobs, options)?.place()
 }
@@ -422,7 +458,7 @@ pub fn stage_new_tree<'p, D, S>(
 ) -> Result<StagedTree<'p, D>, CheckpointError>
 where
     D: DirHandle + Sync,
-    S: BlobSource + Sync + ?Sized,
+    S: VerifiedBlobs + Sync + ?Sized,
 {
     if checkpoint_fs::validate_rel_path(target)?.len() != 1 {
         return Err(error::refusal(
@@ -513,7 +549,8 @@ impl<D: DirHandle> StagedTree<'_, D> {
     /// Rename the tree to `target` in the parent, as one no-replace rename
     /// between the held container and parent handles: whatever took the
     /// name since [`stage_new_tree`] looked wins (`materialize/target-appeared`,
-    /// nothing at it touched, the staging removed). Durable: the parent is
+    /// nothing at it touched, the staging removed). A parent opened by path
+    /// whose path no longer names it refuses `materialize/parent-moved` first. Durable: the parent is
     /// synced after the rename. Then the empty container is removed (a
     /// failure there is [`FreshReport::staging_left`], not an error).
     pub fn place(mut self) -> Result<FreshReport, CheckpointError> {
@@ -526,6 +563,22 @@ impl<D: DirHandle> StagedTree<'_, D> {
             .container
             .take()
             .expect("a staged tree has its container");
+        // The parent's path still names the directory held since the start
+        // (R2): otherwise the tree would be placed somewhere the path the
+        // caller gave no longer leads.
+        if let Err(err) = self.parent.revalidate_binding() {
+            let cleaned = remove_staged(self.parent, &container, &self.container_name, &paths);
+            let err = error::refusal(
+                "materialize/parent-moved",
+                format!(
+                    "the directory the new tree was to be placed in was moved or replaced \
+                     while it was written ({}); nothing was placed",
+                    err.message
+                ),
+                JsonObject::from([("target", JsonValue::from(self.target.as_str()))]),
+            );
+            return Err(with_leftover(err, cleaned.err(), &self.container_name));
+        }
         if let Err(err) = container.rename_noreplace_into(TREE, self.parent, &self.target) {
             let appeared = self.parent.metadata(&self.target).ok().flatten().is_some();
             let err = if appeared {
@@ -547,7 +600,8 @@ impl<D: DirHandle> StagedTree<'_, D> {
             return Err(with_leftover(err, cleaned.err(), &self.container_name));
         }
         if self.durable {
-            self.parent.sync_directory("")?;
+            // Through the held handle: the rename was into THIS directory.
+            self.parent.sync_held_directory()?;
         }
         crash_point("fresh-tree:placed-staging-left");
         drop(container);
@@ -676,10 +730,18 @@ fn at_path(mut err: CheckpointError, path: &str) -> CheckpointError {
 
 /// Bytes of blob content in memory at once, bounded. A reservation larger
 /// than the whole budget waits until nothing else is held, then runs alone.
+/// Releasing wakes waiters only when there are any (a condition variable
+/// notify is a system call even with nobody waiting).
 struct InFlight {
     limit: u64,
-    held: Mutex<u64>,
+    state: Mutex<Held>,
     freed: Condvar,
+}
+
+#[derive(Default)]
+struct Held {
+    bytes: u64,
+    waiting: usize,
 }
 
 struct Reservation<'a> {
@@ -691,17 +753,19 @@ impl InFlight {
     fn new(limit: u64) -> Self {
         InFlight {
             limit,
-            held: Mutex::new(0),
+            state: Mutex::new(Held::default()),
             freed: Condvar::new(),
         }
     }
 
     fn reserve(&self, bytes: u64) -> Reservation<'_> {
-        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        while *held > 0 && held.saturating_add(bytes) > self.limit {
+        let mut held = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while held.bytes > 0 && held.bytes.saturating_add(bytes) > self.limit {
+            held.waiting += 1;
             held = self.freed.wait(held).unwrap_or_else(|p| p.into_inner());
+            held.waiting -= 1;
         }
-        *held += bytes;
+        held.bytes += bytes;
         Reservation { gate: self, bytes }
     }
 }
@@ -711,9 +775,12 @@ impl Drop for Reservation<'_> {
         if self.bytes == 0 {
             return;
         }
-        let mut held = self.gate.held.lock().unwrap_or_else(|p| p.into_inner());
-        *held -= self.bytes;
+        let mut held = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        held.bytes -= self.bytes;
+        let wake = held.waiting > 0;
         drop(held);
-        self.gate.freed.notify_all();
+        if wake {
+            self.gate.freed.notify_all();
+        }
     }
 }

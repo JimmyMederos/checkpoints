@@ -85,7 +85,8 @@ pub use execute::{
 };
 pub use fresh::{
     fresh_plan, materialize_new_tree, stage_new_tree, write_fresh_tree, Durability, FreshOptions,
-    FreshReport, StagedTree, DEFAULT_BYTES_IN_FLIGHT, STAGING_PREFIX as FRESH_STAGING_PREFIX,
+    FreshReport, Rehashing, StagedTree, VerifiedBlobs, DEFAULT_BYTES_IN_FLIGHT,
+    STAGING_PREFIX as FRESH_STAGING_PREFIX,
 };
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,

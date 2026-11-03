@@ -117,8 +117,8 @@ pub(crate) fn cmd_materialize(
             .set("target", JsonValue::from(target.display().to_string()));
         err
     };
-    let staged = stage_new_tree(&parent, &name, &manifest, &&store.blobs, &options)
-        .map_err(target_detail)?;
+    let staged =
+        stage_new_tree(&parent, &name, &manifest, &store.blobs, &options).map_err(target_detail)?;
     // The parent path still leads to the directory held since the start,
     // with no link on the way: otherwise the tree would be placed somewhere
     // the path no longer names. Checked last, just before the rename.

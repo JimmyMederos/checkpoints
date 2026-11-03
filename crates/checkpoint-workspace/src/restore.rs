@@ -39,8 +39,10 @@
 //!    cannot age the rescue out while it is being restored.
 //! 2. *Stage*: a private container `<parent>/.ckpt-restore-<ws>-<rand>/`
 //!    (mode 700, its path written to the record BEFORE it is made) holds
-//!    `tree/`, into which the checkpoint is materialized by the witnessed-
-//!    empty, handle-relative, never-follow writer `prove` uses.
+//!    `tree/`, into which the checkpoint is materialized by the fresh-tree
+//!    writer `ckpt materialize` uses (`checkpoint_reconcile::fresh`:
+//!    handle-relative, never-follow, every file created exclusively at its
+//!    final name, every blob verified as it is read).
 //! 3. *Verify* `tree/` against the checkpoint exactly: walked with nothing
 //!    ignored, every file re-hashed, modes and links compared, nothing extra
 //!    allowed; then a mount scan and one filesystem barrier (`syncfs`), so
@@ -85,10 +87,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::StoreReader;
-use checkpoint_reconcile::{
-    default_write_threads, plan_reconcile, scratch_materialize_parallel, EntryOutcome,
-    MaterializeOptions, ReconcilePolicy, ScratchMaterializeAuthority, TreeObservation,
-};
+use checkpoint_reconcile::{fresh_plan, write_fresh_tree, FreshOptions};
 use checkpoint_store::seam::{crash_point, pause_point};
 use checkpoint_store::{random_bytes_from, GetrandomSource, HeadStore, Publisher};
 
@@ -1540,9 +1539,12 @@ impl Run<'_> {
         self.parent = Some(parent.try_clone()?);
         // `tree` is made here, exclusively, so it is this run's own directory
         // and not one somebody made in the moment before the chmod.
-        drop(container.create_child_root_exclusive("tree")?);
+        let mut fresh = container.create_fresh_tree("tree")?;
 
-        // 2. Materialize.
+        // 2. Materialize: the fresh-tree writer `ckpt materialize` uses
+        // (each directory made once with its handle held, each file created
+        // at its final name, every blob verified as it is read), under the
+        // name rules of the staging tree's own filesystem.
         let reader = StoreReader::new(&self.store);
         let manifest = source_manifest(&reader, &self.plan.checkpoints).map_err(|why| {
             refusal(
@@ -1551,50 +1553,42 @@ impl Run<'_> {
                 JsonObject::new(),
             )
         })?;
-        let policy = ReconcilePolicy {
-            accept_different_root: true,
-            root_override_captured_for: manifest.root_id().map(str::to_string),
-            ..ReconcilePolicy::default()
-        }
-        .for_destination(checkpoint_fs::name_semantics_at(&spath));
-        let rplan = plan_reconcile(&manifest, &TreeObservation::empty(), &policy)?;
-        let authority =
-            ScratchMaterializeAuthority::from_directory(container.try_clone()?, "tree")?;
-        let report = scratch_materialize_parallel(
+        let rplan = fresh_plan(&manifest, fresh.name_semantics())?;
+        let written = write_fresh_tree(
+            &mut fresh,
             &rplan,
-            &authority,
             &reader.blobs,
-            MaterializeOptions::default(),
-            default_write_threads(),
-        )?;
-        for outcome in &report.outcomes {
-            if let EntryOutcome::Failed { path, error } = outcome {
-                let code = if error.code.starts_with("cas/") {
-                    "ws/rescue-unverified"
-                } else {
-                    "ws/restore-write-failed"
-                };
-                return Err(refusal(
-                    code,
-                    format!(
-                        "writing {path} into the staging tree failed: {}",
-                        error.message
-                    ),
-                    JsonObject::from([("code", JsonValue::from(error.code))]),
-                ));
-            }
-        }
-        if !report.completed {
+            &FreshOptions::default(),
+            !checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE,
+        );
+        if let Err(error) = written {
+            let code = if error.code.starts_with("cas/") {
+                "ws/rescue-unverified"
+            } else {
+                "ws/restore-write-failed"
+            };
+            let path = error
+                .detail
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("a file")
+                .to_string();
             return Err(refusal(
-                "ws/restore-write-failed",
-                "the staging tree was not completely written",
-                JsonObject::new(),
+                code,
+                format!(
+                    "writing {path} into the staging tree failed: {}",
+                    error.message
+                ),
+                JsonObject::from([("code", JsonValue::from(error.code))]),
             ));
         }
         crash_point("ws-restore:files-written-unverified");
 
-        // 3. Verify exactly, look for mounts, make it durable.
-        let tree = container.open_child_root("tree")?;
+        // 3. Verify exactly, look for mounts, make it durable. The tree's
+        // root handle is the one opened when it was created, before anything
+        // was written into it, so the barrier below reports a writeback error
+        // any of those writes met (H132).
+        let tree = fresh.finish();
         verify_tree(
             &self.store,
             &spath.join("tree"),

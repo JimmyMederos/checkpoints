@@ -94,7 +94,7 @@ impl<D: DirHandle> RootedDir<D> {
         &self,
         prefix: &str,
     ) -> Result<(String, RootedDir<D>), CheckpointError> {
-        let name = super::publication::staging_name(prefix)?;
+        let name = super::publication::staging_name(prefix.trim_end_matches('-'))?;
         // `staging_name` ends in `.tmp`, which is a file's suffix: drop it.
         let name = name.trim_end_matches(".tmp").to_string();
         let child = self.create_child_root_exclusive(&name)?;
@@ -106,6 +106,17 @@ impl<D: DirHandle> RootedDir<D> {
             return Err(io_err(err, "make staging private", &name));
         }
         Ok((name, child))
+    }
+}
+
+impl<D: DirHandle> RootedDir<D> {
+    /// fsync THIS directory through the held handle, with no path resolved
+    /// and no binding check: for a rename into it that has already happened
+    /// and must be made durable whatever its name now is.
+    pub fn sync_held_directory(&self) -> Result<bool, CheckpointError> {
+        self.root
+            .sync_dir()
+            .map_err(|e| io_err(e, "sync dir", "<root>"))
     }
 }
 
