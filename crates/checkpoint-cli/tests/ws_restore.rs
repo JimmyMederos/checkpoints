@@ -332,6 +332,8 @@ fn a_quarantined_or_held_workspace_is_pointed_at_move_back() {
     );
 }
 
+/// A record from before the rescue parts were recorded: its note is the only
+/// account of a split, wherever in the note it stands.
 #[test]
 fn a_split_rescue_is_refused() {
     let sb = Sandbox::new("restore-split");
@@ -339,14 +341,17 @@ fn a_split_rescue_is_refused() {
     let id = sb.adopt(&tree);
     reclaim_yes(&sb, "alpha");
     // The note a reclaim writes when files changed while its delete was
-    // under way and a second checkpoint saved what was left.
+    // under way and a second checkpoint saved what was left, followed by a
+    // later stop's own note.
     edit_record(&sb, &id, |r| {
         let mut reclaim = r.get("reclaim").unwrap().as_object().unwrap().clone();
+        reclaim.remove("rescue_checkpoints");
         reclaim.set(
             "note",
             JsonValue::from(
-                "files changed after the rescue was verified and a delete was already under \
-                 way, so a second checkpoint X saved what was still in the tree then",
+                "the delete stopped: x; then: files changed after the rescue was verified and \
+                 a delete was already under way, so a second checkpoint X saved what was still \
+                 in the tree then",
             ),
         );
         r.set("reclaim", JsonValue::Object(reclaim));
@@ -360,6 +365,333 @@ fn a_split_rescue_is_refused() {
         out.stderr
     );
     assert!(!tree.exists());
+}
+
+/// Review F1: a delete stopped part way, a file written meanwhile (a second,
+/// partial rescue checkpoint), then a later stop whose note replaced the
+/// first: the restore still brings back the whole tree, the union of both
+/// checkpoints, and the ready record keeps the reclaim's parts.
+#[test]
+fn a_rescue_split_over_two_checkpoints_comes_back_whole() {
+    let sb = Sandbox::new("restore-split-union");
+    let tree = sb.ws_dir().join("alpha");
+    write(&tree, ".ckptignore", "target/\n");
+    for i in 1..=60 {
+        write(&tree, &format!("src/f{i}.txt"), &format!("file {i}\n"));
+    }
+    let id = sb.adopt(&tree);
+    let expected = project_snapshot(&tree, &[]);
+    let out = sb.ckpt_crash(
+        "ws-reclaim:mid-delete",
+        &["ws", "reclaim", "alpha", "--yes"],
+    );
+    assert_ne!(out.code, 0);
+    let trash = fs::read_dir(sb.ws_dir().join(".ckpt-trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // The killed delete got this far; a writer added a file meanwhile.
+    for i in 1..=40 {
+        let _ = fs::remove_file(trash.join(format!("src/f{i}.txt")));
+    }
+    write(&trash, "late.txt", "written during the delete\n");
+    let held = Paused::start(
+        &sb,
+        "ws-reclaim:deleting-recorded-before-delete",
+        &["ws", "reclaim", "alpha", "--yes"],
+    );
+    write(&trash, "zz-late2.txt", "another\n");
+    let out = held.release();
+    assert_eq!(
+        refused_code(&out),
+        "ws/changed-after-verify",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    fs::remove_file(trash.join("zz-late2.txt")).unwrap();
+    reclaim_yes(&sb, "alpha");
+    assert_eq!(record_state(&sb, &id), "reclaimed");
+    let parts = get(&sb.record(&id), &["reclaim", "rescue_checkpoints"])
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        parts, 2,
+        "both checkpoints are recorded, not only in a note"
+    );
+
+    let plan = restore(&sb, &["alpha", "--dry-run", "--json"]);
+    assert_eq!(plan.code, 0, "{}{}", plan.stdout, plan.stderr);
+    assert_eq!(
+        get(&json(&plan), &["checkpoints"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let got = project_snapshot(&tree, &[]);
+    let paths = |rows: &[(String, support::Entry)]| -> Vec<String> {
+        let mut p: Vec<String> = rows.iter().map(|(p, _)| p.clone()).collect();
+        p.sort();
+        p
+    };
+    let mut want = paths(&expected);
+    want.push("late.txt".to_string());
+    want.sort();
+    assert_eq!(paths(&got), want, "every file, from both parts");
+    assert_eq!(
+        fs::read_to_string(tree.join("late.txt")).unwrap(),
+        "written during the delete\n"
+    );
+    for (path, entry) in &got {
+        if path.starts_with("src/") {
+            let want = expected.iter().find(|(p, _)| p == path).unwrap();
+            assert_eq!(entry, &want.1, "{path}");
+        }
+    }
+    // The ready record keeps the reclaim it undid, parts and all.
+    let parts = get(
+        &sb.record(&id),
+        &["restore", "from_reclaim", "rescue_checkpoints"],
+    )
+    .as_array()
+    .unwrap()
+    .len();
+    assert_eq!(parts, 2);
+}
+
+/// Review F1: a rescue checkpoint that does not hold what the reclaim
+/// recorded saving is not restored as if it were the whole rescue.
+#[test]
+fn a_rescue_that_does_not_hold_what_the_reclaim_saved_is_refused() {
+    let sb = Sandbox::new("restore-mismatch");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    reclaim_yes(&sb, "alpha");
+    edit_record(&sb, &id, |r| {
+        let mut reclaim = r.get("reclaim").unwrap().as_object().unwrap().clone();
+        let files = reclaim.get("saved_files").unwrap().as_int().unwrap();
+        reclaim.set("saved_files", JsonValue::Int(files + 1));
+        r.set("reclaim", JsonValue::Object(reclaim));
+    });
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-rescue-mismatch",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stderr.contains("ckpt log") || out.stdout.contains("ckpt log"));
+    assert!(!tree.exists());
+}
+
+/// Review F2: a directory on the recorded path replaced by a symlink (to
+/// another workspace, to the store) does not carry the tree there.
+#[test]
+fn a_symlinked_parent_does_not_lead_a_restore_into_another_workspace_or_the_store() {
+    let sb = Sandbox::new("restore-symparent");
+    let beta = sb.tree("beta");
+    sb.adopt(&beta);
+    let other = sb.0.join("ws2");
+    let alpha = other.join("alpha");
+    write(&alpha, "a.txt", "a\n");
+    let id = sb.adopt(&alpha);
+    reclaim_yes(&sb, "alpha");
+    fs::remove_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&beta, &other).unwrap();
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-parent-moved",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!beta.join("alpha").exists());
+    // Asking for it through the link: judged where it leads.
+    let out = restore(&sb, &["alpha", "--to", alpha.to_str().unwrap(), "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-inside-workspace",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!beta.join("alpha").exists());
+    // Into the store.
+    fs::remove_file(&other).unwrap();
+    std::os::unix::fs::symlink(sb.store(), &other).unwrap();
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-parent-moved",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let out = restore(&sb, &["alpha", "--to", alpha.to_str().unwrap(), "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-inside-store",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!sb.store().join("alpha").exists());
+    assert_eq!(record_state(&sb, &id), "reclaimed");
+}
+
+/// Review F6: a workspace adopted inside another comes back to its own path
+/// inside that same workspace, and nowhere else inside one.
+#[test]
+fn a_nested_workspace_comes_back_where_it_was_and_nowhere_else_inside() {
+    let sb = Sandbox::new("restore-nested");
+    let outer = sb.tree("outer");
+    sb.adopt(&outer);
+    let inner = outer.join("inner");
+    write(&inner, "i.txt", "inner\n");
+    sb.adopt(&inner);
+    reclaim_yes(&sb, "inner");
+    let elsewhere = outer.join("elsewhere");
+    let out = restore(
+        &sb,
+        &["inner", "--to", elsewhere.to_str().unwrap(), "--yes"],
+    );
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-inside-workspace",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let out = restore(&sb, &["inner", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(fs::read_to_string(inner.join("i.txt")).unwrap(), "inner\n");
+    // The outer one still refuses to be reclaimed around it.
+    let out = sb.ckpt(&["ws", "reclaim", "outer", "--dry-run", "--json"]);
+    assert!(
+        out.stdout.contains("ws/contains-workspace"),
+        "{}",
+        out.stdout
+    );
+}
+
+/// Review F8: a target inside a quarantined (or held) workspace's trash area
+/// would be carried along by `--move-back`, or deleted by its purge.
+#[test]
+fn a_target_inside_a_quarantined_trees_trash_area_is_refused() {
+    let sb = Sandbox::new("restore-trash");
+    let alpha = sb.tree("alpha");
+    sb.adopt(&alpha);
+    reclaim_yes(&sb, "alpha");
+    let q = sb.tree("q");
+    let qid = sb.adopt(&q);
+    // q as a stale reclaim leaves it: its tree moved to a trash path.
+    let parked = sb.0.join("parked-q");
+    fs::rename(&q, &parked).unwrap();
+    edit_record(&sb, &qid, |r| {
+        r.set("state", JsonValue::from("quarantined"));
+        r.set(
+            "reclaim",
+            JsonValue::Object(checkpoint_format::JsonObject::from([
+                ("op", JsonValue::from("00112233aabbccdd")),
+                ("phase", JsonValue::from("quarantined")),
+                ("trash_path", JsonValue::from(parked.to_str().unwrap())),
+                ("started_at", JsonValue::from("2026-11-01T00:00:00.000Z")),
+                ("saved_files", JsonValue::Int(1)),
+                ("saved_bytes", JsonValue::Int(1)),
+                ("ignored_files", JsonValue::Int(0)),
+                ("ignored_bytes", JsonValue::Int(0)),
+                ("due_at", JsonValue::from("2026-11-02T00:00:00.000Z")),
+            ])),
+        );
+    });
+    let inside = parked.join("alpha");
+    let out = restore(&sb, &["alpha", "--to", inside.to_str().unwrap(), "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-inside-workspace",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stderr.contains("trash area"), "{}", out.stderr);
+    assert!(!inside.exists());
+    let trashy = sb.ws_dir().join(".ckpt-trash").join("alpha");
+    fs::create_dir_all(sb.ws_dir().join(".ckpt-trash")).unwrap();
+    let out = restore(&sb, &["alpha", "--to", trashy.to_str().unwrap(), "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-inside-trash",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+/// Review F7: a `restoring` record that lost its operation (a ckpt that
+/// predates `ws restore` rewrote it) is let go of with `--abandon`, which
+/// stamps its rescue again; and a tree another ckpt adopted at the target
+/// is named as such, with that way out.
+#[test]
+fn a_restore_an_older_ckpt_interfered_with_has_a_way_out() {
+    let sb = Sandbox::new("restore-compat");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    reclaim_yes(&sb, "alpha");
+    let out = sb.ckpt_crash(
+        "ws-restore:placed-record-unfinished",
+        &["ws", "restore", "alpha", "--yes"],
+    );
+    assert_ne!(out.code, 0);
+    // A restoring record is schema 2: older binaries refuse to rewrite it.
+    assert_eq!(int(&sb.record(&id), &["schema"]), 2);
+    // An older `ws adopt` of the target wrote its own marker there.
+    fs::write(
+        tree.join(".checkpoint-workspace"),
+        "{\"marker_nonce\":\"00\",\"schema\":1,\"store\":\"x\",\"workspace_id\":\"ws-00ff00ff00ff00ff\"}\n",
+    )
+    .unwrap();
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-target-adopted",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stderr.contains("--abandon"), "{}", out.stderr);
+    // An older `ws release --undo` dropped the operation.
+    edit_record(&sb, &id, |r| {
+        r.remove("restore");
+    });
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-record-damaged",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stderr.contains("--abandon"), "{}", out.stderr);
+    assert!(!stamped(&sb, &id));
+    let out = restore(&sb, &["alpha", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(record_state(&sb, &id), "reclaimed");
+    assert!(stamped(&sb, &id), "the rescue ages again");
+    assert_eq!(int(&sb.record(&id), &["schema"]), 1);
+    // The tree is where it was; the rescue restores elsewhere.
+    assert!(tree.join("src/lib.rs").exists());
+    let back = sb.ws_dir().join("alpha-back");
+    let out = restore(&sb, &["alpha", "--to", back.to_str().unwrap(), "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(back.join("src/lib.rs").exists());
 }
 
 /// `<pid>:<start time>` of this test process: a live `ws run` runner.
@@ -813,6 +1145,107 @@ fn a_linked_worktree_whose_branch_moved_comes_back_as_files_with_the_commands() 
     }
     assert!(git(&main, &["worktree", "list"]).contains("wt1"));
     assert!(status_lines(&wt).iter().any(|l| l.contains("notes/")));
+}
+
+/// Review F3: a rerun after git was put back never redoes `read-tree` over
+/// what the owner staged since; and a `.git` the owner made in the tree
+/// after a crash is theirs: left alone, with no advice about it.
+#[test]
+fn a_rerun_never_rewrites_an_index_the_owner_used() {
+    if !git_available() {
+        eprintln!("SKIPPED: no git");
+        return;
+    }
+    let sb = Sandbox::new("restore-index");
+    let (_main, wt, _id) = linked(&sb);
+    reclaim_yes(&sb, "wt1");
+    let out = sb.ckpt_crash(
+        "ws-restore:git-attached-record-unfinished",
+        &["ws", "restore", "wt1", "--yes"],
+    );
+    assert_ne!(out.code, 0);
+    write(&wt, "staged.txt", "staged after the crash\n");
+    git(&wt, &["add", "staged.txt"]);
+    let out = restore(&sb, &["wt1", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        git(&wt, &["diff", "--cached", "--name-only"]).trim(),
+        "staged.txt"
+    );
+
+    let sb = Sandbox::new("restore-own-git");
+    let (_main, wt, _id) = linked(&sb);
+    reclaim_yes(&sb, "wt1");
+    let out = sb.ckpt_crash(
+        "ws-restore:placed-record-unfinished",
+        &["ws", "restore", "wt1", "--yes"],
+    );
+    assert_ne!(out.code, 0);
+    git(&wt, &["init", "-q", "-b", "mine"]);
+    git(&wt, &["add", "src/main.rs"]);
+    let out = restore(&sb, &["wt1", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["git", "kind"]), "files_only");
+    assert!(get(&doc, &["git", "commands"])
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        git(&wt, &["diff", "--cached", "--name-only"]).trim(),
+        "src/main.rs"
+    );
+    assert_eq!(
+        git(&wt, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "mine"
+    );
+}
+
+/// Review F4: putting git back runs no clean filter (nor hook) of the
+/// repository's.
+#[test]
+fn registering_a_worktree_again_runs_no_filter_or_hook_of_the_repository() {
+    if !git_available() {
+        eprintln!("SKIPPED: no git");
+        return;
+    }
+    let sb = Sandbox::new("restore-filter");
+    let (main, wt, _id) = linked(&sb);
+    let ran = sb.0.join("RAN");
+    git(
+        &main,
+        &[
+            "config",
+            "filter.x.clean",
+            &format!("sh -c 'echo clean >> {}; cat'", ran.display()),
+        ],
+    );
+    git(&main, &["config", "filter.x.smudge", "cat"]);
+    write(&main, ".git/info/attributes", "*.rs filter=x\n");
+    for hook in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+    ] {
+        let path = main.join(".git/hooks").join(hook);
+        write(
+            &main,
+            &format!(".git/hooks/{hook}"),
+            &format!("#!/bin/sh\necho {hook} >> {}\n", ran.display()),
+        );
+        chmod(&path, 0o755);
+    }
+    reclaim_yes(&sb, "wt1");
+    let _ = fs::remove_file(&ran);
+    let out = restore(&sb, &["wt1", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&json(&out), &["git", "kind"]), "attached");
+    assert!(
+        !ran.exists(),
+        "ran: {}",
+        fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(wt.join(".git").is_file());
 }
 
 #[test]

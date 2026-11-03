@@ -168,6 +168,13 @@ fn kill_and_recover(w: &World, seam: &str, placed: bool) {
         "{seam}: nothing removes another run's staging"
     );
     assert_eq!(leftovers.len(), left_now.len(), "{seam}: {leftovers:?}");
+    // What the report says is left is what is left (review F5).
+    let notes = format!("{:?}", get(&doc, &["notes"]));
+    assert_eq!(
+        notes.contains("rm -rf"),
+        !left_now.is_empty(),
+        "{seam}: {notes}"
+    );
     for path in &leftovers {
         fs::remove_dir_all(path).unwrap();
     }
