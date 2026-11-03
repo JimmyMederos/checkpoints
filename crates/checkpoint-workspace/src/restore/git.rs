@@ -481,6 +481,40 @@ pub(crate) fn attach(
         .ok()
         .flatten()
         .is_some();
+    // A `.git` in the tree that is not the registration this restore made
+    // (the owner ran `git init` after a crash, say) is theirs: git is left
+    // alone, and no advice about it is given (review F3).
+    let admin = if dotgit_here {
+        match registration_of(&target.join(".git"), &attach.common_dir) {
+            Some(admin) => Some(admin),
+            None => {
+                return GitOutcome {
+                    kind: "files_only",
+                    detail: format!(
+                        "{} holds a .git that is not the worktree registration this restore \
+                         made; git was left alone",
+                        target.display()
+                    ),
+                    commands: if dotgit_scratch {
+                        let s = q(&target.with_file_name(&scratch.name).to_string_lossy());
+                        vec![
+                            "# drop the registration an interrupted run made (it holds the branch):"
+                                .to_string(),
+                            format!("rm -rf -- {s}"),
+                            format!(
+                                "git -C {} worktree prune",
+                                q(&attach.common_dir.to_string_lossy())
+                            ),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            }
+        }
+    } else {
+        None
+    };
     if !dotgit_here && !dotgit_scratch {
         // Looked at again: the branch may have moved, or been checked out
         // elsewhere, since the plan.
@@ -588,16 +622,22 @@ pub(crate) fn attach(
             rest(false),
         );
     }
-    if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
-        return step_failed(
-            "filling the worktree's index",
-            err.reason(),
-            vec![format!("git -C {t} read-tree HEAD")],
-        );
+    // `--no-checkout` makes no index; one that exists was made by an earlier
+    // run's `read-tree`, or by the owner since (staged work): never replaced.
+    let admin = admin.or_else(|| registration_of(&target.join(".git"), &attach.common_dir));
+    let indexed = admin.as_ref().is_some_and(|a| a.join("index").exists());
+    if !indexed {
+        if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
+            return step_failed(
+                "filling the worktree's index",
+                err.reason(),
+                vec![format!("git -C {t} read-tree HEAD")],
+            );
+        }
     }
-    // Stat information for the index, so `git status` need not re-read
-    // every file; a modified file makes it exit non-zero, which is expected.
-    let _ = run_writing(target, &["update-index", "-q", "--refresh"]);
+    // No `update-index --refresh`: it hashes the working files through the
+    // repository's clean filters, programs of the repository's choosing
+    // (review F4). `git status` refreshes the stat information itself.
     let excluded = crate::registry::exclude_marker_from_git(target) != Some(false);
     GitOutcome {
         kind: "attached",
@@ -616,6 +656,20 @@ pub(crate) fn attach(
         ),
         commands: Vec::new(),
     }
+}
+
+/// The worktree registration `dotgit` (a `.git` FILE) points at, when it is
+/// one of `common`'s: `gitdir: <common>/worktrees/<name>`, a directory.
+fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(dotgit).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(dotgit).ok()?;
+    let admin = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
+    let real = std::fs::canonicalize(&admin).ok()?;
+    (real.parent() == Some(worktrees.as_path()) && real.is_dir()).then_some(real)
 }
 
 /// A plan that refuses a missing scratch name: the caller always has one.
