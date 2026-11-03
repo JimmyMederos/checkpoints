@@ -232,7 +232,7 @@ be moved forward with `ckpt upgrade`).
 
 | Platform | State |
 |---|---|
-| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain the accepted H101 limitation and the H76 residual. `ws run`, `ws release` and `ws reclaim --stale` are experimental (see Agent boxes). The suite includes privileged tests that make real mounts. |
+| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain the accepted H101 limitation and the H76 residual. `ws run`, `ws release`, `ws reclaim --stale` and `ws restore` are experimental (see Agent boxes). The suite includes privileged tests that make real mounts. |
 | Windows | NTFS: `init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify` and `prove` are supported and tested in CI. Open items are listed in the "Windows" section of `docs/HAZARDS.md` (no alternate data streams or ACLs, 8.3 short names unproven, no directory fsync). A tree that holds a symbolic link or junction is refused, not saved. `ckpt ws ...` is refused: not supported on Windows yet. |
 | macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 

@@ -861,7 +861,24 @@ record, the marker and the live directory all agree.
 Record (schema 1): `{schema: 1, workspace_id: "ws-<16 hex>", name, path
 (canonical, symlinks resolved), project_id | null, base: {checkpoint | null,
 vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
-last_seen_at, rescue_head?, marker_nonce, reclaim?}`.
+last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?}`.
+
+`ws restore` adds the state `restoring` and the `restore` object `{op, phase
+(intent | staged | placed | attaching | done | abandoned), target, name,
+checkpoint, marker_nonce (the nonce the restored tree's marker carries; the
+record takes it when the restore finishes), staging: [paths of every staging
+container an attempt made, written before each is made], tree_identity
+("device:inode[:birth ns]" of the staged tree, recorded before it is renamed
+into place) | null, git_temp | null, reclaim_op | null, started_at,
+restored_at | null, git | null, note | null}`, kept with `phase: done` on the
+ready record it ends with. A reclaim records `reclaim.git` `{layout, branch,
+head, common_dir, remote}` for it. A restore holds the advisory lock
+`workspaces/.restore-<workspace_id>.lock` (an empty file) while it runs, and
+removes the head's rescue stamp (`rescue`, `reclaimed_at`) when it begins, so
+retention never closes a rescue that is being restored (it is stamped again
+if the restore is abandoned). A binary that predates these fields drops them
+when it rewrites a record and does not act on a `restoring` record's tree:
+its reclaim refuses the marker, whose nonce is the restore's.
 
 Guarantees: registering never moves or deletes anything and writes exactly one
 file into the tree (the marker) plus, for a git tree, one line in the
