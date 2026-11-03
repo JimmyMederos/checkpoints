@@ -54,6 +54,8 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 pub use engine::{
     execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
 };
+pub(crate) use engine::{identity_text, SPLIT_RESCUE_NOTE};
+pub(crate) use rescue::verify_objects;
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
@@ -292,6 +294,20 @@ pub fn plan(
                         .and_then(|i| i.note.as_deref())
                         .unwrap_or("no reason was recorded"),
                     record.name
+                ),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ))
+        }
+        crate::registry::STATE_RESTORING => {
+            return Err(refusal(
+                "ws/restoring",
+                format!(
+                    "{} is being restored (`ckpt ws restore`); finish it with `ckpt ws restore {} \
+                     --yes` before reclaiming it again",
+                    record.name, record.name
                 ),
                 JsonObject::from([(
                     "workspace_id",

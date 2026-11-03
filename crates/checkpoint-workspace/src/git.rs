@@ -117,9 +117,25 @@ fn git_timeout_secs() -> u64 {
 /// repository's choosing, and it can hang), and optional locks are off. A git
 /// that does not answer within the deadline is killed.
 pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    run_configured(root, &[], args)
+}
+
+/// [`run`] for the few calls that WRITE (`ws restore` registering a
+/// worktree again and filling its index): the same scrubbed environment and
+/// deadline, with the repository's hooks switched off as well
+/// (`core.hooksPath=/dev/null`), so registering a worktree runs no program
+/// of the repository's choosing.
+pub(crate) fn run_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    run_configured(root, &["core.hooksPath=/dev/null"], args)
+}
+
+fn run_configured(root: &Path, config: &[&str], args: &[&str]) -> Result<Vec<u8>, GitError> {
     let mut command = Command::new("git");
+    command.args(["-c", "core.fsmonitor=false"]);
+    for setting in config {
+        command.args(["-c", setting]);
+    }
     command
-        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(root)
         .args(args)

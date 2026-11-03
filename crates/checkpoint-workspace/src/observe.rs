@@ -230,11 +230,14 @@ pub(crate) fn is_metadata_name(name: &str) -> bool {
 
 /// A name the guarded removal or a restore gives an entry it has moved
 /// aside (`ckpt-aside-<pid>-<random>.tmp`), or one it could not put back
-/// (`ckpt-recovered-...`). Such an entry holds bytes whose original name is
-/// recorded nowhere, so no rescue may hold them as themselves and no ignore
-/// rule may make them disposable (H136).
+/// (`ckpt-recovered-...`), or a staging directory a `ws restore` left
+/// (`.ckpt-restore-<workspace>-<op>`, H139). Such an entry holds bytes whose
+/// original name is recorded nowhere in this tree, so no rescue may hold them
+/// as themselves and no ignore rule may make them disposable (H136).
 pub(crate) fn is_aside_name(name: &str) -> bool {
-    name.starts_with("ckpt-aside-") || name.starts_with("ckpt-recovered-")
+    name.starts_with("ckpt-aside-")
+        || name.starts_with("ckpt-recovered-")
+        || name.starts_with(crate::restore::STAGING_PREFIX)
 }
 
 /// Every private aside name in the tree `walked` describes, rooted at

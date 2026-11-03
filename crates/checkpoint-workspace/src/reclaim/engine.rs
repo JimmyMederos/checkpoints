@@ -524,6 +524,7 @@ impl<'a> Run<'a> {
             // Recorded BEFORE the tree moves, so a run that resumes this
             // reclaim after a crash quarantines it and never deletes early.
             due_at: self.stale.as_ref().map(|stale| iso_after(stale.grace)),
+            git: git_record_for(&plan.vcs, &canonical),
         };
         self.write_intent(info)?;
         crash_point("ws-reclaim:intent-recorded-tree-in-place");
@@ -679,6 +680,20 @@ impl<'a> Run<'a> {
                         format!(
                             "{} is {}; another reclaim has it. Run `ckpt ws list`",
                             r.name, r.state
+                        ),
+                        JsonObject::new(),
+                    ));
+                }
+                // A record with another marker nonce is another incarnation
+                // of the workspace (reclaimed and restored since this run
+                // planned): what was judged is not what stands there now.
+                if r.marker_nonce != self.record.marker_nonce {
+                    return Err(refusal(
+                        "ws/busy",
+                        format!(
+                            "{} was reclaimed and restored after this reclaim looked at it; \
+                             nothing was written. Run it again",
+                            r.name
                         ),
                         JsonObject::new(),
                     ));
@@ -880,7 +895,7 @@ impl<'a> Run<'a> {
         // only what was left in the tree then.
         let note = (resumed_deleting && tip != recorded_tip).then(|| {
             format!(
-                "files changed after the rescue was verified and a delete was already under \
+                "{SPLIT_RESCUE_NOTE} a delete was already under \
                  way, so a second checkpoint {tip} saved what was still in the tree then; \
                  checkpoint {recorded_tip} holds the tree as it was first verified (restore \
                  both to get everything)"
@@ -2398,6 +2413,36 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
         Ok(())
     })?;
     Ok(record)
+}
+
+/// How the note on a reclaim whose rescue is split over two checkpoints
+/// begins (`ws restore` refuses such a rescue rather than restore half).
+pub(crate) const SPLIT_RESCUE_NOTE: &str = "files changed after the rescue was verified and";
+
+/// The git facts `ws restore` needs to put version control back: the
+/// layout, the branch and commit, the shared repository, and for a
+/// standalone clone the URL of `origin` (best effort).
+fn git_record_for(vcs: &VcsReclaim, root: &Path) -> Option<crate::registry::GitRecord> {
+    let VcsReclaim::Git(git) = vcs else {
+        return None;
+    };
+    let layout = match (git.storage, git.linked) {
+        (Storage::InsideTree, _) => "standalone_clone",
+        (Storage::Outside, true) => "linked_worktree",
+        (Storage::Outside, false) => "external_repository",
+    };
+    let remote = (git.storage == Storage::InsideTree)
+        .then(|| crate::git::run(root, &["config", "--get", "remote.origin.url"]).ok())
+        .flatten()
+        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
+        .filter(|url| !url.is_empty());
+    Some(crate::registry::GitRecord {
+        layout: layout.to_string(),
+        branch: git.branch.clone(),
+        head: git.head.clone(),
+        common_dir: Some(git.common_dir.to_string_lossy().into_owned()),
+        remote,
+    })
 }
 
 fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {

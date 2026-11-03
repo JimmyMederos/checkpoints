@@ -1,0 +1,615 @@
+//! Putting version control back around a restored tree.
+//!
+//! The rescue holds project files, never a repository (`.git` is protected
+//! metadata: no capture saves it). What git needs is what the reclaim
+//! recorded ([`GitRecord`]): the layout, the branch, the commit HEAD named and
+//! the shared repository. Three layouts:
+//!
+//! - **Linked worktree.** The repository outlives the reclaim (a reclaim
+//!   removes only the worktree's registration). The restored tree is
+//!   registered with it again ONLY when the branch still points at the
+//!   recorded commit and no worktree has it checked out (a detached HEAD:
+//!   when the commit is still there). `git worktree add --no-checkout`
+//!   registers a scratch directory beside the target (nothing is checked
+//!   out, no file is written but the `.git` file), that `.git` file is moved
+//!   into the restored tree, `git worktree repair` points the registration at
+//!   it, and `git read-tree HEAD` fills the index without touching a file:
+//!   `git status` then shows exactly the edits and untracked files the tree
+//!   had when it was reclaimed. No ref is created, moved or deleted.
+//!   Otherwise (the branch moved on, is checked out elsewhere, the commit or
+//!   the repository is gone) the files are restored alone and the exact
+//!   commands that re-attach them are printed, never run.
+//! - **Standalone clone.** Its `.git` was deleted with the tree and was never
+//!   in the rescue; nothing here fabricates one. Reclaim refused to run with
+//!   unpushed commits, so everything committed is on a remote: the commands
+//!   that re-attach the files to a fresh clone are printed (cloning needs the
+//!   network and credentials, which do not belong inside a restore).
+//! - **Anything else** (no git, a repository outside the tree that is not a
+//!   linked worktree, a record from before the facts were recorded): files
+//!   only, and the output says which.
+//!
+//! Every git call goes through [`crate::git::run`] / `run_writing`: the
+//! environment that redirects git is removed, fsmonitor and (for the calls
+//! that write) hooks are off, and a git that hangs is killed.
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_store::seam::crash_point;
+
+use crate::git::{run, run_writing};
+use crate::registry::{GitRecord, VcsCleanup};
+
+/// What restoring will do about version control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitPlan {
+    /// The tree was not under version control.
+    NotGit,
+    /// Register the restored tree as a linked worktree again.
+    Attach(Attach),
+    /// Restore the files alone; `commands` re-attach them by hand.
+    FilesOnly {
+        /// `linked_worktree`, `standalone_clone`, `external_repository` or
+        /// `unknown`.
+        layout: &'static str,
+        reason: String,
+        commands: Vec<String>,
+    },
+}
+
+/// A linked worktree to register again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attach {
+    pub common_dir: PathBuf,
+    /// The branch to check out (it points at `head`); `None`: detached.
+    pub branch: Option<String>,
+    pub head: String,
+}
+
+impl GitPlan {
+    pub fn layout(&self) -> &'static str {
+        match self {
+            GitPlan::NotGit => "plain",
+            GitPlan::Attach(_) => "linked_worktree",
+            GitPlan::FilesOnly { layout, .. } => layout,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.set("layout", JsonValue::from(self.layout()));
+        match self {
+            GitPlan::NotGit => {
+                o.set("kind", JsonValue::from("none"));
+            }
+            GitPlan::Attach(attach) => {
+                o.set("kind", JsonValue::from("attach"));
+                o.set(
+                    "branch",
+                    attach
+                        .branch
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::from),
+                );
+                o.set("head", JsonValue::from(attach.head.as_str()));
+                o.set(
+                    "repository",
+                    JsonValue::from(attach.common_dir.to_string_lossy().as_ref()),
+                );
+            }
+            GitPlan::FilesOnly {
+                reason, commands, ..
+            } => {
+                o.set("kind", JsonValue::from("files_only"));
+                o.set("reason", JsonValue::from(reason.as_str()));
+                o.set(
+                    "commands",
+                    JsonValue::Array(
+                        commands
+                            .iter()
+                            .map(|c| JsonValue::from(c.as_str()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        JsonValue::Object(o)
+    }
+}
+
+/// Quote for `/bin/sh`.
+pub(crate) fn q(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn text(out: Vec<u8>) -> String {
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn short(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
+/// The commands that put a linked worktree's git back around restored files
+/// by hand, detached at `head` (no ref is moved), then onto `branch`.
+fn linked_commands(common: &Path, target: &Path, head: &str, branch: Option<&str>) -> Vec<String> {
+    let parent = target.parent().unwrap_or(Path::new("/"));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let scratch = parent.join(format!(".ckpt-reattach-{name}"));
+    let c = q(&common.to_string_lossy());
+    let t = q(&target.to_string_lossy());
+    let s = q(&scratch.to_string_lossy());
+    let mut commands = vec![
+        "# register the restored files with the repository again (no file in them is changed):"
+            .to_string(),
+        format!("git -C {c} worktree add --detach --no-checkout {s} {head}"),
+        format!("mv {s}/.git {t}/.git"),
+        format!("rmdir {s}"),
+        format!("git -C {c} worktree repair {t}"),
+        format!("git -C {t} read-tree HEAD"),
+        format!("git -C {t} status"),
+    ];
+    if let Some(branch) = branch {
+        commands.push(format!(
+            "# then, to work on {branch} again (git refuses if that would overwrite an edit):"
+        ));
+        commands.push(format!("git -C {t} switch {}", q(branch)));
+    }
+    commands
+}
+
+/// The commands that re-attach a standalone clone's restored files to a
+/// fresh repository fetched from its remote.
+fn clone_commands(target: &Path, record: &GitRecord) -> Vec<String> {
+    let t = q(&target.to_string_lossy());
+    let url = record
+        .remote
+        .as_deref()
+        .map(q)
+        .unwrap_or_else(|| "'<the repository URL>'".to_string());
+    let mut commands = vec![
+        "# make the restored files a clone again (reclaim refused to run with unpushed commits, \
+         so the remote has every commit; no file is changed):"
+            .to_string(),
+    ];
+    match &record.branch {
+        Some(branch) => commands.push(format!("git -C {t} init -q -b {}", q(branch))),
+        None => commands.push(format!("git -C {t} init -q")),
+    }
+    commands.push(format!("git -C {t} remote add origin {url}"));
+    commands.push(format!("git -C {t} fetch origin"));
+    if let Some(head) = &record.head {
+        commands.push(format!("git -C {t} reset -q --mixed {head}"));
+    }
+    if let Some(branch) = &record.branch {
+        commands.push(format!(
+            "git -C {t} branch -q --set-upstream-to={}",
+            q(&format!("origin/{branch}"))
+        ));
+    }
+    commands.push(format!(
+        "echo {} >> {t}/.git/info/exclude",
+        crate::registry::MARKER_FILE
+    ));
+    commands.push(format!("git -C {t} status"));
+    commands
+}
+
+/// The worktrees the repository at `common` lists: `(path, branch ref)`.
+fn worktrees(common: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+    let out = run(common, &["worktree", "list", "--porcelain"]).map_err(|e| e.reason())?;
+    let mut rows: Vec<(String, Option<String>)> = Vec::new();
+    for line in text(out).lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            rows.push((path.to_string(), None));
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            if let Some(last) = rows.last_mut() {
+                last.1 = Some(branch.to_string());
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Decide what to do about git. Asks git (read-only); writes nothing.
+pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path) -> GitPlan {
+    let Some(record) = git else {
+        // A record from before the facts were recorded: a linked worktree
+        // still says so through its cleanup.
+        if let Some(cleanup) = cleanup {
+            return GitPlan::FilesOnly {
+                layout: "linked_worktree",
+                reason: format!(
+                    "the workspace was a linked worktree of {}, but its reclaim was recorded \
+                     before the branch and commit were, so the files are restored without git",
+                    cleanup.common_dir
+                ),
+                commands: linked_commands(Path::new(&cleanup.common_dir), target, "<commit>", None),
+            };
+        }
+        return GitPlan::NotGit;
+    };
+    match record.layout.as_str() {
+        "linked_worktree" => plan_linked(record, target),
+        "standalone_clone" => GitPlan::FilesOnly {
+            layout: "standalone_clone",
+            reason: "the workspace was a standalone clone: its .git was deleted with the tree \
+                     and is not in the rescue (a rescue never holds a repository), so the files \
+                     are restored without git"
+                .to_string(),
+            commands: clone_commands(target, record),
+        },
+        _ => GitPlan::FilesOnly {
+            layout: "external_repository",
+            reason: format!(
+                "the workspace's repository ({}) lives outside it and it was not a linked \
+                 worktree; the files are restored and git is left alone",
+                record.common_dir.as_deref().unwrap_or("unknown")
+            ),
+            commands: Vec::new(),
+        },
+    }
+}
+
+fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
+    let files_only = |reason: String, commands: Vec<String>| GitPlan::FilesOnly {
+        layout: "linked_worktree",
+        reason,
+        commands,
+    };
+    let (Some(common), Some(head)) = (&record.common_dir, &record.head) else {
+        return files_only(
+            "the workspace was a linked worktree with no commit recorded; the files are \
+             restored without git"
+                .to_string(),
+            Vec::new(),
+        );
+    };
+    let common = PathBuf::from(common);
+    let commands = || linked_commands(&common, target, head, record.branch.as_deref());
+    if !common.is_dir() {
+        return files_only(
+            format!(
+                "the repository {} is gone, so the files are restored without git; clone the \
+                 repository again and register them with it by hand",
+                common.display()
+            ),
+            Vec::new(),
+        );
+    }
+    let commit = format!("{head}^{{commit}}");
+    if run(&common, &["cat-file", "-e", &commit]).is_err() {
+        return files_only(
+            format!(
+                "commit {} the worktree was on is no longer in {}; the files are restored \
+                 without git",
+                short(head),
+                common.display()
+            ),
+            Vec::new(),
+        );
+    }
+    let rows = match worktrees(&common) {
+        Ok(rows) => rows,
+        Err(why) => {
+            return files_only(
+                format!("the repository's worktrees could not be listed ({why})"),
+                commands(),
+            )
+        }
+    };
+    let target_text = target.to_string_lossy();
+    if let Some((path, _)) = rows.iter().find(|(path, _)| path.as_str() == target_text) {
+        return files_only(
+            format!(
+                "{} still has a worktree registered at {path} (left by the reclaim); \
+                 `git -C {} worktree prune` drops it if nothing is there",
+                common.display(),
+                q(&common.to_string_lossy())
+            ),
+            commands(),
+        );
+    }
+    let Some(branch) = &record.branch else {
+        return GitPlan::Attach(Attach {
+            common_dir: common,
+            branch: None,
+            head: head.clone(),
+        });
+    };
+    let full = format!("refs/heads/{branch}");
+    let now = match run(&common, &["rev-parse", "-q", "--verify", &full]) {
+        Ok(out) => text(out),
+        Err(_) => {
+            return files_only(
+                format!(
+                    "branch {branch} no longer exists in {}; the files are restored without git",
+                    common.display()
+                ),
+                commands(),
+            )
+        }
+    };
+    if &now != head {
+        return files_only(
+            format!(
+                "branch {branch} moved on since the reclaim (it was at {}, it is at {}); \
+                 attaching the files to it would show the newer commits as edits, so the files \
+                 are restored without git",
+                short(head),
+                short(&now)
+            ),
+            commands(),
+        );
+    }
+    if let Some((path, _)) = rows
+        .iter()
+        .find(|(_, b)| b.as_deref() == Some(full.as_str()))
+    {
+        return files_only(
+            format!(
+                "branch {branch} is checked out in another worktree ({path}); the files are \
+                 restored without git"
+            ),
+            commands(),
+        );
+    }
+    GitPlan::Attach(Attach {
+        common_dir: common,
+        branch: Some(branch.clone()),
+        head: head.clone(),
+    })
+}
+
+/// How version control came back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOutcome {
+    /// `none`, `attached`, `files_only` or `partial`.
+    pub kind: &'static str,
+    pub detail: String,
+    pub commands: Vec<String>,
+}
+
+impl GitOutcome {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("kind", JsonValue::from(self.kind)),
+            ("detail", JsonValue::from(self.detail.as_str())),
+            (
+                "commands",
+                JsonValue::Array(
+                    self.commands
+                        .iter()
+                        .map(|c| JsonValue::from(c.as_str()))
+                        .collect(),
+                ),
+            ),
+        ]))
+    }
+
+    pub(crate) fn from_plan(plan: &GitPlan) -> GitOutcome {
+        match plan {
+            GitPlan::NotGit => GitOutcome {
+                kind: "none",
+                detail: "no version control to put back".to_string(),
+                commands: Vec::new(),
+            },
+            GitPlan::FilesOnly {
+                reason, commands, ..
+            } => GitOutcome {
+                kind: "files_only",
+                detail: reason.clone(),
+                commands: commands.clone(),
+            },
+            GitPlan::Attach(_) => GitOutcome {
+                kind: "files_only",
+                detail: String::new(),
+                commands: Vec::new(),
+            },
+        }
+    }
+}
+
+/// Where the worktree registration is put before its `.git` moves into the
+/// restored tree: `<scratch>/<target name>`, so the registration git makes
+/// is named like the tree.
+pub(crate) struct Scratch {
+    /// The scratch container's name in the target's parent.
+    pub name: String,
+    /// The target's own name (and the registered directory's, inside it).
+    pub tree: String,
+}
+
+impl Scratch {
+    fn registered_rel(&self) -> String {
+        format!("{}/{}", self.name, self.tree)
+    }
+}
+
+fn step_failed(what: &str, why: String, commands: Vec<String>) -> GitOutcome {
+    GitOutcome {
+        kind: "partial",
+        detail: format!("{what} failed ({why}); finish by hand"),
+        commands,
+    }
+}
+
+/// Register the placed tree at `target` with the repository again.
+/// `parent` is the held handle of the target's parent. Never an error: the
+/// files are in place whatever git does, so the outcome is data.
+pub(crate) fn attach(
+    attach: &Attach,
+    parent: &PlatformRootedDir,
+    target: &Path,
+    scratch: &Scratch,
+) -> GitOutcome {
+    let manual = || {
+        linked_commands(
+            &attach.common_dir,
+            target,
+            &attach.head,
+            attach.branch.as_deref(),
+        )
+    };
+    // Where an earlier run that stopped part way got to: the registration
+    // made (its `.git` still in the scratch), or the `.git` already moved.
+    let dotgit_here = parent
+        .metadata(&format!("{}/.git", scratch.tree))
+        .ok()
+        .flatten()
+        .is_some();
+    let dotgit_scratch = parent
+        .metadata(&format!("{}/.git", scratch.registered_rel()))
+        .ok()
+        .flatten()
+        .is_some();
+    if !dotgit_here && !dotgit_scratch {
+        // Looked at again: the branch may have moved, or been checked out
+        // elsewhere, since the plan.
+        let record = GitRecord {
+            layout: "linked_worktree".to_string(),
+            branch: attach.branch.clone(),
+            head: Some(attach.head.clone()),
+            common_dir: Some(attach.common_dir.to_string_lossy().into_owned()),
+            remote: None,
+        };
+        if let GitPlan::FilesOnly {
+            reason, commands, ..
+        } = plan_linked(&record, target)
+        {
+            return GitOutcome {
+                kind: "files_only",
+                detail: reason,
+                commands,
+            };
+        }
+        // The registration itself. The scratch is made here, empty; a
+        // leftover from a crashed run is reused only while it is empty
+        // (`rmdir` cannot remove content).
+        if parent.metadata(&scratch.name).ok().flatten().is_some() {
+            let _ = parent.remove_empty_dir(&scratch.registered_rel());
+            if let Err(err) = parent.remove_empty_dir(&scratch.name) {
+                return step_failed(
+                    "making room for the worktree registration",
+                    format!(
+                        "{} is in the way: {}",
+                        target.with_file_name(&scratch.name).display(),
+                        err.message
+                    ),
+                    manual(),
+                );
+            }
+        }
+        if let Err(err) = parent.create_child_root_exclusive(&scratch.name) {
+            return step_failed(
+                "making the scratch directory for the worktree registration",
+                err.message,
+                manual(),
+            );
+        }
+        let registered = target.with_file_name(&scratch.name).join(&scratch.tree);
+        let registered = registered.to_string_lossy().into_owned();
+        let mut args = vec!["worktree", "add", "--no-checkout"];
+        let what = match &attach.branch {
+            Some(branch) => branch.as_str(),
+            None => {
+                args.push("--detach");
+                attach.head.as_str()
+            }
+        };
+        args.push(&registered);
+        args.push(what);
+        if let Err(err) = run_writing(&attach.common_dir, &args) {
+            let _ = parent.remove_empty_dir(&scratch.registered_rel());
+            let _ = parent.remove_empty_dir(&scratch.name);
+            return GitOutcome {
+                kind: "files_only",
+                detail: format!(
+                    "registering the worktree with {} failed ({}); the files are restored \
+                     without git",
+                    attach.common_dir.display(),
+                    err.reason()
+                ),
+                commands: manual(),
+            };
+        }
+        crash_point("ws-restore:git-registered-unmoved");
+    }
+    let t = q(&target.to_string_lossy());
+    let c = q(&attach.common_dir.to_string_lossy());
+    let rest = |from_move: bool| {
+        let mut commands = Vec::new();
+        if from_move {
+            let s = q(&target.with_file_name(&scratch.name).to_string_lossy());
+            commands.push(format!("mv {s}/{}/.git {t}/.git", scratch.tree));
+            commands.push(format!("rmdir {s}/{} {s}", scratch.tree));
+        }
+        commands.push(format!("git -C {c} worktree repair {t}"));
+        commands.push(format!("git -C {t} read-tree HEAD"));
+        commands
+    };
+    if !dotgit_here {
+        if let Err(err) = parent.rename_noreplace(
+            &format!("{}/.git", scratch.registered_rel()),
+            &format!("{}/.git", scratch.tree),
+        ) {
+            return step_failed(
+                "moving the worktree's .git into the restored tree",
+                err.message,
+                rest(true),
+            );
+        }
+    }
+    let _ = parent.remove_empty_dir(&scratch.registered_rel());
+    let _ = parent.remove_empty_dir(&scratch.name);
+    let target_text = target.to_string_lossy().into_owned();
+    if let Err(err) = run_writing(&attach.common_dir, &["worktree", "repair", &target_text]) {
+        return step_failed(
+            "pointing the worktree registration at the restored tree",
+            err.reason(),
+            rest(false),
+        );
+    }
+    if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
+        return step_failed(
+            "filling the worktree's index",
+            err.reason(),
+            vec![format!("git -C {t} read-tree HEAD")],
+        );
+    }
+    // Stat information for the index, so `git status` need not re-read
+    // every file; a modified file makes it exit non-zero, which is expected.
+    let _ = run_writing(target, &["update-index", "-q", "--refresh"]);
+    let excluded = crate::registry::exclude_marker_from_git(target) != Some(false);
+    GitOutcome {
+        kind: "attached",
+        detail: format!(
+            "registered with {} again {}{}",
+            attach.common_dir.display(),
+            match &attach.branch {
+                Some(branch) => format!("on branch {branch} at {}", short(&attach.head)),
+                None => format!("detached at {}", short(&attach.head)),
+            },
+            if excluded {
+                ""
+            } else {
+                "; the marker could not be added to info/exclude"
+            }
+        ),
+        commands: Vec::new(),
+    }
+}
+
+/// A plan that refuses a missing scratch name: the caller always has one.
+pub(crate) fn no_parent(target: &Path) -> CheckpointError {
+    refusal(
+        "ws/restore-no-parent",
+        format!("{} has no parent directory", target.display()),
+        JsonObject::new(),
+    )
+}
