@@ -439,7 +439,9 @@ fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, CheckpointError> 
     ) {
         Ok(out) => {
             let text = git_text(out);
-            if text.len() == 40 && text.bytes().all(|c| c.is_ascii_hexdigit()) {
+            // SHA-1 (40) or SHA-256 (64) object ids.
+            if (text.len() == 40 || text.len() == 64) && text.bytes().all(|c| c.is_ascii_hexdigit())
+            {
                 Ok(Some(text))
             } else {
                 Ok(None)
@@ -451,6 +453,92 @@ fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, CheckpointError> 
             format!("git could not resolve {rev:?}: {}", err.reason()),
         )),
     }
+}
+
+/// Refuse a new branch `git worktree add -b` would refuse; see the plan.
+fn check_new_branch(project: &Path, branch: &str) -> Result<(), CheckpointError> {
+    let refuse = |code: &'static str, why: String| {
+        refusal(
+            code,
+            why,
+            JsonObject::from([("branch", JsonValue::from(branch))]),
+        )
+    };
+    match git_run(project, &["check-ref-format", "--branch", branch]) {
+        Ok(out) if String::from_utf8_lossy(&out).trim() == branch => {}
+        Ok(_) | Err(crate::git::GitError::Failed { .. }) => {
+            return Err(refuse(
+                "ws/new-bad-branch",
+                format!(
+                    "{branch:?} is not a branch name git accepts as written; name one with \
+                     --branch, or use --detach"
+                ),
+            ))
+        }
+        Err(err) => {
+            return Err(fail(
+                "ws/new-git-unavailable",
+                format!("git could not check the branch name: {}", err.reason()),
+            ))
+        }
+    }
+    // The branch itself and every ref below it (`for-each-ref` matches a
+    // pattern and everything under it), and each of its ancestors.
+    let full = format!("refs/heads/{branch}");
+    let mut patterns = vec![full.clone()];
+    let mut at = full.as_str();
+    while let Some((up, _)) = at.rsplit_once('/') {
+        if up == "refs/heads" {
+            break;
+        }
+        patterns.push(up.to_string());
+        at = up;
+    }
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(patterns.iter().map(String::as_str));
+    let out = git_run(project, &args).map_err(|err| {
+        fail(
+            "ws/new-git-unavailable",
+            format!("git could not list the branches: {}", err.reason()),
+        )
+    })?;
+    for line in git_text(out).lines() {
+        if line == full {
+            return Err(refuse(
+                "ws/new-branch-exists",
+                format!(
+                    "branch {branch} already exists; name a new one with --branch <name>, or \
+                     use --detach"
+                ),
+            ));
+        }
+        if line.starts_with(&format!("{full}/")) || full.starts_with(&format!("{line}/")) {
+            return Err(refuse(
+                "ws/new-branch-conflict",
+                format!(
+                    "branch {branch} cannot be created next to the existing ref {line} (one \
+                     would have to be a directory of the other); name another with --branch, \
+                     or use --detach"
+                ),
+            ));
+        }
+    }
+    let out = git_run(project, &["worktree", "list", "--porcelain"]).map_err(|err| {
+        fail(
+            "ws/new-git-unavailable",
+            format!("git could not list the worktrees: {}", err.reason()),
+        )
+    })?;
+    if git_text(out)
+        .lines()
+        .any(|l| l.strip_prefix("branch ") == Some(full.as_str()))
+    {
+        return Err(refuse(
+            "ws/new-branch-exists",
+            format!("branch {branch} is checked out (unborn) in another worktree"),
+        ));
+    }
+    Ok(())
 }
 
 /// Plan `ws new` (reads only; writes nothing).
@@ -568,9 +656,20 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
                         .and_then(|t| read_marker_at(&t).ok().flatten())
                         .is_some_and(|m| m.workspace_id == record.workspace_id);
                     if !placed {
-                        if let Some(why) =
-                            checkout_transforms(&plan.request.project_root, &repo, &tree)
-                        {
+                        if let Some(why) = checkout_transforms(
+                            &plan.request.project_root,
+                            &plan.common_dir,
+                            &tree,
+                            Some({
+                                let mut check = AttrCheck::start(
+                                    &plan.request.project_root,
+                                    &plan.request.store,
+                                    tree.tree.to_hex(),
+                                );
+                                check.send_paths(&tree);
+                                check
+                            }),
+                        ) {
                             return Err(fail(
                                 "ws/new-resume-changed",
                                 format!(
@@ -603,24 +702,34 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
     let mut fallback: Option<String> = None;
     let repo = match PlatformRootedDir::open(project)
         .map_err(|e| e.message)
-        .and_then(|root| GitRepo::open(&root, limits()).map_err(|e| e.to_string()))
-    {
+        .and_then(|root| {
+            GitRepo::open(&root, limits()).map_err(|e| {
+                if e.reason == Reason::Sha256 {
+                    "the repository uses SHA-256 object ids (extensions.objectFormat = sha256), \
+                     which the in-process reader does not read"
+                        .to_string()
+                } else {
+                    e.to_string()
+                }
+            })
+        }) {
         Ok(repo) => Some(repo),
         Err(why) => {
             fallback = Some(format!("the repository cannot be read in-process ({why})"));
             None
         }
     };
-    // 1. The commit.
+    // 1. The commit. What the reader cannot answer (other syntax, a
+    // pseudo-ref, a name it does not find) git answers.
+    let no_such = || {
+        refusal(
+            "ws/new-no-such-rev",
+            format!("{rev:?} names no commit in {}", project.display()),
+            JsonObject::from([("rev", JsonValue::from(rev.as_str()))]),
+        )
+    };
     let commit = match repo.as_ref().map(|r| r.resolve_commit(&rev)) {
         Some(Ok(Some(oid))) => oid.to_hex(),
-        Some(Ok(None)) => {
-            return Err(refusal(
-                "ws/new-no-such-rev",
-                format!("{rev:?} names no commit in {}", project.display()),
-                JsonObject::from([("rev", JsonValue::from(rev.as_str()))]),
-            ))
-        }
         Some(Err(err)) if err.reason != Reason::Unsupported => {
             // The reader refuses this repository form: git answers instead.
             fallback.get_or_insert(format!(
@@ -628,70 +737,41 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
                 err.reason.code(),
                 err.detail
             ));
-            rev_parse(project, &rev)?.ok_or_else(|| {
-                refusal(
-                    "ws/new-no-such-rev",
-                    format!("{rev:?} names no commit in {}", project.display()),
-                    JsonObject::from([("rev", JsonValue::from(rev.as_str()))]),
-                )
-            })?
+            rev_parse(project, &rev)?.ok_or_else(no_such)?
         }
         _ => {
-            let found = rev_parse(project, &rev)?.ok_or_else(|| {
-                refusal(
-                    "ws/new-no-such-rev",
-                    format!("{rev:?} names no commit in {}", project.display()),
-                    JsonObject::from([("rev", JsonValue::from(rev.as_str()))]),
-                )
-            })?;
+            let found = rev_parse(project, &rev)?.ok_or_else(no_such)?;
             if repo.is_some() {
                 notes.push(format!("{rev:?} was resolved by `git rev-parse`"));
             }
             found
         }
     };
-    // 2. The branch.
+    // The attribute question goes to git on its own thread now (it costs
+    // tens of milliseconds) and is answered after the tree walk and the
+    // cache lookup.
+    let attr_check = match (&repo, &fallback) {
+        (Some(repo), None) => Oid::from_hex(commit.as_bytes())
+            .and_then(|oid| repo.commit_tree(&oid).ok())
+            .map(|tree| AttrCheck::start(project, &request.store, tree.to_hex())),
+        _ => None,
+    };
+    // 2. The branch: a name git accepts, that no ref holds, that is not
+    // the prefix or the extension of a ref (`agent` against `agent/x`),
+    // and that no worktree has checked out (an unborn branch): everything
+    // `git worktree add -b` would refuse, refused here before anything is
+    // written.
     let (branch, new_branch) = match &request.branch {
         BranchChoice::Detach => (None, false),
         BranchChoice::Default => (Some(request.name.clone()), true),
         BranchChoice::Named(b) => (Some(b.clone()), true),
     };
-    if let Some(branch) = &branch {
-        let exists = match repo.as_ref().map(|r| r.branch_tip(branch)) {
-            Some(Ok(tip)) => tip.is_some(),
-            Some(Err(err)) if err.reason == Reason::BadRef => {
-                return Err(refusal(
-                    "ws/new-bad-branch",
-                    format!(
-                        "{branch:?} is not a branch name git accepts; name one with --branch, \
-                         or use --detach"
-                    ),
-                    JsonObject::from([("branch", JsonValue::from(branch.as_str()))]),
-                ))
-            }
-            _ => {
-                if git_run(project, &["check-ref-format", "--branch", branch]).is_err() {
-                    return Err(refusal(
-                        "ws/new-bad-branch",
-                        format!("{branch:?} is not a branch name git accepts"),
-                        JsonObject::from([("branch", JsonValue::from(branch.as_str()))]),
-                    ));
-                }
-                let full = format!("refs/heads/{branch}");
-                git_run(project, &["rev-parse", "--verify", "--quiet", &full]).is_ok()
-            }
-        };
-        if exists {
-            return Err(refusal(
-                "ws/new-branch-exists",
-                format!(
-                    "branch {branch} already exists; name a new one with --branch <name>, or \
-                     use --detach"
-                ),
-                JsonObject::from([("branch", JsonValue::from(branch.as_str()))]),
-            ));
-        }
-    }
+    // Three git calls: asked on a thread of their own, answered at the end
+    // of the plan.
+    let branch_check = branch.clone().map(|branch| {
+        let project = project.clone();
+        std::thread::spawn(move || check_new_branch(&project, &branch))
+    });
     // 3. The repository's common directory.
     let common_dir = match &repo {
         Some(repo) => {
@@ -812,11 +892,21 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
     }
     steps.push(("plan.tree", step.elapsed().as_millis() as u64));
     let step = Instant::now();
-    if let (None, Some(t), Some(repo)) = (&fallback, &tree, &repo) {
-        fallback = checkout_transforms(project, repo, t);
+    let mut attr_check = attr_check;
+    if let (None, Some(t), Some(check)) = (&fallback, &tree, attr_check.as_mut()) {
+        check.send_paths(t);
+    }
+    // Looked up while git answers; dropped if it says to fall back.
+    let mut cached = match (&fallback, &tree, &repo) {
+        (None, Some(t), Some(repo)) => import::lookup(&request.store, repo, t),
+        _ => None,
+    };
+    steps.push(("plan.cache", step.elapsed().as_millis() as u64));
+    let step = Instant::now();
+    if let (None, Some(t)) = (&fallback, &tree) {
+        fallback = checkout_transforms(project, &common_dir, t, attr_check.take());
     }
     steps.push(("plan.attributes", step.elapsed().as_millis() as u64));
-    let step = Instant::now();
     if fallback.is_none() && !cfg!(target_os = "linux") {
         fallback = Some("the fast path is built for Linux only".to_string());
     }
@@ -824,11 +914,14 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
         None => Method::Fast,
         Some(reason) => Method::Git { reason },
     };
-    let cached = match (&method, &tree, &repo) {
-        (Method::Fast, Some(t), Some(repo)) => import::lookup(&request.store, repo, t),
-        _ => None,
-    };
-    steps.push(("plan.cache", step.elapsed().as_millis() as u64));
+    if method != Method::Fast {
+        cached = None;
+    }
+    if let Some(check) = branch_check {
+        check
+            .join()
+            .unwrap_or_else(|_| Err(fail("ws/new-bad-branch", "the branch check panicked")))?;
+    }
     let plan_ms = started.elapsed().as_millis() as u64;
     Ok(NewPlan {
         rev,
@@ -851,13 +944,23 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
 }
 
 /// Why a `git checkout` of `tree` could write something other than the raw
-/// blobs (see [`attrs`]), or `None`.
-fn checkout_transforms(project: &Path, repo: &GitRepo, tree: &GitTree) -> Option<String> {
+/// blobs, or `None`. The configuration comes from `git var -l` (see
+/// [`attrs::parse_git_var`]); the attributes from git itself ([`AttrCheck`]:
+/// `git check-attr --cached` over every path of the tree, through a private
+/// index of exactly that tree), so every source git reads (each
+/// `.gitattributes` of the tree, `info/attributes`, the global and system
+/// files, macros) is judged by git, on any git version (HAZARDS H145).
+fn checkout_transforms(
+    project: &Path,
+    common_dir: &Path,
+    tree: &GitTree,
+    attrs_asked: Option<AttrCheck>,
+) -> Option<String> {
     if std::env::var_os("GIT_ATTR_SOURCE").is_some() {
         return Some("GIT_ATTR_SOURCE is set".to_string());
     }
     let config = match git_run(project, &["var", "-l"]) {
-        Ok(out) => attrs::parse_git_var(&String::from_utf8_lossy(&out)),
+        Ok(out) => attrs::parse_git_var(&String::from_utf8_lossy(&out), common_dir),
         Err(err) => {
             return Some(format!(
                 "git's configuration could not be read ({})",
@@ -868,44 +971,120 @@ fn checkout_transforms(project: &Path, repo: &GitRepo, tree: &GitTree) -> Option
     if let Some(why) = config.autocrlf.clone().or(config.other.clone()) {
         return Some(why);
     }
-    let eol = config.eol_crlf;
-    match repo.info_attributes() {
-        Ok(Some(bytes)) => {
-            if let Some(why) = attrs::scan_attributes(&bytes, "info/attributes", eol) {
-                return Some(why);
-            }
-        }
-        Ok(None) => {}
-        Err(err) => return Some(format!("info/attributes could not be read ({err})")),
-    }
-    for file in &config.attribute_files {
-        match std::fs::read(file) {
-            Ok(bytes) => {
-                if let Some(why) = attrs::scan_attributes(&bytes, file, eol) {
-                    return Some(why);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Some(format!("{file} could not be read ({err})")),
-        }
-    }
-    for (path, oid, mode) in &tree.attributes {
+    for (path, _, mode) in &tree.attributes {
         if *mode == MODE_LINK {
             return Some(format!("{path} is a symbolic link"));
         }
-        if *mode == MODE_GITLINK {
-            continue;
-        }
-        match repo.read_blob(oid) {
-            Ok(bytes) => {
-                if let Some(why) = attrs::scan_attributes(&bytes, path, eol) {
-                    return Some(why);
+    }
+    let Some(check) = attrs_asked else {
+        return Some("git was not asked about the attributes".to_string());
+    };
+    match check.answer(tree) {
+        Ok(answers) => answers.iter().find_map(|(path, attr, value)| {
+            attrs::checked_reason(attr, value, config.eol_crlf).map(|why| format!("{path}: {why}"))
+        }),
+        Err(why) => Some(format!("git could not report the attributes ({why})")),
+    }
+}
+
+/// The attributes that change what a checkout writes, asked of git.
+const CONVERSION_ATTRIBUTES: [&str; 6] = [
+    "filter",
+    "ident",
+    "working-tree-encoding",
+    "eol",
+    "text",
+    "crlf",
+];
+
+/// Every non-trivial answer (`path`, `attribute`, `value`) of `git
+/// check-attr --cached` for the conversion attributes over a tree's paths.
+type AttrAnswers = Vec<(String, String, String)>;
+
+/// `git check-attr --cached` of every path of a tree, through a private
+/// index of exactly that tree (in the store's `tmp/`, removed after), on a
+/// thread of its own: [`Self::start`] begins with `git read-tree`,
+/// [`Self::send_paths`] hands it the paths, [`Self::answer`] waits.
+struct AttrCheck {
+    paths: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    handle: std::thread::JoinHandle<Result<(usize, AttrAnswers), String>>,
+}
+
+impl AttrCheck {
+    fn start(project: &Path, store: &Path, tree_hex: String) -> AttrCheck {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let project = project.to_path_buf();
+        let store = store.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let tmp = store.join("tmp");
+            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            let index = tmp.join(format!(
+                "wsnew-index-{:x}-{}.tmp",
+                std::process::id(),
+                new_hex(8).map_err(|e| e.message)?
+            ));
+            let result = (|| {
+                crate::git::run_on_index(&project, &index, None, &["read-tree", &tree_hex])
+                    .map_err(|e| e.reason())?;
+                let input = rx.recv().map_err(|_| "no paths were given".to_string())?;
+                let mut args = vec!["check-attr", "--cached", "--stdin", "-z"];
+                args.extend(CONVERSION_ATTRIBUTES);
+                let out = crate::git::run_on_index(&project, &index, Some(input), &args)
+                    .map_err(|e| e.reason())?;
+                let mut fields = out.split(|b| *b == 0);
+                let mut seen = 0usize;
+                let mut answers = Vec::new();
+                while let Some(path) = fields.next() {
+                    if path.is_empty() {
+                        break;
+                    }
+                    let (Some(attr), Some(value)) = (fields.next(), fields.next()) else {
+                        return Err("its output does not parse".to_string());
+                    };
+                    seen += 1;
+                    if value != b"unspecified" && value != b"unset" {
+                        answers.push((
+                            String::from_utf8_lossy(path).into_owned(),
+                            String::from_utf8_lossy(attr).into_owned(),
+                            String::from_utf8_lossy(value).into_owned(),
+                        ));
+                    }
                 }
-            }
-            Err(err) => return Some(format!("{path} could not be read ({err})")),
+                Ok((seen, answers))
+            })();
+            let _ = std::fs::remove_file(&index);
+            let _ = std::fs::remove_file(index.with_extension("tmp.lock"));
+            result
+        });
+        AttrCheck {
+            paths: Some(tx),
+            handle,
         }
     }
-    None
+
+    fn send_paths(&mut self, tree: &GitTree) {
+        let mut input = Vec::with_capacity(tree.rows.len() * 48);
+        for path in tree.rows.iter().map(|r| &r.path).chain(&tree.gitlinks) {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        if let Some(tx) = self.paths.take() {
+            let _ = tx.send(input);
+        }
+    }
+
+    fn answer(self, tree: &GitTree) -> Result<AttrAnswers, String> {
+        drop(self.paths);
+        let (seen, answers) = self
+            .handle
+            .join()
+            .map_err(|_| "the attribute check panicked".to_string())??;
+        let want = (tree.rows.len() + tree.gitlinks.len()) * CONVERSION_ATTRIBUTES.len();
+        if seen != want {
+            return Err(format!("it answered {seen} of {want} questions"));
+        }
+        Ok(answers)
+    }
 }
 
 /// The manifest `ws new` writes: the checkpoint's, with git's file modes
@@ -1029,9 +1208,145 @@ impl Run<'_> {
     }
 }
 
+/// Whether the tree under `tree` holds exactly `manifest`'s files and links,
+/// byte for byte (modes are not compared: they can be made again), and
+/// nothing else but the workspace marker and empty directories. Every file
+/// is hashed.
+fn tree_is_exactly(
+    tree_path: &Path,
+    tree: &PlatformRootedDir,
+    store: &Path,
+    manifest: &TreeManifest,
+) -> Result<bool, CheckpointError> {
+    let root = lexical_resolve(tree_path);
+    let policy = crate::classify::Policy {
+        ignore: checkpoint_capture::IgnoreSet::explicit(None, Vec::new()),
+        boundary: checkpoint_capture::Boundary::new(&root).with_store_root(lexical_resolve(store)),
+    };
+    let walked = crate::observe::observe_files(tree, &policy)?;
+    if !walked.cannot_tell.is_empty()
+        || !walked.mounts.is_empty()
+        || walked.protected.iter().any(|p| p != MARKER_FILE)
+    {
+        return Ok(false);
+    }
+    let modeless = TreeManifest::new(
+        None,
+        Vec::new(),
+        None,
+        manifest
+            .entries()
+            .iter()
+            .map(|e| match e {
+                ManifestEntry::File {
+                    path, hash, size, ..
+                } => ManifestEntry::File {
+                    path: path.clone(),
+                    hash: hash.clone(),
+                    size: *size,
+                    mode: None,
+                },
+                other => other.clone(),
+            })
+            .collect(),
+    )?;
+    let mut hasher = |paths: &[String]| -> Vec<crate::saved::HashOutcome> {
+        checkpoint_capture::stat_cache::hash_files_cached_stamped(
+            &root,
+            tree,
+            paths,
+            None,
+            checkpoint_fs::ByteBudget::FILES_CONTENT,
+            "ws-new",
+            None,
+        )
+        .into_iter()
+        .map(|outcome| outcome.map_err(|err| err.code.to_string()))
+        .collect()
+    };
+    let comparison = crate::saved::compare(&walked.entries, &modeless, &policy, &mut hasher);
+    Ok(comparison.changes.is_empty() && comparison.unreadable.is_empty())
+}
+
+/// Take a placed tree that git never got to (no `.git` in it) back out:
+/// renamed into this run's private container first, compared there with the
+/// import, and deleted only when it is exactly the import (nothing in it is
+/// anyone's work: rescue-before-destroy holds with nothing to rescue).
+/// Anything else is put back where it was and kept. `Ok(true)`: removed.
+fn take_back_unattached(run: &Run<'_>, manifest: &TreeManifest) -> Result<bool, CheckpointError> {
+    let parent_path = run.parent_path();
+    let parent = PlatformRootedDir::open(&parent_path)?;
+    let target = run.target_name();
+    if parent.metadata(&format!("{target}/.git"))?.is_some() || !run.placed() {
+        return Ok(false);
+    }
+    let Some(sname) = run.staging_name() else {
+        return Ok(false);
+    };
+    let _ = parent.remove_empty_dir(&sname);
+    let container = parent.create_child_root_exclusive(&sname)?;
+    parent.chmod_dir(&sname, 0o700)?;
+    drop(container);
+    parent.rename_noreplace(&target, &format!("{sname}/tree"))?;
+    let aside = parent_path.join(&sname).join("tree");
+    let held = PlatformRootedDir::open(&aside)?;
+    let exact = tree_is_exactly(&aside, &held, &run.plan.request.store, manifest).unwrap_or(false);
+    if !exact {
+        drop(held);
+        parent.rename_noreplace(&format!("{sname}/tree"), &target)?;
+        let _ = parent.remove_empty_dir(&sname);
+        return Ok(false);
+    }
+    crate::reclaim::delete::remove_contents(&held, &mut |_| {})?;
+    drop(held);
+    parent.remove_empty_dir(&format!("{sname}/tree"))?;
+    parent.remove_empty_dir(&sname)?;
+    Ok(true)
+}
+
+/// What git said, out of an attach outcome's detail.
+fn git_said(detail: &str) -> &str {
+    detail
+        .split_once("git failed: ")
+        .map(|(_, rest)| rest.split(')').next().unwrap_or(rest))
+        .unwrap_or(detail)
+}
+
+/// The manifest of the checkpoint the record names, if it can be read.
+fn recorded_manifest(run: &Run<'_>) -> Option<TreeManifest> {
+    let id = run.create().checkpoint.clone()?;
+    crate::saved::load_manifest(&StoreReader::new(&run.plan.request.store), &id).ok()
+}
+
 /// Run a planned `ws new`. See the module docs.
 pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, CheckpointError> {
     let started = Instant::now();
+    // One run per interrupted workspace: the lock first, then the record
+    // as it is now (another run may have finished or abandoned it).
+    let mut _held = None;
+    if let Some(stale) = plan.resume.clone() {
+        _held = Some(registry.create_lock(&stale.workspace_id)?);
+        let now = registry
+            .list()?
+            .records
+            .into_iter()
+            .find(|r| r.workspace_id == stale.workspace_id)
+            .filter(|r| {
+                r.state == STATE_CREATING
+                    && r.create.as_ref().map(|c| &c.op) == stale.create.as_ref().map(|c| &c.op)
+            })
+            .ok_or_else(|| {
+                fail(
+                    "ws/busy",
+                    format!(
+                        "the unfinished `ws new {}` changed while this run started (another run \
+                         finished or abandoned it); look with `ckpt ws list`",
+                        stale.name
+                    ),
+                )
+            })?;
+        plan.resume = Some(now);
+    }
     if plan.request.resume == Resume::Abandon {
         return abandon(registry, plan);
     }
@@ -1069,6 +1384,11 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
             },
         )?,
     };
+    // A fresh run holds its own workspace's lock from before its intent is
+    // written: an `--abandon` or `--continue` of the name meanwhile is busy.
+    if _held.is_none() {
+        _held = Some(registry.create_lock(&record.workspace_id)?);
+    }
     let mut run = Run {
         registry,
         timings,
@@ -1220,12 +1540,19 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
         record,
     };
     let create = run.create().clone();
-    if run.placed() {
+    let mut taken_back = false;
+    if run.placed() && create.method == "fast" {
+        if let Some(manifest) = recorded_manifest(&run) {
+            taken_back = take_back_unattached(&run, &manifest)?;
+        }
+    }
+    if !taken_back && run.placed() {
         return Err(fail(
             "ws/new-abandon-placed",
             format!(
-                "the workspace tree is already in place at {}; nothing was removed. Finish it \
-                 with `ckpt ws new {} --continue`, then `ckpt ws reclaim {} --yes` if it is \
+                "the workspace tree is in place at {} and is either registered with git or no \
+                 longer exactly what was written, so it is kept and nothing was removed. Finish \
+                 it with `ckpt ws new {} --continue`, then `ckpt ws reclaim {} --yes` if it is \
                  not wanted",
                 run.plan.target.display(),
                 run.record.name,
@@ -1250,6 +1577,13 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
     let mut notes = Vec::new();
     if removed {
         notes.push("removed the staging directory the interrupted run left".to_string());
+    }
+    if taken_back {
+        notes.push(
+            "the tree was in place but git never got to it; it was exactly the import, so it \
+             was taken back out"
+                .to_string(),
+        );
     }
     let mut record = run.record.clone();
     record.state = "abandoned".to_string();
@@ -1377,9 +1711,11 @@ fn fast(
     let mut synced = false;
     let mut prepared: Option<Arc<Vec<u8>>> = None;
     let placed_before = resumed && run.placed();
+    let written_manifest: Option<TreeManifest>;
     let checkpoint;
     if placed_before {
         checkpoint = run.create().checkpoint.clone();
+        written_manifest = recorded_manifest(run);
         run.notes
             .push("the tree was already in place; finishing git and the record".to_string());
     } else {
@@ -1438,6 +1774,7 @@ fn fast(
             Source::Cached(_, manifest) => manifest.clone(),
             Source::Prepared(prepared) => prepared.manifest.clone(),
         };
+        written_manifest = Some(manifest.clone());
         // 2. Stage, mark, stat, sync. A fresh run writes its record (and,
         // after an import, the import's record and head, in the same store
         // lock) while the tree is written; both are durable before the
@@ -1548,6 +1885,11 @@ fn fast(
         let (report, index_bytes, laps) = match written {
             Ok(done) => done,
             Err(err) => {
+                // A stored tree that is not git's is forgotten: the next run
+                // imports it again.
+                if err.code == "ws/new-content-mismatch" {
+                    import::forget(&run.plan.request.store, &tree);
+                }
                 // Nothing placed: the container goes, and so does the record
                 // (it never was a workspace).
                 let _ = run.remove_staging();
@@ -1599,6 +1941,24 @@ fn fast(
     let git = crate::restore::git::attach(&attach, &parent, &run.plan.target, &scratch);
     run.timings.push(("git", t.elapsed().as_millis() as u64));
     if git.kind != "attached" {
+        // Git refused before the tree had its `.git` (a branch created
+        // meanwhile, say): the tree is exactly the import and nobody's work,
+        // so it is taken back out and the run leaves nothing behind.
+        if let Some(manifest) = written_manifest.as_ref() {
+            if take_back_unattached(run, manifest).unwrap_or(false) {
+                let op = run.create().op.clone();
+                let _ = run.registry.discard_create(&run.record.workspace_id, &op);
+                return Err(refusal(
+                    "ws/new-git-failed",
+                    format!(
+                        "git refused to register the new worktree ({}). The tree was taken back \
+                         out and nothing of this run is left",
+                        git_said(&git.detail)
+                    ),
+                    JsonObject::new(),
+                ));
+            }
+        }
         return Err(refusal(
             "ws/new-git-failed",
             format!(
@@ -1733,7 +2093,11 @@ fn stage_and_place(
     };
     let sync_each = durable && !checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE;
     laps.lap("write.plan");
-    let written = write_fresh_tree(&mut fresh, &rplan, &reader.blobs, &options, sync_each)?;
+    // Every blob is checked against the git object id the index will name
+    // for its path as it is written: the index is true by construction,
+    // whatever the cache or the checkpoint says (HAZARDS H146).
+    let checked = GitChecked::new(&reader.blobs, tree, &checkout)?;
+    let written = write_fresh_tree(&mut fresh, &rplan, &checked, &options, sync_each)?;
     laps.lap("write.files");
     if let Some((path, _)) = written.inert.first() {
         return Err(fail(
@@ -1851,6 +2215,107 @@ fn stage_and_place(
         index_bytes,
         laps.laps,
     ))
+}
+
+/// The store's blobs, each also hashed as a git blob and compared with the
+/// id the commit's tree has at the paths that name it.
+struct GitChecked<'a> {
+    inner: &'a checkpoint_cas::BlobReader,
+    /// Content address -> git blob id.
+    expect: std::collections::HashMap<String, Oid>,
+}
+
+fn content_mismatch(why: String) -> CheckpointError {
+    fail(
+        "ws/new-content-mismatch",
+        format!(
+            "the stored copy of this commit's tree does not match git's ({why}); nothing was \
+             placed. Run `ckpt ws new` again: the tree is imported afresh"
+        ),
+    )
+}
+
+impl<'a> GitChecked<'a> {
+    /// The expectations, refused before anything is written when the
+    /// manifest and the tree do not name the same paths, a link's target is
+    /// not its blob, or one content address stands for two git blobs.
+    fn new(
+        inner: &'a checkpoint_cas::BlobReader,
+        tree: &GitTree,
+        manifest: &TreeManifest,
+    ) -> Result<GitChecked<'a>, CheckpointError> {
+        let rows: std::collections::HashMap<&str, &import::Row> =
+            tree.rows.iter().map(|r| (r.path.as_str(), r)).collect();
+        if rows.len() != manifest.entries().len() {
+            return Err(content_mismatch(format!(
+                "{} paths in the tree, {} in the checkpoint",
+                rows.len(),
+                manifest.entries().len()
+            )));
+        }
+        let mut expect: std::collections::HashMap<String, Oid> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for entry in manifest.entries() {
+            let row = rows
+                .get(entry.path())
+                .ok_or_else(|| content_mismatch(format!("{} is not in the tree", entry.path())))?;
+            match entry {
+                ManifestEntry::Link { target, .. } => {
+                    let oid = checkpoint_gitread::hash_object("blob", target.as_bytes())
+                        .map_err(|e| content_mismatch(e.to_string()))?;
+                    if row.mode != MODE_LINK || oid != row.oid {
+                        return Err(content_mismatch(format!("the link {}", row.path)));
+                    }
+                }
+                ManifestEntry::File { hash, .. } => {
+                    let hash = hash
+                        .clone()
+                        .ok_or_else(|| content_mismatch(format!("{} has no address", row.path)))?;
+                    if row.mode == MODE_LINK {
+                        return Err(content_mismatch(format!("{} is a link in git", row.path)));
+                    }
+                    if let Some(other) = expect.insert(hash, row.oid) {
+                        if other != row.oid {
+                            return Err(content_mismatch(format!(
+                                "{} shares a content address with a different git blob",
+                                row.path
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(GitChecked { inner, expect })
+    }
+}
+
+impl checkpoint_reconcile::VerifiedBlobs for GitChecked<'_> {
+    fn read_verified(
+        &self,
+        hash: &checkpoint_format::ContentHash,
+        limit: u64,
+    ) -> Result<Vec<u8>, CheckpointError> {
+        let bytes = self.inner.read_verified(hash, limit)?;
+        let want = self
+            .expect
+            .get(hash.as_str())
+            .ok_or_else(|| content_mismatch(format!("{} is not expected", hash.as_str())))?;
+        let got = checkpoint_gitread::hash_object("blob", &bytes)
+            .map_err(|e| content_mismatch(e.to_string()))?;
+        if &got != want {
+            return Err(content_mismatch(format!(
+                "content {} is git blob {}, the tree names {}",
+                &hash.as_str()[..12],
+                got.to_hex(),
+                want.to_hex()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    fn size_hint(&self, hash: &checkpoint_format::ContentHash) -> Option<u64> {
+        self.inner.size_hint(hash)
+    }
 }
 
 /// The last instant of the whole second before `now`.

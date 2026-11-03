@@ -20,14 +20,19 @@
 //! # The cache
 //!
 //! `cache/git-tree-<tree id>.json` in the store names the checkpoint holding
-//! that tree, plus a binding digest: SHA-256 over one line per entry
-//! `<git mode> <git blob id> <sha256 or link> <size> <path>`. A hit is used
-//! only when the checkpoint's manifest, read and decoded again, together
-//! with the tree as gitread reads it NOW, gives the same digest; anything
-//! else (a missing or damaged file, a collected checkpoint, a digest that
-//! does not match) is a miss and the tree is imported again. The digest is
-//! what ties each git blob id (which the index will claim) to the content
-//! address the files are written from (HAZARDS H145). The `cache/` member is
+//! that tree and, per tree row in order, the content address and size the
+//! import computed (`contents`), plus a binding digest: SHA-256 over one line
+//! per entry `<git mode> <git blob id> <sha256 or link> <size> <path>`. A
+//! hit is used only when the digest recomputed from those addresses and the
+//! tree as gitread reads it NOW matches and the checkpoint's record still
+//! exists (its manifest is not read); anything else (a missing or damaged
+//! file, a collected checkpoint, a digest that does not match) is a miss and
+//! the tree is imported again. The digest is not a secret: anyone who can
+//! write the store can rewrite the entry and its digest together, so it
+//! guards against staleness and damage, not forgery. What makes the
+//! workspace true is that `ws new` hashes every blob it writes as a git
+//! blob and compares it with the id the tree names for that path (HAZARDS
+//! H145, H146). The `cache/` member is
 //! derived and non-authoritative (STORE-FORMAT §2): deleting it costs one
 //! import.
 
@@ -277,6 +282,13 @@ pub fn lookup(store: &Path, repo: &GitRepo, tree: &GitTree) -> Option<(String, T
     entries.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a.path(), b.path()));
     let manifest = TreeManifest::new(None, Vec::new(), None, entries).ok()?;
     Some((checkpoint, manifest))
+}
+
+/// Drop the cache entry of `tree` (best effort): the next lookup misses.
+pub fn forget(store: &Path, tree: &GitTree) {
+    if let Ok(authority) = PlatformRootedDir::open(store) {
+        let _ = authority.remove_entry(&cache_rel(&tree.tree));
+    }
 }
 
 /// The manifest mode for a git mode (the checkpoint is umask-independent;

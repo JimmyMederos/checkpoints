@@ -866,12 +866,21 @@ replaces or deletes anything that exists, so it takes no `--yes`.
 - **The commit.** `--rev` (default `HEAD` of the project) is resolved in
   process by the git reader (a full id, `HEAD`, a ref name, or a short name in
   git's order: `refs/<n>`, tags, branches, remotes; annotated tags peeled);
-  any other syntax (`HEAD~2`, an abbreviated id) is asked of `git rev-parse`.
-  A revision that names no commit refuses `ws/new-no-such-rev`.
+  any other syntax (`HEAD~2`, an abbreviated id), a pseudo-ref (`ORIG_HEAD`,
+  `FETCH_HEAD`, ...), a name that is also a file in the git directory, and any
+  name the reader does not find are asked of `git rev-parse`. A revision that
+  names no commit refuses `ws/new-no-such-rev`.
 - **The branch.** A new branch, `--branch` or else the workspace's name (what
   `git worktree add <path>` does), is created at the commit; `--detach` makes
-  none. A branch that exists refuses `ws/new-branch-exists`; a name git does
-  not accept, `ws/new-bad-branch`. Both before anything is written.
+  none. Everything `git worktree add -b` would refuse is refused first,
+  before anything is written: a name `git check-ref-format --branch` does
+  not accept exactly as written (`ws/new-bad-branch`: `HEAD`, `@{-1}`,
+  `-x`), a branch that exists or is checked out (unborn) in a worktree
+  (`ws/new-branch-exists`), and a ref above or below it, loose or packed
+  (`ws/new-branch-conflict`: a branch agent next to agent/x). Should git still
+  refuse once the tree is placed (another run made the branch meanwhile),
+  the tree, still exactly what was written and without its `.git`, is taken
+  back out and nothing is left (`ws/new-git-failed`, quoting git's error).
 - **Where.** `--path`, else `<project parent>/<project name>.ws/<name>`: a
   sibling of the project, so the project's own `git status` and saves never
   see its workspaces. The `.ws` directory is made when missing; nothing else
@@ -898,15 +907,25 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   time (so git's racy-clean rule never makes the first `git status` re-read
   the tree; HAZARDS.md H147).
 - **The slow path.** When `git checkout` could write anything other than the
-  committed bytes (a `filter`, `ident`, `working-tree-encoding` or `eol=crlf`
-  attribute in any `.gitattributes`, `info/attributes` or the global or system
-  attributes file; `core.autocrlf=true`; `core.eol=crlf` with `text` rules;
-  `core.symlinks=false`; sparse checkout; `submodule.recurse`), or the reader
-  cannot read the repository or the tree, `git worktree add` does the checkout
-  (its filters run; hooks do not) and the tree is registered. `text`,
-  `text=auto`, `eol=lf`, `binary` and every attribute git does not use for
-  conversion keep the fast path. The output (`method`, `fallback_reason`)
-  says which ran and why.
+  committed bytes, `git worktree add` does the checkout (its filters run;
+  hooks do not) and the tree is registered. The attributes are asked of git:
+  `git check-attr --cached` of `filter`, `ident`, `working-tree-encoding`,
+  `eol`, `text` and `crlf` for every path, through a private index of the
+  commit's tree, so every attributes source git reads counts, on any git
+  version. Any filter, ident or encoding, any `eol` but `lf`, and `text`
+  rules under `core.eol=crlf` take the slow path; so do `core.autocrlf=true`,
+  `core.symlinks=false`, sparse checkout, `submodule.recurse`, `attr.tree`,
+  a conditional include that could apply to the new worktree and not to the
+  project (`includeIf "onbranch:..."`, a `gitdir:` pattern that is not a
+  plain directory outside the repository's git directory), a repository the
+  reader cannot read (a SHA-256 one, say), and a tree it cannot import.
+  `text`, `text=auto`, `eol=lf`, `binary` and every attribute git does not use
+  for conversion keep the fast path. The output (`method`,
+  `fallback_reason`) says which ran and why. On the fast path every blob is
+  also hashed as a git blob as it is written and compared with the id the
+  commit names for its path, so the index is true by construction; a stored
+  copy that disagrees refuses `ws/new-content-mismatch` before anything is
+  placed and is forgotten (the next run imports afresh).
 - **The record.** A `creating` record (registry schema 2) naming the target,
   the staging directory and the git scratch is durable before the tree can
   appear at the target; it becomes `ready` (backend `created`, `base.vcs_rev`
@@ -919,13 +938,17 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   rename and the index is synced; `--no-sync` skips both, for a tree that
   can be made again (registry and store writes stay durable).
 - **Interrupted.** A plain rerun of the same name refuses
-  `ws/new-interrupted`. Before the rename a crash leaves the target absent,
-  the staging directory and the `creating` record: `--continue` removes the
-  staging and builds again, `--abandon` removes both (nothing else was made:
-  git is touched only after the rename). After it, the whole tree is at the
-  target with its marker: `--continue` finishes git (its index then comes
-  from `git read-tree`) and the record; `--abandon` refuses
-  (`ws/new-abandon-placed`). A failure, not a crash, before the rename removes
+  `ws/new-interrupted`. One `--continue` or `--abandon` runs at a time (a
+  second, or one while the first run still works, refuses `ws/new-busy`).
+  Before the rename a crash leaves the target absent, the staging directory
+  and the `creating` record: `--continue` removes the staging and builds
+  again, `--abandon` removes both (nothing else was made: git is touched
+  only after the rename). After it, the whole tree is at the target with its
+  marker: `--continue` finishes git (its index then comes from `git
+  read-tree`) and the record; `--abandon` takes the tree back out while git
+  has not got to it and it is still exactly what was written (compared file
+  by file first), and otherwise refuses (`ws/new-abandon-placed`) and keeps
+  it. A failure, not a crash, before the rename removes
   its staging and its record. A staging directory no record names (a crash in
   the moment before the record was durable) is named by the next `ws new`
   there with its `rm -rf` (HAZARDS.md H148).

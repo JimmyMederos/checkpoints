@@ -118,15 +118,82 @@ fn an_unplaced_run_is_abandoned_without_a_trace() {
     }
 }
 
+/// A tree placed before git got to it is exactly the import: `--abandon`
+/// takes it back out (after comparing it), leaving nothing. Once git has it,
+/// or once it is no longer exactly what was written, it is kept.
 #[test]
-fn a_placed_run_is_not_abandoned() {
-    let w = World::new("noabandon");
+fn a_placed_run_is_abandoned_only_while_it_is_untouched_and_unattached() {
+    let w = World::new("abandon-placed");
     kill(&w, "ws-new:placed-git-unattached", &[]);
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(w.records().is_empty());
+    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
+
+    // Changed after it was placed: kept.
+    let w = World::new("abandon-edited");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    write(&w.ws("agent"), "README.md", "someone's edit\n");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert!(w.ws("agent").join(".checkpoint-workspace").is_file());
+    assert_eq!(
+        std::fs::read_to_string(w.ws("agent").join("README.md")).unwrap(),
+        "someone's edit\n"
+    );
+    assert_eq!(w.ws_root_names(), ["agent"], "nothing aside is left");
+
+    // Registered with git: kept, finished by --continue.
+    let w = World::new("abandon-attached");
+    kill(&w, "ws-new:attached-record-unfinished", &[]);
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-abandon-placed");
     finish_and_check(&w, "after a refused abandon");
+}
+
+/// git refuses the branch after the tree was placed (made meanwhile at
+/// another commit): the run takes its own tree back out and leaves nothing,
+/// instead of a `creating` workspace nothing can finish (review finding 5).
+#[test]
+fn a_branch_taken_after_the_tree_was_placed_leaves_nothing() {
+    let w = World::new("branch-race");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    w.git(&w.proj(), &["branch", "agent", "HEAD~1"]);
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-git-failed");
+    assert!(out.stderr.contains("already exists") || out.stdout.contains("already exists"));
+    assert!(!out.stdout.contains("Preparing worktree") && !out.stderr.contains("Preparing"));
+    assert!(w.records().is_empty());
+    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
+    // The branch it did not make is untouched.
+    let one = w.git(&w.proj(), &["rev-parse", "HEAD~1"]);
+    assert_eq!(w.git(&w.proj(), &["rev-parse", "agent"]), one);
+}
+
+/// A second `--continue` or `--abandon` while one runs is refused, not
+/// interleaved (review finding 8).
+#[test]
+fn a_resume_while_another_runs_is_busy() {
+    let w = World::new("resume-busy");
+    kill(&w, "ws-new:staged-unplaced", &[]);
+    let id = text(&creating(&w)[0], &["workspace_id"]).to_string();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(w.store().join("workspaces").join(format!(".new-{id}.lock")))
+        .unwrap();
+    lock.try_lock().unwrap();
+    for flag in ["--continue", "--abandon"] {
+        let out = w.ckpt(&["ws", "new", "agent", flag]);
+        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/new-busy", "{flag}");
+    }
+    assert_eq!(creating(&w).len(), 1);
+    drop(lock);
+    finish_and_check(&w, "after the lock was let go");
 }
 
 /// The slow path (a conversion applies) has the same windows.

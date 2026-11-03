@@ -181,6 +181,20 @@ impl World {
         command
     }
 
+    /// [`Self::ckpt`] with extra environment (`PATH` with a wrapper git, say).
+    pub fn ckpt_env(&self, env: &[(&str, String)], args: &[&str]) -> Out {
+        let mut command = self.ckpt_command(args);
+        for (k, v) in env {
+            command.env(k, v);
+        }
+        let output = command.output().expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
     pub fn ckpt(&self, args: &[&str]) -> Out {
         let output = self.ckpt_command(args).output().expect("spawn ckpt");
         Out {

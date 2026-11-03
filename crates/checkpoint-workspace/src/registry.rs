@@ -1383,6 +1383,39 @@ impl Registry {
     /// releases when the process dies): a second restore of the same
     /// workspace refuses `ws/restore-busy` instead of racing it, and a
     /// `restoring` record whose lock is free is one a crashed run left.
+    /// The lock one `ws new` of a workspace holds from its intent (or, for
+    /// `--continue` / `--abandon`, from before it looks again) until it ends,
+    /// so a second run of the same name never removes or rebuilds what the
+    /// first is making. `ws/new-busy` when another run holds it.
+    pub fn create_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "ws/new-busy",
+                format!(
+                    "another `ws new` of {workspace_id} is running ({why}); nothing was done. \
+                     Wait for it, then look with `ckpt ws list`"
+                ),
+                detail([("workspace_id", JsonValue::from(workspace_id))]),
+            )
+        };
+        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
+            return Err(busy("not a workspace id".to_string()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(format!(".new-{workspace_id}.lock")))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+
     pub fn restore_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
         let dir = self.store.join(REGISTRY_DIR);
         let busy = |why: String| {

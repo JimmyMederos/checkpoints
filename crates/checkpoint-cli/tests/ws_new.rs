@@ -370,3 +370,288 @@ fn a_failure_before_placing_leaves_nothing() {
     let branches = w.git(&w.proj(), &["branch", "--list"]);
     assert!(!branches.contains("blocked"), "{branches}");
 }
+
+// ---------------------------------------------------------------- review
+// Regression tests for the adversarial review of df044d4e. Each failed
+// there.
+
+/// The bytes of `rel` in a tree `git worktree add -b <branch>` writes (the
+/// branch, then the reference worktree, removed again).
+fn git_branch_checkout(w: &World, branch: &str, rel: &str) -> Vec<u8> {
+    let dir = w.base.join("reference-branch");
+    w.git(
+        &w.proj(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            dir.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let bytes = fs::read(dir.join(rel)).unwrap();
+    w.git(
+        &w.proj(),
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
+    w.git(&w.proj(), &["branch", "-D", branch]);
+    bytes
+}
+
+/// Finding 1: git before 2.42 does not name the global and system
+/// attributes files in `git var -l`; a global `eol=crlf` must still be seen.
+#[test]
+fn a_global_attributes_file_counts_on_a_git_that_does_not_name_it() {
+    let w = World::new("old-git");
+    write(&w.proj(), "lines.txt", "a\nb\n");
+    w.git(&w.proj(), &["add", "-A"]);
+    w.git(&w.proj(), &["commit", "-q", "-m", "lines"]);
+    write(
+        &w.base.join("home"),
+        ".config/git/attributes",
+        "*.txt eol=crlf\n",
+    );
+    // A git whose `var -l` lacks the GIT_ATTR_* lines (as before 2.42).
+    let bin = w.base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let real = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let wrapper = bin.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" var -l \"*) {real} \"$@\" | grep -v '^GIT_ATTR_' ;; \
+             *) exec {real} \"$@\" ;; esac\n",
+            real = real.trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = w.ckpt_env(&[("PATH", path)], &["ws", "new", "old", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let doc = out.json();
+    assert_eq!(method(&doc), "git", "{doc:?}");
+    assert_eq!(
+        fs::read(w.ws("old").join("lines.txt")).unwrap(),
+        b"a\r\nb\r\n"
+    );
+    let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(snapshot(&w.ws("old")), w.git_checkout_snapshot(&commit));
+}
+
+/// Finding 2: `attr.tree` makes git read attributes from another tree.
+#[test]
+fn attr_tree_takes_the_git_path() {
+    let w = World::new("attr-tree");
+    let proj = w.proj();
+    w.git(&proj, &["checkout", "-q", "-b", "attrs"]);
+    write(&proj, ".gitattributes", "*.md eol=crlf\n");
+    w.git(&proj, &["commit", "-q", "-am", "attrs"]);
+    w.git(&proj, &["checkout", "-q", "main"]);
+    w.git(&proj, &["config", "attr.tree", "attrs"]);
+    let commit = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
+    let doc = w.new_ws(&["w2", "--detach"]);
+    assert_eq!(method(&doc), "git", "{doc:?}");
+    assert_eq!(snapshot(&w.ws("w2")), w.git_checkout_snapshot(&commit));
+}
+
+/// Finding 3: configuration that applies only on the new branch.
+#[test]
+fn an_include_for_the_new_branch_only_takes_the_git_path() {
+    let w = World::new("onbranch");
+    write(
+        &w.base.join("home"),
+        "crlf.inc",
+        "[core]\n\tautocrlf = true\n",
+    );
+    let inc = w.base.join("home/crlf.inc");
+    let global = w.base.join("home/.gitconfig");
+    fs::write(
+        &global,
+        format!(
+            "[includeIf \"onbranch:agent-*\"]\n\tpath = {}\n",
+            inc.display()
+        ),
+    )
+    .unwrap();
+    let doc = w.new_ws(&["agent-1"]);
+    assert_eq!(method(&doc), "git", "{doc:?}");
+    let ws = w.ws("agent-1");
+    assert_eq!(
+        fs::read(ws.join("README.md")).unwrap(),
+        git_branch_checkout(&w, "agent-ref", "README.md")
+    );
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}
+
+/// Finding 4: a cache entry rewritten to give one file another's content
+/// (with its digest recomputed) is caught as each blob is written, and
+/// nothing is placed; the next run imports afresh and is exact.
+#[test]
+fn a_poisoned_cache_entry_never_reaches_the_tree() {
+    let w = World::new("poison");
+    w.new_ws(&["first", "--no-sync"]);
+    // `<mode> <type> <oid>\t<path>`, unquoted with -z.
+    let ls = w.git_out(&w.proj(), &["ls-tree", "-r", "-z", "HEAD"]);
+    let rows: Vec<(String, String, String)> = ls
+        .stdout
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (meta, path) = l.split_once('\t').unwrap();
+            let parts: Vec<&str> = meta.split(' ').collect();
+            (parts[0].to_string(), parts[2].to_string(), path.to_string())
+        })
+        .collect();
+    let cache = fs::read_dir(w.store().join("cache"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("git-tree-")
+        })
+        .unwrap();
+    let doc = checkpoint_format::parse_json(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let mut doc = doc.as_object().unwrap().clone();
+    let contents = doc.get("contents").unwrap().as_str().unwrap().to_string();
+    let mut lines: Vec<String> = contents.lines().map(str::to_string).collect();
+    let bind = |lines: &[String]| -> String {
+        let mut binding = String::new();
+        for (row, line) in rows.iter().zip(lines) {
+            let (address, size) = match line.split_once(' ') {
+                Some((a, s)) => (a.to_string(), s.to_string()),
+                None => (
+                    "link".to_string(),
+                    fs::read_link(w.proj().join(&row.2))
+                        .unwrap()
+                        .to_string_lossy()
+                        .len()
+                        .to_string(),
+                ),
+            };
+            let mode = row.0.trim_start_matches('0');
+            binding.push_str(&format!("{mode} {} {address} {size} {}\n", row.1, row.2));
+        }
+        checkpoint_format::sha256_hex(binding.as_bytes())
+    };
+    assert_eq!(
+        bind(&lines),
+        doc.get("binding").unwrap().as_str().unwrap(),
+        "the test computes the binding as ws new does"
+    );
+    let readme = rows.iter().position(|r| r.2 == "README.md").unwrap();
+    let other = rows.iter().position(|r| r.2 == "src/main.rs").unwrap();
+    lines[readme] = lines[other].clone();
+    doc.set(
+        "contents",
+        checkpoint_format::JsonValue::from(lines.join("\n") + "\n"),
+    );
+    doc.set("binding", checkpoint_format::JsonValue::from(bind(&lines)));
+    let mut bytes =
+        checkpoint_format::canonical_bytes(&checkpoint_format::JsonValue::Object(doc)).unwrap();
+    bytes.push(b'\n');
+    fs::write(&cache, bytes).unwrap();
+    let out = w.ckpt(&["ws", "new", "second", "--no-sync"]);
+    assert_eq!(
+        out.code, 1,
+        "the poisoned entry was used: {}{}",
+        out.stdout, out.stderr
+    );
+    assert_eq!(out.code_word(), "ws/new-content-mismatch");
+    assert!(!w.ws("second").exists());
+    assert_eq!(w.records().len(), 1);
+    let doc = w.new_ws(&["second", "--no-sync"]);
+    assert_eq!(
+        get(&doc, &["imported"]),
+        &checkpoint_format::JsonValue::Bool(true)
+    );
+    let head = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+    assert_exact(&w, &w.ws("second"), &head);
+}
+
+/// Finding 5: every branch `git worktree add -b` would refuse is refused
+/// before anything is written, loose or packed.
+#[test]
+fn branches_git_would_refuse_are_refused_first() {
+    let w = World::new("branch-df");
+    w.git(&w.proj(), &["branch", "agent/x"]);
+    w.git(&w.proj(), &["branch", "solo"]);
+    let cases: &[(&[&str], &str)] = &[
+        (&["ws", "new", "agent"], "ws/new-branch-conflict"),
+        (
+            &["ws", "new", "a", "--branch", "solo/deeper"],
+            "ws/new-branch-conflict",
+        ),
+        (&["ws", "new", "b", "--branch", "HEAD"], "ws/new-bad-branch"),
+        (
+            &["ws", "new", "c", "--branch", "@{-1}"],
+            "ws/new-bad-branch",
+        ),
+        (&["ws", "new", "d", "--branch", "-x"], "ws/new-bad-branch"),
+    ];
+    for packed in [false, true] {
+        if packed {
+            w.git(&w.proj(), &["pack-refs", "--all"]);
+        }
+        for (args, code) in cases {
+            let out = w.ckpt(args);
+            assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+            assert_eq!(out.code_word(), *code, "{args:?} packed={packed}");
+        }
+        assert!(w.records().is_empty());
+        assert!(!w.base.join("proj.ws").exists());
+    }
+}
+
+/// Finding 6: names git looks up in the git directory first.
+#[test]
+fn pseudo_refs_and_git_dir_names_resolve_as_git_does() {
+    let w = World::new("pseudo");
+    let proj = w.proj();
+    let one = w.git(&proj, &["rev-parse", "HEAD~1"]).trim().to_string();
+    let two = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
+    w.git(&proj, &["update-ref", "ORIG_HEAD", &one]);
+    let doc = w.new_ws(&["orig", "--rev", "ORIG_HEAD", "--detach", "--no-sync"]);
+    assert_eq!(text(&doc, &["commit"]), one);
+    // `.git/lower` shadows the branch `lower` for git.
+    w.git(&proj, &["branch", "lower", &two]);
+    fs::write(proj.join(".git/lower"), format!("{one}\n")).unwrap();
+    let doc = w.new_ws(&["shadow", "--rev", "lower", "--detach", "--no-sync"]);
+    assert_eq!(text(&doc, &["commit"]), one);
+}
+
+/// Finding 7: a SHA-256 repository is git's to check out.
+#[test]
+fn a_sha256_repository_takes_the_git_path() {
+    let w = World::new("sha256");
+    let proj = w.base.join("proj");
+    fs::remove_dir_all(proj.join(".git")).unwrap();
+    w.git(
+        &proj,
+        &["init", "-q", "-b", "main", "--object-format=sha256"],
+    );
+    w.git(&proj, &["add", "README.md", "src"]);
+    w.git(&proj, &["commit", "-q", "-m", "sha256"]);
+    let commit = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(commit.len(), 64);
+    let doc = w.new_ws(&["w"]);
+    assert_eq!(method(&doc), "git", "{doc:?}");
+    assert!(text(&doc, &["fallback_reason"]).contains("SHA-256"));
+    assert_eq!(text(&doc, &["commit"]), commit);
+    assert_eq!(w.git(&w.ws("w"), &["status", "--porcelain"]), "");
+}

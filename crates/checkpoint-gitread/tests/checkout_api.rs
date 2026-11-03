@@ -63,7 +63,21 @@ fn every_accepted_revision_is_git_s_commit() {
     }
     assert_eq!(repo.resolve_commit("no-such-branch").unwrap(), None);
     assert_eq!(repo.resolve_commit(&"0".repeat(40)).unwrap(), None);
-    for spec in ["HEAD~1", "main^", "HEAD@{0}", &full[..7], "-x", "a:b"] {
+    // A pseudo-ref, and a file in the git directory that shadows a branch
+    // (git's first lookup rule): git's to answer.
+    git(&dir, &["update-ref", "ORIG_HEAD", "HEAD~1"]).unwrap();
+    std::fs::write(dir.join(".git/side"), format!("{full}\n")).unwrap();
+    for spec in [
+        "HEAD~1",
+        "main^",
+        "HEAD@{0}",
+        &full[..7],
+        "-x",
+        "a:b",
+        "ORIG_HEAD",
+        "FETCH_HEAD",
+        "side",
+    ] {
         let err = repo.resolve_commit(spec).unwrap_err();
         assert_eq!(err.reason, Reason::Unsupported, "{spec}");
     }

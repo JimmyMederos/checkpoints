@@ -85,6 +85,23 @@ impl GitRepo {
                     "{rev:?} is revision syntax this reader does not evaluate"
                 )));
             }
+            // git's first rule is `$GIT_DIR/<name>` itself: a pseudo-ref
+            // (`ORIG_HEAD`, `FETCH_HEAD`, `MERGE_HEAD`, ...) or any file of
+            // that name there shadows every branch and tag. This reader does
+            // not read those (FETCH_HEAD has its own format): git answers.
+            let pseudo = rev
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                && rev.bytes().any(|c| c.is_ascii_uppercase());
+            if pseudo
+                || !matches!(self.git_dir.meta(rev), Ok(None))
+                || !matches!(self.common.meta(rev), Ok(None))
+            {
+                return Err(unsupported(format!(
+                    "{rev:?} names (or may name) a file in the git directory, which git \
+                     looks at before any ref"
+                )));
+            }
             let mut found = None;
             for (prefix, suffix) in [
                 ("refs/", ""),
@@ -190,16 +207,5 @@ impl GitRepo {
             );
         }
         Ok(object.data.to_vec())
-    }
-
-    /// The text of the per-repository attributes file (`info/attributes` in
-    /// the common directory), when there is one. Read through the held
-    /// directory handle, never followed through a link.
-    pub fn info_attributes(&self) -> Result<Option<Vec<u8>>> {
-        let b = self.budget();
-        Ok(self
-            .common
-            .read("info/attributes", 8 << 20, &b)?
-            .map(|bytes| bytes.to_vec()))
     }
 }
