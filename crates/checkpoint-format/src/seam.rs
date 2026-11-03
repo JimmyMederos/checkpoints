@@ -125,7 +125,6 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:staged-unplaced",
     "ws-new:placed-git-unattached",
     "ws-new:attached-record-unfinished",
-    "ws-new:taking-back-aside",
     // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
     // built in a staging container beside the target and placed with one
     // rename. Proven in checkpoint-cli's `materialize_crash.rs` (see
@@ -183,9 +182,6 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:staged-unplaced",
     "ws-new:placed-git-unattached",
     "ws-new:attached-record-unfinished",
-    // A take-back (`--abandon`, or git refusing after the rename) moved the
-    // placed tree into its private container and has not compared it yet.
-    "ws-new:taking-back-aside",
 ];
 
 /// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly
@@ -356,11 +352,6 @@ pub const PAUSE_POINTS: &[&str] = &[
     // `crates/checkpoint-cli/tests/ws_restore.rs` (see WS_RESTORE_PAUSE_POINTS).
     "ws-restore:intent-recorded-before-staging",
     "ws-restore:staged-before-rename",
-    // `ws new`'s take-back: the placed tree is in the private container and
-    // was found exactly the import; nothing is deleted yet. A harness that
-    // writes into it here proves the delete keeps what it did not compare
-    // (see WS_NEW_PAUSE_POINTS).
-    "ws-new:taking-back-compared",
     // restore-files: a path has been resolved for unlinking and the unlink
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
@@ -442,10 +433,6 @@ pub const WS_RESTORE_PAUSE_POINTS: &[&str] = &[
     "ws-restore:intent-recorded-before-staging",
     "ws-restore:staged-before-rename",
 ];
-
-/// The `ws new` slice of [`PAUSE_POINTS`], proven in
-/// `crates/checkpoint-cli/tests/ws_new_crash.rs`.
-pub const WS_NEW_PAUSE_POINTS: &[&str] = &["ws-new:taking-back-compared"];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
 /// store engine (`crates/checkpoint-store/tests/cas_repair.rs`).

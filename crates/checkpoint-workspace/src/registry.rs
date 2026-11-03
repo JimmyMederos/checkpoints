@@ -119,10 +119,6 @@ pub const STATE_CREATING: &str = "creating";
 pub const BACKEND_CREATED: &str = "created";
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
-/// `create.phase` while a take-back has (or may have) moved the placed tree
-/// into the staging container: written BEFORE the move, so the container's
-/// `tree` is then a placed tree to put back, never staging to delete.
-pub const CREATE_TAKING_BACK: &str = "taking-back";
 /// `create.phase` once the record is ready.
 pub const CREATE_DONE: &str = "done";
 

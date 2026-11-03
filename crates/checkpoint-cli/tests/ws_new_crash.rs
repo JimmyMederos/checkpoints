@@ -14,8 +14,7 @@
 #[path = "cli/ws_new_support.rs"]
 mod support;
 
-#[allow(unused_imports)]
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::PermissionsExt;
 use support::{snapshot, text, write, World};
 
 fn creating(w: &World) -> Vec<checkpoint_format::JsonValue> {
@@ -93,48 +92,6 @@ fn every_ws_new_seam_is_killed_and_recovered() {
         finish_and_check(&w, seam);
         executed.push(seam);
     }
-    // The take-back's own window (review 2, finding 1): a tree with the
-    // owner's work in it, moved aside by an --abandon that was killed there.
-    let seam = "ws-new:taking-back-aside";
-    let w = World::new("crash-taking-back");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    write(&w.ws("agent"), "NOTES.md", "precious work\n");
-    let out = w.ckpt_crash(seam, &["ws", "new", "agent", "--abandon"]);
-    assert!(
-        out.stdout.contains(&format!("CRASH-POINT {seam}")),
-        "{}",
-        out.stdout
-    );
-    assert!(!w.ws("agent").exists(), "the tree was moved aside");
-    // Whatever runs next puts it back first and deletes none of it.
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert_eq!(
-        std::fs::read_to_string(w.ws("agent").join("NOTES.md")).unwrap(),
-        "precious work\n"
-    );
-    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(
-        std::fs::read_to_string(w.ws("agent").join("NOTES.md")).unwrap(),
-        "precious work\n"
-    );
-    assert_eq!(
-        w.git(&w.ws("agent"), &["status", "--porcelain"]),
-        "?? NOTES.md\n"
-    );
-    // Killed there with nothing changed, then --continue: back and finished.
-    let w = World::new("crash-taking-back-2");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let out = w.ckpt_crash(seam, &["ws", "new", "agent", "--abandon"]);
-    assert!(
-        out.stdout.contains(&format!("CRASH-POINT {seam}")),
-        "{}",
-        out.stdout
-    );
-    finish_and_check(&w, seam);
-    executed.push(seam);
     executed.sort_unstable();
     let mut declared: Vec<&str> = checkpoint_store::seam::WS_NEW_CRASH_POINTS.to_vec();
     declared.sort_unstable();
@@ -162,30 +119,52 @@ fn an_unplaced_run_is_abandoned_without_a_trace() {
     }
 }
 
-/// A tree placed before git got to it is exactly the import: `--abandon`
-/// takes it back out (after comparing it), leaving nothing. Once git has it,
-/// or once it is no longer exactly what was written, it is kept.
+/// A tree placed before git got to it is never deleted (H148): `--abandon`
+/// lets go of it (unregistered, ckpt's marker removed) and keeps every file,
+/// the owner's included, and says so. One git has registered is kept
+/// registered, for `--continue`.
 #[test]
-fn a_placed_run_is_abandoned_only_while_it_is_untouched_and_unattached() {
+fn abandon_after_placement_keeps_every_file() {
     let w = World::new("abandon-placed");
+    let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
     kill(&w, "ws-new:placed-git-unattached", &[]);
+    let ws = w.ws("agent");
+    write(&ws, "NOTES.md", "the owner's work\n");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(w.records().is_empty());
-    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
-
-    // Changed after it was placed: kept.
-    let w = World::new("abandon-edited");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    write(&w.ws("agent"), "README.md", "someone's edit\n");
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert_eq!(
-        std::fs::read_to_string(w.ws("agent").join("README.md")).unwrap(),
-        "someone's edit\n"
+    assert!(
+        out.stdout.contains("is not a git worktree"),
+        "{}",
+        out.stdout
     );
-    assert_eq!(w.ws_root_names(), ["agent"], "nothing aside is left");
+    assert!(out.stdout.contains("Remove it yourself"), "{}", out.stdout);
+    assert!(w.records().is_empty(), "unregistered");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("NOTES.md")).unwrap(),
+        "the owner's work\n"
+    );
+    assert!(
+        !ws.join(".checkpoint-workspace").exists(),
+        "ckpt's marker is gone"
+    );
+    let mut expected = w.git_checkout_snapshot(&commit);
+    expected.push((
+        "NOTES.md".to_string(),
+        support::Entry::File(
+            std::fs::metadata(ws.join("NOTES.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            b"the owner's work\n".to_vec(),
+        ),
+    ));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(snapshot(&ws), expected, "every file is still there");
+    assert_eq!(w.ws_root_names(), ["agent"], "nothing aside");
+    // The name is free again (the branch was never made).
+    let out = w.ckpt(&["ws", "new", "agent2", "--branch", "agent", "--no-sync"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 
     // Registered with git: kept, finished by --continue.
     let w = World::new("abandon-attached");
@@ -197,23 +176,56 @@ fn a_placed_run_is_abandoned_only_while_it_is_untouched_and_unattached() {
 }
 
 /// git refuses the branch after the tree was placed (made meanwhile at
-/// another commit): the run takes its own tree back out and leaves nothing,
-/// instead of a `creating` workspace nothing can finish (review finding 5).
+/// another commit): the run lets go of the tree, keeps every file (the
+/// owner's added since included), reports what is there with git's own
+/// words, and leaves the branch it did not make alone.
 #[test]
-fn a_branch_taken_after_the_tree_was_placed_leaves_nothing() {
+fn a_branch_taken_after_the_tree_was_placed_keeps_the_files() {
     let w = World::new("branch-race");
     kill(&w, "ws-new:placed-git-unattached", &[]);
     w.git(&w.proj(), &["branch", "agent", "HEAD~1"]);
+    let ws = w.ws("agent");
+    write(&ws, "notes.txt", "agent work\n");
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-git-failed");
-    assert!(out.stderr.contains("already exists") || out.stdout.contains("already exists"));
-    assert!(!out.stdout.contains("Preparing worktree") && !out.stderr.contains("Preparing"));
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(said.contains("is not a git worktree"), "{said}");
+    assert!(said.contains("already exists"), "{said}");
+    assert!(!said.contains("Preparing worktree"), "{said}");
     assert!(w.records().is_empty());
-    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
-    // The branch it did not make is untouched.
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
+        "agent work\n"
+    );
+    assert!(ws.join("README.md").is_file(), "the commit's files stay");
+    assert!(!ws.join(".git").exists());
     let one = w.git(&w.proj(), &["rev-parse", "HEAD~1"]);
     assert_eq!(w.git(&w.proj(), &["rev-parse", "agent"]), one);
+}
+
+/// The staging directory is removed only before placement: a record in any
+/// other phase refuses, and the container stays.
+#[test]
+fn staging_is_removed_only_before_placement() {
+    let w = World::new("staging-phase");
+    kill(&w, "ws-new:staged-unplaced", &[]);
+    let record = creating(&w).remove(0);
+    let id = text(&record, &["workspace_id"]).to_string();
+    let file = w.store().join("workspaces").join(format!("{id}.json"));
+    let edited = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("\"phase\":\"intent\"", "\"phase\":\"placed-elsewhere\"");
+    assert!(edited.contains("placed-elsewhere"), "{edited}");
+    std::fs::write(&file, edited).unwrap();
+    let before = w.ws_root_names();
+    assert_eq!(before.len(), 1, "{before:?}");
+    for flag in ["--abandon", "--continue"] {
+        let out = w.ckpt(&["ws", "new", "agent", flag]);
+        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/new-staging-refused", "{flag}");
+        assert_eq!(w.ws_root_names(), before, "{flag}: the container stays");
+    }
 }
 
 /// A second `--continue` or `--abandon` while one runs is refused, not
@@ -258,44 +270,8 @@ fn the_git_path_recovers_too() {
     }
 }
 
-/// Review 2, finding 2: a file written into the tree after the take-back
-/// compared it (a process with its working directory inside) is never
-/// deleted: the delete looks at every entry again and stops, and what
-/// remains goes back to the target.
-#[test]
-fn a_file_written_during_the_take_back_survives() {
-    let w = World::new("take-back-race");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let paused = support::Paused::start(
-        &w,
-        "ws-new:taking-back-compared",
-        &["ws", "new", "agent", "--abandon"],
-    );
-    let root = w.base.join("proj.ws");
-    let container = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".ckpt-wsnew-")
-        })
-        .expect("the tree is in its container");
-    write(&container.join("tree"), "notes.txt", "agent work\n");
-    let out = paused.release();
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert_eq!(
-        std::fs::read_to_string(w.ws("agent").join("notes.txt")).unwrap(),
-        "agent work\n"
-    );
-    assert_eq!(creating(&w).len(), 1, "the record stays");
-}
-
 /// Review 2, finding 5: git registered the worktree (its `.git` is in the
-/// scratch) but did not answer in time: the tree is not taken back and the
-/// record is kept, so the branch and registration are not stranded; with
+/// scratch) but did not answer in time: the record is kept, so the branch and registration are not stranded; with
 /// git answering again, `--continue` finishes.
 #[test]
 fn a_registration_left_in_the_scratch_keeps_the_record() {

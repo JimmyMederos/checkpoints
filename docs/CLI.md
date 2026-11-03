@@ -879,8 +879,10 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   (`ws/new-branch-exists`), and a ref above or below it, loose or packed
   (`ws/new-branch-conflict`: a branch agent next to agent/x). Should git still
   refuse once the tree is placed (another run made the branch meanwhile),
-  the tree, still exactly what was written and without its `.git`, is taken
-  back out and nothing is left (`ws/new-git-failed`, quoting git's error).
+  ckpt lets go of the tree and keeps every file where it is: the record is
+  dropped, ckpt's own marker is removed, and the refusal (`ws/new-git-failed`)
+  says the target holds the files of the revision but is not a git worktree,
+  quoting git, for you to remove or keep. ckpt never deletes a placed tree.
 - **Where.** `--path`, else `<project parent>/<project name>.ws/<name>`: a
   sibling of the project, so the project's own `git status` and saves never
   see its workspaces. The `.ws` directory is made when missing; nothing else
@@ -946,17 +948,16 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   again, `--abandon` removes both (nothing else was made: git is touched
   only after the rename). After it, the whole tree is at the target with its
   marker: `--continue` finishes git (its index then comes from `git
-  read-tree`) and the record; `--abandon` takes the tree back out while git
-  has not got to it and it is still exactly what was written (moved into the
-  private staging directory, compared file by file, and each file looked at
-  again just before it is removed; anything written into it meanwhile is
-  kept and put back with the rest), and otherwise refuses
-  (`ws/new-abandon-placed`, saying why) and keeps it. A take-back that was
-  interrupted is put back at the target by whatever runs next, before
-  anything else. A failure, not a crash, before the rename removes
-  its staging and its record. A staging directory no record names (a crash in
-  the moment before the record was durable) is named by the next `ws new`
-  there with its `rm -rf` (HAZARDS.md H148).
+  read-tree`) and the record; `--abandon` of a tree git has not got to lets
+  go of it (unregistered, ckpt's marker removed, every file kept where it is,
+  and says so: remove it yourself or keep it), and of one git has registered
+  refuses (`ws/new-abandon-placed`): finish it with `--continue`. A failure,
+  not a crash, before the rename removes its staging and its record. The only
+  thing `ws new` ever deletes is the staging of a tree that was never placed
+  (a record in any other phase refuses `ws/new-staging-refused`). A staging
+  directory no record names (a crash in the moment before the record was
+  durable) is named by the next `ws new` there with its `rm -rf` (HAZARDS.md
+  H148).
 - **Output.** Text: the path, the branch and commit, how the files came
   (store or git, imported or not, synced), the time of each step, and notes.
   `--json`: `schema` (1), `dry_run`, `workspace` (the record without its
