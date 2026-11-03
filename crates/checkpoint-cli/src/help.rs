@@ -624,6 +624,61 @@ identity must agree for a registered tree. Writes nothing to the tree.",
         examples: &["ckpt ws status", "ckpt ws status ../app-agent-2"],
     },
     Verb {
+        name: "ws new",
+        group: Group::Workspaces,
+        summary: "a new workspace: a git worktree from the store, faster than git",
+        usage: &[
+            "ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]",
+            "    [--path <dir>] [--no-sync] [--threads <n>] [--dry-run] [--store <dir>] [--json]",
+            "ckpt ws new <name> --continue | --abandon",
+        ],
+        about: "\
+Makes a new linked git worktree of the project's repository and registers
+it as a workspace, in one step. The commit (--rev, default the project's
+HEAD) is written from the store: its tree is imported into the store once
+(the next workspace of the same tree imports nothing), written by the
+fresh-tree writer of `ckpt materialize` beside the target, placed with one
+rename, and registered with git with an index built from what was just
+written, so `git status` is clean at once and fast. When a checkout could
+write anything but the committed bytes (filters, LFS, ident, CRLF line
+endings, working-tree encodings, symlinks off, sparse checkout) git does
+the checkout instead (`git worktree add`), and the output says why. A new
+branch named --branch (default: the workspace's name) is made at the
+commit; --detach makes none. The tree goes to --path, else
+<project>.ws/<name> beside the project; it must not exist. No repository
+filter or hook runs on the fast path. Rerun with --continue to finish a
+run that stopped, or --abandon to undo one that placed nothing.",
+        flags: &[
+            ("--rev <git-rev>", "the commit to check out (default: HEAD)"),
+            (
+                "--branch <new-branch>",
+                "the new branch (default: the workspace's name)",
+            ),
+            ("--detach", "make no branch: HEAD detached at the commit"),
+            (
+                "--path <dir>",
+                "where the tree goes (default <project>.ws/<name>)",
+            ),
+            (
+                "--no-sync",
+                "do not sync the tree to disk (a power loss can tear it)",
+            ),
+            ("--threads <n>", "writer threads, 1 to 64"),
+            ("--dry-run", "print what would be done and change nothing"),
+            ("--continue", "finish a ws new that stopped part way"),
+            (
+                "--abandon",
+                "undo a ws new that stopped before placing the tree",
+            ),
+        ],
+        exit: "",
+        examples: &[
+            "ckpt ws new agent-3",
+            "ckpt ws new agent-4 --rev main --no-sync",
+            "ckpt ws new review --rev v1.2 --detach",
+        ],
+    },
+    Verb {
         name: "ws adopt",
         group: Group::Workspaces,
         summary: "register a working tree (a git worktree, an agent's clone)",
@@ -1368,6 +1423,7 @@ mod tests {
                 &["ws adopt", "ws list"],
             ),
             (include_str!("ws_restore_verbs.rs"), &["ws restore"]),
+            (include_str!("ws_new_verb.rs"), &["ws new"]),
             (include_str!("ws_verbs.rs"), &["ws status"]),
             (
                 include_str!("lib.rs"),

@@ -34,6 +34,7 @@
 
 pub mod activity;
 pub mod classify;
+pub mod create;
 pub mod git;
 mod git_metadata;
 pub mod observe;

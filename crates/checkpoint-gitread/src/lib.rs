@@ -57,6 +57,7 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+mod checkout;
 mod config;
 mod error;
 mod fsio;
@@ -72,6 +73,7 @@ mod retained;
 mod status;
 
 pub use budget::Limits;
+pub use checkout::{TreeRow, MODE_EXEC, MODE_FILE, MODE_GITLINK, MODE_LINK};
 pub use checkpoint_fs::HandleIdentity;
 pub use config::{Config, ConfigEntry, ConfigKey, ConfigOrigin};
 pub use error::{CannotTell, Detail, Reason, Result};

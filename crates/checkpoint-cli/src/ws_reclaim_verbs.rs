@@ -811,6 +811,11 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 record.name
             ))
         }
+        checkpoint_workspace::registry::STATE_CREATING => Some(format!(
+            "CREATING at {}: a `ws new` stopped part way; `ckpt ws new {} --continue` finishes \
+             it, `--abandon` undoes it",
+            record.path, record.name
+        )),
         checkpoint_workspace::registry::STATE_RESTORING => Some(format!(
             "RESTORING to {}: a restore stopped part way (its rescue is held out of GC retention \
              until it ends); `ckpt ws restore {} --yes` finishes it, `--abandon` lets go of it",

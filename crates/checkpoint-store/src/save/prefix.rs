@@ -80,6 +80,84 @@ pub fn save_prefix(
     })
 }
 
+/// [`save_prefix`] onto a head a tool keeps for itself, under ONE store
+/// lock: the record is minted as the child of `head`'s tip (a root save when
+/// the head does not exist), then `head` is created or moved onto it. No
+/// journal row is written and the current head is never set or changed, so
+/// `undo`, `log` of the current head and the next `ckpt save` never see it.
+/// `args.parent` must be `None` (the head's tip is the parent). `then` runs
+/// last, still under the lock, with the new record's id (a caller that must
+/// record something of its own in the same turn; its error is returned, the
+/// record and head stay). For `ws new`'s `git-imports` head.
+pub fn save_onto_internal_head(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    args: &SaveArgs<'_>,
+    head: &str,
+    reason: &str,
+    then: &mut dyn FnMut(&str) -> Result<(), CheckpointError>,
+) -> Result<SaveReceipt, CheckpointError> {
+    use crate::heads::{CreateOptions, HeadStore, MoveOptions};
+    if args.parent.is_some() {
+        return Err(checkpoint_format::error::refusal(
+            "save/parent-not-allowed",
+            "a save onto an internal head takes its parent from the head",
+            JsonObject::new(),
+        ));
+    }
+    checkpoint_format::heads::head_filename(head)?;
+    crate::lock::with_lock(publisher.paths().root.as_path(), "checkpoint", |lock| {
+        let heads = HeadStore::new(publisher);
+        let tip = if heads.exists(head)? {
+            let reader = checkpoint_history::heads::HeadStoreReader::new(
+                &publisher.paths().heads_dir,
+                &publisher.paths().current_file,
+            );
+            reader
+                .read(head)
+                .map_err(flatten)?
+                .as_object()
+                .and_then(|h| h.get("checkpoint_id"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let receipt = save_prefix_locked(
+            publisher,
+            project_id,
+            root_id,
+            &SaveArgs {
+                lanes: args.lanes.clone(),
+                producer_app: args.producer_app,
+                producer_version: args.producer_version,
+                ts: args.ts,
+                parent: tip.as_deref(),
+                source_tree: args.source_tree,
+                message: args.message,
+            },
+        )?;
+        let id = receipt.record.id().to_string();
+        if tip.is_some() {
+            heads.move_head(head, &id, &MoveOptions { reason })?;
+        } else {
+            heads.create(
+                head,
+                &id,
+                &CreateOptions {
+                    promoted: false,
+                    forked_from: None,
+                    rescue: false,
+                },
+            )?;
+        }
+        let _ = publisher.consolidate_packs(lock);
+        then(&id)?;
+        Ok(receipt)
+    })
+}
+
 pub(super) fn save_prefix_locked(
     publisher: &Publisher,
     project_id: &str,

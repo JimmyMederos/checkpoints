@@ -201,6 +201,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "save/head-required",
         "save/head-vanished",
         "save/objects-republished",
+        "save/parent-not-allowed",
         "save/tree-changed",
         "store/config-unreadable",
         "store/config-unstamped",

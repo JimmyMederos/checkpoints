@@ -57,6 +57,7 @@ mod restore_verb;
 pub mod store;
 mod travel_verbs;
 mod upgrade_verb;
+mod ws_new_verb;
 mod ws_reclaim_verbs;
 mod ws_registry_verbs;
 mod ws_restore_verbs;

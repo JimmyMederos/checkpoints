@@ -72,7 +72,7 @@ wherever `--store` points).
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
 | `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
 | `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
-| `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
+| `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`) and `ws new`'s tree map (`cache/git-tree-<git tree id>.json`, §12.1). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
 | `workspaces/` | The registry of adopted working trees (§12). |
 
 Rules:
@@ -900,6 +900,30 @@ The remaining guarantees of the registry (single-file write footprint, damaged
 records reported) are covered by the other tests in `workspace/src/registry/tests.rs`
 and the `ws` journeys in `cli/tests/`; no single test asserts "exactly one file"
 **[no test]**.
+
+`ws new` adds the state `creating` and the `create` object `{op, phase
+(intent | done), method (fast | git), rev, commit, branch | null, new_branch,
+common_dir, checkpoint | null, staging (the container, named before it is
+made) | null, git_temp | null, marker_nonce, started_at, finished_at |
+null}`, kept with `phase: done` (staging and git_temp cleared) on the ready
+record it ends with, and the backend `created`. A `creating` record is
+written with `schema: 2`, like `restoring`.
+
+### 12.1 `ws new`'s imports
+
+A commit's tree imported by `ws new` is an ordinary checkpoint (one `files`
+lane, no ignore patterns, file modes `0o644`/`0o755`, links as links, no
+gitlinks) on the head `git-imports`, each import the child of the previous
+one; it is written by `save_onto_internal_head` (no journal row; the current
+head is never set or changed). `cache/git-tree-<tree id>.json` (canonical
+JSON, schema 1): `{schema, kind: "git-tree-import", tree, commit,
+checkpoint, contents, binding, imported_at}`, where `contents` holds one
+line per tree row in git's order (`<sha256> <size>` for a file, `L` for a
+link) and `binding` is the SHA-256 of one line per row `<git mode octal>
+<git blob id> <sha256 | "link"> <size> <path>` (gitlinks `160000 - - 0
+<path>`). A reader uses an entry only when the binding recomputed from the
+tree as it reads it now matches and the checkpoint's record exists; anything
+else is a miss (the tree is imported again).
 
 Workspace rescue heads are collected by age (30 days from reclaim by default,
 configurable in `store.json`); a live workspace's head is never closed. Tests:

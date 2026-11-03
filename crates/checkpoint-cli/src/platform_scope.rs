@@ -77,6 +77,8 @@ mod tests {
             &["ws"][..],
             &["ws", "status"],
             &["ws", "adopt", "some-dir"],
+            &["ws", "new", "agent-1"],
+            &["ws", "new", "agent-1", "--rev", "HEAD~1", "--detach"],
             &["ws", "list"],
             &["ws", "save", "name"],
             &["ws", "reclaim", "name", "--yes"],

@@ -301,6 +301,20 @@ pub fn plan(
                 )]),
             ))
         }
+        crate::registry::STATE_CREATING => {
+            return Err(refusal(
+                "ws/creating",
+                format!(
+                    "{} is still being created (`ckpt ws new`); finish it with `ckpt ws new {} \
+                     --continue` (or undo it with `--abandon`) before reclaiming it",
+                    record.name, record.name
+                ),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ))
+        }
         crate::registry::STATE_RESTORING => {
             return Err(refusal(
                 "ws/restoring",

@@ -83,16 +83,30 @@ impl GitError {
         match self {
             GitError::Missing => "the git executable was not found".to_string(),
             GitError::Io(message) => format!("git could not be run: {message}"),
-            GitError::Failed { stderr } => {
-                let line = stderr.lines().next().unwrap_or("").trim();
-                format!("git failed: {line}")
-            }
+            GitError::Failed { stderr } => format!("git failed: {}", failure_line(stderr)),
             GitError::TimedOut { seconds } => format!(
                 "git did not answer within {seconds} s and was stopped (set \
                  {GIT_TIMEOUT_ENV} to allow longer)"
             ),
         }
     }
+}
+
+/// The line of git's stderr that says what went wrong: the first `fatal:`
+/// or `error:` line (git prints progress such as "Preparing worktree" before
+/// it), else the first line.
+pub(crate) fn failure_line(stderr: &str) -> &str {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines
+        .iter()
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .or(lines.first())
+        .copied()
+        .unwrap_or("")
 }
 
 /// How long one git command may take before it is killed and the facts are
@@ -129,7 +143,29 @@ pub(crate) fn run_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitErro
     run_configured(root, &["core.hooksPath=/dev/null"], args)
 }
 
+/// [`run`] reading a private index (`GIT_INDEX_FILE=index`) and fed `input`
+/// on stdin: `ws new` asks `git check-attr --cached` about a commit's tree
+/// through an index of that tree only.
+pub(crate) fn run_on_index(
+    root: &Path,
+    index: &Path,
+    input: Option<Vec<u8>>,
+    args: &[&str],
+) -> Result<Vec<u8>, GitError> {
+    run_full(root, &[], Some(index), input, args)
+}
+
 fn run_configured(root: &Path, config: &[&str], args: &[&str]) -> Result<Vec<u8>, GitError> {
+    run_full(root, config, None, None, args)
+}
+
+fn run_full(
+    root: &Path,
+    config: &[&str],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+    args: &[&str],
+) -> Result<Vec<u8>, GitError> {
     let mut command = Command::new("git");
     command.args(["-c", "core.fsmonitor=false"]);
     for setting in config {
@@ -159,12 +195,16 @@ fn run_configured(root: &Path, config: &[&str], args: &[&str]) -> Result<Vec<u8>
             command.env_remove(name);
         }
     }
-    let output = output_within(&mut command, git_timeout_secs()).map_err(|err| match err {
-        Bounded::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => GitError::Missing,
-        Bounded::Spawn(err) => GitError::Io(err.to_string()),
-        Bounded::Wait(message) => GitError::Io(message),
-        Bounded::TimedOut { seconds } => GitError::TimedOut { seconds },
-    })?;
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let output =
+        output_within_input(&mut command, git_timeout_secs(), input).map_err(|err| match err {
+            Bounded::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => GitError::Missing,
+            Bounded::Spawn(err) => GitError::Io(err.to_string()),
+            Bounded::Wait(message) => GitError::Io(message),
+            Bounded::TimedOut { seconds } => GitError::TimedOut { seconds },
+        })?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -222,8 +262,21 @@ pub(crate) fn output_within(
     command: &mut Command,
     seconds: u64,
 ) -> Result<std::process::Output, Bounded> {
+    output_within_input(command, seconds, None)
+}
+
+/// [`output_within`], writing `input` to the program's stdin (on a thread)
+/// when given.
+pub(crate) fn output_within_input(
+    command: &mut Command,
+    seconds: u64,
+    input: Option<Vec<u8>>,
+) -> Result<std::process::Output, Bounded> {
     use std::io::Read;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     // Its own process group (Unix), so that the whole tree it starts (git's
     // filters and hooks, say) can be killed when the deadline passes. A
     // grandchild that outlives a killed program keeps its pipes open.
@@ -233,6 +286,12 @@ pub(crate) fn output_within(
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(Bounded::Spawn)?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = stdin.write_all(&input);
+        });
+    }
     // Drain both pipes on threads so a chatty program cannot block on a full
     // pipe while this waits for it.
     let mut out_pipe = child.stdout.take();
@@ -252,6 +311,10 @@ pub(crate) fn output_within(
         buf
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    // Polled, starting fine and backing off to 10 ms: most git calls finish
+    // in a few milliseconds, and a fixed 10 ms step added up to that much
+    // to every one of them.
+    let mut step = std::time::Duration::from_micros(250);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -273,7 +336,8 @@ pub(crate) fn output_within(
                     drop((out_thread, err_thread));
                     return Err(Bounded::TimedOut { seconds });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(step);
+                step = (step * 2).min(std::time::Duration::from_millis(10));
             }
             Err(err) => return Err(Bounded::Wait(err.to_string())),
         }

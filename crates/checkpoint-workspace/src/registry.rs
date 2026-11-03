@@ -110,6 +110,17 @@ pub const STATE_DAMAGED: &str = "damaged";
 /// finished: the record's `restore` object says where it stands. Nothing but
 /// `ws restore` acts on it.
 pub const STATE_RESTORING: &str = "restoring";
+/// `ws new` began making this workspace and has not finished: its
+/// `create` object says how far it got. Written with [`RESTORING_SCHEMA`], so
+/// a binary that predates `ws new` lists it as damaged and never acts on it.
+/// Nothing but `ws new --continue` / `--abandon` acts on it.
+pub const STATE_CREATING: &str = "creating";
+/// The backend recorded for a tree `ws new` made.
+pub const BACKEND_CREATED: &str = "created";
+/// `create.phase` while the tree is not yet in place.
+pub const CREATE_INTENT: &str = "intent";
+/// `create.phase` once the record is ready.
+pub const CREATE_DONE: &str = "done";
 
 /// Phases of a restore, in `restore.phase`.
 pub const RESTORE_INTENT: &str = "intent";
@@ -168,6 +179,38 @@ pub struct Record {
     /// ready record as the last restore. A binary that predates it drops it
     /// when it rewrites the record.
     pub restore: Option<RestoreInfo>,
+    /// Present from the moment `ws new` starts; kept (`phase: done`) on the
+    /// ready record it ends with.
+    pub create: Option<CreateInfo>,
+}
+
+/// What `ws new` is doing (or did), durable in the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateInfo {
+    pub op: String,
+    /// [`CREATE_INTENT`] or [`CREATE_DONE`].
+    pub phase: String,
+    /// `fast` (materialized from the store) or `git` (`git worktree add`).
+    pub method: String,
+    /// The revision as given, and the commit it resolved to.
+    pub rev: String,
+    pub commit: String,
+    /// The branch the worktree is on (`None`: detached), and whether this
+    /// operation creates it.
+    pub branch: Option<String>,
+    pub new_branch: bool,
+    /// The repository's common directory.
+    pub common_dir: String,
+    /// The checkpoint the files come from (`fast`).
+    pub checkpoint: Option<String>,
+    /// The staging container (named BEFORE it is made) and the scratch
+    /// directory the worktree is registered in before its `.git` moves.
+    pub staging: Option<String>,
+    pub git_temp: Option<String>,
+    /// The nonce the new tree's marker carries.
+    pub marker_nonce: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
 }
 
 /// What a restore has done and is about to do, durable in the record.
@@ -404,11 +447,13 @@ impl Record {
         let mut o = JsonObject::new();
         o.set(
             "schema",
-            JsonValue::Int(if self.state == STATE_RESTORING {
-                RESTORING_SCHEMA
-            } else {
-                REGISTRY_SCHEMA
-            }),
+            JsonValue::Int(
+                if self.state == STATE_RESTORING || self.state == STATE_CREATING {
+                    RESTORING_SCHEMA
+                } else {
+                    REGISTRY_SCHEMA
+                },
+            ),
         );
         o.set("workspace_id", JsonValue::from(self.workspace_id.as_str()));
         o.set("name", JsonValue::from(self.name.as_str()));
@@ -449,6 +494,9 @@ impl Record {
         }
         if let Some(restore) = &self.restore {
             o.set("restore", restore.to_json());
+        }
+        if let Some(create) = &self.create {
+            o.set("create", create.to_json());
         }
         JsonValue::Object(o)
     }
@@ -519,6 +567,60 @@ impl Record {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(RestoreInfo::from_json(value)?),
             },
+            create: match o.get("create") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(CreateInfo::from_json(value)?),
+            },
+        })
+    }
+}
+
+impl CreateInfo {
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.set("op", JsonValue::from(self.op.as_str()));
+        o.set("phase", JsonValue::from(self.phase.as_str()));
+        o.set("method", JsonValue::from(self.method.as_str()));
+        o.set("rev", JsonValue::from(self.rev.as_str()));
+        o.set("commit", JsonValue::from(self.commit.as_str()));
+        o.set("branch", opt(&self.branch));
+        o.set("new_branch", JsonValue::Bool(self.new_branch));
+        o.set("common_dir", JsonValue::from(self.common_dir.as_str()));
+        o.set("checkpoint", opt(&self.checkpoint));
+        o.set("staging", opt(&self.staging));
+        o.set("git_temp", opt(&self.git_temp));
+        o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
+        o.set("started_at", JsonValue::from(self.started_at.as_str()));
+        o.set("finished_at", opt(&self.finished_at));
+        JsonValue::Object(o)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<CreateInfo, String> {
+        let o = value.as_object().ok_or("create is not a JSON object")?;
+        let req = |key: &str| -> Result<String, String> {
+            o.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(format!("create: missing string field `{key}`"))
+        };
+        let maybe = |key: &str| -> Option<String> {
+            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+        };
+        Ok(CreateInfo {
+            op: req("op")?,
+            phase: req("phase")?,
+            method: req("method")?,
+            rev: req("rev")?,
+            commit: req("commit")?,
+            branch: maybe("branch"),
+            new_branch: o.get("new_branch") == Some(&JsonValue::Bool(true)),
+            common_dir: req("common_dir")?,
+            checkpoint: maybe("checkpoint"),
+            staging: maybe("staging"),
+            git_temp: maybe("git_temp"),
+            marker_nonce: req("marker_nonce")?,
+            started_at: req("started_at")?,
+            finished_at: maybe("finished_at"),
         })
     }
 }
@@ -828,7 +930,7 @@ impl Marker {
         Ok(bytes)
     }
 
-    fn parse(bytes: &[u8]) -> Option<Marker> {
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Marker> {
         let value = parse_json_bytes(bytes).ok()?;
         let o = value.as_object()?;
         Some(Marker {
@@ -1156,6 +1258,81 @@ impl Registry {
         })
     }
 
+    /// `ws new`'s intent: write the `creating` record, under the store lock,
+    /// unless its name is taken by a live workspace or its path is claimed by
+    /// another record (`ws/name-taken`, `ws/new-path-claimed`).
+    pub fn begin_create(&self, record: &Record) -> Result<(), CheckpointError> {
+        self.locked("ws-new", || self.begin_create_locked(record))
+    }
+
+    /// [`Self::begin_create`] for a caller that already holds the store lock.
+    pub fn begin_create_locked(&self, record: &Record) -> Result<(), CheckpointError> {
+        {
+            let listing = self.list()?;
+            if let Some(other) = listing.records.iter().find(|r| {
+                r.workspace_id != record.workspace_id
+                    && r.name == record.name
+                    && r.state != STATE_RECLAIMED
+            }) {
+                return Err(refusal(
+                    "ws/name-taken",
+                    format!(
+                        "a workspace named `{}` is already registered ({}, {})",
+                        record.name, other.workspace_id, other.state
+                    ),
+                    detail([("name", JsonValue::from(record.name.as_str()))]),
+                ));
+            }
+            if let Some(other) = listing.records.iter().find(|r| {
+                r.workspace_id != record.workspace_id
+                    && r.state != STATE_RECLAIMED
+                    && (r.path == record.path
+                        || r.restore
+                            .as_ref()
+                            .is_some_and(|op| op.in_progress() && op.target == record.path))
+            }) {
+                return Err(refusal(
+                    "ws/new-path-claimed",
+                    format!(
+                        "{} is already the path of workspace `{}` ({})",
+                        record.path, other.name, other.state
+                    ),
+                    detail([("workspace_id", JsonValue::from(other.workspace_id.as_str()))]),
+                ));
+            }
+            let authority = PlatformRootedDir::open(&self.store)?;
+            self.write_record(&authority, record)
+        }
+    }
+
+    /// Remove the record of a `ws new` that never placed a tree (it never
+    /// was a workspace). Only a `creating` record of operation `op`.
+    pub fn discard_create(&self, workspace_id: &str, op: &str) -> Result<(), CheckpointError> {
+        self.locked("ws-new", || {
+            let listing = self.list()?;
+            let Some(record) = listing
+                .records
+                .iter()
+                .find(|r| r.workspace_id == workspace_id)
+            else {
+                return Ok(());
+            };
+            if record.state != STATE_CREATING
+                || record.create.as_ref().map(|c| c.op.as_str()) != Some(op)
+            {
+                return Err(refusal(
+                    "ws/busy",
+                    "the workspace record changed under this run; nothing was removed",
+                    detail([("workspace_id", JsonValue::from(workspace_id))]),
+                ));
+            }
+            let authority = PlatformRootedDir::open(&self.store)?;
+            authority.remove_entry(&Self::rel(workspace_id))?;
+            let _ = authority.sync_directory(REGISTRY_DIR);
+            Ok(())
+        })
+    }
+
     /// The lock a stale reclaim run (`ws reclaim --stale --yes`) and a
     /// `--move-back` hold for their whole duration, so two of them never act
     /// on the same store at once (a timer overlapping a person's run). Not
@@ -1199,6 +1376,42 @@ impl Registry {
             marker_nonce: nonce.to_string(),
         }
         .to_bytes(&store_real)
+    }
+
+    /// The lock one `ws new` of a workspace holds from its intent (or, for
+    /// `--continue` / `--abandon`, from before it looks again) until it ends,
+    /// so a second run of the same name never removes or rebuilds what the
+    /// first is making. `ws/new-busy` when another run holds it. The file
+    /// (`workspaces/.new-<id>.lock`, empty) is left in place when the run
+    /// ends, as `ws restore`'s is: removing a lock file another process may
+    /// have open would let two runs hold "the" lock at once.
+    pub fn create_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "ws/new-busy",
+                format!(
+                    "another `ws new` of {workspace_id} is running ({why}); nothing was done. \
+                     Wait for it, then look with `ckpt ws list`"
+                ),
+                detail([("workspace_id", JsonValue::from(workspace_id))]),
+            )
+        };
+        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
+            return Err(busy("not a workspace id".to_string()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(format!(".new-{workspace_id}.lock")))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
     }
 
     /// The lock one `ws restore` of `workspace_id` holds for its whole run
@@ -1548,6 +1761,22 @@ impl Registry {
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));
         }
+        // A path `ws new` is creating a workspace at belongs to that run.
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_CREATING
+                && (r.path == tree_text
+                    || matches!(&marker, MarkerRead::Valid(m) if m.workspace_id == r.workspace_id))
+        }) {
+            return Err(refusal(
+                "ws/creating",
+                format!(
+                    "{} is being created there by `ckpt ws new` ({}); finish it with `ckpt ws \
+                     new {} --continue`",
+                    busy.name, busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
         // 1. Already registered at this path. (A reclaimed record is
         // history: a new tree at the same path is a new workspace.)
         if let Some(existing) = listing
@@ -1665,6 +1894,7 @@ impl Registry {
             marker_nonce: hex(&nonce_bytes),
             reclaim: None,
             restore: None,
+            create: None,
         };
         // Marker first: a crash between the two leaves an unclaimed marker,
         // which a later adopt treats as foreign and replaces. The other

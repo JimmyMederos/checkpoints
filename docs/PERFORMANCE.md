@@ -15,6 +15,16 @@ older `restore-files --root <empty dir>`. It reports the median and minimum of
 `runs` warm rounds (default 7) and files/s; `sync` runs before every timed
 command, so a synced variant pays only for its own writes.
 
+`scripts/bench-ws-new.sh <git repo> [runs] [rev]` compares a ready agent
+workspace: `git worktree add -b` then the first `git status --porcelain`,
+against `ckpt ws new` (cold: into a fresh store, the import of the commit's
+tree included; warm: the tree already imported) then the same `git status`,
+each synced and `--no-sync`, under `nice`, with HOME in the scratch directory
+for both tools. It fails a run whose tree is not clean or that did not take
+the fast path, and reports make, status and ready medians and the ready
+minimum; `BENCH_STRACE=1` adds `strace -f -c` counts of one warm `ws new`
+and one `git worktree add`.
+
 There are no timing thresholds or performance pass/fail gates. Shared runners
 are suitable for correctness smoke tests, but their timing noise must be
 reported when interpreting results.
