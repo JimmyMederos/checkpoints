@@ -786,18 +786,25 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   (`reclaim.rescue_checkpoints`): usually one; more when files changed while
   its delete was under way and a later checkpoint saved what was left. They
   are restored as one tree, their union, the later checkpoint winning where
-  both hold a path (`ws/restore-split-conflict` when they cannot be one tree,
+  both hold a path (so a file a still-running writer deleted, or the old name
+  of one it renamed, between them comes back as well: look before building
+  on it) (`ws/restore-split-conflict` when they cannot be one tree,
   with the by-hand commands). Every object is read back and re-hashed before
   anything is written (`ws/rescue-unverified` otherwise, `--dry-run`
   included), and the first checkpoint must hold exactly the files and bytes
-  the reclaim recorded saving (`ws/restore-rescue-mismatch`). A record from
+  the reclaim recorded saving, and the last must be the reclaim's tip
+  (`ws/restore-rescue-mismatch`). A record from before the list was kept has
+  intent-time counts: fewer files than recorded refuses, more is a caution in
+  the plan. A record from
   before the list was kept, whose note tells of a split, refuses
   `ws/restore-split-rescue`.
 - **Where.** The recorded path, or `--to` (relative to the working
   directory), judged where it really leads (its parent made canonical): a
-  recorded path that now leads elsewhere, through a symlink put on it, or a
-  parent that is not the directory the reclaim recorded, refuses
-  `ws/restore-parent-moved` (`--to` that path says it is meant). It must not
+  recorded path that now leads elsewhere, through a symlink put on it,
+  refuses `ws/restore-parent-moved`, printing the `--to` command that says it is
+  meant. A parent made again at the same real path (another directory than
+  the reclaim recorded) is accepted, with a note, when it is yours; otherwise
+  the same refusal. It must not
   exist, or be an empty directory that is not a mount point
   (`ws/restore-target-exists`; one holding a workspace marker refuses
   `ws/restore-target-adopted`, naming it). Its parent must exist

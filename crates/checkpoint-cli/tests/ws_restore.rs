@@ -432,6 +432,12 @@ fn a_rescue_split_over_two_checkpoints_comes_back_whole() {
             .len(),
         2
     );
+    // The plan says what a union also brings back (review N2).
+    assert!(
+        format!("{:?}", get(&json(&plan), &["notes"])).contains("deleted (or renamed)"),
+        "{}",
+        plan.stdout
+    );
     let out = restore(&sb, &["alpha", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let got = project_snapshot(&tree, &[]);
@@ -491,6 +497,113 @@ fn a_rescue_that_does_not_hold_what_the_reclaim_saved_is_refused() {
     assert!(!tree.exists());
 }
 
+/// Review N1: the reclaim's tip is the checkpoint its delete was verified
+/// against; a record whose parts do not end with it is never restored from
+/// the parts alone (the tip's changes would be silently left out).
+#[test]
+fn a_rescue_tip_missing_from_the_parts_is_refused_not_ignored() {
+    let sb = Sandbox::new("restore-tip");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let saved = sb.ckpt(&["ws", "save", "alpha", "--json"]);
+    let first = text(&json(&saved), &["checkpoint_id"]).to_string();
+    // What the earlier part holds: with these counts the count check alone
+    // cannot tell the parts from the rescue.
+    let (files, bytes) = (
+        int(&json(&saved), &["files"]),
+        int(&json(&saved), &["bytes"]),
+    );
+    write(&tree, "late.txt", "only in the tip\n");
+    reclaim_yes(&sb, "alpha");
+    edit_record(&sb, &id, |r| {
+        let mut reclaim = r.get("reclaim").unwrap().as_object().unwrap().clone();
+        reclaim.set(
+            "rescue_checkpoints",
+            JsonValue::Array(vec![JsonValue::from(first.as_str())]),
+        );
+        reclaim.set("saved_files", JsonValue::Int(files));
+        reclaim.set("saved_bytes", JsonValue::Int(bytes));
+        r.set("reclaim", JsonValue::Object(reclaim));
+    });
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-rescue-mismatch",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!tree.exists());
+}
+
+/// Review N3: a record from before the parts were listed kept its intent-time
+/// counts even when its tip legitimately moved before anything was deleted:
+/// more files than recorded is a caution, fewer still refuses.
+#[test]
+fn a_legacy_record_whose_tip_moved_is_restored_with_a_caution() {
+    let sb = Sandbox::new("restore-legacy-counts");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    reclaim_yes(&sb, "alpha");
+    let legacy = |delta: i64| {
+        move |r: &mut checkpoint_format::JsonObject| {
+            let mut reclaim = r.get("reclaim").unwrap().as_object().unwrap().clone();
+            reclaim.remove("rescue_checkpoints");
+            let files = reclaim.get("saved_files").unwrap().as_int().unwrap();
+            reclaim.set("saved_files", JsonValue::Int(files + delta));
+            r.set("reclaim", JsonValue::Object(reclaim));
+        }
+    };
+    edit_record(&sb, &id, legacy(1));
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(
+        refused_code(&out),
+        "ws/restore-rescue-mismatch",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    edit_record(&sb, &id, legacy(-2));
+    let out = restore(&sb, &["alpha", "--dry-run", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(format!("{:?}", get(&json(&out), &["notes"])).contains("predates the list"));
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+/// Review N4: a parent directory made again at the same real path (tooling
+/// that empties and recreates its worktrees directory) that is yours takes
+/// the workspace back, with a note; the parent's identity carries its birth
+/// time.
+#[test]
+fn a_parent_made_again_at_the_same_path_by_you_takes_the_workspace_back() {
+    let sb = Sandbox::new("restore-recreated");
+    let home = sb.0.join("worktrees");
+    let tree = home.join("alpha");
+    write(&tree, "a.txt", "a\n");
+    let id = sb.adopt(&tree);
+    reclaim_yes(&sb, "alpha");
+    let recorded = text(&sb.record(&id), &["reclaim", "parent_identity"]).to_string();
+    assert_eq!(
+        recorded.split(':').count(),
+        3,
+        "with its birth time: {recorded}"
+    );
+    fs::remove_dir_all(&home).unwrap();
+    fs::create_dir(sb.0.join("filler")).unwrap();
+    fs::create_dir(&home).unwrap();
+    let out = restore(&sb, &["alpha", "--dry-run", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        format!("{:?}", get(&json(&out), &["notes"])).contains("made again since"),
+        "{}",
+        out.stdout
+    );
+    let out = restore(&sb, &["alpha", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(fs::read_to_string(tree.join("a.txt")).unwrap(), "a\n");
+}
+
 /// Review F2: a directory on the recorded path replaced by a symlink (to
 /// another workspace, to the store) does not carry the tree there.
 #[test]
@@ -511,6 +624,11 @@ fn a_symlinked_parent_does_not_lead_a_restore_into_another_workspace_or_the_stor
         "ws/restore-parent-moved",
         "{}{}",
         out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(&format!("ckpt ws restore {id} --to")),
+        "{}",
         out.stderr
     );
     assert!(!beta.join("alpha").exists());
@@ -1354,6 +1472,20 @@ fn a_purged_stale_workspace_comes_back_and_a_quarantined_one_is_moved_back() {
     );
     assert_eq!(record_state(&sb, &id), "reclaimed", "{}", out.stdout);
     assert!(!tree.exists());
+    // The purge's tip is the last (here the only) part, and the counts are
+    // that part's (review N1).
+    let reclaim = get(&sb.record(&id), &["reclaim"]).clone();
+    let parts: Vec<&str> = get(&reclaim, &["rescue_checkpoints"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        parts.last().copied(),
+        Some(text(&reclaim, &["rescue_checkpoint"]))
+    );
+    assert_eq!(int(&reclaim, &["saved_files"]) as usize, expected.len());
     let out = restore(&sb, &["w1", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(project_snapshot(&tree, &[]), expected);
