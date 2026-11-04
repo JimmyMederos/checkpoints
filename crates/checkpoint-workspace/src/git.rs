@@ -143,6 +143,22 @@ pub(crate) fn run_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitErro
     run_configured(root, &["core.hooksPath=/dev/null"], args)
 }
 
+/// git's version as `(major, minor)`, asked once per process. `None` when
+/// git does not answer or says something unexpected.
+pub(crate) fn version(root: &Path) -> Option<(u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = run(root, &["--version"]).ok()?;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let mut nums = text
+            .split_whitespace()
+            .nth(2)?
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        Some((nums.next()?, nums.next()?))
+    })
+}
+
 /// [`run`] reading a private index (`GIT_INDEX_FILE=index`) and fed `input`
 /// on stdin: `ws new` asks `git check-attr --cached` about a commit's tree
 /// through an index of that tree only.

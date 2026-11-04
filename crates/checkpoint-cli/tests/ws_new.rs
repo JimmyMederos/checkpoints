@@ -786,3 +786,80 @@ fn review_r4_a_slot_git_still_has_registered_is_skipped() {
     let list = w.git(&proj, &["worktree", "list", "--porcelain"]);
     assert!(list.contains(slot.to_str().unwrap()), "{list}");
 }
+
+/// R5: a locked registration whose tree was deleted by hand (what an
+/// abandoned recycle leaves when the owner deletes the tree without the
+/// unlock) is skipped by the default slot only when its `gitdir` is
+/// absolute. With `worktree.useRelativePaths` (git 2.48+) the gitdir is
+/// relative, the slot is taken, and the new workspace is attached to the
+/// STALE registration: on the old branch, with the old index, while ckpt
+/// says "new branch agent ... git status is clean".
+#[test]
+fn review_r5_default_slot_takes_a_relative_stale_registration() {
+    let w = World::new("rv5-relpath");
+    let proj = w.proj();
+    w.git(&proj, &["config", "worktree.useRelativePaths", "true"]);
+    let slot = w.slot("slot-01");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    w.git(
+        &proj,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            slot.to_str().unwrap(),
+            "-b",
+            "mine",
+        ],
+    );
+    write(&slot, "theirs.txt", "their work\n");
+    w.git(&slot, &["add", "theirs.txt"]);
+    w.git(&slot, &["commit", "-q", "-m", "theirs"]);
+    w.git(&proj, &["worktree", "lock", slot.to_str().unwrap()]);
+    fs::remove_dir_all(&slot).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--json"]);
+    eprintln!("{}{}", out.stdout, out.stderr);
+    if out.code != 0 {
+        return;
+    }
+    let ws = w.ws("agent");
+    let branch = w.git(&ws, &["symbolic-ref", "HEAD"]);
+    assert_ne!(
+        ws, slot,
+        "the default slot was the path git still has registered (relative gitdir)"
+    );
+    assert_eq!(branch.trim(), "refs/heads/agent");
+}
+
+/// R5: the same stale registration at an explicit `--path` (absolute
+/// gitdir, plain git config): `ws new` succeeds and says the index is
+/// clean, but `git worktree repair` attached the tree to the stale
+/// registration (branch `mine`, its index), and `git status` shows the
+/// owner's committed file as deleted. A `git commit -a` in the workspace
+/// commits that deletion onto the owner's branch.
+#[test]
+fn review_r5_explicit_path_attaches_to_a_stale_registration() {
+    let w = World::new("rv5-stale-path");
+    let proj = w.proj();
+    let at = w.base.join("wt");
+    w.git(
+        &proj,
+        &["worktree", "add", "-q", at.to_str().unwrap(), "-b", "mine"],
+    );
+    write(&at, "theirs.txt", "their work\n");
+    w.git(&at, &["add", "theirs.txt"]);
+    w.git(&at, &["commit", "-q", "-m", "theirs"]);
+    w.git(&proj, &["worktree", "lock", at.to_str().unwrap()]);
+    fs::remove_dir_all(&at).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--path", at.to_str().unwrap()]);
+    eprintln!("{}{}", out.stdout, out.stderr);
+    if out.code != 0 {
+        return;
+    }
+    assert_eq!(
+        w.git(&at, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/agent",
+        "ws new said `new branch agent`, but the tree is on the stale registration's branch"
+    );
+    assert_eq!(w.git(&at, &["status", "--porcelain"]), "");
+}

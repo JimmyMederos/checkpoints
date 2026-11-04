@@ -342,7 +342,11 @@ pub const SLOT_PREFIX: &str = "slot-";
 /// registry (`ckpt ws path <name>` prints the folder), so a later workspace
 /// can take the same folder over, warm build output and all (`ws new
 /// --recycle`): build tools tie their output to the absolute path.
-pub fn default_target(project_root: &Path, listing: &crate::registry::Listing) -> Option<PathBuf> {
+pub fn default_target(
+    project_root: &Path,
+    common_dir: &Path,
+    listing: &crate::registry::Listing,
+) -> Option<PathBuf> {
     let dir = workspaces_dir(project_root)?;
     let real_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
     let claimed = |path: &Path| {
@@ -354,8 +358,22 @@ pub fn default_target(project_root: &Path, listing: &crate::registry::Listing) -
                         .is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))
         })
     };
-    let registered = registered_worktrees(project_root);
-    let held = |path: &Path| claimed(path) || registered.iter().any(|r| r == path);
+    // A registration git still has (a locked one whose tree was deleted by
+    // hand) would take a tree attached there over: skipped, its `gitdir`
+    // resolved as `registration_of` resolves it, relative ones too (review
+    // round 5, finding 2).
+    let registered: Vec<PathBuf> = crate::restore::git::registrations(common_dir)
+        .into_iter()
+        .flat_map(|r| {
+            let real = crate::restore::git::place_of(&r.tree);
+            std::iter::once(r.tree).chain(real)
+        })
+        .collect();
+    let held = |path: &Path| {
+        claimed(path)
+            || registered.iter().any(|r| r == path)
+            || crate::restore::git::place_of(path).is_some_and(|p| registered.contains(&p))
+    };
     (1..10_000u32)
         .map(|n| format!("{SLOT_PREFIX}{n:02}"))
         .find(|slot| {
@@ -363,42 +381,6 @@ pub fn default_target(project_root: &Path, listing: &crate::registry::Listing) -
             std::fs::symlink_metadata(&at).is_err() && !held(&at) && !held(&real_dir.join(slot))
         })
         .map(|slot| dir.join(slot))
-}
-
-/// The paths git has worktrees registered at, read from the repository's
-/// `worktrees/*/gitdir` files (no git process). A registration whose tree
-/// was deleted by hand stays while it is locked, and `git worktree add`
-/// refuses its path; the default target skips it. Best effort: what cannot
-/// be read is left out.
-fn registered_worktrees(project_root: &Path) -> Vec<PathBuf> {
-    let dotgit = project_root.join(".git");
-    let common = if dotgit.is_dir() {
-        dotgit
-    } else {
-        let Some(admin) = std::fs::read_to_string(&dotgit).ok().and_then(|t| {
-            t.lines()
-                .next()
-                .and_then(|l| l.strip_prefix("gitdir: "))
-                .map(|p| project_root.join(p.trim_end()))
-        }) else {
-            return Vec::new();
-        };
-        match std::fs::read_to_string(admin.join("commondir")) {
-            Ok(text) => admin.join(text.trim_end()),
-            Err(_) => admin,
-        }
-    };
-    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| std::fs::read_to_string(entry.path().join("gitdir")).ok())
-        .filter_map(|text| {
-            let gitdir = PathBuf::from(text.trim_end_matches(['\n', '\r']));
-            gitdir.parent().map(Path::to_path_buf)
-        })
-        .collect()
 }
 
 /// The parent must be a directory other users cannot rename entries in.
@@ -899,7 +881,7 @@ fn plan_inner(
     };
     // 4. The target.
     let (target, make_parent) = if with_target {
-        plan_target(&request, &listing, &mut notes)?
+        plan_target(&request, &common_dir, &listing, &mut notes)?
     } else {
         (PathBuf::new(), false)
     };
@@ -962,13 +944,14 @@ struct FinishInputs {
 /// The target of a fresh `ws new`: `--path`, else the lowest free slot.
 fn plan_target(
     request: &NewRequest,
+    common_dir: &Path,
     listing: &crate::registry::Listing,
     notes: &mut Vec<String>,
 ) -> Result<(PathBuf, bool), CheckpointError> {
     let project = &request.project_root;
     let raw = match &request.path {
         Some(path) => path.clone(),
-        None => default_target(project, listing).ok_or_else(|| {
+        None => default_target(project, common_dir, listing).ok_or_else(|| {
             fail(
                 "ws/new-target-invalid",
                 "the project directory has no name to derive the workspaces directory from; \
@@ -995,6 +978,26 @@ fn plan_target(
                 target.display()
             ),
             JsonObject::from([("target", JsonValue::from(target.to_string_lossy().as_ref()))]),
+        ));
+    }
+    // A path git still has a worktree registered at, whatever the branch
+    // mode: `git worktree repair` would point the new tree at that
+    // registration, its branch and its index (review round 5, finding 1).
+    if let Some(reg) = crate::restore::git::registered_at(common_dir, &target) {
+        return Err(refusal(
+            "ws/new-target-registered",
+            format!(
+                "{}; nothing was written. Choose another --path, or drop the registration first",
+                crate::restore::git::stale_registration(common_dir, &reg)
+            ),
+            JsonObject::from([
+                ("target", JsonValue::from(target.to_string_lossy().as_ref())),
+                (
+                    "registration",
+                    JsonValue::from(reg.admin.to_string_lossy().as_ref()),
+                ),
+                ("locked", JsonValue::Bool(reg.locked)),
+            ]),
         ));
     }
     let parent = target.parent().unwrap_or(&target).to_path_buf();
@@ -1532,7 +1535,23 @@ impl GitHolds {
         }
         if let Some((branch, tip)) = &self.branch_left {
             let common = crate::restore::git::q(&run.plan.common_dir.to_string_lossy());
-            if *tip == run.plan.commit {
+            // Checked out in a worktree, deleting it would leave that
+            // worktree on a branch that does not exist (review round 5,
+            // finding 4): named, never offered.
+            let elsewhere = crate::recycle::checked_out_elsewhere(
+                &run.plan.common_dir,
+                &format!("refs/heads/{branch}"),
+                &run.plan.target,
+            );
+            if let Some(path) = elsewhere {
+                out.push_str(&format!(
+                    " The branch {branch} exists in {} at {} and is checked out in {path}; it is \
+                     left alone (deleting it would leave that worktree on a branch that does not \
+                     exist). Give this workspace another --branch.",
+                    run.plan.common_dir.display(),
+                    short(tip)
+                ));
+            } else if *tip == run.plan.commit {
                 // At the very commit the workspace starts from, it holds
                 // nothing that commit does not; the compare-and-delete
                 // refuses if it moved since.
@@ -1644,10 +1663,15 @@ fn release_placed(run: &Run<'_>, holds: &GitHolds, git_said_text: Option<&str>) 
         .map(|tree| remove_own_marker(run, &tree))
         .unwrap_or(false);
     format!(
-        "{} holds the files of {} but is not a git worktree{}; nothing in it was removed{} \
-         and it is not a registered workspace. {UNSAVED_TREE}{}",
+        "{} holds the files of {}{}{}; nothing in it was removed{} and it is not a registered \
+         workspace. {UNSAVED_TREE}{}",
         run.plan.target.display(),
         run.plan.rev,
+        if holds.registered {
+            ""
+        } else {
+            " but is not a git worktree"
+        },
         git_said_text
             .map(|t| format!(" (git said: {t})"))
             .unwrap_or_default(),
@@ -1939,9 +1963,17 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
     // every file kept where it is.
     let mut released = false;
     if run.placed() {
+        if create.method != "fast" {
+            unlock_ours(&run)?;
+        }
         notes.push(release_placed(&run, &holds, None));
         released = true;
-    } else if target_exists && create.method == "fast" {
+    } else if target_exists {
+        // A worktree this run's add made under its lock is let go of
+        // unlocked, as a plain `git worktree add` leaves one.
+        if create.method != "fast" {
+            unlock_ours(&run)?;
+        }
         notes.push(format!(
             "{} exists and is kept as it is (it holds no marker of this run, so it may be this \
              workspace's tree with its marker removed, or something else); nothing in it was \
@@ -2760,41 +2792,87 @@ fn pinned_mtime(now: std::time::SystemTime) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + Duration::from_secs(secs) - Duration::from_nanos(1)
 }
 
-/// A resumed slow path whose target is this repository's registration at
-/// this workspace's commit (and branch), every tracked file as the commit
-/// has it: the interrupted `git worktree add` finished its checkout and the
-/// run stopped before the marker. The marker is written and the run goes on.
-/// Anything less (another commit, a tracked file that differs, an index git
-/// did not finish) is not recognised, and the tree is kept.
+/// The reason a slow-path run locks its worktree with while `git worktree
+/// add` makes it (`--lock --reason`): this run's nonce, so a resume tells
+/// the registration this run made from one anybody else made at that path
+/// (review round 5, finding 3). `None` on a git too old for `--reason`.
+fn add_lock_reason(run: &Run<'_>) -> Option<String> {
+    crate::git::version(&run.plan.common_dir)
+        .is_some_and(|v| v >= (2, 35))
+        .then(|| format!("ckpt {}", run.create().marker_nonce))
+}
+
+/// The registration at the target, when it carries this run's lock.
+fn our_locked_registration(run: &Run<'_>) -> Option<PathBuf> {
+    let reason = add_lock_reason(run)?;
+    let admin =
+        crate::restore::git::registration_of(&run.plan.target.join(".git"), &run.plan.common_dir)?;
+    let locked = std::fs::read_to_string(admin.join("locked")).ok()?;
+    (locked.trim_end() == reason).then_some(admin)
+}
+
+/// Let go of this run's lock on its worktree, when it is still there.
+fn unlock_ours(run: &Run<'_>) -> Result<(), CheckpointError> {
+    if our_locked_registration(run).is_none() {
+        return Ok(());
+    }
+    let target = run.plan.target.to_string_lossy().into_owned();
+    run_writing(&run.plan.common_dir, &["worktree", "unlock", &target]).map_err(|err| {
+        fail(
+            "ws/new-git-failed",
+            format!(
+                "`git worktree unlock {target}` failed ({}); the workspace is recorded as \
+                 `creating`: `ckpt ws new {} --continue` tries again",
+                err.reason(),
+                run.record.name
+            ),
+        )
+    })?;
+    Ok(())
+}
+
+/// A resumed slow path whose target is the registration THIS run's `git
+/// worktree add` made: it carries the run's lock (`ckpt <nonce>`), it is at
+/// the planned commit and ref, and it holds nothing git did not write (no
+/// change, no untracked or ignored file: hooks are off, so git's own add
+/// makes none). Then the add finished and the run stopped before the
+/// marker: the marker is written and the run goes on. Anything else is not
+/// recognised and kept; a marker that is not this run's refuses.
 fn own_slow_tree(run: &Run<'_>) -> Result<Option<String>, CheckpointError> {
     let target = run.plan.target.clone();
-    if !git_holds(run).registered {
+    if our_locked_registration(run).is_none() {
         return Ok(None);
+    }
+    if std::fs::symlink_metadata(target.join(MARKER_FILE)).is_ok() {
+        return Err(fail(
+            "ws/new-marker-not-ours",
+            format!(
+                "{} carries a ckpt marker that is not this run's; nothing was touched",
+                target.display()
+            ),
+        ));
     }
     let head = git_run(&target, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .ok()
         .map(git_text);
-    if head.as_deref() != Some(run.plan.commit.as_str()) {
-        return Ok(None);
-    }
     let symbolic = git_run(&target, &["symbolic-ref", "--quiet", "HEAD"])
         .ok()
         .map(git_text);
-    if symbolic != run.plan.branch.as_ref().map(|b| format!("refs/heads/{b}")) {
-        return Ok(None);
-    }
     let clean = git_run(
         &target,
         &[
             "status",
             "--porcelain",
-            "--untracked-files=no",
-            "--ignored=no",
+            "--untracked-files=all",
+            "--ignored",
         ],
     )
     .ok()
     .is_some_and(|out| out.is_empty());
-    if !clean {
+    if head.as_deref() != Some(run.plan.commit.as_str())
+        || symbolic != run.plan.branch.as_ref().map(|b| format!("refs/heads/{b}"))
+        || !clean
+    {
         return Ok(None);
     }
     let tree = PlatformRootedDir::open(&target)?;
@@ -2804,11 +2882,10 @@ fn own_slow_tree(run: &Run<'_>) -> Result<Option<String>, CheckpointError> {
     tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
     crate::registry::exclude_marker_from_git(&target);
     Ok(Some(format!(
-        "{} is registered with git as a worktree of {} at this workspace's commit, every tracked \
-         file as the commit has it (the interrupted `git worktree add` had finished); its marker \
-         was written and the run goes on",
-        target.display(),
-        run.plan.common_dir.display()
+        "{} is the worktree this run's `git worktree add` made (it carries the run's lock), \
+         at this workspace's commit with nothing in it git did not write; its marker was \
+         written and the run goes on",
+        target.display()
     )))
 }
 
@@ -2827,16 +2904,30 @@ fn slow(run: &mut Run<'_>, reason: &str, resumed: bool) -> Result<NewReport, Che
     let t = Instant::now();
     if !placed {
         if std::fs::symlink_metadata(&target).is_ok() {
+            let holds = git_holds(run);
+            // A registered worktree moves with `git worktree move`: a plain
+            // `mv` leaves git's registration pointing at the old path.
+            let away = if holds.registered {
+                format!(
+                    "It is a registered worktree of {}: move it with `git -C {} worktree move {} \
+                     <elsewhere>` (a plain `mv` breaks the registration)",
+                    run.plan.common_dir.display(),
+                    crate::restore::git::q(&run.plan.common_dir.to_string_lossy()),
+                    crate::restore::git::q(&target.to_string_lossy())
+                )
+            } else {
+                "Move it away".to_string()
+            };
             return Err(fail(
                 "ws/new-target-exists",
                 format!(
-                    "{} exists but holds no marker of this run and git has no registration of \
-                     it at this workspace's commit, so nothing tells it is this workspace's \
-                     tree; nothing was touched. Move it away and run --continue again, or \
-                     `ckpt ws new {} --abandon` (which keeps it){}",
+                    "{} exists but holds no marker of this run and is not the worktree this \
+                     run's `git worktree add` made, so nothing tells it is this workspace's \
+                     tree; nothing was touched. {away} and run --continue again, or `ckpt ws \
+                     new {} --abandon` (which keeps it).{}",
                     target.display(),
                     run.record.name,
-                    git_holds(run).told(run)
+                    holds.told(run)
                 ),
             ));
         }
@@ -2853,7 +2944,11 @@ fn slow(run: &mut Run<'_>, reason: &str, resumed: bool) -> Result<NewReport, Che
             refuse_unsafe_parent(&parent)?;
         }
         let target_text = target.to_string_lossy().into_owned();
+        let lock = add_lock_reason(run);
         let mut args: Vec<&str> = vec!["worktree", "add", "--quiet"];
+        if let Some(reason) = &lock {
+            args.extend(["--lock", "--reason", reason.as_str()]);
+        }
         let mut new_branch = run.plan.new_branch;
         if resumed && new_branch {
             if let Some(branch) = &run.plan.branch {
@@ -2884,6 +2979,7 @@ fn slow(run: &mut Run<'_>, reason: &str, resumed: bool) -> Result<NewReport, Che
                 format!("`git worktree add` failed: {}", err.reason()),
             ));
         }
+        crash_point("ws-new:git-added-unmarked");
         let tree = PlatformRootedDir::open(&target)?;
         let marker = run
             .registry
@@ -2891,6 +2987,9 @@ fn slow(run: &mut Run<'_>, reason: &str, resumed: bool) -> Result<NewReport, Che
         tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
         crate::registry::exclude_marker_from_git(&target);
     }
+    // The lock the add was made under goes once the marker says the tree is
+    // this workspace's (a resume that finds it still there lets it go).
+    unlock_ours(run)?;
     run.timings.push(("git", t.elapsed().as_millis() as u64));
     crash_point("ws-new:attached-record-unfinished");
     let t = Instant::now();

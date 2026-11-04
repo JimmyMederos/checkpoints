@@ -218,26 +218,14 @@ fn clone_commands(target: &Path, record: &GitRecord) -> Vec<String> {
 
 /// The worktrees the repository at `common` lists: `(path, branch ref)`.
 fn worktrees(common: &Path) -> Result<Vec<(String, Option<String>)>, String> {
-    Ok(worktree_rows(common)?
-        .into_iter()
-        .map(|(path, branch, _)| (path, branch))
-        .collect())
-}
-
-/// `(path, branch ref, locked)` of every worktree the repository lists.
-fn worktree_rows(common: &Path) -> Result<Vec<(String, Option<String>, bool)>, String> {
     let out = run(common, &["worktree", "list", "--porcelain"]).map_err(|e| e.reason())?;
-    let mut rows: Vec<(String, Option<String>, bool)> = Vec::new();
+    let mut rows: Vec<(String, Option<String>)> = Vec::new();
     for line in text(out).lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            rows.push((path.to_string(), None, false));
+            rows.push((path.to_string(), None));
         } else if let Some(branch) = line.strip_prefix("branch ") {
             if let Some(last) = rows.last_mut() {
                 last.1 = Some(branch.to_string());
-            }
-        } else if line == "locked" || line.starts_with("locked ") {
-            if let Some(last) = rows.last_mut() {
-                last.2 = true;
             }
         }
     }
@@ -348,30 +336,11 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
             )
         }
     };
-    let target_text = target.to_string_lossy();
-    if let Some((path, _)) = rows.iter().find(|(path, _)| path.as_str() == target_text) {
-        let locked = worktree_rows(&common)
-            .ok()
-            .is_some_and(|rows| rows.iter().any(|(p, _, l)| p == path && *l));
+    if let Some(reg) = registered_at(&common, target) {
         return files_only(
             format!(
-                "{} still has a worktree registered at {path} (left by the reclaim, or by an \
-                 abandoned recycle); {}",
-                common.display(),
-                if locked {
-                    format!(
-                        "it is LOCKED, so git keeps it whatever is there: once nothing you want \
-                         is at {path}, `git -C {c} worktree unlock {p} && git -C {c} worktree \
-                         prune` drops it",
-                        c = q(&common.to_string_lossy()),
-                        p = q(path)
-                    )
-                } else {
-                    format!(
-                        "`git -C {} worktree prune` drops it if nothing is there",
-                        q(&common.to_string_lossy())
-                    )
-                }
+                "{} (left by the reclaim, or by an abandoned recycle?)",
+                stale_registration(&common, &reg)
             ),
             commands(),
         );
@@ -581,6 +550,20 @@ pub(crate) fn attach(
             common_dir: Some(attach.common_dir.to_string_lossy().into_owned()),
             remote: None,
         };
+        // A registration git still has at this path (a locked one whose
+        // tree was deleted by hand, say) would take the tree over at the
+        // `repair` below: its branch, its index. Refused whatever the branch
+        // mode (review round 5, finding 1).
+        if let Some(reg) = registered_at(&attach.common_dir, target) {
+            return GitOutcome {
+                kind: "files_only",
+                detail: format!(
+                    "{}; the tree is not registered with git",
+                    stale_registration(&attach.common_dir, &reg)
+                ),
+                commands: Vec::new(),
+            };
+        }
         if !attach.new_branch {
             if let GitPlan::FilesOnly {
                 reason, commands, ..
@@ -664,6 +647,20 @@ pub(crate) fn attach(
         commands.push(format!("git -C {t} read-tree HEAD"));
         commands
     };
+    // The registration this run made: the one its `.git` names before it
+    // moves (or, on a resume that finds it moved, the one the tree's `.git`
+    // names now, which the check above accepted).
+    let made = if dotgit_here {
+        admin.clone()
+    } else {
+        registration_of(
+            &target
+                .with_file_name(&scratch.name)
+                .join(&scratch.tree)
+                .join(".git"),
+            &attach.common_dir,
+        )
+    };
     if !dotgit_here {
         if let Err(err) = parent.rename_noreplace(
             &format!("{}/.git", scratch.registered_rel()),
@@ -686,9 +683,46 @@ pub(crate) fn attach(
             rest(false),
         );
     }
+    // `repair` goes by paths: with another registration naming this path
+    // it can point the tree at THAT one. The tree must be this run's
+    // registration, on the planned ref at the planned commit, before its
+    // index is touched (review round 5, finding 1).
+    let admin = registration_of(&target.join(".git"), &attach.common_dir);
+    let symbolic = run(target, &["symbolic-ref", "-q", "HEAD"]).ok().map(text);
+    let head = run(target, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .ok()
+        .map(text);
+    let want_ref = attach.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+    if made.is_none()
+        || admin.as_ref().and_then(|a| std::fs::canonicalize(a).ok())
+            != made.as_ref().and_then(|a| std::fs::canonicalize(a).ok())
+        || symbolic != want_ref
+        || head.as_deref() != Some(attach.head.as_str())
+    {
+        return GitOutcome {
+            kind: "partial",
+            detail: format!(
+                "after `git worktree repair`, {} is not the registration this run made{} (it \
+                 names {}, on {} at {}; this run wants {} at {}); its index was not touched. \
+                 Look at `git -C {} worktree list` before going on",
+                target.display(),
+                made.as_ref()
+                    .map(|m| format!(" ({})", m.display()))
+                    .unwrap_or_default(),
+                admin
+                    .as_ref()
+                    .map_or("no registration".to_string(), |a| a.display().to_string()),
+                symbolic.as_deref().unwrap_or("a detached HEAD"),
+                head.as_deref().map_or("?", short),
+                want_ref.as_deref().unwrap_or("a detached HEAD"),
+                short(&attach.head),
+                q(&attach.common_dir.to_string_lossy())
+            ),
+            commands: Vec::new(),
+        };
+    }
     // `--no-checkout` makes no index; one that exists was made by an earlier
     // run's `read-tree`, or by the owner since (staged work): never replaced.
-    let admin = admin.or_else(|| registration_of(&target.join(".git"), &attach.common_dir));
     let indexed = admin.as_ref().is_some_and(|a| a.join("index").exists());
     let installed = !indexed
         && match (&attach.prepared_index, &admin) {
@@ -797,13 +831,8 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     } else {
         back
     };
-    let canonical = |p: &Path| -> Option<PathBuf> {
-        let p = checkpoint_fs::lexical_resolve(p);
-        let parent = std::fs::canonicalize(p.parent()?).ok()?;
-        Some(parent.join(p.file_name()?))
-    };
-    let here = canonical(dotgit)?;
-    let there = canonical(&back)?;
+    let here = place_of(dotgit)?;
+    let there = place_of(&back)?;
     if there == here {
         return Some(real);
     }
@@ -818,6 +847,97 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with(".ckpt-"));
     from_scratch.then_some(real)
+}
+
+/// Where `p` lies, for comparing paths: resolved lexically, its parent
+/// resolved through the filesystem (the leaf itself may be gone).
+pub(crate) fn place_of(p: &Path) -> Option<PathBuf> {
+    let p = checkpoint_fs::lexical_resolve(p);
+    let parent = std::fs::canonicalize(p.parent()?).ok()?;
+    Some(parent.join(p.file_name()?))
+}
+
+/// One worktree registration of a repository, read from its admin
+/// directory `<common>/worktrees/<entry>/`.
+#[derive(Debug, Clone)]
+pub(crate) struct Registration {
+    /// The admin directory.
+    pub admin: PathBuf,
+    /// The tree its `gitdir` names (that file's directory).
+    pub tree: PathBuf,
+    /// `git worktree lock` was run on it: git keeps it whatever is there.
+    pub locked: bool,
+}
+
+/// Every worktree registration of `common`, read from the files (no git
+/// process). A relative `gitdir` (`worktree.useRelativePaths`) is relative
+/// to the admin directory, as in [`registration_of`]. Best effort: what
+/// cannot be read is left out.
+pub(crate) fn registrations(common: &Path) -> Vec<Registration> {
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let admin = entry.path();
+            let text = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+            let back = PathBuf::from(text.trim_end_matches(['\n', '\r']));
+            let back = if back.is_relative() {
+                admin.join(back)
+            } else {
+                back
+            };
+            let tree = checkpoint_fs::lexical_resolve(&back)
+                .parent()?
+                .to_path_buf();
+            Some(Registration {
+                locked: std::fs::symlink_metadata(admin.join("locked")).is_ok(),
+                admin,
+                tree,
+            })
+        })
+        .collect()
+}
+
+/// The registration of `common` whose tree is at `path` (compared as
+/// written and as resolved through the filesystem).
+pub(crate) fn registered_at(common: &Path, path: &Path) -> Option<Registration> {
+    let want = place_of(path);
+    let lexical = checkpoint_fs::lexical_resolve(path);
+    registrations(common)
+        .into_iter()
+        .find(|r| r.tree == lexical || (want.is_some() && place_of(&r.tree) == want))
+}
+
+/// What to say of a registration that stands where a tree is to go: what
+/// it is, and how to drop it without losing anything.
+pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
+    let c = q(&common.to_string_lossy());
+    let p = q(&reg.tree.to_string_lossy());
+    let present = std::fs::symlink_metadata(&reg.tree).is_ok();
+    format!(
+        "{} has a worktree registered at {} ({}{}); a tree attached there would be taken for \
+         that worktree (its branch, its index). {}",
+        common.display(),
+        reg.tree.display(),
+        reg.admin.display(),
+        if reg.locked { ", LOCKED" } else { "" },
+        if present {
+            "Something is at that path: it may be that worktree; look at it first".to_string()
+        } else if reg.locked {
+            format!(
+                "Its tree is gone; once you are sure nothing you want was there, `git -C {c} \
+                 worktree unlock {p} && git -C {c} worktree prune` drops it (git keeps a \
+                 locked registration whatever is there)"
+            )
+        } else {
+            format!(
+                "Its tree is gone; once you are sure nothing you want was there, `git -C {c} \
+                 worktree prune` drops it"
+            )
+        }
+    )
 }
 
 /// A plan that refuses a missing scratch name: the caller always has one.

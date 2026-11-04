@@ -1731,6 +1731,15 @@ impl Run<'_> {
     /// (review round 4, finding 1). Anything else is named, never offered
     /// for deletion.
     fn staging_left_note(&self) -> String {
+        // A record whose staging name is not of this module's form beside
+        // the tree names nothing to remove (review round 5, finding 5d).
+        if self.staging_name().is_empty() {
+            return format!(
+                "the staging directory the record names ({}) is not one of this recycle's \
+                 beside the tree; it is left alone",
+                self.info().staging
+            );
+        }
         let path = self.parent_path().join(self.staging_name());
         let copies = self.staging_holds_only_copies();
         if copies {
@@ -2360,8 +2369,9 @@ impl Run<'_> {
                 // mode: nothing can tell an edit from a torn copy (review
                 // round 4, finding 1).
                 let hint = if self.info().no_sync {
-                    "; this recycle ran with --no-sync, so if it is a file a power loss tore, \
-                     delete it and `--continue` writes it again"
+                    "; this recycle ran with --no-sync, so it may be a file a power loss tore, \
+                     or an edit: nothing tells them apart, and it is in no rescue. Copy it out \
+                     first; then delete it and `--continue` writes the commit's file again"
                 } else {
                     ""
                 };
@@ -3282,21 +3292,7 @@ fn content_is(
 /// written after it is durable too, so a run that finds the marker never
 /// finds an older HEAD under it.
 fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::git::GitError> {
-    static MODERN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let modern = *MODERN.get_or_init(|| {
-        git_run(root, &["--version"])
-            .map(crate::create::git_text)
-            .ok()
-            .and_then(|v| {
-                let mut nums = v
-                    .split_whitespace()
-                    .nth(2)?
-                    .split('.')
-                    .map(|n| n.parse::<u32>().unwrap_or(0));
-                Some((nums.next()?, nums.next()?))
-            })
-            .is_some_and(|(major, minor)| (major, minor) >= (2, 36))
-    });
+    let modern = crate::git::version(root).is_some_and(|v| v >= (2, 36));
     let out = if modern {
         crate::git::run_configured(
             root,
@@ -3358,7 +3354,7 @@ fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::git::GitErr
 /// The worktree (other than `tree`) that has `full` checked out, if any.
 /// A git that cannot list the worktrees counts as "it may be" (no safety
 /// question is answered by a failure: round 3, finding 2's audit).
-fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> Option<String> {
+pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> Option<String> {
     let Ok(out) = git_run(common, &["worktree", "list", "--porcelain"]) else {
         return Some("(git could not list the worktrees)".to_string());
     };
@@ -4364,8 +4360,9 @@ fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
              {c} worktree remove {t}`. That deletes every git-ignored file in the tree (the carried \
              build output and anything else git ignores) without asking; git refuses only for \
              changes and untracked files, and `--force` deletes those too. If you delete the \
-             tree by hand instead, unlock it too (`git -C {c} worktree unlock {t}`): git never \
-             prunes a locked registration, and a later worktree at that path would meet it",
+             tree by hand instead, then `git -C {c} worktree unlock {t} && git -C {c} worktree \
+             prune` drops its registration: git never prunes a locked one, and a later worktree \
+             at that path would meet it",
             lock = if locked {
                 "ckpt locked the worktree (`git worktree lock`) so nothing removes it by \
                  accident; "
