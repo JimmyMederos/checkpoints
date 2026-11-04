@@ -131,6 +131,31 @@ fn assert_fixture_path(world: &World) {
     );
 }
 
+pub fn mechanics() {
+    if let Err(reason) = trace::available() {
+        eprintln!("{reason}");
+        return;
+    }
+    let artifacts = artifacts();
+    let mut command = std::process::Command::new("python3");
+    command
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/kill-injection-selftest.py"
+        ))
+        .arg(&artifacts)
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let result = worlds::run(command);
+    eprintln!("{}", result.text);
+    assert_eq!(
+        result.code,
+        0,
+        "controller mechanics failed; artifacts={}",
+        artifacts.display()
+    );
+    fs::remove_dir_all(&artifacts).expect("remove successful mechanics artifacts");
+}
+
 pub fn controls() {
     let scope = Scope::read();
     let start = Instant::now();

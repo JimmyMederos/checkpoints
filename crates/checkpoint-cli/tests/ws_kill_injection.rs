@@ -46,3 +46,8 @@ fn non_crashed_worlds_satisfy_the_recovery_oracle() {
 fn every_scheduled_syscall_boundary_is_killed_and_checked() {
     campaign::run();
 }
+
+#[test]
+fn syscall_controller_tracks_processes_and_rejects_wrong_positions() {
+    campaign::mechanics();
+}
