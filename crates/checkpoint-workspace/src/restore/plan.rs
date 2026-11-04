@@ -1,0 +1,566 @@
+//! Planning `ws restore`: the rescue, the target and what stands there.
+
+use super::*;
+
+/// Look at `record` and say what restoring it would do. Reads the store
+/// (every object of the rescue is read back and re-hashed) and the disk;
+/// writes nothing.
+pub fn plan(
+    registry: &Registry,
+    record: Record,
+    options: &RestoreOptions,
+) -> Result<RestorePlan, CheckpointError> {
+    if record.backend == "broker-linked-prototype" {
+        return Err(fail(
+            "ws/vcs-unsupported",
+            "this workspace belongs to the explicit linked broker prototype",
+            &record,
+        ));
+    }
+    let resume =
+        match record.state.as_str() {
+            STATE_RECLAIMED | crate::registry::STATE_RECYCLED => None,
+            STATE_RESTORING => match record.restore.clone().filter(RestoreInfo::in_progress) {
+                Some(op) => Some(op),
+                None => {
+                    return Err(fail(
+                        "ws/restore-record-damaged",
+                        format!(
+                            "{} says it is being restored but its record names no operation (a \
+                             ckpt that predates `ws restore` rewrote it); `ckpt ws restore {} \
+                             --abandon` puts it back to reclaimed with its rescue",
+                            record.name, record.name
+                        ),
+                        &record,
+                    ))
+                }
+            },
+            STATE_QUARANTINED | STATE_HELD => return Err(quarantined(&record)),
+            STATE_RECLAIMING if record.reclaim.as_ref().is_some_and(|i| i.due_at.is_some()) => {
+                return Err(quarantined(&record))
+            }
+            STATE_RECLAIMING => {
+                return Err(fail(
+                    "ws/restore-reclaim-unfinished",
+                    format!(
+                        "the reclaim of {} has not finished; `ckpt ws reclaim {} --yes` finishes \
+                     or reports it, then it can be restored",
+                        record.name, record.name
+                    ),
+                    &record,
+                ))
+            }
+            STATE_READY => {
+                return Err(fail(
+                    "ws/restore-not-reclaimed",
+                    format!(
+                        "{} is not reclaimed: it is a ready workspace at {}. There is nothing to \
+                     restore",
+                        record.name, record.path
+                    ),
+                    &record,
+                ))
+            }
+            STATE_DAMAGED => {
+                return Err(fail(
+                    "ws/reclaim-damaged",
+                    format!(
+                    "the reclaim of {} ended with its rescue not whole ({}); it is not restored \
+                     from here. Look first: `ckpt restore-files {} --root <empty dir> \
+                     --accept-different-root --dry-run`",
+                    record.name,
+                    record
+                        .reclaim
+                        .as_ref()
+                        .and_then(|i| i.note.as_deref())
+                        .unwrap_or("no detail was recorded"),
+                    record.rescue_head.as_deref().unwrap_or("<head>")
+                ),
+                    &record,
+                ))
+            }
+            STATE_PRESERVED => return Err(fail(
+                "ws/preserved",
+                "this workspace is preserved with retained artifacts; it is not restored in place",
+                &record,
+            )),
+            other => {
+                return Err(fail(
+                    "ws/restore-not-reclaimed",
+                    format!("{} is {other}; there is nothing to restore", record.name),
+                    &record,
+                ))
+            }
+        };
+
+    // A recycle that has not readied the workspace it made: finish it first
+    // (its `--continue` reads this record).
+    if let (crate::registry::STATE_RECYCLED, Some(recycle)) =
+        (record.state.as_str(), &record.recycle)
+    {
+        if registry.list()?.records.iter().any(|r| {
+            r.workspace_id == recycle.into_id && r.state == crate::registry::STATE_CREATING
+        }) {
+            return Err(fail(
+                "ws/recycle-unfinished",
+                format!(
+                    "the recycle of {} into `{}` has not finished; `ckpt ws new {} --continue` \
+                     finishes it, then this restore can run",
+                    record.name, recycle.into_name, recycle.into_name
+                ),
+                &record,
+            ));
+        }
+    }
+    let store = registry.store().to_path_buf();
+    let mut blockers: Vec<Blocker> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    let info = record.reclaim.as_ref();
+    // ---- the target ---------------------------------------------------
+    // Every target is judged by where it REALLY leads: its parent resolved
+    // (symlinks too), the name kept. The recorded path was canonical when it
+    // was recorded; a symlink put in place of a directory on it since
+    // (H139, review F2) would otherwise carry the tree somewhere else
+    // (inside another workspace, into the store) under checks made on text.
+    let asked = match (&options.to, &resume) {
+        (Some(to), _) => Some(resolve_target(to)?),
+        _ => None,
+    };
+    let recorded_target = match &resume {
+        Some(op) => PathBuf::from(&op.target),
+        None => PathBuf::from(&record.path),
+    };
+    let target = match &asked {
+        Some(asked) => asked.clone(),
+        None => real_path(&recorded_target),
+    };
+    let placed = resume
+        .as_ref()
+        .is_some_and(|op| is_placed(Path::new(&op.target), &record.workspace_id, op));
+    if let (true, Some(op)) = (placed, &resume) {
+        if target != Path::new(&op.target) {
+            blockers.push(Blocker::verdict(
+                "ws/restore-path-differs",
+                format!(
+                    "an earlier run of this restore already placed the tree at {}; finish it \
+                     without --to",
+                    op.target
+                ),
+            ));
+        }
+    }
+    if asked.is_none() && !placed {
+        let to_command = format!(
+            "ckpt ws restore {} --to {} --dry-run",
+            record.workspace_id,
+            git::q(&target.to_string_lossy())
+        );
+        if target != recorded_target {
+            blockers.push(Blocker::verdict(
+                "ws/restore-parent-moved",
+                format!(
+                    "{} now leads to {} (a directory on the way was replaced, by a symbolic \
+                     link or otherwise), so it is not the place the workspace was reclaimed \
+                     from. Nothing was written. If that is where it belongs, say so: \
+                     `{to_command}` (then --yes)",
+                    recorded_target.display(),
+                    target.display(),
+                ),
+            ));
+        } else if let Some(want) = info.and_then(|i| i.parent_identity.as_deref()) {
+            // The same real path, but maybe another directory: tooling that
+            // empties and recreates `.worktrees/`, say (review N4). One that is
+            // yours alone (and passes the parent rule below) is accepted, with
+            // a note; any other refuses, with the exact command.
+            let parent = target.parent().unwrap_or(Path::new("/"));
+            let now = dir_identity(parent);
+            let same = now.as_deref().is_some_and(|now| same_identity(want, now));
+            if !same {
+                if owned_by_me(parent) {
+                    notes.push(format!(
+                        "{} is not the directory the workspace was reclaimed from (it was \
+                         made again since, at the same path); it is yours, so the workspace \
+                         goes back into it",
+                        parent.display()
+                    ));
+                } else {
+                    blockers.push(Blocker::verdict(
+                        "ws/restore-parent-moved",
+                        format!(
+                            "{} is not the directory the workspace was reclaimed from (it was \
+                             replaced since) and it is not yours. Nothing was written. If that \
+                             is where it belongs, say so: `{to_command}` (then --yes)",
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let leftovers: Vec<String> = resume
+        .iter()
+        .chain(record.restore.iter())
+        .flat_map(|op| op.staging.iter())
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .cloned()
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
+
+    let name = match (&options.name, &resume) {
+        (Some(name), _) => {
+            crate::registry::validate_name(name)?;
+            name.clone()
+        }
+        (None, Some(op)) => op.name.clone(),
+        (None, None) => record.name.clone(),
+    };
+
+    // ---- the source ---------------------------------------------------
+    let head = record.rescue_head.clone().ok_or_else(|| {
+        fail(
+            "ws/restore-no-rescue",
+            format!(
+                "{} has no rescue head recorded; there is nothing to restore from",
+                record.name
+            ),
+            &record,
+        )
+    })?;
+    let checkpoints: Vec<String> = match (&resume, info) {
+        (Some(op), _) if !op.checkpoints.is_empty() => op.checkpoints.clone(),
+        (Some(op), _) => vec![op.checkpoint.clone()],
+        (None, Some(info)) => info.rescue_parts(),
+        (None, None) => Vec::new(),
+    };
+    let Some(checkpoint) = checkpoints.last().cloned() else {
+        return Err(fail(
+            "ws/restore-no-rescue",
+            format!(
+                "the reclaim of {} recorded no rescue checkpoint; there is nothing to restore \
+                 from",
+                record.name
+            ),
+            &record,
+        ));
+    };
+    let by_hand = |what: &str| {
+        format!(
+            "{what}. Nothing was written. Look at every checkpoint of the head with `ckpt log \
+             {head}`, and restore each by hand into an empty directory with `ckpt \
+             restore-files <checkpoint> --root <empty dir> --accept-different-root --dry-run` \
+             (then --yes)"
+        )
+    };
+    // A record from before the parts were recorded: its note was the only
+    // account of a split, and a later note could replace it (review F1).
+    let legacy = info.is_some_and(|i| i.rescue_checkpoints.is_empty()) && resume.is_none();
+    if let Some(note) = info
+        .and_then(|i| i.note.as_deref())
+        .filter(|n| legacy && n.contains(crate::reclaim::SPLIT_RESCUE_NOTE))
+    {
+        blockers.push(Blocker::verdict(
+            "ws/restore-split-rescue",
+            by_hand(&format!(
+                "the rescue of {} is split over two checkpoints ({note}) and its record \
+                 predates the list of them, so restoring one would present half the tree as \
+                 the whole",
+                record.name
+            )),
+        ));
+    }
+    let reader = StoreReader::new(&store);
+    match reader.resolve(Some(head.as_str())) {
+        Ok(tip) if tip.id != checkpoint => notes.push(format!(
+            "head {head} has moved on to {} since the reclaim; the reclaim's verified rescue \
+             {} is restored",
+            short(&tip.id),
+            short(&checkpoint)
+        )),
+        Ok(_) => {}
+        Err(err) => {
+            return Err(fail(
+                "ws/restore-no-rescue",
+                format!(
+                    "the rescue head {head} of {} cannot be read ({}); nothing to restore from",
+                    record.name,
+                    err.code_string()
+                ),
+                &record,
+            ))
+        }
+    }
+
+    let (mut objects_verified, mut bytes_verified) = (0, 0);
+    if !placed {
+        // Everything the rescue names is read back and re-hashed BEFORE
+        // anything is written, by the reclaim's own verification.
+        let mut done = HashSet::new();
+        for part in &checkpoints {
+            let proven = crate::reclaim::verify_objects(&store, part, &mut done)?;
+            objects_verified += proven.objects;
+            bytes_verified += proven.bytes;
+        }
+    }
+    let manifest = match source_manifest(&reader, &checkpoints) {
+        Ok(manifest) => manifest,
+        Err(why) => {
+            blockers.push(Blocker::verdict(
+                "ws/restore-split-conflict",
+                by_hand(&format!(
+                    "the rescue's checkpoints cannot be combined into one tree: {why}"
+                )),
+            ));
+            saved::load_manifest(&reader, &checkpoint).map_err(|why| {
+                fail(
+                    "ws/rescue-unverified",
+                    format!("the rescue's manifest could not be read: {why}"),
+                    &record,
+                )
+            })?
+        }
+    };
+    let (files, bytes) = totals_of(&manifest);
+    if checkpoints.len() > 1 {
+        notes.push(format!(
+            "the rescue is split over {} checkpoints ({}): files changed while its delete was \
+             under way, so a later checkpoint saved what was left then. They are restored as \
+             one tree, the later checkpoint winning where both hold a path. A file a writer \
+             deleted (or renamed) between them comes back too (the old name beside the new): \
+             look before you build on it",
+            checkpoints.len(),
+            checkpoints
+                .iter()
+                .map(|c| short(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // The record's tip is the checkpoint its delete was verified against: it
+    // must be the last part, or the parts are not the rescue (review N1).
+    if let Some(info) = info.filter(|i| resume.is_none() && !i.rescue_checkpoints.is_empty()) {
+        if info.rescue_checkpoint.as_deref() != info.rescue_checkpoints.last().map(String::as_str) {
+            blockers.push(Blocker::verdict(
+                "ws/restore-rescue-mismatch",
+                by_hand(&format!(
+                    "the reclaim's rescue tip {} is not the last of its recorded parts ({}), so \
+                     which checkpoints make the tree cannot be told",
+                    info.rescue_checkpoint.as_deref().map_or("(none)", short),
+                    info.rescue_checkpoints
+                        .iter()
+                        .map(|c| short(c))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            ));
+        }
+    }
+    // The first part is the tree the reclaim verified whole: its counts are
+    // the ones the reclaim recorded. Anything else is not that rescue. A
+    // record from before the parts were listed kept its intent-time counts
+    // even when the tip legitimately moved before anything was deleted
+    // (review N3): there, only FEWER files than recorded refuses (the half
+    // of a split looks like that); more, or other bytes, is a caution.
+    if let (Some(info), Some(first)) = (info.filter(|_| resume.is_none()), checkpoints.first()) {
+        let held = crate::reclaim::manifest_totals(&store, first);
+        let recorded = (info.saved_files, info.saved_bytes);
+        let legacy_ok = legacy && held.is_some_and(|(files, _)| files >= recorded.0);
+        if held != Some(recorded) {
+            let what = format!(
+                "checkpoint {} holds {}, but the reclaim recorded saving {} file(s), {} byte(s)",
+                short(first),
+                held.map_or("nothing readable".to_string(), |(f, b)| format!(
+                    "{f} file(s), {b} byte(s)"
+                )),
+                recorded.0,
+                recorded.1
+            );
+            if legacy_ok {
+                notes.push(format!(
+                    "{what}; the record predates the list of rescue parts, and a tree that \
+                     changed between its rescue and its move explains that. Look at the plan \
+                     before --yes (`ckpt log {head}` lists the head's checkpoints)"
+                ));
+            } else {
+                blockers.push(Blocker::verdict(
+                    "ws/restore-rescue-mismatch",
+                    by_hand(&format!(
+                        "{what}, so it cannot be shown to be the whole rescue"
+                    )),
+                ));
+            }
+        }
+    }
+
+    // ---- where it goes ------------------------------------------------
+    let mut state = TargetState::Placed;
+    if !placed {
+        match target.parent() {
+            Some(parent) => blockers.extend(parent_blocker(parent)),
+            None => blockers.push(Blocker::verdict(
+                "ws/restore-no-parent",
+                format!("{} has no parent directory", target.display()),
+            )),
+        }
+        match target_state(&target, &record.workspace_id) {
+            Ok(found) => state = found,
+            Err(blocker) => {
+                state = TargetState::Absent;
+                blockers.push(blocker);
+            }
+        }
+        if target.to_str().is_none() {
+            blockers.push(Blocker::verdict(
+                "ws/path-not-utf8",
+                "the registry stores paths as UTF-8 text; this target is not",
+            ));
+        }
+        if target
+            .components()
+            .any(|c| c.as_os_str() == crate::reclaim::TRASH_DIR)
+        {
+            blockers.push(Blocker::verdict(
+                "ws/restore-inside-trash",
+                format!(
+                    "{} is inside a reclaim's trash area; a tree there is moved back or \
+                     deleted with it. Restore it somewhere else with --to",
+                    target.display()
+                ),
+            ));
+        }
+    }
+    let fold = target
+        .parent()
+        .is_some_and(|p| checkpoint_fs::name_semantics_at(p).folds_boundaries());
+    let store_real = real_path(&store);
+    if within(&store_real, &target, fold) || within(&target, &store_real, fold) {
+        blockers.push(Blocker::verdict(
+            "ws/restore-inside-store",
+            format!(
+                "{} and the store {} overlap; a workspace never lives in its store or holds it",
+                target.display(),
+                store_real.display()
+            ),
+        ));
+    }
+    let listing = registry.list()?;
+    for other in listing
+        .records
+        .iter()
+        .filter(|r| r.workspace_id != record.workspace_id && !crate::registry::is_history(&r.state))
+    {
+        for (claimed, what) in claims_of(other) {
+            let (code, how) = if same_path(&claimed, &target, fold) {
+                ("ws/restore-path-claimed", "is")
+            } else if within(&target, &claimed, fold) {
+                // The one nesting allowed: back inside the workspace it lay in
+                // when it was reclaimed, at its own recorded path (review F6).
+                let original = asked.is_none()
+                    && resume.is_none()
+                    && target == Path::new(&record.path)
+                    && what == "the path"
+                    && info.and_then(|i| i.inside_workspace.as_deref())
+                        == Some(other.workspace_id.as_str());
+                if original {
+                    notes.push(format!(
+                        "it goes back inside workspace {} ({}), where it was when it was \
+                         reclaimed; that workspace's reclaim refuses while it is there",
+                        other.name, other.workspace_id
+                    ));
+                    continue;
+                }
+                ("ws/restore-inside-workspace", "lies inside")
+            } else if within(&claimed, &target, fold) {
+                ("ws/restore-contains-workspace", "would hold")
+            } else {
+                continue;
+            };
+            blockers.push(Blocker::verdict(
+                code,
+                format!(
+                    "{} {how} {what} of the {} workspace {} ({}): a workspace inside another \
+                     is saved by the outer one and blocks its reclaim, and a tree in a trash \
+                     area goes wherever that tree goes. Restore it somewhere else with --to",
+                    target.display(),
+                    other.state,
+                    other.name,
+                    other.workspace_id
+                ),
+            ));
+        }
+        if other.name == name {
+            blockers.push(Blocker::verdict(
+                "ws/restore-name-taken",
+                format!(
+                    "another workspace ({}, {}) is now named `{name}`; restore under another \
+                     name with --name",
+                    other.workspace_id, other.state
+                ),
+            ));
+        }
+    }
+
+    // ---- a session ----------------------------------------------------
+    if let Some(session) = &record.session {
+        use crate::session::{session_state, ScopeState};
+        match session_state(session) {
+            ScopeState::Running { processes } => blockers.push(Blocker::verdict(
+                "ws/session-active",
+                format!(
+                    "{}'s `ws run` session is still running ({processes} process(es) in {}); \
+                     a restore under a running agent would hand it a tree mid-write. Stop it, \
+                     then restore",
+                    record.name, session.unit
+                ),
+            )),
+            ScopeState::CannotTell(why) => blockers.push(Blocker::cannot_tell(
+                "ws/cannot-tell",
+                format!(
+                    "whether {}'s `ws run` session ({}) ended cannot be told: {why}",
+                    record.name, session.unit
+                ),
+            )),
+            ScopeState::Ended => notes.push(format!(
+                "its `ws run` session ({}) has ended; the restored workspace has none",
+                session.unit
+            )),
+        }
+    }
+
+    let recorded_git = record.reclaim.as_ref().and_then(|i| i.git.as_ref());
+    let attaching = resume
+        .as_ref()
+        .is_some_and(|op| placed && op.phase == RESTORE_ATTACHING);
+    let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
+        Some(resumed) => resumed,
+        None => git::plan(
+            recorded_git,
+            record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
+            &target,
+        ),
+    };
+    let op = match &resume {
+        Some(op) => op.op.clone(),
+        None => new_hex(8)?,
+    };
+    Ok(RestorePlan {
+        record,
+        resume,
+        op,
+        target,
+        name,
+        head,
+        checkpoint,
+        checkpoints,
+        files,
+        bytes,
+        objects_verified,
+        bytes_verified,
+        target_state: state,
+        git,
+        leftovers,
+        notes,
+        blockers,
+    })
+}
