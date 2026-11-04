@@ -139,6 +139,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
     "ws-recycle:old-recycled-new-unready",
+    "fs:aside-checked-before-unlink",
     // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
     // built in a staging container beside the target and placed with one
     // rename. Proven in checkpoint-cli's `materialize_crash.rs` (see
@@ -215,6 +216,9 @@ pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
     "ws-recycle:old-recycled-new-unready",
+    // The guarded removal's window between its last look and its unlink
+    // (checkpoint-fs), killed under a recycle's clearing.
+    "fs:aside-checked-before-unlink",
 ];
 
 /// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly

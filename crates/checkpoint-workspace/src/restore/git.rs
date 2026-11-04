@@ -734,6 +734,14 @@ fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<(
 
 /// The worktree registration `dotgit` (a `.git` FILE) points at, when it is
 /// one of `common`'s: `gitdir: <common>/worktrees/<name>`, a directory.
+///
+/// The registration must also point BACK at this `.git` (its `gitdir` file
+/// names it), so a `.git` file copied from another worktree is never taken
+/// for this one's: acting on it would move that worktree's HEAD and index.
+/// The one other back-pointer accepted is a `.git` in a ckpt scratch
+/// directory beside the tree (`.ckpt-*/<tree name>/.git`): where `ws new`
+/// and `ws restore` register a worktree before its `.git` moves in, so a run
+/// that stopped between the move and `git worktree repair` is recognised.
 pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(dotgit).ok()?;
     if !meta.is_file() {
@@ -743,7 +751,31 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     let admin = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
     let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
     let real = std::fs::canonicalize(&admin).ok()?;
-    (real.parent() == Some(worktrees.as_path()) && real.is_dir()).then_some(real)
+    if real.parent() != Some(worktrees.as_path()) || !real.is_dir() {
+        return None;
+    }
+    let back = std::fs::read_to_string(real.join("gitdir")).ok()?;
+    let back = PathBuf::from(back.trim());
+    let canonical = |p: &Path| -> Option<PathBuf> {
+        let parent = std::fs::canonicalize(p.parent()?).ok()?;
+        Some(parent.join(p.file_name()?))
+    };
+    let here = canonical(dotgit)?;
+    let there = canonical(&back)?;
+    if there == here {
+        return Some(real);
+    }
+    // `<tree parent>/.ckpt-*/<tree name>/.git`.
+    let tree = here.parent()?;
+    let scratch_tree = there.parent()?;
+    let scratch = scratch_tree.parent()?;
+    let from_scratch = scratch.parent() == tree.parent()
+        && scratch_tree.file_name() == tree.file_name()
+        && scratch
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".ckpt-"));
+    from_scratch.then_some(real)
 }
 
 /// A plan that refuses a missing scratch name: the caller always has one.

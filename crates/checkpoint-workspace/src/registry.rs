@@ -281,6 +281,10 @@ pub struct RecycleInfo {
     /// The umask the checkout's modes were judged under (a resumed run in
     /// another shell uses the same).
     pub umask: Option<u32>,
+    /// How far switching git got, each written BEFORE its step:
+    /// `branch-made` (the new branch is this operation's to make or to find
+    /// at the commit), `head-moved` (HEAD may now be the new commit's).
+    pub git_step: Option<String>,
 }
 
 impl RecycleInfo {
@@ -334,6 +338,9 @@ impl RecycleInfo {
         o.set("note", opt(&self.note));
         if let Some(umask) = self.umask {
             o.set("umask", JsonValue::Int(i64::from(umask)));
+        }
+        if let Some(step) = &self.git_step {
+            o.set("git_step", JsonValue::from(step.as_str()));
         }
         JsonValue::Object(o)
     }
@@ -393,6 +400,7 @@ impl RecycleInfo {
                 .and_then(JsonValue::as_int)
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| *n <= 0o777),
+            git_step: maybe("git_step"),
         })
     }
 }
