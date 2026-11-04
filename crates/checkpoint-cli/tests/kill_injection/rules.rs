@@ -2,14 +2,17 @@
 //! Never pass product output to a shell: even a historical regression must stay
 //! inside the particular temporary world the test owns.
 
-use super::actions::{git_works, kept, Owner};
-use super::worlds::{run, snapshot, Entry, World};
+use super::actions::{Owner, git_works, kept};
+use super::worlds::{Entry, World, run, snapshot};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+/// Every owned-world path, type, permission bits, regular-file bytes and link
+/// target. No symlink is followed and no timestamp (including atime) is read.
+/// There are no lockfile or metadata exclusions: even empty locks are included.
 pub fn read_state(w: &World) -> Result<BTreeMap<PathBuf, Entry>, String> {
     fn walk(path: &Path, out: &mut BTreeMap<PathBuf, Entry>) -> std::io::Result<()> {
         let meta = match fs::symlink_metadata(path) {
@@ -25,7 +28,7 @@ pub fn read_state(w: &World) -> Result<BTreeMap<PathBuf, Entry>, String> {
         } else if meta.is_file() {
             Entry::File(mode, fs::read(path)?)
         } else {
-            Entry::Other(mode)
+            Entry::Other(meta.mode())
         };
         out.insert(path.to_path_buf(), value);
         if meta.is_dir() {
@@ -36,8 +39,7 @@ pub fn read_state(w: &World) -> Result<BTreeMap<PathBuf, Entry>, String> {
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(&w.common.join("worktrees"), &mut out).map_err(|e| e.to_string())?;
-    walk(&w.registry(), &mut out).map_err(|e| e.to_string())?;
+    walk(&w.base, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -99,7 +101,7 @@ fn words(command: &str) -> Result<Vec<String>, String> {
                 started = true;
             }
             '$' | '`' | ';' | '|' | '<' | '>' | '\n' | '\r' | '*' | '?' => {
-                return Err("unsupported shell syntax in advice".into())
+                return Err("unsupported shell syntax in advice".into());
             }
             c if c.is_whitespace() => {
                 if started {
@@ -260,7 +262,7 @@ pub fn advice(w: &World, owner: &Owner, said: &[String]) -> Vec<String> {
         let worked = git_works(w);
         let head = worked.then(|| w.git(&w.target, &["rev-parse", "HEAD"]).text);
         let index = worked.then(|| w.git(&w.target, &["ls-files", "--stage"]).text);
-        let tree = worked.then(|| snapshot(&w.target));
+        let tree = w.target.is_dir().then(|| snapshot(&w.target));
         let files = owner
             .files
             .iter()
@@ -282,11 +284,15 @@ pub fn advice(w: &World, owner: &Owner, said: &[String]) -> Vec<String> {
                 "R6 printed advice changed owner's files: `{command}`"
             ));
         }
+        if tree.is_some() && Some(snapshot(&w.target)) != tree {
+            broken.push(format!(
+                "R6 printed advice changed existing target contents: `{command}`"
+            ));
+        }
         if worked
             && (!git_works(w)
                 || Some(w.git(&w.target, &["rev-parse", "HEAD"]).text) != head
-                || Some(w.git(&w.target, &["ls-files", "--stage"]).text) != index
-                || Some(snapshot(&w.target)) != tree)
+                || Some(w.git(&w.target, &["ls-files", "--stage"]).text) != index)
         {
             broken.push(format!(
                 "R6 printed advice changed working git HEAD/index: `{command}`"

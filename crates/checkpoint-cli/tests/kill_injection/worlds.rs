@@ -217,6 +217,25 @@ impl World {
             w.project.to_str().unwrap(),
         ]);
         write(&w.common, "info/exclude", b"/.checkpoints/\n/.ckptignore\n");
+        if kind == Kind::NewFast {
+            // This fixture covers a warm import. Cold import publication is
+            // deliberately outside the counted command: seed it untraced,
+            // using the same production command environment without seams.
+            let seed = w.base.join("warm-import");
+            w.ckpt_ok(&[
+                "ws",
+                "new",
+                "fixture-seed",
+                "--path",
+                seed.to_str().unwrap(),
+            ]);
+            w.ckpt_ok(&["ws", "release", "fixture-seed"]);
+            w.git_ok(
+                &w.project,
+                &["worktree", "remove", "--force", seed.to_str().unwrap()],
+            );
+            w.git_ok(&w.project, &["branch", "-D", "fixture-seed"]);
+        }
         if kind.is_new() {
             let reference = w.base.join("reference");
             w.git_ok(
@@ -307,11 +326,7 @@ impl World {
     }
 
     pub fn name(&self) -> &str {
-        if self.kind.is_new() {
-            "agent"
-        } else {
-            "tree"
-        }
+        if self.kind.is_new() { "agent" } else { "tree" }
     }
 
     pub fn sanitize(&self, command: &mut Command) {

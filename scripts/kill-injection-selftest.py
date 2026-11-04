@@ -137,6 +137,7 @@ def main(directory):
     evidence = [when_semantics(directory)]
     counted, _world = invoke(directory, "count")
     positions = counted["positions"]
+    assert all(p["cpu"] == counted["affinity"][0] for p in positions)
     assert len(positions) == 8, positions
     assert len({key(position) for position in positions}) == len(positions)
     root_open = next(p for p in positions if p["process"] == "root" and p["syscall"] == "openat")
@@ -148,10 +149,19 @@ def main(directory):
         for index, position in enumerate(positions):
             result, world = invoke(directory, f"{mode}-{index}", request(position, positions, mode))
             hit = result["killed"]
+            assert result["affinity"] == counted["affinity"]
             assert hit is not None and key(hit) == key(position), (position, hit)
             hits.append(key(hit))
             if position["process"] != "root":
                 assert (world / "root-done").exists() == (mode == "caller"), (mode, position)
+                expected = {("openat", 1): b"", ("write", 1): b"child-first",
+                            ("write", 2): b"child-firstchild-final"}
+                assert (world / "child").read_bytes() == expected[position["syscall"], position["ordinal"]]
+            # Recovery sees a dead process, not merely an exited tracer.
+            stat = Path(f"/proc/{hit['pid']}/stat")
+            if stat.exists():
+                state = stat.read_text().rsplit(")", 1)[1].split()[0]
+                assert state in {"Z", "X"}, (mode, position, state)
         assert len(hits) == len(set(hits)) and set(hits) == {key(p) for p in positions}
         evidence.append(f"{mode}: killed all {len(hits)} counted mutation positions exactly once")
     # subprocess uses vfork/clone-vfork on supported Python/Linux builds.
@@ -173,8 +183,9 @@ def main(directory):
             assert key(result["killed"]) == key(position)
             thread_hits.append(key(result["killed"]))
         assert set(thread_hits) == {key(p) for p in thread_count["positions"]}
-    evidence.append("thread groups: every candidate held until all siblings acknowledged SIGSTOP")
+    evidence.append("thread groups: selected candidate held until all siblings acknowledged SIGSTOP")
     evidence.append("caller kills the calling thread group; tree kills separately grouped child via EXITKILL")
+    evidence.append("pidfd death acknowledgements complete before recovery; no post-target child write occurred")
     nested_threads = "import threading,subprocess,sys; ts=[threading.Thread(target=lambda: subprocess.run([sys.executable,'-S','-c',\"import os; os.setpgrp(); os.write(1,b'child')\"],check=True)) for _ in range(2)]; [t.start() for t in ts]; [t.join() for t in ts]"
     nested_count, _ = invoke(directory, "thread-children", program=nested_threads)
     assert len(nested_count["positions"]) == 2
@@ -191,6 +202,31 @@ def main(directory):
     else:
         raise AssertionError("changed baseline position was accepted")
     evidence.append("changed syscall prefix rejected before any target kill")
+    try:
+        invoke(directory, "wrong-path", request(positions[0], positions, "tree"),
+               PROGRAM.replace("'/made'", "'/wrong-owner-path'"))
+    except AssertionError as error:
+        assert "non-deterministic syscall prefix" in str(error), error
+    else:
+        raise AssertionError("different owner path was accepted")
+    evidence.append("different owner path rejected; generated filename aliases preserve producer identity")
+    first = driver.Normalizer("/world", "/artifacts")
+    second = driver.Normalizer("/world", "/artifacts")
+    names = {"root.1": "write-abc-0123456789abcdef.tmp",
+             "root.2": "write-def-fedcba9876543210.tmp"}
+    aliases = {}
+    for normalizer, order in ((first, ["root.1", "root.2"]),
+                              (second, ["root.2", "root.1"])):
+        for producer in order:
+            normalizer.process = producer
+            alias = normalizer.normalize(names[producer])
+            if producer in aliases:
+                assert aliases[producer] == alias
+            aliases[producer] = alias
+    assert aliases["root.1"] != aliases["root.2"]
+    second.process = "root.3"
+    assert second.normalize(names["root.1"]) == aliases["root.1"]
+    evidence.append(f"count/replay traced-command CPU affinity {counted['affinity']}")
     evidence.append(f"counted run elapsed {counted['elapsed_ms']}ms")
     report = "\n".join(evidence) + "\n"
     (directory / "selftest.txt").write_text(report)

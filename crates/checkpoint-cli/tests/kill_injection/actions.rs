@@ -1,6 +1,6 @@
 //! Owner operations are deliberately independent of ckpt's ownership verdict.
 
-use super::worlds::{write, World};
+use super::worlds::{World, write};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -30,6 +30,8 @@ pub struct Owner {
     pub staged: Option<String>,
     pub staged_entry: Option<String>,
     pub commit: Option<String>,
+    pub completed: bool,
+    pub refusal: Option<String>,
 }
 
 pub fn git_works(w: &World) -> bool {
@@ -70,28 +72,54 @@ pub fn apply(w: &World, action: Action) -> Result<Owner, String> {
             };
             let bytes = b"the owner's bytes\n";
             write(&w.target, name, bytes);
+            owner.files.push((w.target.join(name), bytes.to_vec()));
             owner.file_modes.insert(
                 w.target.join(name),
                 fs::symlink_metadata(w.target.join(name)).unwrap().mode() & 0o7777,
             );
-            owner.files.push((w.target.join(name), bytes.to_vec()));
             let added = w.git(&w.target, &["add", "--", name]);
-            assert_eq!(added.code, 0, "owner git add: {}", added.text);
-            if action == Action::StageEdit {
+            // Even a failed command can leave a staged entry. Capture only
+            // this owner's path; never bless the crash's entire index.
+            let entry = w.git(&w.target, &["ls-files", "--stage", "--", name]);
+            if entry.code == 0 && !entry.text.trim().is_empty() {
                 owner.staged = Some(name.to_owned());
-                owner.staged_entry =
-                    Some(w.git_ok(&w.target, &["ls-files", "--stage", "--", name]));
-            } else {
+                owner.staged_entry = Some(entry.text.clone());
+            }
+            if added.code != 0 {
+                owner.refusal = Some(format!("git add exited {}: {}", added.code, added.text));
+                return Ok(owner);
+            }
+            if owner.staged.is_none() {
+                owner.refusal = Some(format!(
+                    "git add succeeded but its staged entry is unreadable (exit {}): {}",
+                    entry.code, entry.text
+                ));
+                return Ok(owner);
+            }
+            if action == Action::Commit {
                 let committed = w.git(&w.target, &["commit", "-q", "-m", "owner commit"]);
-                assert_eq!(committed.code, 0, "owner git commit: {}", committed.text);
-                owner.commit = Some(
-                    w.git_ok(&w.target, &["rev-parse", "HEAD"])
-                        .trim()
-                        .to_owned(),
-                );
+                if committed.code != 0 {
+                    owner.refusal = Some(format!(
+                        "git commit exited {}: {}",
+                        committed.code, committed.text
+                    ));
+                    return Ok(owner);
+                }
+                let head = w.git(&w.target, &["rev-parse", "HEAD"]);
+                if head.code != 0 || head.text.trim().is_empty() {
+                    owner.refusal = Some(format!(
+                        "git commit succeeded but HEAD is unreadable (exit {}): {}",
+                        head.code, head.text
+                    ));
+                    return Ok(owner);
+                }
+                owner.commit = Some(head.text.trim().to_owned());
+                owner.staged = None;
+                owner.staged_entry = None;
             }
         }
     }
+    owner.completed = true;
     Ok(owner)
 }
 

@@ -1,8 +1,8 @@
 //! Independent R1–R8 oracle, used unchanged with historical product revisions.
 
-use super::worlds::{self, run, snapshot, string, World};
+use super::worlds::{self, World, run, snapshot, string};
 use checkpoint_format::JsonValue;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[path = "actions.rs"]
@@ -14,6 +14,9 @@ pub use actions::Action;
 
 pub struct Outcome {
     pub applicable: bool,
+    /// The requested action finished, rather than only being attempted.
+    pub action_completed: bool,
+    pub action_diagnostic: Option<String>,
     pub skipped: Option<String>,
     pub broken: Vec<String>,
     pub output: String,
@@ -160,11 +163,41 @@ fn ready_git(w: &World, owner: &actions::Owner) -> Vec<String> {
     broken
 }
 
+fn refs_kept(w: &World, owner: &actions::Owner) -> Vec<String> {
+    let out = w.git(
+        &w.project,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    if out.code != 0 {
+        return vec![format!(
+            "R1 cannot inspect pre-existing refs after follow-up: {}",
+            out.text
+        )];
+    }
+    let after: BTreeMap<_, _> = out
+        .text
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    w.refs_before
+        .iter()
+        .filter_map(|(name, oid)| {
+            if name == &w.planned_ref && owner.commit.is_some() {
+                return None;
+            }
+            (after.get(name.as_str()).copied() != Some(oid.as_str()))
+                .then(|| format!("R1 pre-existing ref moved/disappeared: {name} {oid}"))
+        })
+        .collect()
+}
+
 /// Apply one owner action and all follow-ups. Inapplicable actions return an
 /// explicit reason; runners must not count these as checked action cells.
 pub fn check(w: &World, action: Action) -> Outcome {
     let mut outcome = Outcome {
         applicable: true,
+        action_completed: false,
+        action_diagnostic: None,
         skipped: None,
         broken: Vec::new(),
         output: String::new(),
@@ -187,6 +220,8 @@ pub fn check(w: &World, action: Action) -> Outcome {
             return outcome;
         }
     };
+    outcome.action_completed = owner.completed;
+    outcome.action_diagnostic = owner.refusal.clone();
     let mut said = Vec::new();
     let before_reads = rules::read_state(w);
     for args in [
@@ -202,8 +237,24 @@ pub fn check(w: &World, action: Action) -> Outcome {
     }
     let after_reads = rules::read_state(w);
     if before_reads.is_err() || after_reads.is_err() || before_reads != after_reads {
+        let changed: Vec<_> = match (&before_reads, &after_reads) {
+            (Ok(before), Ok(after)) => {
+                let paths: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+                paths
+                    .into_iter()
+                    .filter(|path| before.get(*path) != after.get(*path))
+                    .map(|path| {
+                        path.strip_prefix(&w.base)
+                            .unwrap_or(path)
+                            .display()
+                            .to_string()
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         outcome.broken.push(format!(
-            "R5 read changed registry/worktree admin: before={:?} after={:?}",
+            "R5 read changed owned-world content/type/mode: paths={changed:?}, before={:?} after={:?}",
             before_reads.as_ref().err(),
             after_reads.as_ref().err()
         ));
@@ -333,18 +384,18 @@ pub fn check(w: &World, action: Action) -> Outcome {
         ));
     }
     outcome.broken.extend(actions::kept(w, &owner));
-    let after_refs = w.refs();
-    for (name, oid) in &w.refs_before {
-        if name == &w.planned_ref && owner.commit.is_some() {
-            continue;
-        }
-        if after_refs.get(name) != Some(oid) {
-            outcome.broken.push(format!(
-                "R1 pre-existing ref moved/disappeared: {name} {oid}"
-            ));
-        }
-    }
+    outcome.broken.extend(refs_kept(w, &owner));
     outcome.broken.extend(rules::advice(w, &owner, &said));
-    outcome.output = said.join("\n");
+    outcome.broken.extend(
+        refs_kept(w, &owner)
+            .into_iter()
+            .map(|failure| format!("{failure} (after printed advice)")),
+    );
+    outcome.output = format!(
+        "owner action {action:?}: completed={}, diagnostic={:?}\n{}",
+        outcome.action_completed,
+        outcome.action_diagnostic,
+        said.join("\n")
+    );
     outcome
 }

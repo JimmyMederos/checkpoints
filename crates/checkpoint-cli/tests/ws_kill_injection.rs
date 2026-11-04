@@ -2,10 +2,16 @@
 //!
 //! Linux prerequisites: strace with signal injection, Python 3 with pidfds.
 //! Missing tracing support prints `SKIPPED (`; the Linux CI rejects that marker.
-//! Each call is allowed to complete, then its calling process is stopped before
+//! Counting uses plain tracing; replay stops the selected syscall occurrence,
+//! resuming other lineages that reach the same occurrence.
+//! Each selected call completes, then its calling process is stopped before
 //! further user-space instructions. Caller mode kills that process (a Git child
 //! can fail while ckpt handles its error); tree mode kills all traced processes.
 //! This is process-crash testing, not a power-loss/cache-persistence simulation.
+//! The traced command runs on one available CPU so worker assignment is
+//! reproducible. The fast-new fixture pre-imports its commit during setup; cold
+//! CAS publication and other parallel schedules are outside this fixture scope.
+//! Clock overrides and product crash/pause seams are never enabled.
 //!
 //! The default is a deterministic stride through each counted process, including
 //! its first and last mutation. `CKPT_KILL_FULL=1` schedules every counted position

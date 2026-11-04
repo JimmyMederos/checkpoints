@@ -1,15 +1,18 @@
 //! Linux syscall counting and synchronized, process-specific kill injection.
 //!
-//! Positions are immediately *after* completed candidate calls. SIGSTOP is
-//! acknowledged before the controller resumes any tracee; only the selected
-//! lineage is killed. This exercises process death, not power-loss durability.
+//! A plain counting run enumerates calls. Replay stops the chosen native
+//! syscall ordinal, resumes other lineages, and kills only the selected
+//! lineage after its complete thread group acknowledges SIGSTOP. Positions
+//! are immediately *after* calls. Each traced command uses one allowed CPU;
+//! replay uses its counting run's CPU. Fixture setup and the controller retain
+//! their affinity. This exercises process death, not power-loss durability.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use checkpoint_format::{parse_json, stringify_json, JsonObject, JsonValue};
+use checkpoint_format::{JsonObject, JsonValue, parse_json, stringify_json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillMode {
@@ -28,6 +31,7 @@ pub struct Position {
     pub detail: String,
     pub fingerprint: String,
     pub pid: u64,
+    pub cpu: u64,
     raw: JsonValue,
     baseline: Arc<Vec<JsonValue>>,
 }
@@ -78,6 +82,7 @@ fn position(raw: &JsonValue, baseline: &Arc<Vec<JsonValue>>) -> Result<Position,
         detail: string(raw, "detail")?,
         fingerprint: string(raw, "fingerprint")?,
         pid: number(raw, "pid")?,
+        cpu: number(raw, "cpu")?,
         raw: raw.clone(),
         baseline: Arc::clone(baseline),
     })

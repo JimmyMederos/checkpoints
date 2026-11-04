@@ -110,7 +110,14 @@ fn artifacts() -> PathBuf {
 
 pub fn controls() {
     let scope = Scope::read();
+    let start = Instant::now();
+    let mut scheduled = 0;
+    let mut applicable = 0;
     let mut broken = Vec::new();
+    eprintln!(
+        "CONTROL-SCOPE world={:?} action={:?}",
+        scope.world, scope.action
+    );
     for kind in Kind::ALL {
         if !included(&scope.world, kind) {
             continue;
@@ -119,10 +126,14 @@ pub fn controls() {
             if !included(&scope.action, action) {
                 continue;
             }
+            scheduled += 1;
             let world = World::new(kind, "control");
             let out = worlds::run(world.command());
             assert_eq!(out.code, 0, "{kind:?} control creation: {}", out.text);
             let result = oracle::check(&world, action);
+            if result.applicable {
+                applicable += 1;
+            }
             if !result.applicable {
                 eprintln!(
                     "ACTION-NOT-APPLICABLE control/{kind:?}/{action:?}: {:?}",
@@ -136,6 +147,12 @@ pub fn controls() {
             }
         }
     }
+    eprintln!(
+        "CONTROL-RESULT scheduled={scheduled} checked={applicable} action_not_applicable={} failures={} elapsed_ms={}",
+        scheduled - applicable,
+        broken.len(),
+        start.elapsed().as_millis()
+    );
     assert!(
         broken.is_empty(),
         "{} non-crashed oracle control failures",
@@ -154,6 +171,7 @@ pub fn run() {
     let mut failures = Vec::new();
     let mut killed = 0;
     let mut checked = 0;
+    let mut completed = 0;
     let mut inapplicable = 0;
     eprintln!(
         "KILL-SCOPE full={} stride={} world={:?} mode={:?} action={:?} match={:?} artifacts={}",
@@ -199,10 +217,11 @@ pub fn run() {
         );
         for (index, position) in counted.positions.iter().enumerate() {
             eprintln!(
-                "POSITION {kind:?}/{index} {} mutation={} pid={} fingerprint={} {}",
+                "POSITION {kind:?}/{index} {} mutation={} pid={} cpu={} fingerprint={} {}",
                 position.key(),
                 position.mutation,
                 position.pid,
+                position.cpu,
                 position.fingerprint,
                 position.detail
             );
@@ -245,6 +264,11 @@ pub fn run() {
                     let result = oracle::check(&world, action);
                     if result.applicable {
                         checked += 1;
+                        if result.action_completed {
+                            completed += 1;
+                        } else {
+                            eprintln!("ACTION-INCOMPLETE {cell}: {:?}", result.action_diagnostic);
+                        }
                     } else {
                         inapplicable += 1;
                         eprintln!("ACTION-NOT-APPLICABLE {cell}: {:?}", result.skipped);
@@ -252,9 +276,21 @@ pub fn run() {
                     if result.broken.is_empty() {
                         fs::remove_dir_all(&dir).expect("remove successful owned replay artifacts");
                     } else {
-                        let message = format!("FAIL {cell}\nprocess={} pid={} syscall={} native_ordinal={} mutation={}\n{}\n{}\ninitial ckpt => {}\n{}{}\n{}\nartifacts={}\n",
-                            hit.process, hit.pid, hit.syscall, hit.ordinal, hit.mutation, hit.detail,
-                            result.broken.join("\n"), replay.code, replay.stdout, replay.stderr, result.output, dir.display());
+                        let message = format!(
+                            "FAIL {cell}\nprocess={} pid={} syscall={} native_ordinal={} mutation={}\n{}\n{}\ninitial ckpt => {}\n{}{}\n{}\nartifacts={}\n",
+                            hit.process,
+                            hit.pid,
+                            hit.syscall,
+                            hit.ordinal,
+                            hit.mutation,
+                            hit.detail,
+                            result.broken.join("\n"),
+                            replay.code,
+                            replay.stdout,
+                            replay.stderr,
+                            result.output,
+                            dir.display()
+                        );
                         fs::write(dir.join("failure.txt"), &message).expect("save failure cell");
                         eprintln!("{message}");
                         failures.push(message);
@@ -274,7 +310,12 @@ pub fn run() {
             }
         }
     }
-    let summary = format!("KILL-RESULT full={} killed={killed} checked={checked} action_not_applicable={inapplicable} failures={} elapsed_ms={}\n", scope.full, failures.len(), start.elapsed().as_millis());
+    let summary = format!(
+        "KILL-RESULT full={} killed={killed} checked={checked} actions_completed={completed} action_not_applicable={inapplicable} failures={} elapsed_ms={}\n",
+        scope.full,
+        failures.len(),
+        start.elapsed().as_millis()
+    );
     fs::write(artifacts.join("summary.txt"), &summary).expect("save campaign summary");
     eprintln!("{summary}");
     assert!(

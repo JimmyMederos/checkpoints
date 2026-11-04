@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Owned strace controller. No ptrace FFI, injected errors, or product seams.
 
-Every candidate syscall receives SIGSTOP. strace prints its completed result
-and then the group-stop acknowledgement; only then do we resume or kill it.
-Consequently positions denote *after* calls, including the last mutation.
-Read-only open/openat calls are resumed but still increment syscall ordinals.
+Counting is plain strace. Replay injects SIGSTOP at the selected syscall's
+native ordinal in each tracee; only the selected stable lineage is killed,
+and other tracees continue. strace prints the completed result and then the
+group-stop acknowledgement. Positions are *after* calls, including the last
+mutation. Read-only open/openat still increment native syscall ordinals.
+The traced command uses one allowed CPU, recorded in every position and
+reused on replay; the controller and fixture setup retain their affinity.
 """
 
 import argparse
@@ -51,6 +54,7 @@ def proc_info(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     status = Path(f"/proc/{pid}/status").read_text()
     return {
+        "state": fields[0],
         "parent": int(fields[1]), "group": int(fields[2]), "session": int(fields[3]),
         "start": fields[19],
         "tgid": int(re.search(r"^Tgid:\s+(\d+)", status, re.M)[1]),
@@ -64,6 +68,8 @@ class Normalizer:
         self.artifacts = str(Path(artifacts).resolve())
         self.tokens = {}
         self.counts = collections.Counter()
+        self.process = "root"
+        self.temporary = {}
 
     def token(self, kind, text):
         if (kind, text) not in self.tokens:
@@ -83,9 +89,19 @@ class Normalizer:
         value = re.sub(r"(\.ckpt-(?:wsnew|restore)-ws-<workspace:\d+>-)([0-9a-f]{8,32})(?=[/\"<> -]|$)",
                        lambda m: m[1] + self.token("operation", m[2]), value)
         value = re.sub(r"([a-z][a-z0-9-]*)-([0-9a-f]+)-([0-9a-f]{16})\.tmp\b",
-                       lambda m: m[1] + "-<pid>-" + self.token("temporary", m[3]) + ".tmp", value)
+                       self.temporary_name, value)
         value = re.sub(r"(?:pipe|socket):\[\d+\]", "<ipc>", value)
         return value
+
+    def temporary_name(self, match):
+        # Temp creation on independent threads may interleave. Give each
+        # producer/label its own counter, but retain the nonce's global
+        # association when another thread later renames the same file.
+        label, nonce = match[1], match[3]
+        if nonce not in self.temporary:
+            kind = f"temporary:{self.process}:{label}"
+            self.temporary[nonce] = self.token(kind, nonce)
+        return label + "-<pid>-" + self.temporary[nonce] + ".tmp"
 
 
 def fingerprint(name, body, normalizer):
@@ -110,11 +126,12 @@ def mutating(name, body):
 
 
 class Controller:
-    def __init__(self, process, root, target, artifacts):
+    def __init__(self, process, root, target, artifacts, cpu):
         self.process = process
         self.root = root
         self.normalizer = Normalizer(root, artifacts)
         self.target = target
+        self.cpu = cpu
         self.history = {(p["process"], p["mutation"]): p
                         for p in target.get("history", [])} if target else {}
         self.identities = {}
@@ -134,6 +151,21 @@ class Controller:
         self.prefixes = collections.defaultdict(list)
         self.killed = None
 
+    def owned_pidfd(self, leader):
+        before = proc_info(leader)
+        if (before["session"] != self.process.pid
+                or (before["tracer"] != self.process.pid and before["state"] not in {"Z", "X"})):
+            raise Failure(f"refusing unowned process identity {leader}")
+        fd = os.pidfd_open(leader)
+        try:
+            after = proc_info(leader)
+            if after["start"] != before["start"] or after["session"] != self.process.pid:
+                raise Failure(f"process identity changed while acquiring pidfd {leader}")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
     def identify(self, pid, parent_hint=None, key_hint=None):
         if pid in self.identities:
             return self.identities[pid]
@@ -149,8 +181,13 @@ class Controller:
                 return key_hint
             if self.identities:
                 raise PendingBirth()
-            raise
-        if info["tracer"] != self.process.pid or info["session"] != self.process.pid:
+            # Plain counting can finish before the controller decodes its
+            # first line. The first PID in a launched strace is the root.
+            self.identities[pid] = "root"
+            self.leaders[pid] = pid
+            return "root"
+        if (info["session"] != self.process.pid
+                or (info["tracer"] != self.process.pid and info["state"] not in {"Z", "X"})):
             raise Failure(f"refusing unowned tracee {pid}: {info}")
         if not self.identities:
             if info["parent"] != self.process.pid:
@@ -189,7 +226,11 @@ class Controller:
         self.leaders[pid] = info["tgid"]
         # Linux pidfds address thread-group leaders. A caller kill means the
         # process making the syscall dies, including its sibling threads.
-        self.descriptors[pid] = os.pidfd_open(info["tgid"])
+        try:
+            self.descriptors[pid] = self.owned_pidfd(info["tgid"])
+        except (FileNotFoundError, ProcessLookupError):
+            # It already exited; trace ancestry still supplies its identity.
+            pass
         return key
 
     def send(self, pid, sig):
@@ -197,13 +238,15 @@ class Controller:
             info = proc_info(pid)
             if info["tracer"] != self.process.pid or info["session"] != self.process.pid:
                 raise Failure(f"refusing unowned signal target {pid}")
-            self.descriptors[pid] = os.pidfd_open(info["tgid"])
+            self.descriptors[pid] = self.owned_pidfd(info["tgid"])
         if pid not in self.descriptors:
             raise Failure(f"refusing signal to unknown process {pid}")
         # pidfds cannot race PID reuse, even when a parent reaps a killed child.
         signal.pidfd_send_signal(self.descriptors[pid], sig)
 
     def consume(self, line):
+        if self.killed and self.target["mode"] == "tree":
+            return
         matched = LINE.match(line)
         if not matched:
             raise Failure(f"unparseable strace line: {line}")
@@ -220,6 +263,11 @@ class Controller:
         except PendingBirth:
             self.deferred[pid].append(line)
             return
+        # A formerly ambiguous birth may become identifiable before its
+        # parent's clone-return line is decoded. Replay that tracee's older
+        # entries before decoding its current resumed syscall.
+        for deferred in self.deferred.pop(pid, []):
+            self.consume(deferred)
         if body.startswith("--- stopped by SIGSTOP ---"):
             self.stopped(pid)
             return
@@ -267,7 +315,10 @@ class Controller:
         if name not in CANDIDATES:
             return
         self.ordinals[pid, name] += 1
-        self.pending_stop[pid] = (name, body)
+        position = self.record(pid, name, body)
+        if (self.target and name == self.target["syscall"]
+                and self.ordinals[pid, name] == self.target["ordinal"]):
+            self.pending_stop[pid] = (position, name, body)
 
     def stopped(self, pid):
         leader = self.leaders[pid]
@@ -300,14 +351,32 @@ class Controller:
         pending = self.pending_stop.pop(pid, None)
         if pending is None:
             return
-        name, body = pending
-        if not mutating(name, body):
+        position, name, body = pending
+        if self.identities[pid] != self.target["process"] or self.killed is not None:
             return
+        if position is None:
+            raise Failure(f"target native ordinal reached a read-only call: {body}")
+        if any(position[k] != self.target[k] for k in
+               ("syscall", "ordinal", "mutation", "fingerprint")):
+            raise Failure("target position did not match counting run")
+        self.killed = position
+        if self.target["mode"] == "tree":
+            # --kill-on-exit sets PTRACE_O_EXITKILL for *every* tracee,
+            # including Git children with separate process groups.
+            os.killpg(self.process.pid, signal.SIGKILL)
+        else:
+            self.send(pid, signal.SIGKILL)
+
+    def record(self, pid, name, body):
+        if not mutating(name, body):
+            return None
         self.mutations[pid] += 1
         key = self.identities[pid]
+        self.normalizer.process = key
         position = {
             "process": key, "syscall": name, "ordinal": self.ordinals[pid, name],
             "mutation": self.mutations[pid], "detail": body, "pid": pid,
+            "cpu": self.cpu,
             "fingerprint": fingerprint(name, body, self.normalizer),
         }
         self.prefixes[key].append({k: position[k] for k in
@@ -326,36 +395,78 @@ class Controller:
                 raise Failure("non-deterministic syscall prefix: expected "
                               + json.dumps(expected_prefix[index]) + ", observed "
                               + json.dumps(self.prefixes[key][index]) + f" at {key}")
-            if position["mutation"] == self.target["mutation"]:
-                if any(position[k] != self.target[k] for k in
-                       ("syscall", "ordinal", "mutation", "fingerprint")):
-                    raise Failure("target position did not match counting run")
-                self.killed = position
-                if self.target["mode"] == "tree":
-                    # Kill the owned tracer/root group. --kill-on-exit sets
-                    # PTRACE_O_EXITKILL for *every* tracee, so the kernel also
-                    # kills Git children that created separate process groups.
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                else:
-                    self.send(pid, signal.SIGKILL)
-                return
+        return position
 
     def close(self):
         for fd in self.descriptors.values():
             os.close(fd)
+
+    def wait_deaths(self, timeout=10):
+        """Wait for actual process death, including separate-PGID Git.
+
+        Tracer EOF alone is insufficient: its file descriptors can close
+        before EXITKILL tracees finish exiting. pidfds give the kernel's
+        death acknowledgement. A private-session scan catches a newborn
+        descendant whose clone line was still buffered at the selected cut.
+        """
+        deadline = time.monotonic() + timeout
+        selector = selectors.DefaultSelector()
+        extra = []
+        try:
+            for fd in self.descriptors.values():
+                selector.register(fd, selectors.EVENT_READ)
+            while True:
+                while selector.get_map():
+                    if time.monotonic() >= deadline:
+                        raise Failure("owned tracees did not die before recovery deadline")
+                    for key, _events in selector.select(timeout=0.1):
+                        selector.unregister(key.fd)
+                if not self.killed or self.target["mode"] != "tree":
+                    break
+                for entry in Path("/proc").iterdir():
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        info = proc_info(int(entry.name))
+                        state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if info["session"] != self.process.pid or state in {"Z", "X"}:
+                        continue
+                    try:
+                        fd = os.pidfd_open(int(entry.name))
+                    except ProcessLookupError:
+                        continue
+                    extra.append(fd)
+                    selector.register(fd, selectors.EVENT_READ)
+                if not selector.get_map():
+                    break
+        finally:
+            selector.close()
+            for fd in extra:
+                os.close(fd)
 
 
 def run(args):
     directory = Path(args.artifacts)
     directory.mkdir(parents=True, exist_ok=True)
     target = json.loads(Path(args.target).read_text()) if args.target else None
+    allowed = sorted(os.sched_getaffinity(0))
+    cpu = target.get("cpu", allowed[0]) if target else allowed[0]
+    if cpu not in allowed:
+        raise Failure(f"counting-run CPU {cpu} is no longer allowed: {allowed}")
     read_fd, write_fd = os.pipe()
     # Observe every syscall so a new asynchronous/filesystem mutation route
     # cannot disappear behind the candidate filter.
     trace_set = "all"
     command = ["strace", "-f", "--always-show-pid", "--kill-on-exit", "-yy", "-s", "4096",
-               "-o", f"/proc/self/fd/{write_fd}", "-e", f"trace={trace_set}",
-               "-e", "inject=" + ",".join(CANDIDATES) + ":signal=SIGSTOP", "--"]
+               "-o", f"/proc/self/fd/{write_fd}", "-e", f"trace={trace_set}"]
+    if target:
+        ordinal = target["ordinal"]
+        if not 1 <= ordinal <= 65535:
+            raise Failure(f"target ordinal outside strace when= range: {ordinal}")
+        command += ["-e", f"inject={target['syscall']}:signal=SIGSTOP:when={ordinal}"]
+    command += ["--"]
     started = time.monotonic()
     controller = None
     process = None
@@ -364,10 +475,12 @@ def run(args):
                 (directory / "stderr").open("wb") as stderr, \
                 (directory / "strace").open("wb") as trace:
             process = subprocess.Popen(command + args.command, stdout=stdout, stderr=stderr,
-                                       pass_fds=(write_fd,), start_new_session=True)
+                                       pass_fds=(write_fd,), start_new_session=True,
+                                       # This controller is single-threaded.
+                                       preexec_fn=lambda: os.sched_setaffinity(0, {cpu}))
             os.close(write_fd)
             write_fd = None
-            controller = Controller(process, args.root, target, directory)
+            controller = Controller(process, args.root, target, directory, cpu)
             selector = selectors.DefaultSelector()
             selector.register(read_fd, selectors.EVENT_READ)
             buffered = b""
@@ -390,6 +503,7 @@ def run(args):
             if buffered and not (controller.killed and target["mode"] == "tree"):
                 raise Failure("truncated final strace line")
             code = process.wait(timeout=2)
+            controller.wait_deaths()
             if controller.deferred and not controller.killed:
                 raise Failure("trace ended with unresolved process births: "
                               + str(sorted(controller.deferred)))
@@ -401,6 +515,7 @@ def run(args):
             if target and controller.killed is None:
                 raise Failure("target counted position was never reached: " + json.dumps(target))
             return {"positions": controller.positions, "killed": controller.killed,
+                    "affinity": [cpu],
                     "code": code, "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "stdout": (directory / "stdout").read_text(errors="replace"),
                     "stderr": (directory / "stderr").read_text(errors="replace")}
@@ -408,6 +523,8 @@ def run(args):
         if process is not None and process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+            if controller is not None:
+                controller.wait_deaths()
         if controller is not None:
             controller.close()
         os.close(read_fd)
