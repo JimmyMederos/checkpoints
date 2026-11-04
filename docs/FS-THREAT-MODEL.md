@@ -278,7 +278,7 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
 - R4. Reads stream under the §8 role budget for the call's purpose. Hashing,
   verification, capture, proof and restoration do not materialise whole objects
   as a `Vec<u8>` by default. Tests: `fs/tests/torture.rs ::
-  sparse_oversized_file_refuses_without_reading`; `capture/src/pipeline.rs ::
+  sparse_oversized_file_refuses_without_reading`; `capture/src/pipeline/ordered.rs ::
   bytes_in_flight_stay_bounded`; `cas/tests/blob_reader.rs ::
   oversized_object_is_refused_not_read`.
 - R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX;
