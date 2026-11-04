@@ -20,8 +20,10 @@ use crate::rescue_core::StoreRescue;
 use checkpoint_format::{error, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
-use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
-use checkpoint_restore::execute::{
+use checkpoint_reconcile::announce::{
+    assess_delete_set, Announcement, Assessment, DeleteThresholds,
+};
+use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
 };
 use checkpoint_store::Publisher;

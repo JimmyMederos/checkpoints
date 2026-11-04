@@ -16,7 +16,6 @@ checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-integrity = { path = "../checkpoint-integrity" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
-checkpoint-restore = { path = "../checkpoint-restore" }
 checkpoint-store = { path = "../checkpoint-store" }
 
 [[test]]
@@ -59,3 +58,17 @@ sha2.workspace = true
 # every descriptor until it execs, which keeps another test's flock held.
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+# Restore integration suites live beside the store-backed composition verbs.
+[[test]]
+name = "crash_seams_restore"
+harness = false
+
+[[test]]
+name = "g4_conf_windows"
+
+[[test]]
+name = "execute_resume"
+
+[[test]]
+name = "shared_core_proof"

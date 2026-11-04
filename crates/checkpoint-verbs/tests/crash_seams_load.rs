@@ -115,7 +115,7 @@ fn load_crash_probe(store_root: &Path, project: &Path) -> i32 {
         true,
         false,
         false,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     );
     match outcome {
         Ok(_) => 0,

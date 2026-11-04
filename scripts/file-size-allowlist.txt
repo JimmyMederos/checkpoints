@@ -2,24 +2,10 @@
 # their size then. Sizes may only go down. See scripts/check-file-size.sh.
 # Format: <lines> <path>
 1593 crates/checkpoint-cli/src/help.rs
-1126 crates/checkpoint-cli/src/store.rs
 1263 crates/checkpoint-cli/src/ws_stale_verbs.rs
-2696 crates/checkpoint-cli/tests/cli/file_verbs/resolve.rs
-1168 crates/checkpoint-cli/tests/save_discovery.rs
 2337 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
 1535 crates/checkpoint-cli/tests/ws_restore.rs
-1051 crates/checkpoint-fs/src/rooted/tree.rs
 1325 crates/checkpoint-fs/src/windows_impl.rs
-1105 crates/checkpoint-fs/tests/windows_leg.rs
-1109 crates/checkpoint-gitread/src/odb.rs
-1734 crates/checkpoint-gitread/src/status.rs
-1057 crates/checkpoint-integrity/tests/verify.rs
-1020 crates/checkpoint-reconcile/src/describe/intent.rs
-1014 crates/checkpoint-reconcile/src/fresh.rs
-1473 crates/checkpoint-reconcile/tests/plan_units.rs
-1179 crates/checkpoint-store/src/gc/receipts.rs
-1070 crates/checkpoint-store/src/gc/rescue.rs
-1639 crates/checkpoint-store/src/lock.rs
 2692 crates/checkpoint-workspace/src/create.rs
 1443 crates/checkpoint-workspace/src/reclaim/delete.rs
 2526 crates/checkpoint-workspace/src/reclaim/engine.rs

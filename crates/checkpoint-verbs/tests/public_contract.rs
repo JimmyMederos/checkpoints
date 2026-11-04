@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{CheckpointError, JsonObject};
-use checkpoint_restore::announce::{Announcement, Assessment, DeleteThresholds};
+use checkpoint_reconcile::announce::{Announcement, Assessment, DeleteThresholds};
 use checkpoint_store::Publisher;
 use checkpoint_verbs::take::{render_take, take_files, take_sentence, TakeOutcome};
 

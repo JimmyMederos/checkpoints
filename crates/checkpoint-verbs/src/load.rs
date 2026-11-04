@@ -19,14 +19,14 @@ use checkpoint_format::{error, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, read_manifest_if_present, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
-use checkpoint_restore::announce::{
+use checkpoint_reconcile::announce::{
     assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
     DeleteThresholds,
 };
-use checkpoint_restore::execute::{
+use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext,
 };
-use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
 

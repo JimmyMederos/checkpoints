@@ -1,0 +1,251 @@
+//! Receipt-first rescue-head closing and interrupted-run reconciliation.
+
+use super::{
+    current_name, head_rel, intent_rescue_heads, CloseCandidate, CloseKind, RescueOutcome,
+    RescuePlan, Skipped, HEADS_FILE, HEAD_REMOVALS_DIR,
+};
+use crate::gc::receipts::{append_row, write_rows, PendingRun, RECEIPT_BUDGET};
+use checkpoint_format::error::refusal;
+use checkpoint_format::heads::head_filename;
+use checkpoint_format::{
+    iso_ms_utc, js_truthy, parse_plain_json, CheckpointError, JsonObject, JsonValue,
+};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+use checkpoint_history::StoreReader;
+
+pub(super) fn decision_row(
+    run: &str,
+    plan: &RescuePlan,
+    rank: usize,
+    row: &CloseCandidate,
+) -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        (
+            "record_type",
+            JsonValue::from("checkpoint-gc-head-decision"),
+        ),
+        ("run", JsonValue::from(run)),
+        ("head", JsonValue::from(row.name.as_str())),
+        ("checkpoint_id", JsonValue::from(row.checkpoint_id.as_str())),
+        ("created_at", JsonValue::from(row.created_at.as_str())),
+        ("verdict", JsonValue::from("close")),
+        (
+            "reason",
+            JsonValue::from(match row.kind {
+                CloseKind::Count => {
+                    "rescue head beyond the retention bound; only its name is removed, its checkpoints stay until no root reaches them"
+                }
+                CloseKind::Age => {
+                    "workspace rescue older than the retention age; only its name is removed, its checkpoints stay until no root reaches them"
+                }
+            }),
+        ),
+        ("kind", JsonValue::from(row.kind.as_str())),
+        ("limit", JsonValue::Int(plan.limit as i64)),
+        ("rank", JsonValue::Int(rank as i64)),
+        ("rescue_heads_counted", JsonValue::Int(plan.bounded as i64)),
+    ]))
+}
+
+fn progress_row(
+    run: &str,
+    name: &str,
+    checkpoint_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    at: f64,
+) -> JsonValue {
+    let mut row = JsonObject::from([
+        ("record_type", JsonValue::from("checkpoint-gc-head-closed")),
+        ("run", JsonValue::from(run)),
+        ("head", JsonValue::from(name)),
+        ("checkpoint_id", JsonValue::from(checkpoint_id)),
+        ("outcome", JsonValue::from(outcome)),
+    ]);
+    if let Some(reason) = reason {
+        row.set("reason", JsonValue::from(reason));
+    }
+    row.set("at", JsonValue::from(iso_ms_utc(at as i64)));
+    JsonValue::Object(row)
+}
+
+/// Close the planned heads: receipts first, then one witnessed removal each.
+pub(crate) fn close(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+    run: &str,
+    plan: &RescuePlan,
+    now: fn() -> f64,
+) -> Result<RescueOutcome, CheckpointError> {
+    let mut outcome = RescueOutcome::default();
+    if plan.close.is_empty() {
+        return Ok(outcome);
+    }
+    authority.revalidate_binding()?;
+    let run_dir = format!("gc/{run}");
+    authority.ensure_dir_all(&run_dir)?;
+    authority.ensure_dir_all(&format!("{run_dir}/{HEAD_REMOVALS_DIR}"))?;
+    let heads_rel = format!("{run_dir}/{HEADS_FILE}");
+    // THE DECISIONS ARE DURABLE BEFORE ANY HEAD IS TOUCHED.
+    let rows: Vec<JsonValue> = plan
+        .close
+        .iter()
+        .enumerate()
+        .map(|(rank, row)| decision_row(run, plan, rank, row))
+        .collect();
+    write_rows(authority, &heads_rel, &rows)?;
+    crate::seam::crash_point("gc:head-decisions-written-none-closed");
+
+    for row in &plan.close {
+        authority.revalidate_binding()?;
+        let verdict = close_one(authority, store, run, row)?;
+        let (label, reason) = match &verdict {
+            Ok(()) => {
+                crate::seam::crash_point("gc:head-removed-progress-unwritten");
+                ("closed", None)
+            }
+            Err(reason) => ("skipped", Some(*reason)),
+        };
+        append_row(
+            authority,
+            &heads_rel,
+            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now()),
+        )?;
+        match verdict {
+            Ok(()) => outcome
+                .closed
+                .push((row.name.clone(), row.checkpoint_id.clone())),
+            Err(reason) => outcome.skipped.push(Skipped {
+                name: row.name.clone(),
+                checkpoint_id: row.checkpoint_id.clone(),
+                reason,
+            }),
+        }
+    }
+    Ok(outcome)
+}
+
+/// Re-check one planned head under the held authority and remove it.
+/// `Ok(Err(reason))` is a recorded skip; `Err` is a refusal that stops the
+/// run (the decisions are already durable, so a rerun resumes).
+///
+/// The bytes inspected are read THROUGH the witness — the very inode the
+/// removal will move — so a head rewritten between the check and the
+/// removal cannot be removed on the strength of its predecessor's content;
+/// `stage_witnessed_removal` additionally refuses if the name no longer
+/// denotes the witnessed file.
+fn close_one(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+    run: &str,
+    row: &CloseCandidate,
+) -> Result<Result<(), &'static str>, CheckpointError> {
+    let rel = head_rel(&row.name)?;
+    let Some(witness) = authority.witness_regular_file(&rel)? else {
+        return Ok(Err("already-absent"));
+    };
+    let bytes = witness.read_bounded(ByteBudget::HEAD.bytes)?;
+    let Some(head) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| parse_plain_json(text).ok())
+        .and_then(JsonValue::into_object)
+    else {
+        return Ok(Err("unreadable"));
+    };
+    if head.get("checkpoint_id").and_then(JsonValue::as_str) != Some(row.checkpoint_id.as_str()) {
+        return Ok(Err("tip-moved"));
+    }
+    if head.get("promoted").is_some_and(js_truthy) {
+        return Ok(Err("promoted"));
+    }
+    if head.get("rescue") != Some(&JsonValue::Bool(true)) {
+        return Ok(Err("not-a-rescue-head"));
+    }
+    if current_name(store)?.as_deref() == Some(row.name.as_str()) {
+        return Ok(Err("current"));
+    }
+    if intent_rescue_heads(authority)?
+        .iter()
+        .any(|head| head == &row.name)
+    {
+        return Ok(Err("in-flight-restore"));
+    }
+    let staged_rel = format!("gc/{run}/{HEAD_REMOVALS_DIR}/{}", head_filename(&row.name)?);
+    let staged = match authority.stage_witnessed_removal(&rel, &staged_rel, &witness) {
+        Ok(Some(staged)) => staged,
+        Ok(None) => return Ok(Err("already-absent")),
+        Err(error) if error.code == "fs/file-identity-changed" => {
+            return Ok(Err("replaced-since-plan"));
+        }
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = authority.revalidate_binding() {
+        authority.restore_staged_removal(&rel, &staged_rel, &staged)?;
+        return Err(error);
+    }
+    authority.finish_staged_removal(&staged)?;
+    Ok(Ok(()))
+}
+
+/// Settle the head receipts of runs that were interrupted: every decision
+/// without a progress row gets one, saying what the filesystem now shows.
+/// A head file that is gone was removed by the interrupted run (the window
+/// between the unlink and its progress row); a head still present was never
+/// reached and is simply re-planned by THIS run from current state.
+pub(crate) fn reconcile_pending(
+    authority: &PlatformRootedDir,
+    pending: &[PendingRun],
+    now: f64,
+) -> Result<(), CheckpointError> {
+    for run in pending {
+        let rel = format!("gc/{}/{HEADS_FILE}", run.run);
+        let Some(bytes) = authority.read_file_bounded(&rel, RECEIPT_BUDGET)? else {
+            continue;
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            refusal(
+                "json/invalid-utf8",
+                "input is not valid UTF-8",
+                JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+            )
+        })?;
+        let mut decided: Vec<(String, String)> = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
+        for raw in text.lines().filter(|line| !line.trim().is_empty()) {
+            let parsed = parse_plain_json(raw)?;
+            let Some(object) = parsed.as_object() else {
+                continue;
+            };
+            let head = object.get("head").and_then(JsonValue::as_str);
+            match (object.get("record_type").and_then(JsonValue::as_str), head) {
+                (Some("checkpoint-gc-head-decision"), Some(head)) => decided.push((
+                    head.to_string(),
+                    object
+                        .get("checkpoint_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )),
+                (Some("checkpoint-gc-head-closed"), Some(head)) => settled.push(head.to_string()),
+                _ => {}
+            }
+        }
+        for (head, checkpoint_id) in decided {
+            if settled.contains(&head) {
+                continue;
+            }
+            let present = authority.metadata(&head_rel(&head)?)?.is_some();
+            let (outcome, reason) = if present {
+                ("left-in-place", "interrupted-before-removal")
+            } else {
+                ("closed", "removed-by-interrupted-run")
+            };
+            append_row(
+                authority,
+                &rel,
+                progress_row(&run.run, &head, &checkpoint_id, outcome, Some(reason), now),
+            )?;
+        }
+    }
+    Ok(())
+}

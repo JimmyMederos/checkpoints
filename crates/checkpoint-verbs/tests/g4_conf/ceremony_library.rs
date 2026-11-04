@@ -1,5 +1,5 @@
-use checkpoint_restore::announce::CapturedPaths;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+use checkpoint_reconcile::announce::CapturedPaths;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::TempDir;
 use super::support::{args, authority, FakeRescue, THRESHOLDS};

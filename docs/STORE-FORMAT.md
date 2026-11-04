@@ -195,7 +195,7 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
   record Y) is `record/misfiled`, which verify reports DAMAGED. Salvage
   re-files such a record under its verified id. Tests: `history/tests/hostile.rs
   :: a_record_filed_under_another_id_is_refused_not_served`;
-  `integrity/tests/verify.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
+  `integrity/tests/verify/evidence.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
 - R4. Hashes verify over the **parsed** object, not the file bytes: a record
   file with non-canonical whitespace or key order still verifies if its content
   hashes match. Byte-canonicality is a write-side property. **Format-locked
@@ -244,7 +244,7 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
   quarantines; `verify` names an existing quarantine file as evidence. Tests:
   `store/tests/cas_repair.rs :: corrupt_object_is_quarantined_and_republished`,
   `unfileable_quarantine_refuses_and_leaves_the_damaged_bytes`;
-  `integrity/tests/verify.rs :: quarantined_bytes_are_named_not_a_mystery`.
+  `integrity/tests/verify/receipts.rs :: quarantined_bytes_are_named_not_a_mystery`.
 - B4. Descriptors: only `{kind: "whole", hash}` is legal; anything else is
   `cas/bad-descriptor`. Test: `cas/tests/blob_reader.rs ::
   descriptors_of_any_other_shape_are_refused_by_name`.
@@ -274,7 +274,7 @@ not a power of two above 1, `r` or `p` zero, or a memory cost past `maxmem` is
 `env/bad-kdf-params`, never a panic or an unbounded allocation. The defaults
 (`N` 2^15, `r` 8, `p` 1, 32 MiB) are unchanged. Tests:
 `integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
-`cli/src/store.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
+`cli/src/store/keys/tests.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
 
 The master key comes from the operator's key input (`--key-file` bytes or
 `CHECKPOINT_ENV_KEY` bytes) by ONE rule (H125): exactly 32 bytes are the key;
@@ -300,7 +300,7 @@ Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base6
 `a_fallback_never_rescues_tampering_or_malformation`,
 `input_no_variable_could_hold_gets_no_environment_reading`;
 `cli/tests/cli/key_routes.rs`;
-`cli/src/store.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`,
+`cli/src/store/keys/tests.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`,
 `a_fallback_stretch_never_runs_above_the_default_cost`,
 `mixed_keys_open_per_value_and_tampering_still_fails`.
 
@@ -347,7 +347,7 @@ retired ones.
   cannot-tell into a confident "unexplained". That is a **correction**: on a
   store with a torn interior receipt line this engine answers cannot-tell where
   the original might have answered "retired" or "unexplained". A torn **last**
-  receipt line is tolerated as a crash artifact. Tests: `integrity/tests/verify.rs ::
+  receipt line is tolerated as a crash artifact. Tests: `integrity/tests/verify/receipts.rs ::
   a_torn_interior_receipt_line_means_the_receipts_cannot_be_read`,
   `a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated`,
   `unreadable_receipts_are_cannot_tell_not_damage`.
@@ -364,7 +364,7 @@ retired ones.
   `heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one`,
   `a_torn_tail_cut_inside_a_character_is_tolerated_and_healed`,
   `invalid_utf8_in_a_terminated_line_still_refuses`;
-  `integrity/tests/verify.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
+  `integrity/tests/verify/evidence.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
   `salvage/src/journal.rs :: blank_lines_drop_anywhere`, `torn_interior_line_is_damage`;
   `history/tests/hostile.rs :: symlinked_journal_is_refused_not_swallowed_as_torn_tail`.
   Unknown-kind pass-through is **[no test]**.
@@ -389,9 +389,9 @@ retired ones.
   MUST ignore a record's absence of `lineage` (the original engine wrote none; such a
   record blocks but cannot be resolved by `--continue` or `--abort`) and MUST treat a
   malformed `lineage` as an unreadable record. `restore/restore.guard` is an empty
-  file used only as an OS advisory lock; it carries no data. Tests: `cli/tests/cli/file_verbs/resolve.rs`,
+  file used only as an OS advisory lock; it carries no data. Tests: `cli/tests/cli/file_verbs/resolve/`,
   `store/tests/gc/rescue.rs :: the_target_and_every_rescue_of_an_open_restore_survive_collection`,
-  `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue`,
+  `verbs/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed`,
   `store/tests/gc/rescue.rs :: a_head_named_by_an_in_flight_restore_intent_is_never_closed`.
 - V14. **A 1.x store.** A schema 1.x store has loose objects only. This engine
   opens it and keeps writing loose objects to it (never a pack, so an older
@@ -427,7 +427,7 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
 - The closed OS-code list: `EPERM, EACCES, EBUSY, EMFILE, ENFILE, EAGAIN, EIO,
   ETIMEDOUT, EISDIR, UNKNOWN`. **Format-locked.** Tests:
   `format/src/os_code.rs :: cannot_tell_vocabulary_is_covered`;
-  `integrity/tests/verify.rs :: unreadable_object_is_cannot_tell_never_damage`,
+  `integrity/tests/verify/evidence.rs :: unreadable_object_is_cannot_tell_never_damage`,
   `a_directory_at_an_object_address_is_cannot_tell_eisdir`.
 - ENOENT is **absent**: an answer, never cannot-tell. Absent is not unreadable
   and not empty, anywhere. Tests: `cas/tests/blob_reader.rs ::
@@ -439,14 +439,14 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   **correction**: the original engine reported DAMAGED (exit 1) because it
   checked error codes the envelope never throws. A wrong key, by contrast, is
   damage: a key under which neither the documented derivation nor a retired
-  one (§4.4) authenticates. Tests: `integrity/tests/verify.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
+  one (§4.4) authenticates. Tests: `integrity/tests/verify/evidence.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
   `wrong_key_is_damage_not_cannot_tell`; `cli/tests/cli/key_routes.rs ::
   a_wrong_key_is_still_damage_and_warns_nothing`.
 - Any unreadable input flips a reachability or verify walk to `complete: false`
   / cannot-tell with reasons, never to a confident answer. Tests:
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
   `every_silently_shortened_parent_class_blocks_a_compound_walk`;
-  `integrity/tests/verify.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
+  `integrity/tests/verify/evidence.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
 - `prove` classifies an object its rehearsal could not read the way `verify`
   does: an errno from the list above, or our own size budget, is
   `prove/restore-cannot-tell` (exit 3), never "not proved"; a corrupt or
@@ -455,7 +455,7 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   an_object_the_restore_cannot_read_is_cannot_tell_not_refused`;
   `cli/tests/cli.rs :: prove_exits_three_when_an_object_cannot_be_read`.
 - A budget breach on read is cannot-tell-class: a statement about our limit, not
-  about the bytes. Tests: `integrity/tests/verify.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
+  about the bytes. Tests: `integrity/tests/verify/evidence.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
   `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
 - A pack that is present but cannot be loaded makes "not found" cannot-tell,
   never absent. Tests: `cas/tests/packs.rs :: torn_pack_is_cannot_tell_never_absent`;
@@ -469,7 +469,7 @@ Any PRESENT member that fails a checkable invariant:
   that no receipt explains is DAMAGED; one that a GC receipt explains is
   `retired`, a separate verdict excluded from the worst-of rollup. A live record
   that reaches an object is damaged whatever the receipts say. Tests:
-  `integrity/tests/verify.rs :: sweep_receipts_make_a_missing_object_retired_not_damage`,
+  `integrity/tests/verify/receipts.rs :: sweep_receipts_make_a_missing_object_retired_not_damage`,
   `a_plan_without_a_swept_row_is_not_retirement`, `a_live_record_outranks_the_receipts`,
   `a_missing_record_a_live_head_reaches_is_damaged_naming_its_referrer`,
   `a_missing_lane_manifest_a_live_head_reaches_is_damaged_naming_its_referrer`,

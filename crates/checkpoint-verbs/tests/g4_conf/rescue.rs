@@ -1,6 +1,6 @@
 use checkpoint_format::{ContentHash, JsonValue};
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{
     capture_files, epoch_ms, head_checkpoint_id, name_head, open_store, read_head, rescue_heads,

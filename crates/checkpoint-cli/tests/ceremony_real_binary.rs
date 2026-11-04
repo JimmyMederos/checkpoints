@@ -400,7 +400,7 @@ fn rescued_bytes_are_independently_recoverable() {
         true, // confirm_unusual
         true, // accept_different_root: the fresh dir is not the captured root
         false,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_or_else(|e| panic!("rescue head refused to load back: {}", e.message));
 

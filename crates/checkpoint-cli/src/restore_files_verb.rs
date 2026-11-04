@@ -7,10 +7,10 @@ use std::path::Path;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_restore::announce::{
+use checkpoint_reconcile::announce::{
     render_announcement, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS,
 };
-use checkpoint_restore::consequence_json::{announcement_json, assessment_json};
+use checkpoint_reconcile::consequence_json::{announcement_json, assessment_json};
 use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
@@ -219,7 +219,7 @@ pub(crate) fn present(
 /// executed numbers when this was a real run — never a fabricated one.
 fn consequence_payload(
     outcome: &RestoreFilesOutcome,
-    executed: Option<&checkpoint_restore::execute::ExecuteOutcome>,
+    executed: Option<&checkpoint_reconcile::execute::ExecuteOutcome>,
     target_root: &Path,
     dry_run: bool,
     resolution: Option<&str>,

@@ -1,0 +1,152 @@
+//! Hostile and doctrine-regression tests for `verify`, over writable
+//! tempdir LOOKALIKES of the conformance fixtures (the corpus itself is
+//! never written — always copied first).
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::JsonValue;
+
+pub(super) fn corpus_fixtures() -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("checkpoint-conformance")
+        .join("fixtures");
+    assert!(
+        dir.is_dir(),
+        "checkpoint-conformance fixtures dir not found next to the workspace: {}",
+        dir.display()
+    );
+    dir
+}
+
+pub(super) fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for entry in std::fs::read_dir(from).expect("readdir") {
+        let entry = entry.expect("entry");
+        let dest = to.join(entry.file_name());
+        if entry.file_type().expect("file_type").is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), &dest).expect("copy");
+        }
+    }
+}
+
+pub(super) fn fixture_copy(fixture: &str, tag: &str) -> PathBuf {
+    let fixtures = corpus_fixtures();
+    let dir = std::env::temp_dir().join(format!(
+        "checkpoint-integrity-test-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dest = dir.join("store");
+    copy_dir(&fixtures.join(fixture), &dest);
+    dest
+}
+
+/// Leave no live root: no head, no current head, no journal. Records stay,
+/// but nothing the collector would keep reaches them, so an object only they
+/// name is genuinely retirable. (A receipt alone never retires an object that
+/// a head still reaches; `a_live_record_outranks_the_receipts` pins that.)
+pub(super) fn drop_every_live_root(store_root: &Path) {
+    for entry in std::fs::read_dir(store_root.join("heads")).expect("heads") {
+        std::fs::remove_file(entry.expect("head").path()).expect("remove head");
+    }
+    let _ = std::fs::remove_file(store_root.join("current-head.json"));
+    let _ = std::fs::remove_file(store_root.join("journal.jsonl"));
+}
+
+pub(super) fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    value.as_object().and_then(|object| object.get(key))
+}
+
+pub(super) fn state_of(verdict: &JsonValue) -> &str {
+    field(verdict, "state")
+        .and_then(JsonValue::as_str)
+        .expect("state")
+}
+
+pub(super) fn findings(verdict: &JsonValue) -> &[JsonValue] {
+    field(verdict, "findings")
+        .and_then(JsonValue::as_array)
+        .expect("findings")
+}
+
+/// The first CONTENT blob in the store (name = hash), for damage tests.
+/// Never the lane manifest: readdir order is the filesystem's choice, and a
+/// pick that lands on the manifest breaks the manifest-decode leg instead,
+/// masking the row under test (observed: the same fixture copies in a
+/// different readdir order on /tmp and this test picked the manifest).
+pub(super) fn first_blob(store_root: &Path) -> (String, PathBuf) {
+    let (_manifest_hash, manifest_path) = manifest_blob(store_root);
+    let objects = store_root.join("objects");
+    for shard in std::fs::read_dir(&objects).expect("objects") {
+        let shard = shard.expect("shard").file_name();
+        if shard.to_string_lossy().len() != 2 {
+            continue;
+        }
+        let shard_dir = objects.join(&shard);
+        for entry in std::fs::read_dir(&shard_dir).expect("shard dir") {
+            let name = entry.expect("blob").file_name();
+            if name.to_string_lossy().len() != 64 {
+                continue;
+            }
+            let path = shard_dir.join(&name);
+            if path != manifest_path {
+                return (name.to_string_lossy().into_owned(), path);
+            }
+        }
+    }
+    panic!("a content blob")
+}
+
+pub(super) fn manifest_blob(store_root: &Path) -> (String, PathBuf) {
+    let head_text =
+        std::fs::read_to_string(store_root.join("heads").join("main.json")).expect("head");
+    let head = checkpoint_format::parse_json(&head_text).expect("head parses");
+    let id = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("checkpoint_id");
+    let record_text = std::fs::read_to_string(
+        store_root
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json")),
+    )
+    .expect("record");
+    let record = checkpoint_format::parse_json(&record_text).expect("record parses");
+    let hash = field(&record, "lanes")
+        .and_then(|lanes| field(lanes, "files"))
+        .and_then(|files| field(files, "manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .expect("files lane manifest_hash")
+        .to_string();
+    let path = store_root.join("objects").join(&hash[..2]).join(&hash);
+    (hash, path)
+}
+
+/// The tip's record id and its parent's, from the fixture's own files.
+pub(super) fn tip_and_parent(store_root: &Path) -> (String, String) {
+    let head = std::fs::read_to_string(store_root.join("heads").join("main.json")).expect("head");
+    let head = checkpoint_format::parse_json(&head).expect("head json");
+    let tip = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("tip")
+        .to_string();
+    let record = std::fs::read_to_string(
+        store_root
+            .join("records")
+            .join(&tip[..2])
+            .join(format!("{tip}.json")),
+    )
+    .expect("tip record");
+    let record = checkpoint_format::parse_json(&record).expect("record json");
+    let parent = field(&record, "parents")
+        .and_then(JsonValue::as_array)
+        .and_then(|parents| parents.first())
+        .and_then(JsonValue::as_str)
+        .expect("the fixture's tip has a parent")
+        .to_string();
+    (tip, parent)
+}

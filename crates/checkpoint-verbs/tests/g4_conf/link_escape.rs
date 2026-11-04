@@ -1,6 +1,6 @@
 #[cfg(unix)]
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{write_file, TempDir};
 use super::support::{args, authority, FakeRescue, THRESHOLDS};
@@ -87,7 +87,7 @@ fn link_escape_refuses_at_effect_time() {
 #[cfg(unix)]
 #[test]
 fn link_escape_delete_side_refuses_at_effect_time() {
-    use checkpoint_restore::resolve::resolve_for_unlink;
+    use checkpoint_reconcile::resolve::resolve_for_unlink;
 
     let p = TempDir::new("linkescape-del");
     let outside = TempDir::new("linkescape-del-outside");
@@ -140,7 +140,7 @@ fn link_escape_delete_side_refuses_at_effect_time() {
     );
     // And directly: the resolution never classifies as deletable.
     match resolve_for_unlink(&auth, "sub/doomed.txt", None, &[]) {
-        checkpoint_restore::resolve::UnlinkResolution::CannotTell { error } => {
+        checkpoint_reconcile::resolve::UnlinkResolution::CannotTell { error } => {
             assert_eq!(error.code, "fs/type-mismatch");
         }
         other => panic!("expected CannotTell, got {other:?}"),
@@ -328,7 +328,7 @@ fn containment_battery_dotdot_absent_prefix() {
 // ---------------------------------------------------------------------------
 // CRASH RESUMABILITY — documentation-by-reference. Crash
 // resumability of the materializer is proven by KILLING real processes at
-// every declared phase seam: crates/checkpoint-restore/tests/
+// every declared phase seam: crates/checkpoint-verbs/tests/
 // crash_seams_restore.rs (seven seams, RUNTIME-REGISTERED coverage law).
 // Here we pin only that the seam register this crate's executor fires is
 // populated — cheap, honest, and impossible to satisfy vacuously while the
@@ -339,7 +339,7 @@ fn crash_resumable_evidence_lives_in_the_kill_suite() {
     assert!(
         checkpoint_store::seam::RESTORE_CRASH_POINTS.len() >= 7,
         "restore phase seams must be registered; see \
-         crates/checkpoint-restore/tests/crash_seams_restore.rs for the \
+         crates/checkpoint-verbs/tests/crash_seams_restore.rs for the \
          kill-suite proofs"
     );
 }

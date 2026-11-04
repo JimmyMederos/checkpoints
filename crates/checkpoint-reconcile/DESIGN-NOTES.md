@@ -145,14 +145,14 @@ unreachable from a store the engine itself wrote).
 - **The materialiser never deletes.** A `Delete` effect against an absent
   scratch entry answers `AlreadyAbsent`; against a present one it refuses
   `reconcile/scratch-delete-unsupported`. Live-restore deletion has its own
-  ceremony in `checkpoint-restore`.
+  ceremony in this crate's `execute` module.
 - `EntryOutcome::Unsupported` is retained for future effect kinds and platforms
   where an effect genuinely cannot run; no current effect produces it.
 
 ## 3. Out of scope for this crate
 
-- Restore intent, rescue and live-tree authority (`checkpoint-restore`,
-  `checkpoint-verbs`).
+- Store-backed rescue composition (`checkpoint-verbs`); restore intent and
+  live-tree authority live in this crate alongside the sealed engine.
 - The `prove` target-inside-store check: a caller-side absolute-path check that
   the pure planner never sees.
 - Historical entries whose `size` differs from the object's length (hash

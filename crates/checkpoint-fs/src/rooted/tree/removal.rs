@@ -1,0 +1,550 @@
+use std::ffi::OsStr;
+use std::io::{self};
+
+use checkpoint_format::CheckpointError;
+
+use crate::backend::{DirHandle, EntryKind};
+use crate::error::{io as io_err, type_mismatch};
+use crate::path::validate_rel_path;
+
+use super::super::displace::{displace, Displaced};
+use super::super::{
+    hold_existing, is_absent, nofollow_refused, ExistingGuard, Held, RemovalWitness, RootedDir,
+    StagedRemoval,
+};
+
+impl<D: DirHandle> RootedDir<D> {
+    /// Atomically claim a previously absent file through this authority.
+    pub fn create_file_exclusive_durable(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+    ) -> Result<Option<RemovalWitness>, CheckpointError> {
+        use std::io::Write;
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open exclusive-file parent",
+                rel,
+            ));
+        };
+        let mut file = match dir.create_staging(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) => return Err(io_err(error, "claim exclusive file", rel)),
+        };
+        file.write_all(bytes)
+            .map_err(|error| io_err(error, "write exclusive file", rel))?;
+        file.sync_all()
+            .map_err(|error| io_err(error, "sync exclusive file", rel))?;
+        dir.sync_dir()
+            .map_err(|error| io_err(error, "sync exclusive-file parent", rel))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| io_err(error, "inspect exclusive file", rel))?;
+        let modified = metadata
+            .modified()
+            .map_err(|error| io_err(error, "read exclusive-file time", rel))?;
+        let modified_ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64() * 1000.0)
+            .unwrap_or_else(|error| -(error.duration().as_secs_f64() * 1000.0));
+        let identity = crate::backend::publication_identity(&file)
+            .map_err(|error| io_err(error, "witness exclusive file", rel))?;
+        Ok(Some(RemovalWitness {
+            file,
+            identity,
+            len: metadata.len(),
+            modified_ms,
+        }))
+    }
+    /// Retain a no-follow regular-file handle as deletion authority.
+    pub fn witness_regular_file(
+        &self,
+        rel: &str,
+    ) -> Result<Option<RemovalWitness>, CheckpointError> {
+        let Some(file) = self.open_regular_file(rel)? else {
+            return Ok(None);
+        };
+        let metadata = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+        let modified = metadata
+            .modified()
+            .map_err(|e| io_err(e, "read modification time", rel))?;
+        let modified_ms = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs_f64() * 1000.0,
+            Err(_) => {
+                -std::time::UNIX_EPOCH
+                    .duration_since(modified)
+                    .expect("pre-epoch ordering")
+                    .as_secs_f64()
+                    * 1000.0
+            }
+        };
+        let identity = crate::backend::publication_identity(&file)
+            .map_err(|e| io_err(e, "witness file identity", rel))?;
+        Ok(Some(RemovalWitness {
+            len: metadata.len(),
+            modified_ms,
+            identity,
+            file,
+        }))
+    }
+
+    /// Re-acquire deletion authority for a file an inventory observed
+    /// earlier ([`RemovalWitness::observation`]): open it no-follow now and
+    /// require the very same identity, length and modification time. `None`
+    /// when the name has vanished; a typed `fs/file-identity-changed`
+    /// refusal when it names anything else. Only the returned witness holds
+    /// a descriptor, and only until it is dropped.
+    pub fn witness_observed(
+        &self,
+        rel: &str,
+        observed: &super::super::FileObservation,
+    ) -> Result<Option<RemovalWitness>, CheckpointError> {
+        let Some(witness) = self.witness_regular_file(rel)? else {
+            return Ok(None);
+        };
+        if witness.observation() != *observed {
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!(
+                    "refusing to remove {rel:?}: the final name no longer denotes the                      file that was inventoried"
+                ),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        Ok(Some(witness))
+    }
+
+    /// Atomically move the witnessed canonical file to a caller-declared
+    /// durable transition name and verify the moved handle before returning.
+    /// A crash after this step is recoverable with
+    /// [`Self::restore_staged_removal`]; no pathname unlink has occurred.
+    pub fn stage_witnessed_removal(
+        &self,
+        rel: &str,
+        staged_rel: &str,
+        witness: &RemovalWitness,
+    ) -> Result<Option<StagedRemoval>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let staged_components = validate_rel_path(staged_rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
+        };
+        let Some((staged_dir, staged_last)) = self.walk_parent(&staged_components, staged_rel)?
+        else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open staged-removal parent",
+                staged_rel,
+            ));
+        };
+        match staged_dir.symlink_metadata(OsStr::new(staged_last)) {
+            Err(error) if is_absent(&error) => {}
+            Ok(_) => {
+                return Err(checkpoint_format::error::refusal(
+                    "fs/removal-transition-exists",
+                    format!("refusing to overwrite staged removal {staged_rel:?}"),
+                    checkpoint_format::JsonObject::from([(
+                        "path",
+                        checkpoint_format::JsonValue::from(staged_rel),
+                    )]),
+                ));
+            }
+            Err(error) => return Err(io_err(error, "inspect staged removal", staged_rel)),
+        }
+        let current = match dir.open_file(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) if nofollow_refused(&e) => {
+                return Err(type_mismatch(rel, "witnessed regular file", "symlink"));
+            }
+            Err(e) => return Err(io_err(e, "open for witnessed removal", rel)),
+        };
+        let current_identity = crate::backend::publication_identity(&current)
+            .map_err(|e| io_err(e, "re-witness file identity", rel))?;
+        if current_identity != witness.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!(
+                    "refusing to remove {rel:?}: the final name no longer denotes the witnessed file"
+                ),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        let _keep_witness_alive = &witness.file;
+        checkpoint_format::seam::pause_point("fs:removal-identity-checked-before-rename");
+        dir.rename_noreplace(OsStr::new(last), &staged_dir, OsStr::new(staged_last))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    checkpoint_format::error::refusal(
+                        "fs/removal-transition-exists",
+                        format!("refusing to overwrite staged removal {staged_rel:?}"),
+                        checkpoint_format::JsonObject::from([(
+                            "path",
+                            checkpoint_format::JsonValue::from(staged_rel),
+                        )]),
+                    )
+                } else {
+                    io_err(e, "stage witnessed removal", rel)
+                }
+            })?;
+        checkpoint_format::seam::pause_point("fs:removal-renamed-before-verify");
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync removal source parent", rel))?;
+        staged_dir
+            .sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal parent", staged_rel))?;
+        let moved = staged_dir
+            .open_file_write(OsStr::new(staged_last))
+            .map_err(|e| io_err(e, "verify staged removal", staged_rel))?;
+        let moved_identity = crate::backend::publication_identity(&moved)
+            .map_err(|e| io_err(e, "re-witness staged removal", staged_rel))?;
+        if moved_identity != witness.identity {
+            match dir.symlink_metadata(OsStr::new(last)) {
+                Ok(_) => {
+                    return Err(checkpoint_format::error::refusal(
+                    "fs/removal-recovery-conflict",
+                    format!(
+                        "the canonical name {rel:?} was recreated while a mismatched removal transition remained"
+                    ),
+                    checkpoint_format::JsonObject::from([
+                        ("path", checkpoint_format::JsonValue::from(rel)),
+                        ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                    ]),
+                ));
+                }
+                Err(error) if is_absent(&error) => {}
+                Err(error) => return Err(io_err(error, "inspect removal rollback", rel)),
+            }
+            staged_dir
+                .rename_noreplace(OsStr::new(staged_last), &dir, OsStr::new(last))
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        checkpoint_format::error::refusal(
+                            "fs/removal-recovery-conflict",
+                            format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                            checkpoint_format::JsonObject::from([
+                                ("path", checkpoint_format::JsonValue::from(rel)),
+                                ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                            ]),
+                        )
+                    } else {
+                        io_err(e, "roll back mismatched removal transition", rel)
+                    }
+                })?;
+            dir.sync_dir()
+                .map_err(|e| io_err(e, "sync removal rollback", rel))?;
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!("refusing to remove {rel:?}: the renamed entry was not the witnessed file"),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        Ok(Some(StagedRemoval {
+            file: moved,
+            identity: moved_identity,
+        }))
+    }
+
+    /// Finish a previously verified transition. The staged name lives under
+    /// the GC run rather than in the canonical object namespace.
+    pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
+        staged
+            .file
+            .set_len(0)
+            .map_err(|e| io_err(e, "truncate verified removal transition", "gc/removals"))?;
+        staged
+            .file
+            .sync_all()
+            .map_err(|e| io_err(e, "sync verified removal transition", "gc/removals"))?;
+        Ok(())
+    }
+
+    /// Restore a crash-stranded transition to its canonical name before a
+    /// fresh mark. If both names exist, refuse rather than overwrite either.
+    pub fn restore_staged_removal(
+        &self,
+        rel: &str,
+        staged_rel: &str,
+        staged: &StagedRemoval,
+    ) -> Result<bool, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let staged_components = validate_rel_path(staged_rel)?;
+        let Some((staged_dir, staged_last)) = self.walk_parent(&staged_components, staged_rel)?
+        else {
+            return Ok(false);
+        };
+        match staged_dir.symlink_metadata(OsStr::new(staged_last)) {
+            Err(error) if is_absent(&error) => return Ok(false),
+            Ok(metadata) if metadata.kind != EntryKind::File => {
+                return Err(type_mismatch(
+                    staged_rel,
+                    "staged regular file",
+                    metadata.kind.describe(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(io_err(error, "inspect staged removal", staged_rel)),
+        }
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open removal recovery parent",
+                rel,
+            ));
+        };
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Ok(_) => {
+                return Err(checkpoint_format::error::refusal(
+                    "fs/removal-recovery-conflict",
+                    format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                    checkpoint_format::JsonObject::from([
+                        ("path", checkpoint_format::JsonValue::from(rel)),
+                        ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                    ]),
+                ))
+            }
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(io_err(error, "inspect removal recovery target", rel)),
+        }
+        staged_dir
+            .rename_noreplace(OsStr::new(staged_last), &dir, OsStr::new(last))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    checkpoint_format::error::refusal(
+                        "fs/removal-recovery-conflict",
+                        format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                        checkpoint_format::JsonObject::from([
+                            ("path", checkpoint_format::JsonValue::from(rel)),
+                            ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                        ]),
+                    )
+                } else {
+                    io_err(e, "restore staged removal", rel)
+                }
+            })?;
+        let restored = dir
+            .open_file(OsStr::new(last))
+            .map_err(|error| io_err(error, "verify restored removal transition", rel))?;
+        let identity = crate::backend::publication_identity(&restored)
+            .map_err(|error| io_err(error, "witness restored removal transition", rel))?;
+        if identity != staged.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!("refusing restored transition {rel:?}: the moved entry changed identity"),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        staged_dir
+            .sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal recovery source", staged_rel))?;
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal recovery target", rel))?;
+        Ok(true)
+    }
+
+    /// THE UNLINK EFFECT (the materializer's `Effect::Unlink`): remove the entry at `rel` AS THE THING
+    /// IT IS. A link is unlinked as a link — the name goes, the target
+    /// stays; a special is removed as a special. A DIRECTORY is a typed
+    /// refusal: this executor never removes trees recursively. The parent
+    /// chain is walked no-follow through authority, so an ancestor swapped
+    /// for a link refuses instead of unlinking somewhere else.
+    pub fn remove_entry(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "unlink parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind == EntryKind::Dir {
+                    return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
+                }
+                dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+            }
+            Err(e) if is_absent(&e) => Ok(()), // gone since verdict (R3)
+            Err(e) => Err(io_err(e, "inspect", rel)),
+        }
+    }
+
+    /// [`Self::remove_entry`] that the kernel refuses to carry across a mount:
+    /// every directory of the parent chain is opened with
+    /// `RESOLVE_NO_XDEV`, so a path that now runs through a mount point (a
+    /// bind mount of the same filesystem included) fails
+    /// `fs/mount-boundary` and nothing behind it is unlinked. A platform that
+    /// cannot refuse fails `fs/mount-guard-unavailable`.
+    pub fn remove_entry_no_xdev(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent_no_xdev(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "unlink parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind == EntryKind::Dir {
+                    return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
+                }
+                dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+            }
+            Err(e) if is_absent(&e) => Ok(()),
+            Err(e) => Err(io_err(e, "inspect", rel)),
+        }
+    }
+
+    /// [`Self::remove_entry_no_xdev`] that first shows `guard` what is at the
+    /// name, and removes it only if the guard accepts.
+    ///
+    /// THE ENTRY IS MOVED ASIDE FIRST (`displace.rs`): renamed, without
+    /// replacing anything, to a private name in its own directory, and looked
+    /// at THERE, through an open handle (a regular file as that handle, a link
+    /// with its target). The look is therefore made on an entry nobody can
+    /// reach by name, and what is removed is exactly what was looked at; a
+    /// program that edits the name in the meantime creates a new file at the
+    /// vacant name, which is never touched. A guard that refuses (or any
+    /// failure) renames the entry back; if its name has been taken, it is kept
+    /// under a `ckpt-recovered-` name that the error names. Windows opens the
+    /// handle so that writers are refused for as long as it is held.
+    ///
+    /// A filesystem that cannot rename without replacing keeps the older
+    /// protocol: the entry is opened, shown to the guard, checked to still be
+    /// the same file, and unlinked (on Windows by the handle itself); what is
+    /// left is the time between that check and `unlinkat`.
+    ///
+    /// A directory is a typed refusal, as in [`Self::remove_entry`]; an absent
+    /// name is shown to the guard as such.
+    pub fn remove_entry_no_xdev_guarded(
+        &self,
+        rel: &str,
+        guard: ExistingGuard<'_>,
+    ) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent_no_xdev(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "unlink parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) if meta.kind == EntryKind::Dir => {
+                return Err(type_mismatch(rel, "file or symlink to unlink", "directory"))
+            }
+            Ok(_) => {}
+            Err(e) if is_absent(&e) => return guard(super::super::Existing::Absent),
+            Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        match displace(&dir, name, rel, guard)? {
+            Displaced::Nothing | Displaced::Removed => Ok(()),
+            Displaced::Aside(aside) => aside.discard(),
+            Displaced::Unsupported => remove_in_place_checked(&dir, name, rel, guard),
+        }
+    }
+
+    /// [`Self::remove_empty_dir`] with the same refusal to cross a mount.
+    pub fn remove_empty_dir_no_xdev(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent_no_xdev(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "rmdir parent",
+                rel,
+            )
+        })?;
+        dir.remove_dir(OsStr::new(last))
+            .map_err(|e| io_err(e, "rmdir", rel))
+    }
+
+    /// THE RMDIR EFFECT (the husk pass): remove an EMPTY
+    /// directory at `rel`. `remove_dir` cannot remove a non-empty tree —
+    /// that kernel refusal IS the guard, so any unexpected survivor leaves
+    /// the directory standing and surfaces here as its typed error.
+    pub fn remove_empty_dir(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "rmdir parent",
+                rel,
+            )
+        })?;
+        dir.remove_dir(OsStr::new(last))
+            .map_err(|e| io_err(e, "rmdir", rel))
+    }
+}
+
+/// The protocol for a filesystem that cannot move a name aside: look at the
+/// entry through an open handle, and remove it only if the guard accepts. On
+/// Windows the removal is of that very handle. Elsewhere there is no unlink by
+/// descriptor, so the name is checked to still denote the same file
+/// immediately before the unlink.
+fn remove_in_place_checked<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    rel: &str,
+    guard: ExistingGuard<'_>,
+) -> Result<(), CheckpointError> {
+    let held = hold_existing(dir, name, true, rel)?;
+    if matches!(held, Held::Directory) {
+        return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
+    }
+    guard(held.as_existing())?;
+    match held {
+        Held::Absent | Held::Directory => Ok(()),
+        Held::Link(_, Some(handle)) | Held::Other(Some(handle)) => dir
+            .remove_opened_file(name, &handle)
+            .map_err(|e| io_err(e, "unlink", rel)),
+        Held::Link(_, None) | Held::Other(None) => {
+            dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+        }
+        Held::File(file) => {
+            #[cfg(not(windows))]
+            {
+                let same = match dir.open_file(name) {
+                    Ok(now) => {
+                        crate::backend::publication_identity(&now).ok()
+                            == crate::backend::publication_identity(&file).ok()
+                    }
+                    Err(e) if is_absent(&e) => return Ok(()),
+                    Err(_) => false,
+                };
+                if !same {
+                    return Err(checkpoint_format::error::refusal(
+                        "fs/file-identity-changed",
+                        format!(
+                            "refusing to remove {rel:?}: the name no longer denotes the file that was checked"
+                        ),
+                        checkpoint_format::JsonObject::from([(
+                            "path",
+                            checkpoint_format::JsonValue::from(rel),
+                        )]),
+                    ));
+                }
+            }
+            dir.remove_opened_file(name, &file)
+                .map_err(|e| io_err(e, "unlink", rel))
+        }
+    }
+}
