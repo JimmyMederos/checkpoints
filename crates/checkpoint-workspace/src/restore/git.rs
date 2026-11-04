@@ -218,14 +218,26 @@ fn clone_commands(target: &Path, record: &GitRecord) -> Vec<String> {
 
 /// The worktrees the repository at `common` lists: `(path, branch ref)`.
 fn worktrees(common: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+    Ok(worktree_rows(common)?
+        .into_iter()
+        .map(|(path, branch, _)| (path, branch))
+        .collect())
+}
+
+/// `(path, branch ref, locked)` of every worktree the repository lists.
+fn worktree_rows(common: &Path) -> Result<Vec<(String, Option<String>, bool)>, String> {
     let out = run(common, &["worktree", "list", "--porcelain"]).map_err(|e| e.reason())?;
-    let mut rows: Vec<(String, Option<String>)> = Vec::new();
+    let mut rows: Vec<(String, Option<String>, bool)> = Vec::new();
     for line in text(out).lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            rows.push((path.to_string(), None));
+            rows.push((path.to_string(), None, false));
         } else if let Some(branch) = line.strip_prefix("branch ") {
             if let Some(last) = rows.last_mut() {
                 last.1 = Some(branch.to_string());
+            }
+        } else if line == "locked" || line.starts_with("locked ") {
+            if let Some(last) = rows.last_mut() {
+                last.2 = true;
             }
         }
     }
@@ -338,12 +350,28 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
     };
     let target_text = target.to_string_lossy();
     if let Some((path, _)) = rows.iter().find(|(path, _)| path.as_str() == target_text) {
+        let locked = worktree_rows(&common)
+            .ok()
+            .is_some_and(|rows| rows.iter().any(|(p, _, l)| p == path && *l));
         return files_only(
             format!(
-                "{} still has a worktree registered at {path} (left by the reclaim); \
-                 `git -C {} worktree prune` drops it if nothing is there",
+                "{} still has a worktree registered at {path} (left by the reclaim, or by an \
+                 abandoned recycle); {}",
                 common.display(),
-                q(&common.to_string_lossy())
+                if locked {
+                    format!(
+                        "it is LOCKED, so git keeps it whatever is there: once nothing you want \
+                         is at {path}, `git -C {c} worktree unlock {p} && git -C {c} worktree \
+                         prune` drops it",
+                        c = q(&common.to_string_lossy()),
+                        p = q(path)
+                    )
+                } else {
+                    format!(
+                        "`git -C {} worktree prune` drops it if nothing is there",
+                        q(&common.to_string_lossy())
+                    )
+                }
             ),
             commands(),
         );

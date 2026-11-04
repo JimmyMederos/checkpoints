@@ -140,7 +140,11 @@ fn abandon_after_placement_keeps_every_file() {
         "{}",
         out.stdout
     );
-    assert!(out.stdout.contains("Remove it yourself"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("removing it cannot be undone"),
+        "{}",
+        out.stdout
+    );
     assert!(w.records().is_empty(), "unregistered");
     assert_eq!(
         std::fs::read_to_string(ws.join("NOTES.md")).unwrap(),
@@ -496,4 +500,42 @@ fn a_branch_left_by_an_interrupted_worktree_add_is_named() {
     assert!(w
         .git(&w.proj(), &["branch", "--list", "agent"])
         .contains("agent"));
+}
+
+/// R4 (ws new): git refuses the branch because someone made `agent`
+/// meanwhile, with a commit of their own that no other ref holds. The
+/// refusal says the branch "exists (an interrupted `git worktree add` may
+/// have made it)" and that `git branch -D agent` removes it "if it is not
+/// wanted": `-D` deletes an unmerged branch, so following it leaves that
+/// commit on no ref.
+#[test]
+fn review_r4_ws_new_advises_branch_d_of_someone_elses_branch() {
+    let w = World::new("rv4-branch-d");
+    kill(&w, "ws-new:placed-git-unattached", &[]);
+    let proj = w.proj();
+    w.git(&proj, &["checkout", "-q", "-b", "agent"]);
+    write(&proj, "theirs.txt", "someone else's work\n");
+    w.git(&proj, &["add", "theirs.txt"]);
+    w.git(&proj, &["commit", "-q", "-m", "their work"]);
+    let theirs = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
+    w.git(&proj, &["checkout", "-q", "main"]);
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("continue: exit {}: {said}", out.code);
+    let Some(at) = said.find("branch -D") else {
+        return;
+    };
+    // Follow it as printed.
+    let common = proj.join(".git");
+    let line = &said[at..];
+    eprintln!("advice: {}", &line[..line.find('`').unwrap_or(line.len())]);
+    w.git(&common, &["branch", "-D", "agent"]);
+    let holders = w.git(
+        &proj,
+        &["for-each-ref", "--contains", &theirs, "--format=%(refname)"],
+    );
+    assert!(
+        !holders.trim().is_empty(),
+        "following the printed `branch -D` left their commit {theirs} on no ref"
+    );
 }

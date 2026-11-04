@@ -1055,9 +1055,18 @@ path, or a slot folder of `<project>.ws`).
   checked (bits, bytes, link target) right before it is placed and written
   again from the store when it is missing, torn or wrong. Each file's
   bytes are made durable (`fdatasync`, never a filesystem-wide sync) before
-  its name is in the tree; `--no-sync` skips that, and a resume then moves a
-  file it placed that a power loss tore into the staging directory and writes
-  it again. The new branch and HEAD are written durably too. A carried root that is a
+  its name is in the tree; `--no-sync` skips that. A placed file whose bytes
+  or bits are not the commit's stops the run in either mode
+  (`ws/recycle-changed-after-proof`), kept where it is and named; after a
+  `--no-sync` run the message adds that a file a power loss tore can be
+  deleted and `--continue` writes it again. A resume keeps the durability the
+  recycle was started with, whatever its own flags (a note says so). A path
+  not yet placed that someone wrote meanwhile is never moved or overwritten
+  (the rename is no-replace: `ws/recycle-path-taken`). A staging directory
+  left behind is named with `rm -rf` only when every file in it was checked
+  to be the commit's file at its path (so the store holds it); otherwise the
+  note says to look first. The new branch and HEAD are written durably too
+  (the ref's directories are synced after it). A carried root that is a
   link or a file, not a directory, is not recycled
   (`ws/recycle-root-not-directory`); every check that could refuse later is
   made before the first removal. A commit the repository no
@@ -1079,7 +1088,9 @@ path, or a slot folder of `<project>.ws`).
   changed since the proof is first saved as one more rescue checkpoint (`ws
   restore` combines them), then the removals go on; once files are being
   placed only the renames, git and the records are left. `--abandon` before
-  anything was removed puts the old workspace back exactly (`ready`, still
+  anything was removed (every rescued path still in the tree with its bytes;
+  files added since are just extra and are named in the note) puts the old
+  workspace back exactly (`ready`, still
   released; the staging is removed); after, nothing more is removed or put
   back: the old record becomes `recycled` with its rescue, the new record is
   dropped, ckpt's marker is removed, and the tree is left standing (git still
@@ -1093,7 +1104,11 @@ path, or a slot folder of `<project>.ws`).
   could refuse later (git's state, the new branch, a stale `index.lock`,
   `HEAD.lock` or branch lock: `ws/recycle-git-locked`, the carried roots) and
   the holder scan run right before the clearing is recorded, and git's state
-  is asked again before it is switched. Changes staged, a
+  is asked again before it is switched; a resume past the clearing runs the
+  holder scan again before it touches the tree, and a refusal there changes
+  nothing. A refusal in a resumed clearing says `--continue` (the records
+  stay), and a branch conflict there says `--abandon` and recycle again with
+  another `--branch` (a resume keeps its branch). Changes staged, a
   commit made on a detached HEAD, or an operation started after the recycle
   looked stop it (`ws/recycle-staged`,
   `ws/detached-commits`, `ws/vcs-in-progress`), and so does a HEAD that moved
@@ -1109,7 +1124,9 @@ path, or a slot folder of `<project>.ws`).
   holds (with the `git branch` that keeps them), which git-ignored files
   that are not build output it holds (`git worktree remove` deletes every
   git-ignored file without asking), and how to drop the rest without losing
-  work (never `--force`, never `branch -D`); a
+  work (never `--force`, never `branch -D`); if the tree is deleted by hand
+  instead, `git worktree unlock` it too, or git keeps the registration (`ws
+  restore` and the default slot both see it: the slot is skipped); a
   branch the recycle made that has moved since holds work and is left
   (`ws/recycle-branch-moved` from `--continue`).
 - **Output.** Text: what was taken, git, how many files were removed,

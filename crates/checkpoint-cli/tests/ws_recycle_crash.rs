@@ -661,18 +661,56 @@ fn review_r3_a_placed_file_torn_by_a_power_loss_never_finishes() {
         .unwrap()
         .set_len(0)
         .unwrap();
+    // Round 4: wrong bytes at a placed name stop the run in both modes, the
+    // file kept where it is and named; a --no-sync run adds how to let the
+    // recycle write it again.
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_ne!(out.code, 0, "a torn placed file must stop the run: {said}");
+    assert!(said.contains("bin/run.sh"), "names the file: {said}");
+    assert!(said.contains("--no-sync"), "the --no-sync hint: {said}");
+    assert_eq!(
+        fs::metadata(&first).unwrap().len(),
+        0,
+        "the file is kept as it is"
+    );
+    // Followed as printed: delete it, and --continue writes it again.
+    fs::remove_file(&first).unwrap();
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c2, "torn");
+}
+
+/// Round 4, finding 1: a path of the new commit the recycle has not placed
+/// yet that now holds someone's file (written into the tree while the run was
+/// stopped) is never moved or overwritten: the no-replace rename meets it, the
+/// run stops naming it, and the file is kept byte for byte.
+#[test]
+fn review_r4_an_unplaced_path_holding_someones_file_is_kept() {
+    if !sudo_ok("review_r4_an_unplaced_path_holding_someones_file_is_kept") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv4-unplaced-kept");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:cleared-unplaced", &c2);
+    // A path only the new commit has, which nothing placed yet.
+    let new_path = "gen/g05.txt".to_string();
+    assert!(fs::symlink_metadata(ws.join(&new_path)).is_err());
+    fs::create_dir_all(ws.join("gen")).unwrap();
+    let mine = "someone's own file, written while the recycle was stopped\n";
+    fs::write(ws.join(&new_path), mine).unwrap();
     for round in 0..2 {
         let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
-        eprintln!(
-            "continue {round}: exit {}: {}{}",
-            out.code, out.stdout, out.stderr
+        let said = format!("{}{}", out.stdout, out.stderr);
+        eprintln!("continue {round}: exit {}: {said}", out.code);
+        assert_ne!(out.code, 0, "the run must stop at {new_path}: {said}");
+        assert!(said.contains(&new_path), "names {new_path}: {said}");
+        assert_eq!(
+            fs::read_to_string(ws.join(&new_path)).unwrap(),
+            mine,
+            "{new_path} kept byte for byte"
         );
-        if out.code == 0 {
-            assert_exact(&w, &ws, &c2, "torn");
-            return;
-        }
     }
-    panic!("--continue cannot get past a placed file a power loss emptied");
 }
 
 /// R3-E: the abandon's way to drop the tree, `git worktree remove <tree>`
@@ -796,4 +834,204 @@ fn a_placed_file_changed_after_a_synced_placement_is_kept() {
     let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_exact(&w, &ws, &c2, "placed-edited");
+}
+
+/// The `.ckpt-recycle-*` staging directory beside the tree, if any.
+fn r4_staging(ws: &Path) -> Option<std::path::PathBuf> {
+    fs::read_dir(ws.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".ckpt-recycle-"))
+        })
+}
+
+/// Every file under `dir` whose content is `want`.
+fn r4_holding(dir: &Path, want: &str, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let meta = fs::symlink_metadata(&p).unwrap();
+        if meta.is_dir() {
+            r4_holding(&p, want, out);
+        } else if meta.is_file() && fs::read_to_string(&p).is_ok_and(|t| t == want) {
+            out.push(p);
+        }
+    }
+}
+
+/// R4-A: under `--no-sync` a resumed run takes ANY wrong bytes at a path of
+/// the new commit the rescue did not hold exactly so for "torn by a power
+/// loss": an edit made in the tree after the stop (bin/run.sh, which the
+/// stopped run had placed), and a file written at a path the stopped run
+/// had NOT placed yet (gen/g29.txt). Both are moved out of the tree into
+/// the staging directory, saved nowhere, and the run finishes; and the same
+/// output then says the staging directory "holds staged copies nothing
+/// needs ... nothing reads them: `rm -rf -- <staging>`". Following it
+/// deletes the only copy of both.
+#[test]
+fn review_r4_no_sync_continue_moves_edits_aside_then_advises_rm_rf() {
+    if !sudo_ok("review_r4_no_sync_continue_moves_edits_aside_then_advises_rm_rf") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv4-nosync-edit");
+    let ws = w.ws("agent-1");
+    let out = w.ckpt_crash(
+        "ws-recycle:mid-place",
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+            "--no-sync",
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    // No power loss: work done in the tree after the stop.
+    fs::write(ws.join("bin/run.sh"), "EDIT after the stop\n").unwrap();
+    assert!(!ws.join("gen/g29.txt").exists(), "not placed yet");
+    fs::create_dir_all(ws.join("gen")).unwrap();
+    fs::write(ws.join("gen/g29.txt"), "USER file after the stop\n").unwrap();
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    let all = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("continue: exit {}: {all}", out.code);
+    if out.code != 0 {
+        // A refusal that keeps both in the tree is the safe outcome.
+        assert_eq!(
+            fs::read_to_string(ws.join("bin/run.sh")).unwrap(),
+            "EDIT after the stop\n"
+        );
+        return;
+    }
+    let staging = r4_staging(&ws).expect("the edits were moved into the staging directory");
+    let mut held = Vec::new();
+    r4_holding(&staging, "EDIT after the stop\n", &mut held);
+    r4_holding(&staging, "USER file after the stop\n", &mut held);
+    eprintln!("only copies: {held:?}");
+    let advice = format!("rm -rf -- '{}'", staging.display());
+    assert!(
+        !(held.len() == 2 && all.contains(&advice)),
+        "the edits' only copies are in {} and the output says `{advice}` (nothing reads them)",
+        staging.display()
+    );
+}
+
+/// R4-B: the same moved-aside edit, then the run stops in the git switch
+/// (a branch of the new name made meanwhile) and is abandoned: the abandon
+/// says the staging directory holds "files of the new commit not yet
+/// placed" and to `rm -rf` it, which deletes the moved-aside edit.
+#[test]
+fn review_r4_abandon_advises_rm_rf_of_moved_aside_edits() {
+    if !sudo_ok("review_r4_abandon_advises_rm_rf_of_moved_aside_edits") {
+        return;
+    }
+    let (w, c1, c2) = setup("rv4-nosync-abandon");
+    let ws = w.ws("agent-1");
+    let out = w.ckpt_crash(
+        "ws-recycle:mid-place",
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+            "--no-sync",
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    fs::write(ws.join("bin/run.sh"), "EDIT after the stop\n").unwrap();
+    w.git(&w.proj(), &["branch", "agent-2", &c1]);
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    eprintln!("continue: exit {}: {}{}", out.code, out.stdout, out.stderr);
+    let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+    let all = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("abandon: exit {}: {all}", out.code);
+    let Some(staging) = r4_staging(&ws) else {
+        return;
+    };
+    let mut held = Vec::new();
+    r4_holding(&staging, "EDIT after the stop\n", &mut held);
+    let in_tree = fs::read_to_string(ws.join("bin/run.sh")).unwrap_or_default();
+    eprintln!("in tree: {in_tree:?}; in staging: {held:?}");
+    assert!(
+        !(in_tree != "EDIT after the stop\n" && !held.is_empty() && all.contains("rm -rf")),
+        "the edit's only copy is in {} and the abandon says to rm -rf it",
+        staging.display()
+    );
+}
+
+/// Round 4, finding 5c: an abandon in the clearing phase before anything was
+/// removed puts the old workspace back even when a file was added since: the
+/// rescue's every path is still there with its bytes, and the new file is
+/// just extra (kept, and said to be in no rescue).
+#[test]
+fn review_r4_abandon_in_clearing_with_a_file_added_puts_everything_back() {
+    if !sudo_ok("review_r4_abandon_in_clearing_with_a_file_added_puts_everything_back") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv4-abandon-added");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:clearing-recorded", &c2);
+    write(&ws, "notes/LATER.md", "written after the stop\n");
+    let before = snapshot(&ws);
+    let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 0, "{said}");
+    assert!(said.contains("released workspace again"), "{said}");
+    assert!(said.contains("added since"), "{said}");
+    assert_eq!(snapshot(&ws), before, "nothing changed");
+    assert_eq!(state_of(&w, "agent-1"), "ready");
+    assert_eq!(state_of(&w, "agent-2"), "absent");
+}
+
+/// Round 4, finding 5a: a resume past the clearing runs the holder scan
+/// before it touches the tree, and a refusal there changes nothing.
+#[test]
+fn review_r4_a_resume_past_the_clearing_scans_for_holders_first() {
+    if !sudo_ok("review_r4_a_resume_past_the_clearing_scans_for_holders_first") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv4-resume-holder");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:cleared-unplaced", &c2);
+    let before = snapshot(&ws);
+    let mut holder = std::process::Command::new("sleep")
+        .arg("120")
+        .current_dir(&ws)
+        .spawn()
+        .unwrap();
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_ne!(out.code, 0, "{said}");
+    assert!(said.contains("ws/recycle-in-use"), "{said}");
+    assert!(said.contains("--continue"), "{said}");
+    assert_eq!(snapshot(&ws), before, "nothing placed while in use");
+    assert_eq!(state_of(&w, "agent-2"), "creating");
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c2, "after the holder went");
 }

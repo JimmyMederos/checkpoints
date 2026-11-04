@@ -336,8 +336,9 @@ pub const SLOT_PREFIX: &str = "slot-";
 
 /// The default target: the lowest free neutral slot,
 /// `<project parent>/<project name>.ws/slot-NN` (two digits at least). A
-/// slot is free when nothing is at its path and no live record names it (as
-/// its path or a restore's target). The workspace's name lives only in the
+/// slot is free when nothing is at its path, no live record names it (as
+/// its path or a restore's target) and git has no worktree registered
+/// there. The workspace's name lives only in the
 /// registry (`ckpt ws path <name>` prints the folder), so a later workspace
 /// can take the same folder over, warm build output and all (`ws new
 /// --recycle`): build tools tie their output to the absolute path.
@@ -353,15 +354,51 @@ pub fn default_target(project_root: &Path, listing: &crate::registry::Listing) -
                         .is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))
         })
     };
+    let registered = registered_worktrees(project_root);
+    let held = |path: &Path| claimed(path) || registered.iter().any(|r| r == path);
     (1..10_000u32)
         .map(|n| format!("{SLOT_PREFIX}{n:02}"))
         .find(|slot| {
             let at = dir.join(slot);
-            std::fs::symlink_metadata(&at).is_err()
-                && !claimed(&at)
-                && !claimed(&real_dir.join(slot))
+            std::fs::symlink_metadata(&at).is_err() && !held(&at) && !held(&real_dir.join(slot))
         })
         .map(|slot| dir.join(slot))
+}
+
+/// The paths git has worktrees registered at, read from the repository's
+/// `worktrees/*/gitdir` files (no git process). A registration whose tree
+/// was deleted by hand stays while it is locked, and `git worktree add`
+/// refuses its path; the default target skips it. Best effort: what cannot
+/// be read is left out.
+fn registered_worktrees(project_root: &Path) -> Vec<PathBuf> {
+    let dotgit = project_root.join(".git");
+    let common = if dotgit.is_dir() {
+        dotgit
+    } else {
+        let Some(admin) = std::fs::read_to_string(&dotgit).ok().and_then(|t| {
+            t.lines()
+                .next()
+                .and_then(|l| l.strip_prefix("gitdir: "))
+                .map(|p| project_root.join(p.trim_end()))
+        }) else {
+            return Vec::new();
+        };
+        match std::fs::read_to_string(admin.join("commondir")) {
+            Ok(text) => admin.join(text.trim_end()),
+            Err(_) => admin,
+        }
+    };
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("gitdir")).ok())
+        .filter_map(|text| {
+            let gitdir = PathBuf::from(text.trim_end_matches(['\n', '\r']));
+            gitdir.parent().map(Path::to_path_buf)
+        })
+        .collect()
 }
 
 /// The parent must be a directory other users cannot rename entries in.
@@ -993,9 +1030,22 @@ fn plan_target(
             let id: String = rest.chars().take(3 + 16).collect();
             if !listing.records.iter().any(|r| r.workspace_id == id) {
                 let path = parent.join(&name);
+                // Known to hold only a tree written from the store and never
+                // public: a tree is placed only under a record, and one
+                // whose placement began carries the sentinel. A container
+                // with the sentinel is only named (review round 4).
+                if std::fs::symlink_metadata(path.join(PLACING)).is_ok() {
+                    notes.push(format!(
+                        "{} was left by an interrupted `ws new` whose record is gone, part way \
+                         through placing its tree; look at what it holds before you remove it",
+                        path.display()
+                    ));
+                    continue;
+                }
                 notes.push(format!(
-                    "{} was left by an interrupted `ws new` that recorded nothing; nothing \
-                     reads it: `rm -rf -- {}`",
+                    "{} was left by an interrupted `ws new` that recorded nothing (it holds only \
+                     files written from the store, never placed); nothing reads it: `rm -rf -- \
+                     {}`",
                     path.display(),
                     crate::restore::git::q(&path.to_string_lossy())
                 ));
@@ -1451,8 +1501,8 @@ struct GitHolds {
     scratch: bool,
     /// The new branch exists (made by an interrupted `worktree add`, or by
     /// someone else), though git holds nothing of the tree: left alone and
-    /// reported.
-    branch_left: Option<String>,
+    /// reported. With its tip.
+    branch_left: Option<(String, String)>,
 }
 
 impl GitHolds {
@@ -1480,14 +1530,32 @@ impl GitHolds {
                 " It holds a .git of its own, which is not this repository's; it is kept.",
             );
         }
-        if let Some(branch) = &self.branch_left {
-            out.push_str(&format!(
-                " The branch {branch} exists in {} (an interrupted `git worktree add` may have made \
-                 it); it is left alone: `git -C {} branch -D {}` removes it if it is not wanted.",
-                run.plan.common_dir.display(),
-                crate::restore::git::q(&run.plan.common_dir.to_string_lossy()),
-                crate::restore::git::q(branch)
-            ));
+        if let Some((branch, tip)) = &self.branch_left {
+            let common = crate::restore::git::q(&run.plan.common_dir.to_string_lossy());
+            if *tip == run.plan.commit {
+                // At the very commit the workspace starts from, it holds
+                // nothing that commit does not; the compare-and-delete
+                // refuses if it moved since.
+                out.push_str(&format!(
+                    " The branch {branch} exists in {} at {} (an interrupted `git worktree add` \
+                     may have made it); it is left alone. It holds no commit of its own, so \
+                     `git -C {common} update-ref -d {} {}` removes it if it is not wanted (git \
+                     refuses if it moved since).",
+                    run.plan.common_dir.display(),
+                    short(tip),
+                    crate::restore::git::q(&format!("refs/heads/{branch}")),
+                    run.plan.commit
+                ));
+            } else {
+                out.push_str(&format!(
+                    " The branch {branch} exists in {} at {}, not at this workspace's commit {}: \
+                     someone else made it or moved it, and it may hold commits nothing else does. \
+                     It is left alone; keep it, and give this workspace another --branch.",
+                    run.plan.common_dir.display(),
+                    short(tip),
+                    short(&run.plan.commit)
+                ));
+            }
         }
         out
     }
@@ -1519,7 +1587,7 @@ fn git_holds(run: &Run<'_>) -> GitHolds {
                 &["rev-parse", "--verify", "--quiet", &full],
             )
             .ok()
-            .map(|_| branch.clone())
+            .map(|tip| (branch.clone(), git_text(tip)))
         }
         _ => None,
     };
@@ -1565,13 +1633,19 @@ fn remove_own_marker(run: &Run<'_>, tree: &PlatformRootedDir) -> bool {
 /// run inside it act on this store as a workspace of it); anything else in
 /// the tree, the owner's files and a `.git` of their own included, is never
 /// touched. Returns what the owner is told.
+/// What to do with a tree ws new let go of. No checkpoint holds what was
+/// changed or added in it, so removing it is said to be for good.
+const UNSAVED_TREE: &str = "No checkpoint holds it as it is now (anything changed or added in \
+     it is nowhere else), so removing it cannot be undone: copy out what you want, or `ckpt ws \
+     adopt` it and `ckpt ws save` it, before you remove it. Or keep it.";
+
 fn release_placed(run: &Run<'_>, holds: &GitHolds, git_said_text: Option<&str>) -> String {
     let marker_removed = PlatformRootedDir::open(&run.plan.target)
         .map(|tree| remove_own_marker(run, &tree))
         .unwrap_or(false);
     format!(
         "{} holds the files of {} but is not a git worktree{}; nothing in it was removed{} \
-         and it is not a registered workspace. Remove it yourself, or keep it.{}",
+         and it is not a registered workspace. {UNSAVED_TREE}{}",
         run.plan.target.display(),
         run.plan.rev,
         git_said_text
@@ -1871,7 +1945,7 @@ fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointEr
         notes.push(format!(
             "{} exists and is kept as it is (it holds no marker of this run, so it may be this \
              workspace's tree with its marker removed, or something else); nothing in it was \
-             touched and it is not a registered workspace. Remove it yourself, or keep it.{}",
+             touched and it is not a registered workspace. {UNSAVED_TREE}{}",
             run.plan.target.display(),
             holds.told(&run)
         ));
@@ -2686,12 +2760,69 @@ fn pinned_mtime(now: std::time::SystemTime) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + Duration::from_secs(secs) - Duration::from_nanos(1)
 }
 
+/// A resumed slow path whose target is this repository's registration at
+/// this workspace's commit (and branch), every tracked file as the commit
+/// has it: the interrupted `git worktree add` finished its checkout and the
+/// run stopped before the marker. The marker is written and the run goes on.
+/// Anything less (another commit, a tracked file that differs, an index git
+/// did not finish) is not recognised, and the tree is kept.
+fn own_slow_tree(run: &Run<'_>) -> Result<Option<String>, CheckpointError> {
+    let target = run.plan.target.clone();
+    if !git_holds(run).registered {
+        return Ok(None);
+    }
+    let head = git_run(&target, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .ok()
+        .map(git_text);
+    if head.as_deref() != Some(run.plan.commit.as_str()) {
+        return Ok(None);
+    }
+    let symbolic = git_run(&target, &["symbolic-ref", "--quiet", "HEAD"])
+        .ok()
+        .map(git_text);
+    if symbolic != run.plan.branch.as_ref().map(|b| format!("refs/heads/{b}")) {
+        return Ok(None);
+    }
+    let clean = git_run(
+        &target,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignored=no",
+        ],
+    )
+    .ok()
+    .is_some_and(|out| out.is_empty());
+    if !clean {
+        return Ok(None);
+    }
+    let tree = PlatformRootedDir::open(&target)?;
+    let marker = run
+        .registry
+        .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
+    tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
+    crate::registry::exclude_marker_from_git(&target);
+    Ok(Some(format!(
+        "{} is registered with git as a worktree of {} at this workspace's commit, every tracked \
+         file as the commit has it (the interrupted `git worktree add` had finished); its marker \
+         was written and the run goes on",
+        target.display(),
+        run.plan.common_dir.display()
+    )))
+}
+
 /// The slow path: `git worktree add` does the checkout.
 fn slow(run: &mut Run<'_>, reason: &str, resumed: bool) -> Result<NewReport, CheckpointError> {
     run.notes.push(format!(
         "checked out by `git worktree add` (slower): {reason}"
     ));
     let target = run.plan.target.clone();
+    if resumed && !run.placed() && std::fs::symlink_metadata(&target).is_ok() {
+        if let Some(note) = own_slow_tree(run)? {
+            run.notes.push(note);
+        }
+    }
     let placed = resumed && run.placed();
     let t = Instant::now();
     if !placed {
@@ -2699,11 +2830,13 @@ fn slow(run: &mut Run<'_>, reason: &str, resumed: bool) -> Result<NewReport, Che
             return Err(fail(
                 "ws/new-target-exists",
                 format!(
-                    "{} exists but holds no marker of this workspace (an interrupted `git \
-                     worktree add`?); nothing was touched. Look at it, remove it with `git \
-                     worktree remove --force`, then `ckpt ws new {} --continue`",
+                    "{} exists but holds no marker of this run and git has no registration of \
+                     it at this workspace's commit, so nothing tells it is this workspace's \
+                     tree; nothing was touched. Move it away and run --continue again, or \
+                     `ckpt ws new {} --abandon` (which keeps it){}",
                     target.display(),
-                    run.record.name
+                    run.record.name,
+                    git_holds(run).told(run)
                 ),
             ));
         }

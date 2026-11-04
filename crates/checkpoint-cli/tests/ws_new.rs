@@ -754,3 +754,35 @@ fn a_linked_worktree_project_passes_on_its_own_worktree_config() {
     assert_eq!(ours, theirs);
     assert_eq!(ours.trim(), "linked-only");
 }
+
+/// Round 4, finding 3: a slot whose tree was deleted by hand while git kept
+/// its registration (a locked worktree, as an abandoned recycle leaves it)
+/// is not the default target: `git worktree add` would refuse it, and the
+/// next free slot is taken instead.
+#[test]
+fn review_r4_a_slot_git_still_has_registered_is_skipped() {
+    let w = World::new("rv4-slot-registered");
+    let proj = w.proj();
+    let slot = w.slot("slot-01");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    w.git(
+        &proj,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            slot.to_str().unwrap(),
+        ],
+    );
+    w.git(&proj, &["worktree", "lock", slot.to_str().unwrap()]);
+    fs::remove_dir_all(&slot).unwrap();
+    let doc = w.new_ws(&["next", "--no-sync"]);
+    assert_eq!(
+        text(&doc, &["workspace", "path"]),
+        w.slot("slot-02").to_str().unwrap()
+    );
+    // The registration is left as it was.
+    let list = w.git(&proj, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains(slot.to_str().unwrap()), "{list}");
+}
