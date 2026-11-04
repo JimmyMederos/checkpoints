@@ -42,6 +42,10 @@ class Failure(Exception):
     pass
 
 
+class PendingBirth(Exception):
+    pass
+
+
 def proc_info(pid):
     # comm may contain spaces and ')'; all following stat fields are numeric.
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -94,7 +98,10 @@ def fingerprint(name, body, normalizer):
         # Include descriptor paths for fsync/ftruncate and directory fds.
         paths += re.findall(r"<([^>]*)>", arguments.split(" = ", 1)[0])
     flags = re.findall(r"\bO_[A-Z_]+\b", arguments) if name.startswith("open") else []
-    return normalizer.normalize(name + " " + " ".join(paths + flags))
+    outcome = body.rsplit(" = ", 1)[-1]
+    failure = re.match(r"-\d+\s+([A-Z][A-Z0-9_]+)", outcome)
+    result = "result=" + (failure[1] if failure else "ok")
+    return normalizer.normalize(name + " " + " ".join(paths + flags + [result]))
 
 
 def mutating(name, body):
@@ -119,6 +126,7 @@ class Controller:
         self.pending_birth = {}
         self.birth_is_thread = {}
         self.unfinished = {}
+        self.deferred = collections.defaultdict(list)
         self.ordinals = collections.Counter()
         self.mutations = collections.Counter()
         self.pending_stop = {}
@@ -129,7 +137,19 @@ class Controller:
     def identify(self, pid, parent_hint=None, key_hint=None):
         if pid in self.identities:
             return self.identities[pid]
-        info = proc_info(pid)
+        try:
+            info = proc_info(pid)
+        except FileNotFoundError:
+            if key_hint is not None and parent_hint in self.identities:
+                # An owned, traced clone may finish without making any
+                # candidate call. Its birth remains valid after it exits.
+                self.identities[pid] = key_hint
+                self.leaders[pid] = (self.leaders[parent_hint]
+                                     if self.birth_is_thread.get(parent_hint) else pid)
+                return key_hint
+            if self.identities:
+                raise PendingBirth()
+            raise
         if info["tracer"] != self.process.pid or info["session"] != self.process.pid:
             raise Failure(f"refusing unowned tracee {pid}: {info}")
         if not self.identities:
@@ -153,10 +173,14 @@ class Controller:
                             possible.append(task)
                     except FileNotFoundError:
                         pass
+            if len(possible) > 1:
+                # Linux exposes a thread's group leader, not its creating
+                # TID. Wait for the precise clone return instead of guessing.
+                raise PendingBirth()
             if len(possible) == 1:
                 parent = possible[0]
             if parent not in self.identities or parent not in self.pending_birth:
-                raise Failure(f"no unambiguous traced birth for {pid} (parent {parent})")
+                raise PendingBirth()
             key = self.identities[parent] + "." + str(self.pending_birth[parent])
         if key in self.identities.values():
             raise Failure(f"duplicate process lineage {key}")
@@ -169,6 +193,11 @@ class Controller:
         return key
 
     def send(self, pid, sig):
+        if pid in self.identities and pid not in self.descriptors:
+            info = proc_info(pid)
+            if info["tracer"] != self.process.pid or info["session"] != self.process.pid:
+                raise Failure(f"refusing unowned signal target {pid}")
+            self.descriptors[pid] = os.pidfd_open(info["tgid"])
         if pid not in self.descriptors:
             raise Failure(f"refusing signal to unknown process {pid}")
         # pidfds cannot race PID reuse, even when a parent reaps a killed child.
@@ -186,7 +215,11 @@ class Controller:
                 if acknowledgements:
                     self.stopped(next(iter(acknowledgements)))
             return
-        self.identify(pid)
+        try:
+            self.identify(pid)
+        except PendingBirth:
+            self.deferred[pid].append(line)
+            return
         if body.startswith("--- stopped by SIGSTOP ---"):
             self.stopped(pid)
             return
@@ -228,6 +261,9 @@ class Controller:
                     raise Failure("birth lineage changed after spawn resumed")
             self.pending_birth.pop(pid, None)
             self.birth_is_thread.pop(pid, None)
+            if child:
+                for deferred in self.deferred.pop(int(child[1]), []):
+                    self.consume(deferred)
         if name not in CANDIDATES:
             return
         self.ordinals[pid, name] += 1
@@ -354,6 +390,9 @@ def run(args):
             if buffered and not (controller.killed and target["mode"] == "tree"):
                 raise Failure("truncated final strace line")
             code = process.wait(timeout=2)
+            if controller.deferred and not controller.killed:
+                raise Failure("trace ended with unresolved process births: "
+                              + str(sorted(controller.deferred)))
             if not controller.positions:
                 detail = (directory / "stderr").read_text(errors="replace")
                 if any(word in detail for word in ("Operation not permitted", "Permission denied", "ptrace")):
