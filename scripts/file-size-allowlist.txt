@@ -15,8 +15,6 @@
 1051 crates/checkpoint-fs/src/rooted/tree.rs
 1325 crates/checkpoint-fs/src/windows_impl.rs
 1105 crates/checkpoint-fs/tests/windows_leg.rs
-1109 crates/checkpoint-gitread/src/odb.rs
-1734 crates/checkpoint-gitread/src/status.rs
 1057 crates/checkpoint-integrity/tests/verify.rs
 1020 crates/checkpoint-reconcile/src/describe/intent.rs
 1014 crates/checkpoint-reconcile/src/fresh.rs
