@@ -86,7 +86,7 @@ rounds=${BENCH_ROUNDS:-1}
 if [ "$fleet" = 1 ]; then
   sccache_bin=${BENCH_SCCACHE:-$(command -v sccache)}
   export CARGO_BUILD_JOBS=${BENCH_JOBS:-4} CARGO_INCREMENTAL=0
-  export RUSTC_WRAPPER="$sccache_bin" SCCACHE_CLIENT_SIDE=1 SCCACHE_CACHE_SIZE=20G
+  export RUSTC_WRAPPER="$sccache_bin" SCCACHE_CACHE_SIZE=20G
   export SCCACHE_SERVER_PORT=$((40000 + RANDOM % 10000))
 fi
 stop_sccache() {
@@ -145,6 +145,9 @@ for layout in $layouts; do
   if [ "$fleet" = 1 ]; then
     stop_sccache
     export SCCACHE_DIR="$scratch/sccache-$tag"
+    # Started here, not by the first compile: an auto-start can time out on
+    # a loaded machine.
+    "$sccache_bin" --start-server >/dev/null
   fi
   echo "== round $round, layout: $layout (load $(load))"
   ckpt_ms ws new "old-$tag" --rev "$old" "${sync_flag[@]}" >/dev/null
