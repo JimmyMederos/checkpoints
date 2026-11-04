@@ -127,6 +127,71 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         ));
     }
 
+    // GAP R9 (review-scratch): the other verbs an owner or another tool
+    // runs at an unfinished workspace refuse it, and a refusal changes
+    // nothing; none may delete the tree or the owner's work.
+    if !ready_at_crash {
+        let t = target.to_string_lossy().into_owned();
+        let mut verbs: Vec<Vec<&str>> = vec![
+            vec!["ws", "reclaim", "agent", "--yes"],
+            vec!["ws", "release", "agent"],
+            vec!["ws", "run", "agent", "--", "true"],
+            vec!["ws", "new", "agent"],
+        ];
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+            verbs.push(vec!["ws", "adopt", t.as_str()]);
+        }
+        for args in verbs {
+            let before = matrix::read_state(&common, &registry);
+            let existed = std::fs::symlink_metadata(&target).is_ok();
+            let (code, out) = ckpt(&w, &args, 60);
+            said.push(out.clone());
+            if code == 0 {
+                broken.push(format!(
+                    "{name}: R9 `ckpt {}` acted on the unfinished workspace: {}",
+                    args.join(" "),
+                    out.lines().next().unwrap_or("")
+                ));
+            } else if matrix::read_state(&common, &registry) != before {
+                broken.push(format!(
+                    "{name}: R9 `ckpt {}` refused ({}) but changed git's worktree admin or the \
+                     registry",
+                    args.join(" "),
+                    code_word(&out)
+                ));
+            }
+            if existed && std::fs::symlink_metadata(&target).is_err() {
+                broken.push(format!(
+                    "{name}: R9 `ckpt {}` removed the tree",
+                    args.join(" ")
+                ));
+            }
+        }
+        broken.extend(matrix::owner_kept(
+            &git,
+            &w.proj(),
+            &owner,
+            &format!("{name} (R9)"),
+        ));
+        // A second, unrelated `ws new` while this one is paused: it works,
+        // and never takes the paused run's target.
+        if !dotted && action == Action::Nothing {
+            let (code, out) = ckpt(&w, &["ws", "new", "other"], 120);
+            let other = w.ws("other");
+            if code != 0 {
+                broken.push(format!(
+                    "{name}: R9 a second `ws new other` failed while this run is paused: {}",
+                    out.lines().next().unwrap_or("")
+                ));
+            } else if other == target {
+                broken.push(format!(
+                    "{name}: R9 a second `ws new other` took the paused run's target {}",
+                    target.display()
+                ));
+            }
+        }
+    }
+
     // R3: --continue, then --abandon if it refused.
     let (code, out) = ckpt(&w, &["ws", "new", "agent", "--continue"], 120);
     said.push(out.clone());
@@ -137,6 +202,24 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
     }
     if action == Action::Nothing && !ready_at_crash && code != 0 {
         broken.push(format!("{name}: an untouched run did not finish: {out}"));
+    }
+    // GAP R3+: a run still provably the run's, whose owner only added files
+    // or touched what ckpt can redo, finishes.
+    if action != Action::Nothing && matrix::should_finish(action) && !ready_at_crash && code != 0 {
+        // Reported, not failed: refusing to finish and leaving `--abandon`
+        // (which keeps everything) is the chosen trade (H155: when in doubt,
+        // let go); R3 still requires the way out.
+        let note = format!(
+            "{name}: LIVENESS R3+ a run the owner left provable did not finish: [{}] {}",
+            code_word(&out),
+            out.lines()
+                .last()
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect::<String>()
+        );
+        eprintln!("{note}");
     }
     if code != 0 {
         let (abandon, out2) = ckpt(&w, &["ws", "new", "agent", "--abandon"], 120);
@@ -191,6 +274,43 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         ));
     }
 
+    // GAP R7/R8: a ready workspace is what its record says: git (ref,
+    // commit, index) and the files (git's checkout plus the owner's).
+    if !ready_at_crash
+        && ready.contains(&target)
+        && std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir())
+    {
+        let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+        let head_may_move =
+            ready_at_crash || owner.commit.is_some() || action == Action::SwitchBranch;
+        broken.extend(matrix::git_truth(
+            &git,
+            &target,
+            &owner,
+            Some("refs/heads/agent"),
+            &commit,
+            head_may_move,
+            &[],
+            &name,
+        ));
+        if owner.commit.is_none() && !matches!(action, Action::GitInit | Action::HandMade) {
+            let mine = matrix::owner_paths(&owner, &target);
+            let have: Vec<_> = snapshot(&target)
+                .into_iter()
+                .filter(|(p, _)| {
+                    !mine
+                        .iter()
+                        .any(|m| m == p || m.starts_with(&format!("{p}/")))
+                })
+                .collect();
+            if have != w.git_checkout_snapshot(&commit) {
+                broken.push(format!(
+                    "{name}: R8 the ready tree is not git's checkout plus the owner's files"
+                ));
+            }
+        }
+    }
+
     // R4: the next verb that writes removes a ready record's leftover lock;
     // no other ckpt lock is left.
     if ready.contains(&target) {
@@ -210,6 +330,20 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         ));
     }
 
+    // GAP: once the way out is taken, the name is free again: a plain
+    // `ws new agent` works or refuses, and what it prints is followed (R6).
+    let live = w.records().iter().any(|r| {
+        text(r, &["name"]) == "agent" && !matches!(text(r, &["state"]), "reclaimed" | "recycled")
+    });
+    if !live {
+        let (code, out) = ckpt(&w, &["ws", "new", "agent"], 120);
+        eprintln!(
+            "{name}: plain ws new after the way out: {code} [{}]",
+            code_word(&out)
+        );
+        said.push(out);
+    }
+
     // R1: the owner's work, and every ref that was there before.
     broken.extend(matrix::owner_kept(&git, &w.proj(), &owner, &name));
     let after = refs(&w);
@@ -227,6 +361,13 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         &owner,
         &said,
         &name,
+    ));
+    broken.extend(matrix::follow_ckpt(&|a| ckpt(&w, a, 60), &said, &name));
+    broken.extend(matrix::owner_kept(
+        &git,
+        &w.proj(),
+        &owner,
+        &format!("{name} (R6+)"),
     ));
     eprintln!(
         "{name}: {way_out}{}",
@@ -294,6 +435,22 @@ fn matrix_git_added_unmarked() {
     run_seam("ws-new:git-added-unmarked");
 }
 #[test]
+fn matrix_git_moved_unrepaired() {
+    run_seam("ws-new:git-moved-unrepaired");
+}
+#[test]
+fn matrix_git_indexed_unmoved() {
+    run_seam("ws-new:git-indexed-unmoved");
+}
+#[test]
+fn matrix_index_written_unlinked() {
+    run_seam("ws-new:index-written-unlinked");
+}
+#[test]
+fn matrix_excluded_unmarked() {
+    run_seam("ws-new:excluded-unmarked");
+}
+#[test]
 fn matrix_attached_record_unfinished() {
     run_seam("ws-new:attached-record-unfinished");
 }
@@ -312,9 +469,101 @@ fn every_ws_new_seam_is_in_the_matrix() {
         "ws-new:placing-recorded",
         "ws-new:placed-git-unattached",
         "ws-new:git-added-unmarked",
+        "ws-new:git-moved-unrepaired",
+        "ws-new:git-indexed-unmoved",
+        "ws-new:index-written-unlinked",
+        "ws-new:excluded-unmarked",
         "ws-new:attached-record-unfinished",
         "ws-new:ready-lock-unremoved",
     ];
     here.sort_unstable();
     assert_eq!(here, declared);
+}
+
+/// GAP (review-scratch): a slow-path `git worktree add` killed after it wrote
+/// its admin files (HEAD, the branch, ckpt's lock: git writes `locked` with
+/// the reason first) and before its checkout. No seam can stand inside git;
+/// this builds that state by hand with `--no-checkout`, then runs what an
+/// owner runs. H155 says a registration that carries the run's lock is the
+/// run's and `--continue` finishes it.
+#[test]
+fn gap_slow_add_killed_before_checkout() {
+    let w = world("gap-slow-add", Path_::Slow);
+    let out = w.ckpt_crash("ws-new:intent-recorded", &["ws", "new", "agent"]);
+    assert!(out.stdout.contains("CRASH-POINT ws-new:intent-recorded"));
+    let rec = records_in(&w, "creating").pop().expect("creating");
+    let target = PathBuf::from(text(&rec, &["path"]));
+    let nonce = text(&rec, &["create", "marker_nonce"]).to_string();
+    let commit = text(&rec, &["create", "commit"]).to_string();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    w.git(
+        &w.proj(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            "--lock",
+            "--reason",
+            &format!("ckpt {nonce}"),
+            "-b",
+            "agent",
+            target.to_str().unwrap(),
+            &commit,
+        ],
+    );
+    let (code, said) = ckpt(&w, &["ws", "new", "agent", "--continue"], 120);
+    eprintln!("--continue {code}: {said}");
+    if code == 0 {
+        exact_checkout(&w, &target, &commit);
+    }
+    let (acode, asaid) = ckpt(&w, &["ws", "new", "agent", "--abandon"], 120);
+    eprintln!("--abandon {acode}: {asaid}");
+    let (ncode, nsaid) = ckpt(&w, &["ws", "new", "agent"], 120);
+    eprintln!("ws new again {ncode}: {nsaid}");
+    assert_eq!(
+        code, 0,
+        "a registration carrying the run's lock, at the planned ref and commit, with nothing \
+         but git's own (unfinished) work in it, is not finished by --continue"
+    );
+}
+
+/// GAP (review-scratch): the same kill after git's checkout wrote the
+/// files and before it wrote the index (the index is written last).
+#[test]
+fn gap_slow_add_killed_before_its_index() {
+    let w = world("gap-slow-index", Path_::Slow);
+    let out = w.ckpt_crash("ws-new:git-added-unmarked", &["ws", "new", "agent"]);
+    assert!(out.stdout.contains("CRASH-POINT ws-new:git-added-unmarked"));
+    let target = PathBuf::from(text(&records_in(&w, "creating").pop().unwrap(), &["path"]));
+    let admin = w
+        .proj()
+        .join(".git/worktrees")
+        .join(target.file_name().unwrap());
+    std::fs::remove_file(admin.join("index")).unwrap();
+    let (code, said) = ckpt(&w, &["ws", "new", "agent", "--continue"], 120);
+    eprintln!("--continue {code}: {said}");
+    assert_eq!(
+        code, 0,
+        "a checkout whose index git had not written yet is not finished"
+    );
+    let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+    exact_checkout(&w, &target, &commit);
+}
+
+/// The finished tree is git's own checkout of `commit`, `git status` clean,
+/// ckpt's lock gone.
+fn exact_checkout(w: &World, target: &Path, commit: &str) {
+    assert_eq!(
+        snapshot(target),
+        w.git_checkout_snapshot(commit),
+        "not git's checkout"
+    );
+    assert_eq!(
+        w.git(target, &["status", "--porcelain"]),
+        "",
+        "git status is not clean"
+    );
+    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked ckpt "), "{list}");
 }

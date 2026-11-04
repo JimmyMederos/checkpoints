@@ -237,33 +237,18 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         notes.push(note);
     }
     // What git holds is asked whatever the tree looks like now (its marker
-    // may be gone: `git clean -fdx`). A registration this run provably made,
-    // at the planned ref and commit, keeps the record, for --continue
-    // (H148). Anything else git holds is let go of: the tree, its branch and
-    // its commits are kept as they are, and nothing says to reclaim or
+    // may be gone: `git clean -fdx`). `--abandon` always lets go, on both
+    // paths: letting go deletes nothing (the tree, its branch, its commits
+    // and its registration are kept as they are), so it is the way out
+    // whatever state the run stopped in, a provably-ours tree whose git
+    // step keeps failing included (H158, H161). Nothing says to reclaim or
     // finish a tree this run cannot prove is its own (review round 6,
     // findings 2 and 3).
     let holds = git_holds(&run);
-    let mut why_not_ours = None;
-    if holds.has_it() && create.method == "fast" {
-        match ownership(&run, &holds) {
-            Owned::Proven => {
-                return Err(fail(
-                    "ws/new-abandon-placed",
-                    format!(
-                        "{} is kept and nothing was removed:{} It is the worktree this run \
-                         made, so finish it with `ckpt ws new {} --continue`, then `ckpt ws \
-                         reclaim {} --yes` if it is not wanted",
-                        run.plan.target.display(),
-                        holds.told(&run),
-                        run.record.name,
-                        run.record.name
-                    ),
-                ));
-            }
-            Owned::NotOurs(why) => why_not_ours = Some(why),
-        }
-    }
+    let why_not_ours = match ownership(&run, &holds) {
+        Owned::NotOurs(why) if holds.has_it() => Some(why),
+        _ => None,
+    };
     // Staging first, while the record still names it. After placement the
     // container is empty (the rename took its tree): at most an `rmdir`.
     // Before it, what the container holds was never public and goes.

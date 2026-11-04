@@ -106,6 +106,23 @@ fn ready_but_locked_is_cleared(w: &World) {
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
 
+/// `--abandon` of a run whose tree is provably its own lets go of it
+/// (H158, H161: it is the way out whatever state the run stopped in):
+/// nothing is deleted, no ckpt lock is left, the record goes, the branch
+/// stays.
+fn abandon_lets_go(w: &World, seam: &str) {
+    let ws = w.ws("agent");
+    let before = ws.exists().then(|| snapshot(&ws));
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
+    assert!(creating(w).is_empty(), "{seam}: the record goes");
+    if let Some(before) = before {
+        assert_eq!(snapshot(&ws), before, "{seam}: every file kept");
+    }
+    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked ckpt "), "{seam}: {list}");
+}
+
 /// (seam, the tree is there when it fires, it carries the marker)
 const CASES: &[(&str, bool, bool)] = &[
     ("ws-new:intent-recorded", false, false),
@@ -114,10 +131,19 @@ const CASES: &[(&str, bool, bool)] = &[
     // that undid an unsynced one): the next run places it.
     ("ws-new:placing-recorded", false, false),
     ("ws-new:placed-git-unattached", true, true),
+    // The fast path's attach: the prepared index written under ckpt's own
+    // name, not linked yet (H158); filled in the scratch, the `.git` not
+    // moved (H157); moved, `repair` not run.
+    ("ws-new:index-written-unlinked", true, true),
+    ("ws-new:git-indexed-unmoved", true, true),
+    ("ws-new:git-moved-unrepaired", true, true),
     // The slow path only (`git worktree add`): the worktree is made under
     // this run's lock, the marker not yet written. The resume tells it by
     // the lock (review round 5, finding 3).
     ("ws-new:git-added-unmarked", true, false),
+    // The slow path only: the marker excluded from git, not written yet
+    // (H159).
+    ("ws-new:excluded-unmarked", true, false),
     ("ws-new:attached-record-unfinished", true, true),
     // The record is ready; ckpt's lock is still on (review round 8: it goes
     // last). The next ckpt command that reads the record removes it.
@@ -125,7 +151,7 @@ const CASES: &[(&str, bool, bool)] = &[
 ];
 
 /// The seams only the slow path (`git worktree add`) reaches.
-const SLOW_ONLY: &[&str] = &["ws-new:git-added-unmarked"];
+const SLOW_ONLY: &[&str] = &["ws-new:git-added-unmarked", "ws-new:excluded-unmarked"];
 
 #[test]
 fn every_ws_new_seam_is_killed_and_recovered() {
@@ -240,13 +266,14 @@ fn abandon_after_placement_keeps_every_file() {
     let out = w.ckpt(&["ws", "new", "agent2", "--branch", "agent", "--no-sync"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 
-    // Registered with git: kept, finished by --continue.
+    // Registered with git, provably this run's: `--abandon` lets go of it
+    // (kept, registered, unlocked); `--continue` would have finished it.
     let w = World::new("abandon-attached");
     kill(&w, "ws-new:attached-record-unfinished", &[]);
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    finish_and_check(&w, "after a refused abandon");
+    abandon_lets_go(&w, "attached");
+    let w = World::new("continue-attached");
+    kill(&w, "ws-new:attached-record-unfinished", &[]);
+    finish_and_check(&w, "attached");
 }
 
 /// git refuses the branch after the tree was placed (made meanwhile at
@@ -487,8 +514,8 @@ fn an_owners_git_init_in_the_tree_does_not_strand_it() {
 /// Review 4, finding 2, as round 8 leaves it: a registered tree whose
 /// marker went (`git clean -fdx` after git attached it). ckpt's lock is on
 /// until the record is ready, so the registration is provably this run's:
-/// `--abandon` refuses (finish it), and `--continue` writes the marker again
-/// and finishes.
+/// `--continue` writes the marker again and finishes; `--abandon` lets go of
+/// it instead.
 #[test]
 fn a_registered_tree_without_its_marker_is_finished_by_its_lock() {
     let w = World::new("cleaned");
@@ -496,17 +523,11 @@ fn a_registered_tree_without_its_marker_is_finished_by_its_lock() {
     let ws = w.ws("agent");
     w.git(&ws, &["clean", "-q", "-fdx"]);
     assert!(!ws.join(".checkpoint-workspace").exists());
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert!(
-        format!("{}{}", out.stdout, out.stderr).contains("registered as a worktree"),
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(creating(&w).len(), 1);
     finish_and_check(&w, "after git clean");
+    let w = World::new("cleaned-abandon");
+    kill(&w, "ws-new:attached-record-unfinished", &[]);
+    w.git(&w.ws("agent"), &["clean", "-q", "-fdx"]);
+    abandon_lets_go(&w, "after git clean");
 }
 
 /// Review 4, finding 3: `--abandon` always says where a tree it keeps is,

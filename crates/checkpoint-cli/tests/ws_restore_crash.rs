@@ -234,6 +234,11 @@ const CASES: &[(&str, bool, bool)] = &[
     ("ws-restore:placed-record-unfinished", false, true),
     // `git worktree add` registered the scratch; its `.git` not moved yet.
     ("ws-restore:git-registered-unmoved", true, true),
+    // The index filled while the registration is still in the scratch
+    // (H157), its `.git` not moved yet.
+    ("ws-restore:git-indexed-unmoved", true, true),
+    // The `.git` moved into the tree, `repair` not run.
+    ("ws-restore:git-moved-unrepaired", true, true),
     // Git is back; the record is not ready yet.
     ("ws-restore:git-attached-record-unfinished", true, true),
     // The record is ready; the restore's lock is still on (it goes last).

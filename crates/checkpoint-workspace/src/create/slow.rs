@@ -12,6 +12,10 @@ use super::*;
 /// recognised and kept; a marker that is not this run's refuses.
 pub(super) fn own_slow_tree(run: &Run<'_>) -> Result<Option<String>, CheckpointError> {
     let target = run.plan.target.clone();
+    // A link left where the tree was is not the tree (H160).
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(None);
+    }
     if ours_at_target(run).is_none() {
         return Ok(None);
     }
@@ -30,35 +34,100 @@ pub(super) fn own_slow_tree(run: &Run<'_>) -> Result<Option<String>, CheckpointE
     let symbolic = git_run(&target, &["symbolic-ref", "--quiet", "HEAD"])
         .ok()
         .map(git_text);
-    let clean = git_run(
-        &target,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignored",
-        ],
-    )
-    .ok()
-    .is_some_and(|out| out.is_empty());
     if head.as_deref() != Some(run.plan.commit.as_str())
         || symbolic != run.plan.branch.as_ref().map(|b| format!("refs/heads/{b}"))
-        || !clean
     {
+        return Ok(None);
+    }
+    let status = |target: &Path| {
+        git_run(
+            target,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignored",
+            ],
+        )
+        .ok()
+        .map(git_text)
+    };
+    if status(&target).as_deref() != Some("") && !finish_checkout(&target, &status)? {
         return Ok(None);
     }
     let tree = PlatformRootedDir::open(&target)?;
     let marker = run
         .registry
         .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
-    tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
+    // Excluded from git before it exists, so `git add -A` never takes it
+    // (H159).
     crate::registry::exclude_marker_from_git(&target);
+    tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
     Ok(Some(format!(
         "{} is the worktree this run's `git worktree add` made (it carries the run's lock), \
          at this workspace's commit with nothing in it git did not write; its marker was \
          written and the run goes on",
         target.display()
     )))
+}
+
+/// `git worktree add` killed inside git, after it registered the worktree
+/// under this run's lock (H163): before the checkout, part way through it,
+/// or before its index. What git had not written yet is written, and only
+/// that: the index from HEAD when there is none, then the files HEAD has that
+/// are missing (`checkout-index` without `--force` never writes over a
+/// file). Only while the index is HEAD's and nothing in the tree differs from
+/// HEAD but missing files; `false` (the tree is left to `--abandon`)
+/// otherwise, or when it is not clean after.
+fn finish_checkout(
+    target: &Path,
+    status: &dyn Fn(&Path) -> Option<String>,
+) -> Result<bool, CheckpointError> {
+    let index = git_run(target, &["rev-parse", "--git-path", "index"])
+        .ok()
+        .map(git_text)
+        .map(|p| target.join(p));
+    let Some(index) = index else {
+        return Ok(false);
+    };
+    if std::fs::symlink_metadata(&index).is_err() {
+        if run_writing(target, &["read-tree", "HEAD"]).is_err() {
+            return Ok(false);
+        }
+    } else if git_run(target, &["diff", "--cached", "--quiet", "HEAD"]).is_err() {
+        // An index that is not HEAD's: staged by someone, not git's own.
+        return Ok(false);
+    }
+    // Exactly what differs, NUL-separated and untrimmed: only files HEAD has
+    // and the tree lacks (` D <path>`) may be written.
+    let Ok(raw) = git_run(
+        target,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+        ],
+    ) else {
+        return Ok(false);
+    };
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let mut missing: Vec<&str> = Vec::new();
+    for entry in raw.split('\0').filter(|e| !e.is_empty()) {
+        match entry.strip_prefix(" D ") {
+            Some(path) => missing.push(path),
+            None => return Ok(false),
+        }
+    }
+    if !missing.is_empty() {
+        let mut args = vec!["checkout-index", "--"];
+        args.extend(missing.iter().copied());
+        if run_writing(target, &args).is_err() {
+            return Ok(false);
+        }
+    }
+    Ok(status(target).as_deref() == Some(""))
 }
 
 /// The slow path: `git worktree add` does the checkout.
@@ -194,9 +263,15 @@ pub(super) fn slow(
         let marker = run
             .registry
             .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
-        tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
+        // Excluded from git before it exists, so a crash between the two
+        // never leaves `?? .checkpoint-workspace` for `git add -A` (H159).
         crate::registry::exclude_marker_from_git(&target);
+        crash_point("ws-new:excluded-unmarked");
+        tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
     }
+    // And on every finish (idempotent): a tree an older run marked before it
+    // excluded is put right here.
+    crate::registry::exclude_marker_from_git(&target);
     run.timings.push(("git", t.elapsed().as_millis() as u64));
     crash_point("ws-new:attached-record-unfinished");
     let t = Instant::now();

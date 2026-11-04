@@ -653,6 +653,20 @@ pub(crate) fn attach(
     }
     let made = found;
     if !dotgit_here {
+        // The index is filled while the registration is still in the
+        // scratch, before its `.git` moves into the tree: git never works in
+        // the tree without a complete index, so an index found there later
+        // is this run's, or the owner's staged work on top of it, never a
+        // partial one the owner's `git add` made (H157).
+        let scratch_tree = target.with_file_name(&scratch.name).join(&scratch.tree);
+        if let Err(why) = fill_index(attach, made.as_deref(), &scratch_tree) {
+            return step_failed("filling the worktree's index", why, Vec::new());
+        }
+        crash_point(if attach.cwd.is_some() {
+            "ws-new:git-indexed-unmoved"
+        } else {
+            "ws-restore:git-indexed-unmoved"
+        });
         if let Err(err) = parent.rename_noreplace(
             &format!("{}/.git", scratch.registered_rel()),
             &format!("{}/.git", scratch.tree),
@@ -664,6 +678,11 @@ pub(crate) fn attach(
             );
         }
     }
+    crash_point(if attach.cwd.is_some() {
+        "ws-new:git-moved-unrepaired"
+    } else {
+        "ws-restore:git-moved-unrepaired"
+    });
     // The scratch goes only once `repair` pointed the registration at the
     // tree: until then its `gitdir` names the scratch, which is how a resume
     // recognises it (review round 7, finding 1).
@@ -730,15 +749,10 @@ pub(crate) fn attach(
             commands: Vec::new(),
         };
     }
-    // `--no-checkout` makes no index; one that exists was made by an earlier
-    // run's `read-tree`, or by the owner since (staged work): never replaced.
-    let indexed = admin.as_ref().is_some_and(|a| a.join("index").exists());
-    let installed = !indexed
-        && match (&attach.prepared_index, &admin) {
-            (Some(bytes), Some(admin)) => install_index(admin, bytes, attach.durable).is_ok(),
-            _ => false,
-        };
-    if !indexed && !installed {
+    // The index was filled before the move. One missing now was removed by
+    // hand (no `git add` could have made a partial one: an index existed the
+    // whole time git could work here): it is filled again from HEAD.
+    if admin.as_ref().is_some_and(|a| !a.join("index").exists()) {
         if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
             return step_failed("filling the worktree's index", err.reason(), Vec::new());
         }
@@ -766,31 +780,60 @@ pub(crate) fn attach(
     }
 }
 
-/// Install `bytes` as `<admin>/index` the way git does: create
-/// `index.lock` exclusively (another git holding it wins), write, optionally
-/// sync, rename over `index`. Never replaces an index that appeared since
-/// the caller looked: the rename happens only when there is still none.
+/// Fill the index of the registration `admin`, whose tree is still the
+/// empty `scratch_tree`, unless it has one already (an earlier run filled it
+/// and stopped before the move): the prepared index when there is one, else
+/// `git read-tree HEAD` (which reads no working file).
+fn fill_index(attach: &Attach, admin: Option<&Path>, scratch_tree: &Path) -> Result<(), String> {
+    let Some(admin) = admin else {
+        return Err("the registration this run made is not found".to_string());
+    };
+    if std::fs::symlink_metadata(admin.join("index")).is_ok() {
+        return Ok(());
+    }
+    if let Some(bytes) = &attach.prepared_index {
+        match install_index(admin, bytes, attach.durable) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            // Fall back to git's own fill.
+            Err(_) => {}
+        }
+    }
+    run_writing(scratch_tree, &["read-tree", "HEAD"])
+        .map(|_| ())
+        .map_err(|err| err.reason())
+}
+
+/// Install `bytes` as `<admin>/index`: written to ckpt's own `index.ckpt-new`
+/// (a leftover of a crashed run is ckpt's and is written again), synced when
+/// durable, then hard-linked to `index`, which never replaces one that is
+/// there (H158: git's `index.lock` is never taken, so a crash cannot leave
+/// one in git's way).
 fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     use std::io::Write as _;
-    let lock = admin.join("index.lock");
+    let temp = admin.join("index.ckpt-new");
     let index = admin.join("index");
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&lock)?;
+        .open(&temp)?;
     let written = file
         .write_all(bytes)
         .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
     drop(file);
     if let Err(err) = written {
-        let _ = std::fs::remove_file(&lock);
+        let _ = std::fs::remove_file(&temp);
         return Err(err);
     }
-    if std::fs::symlink_metadata(&index).is_ok() {
-        let _ = std::fs::remove_file(&lock);
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-    }
-    std::fs::rename(&lock, &index)?;
+    crash_point("ws-new:index-written-unlinked");
+    let linked = std::fs::hard_link(&temp, &index);
+    let _ = std::fs::remove_file(&temp);
+    linked?;
     if durable {
         if let Ok(dir) = std::fs::File::open(admin) {
             let _ = dir.sync_all();

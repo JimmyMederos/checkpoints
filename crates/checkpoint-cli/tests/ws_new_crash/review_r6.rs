@@ -269,8 +269,8 @@ fn review_r6_worktree_move_advice_fails_on_the_runs_own_lock() {
 
 /// Round 6, finding 1: the fast path's registration is made under the
 /// run's lock, which is what a resume takes it by. Stopped with the
-/// registration still in the scratch: `--abandon` refuses (it is this run's,
-/// `--continue` finishes it) and `--continue` finishes. Stopped with its
+/// registration still in the scratch: `--continue` finishes, and
+/// `--abandon` lets go of it instead. Stopped with its
 /// `.git` moved into the tree and the marker gone: the lock proves the tree,
 /// the marker is written again and the run finishes.
 #[test]
@@ -282,15 +282,14 @@ fn the_fast_paths_registration_is_taken_by_its_lock() {
         list.contains("locked ckpt "),
         "made under the run's lock: {list}"
     );
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(
-        out.code_word(),
-        "ws/new-abandon-placed",
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
     finish_and_check(&w, "registered in the scratch");
+    // `--abandon` lets go of it instead (H158, H161): no ckpt lock is left.
+    let w = World::new("fast-lock-abandon");
+    kill(&w, "ws-restore:git-registered-unmoved", &[]);
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked ckpt "), "{list}");
 
     let w = World::new("fast-lock-moved");
     kill(&w, "ws-restore:git-registered-unmoved", &[]);

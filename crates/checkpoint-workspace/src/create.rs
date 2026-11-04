@@ -59,10 +59,11 @@
 //! (`ckpt <nonce>`, on from the `git worktree add` until the record is
 //! `ready`), at the planned ref and commit, with no other `.git` there.
 //! Then `--continue` finishes git (resuming the `ws restore` attach where it
-//! stopped; the index is then filled by `git read-tree`, never from stat
-//! data this run did not take) and the record, and `--abandon` refuses
-//! (finish it). Anything else is never finished: `--continue` names only
-//! `--abandon`, and `--abandon` lets go of it ([`own::release`]): the record
+//! stopped; the index is filled while the registration is still in the
+//! scratch, before its `.git` moves into the tree, so git never works in the
+//! tree without one: H157) and the record. Anything else is never finished:
+//! `--continue` names only `--abandon`. `--abandon` lets go in every state
+//! ([`own::release`]), a tree this run provably made included: the record
 //! and the run's own lock go, ckpt's marker is removed, and the tree, its
 //! branch, its commits and any `.git` stay as they are. A plain rerun names
 //! the interrupted operation and refuses.

@@ -44,6 +44,17 @@ pub(crate) enum Verdict {
 /// The one rule (module docs).
 pub(crate) fn verdict(c: &Claim<'_>) -> Verdict {
     let target = c.target.display();
+    // A symbolic link where the tree was placed is not the tree, whatever
+    // it points at (the tree moved and a link left in its place): nothing
+    // through it is taken for the run's (H160).
+    if std::fs::symlink_metadata(c.target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Verdict::NotOurs(format!(
+            "{target} is a symbolic link{}, not the tree this run placed",
+            std::fs::read_link(c.target)
+                .map(|to| format!(" (to {})", to.display()))
+                .unwrap_or_default()
+        ));
+    }
     let dotgit = c.target.join(".git");
     let at_target = registration_of(&dotgit, c.common);
     if at_target.is_none() && std::fs::symlink_metadata(&dotgit).is_ok() {

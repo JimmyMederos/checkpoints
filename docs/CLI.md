@@ -983,16 +983,16 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   commit are the planned ones, and nothing at the target is a `.git` other
   than that registration. This run's: `--continue` finishes git (its index
   then comes from `git read-tree`; a tree whose marker went, after a `git
-  clean -fdx`, has it written again) and the record, and `--abandon`
-  refuses (`ws/new-abandon-placed`, saying what git has: finish it with
-  `--continue`, then `ckpt ws reclaim` if it is not wanted). Not this
+  clean -fdx`, has it written again) and the record; `--abandon` lets go
+  of it instead (below). Not this
   run's (no lock of the run's: a worktree the owner made at the target, or
   a crash after the lock was removed by hand; a HEAD or branch moved by a
   commit; the owner's own `git init`): `--continue` refuses
   (`ws/new-target-exists`, or `ws/new-git-failed`, saying why) and names
-  only `--abandon`. The slow path's `--abandon` always lets go (a worktree
-  this run provably made included); the fast path's refuses only for a
-  tree this run provably made, as above. Letting go is the same everywhere:
+  only `--abandon`. `--abandon` always lets go, on both paths and in every
+  state (a tree this run provably made included, and one whose git step
+  keeps failing): it deletes nothing, so it is always the way out. Letting
+  go is the same everywhere:
   every lock carrying the run's nonce is removed from its admin directory
   (`<common>/worktrees/<id>/locked`, never `git worktree unlock` by path),
   the run's own registration at the target is pointed at the tree (`git

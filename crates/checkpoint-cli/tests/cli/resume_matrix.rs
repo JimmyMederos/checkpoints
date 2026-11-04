@@ -40,6 +40,15 @@ pub enum Action {
     HandMade,
     FifoDotGit,
     ReadOnlyGitdir,
+    // GAP additions (review-scratch).
+    /// `git switch -c owner-side` in the tree: same commit, another ref.
+    SwitchBranch,
+    /// The tree moved to `<name>-real` and a symlink left at its path.
+    SymlinkTree,
+    /// Two actions in sequence: a commit, then the tree moved away.
+    CommitThenMove,
+    /// The owner's `git status` (git may write the index while it looks).
+    GitStatus,
 }
 
 pub const ACTIONS: &[Action] = &[
@@ -59,6 +68,10 @@ pub const ACTIONS: &[Action] = &[
     Action::HandMade,
     Action::FifoDotGit,
     Action::ReadOnlyGitdir,
+    Action::SwitchBranch,
+    Action::SymlinkTree,
+    Action::CommitThenMove,
+    Action::GitStatus,
 ];
 
 /// What the owner did, to check afterwards.
@@ -84,6 +97,22 @@ fn ok(git: Git, dir: &Path, args: &[&str]) -> String {
     let (code, out) = git(dir, args);
     assert_eq!(code, 0, "git {args:?} in {}: {out}", dir.display());
     out
+}
+
+/// GAP: a git write the owner tries that git refuses (a stale
+/// `index.lock`, say): the action does not apply, the cell is skipped and
+/// counted (`skipped_by_git`).
+fn try_ok(git: Git, dir: &Path, args: &[&str]) -> Option<String> {
+    let (code, out) = git(dir, args);
+    if code != 0 {
+        eprintln!(
+            "SKIP-BY-GIT git {args:?} in {}: {}",
+            dir.display(),
+            out.lines().next().unwrap_or("")
+        );
+        return None;
+    }
+    Some(out)
 }
 
 fn git_works(git: Git, tree: &Path) -> bool {
@@ -165,7 +194,7 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
             owner
                 .files
                 .push(write(target, "owner-staged.txt", "staged by the owner\n"));
-            ok(git, target, &["add", "owner-staged.txt"]);
+            try_ok(git, target, &["add", "owner-staged.txt"])?;
             owner.staged = Some((target.to_path_buf(), "owner-staged.txt".to_string()));
         }
         Action::Commit => {
@@ -177,8 +206,8 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
                 "owner-commit.txt",
                 "committed by the owner\n",
             ));
-            ok(git, target, &["add", "owner-commit.txt"]);
-            ok(git, target, &["commit", "-q", "-m", "owner's commit"]);
+            try_ok(git, target, &["add", "owner-commit.txt"])?;
+            try_ok(git, target, &["commit", "-q", "-m", "owner's commit"])?;
             owner.commit = Some(ok(git, target, &["rev-parse", "HEAD"]).trim().to_string());
             owner.provable = false;
         }
@@ -311,9 +340,57 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
                 owner
                     .files
                     .push(write(target, "owner-staged.txt", "staged by the owner\n"));
-                ok(git, target, &["add", "owner-staged.txt"]);
+                try_ok(git, target, &["add", "owner-staged.txt"])?;
                 owner.staged = Some((target.to_path_buf(), "owner-staged.txt".to_string()));
             }
+        }
+        Action::SwitchBranch => {
+            if !git_works(git, target) {
+                return None;
+            }
+            try_ok(git, target, &["switch", "-q", "-c", "owner-side"])?;
+            owner.provable = false;
+        }
+        Action::SymlinkTree => {
+            if !fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+            write(target, "owner/linked.md", "behind a symlink\n");
+            let real = target.with_file_name(format!(
+                "{}-real",
+                target.file_name().unwrap().to_string_lossy()
+            ));
+            fs::rename(target, &real).unwrap();
+            std::os::unix::fs::symlink(&real, target).unwrap();
+            owner
+                .files
+                .push((real.join("owner/linked.md"), b"behind a symlink\n".to_vec()));
+            owner.provable = false;
+        }
+        Action::CommitThenMove => {
+            if !git_works(git, target) {
+                return None;
+            }
+            write(target, "owner-commit.txt", "committed by the owner\n");
+            try_ok(git, target, &["add", "owner-commit.txt"])?;
+            try_ok(git, target, &["commit", "-q", "-m", "owner's commit"])?;
+            owner.commit = Some(ok(git, target, &["rev-parse", "HEAD"]).trim().to_string());
+            let away = target.with_file_name(format!(
+                "{}-moved",
+                target.file_name().unwrap().to_string_lossy()
+            ));
+            fs::rename(target, &away).unwrap();
+            owner.files.push((
+                away.join("owner-commit.txt"),
+                b"committed by the owner\n".to_vec(),
+            ));
+            owner.provable = false;
+        }
+        Action::GitStatus => {
+            if !git_works(git, target) {
+                return None;
+            }
+            try_ok(git, target, &["status", "--porcelain"])?;
         }
         Action::HandMade => {
             if exists {
@@ -425,6 +502,65 @@ pub fn printed_commands(text: &str) -> Vec<String> {
     out
 }
 
+/// GAP (review-scratch): the strings of every JSON `"commands": [...]`
+/// array in `text`, which `printed_commands` (backticks only) never sees.
+pub fn json_commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\"commands\"") {
+        rest = &rest[at + 10..];
+        let body = rest.trim_start().trim_start_matches(':').trim_start();
+        if !body.starts_with('[') {
+            continue;
+        }
+        let mut chars = body[1..].chars();
+        let mut cur: Option<String> = None;
+        while let Some(c) = chars.next() {
+            if let Some(s) = cur.as_mut() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some('n') => s.push('\n'),
+                        Some('t') => s.push('\t'),
+                        Some(o) => s.push(o),
+                        None => break,
+                    },
+                    '"' => out.push(cur.take().unwrap()),
+                    o => s.push(o),
+                }
+            } else if c == ']' {
+                break;
+            } else if c == '"' {
+                cur = Some(String::new());
+            }
+        }
+    }
+    out
+}
+
+/// GAP (review-scratch): the `ckpt ...` commands printed in backticks
+/// that an owner would run as printed (no `<placeholder>`), minus the ones
+/// whose point is to delete (`reclaim`).
+pub fn printed_ckpt_commands(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let span = after[..close].trim();
+        rest = &after[close + 1..];
+        if span.starts_with("ckpt ws ")
+            && !span.contains('<')
+            && !span.contains(" reclaim ")
+            && span.split_whitespace().count() >= 4
+        {
+            out.push(span.to_string());
+        }
+    }
+    out
+}
+
 /// R6: follow each printed command as printed (the owner did), from the
 /// project; return what broke.
 pub fn follow(
@@ -436,6 +572,8 @@ pub fn follow(
     cell: &str,
 ) -> Vec<String> {
     let mut commands: Vec<String> = said.iter().flat_map(|s| printed_commands(s)).collect();
+    // GAP: commands ckpt prints in JSON `commands` arrays are followed too.
+    commands.extend(said.iter().flat_map(|s| json_commands(s)));
     commands.sort();
     commands.dedup();
     if commands.is_empty() {
@@ -522,4 +660,152 @@ pub fn ckpt_locks(common: &Path) -> Vec<String> {
         .filter(|(_, reason)| reason.starts_with("ckpt "))
         .map(|(admin, reason)| format!("{admin}: {reason}"))
         .collect()
+}
+
+/// GAP R7 (review-scratch): a workspace ckpt recorded as ready and attached
+/// is what git says it is: git works in it, HEAD is the planned ref and
+/// commit (unless the owner moved it), the index differs from HEAD only by
+/// what the owner staged, and `git status` lists only what was there
+/// before (`baseline`, paths) or what the owner wrote.
+#[allow(clippy::too_many_arguments)]
+pub fn git_truth(
+    git: Git,
+    tree: &Path,
+    owner: &Owner,
+    want_ref: Option<&str>,
+    want_head: &str,
+    head_may_move: bool,
+    baseline: &[String],
+    cell: &str,
+) -> Vec<String> {
+    let mut broken = Vec::new();
+    if !git_works(git, tree) {
+        return vec![format!(
+            "{cell}: R7 ready and attached, but git does not work in {}",
+            tree.display()
+        )];
+    }
+    let real = fs::canonicalize(tree).unwrap_or_else(|_| tree.to_path_buf());
+    let mine: Vec<String> = owner
+        .files
+        .iter()
+        .filter_map(|(p, _)| {
+            let p = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            p.strip_prefix(&real)
+                .ok()
+                .map(|r| r.to_string_lossy().into_owned())
+        })
+        .collect();
+    let ours = |path: &str| {
+        mine.iter()
+            .any(|m| m == path || m.starts_with(&format!("{path}/")))
+            || baseline.iter().any(|b| b == path)
+    };
+    if !head_may_move {
+        let (_, sym) = git(tree, &["symbolic-ref", "-q", "HEAD"]);
+        let (_, head) = git(tree, &["rev-parse", "HEAD"]);
+        let sym = sym.trim();
+        if want_ref.is_some_and(|w| w != sym) || (want_ref.is_none() && !sym.is_empty()) {
+            broken.push(format!(
+                "{cell}: R7 ready on {sym:?}, the record says {want_ref:?}"
+            ));
+        }
+        if head.trim() != want_head {
+            broken.push(format!(
+                "{cell}: R7 ready at {}, the record says {want_head}",
+                head.trim()
+            ));
+        }
+    }
+    let (_, cached) = git(tree, &["diff", "--cached", "--name-status", "HEAD"]);
+    let wrong: Vec<&str> = cached
+        .lines()
+        .filter(|l| {
+            let path = l.split('\t').nth(1).unwrap_or("");
+            !mine.iter().any(|m| m == path)
+        })
+        .collect();
+    if !wrong.is_empty() {
+        broken.push(format!(
+            "{cell}: R7 the index of the ready tree differs from HEAD by what the owner did not \
+             stage: {} entries, first {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(3)]
+        ));
+    }
+    let (_, status) = git(tree, &["status", "--porcelain", "--untracked-files=all"]);
+    let extra: Vec<&str> = status
+        .lines()
+        .filter(|l| l.len() > 3 && !ours(l[3..].trim_matches('"')))
+        .collect();
+    if !extra.is_empty() {
+        broken.push(format!(
+            "{cell}: R7 `git status` of the ready tree lists {} path(s) nobody changed, first {:?}",
+            extra.len(),
+            &extra[..extra.len().min(3)]
+        ));
+    }
+    broken
+}
+
+/// The owner's files under `tree`, as paths relative to it.
+pub fn owner_paths(owner: &Owner, tree: &Path) -> Vec<String> {
+    owner
+        .files
+        .iter()
+        .filter_map(|(p, _)| p.strip_prefix(tree).ok())
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `git status --porcelain` paths (untracked files listed one by one).
+pub fn status_paths(git: Git, tree: &Path) -> Vec<String> {
+    git(tree, &["status", "--porcelain", "--untracked-files=all"])
+        .1
+        .lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| l[3..].trim_matches('"').to_string())
+        .collect()
+}
+
+/// Actions after which the run is still provably the run's and nothing
+/// the owner did stands in its way: the run should finish (GAP R3+).
+pub fn should_finish(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Nothing
+            | Action::OwnerFile
+            | Action::StageEdit
+            | Action::RmMarker
+            | Action::Prune
+            | Action::RmStaging
+            | Action::GitStatus
+    )
+}
+
+/// GAP R6+: every `ckpt ...` command printed in backticks (no placeholder,
+/// no reclaim), followed as printed: none is a usage error or hangs.
+pub fn follow_ckpt(
+    run: &dyn Fn(&[&str]) -> (i32, String),
+    said: &[String],
+    cell: &str,
+) -> Vec<String> {
+    let mut commands: Vec<String> = said.iter().flat_map(|s| printed_ckpt_commands(s)).collect();
+    commands.sort();
+    commands.dedup();
+    let mut broken = Vec::new();
+    for command in &commands {
+        let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+        let (code, out) = run(&words);
+        eprintln!("{cell}: following `{command}`: {code}");
+        if code == -9 {
+            broken.push(format!("{cell}: R6+ following `{command}` hung"));
+        } else if out.contains("[cli/") {
+            broken.push(format!(
+                "{cell}: R6+ the printed `{command}` is not a command ckpt takes: {}",
+                out.lines().next().unwrap_or("")
+            ));
+        }
+    }
+    broken
 }

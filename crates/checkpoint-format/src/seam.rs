@@ -118,6 +118,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-restore:staged-recorded-unplaced",
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
+    "ws-restore:git-moved-unrepaired",
+    "ws-restore:git-indexed-unmoved",
     "ws-restore:git-attached-record-unfinished",
     "ws-restore:ready-lock-unremoved",
     // `ws new`: the windows between the intent and the ready record. Proven
@@ -127,6 +129,10 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:placing-recorded",
     "ws-new:placed-git-unattached",
     "ws-new:git-added-unmarked",
+    "ws-new:git-moved-unrepaired",
+    "ws-new:git-indexed-unmoved",
+    "ws-new:index-written-unlinked",
+    "ws-new:excluded-unmarked",
     "ws-new:attached-record-unfinished",
     "ws-new:ready-lock-unremoved",
     // `ckpt ws new --recycle`: a released tree turned into a new workspace in
@@ -187,6 +193,8 @@ pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
     "ws-restore:staged-recorded-unplaced",
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
+    "ws-restore:git-moved-unrepaired",
+    "ws-restore:git-indexed-unmoved",
     "ws-restore:git-attached-record-unfinished",
     "ws-restore:ready-lock-unremoved",
 ];
@@ -203,6 +211,10 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:placing-recorded",
     "ws-new:placed-git-unattached",
     "ws-new:git-added-unmarked",
+    "ws-new:git-moved-unrepaired",
+    "ws-new:git-indexed-unmoved",
+    "ws-new:index-written-unlinked",
+    "ws-new:excluded-unmarked",
     "ws-new:attached-record-unfinished",
     "ws-new:ready-lock-unremoved",
 ];
