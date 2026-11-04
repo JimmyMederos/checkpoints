@@ -27,6 +27,19 @@
 # and after each timed step. The recycled tree is checked: `git status`
 # clean, HEAD the new commit.
 #
+# BENCH_FLEET=1 builds the way a typical agent fleet does: CARGO_BUILD_JOBS
+# (BENCH_JOBS, default 4), no incremental compilation, and a compiler cache
+# (sccache, BENCH_SCCACHE or the one on PATH) PRIVATE to the round: its own
+# SCCACHE_DIR in the scratch and its own server port, so a cache the host
+# already runs is never read or written. Each round's cache starts empty and
+# is filled by that round's builds (the previous agent's first), as a
+# shared fleet cache would hold the old commit's units. BENCH_ROUNDS
+# (default 1) repeats every layout.
+#
+# The order in each round: the previous agent's workspace at <old rev> and
+# its build (untimed), then the fresh workspace and its build, then the
+# recycle of the previous agent's tree and its build.
+#
 # BENCH_SYNC=0 passes --no-sync to both `ws new` and the recycle (git does
 # not fsync a checkout by default either; the synced default is what a
 # crash-safe tree costs).
@@ -53,6 +66,7 @@ sync_flag=()
 scratch=$(mktemp -d "${BENCH_DIR:-${TMPDIR:-/tmp}}/ckpt-bench-recycle.XXXXXX")
 cache=${BENCH_CACHE:-$scratch/cache}
 cleanup() {
+  stop_sccache
   git -C "$scratch/src" worktree prune >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
@@ -67,6 +81,17 @@ export GIT_AUTHOR_NAME=bench GIT_AUTHOR_EMAIL=bench@example.com
 export GIT_COMMITTER_NAME=bench GIT_COMMITTER_EMAIL=bench@example.com
 [ "${BENCH_KEEP_WRAPPER:-0}" = 1 ] || unset RUSTC_WRAPPER
 unset CARGO_TARGET_DIR
+fleet=${BENCH_FLEET:-0}
+rounds=${BENCH_ROUNDS:-1}
+if [ "$fleet" = 1 ]; then
+  sccache_bin=${BENCH_SCCACHE:-$(command -v sccache)}
+  export CARGO_BUILD_JOBS=${BENCH_JOBS:-4} CARGO_INCREMENTAL=0
+  export RUSTC_WRAPPER="$sccache_bin" SCCACHE_CLIENT_SIDE=1 SCCACHE_CACHE_SIZE=20G
+  export SCCACHE_SERVER_PORT=$((40000 + RANDOM % 10000))
+fi
+stop_sccache() {
+  [ "$fleet" = 1 ] && "$sccache_bin" --stop-server >/dev/null 2>&1 || true
+}
 
 git clone -q --no-local --no-checkout "$src_repo" "$scratch/src"
 src="$scratch/src"
@@ -114,37 +139,44 @@ path_of() { (cd "$src" && "$bin" ws path "$1"); }
 
 echo "repository: $files tracked files; $old_rev -> $new_rev: $drift path(s) differ"
 echo "build: ${BENCH_WRAP:+$BENCH_WRAP }$build_cmd; ${sync_flag[*]:-synced}"
+for round in $(seq 1 "$rounds"); do
 for layout in $layouts; do
-  echo "== layout: $layout (load $(load))"
-  t_new=$(ckpt_ms ws new "fresh-$layout" --rev "$new" "${sync_flag[@]}")
-  fresh=$(path_of "fresh-$layout")
-  l0=$(load)
-  t_fresh_build=$(build_in "$fresh" "$layout")
-  echo "fresh:   ws new ${t_new} ms; build ${t_fresh_build} ms (load $l0 -> $(load)); total $((t_new + t_fresh_build)) ms"
-
-  ckpt_ms ws new "old-$layout" --rev "$old" >/dev/null
-  prev=$(path_of "old-$layout")
+  tag="$layout-$round"
+  if [ "$fleet" = 1 ]; then
+    stop_sccache
+    export SCCACHE_DIR="$scratch/sccache-$tag"
+  fi
+  echo "== round $round, layout: $layout (load $(load))"
+  ckpt_ms ws new "old-$tag" --rev "$old" "${sync_flag[@]}" >/dev/null
+  prev=$(path_of "old-$tag")
   l0=$(load)
   t_old_build=$(build_in "$prev" "$layout")
   echo "old:     build at $old_rev ${t_old_build} ms (load $l0 -> $(load)) (the previous agent's; not counted)"
   printf 'SECRET=1\n' >"$prev/.env"
   mkdir -p "$prev/notes" && printf 'handoff\n' >"$prev/notes/HANDOFF.md"
-  (cd "$src" && "$bin" ws release "old-$layout" >/dev/null)
+  (cd "$src" && "$bin" ws release "old-$tag" >/dev/null)
+
   l0=$(load)
-  t_rec=$(ckpt_ms ws new "next-$layout" --recycle --sudo-scan --rev "$new" --json "${sync_flag[@]}")
-  cp "$scratch/last.log" "$scratch/recycle-$layout.json"
-  next=$(path_of "next-$layout")
+  t_new=$(ckpt_ms ws new "fresh-$tag" --rev "$new" "${sync_flag[@]}")
+  fresh=$(path_of "fresh-$tag")
+  l1=$(load)
+  t_fresh_build=$(build_in "$fresh" "$layout")
+  echo "fresh:   ws new ${t_new} ms (load $l0); build ${t_fresh_build} ms (load $l1 -> $(load)); total $((t_new + t_fresh_build)) ms"
+
+  l0=$(load)
+  t_rec=$(ckpt_ms ws new "next-$tag" --recycle-from "old-$tag" --sudo-scan --rev "$new" --json "${sync_flag[@]}")
+  cp "$scratch/last.log" "$scratch/recycle-$tag.json"
+  next=$(path_of "next-$tag")
   [ "$next" = "$prev" ] || { echo "bench: the recycle did not take $prev (took $next)" >&2; exit 1; }
   [ -z "$(git -C "$next" status --porcelain)" ] || { echo "bench: git status is not clean" >&2; exit 1; }
   [ "$(git -C "$next" rev-parse HEAD)" = "$new" ] || { echo "bench: HEAD is not $new_rev" >&2; exit 1; }
+  l1=$(load)
   t_rec_build=$(build_in "$next" "$layout")
-  counts=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(f"{k} {d[k]}" for k in ("removed","written","kept","rehashed")), "; steps", d["elapsed_ms"])' "$scratch/recycle-$layout.json")
-  echo "recycle: ws new --recycle ${t_rec} ms ($counts; load $l0); build ${t_rec_build} ms (load $(load)); total $((t_rec + t_rec_build)) ms"
+  counts=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(f"{k} {d[k]}" for k in ("removed","written","kept","rehashed")), "; steps", d["elapsed_ms"])' "$scratch/recycle-$tag.json")
+  echo "recycle: ws new --recycle ${t_rec} ms ($counts; load $l0); build ${t_rec_build} ms (load $l1 -> $(load)); total $((t_rec + t_rec_build)) ms"
   echo "saved:   $(((t_new + t_fresh_build) - (t_rec + t_rec_build))) ms per workspace"
-  # Free the disk before the next layout.
-  for tree in "$fresh" "$next"; do
-    rm -rf "$tree"
-  done
-  rm -rf "$cache/target"
+  # Free the disk before the next case.
+  rm -rf "$fresh" "$next" "$cache/target" "${SCCACHE_DIR:-$scratch/none}"
   git -C "$src" worktree prune
+done
 done
