@@ -391,6 +391,15 @@ pub fn check(w: &World, action: Action) -> Outcome {
             .into_iter()
             .map(|failure| format!("{failure} (after printed advice)")),
     );
+    // Recovery includes the next writing verb and the advice it printed.
+    // Keep the earlier ready-state check too: release must not hide a bad tree.
+    if action == Action::Nothing && state(now.as_ref()) == "ready" {
+        outcome.broken.extend(
+            snapshot_difference(w, action, &owner)
+                .into_iter()
+                .map(|failure| format!("{failure} (after release/advice)")),
+        );
+    }
     outcome.output = format!(
         "owner action {action:?}: completed={}, diagnostic={:?}\n{}",
         outcome.action_completed,
