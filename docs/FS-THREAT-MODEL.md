@@ -95,7 +95,7 @@ broker, whose design and prototype are archived at tag
   `reconcile/src/moved_restore_tests/resolve.rs :: parent_link_swap_escapes_and_refuses`;
   `reconcile/src/moved_restore_tests/write.rs :: create_through_link_to_absent_target_escapes_at_ancestor`;
   `restore/tests/g4_conf_windows.rs :: junction_parent_swap_refuses` (Windows);
-  `fs/tests/windows_leg.rs :: the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory` (Windows).
+  `fs/tests/windows_leg/containment.rs :: the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory` (Windows).
 - A6. **Case and Unicode collisions.** On case-insensitive destinations the
   planner folds case, refuses folded collisions and names every member of the
   group. `prove` applies the same comparison as restore (a **correction**: the
