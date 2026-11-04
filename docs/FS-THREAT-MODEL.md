@@ -629,7 +629,7 @@ Rules:
   `apply_raises_named_roles_only_and_never_lowers`;
   `history/tests/hostile.rs :: record_above_old_default_within_calibrated_bound_reads`;
   `salvage/tests/budgets.rs :: operator_budget_flag_recovers_the_oversized_journal_line`;
-  `cli/src/store.rs :: config_over_calibrated_bound_opens_under_operator_raised_budget`.
+  `cli/src/store/tests.rs :: config_over_calibrated_bound_opens_under_operator_raised_budget`.
 - B4. Parser depth: the parser bounds nesting at `MAX_DEPTH = 1024`
   (`format/src/parse.rs`); the parser and the canonicaliser are iterative, so
   depth is a counter and not stack. A breach on read is cannot-tell class.

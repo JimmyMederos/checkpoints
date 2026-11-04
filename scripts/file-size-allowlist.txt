@@ -6,10 +6,7 @@
 1002 crates/checkpoint-capture/src/walk.rs
 1202 crates/checkpoint-capture/tests/capture_lane.rs
 1593 crates/checkpoint-cli/src/help.rs
-1126 crates/checkpoint-cli/src/store.rs
 1263 crates/checkpoint-cli/src/ws_stale_verbs.rs
-2696 crates/checkpoint-cli/tests/cli/file_verbs/resolve.rs
-1168 crates/checkpoint-cli/tests/save_discovery.rs
 2337 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
 1535 crates/checkpoint-cli/tests/ws_restore.rs
 1051 crates/checkpoint-fs/src/rooted/tree.rs

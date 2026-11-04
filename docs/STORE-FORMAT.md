@@ -274,7 +274,7 @@ not a power of two above 1, `r` or `p` zero, or a memory cost past `maxmem` is
 `env/bad-kdf-params`, never a panic or an unbounded allocation. The defaults
 (`N` 2^15, `r` 8, `p` 1, 32 MiB) are unchanged. Tests:
 `integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
-`cli/src/store.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
+`cli/src/store/keys/tests.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
 
 The master key comes from the operator's key input (`--key-file` bytes or
 `CHECKPOINT_ENV_KEY` bytes) by ONE rule (H125): exactly 32 bytes are the key;
@@ -300,7 +300,7 @@ Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base6
 `a_fallback_never_rescues_tampering_or_malformation`,
 `input_no_variable_could_hold_gets_no_environment_reading`;
 `cli/tests/cli/key_routes.rs`;
-`cli/src/store.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`,
+`cli/src/store/keys/tests.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`,
 `a_fallback_stretch_never_runs_above_the_default_cost`,
 `mixed_keys_open_per_value_and_tampering_still_fails`.
 
@@ -389,7 +389,7 @@ retired ones.
   MUST ignore a record's absence of `lineage` (the original engine wrote none; such a
   record blocks but cannot be resolved by `--continue` or `--abort`) and MUST treat a
   malformed `lineage` as an unreadable record. `restore/restore.guard` is an empty
-  file used only as an OS advisory lock; it carries no data. Tests: `cli/tests/cli/file_verbs/resolve.rs`,
+  file used only as an OS advisory lock; it carries no data. Tests: `cli/tests/cli/file_verbs/resolve/`,
   `store/tests/gc/rescue.rs :: the_target_and_every_rescue_of_an_open_restore_survive_collection`,
   `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue`,
   `store/tests/gc/rescue.rs :: a_head_named_by_an_in_flight_restore_intent_is_never_closed`.

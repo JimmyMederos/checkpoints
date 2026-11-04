@@ -1,0 +1,483 @@
+use super::super::support::{run, run_bounded, run_paused};
+use super::{
+    code_of, edit_all, files, interrupted_load, phase, project, saved, store_bytes, write,
+    LOAD_YES, RECORD,
+};
+
+// ---------------------------------------------------------------------------
+// R7: the other verbs
+// ---------------------------------------------------------------------------
+
+/// While the record is on disk, every verb that saves a tree or moves a head
+/// refuses and changes nothing.
+#[test]
+fn verbs_that_save_a_tree_or_move_a_head_refuse_while_a_restore_is_interrupted() {
+    let temp = interrupted_load("resolve-guarded");
+    let before = store_bytes(&temp);
+    let tree = files(&temp);
+    for (args, code) in [
+        (
+            vec!["save", "--root", "./work", "--store", ".checkpoints"],
+            "save/interrupted-restore-present",
+        ),
+        (
+            vec!["fork", "main", "side", "--yes"],
+            "head/interrupted-restore-present",
+        ),
+        (
+            vec!["fork", "main", "--load", "--yes"],
+            "head/interrupted-restore-present",
+        ),
+        (
+            vec!["overwrite", "main", "pre-load-0000", "--yes"],
+            "head/interrupted-restore-present",
+        ),
+        (
+            vec!["delete", "main", "--force"],
+            "head/interrupted-restore-present",
+        ),
+        (vec!["undo"], "head/interrupted-restore-present"),
+        (vec!["redo"], "head/interrupted-restore-present"),
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), code, "{args:?}: {}", out.stderr);
+        assert!(
+            out.stderr.contains("--continue"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert_eq!(store_bytes(&temp), before, "{args:?}");
+        assert_eq!(files(&temp), tree, "{args:?}");
+    }
+}
+
+/// R8, mutation N24 of PR #4 review 2. The record is read AFTER the shared
+/// guard is taken, never before: a restore that began and was interrupted
+/// between a read and a later guard would be missed, and the save would
+/// record the half-restored tree. Paused with the guard held and the record
+/// not yet read, a restore started now must be refused as running (a read made
+/// before the guard would leave the guard free and the restore would run).
+#[test]
+fn a_restore_cannot_begin_between_the_guard_and_the_record_read_of_a_save() {
+    let temp = project("r8-order");
+    edit_all(&temp);
+    let before = files(&temp);
+    let mut restore = None;
+    let out = run_paused(
+        &temp.0,
+        "restore:guard-held-before-record-read",
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+        || {
+            restore = Some(run(
+                &temp.0,
+                &[
+                    "restore-files",
+                    "main",
+                    "--root",
+                    "./work",
+                    "--yes",
+                    "--confirm-unusual",
+                ],
+            ));
+        },
+    );
+    let restore = restore.expect("the seam engaged");
+    assert_eq!(restore.code, 1, "{}{}", restore.stdout, restore.stderr);
+    assert_eq!(code_of(&restore), "restore/another-restore-running");
+    assert_eq!(
+        files(&temp),
+        before,
+        "the restore must not have touched the tree"
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+// ---------------------------------------------------------------------------
+// R8: concurrency
+// ---------------------------------------------------------------------------
+
+/// A restore that is running holds the guard. Another restore, a `--continue`
+/// and `save` are refused as "running", not mistaken for an interrupted one,
+/// and nothing they would have done is done.
+#[test]
+fn a_restore_that_is_running_is_not_an_interrupted_one() {
+    let temp = interrupted_load("resolve-running");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let tree = files(&temp);
+    let mut seen = Vec::new();
+    let out = run_paused(&temp.0, "restore:rescued-before-intent", &args, || {
+        for second in [
+            vec!["load", "--continue", "--yes", "--confirm-unusual"],
+            vec!["load", "--abort", "--yes", "--confirm-unusual"],
+            vec!["load", "--abort", "--dry-run"],
+            vec!["restore-files", "main", "--yes", "--confirm-unusual"],
+            vec!["save", "--root", "./work", "--store", ".checkpoints"],
+        ] {
+            let other = run(&temp.0, &second);
+            seen.push((second.join(" "), other.code, code_of(&other)));
+        }
+        assert_eq!(files(&temp), tree);
+    });
+    // Only the paused run holds the guard before it takes the lock in the
+    // executor; the second callers saw it held (or, for the unlocked first
+    // look, refused because the record blocks): none of them did anything.
+    for (cmd, code, refusal) in &seen {
+        assert_eq!(*code, 1, "{cmd}: {refusal}");
+    }
+    assert!(
+        seen.iter()
+            .filter(|(_, _, c)| c == "restore/another-restore-running")
+            .count()
+            >= 3,
+        "{seen:?}"
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(files(&temp), saved());
+}
+
+/// `--continue` read the record, showed it, and the record changed before the
+/// run began (another ckpt process finished or replaced it): refuse.
+#[test]
+fn a_record_that_changed_after_it_was_read_is_refused() {
+    let temp = interrupted_load("resolve-record-changed");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let tree = files(&temp);
+    let out = run_paused(&temp.0, "load:planned-before-confirm", &args, || {
+        let text = std::fs::read_to_string(temp.0.join(RECORD)).unwrap();
+        std::fs::write(
+            temp.0.join(RECORD),
+            text.replace("\"attempt\": 1", "\"attempt\": 7"),
+        )
+        .unwrap();
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(code_of(&out), "restore/record-changed", "{}", out.stderr);
+    assert_eq!(files(&temp), tree);
+    assert_ne!(phase(&temp), "complete");
+}
+
+/// A load of a checkpoint with no files lane only moves the pointer, which is
+/// what `save` and the next rescue are made against: it is refused too.
+#[test]
+fn a_pointer_only_load_is_refused_while_a_restore_is_interrupted() {
+    let temp = interrupted_load("resolve-pointer-only");
+    let publisher = checkpoint_store::Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    checkpoint_store::checkpoint(
+        &publisher,
+        "resolve",
+        "root",
+        || 1_767_225_600_000,
+        &checkpoint_store::CheckpointArgs {
+            head: Some("side"),
+            ..checkpoint_store::CheckpointArgs::new(vec![], "2026-08-25T12:00:00.000Z")
+        },
+    )
+    .unwrap();
+    let before = store_bytes(&temp);
+    for args in [
+        vec!["load", "side", "--yes"],
+        vec!["load", "side", "--dry-run"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/incomplete-restore-present");
+        assert_eq!(store_bytes(&temp), before, "{args:?}");
+    }
+}
+
+/// A restore that has rescued and not yet recorded anything leaves no record
+/// for `save` to find; the guard is what tells `save` (and the head verbs)
+/// that the tree is about to change under them.
+#[test]
+fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_record_exists() {
+    // Every restore verb holds the guard for the length of its run.
+    let runs: [&[&str]; 3] = [
+        &LOAD_YES,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "a.txt",
+        ],
+    ];
+    for running in runs {
+        let temp = project("resolve-running-no-record");
+        edit_all(&temp);
+        let mut seen = Vec::new();
+        let out = run_paused(&temp.0, "restore:rescued-before-intent", running, || {
+            assert!(!temp.0.join(RECORD).exists());
+            for args in [
+                vec!["save", "--root", "./work", "--store", ".checkpoints"],
+                vec!["fork", "main", "side", "--yes"],
+                vec!["undo"],
+            ] {
+                let other = run(&temp.0, &args);
+                seen.push((args.join(" "), other.code, code_of(&other)));
+            }
+        });
+        assert_eq!(out.code, 0, "{running:?}: {}{}", out.stdout, out.stderr);
+        for (cmd, code, refusal) in &seen {
+            assert_eq!(*code, 1, "{running:?}: {cmd}");
+            assert_eq!(
+                refusal, "restore/another-restore-running",
+                "{running:?}: {cmd}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R8 (PR #4 review 1, item 3): a restore cannot begin in the middle of a save
+// ---------------------------------------------------------------------------
+
+/// `save` checked for a restore only at entry, so a restore that began after
+/// the check could rewrite the tree while the save was walking it and the
+/// checkpoint would record half of one tree and half of another. The save now
+/// holds the restore guard (shared) for its whole run. Paused after the tree
+/// has been listed and before any file is read, every kind of restore is
+/// refused, a dry run is not, and the save records the tree it started with.
+#[test]
+fn a_restore_cannot_begin_while_a_save_is_capturing() {
+    let temp = project("r8-save");
+    edit_all(&temp);
+    let before = files(&temp);
+    let save = ["save", "--root", "./work", "--store", ".checkpoints"];
+    let mut seen: Vec<(String, i32, String)> = Vec::new();
+    let out = run_paused(&temp.0, "save:walked-before-read", &save, || {
+        let attempts: [&[&str]; 3] = [
+            &LOAD_YES,
+            &[
+                "restore-files",
+                "main",
+                "--root",
+                "./work",
+                "--yes",
+                "--confirm-unusual",
+            ],
+            &[
+                "take",
+                "main",
+                "--root",
+                "./work",
+                "--yes",
+                "--confirm-unusual",
+                "--",
+                "a.txt",
+            ],
+        ];
+        for args in attempts {
+            let other = run(&temp.0, args);
+            seen.push((args.join(" "), other.code, code_of(&other)));
+        }
+        // Looking is not excluded: a dry run beside a save, and beside
+        // another dry run.
+        for args in [
+            vec!["load", "main", "--root", "./work", "--dry-run"],
+            vec!["restore-files", "main", "--root", "./work", "--dry-run"],
+        ] {
+            let look = run(&temp.0, &args);
+            seen.push((
+                format!("{} (dry)", args.join(" ")),
+                look.code,
+                code_of(&look),
+            ));
+        }
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for (cmd, code, refusal) in &seen {
+        if cmd.ends_with("(dry)") {
+            assert_eq!(*code, 0, "{cmd}: {refusal}");
+        } else {
+            assert_eq!(*code, 1, "{cmd}");
+            assert_eq!(refusal, "restore/another-restore-running", "{cmd}");
+        }
+    }
+    assert_eq!(files(&temp), before, "no restore touched the tree");
+    // And the guard is released when the save ends.
+    let after = run(&temp.0, &LOAD_YES);
+    assert_eq!(after.code, 0, "{}{}", after.stdout, after.stderr);
+}
+
+/// The same for a head change (`fork`, which holds the store lock and is
+/// paused before it creates the head): the guard is held for the operation.
+#[test]
+fn a_restore_cannot_begin_while_a_head_is_being_changed() {
+    let temp = project("r8-head");
+    edit_all(&temp);
+    let before = files(&temp);
+    let mut refused = None;
+    let out = run_paused(
+        &temp.0,
+        "fork:under-lock-pre-create",
+        &["fork", "main", "side", "--yes"],
+        || {
+            let other = run_bounded(&temp.0, &LOAD_YES, 20);
+            refused = Some((other.code, code_of(&other)));
+        },
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        refused,
+        Some((1, "restore/another-restore-running".to_string()))
+    );
+    assert_eq!(files(&temp), before);
+}
+
+// ---------------------------------------------------------------------------
+// Mutation survivors of PR #4 (item 5)
+// ---------------------------------------------------------------------------
+
+/// The entry probe of `load`, `take` and `restore-files`: a dry run that starts
+/// while a restore is running says so instead of printing a plan nobody can
+/// run beside it. (Survivors: the probe removed from load, and from take.)
+#[test]
+fn a_dry_run_is_refused_while_a_restore_is_running() {
+    let runs: [&[&str]; 3] = [
+        &LOAD_YES,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "a.txt",
+        ],
+    ];
+    for running in runs {
+        let temp = project("m5-dry-while-running");
+        edit_all(&temp);
+        let mut seen = Vec::new();
+        let out = run_paused(&temp.0, "restore:rescued-before-intent", running, || {
+            for dry in [
+                vec!["load", "main", "--root", "./work", "--dry-run"],
+                vec!["restore-files", "main", "--root", "./work", "--dry-run"],
+                vec![
+                    "take",
+                    "main",
+                    "--root",
+                    "./work",
+                    "--dry-run",
+                    "--",
+                    "a.txt",
+                ],
+            ] {
+                let other = run(&temp.0, &dry);
+                seen.push((dry.join(" "), other.code, code_of(&other)));
+            }
+        });
+        assert_eq!(out.code, 0, "{running:?}: {}{}", out.stdout, out.stderr);
+        for (cmd, code, refusal) in &seen {
+            assert_eq!(*code, 1, "{running:?} / {cmd}");
+            assert_eq!(
+                refusal, "restore/another-restore-running",
+                "{running:?} / {cmd}"
+            );
+        }
+    }
+}
+
+/// R8 for every command that holds the store lock: a restore started while one
+/// is working is refused, whichever command it is. (Survivors would be a verb
+/// that checks the guard at entry and then lets it go.)
+#[test]
+fn a_restore_cannot_begin_under_any_command_that_saves_or_moves_a_head() {
+    // `save` is covered by its own test; these are the head verbs.
+    let commands: [(&str, &[&str]); 5] = [
+        ("fork", &["fork", "main", "other", "--yes"]),
+        ("delete", &["delete", "side"]),
+        ("overwrite", &["overwrite", "side", "main", "--yes"]),
+        ("undo", &["undo"]),
+        ("redo", &["redo"]),
+    ];
+    for (name, args) in commands {
+        let temp = project(&format!("r8-verb-{name}"));
+        // A second head to act on, and a second checkpoint so undo has a past.
+        assert_eq!(run(&temp.0, &["fork", "main", "side", "--yes"]).code, 0);
+        write(&temp, "a.txt", "second\n");
+        let save = run(
+            &temp.0,
+            &[
+                "save",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints",
+                "-m",
+                "two",
+            ],
+        );
+        assert_eq!(save.code, 0, "{}{}", save.stdout, save.stderr);
+        if name == "redo" {
+            assert_eq!(run(&temp.0, &["undo"]).code, 0);
+        }
+        let tree = files(&temp);
+        let mut refused = None;
+        let out = run_paused(&temp.0, "store:lock-held-before-work", args, || {
+            let other = run_bounded(&temp.0, &LOAD_YES, 20);
+            refused = Some((other.code, code_of(&other)));
+        });
+        assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
+        assert_eq!(
+            refused,
+            Some((1, "restore/another-restore-running".to_string())),
+            "{name}"
+        );
+        let _ = tree;
+    }
+}
+
+/// A `load` that only moves the pointer holds the guard across the head move.
+#[test]
+fn a_restore_cannot_begin_while_a_pointer_only_load_moves_the_head() {
+    let temp = project("r8-pointer-only");
+    let publisher = checkpoint_store::Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    checkpoint_store::checkpoint(
+        &publisher,
+        "resolve",
+        "root",
+        || 1_767_225_600_000,
+        &checkpoint_store::CheckpointArgs {
+            head: Some("side"),
+            ..checkpoint_store::CheckpointArgs::new(vec![], "2026-08-25T12:00:00.000Z")
+        },
+    )
+    .unwrap();
+    let mut refused = None;
+    let out = run_paused(
+        &temp.0,
+        "store:lock-held-before-work",
+        &["load", "side", "--yes"],
+        || {
+            let other = run_bounded(&temp.0, &LOAD_YES, 20);
+            refused = Some((other.code, code_of(&other)));
+        },
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        refused,
+        Some((1, "restore/another-restore-running".to_string()))
+    );
+}
