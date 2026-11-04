@@ -13,8 +13,8 @@
 //! CAS publication and other parallel schedules are outside this fixture scope.
 //! Clock overrides and product crash/pause seams are never enabled.
 //!
-//! The default is a deterministic stride through each counted process, including
-//! its first and last mutation. `CKPT_KILL_FULL=1` schedules every counted position
+//! The default selects every 32nd mutation and the last mutation in each counted
+//! process, so even short-lived helpers are represented. `CKPT_KILL_FULL=1` schedules every counted position
 //! in all four worlds, both modes and all four owner actions. Full mode rejects
 //! selection overrides. Every selected position must actually be killed exactly
 //! once per mode/action; divergence and missing positions fail, never skip.

@@ -85,7 +85,7 @@ impl Scope {
                 });
                 // A specific match requests every matching boundary, not a
                 // second accidental sample of an already narrow reproduction.
-                if matches && (self.matching.is_some() || i % self.stride == 0 || i == last) {
+                if matches && (self.matching.is_some() || (i + 1) % self.stride == 0 || i == last) {
                     selected.push(position.clone());
                 }
             }
