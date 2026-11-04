@@ -145,7 +145,7 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list. A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-pub(crate) const TAKES_VALUE: [&str; 23] = [
+pub(crate) const TAKES_VALUE: [&str; 24] = [
     "store",
     "project",
     "against",
@@ -169,13 +169,14 @@ pub(crate) const TAKES_VALUE: [&str; 23] = [
     "rev",
     "branch",
     "path",
+    "recycle-from",
 ];
 
 /// Every boolean flag some verb reads. `parse_args` still accepts any flag
 /// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-pub(crate) const BOOLEAN_FLAGS: [&str; 30] = [
+pub(crate) const BOOLEAN_FLAGS: [&str; 32] = [
     "json",
     "help",
     "yes",
@@ -206,6 +207,8 @@ pub(crate) const BOOLEAN_FLAGS: [&str; 30] = [
     "abandon",
     "no-sync",
     "detach",
+    "recycle",
+    "no-fallback",
 ];
 
 /// Every flag some command accepts, and whether it takes a value.

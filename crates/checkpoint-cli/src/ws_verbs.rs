@@ -37,6 +37,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("adopt") => crate::ws_registry_verbs::cmd_ws_adopt(parsed, stdout),
         Some("new") => crate::ws_new_verb::cmd_ws_new(parsed, stdout),
         Some("list") => crate::ws_registry_verbs::cmd_ws_list(parsed, stdout),
+        Some("path") => crate::ws_registry_verbs::cmd_ws_path(parsed, stdout),
         Some("save") => crate::ws_reclaim_verbs::cmd_ws_save(parsed, stdout),
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         Some("restore") => crate::ws_restore_verbs::cmd_ws_restore(parsed, stdout),
@@ -53,7 +54,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed, stdout),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `save`, `run`, `release`, `reclaim` or `restore` (see `ckpt help`)",
+            "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `path`, `save`, `run`, `release`, `reclaim` or `restore` (see `ckpt help`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),

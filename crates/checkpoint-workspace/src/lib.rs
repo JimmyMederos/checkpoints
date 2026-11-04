@@ -21,6 +21,9 @@
 //! - [`restore`]: `ws restore`, the way back from a reclaim: the rescue is
 //!   verified, staged beside the target, compared with the checkpoint
 //!   exactly and renamed into place without replacing anything.
+//! - [`recycle`]: `ws new --recycle`, a released tree turned into a new
+//!   workspace in place (rescued and proven first, then only proven bytes
+//!   removed), so its build output stays warm.
 //! - [`reclaim`]: the one part that acts. `ws save` onto the workspace's own
 //!   head, and `ws reclaim`: rescue, verify, move to trash, delete, record,
 //!   as a resumable state machine.
@@ -40,6 +43,7 @@ mod git_metadata;
 pub mod observe;
 pub mod policy;
 pub mod reclaim;
+pub mod recycle;
 pub mod registry;
 pub mod restore;
 pub mod saved;

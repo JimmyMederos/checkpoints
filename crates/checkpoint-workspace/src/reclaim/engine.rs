@@ -1004,7 +1004,7 @@ impl<'a> Run<'a> {
             .into_iter()
             .filter(|r| {
                 r.workspace_id != self.record.workspace_id
-                    && r.state != STATE_RECLAIMED
+                    && !crate::registry::is_history(&r.state)
                     && Path::new(&r.path) != tree
                     && tree.starts_with(&r.path)
             })

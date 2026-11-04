@@ -91,8 +91,13 @@ fn from_head_it_is_git_s_checkout_clean_and_registered() {
     let out = w.ckpt(&["ws", "list", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("agent-1"));
+    // It lives in the first neutral slot; its name is in the registry.
+    assert_eq!(ws, w.slot("slot-01"));
+    let out = w.ckpt(&["ws", "path", "agent-1"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout.trim(), ws.to_str().unwrap());
     // Nothing is left beside it.
-    assert_eq!(w.ws_root_names(), ["agent-1"]);
+    assert_eq!(w.ws_root_names(), ["slot-01"]);
     // The project itself was not touched.
     assert_eq!(w.git(&w.proj(), &["status", "--porcelain"]), "");
 }
@@ -201,12 +206,13 @@ fn refusals_write_nothing() {
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-branch-exists");
     // The target exists.
-    fs::create_dir_all(w.ws("there")).unwrap();
-    write(&w.ws("there"), "mine.txt", "mine\n");
-    let out = w.ckpt(&["ws", "new", "there"]);
+    let there = w.slot("slot-01");
+    fs::create_dir_all(&there).unwrap();
+    write(&there, "mine.txt", "mine\n");
+    let out = w.ckpt(&["ws", "new", "there", "--path", there.to_str().unwrap()]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-target-exists");
-    assert_eq!(names(&w.ws("there")), ["mine.txt"]);
+    assert_eq!(names(&there), ["mine.txt"]);
     // --branch and --detach together.
     let out = w.ckpt(&["ws", "new", "x", "--branch", "b", "--detach"]);
     assert_eq!(out.code, 2);
@@ -216,7 +222,7 @@ fn refusals_write_nothing() {
     assert_eq!(text(&out.json(), &["method"]), "fast");
     assert!(!w.ws("dry").exists());
     assert_eq!(w.records().len(), before);
-    assert_eq!(w.ws_root_names(), ["there"]);
+    assert_eq!(w.ws_root_names(), ["slot-01"]);
     let branches = w.git(&w.proj(), &["branch", "--list"]);
     assert!(
         !branches.contains("dry") && !branches.contains("there"),
@@ -731,7 +737,7 @@ fn a_linked_worktree_project_passes_on_its_own_worktree_config() {
     let out = w.ckpt_in(&linked, &["ws", "new", "agent", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(text(&out.json(), &["method"]), "fast");
-    let ws = w.base.join("linked.ws/agent");
+    let ws = w.base.join("linked.ws/slot-01");
     let ours = w.git(&ws, &["config", "--worktree", "--get", "user.name"]);
     let reference = w.base.join("ref-linked");
     w.git(

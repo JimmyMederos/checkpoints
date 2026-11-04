@@ -116,6 +116,17 @@ pub struct Known {
     /// Remove ONLY the ignored roots (see [`Known::ignored_only`]): project
     /// data, protected metadata and the directories that hold them stay.
     only_ignored: bool,
+    /// Remove only a chosen set of verified files (see [`Known::selected`]).
+    selected: Option<Selection>,
+}
+
+/// What a selective removal (a recycle) removes and keeps.
+#[derive(Debug, Clone, Default)]
+struct Selection {
+    /// Project-data paths to remove, each through the last look.
+    remove: HashSet<String>,
+    /// Directories that stay even when they are left empty.
+    keep_dirs: HashSet<String>,
 }
 
 impl Known {
@@ -184,6 +195,28 @@ impl Known {
             protected: HashSet::new(),
             unrestricted: false,
             only_ignored: true,
+            selected: None,
+        }
+    }
+
+    /// The same accounting, limited to removing `remove` (a recycle, see
+    /// [`crate::recycle`]): each of those files goes only through the last
+    /// look at its content (H75), exactly as in [`remove_known`]; every other
+    /// verified file stays, and must still carry the stamp it was verified
+    /// with (a first look, without a read: a write after the proof stops the
+    /// removal); a file the accounting does not know (written after the
+    /// proof) stops it too, and is kept. Ignored roots and protected
+    /// metadata are never entered: they stay as they are. A directory is
+    /// removed only when it is left empty and is not in `keep_dirs` (`rmdir`
+    /// cannot remove content); its mode is never changed.
+    pub fn selected(&self, remove: HashSet<String>, keep_dirs: HashSet<String>) -> Known {
+        Known {
+            files: self.files.clone(),
+            ignored: self.ignored.clone(),
+            protected: self.protected.clone(),
+            unrestricted: false,
+            only_ignored: false,
+            selected: Some(Selection { remove, keep_dirs }),
         }
     }
 
@@ -526,6 +559,11 @@ fn remove_into(
             ));
         }
         let region = known.region(rel, inherited);
+        // Selective: ignored roots and protected metadata are carried as they
+        // are, never entered.
+        if known.selected.is_some() && region != Region::Data {
+            continue;
+        }
         // Ignored-only: everything that is not an ignored root, or on the way
         // to one, is left alone (and so is the repository: no gate).
         if known.only_ignored && region != Region::Ignored && !known.leads_to_ignored(rel) {
@@ -581,7 +619,8 @@ fn remove_into(
                     };
                     // Ignored-only never changes a project directory's
                     // mode (directory modes are not in the rescue: H10).
-                    if known.only_ignored && region != Region::Ignored {
+                    if (known.only_ignored && region != Region::Ignored) || known.selected.is_some()
+                    {
                         return Err(first);
                     }
                     match meta.mode {
@@ -602,7 +641,8 @@ fn remove_into(
                     &here,
                 ));
             }
-            let keeps_mode = known.only_ignored && region != Region::Ignored;
+            let keeps_mode =
+                (known.only_ignored && region != Region::Ignored) || known.selected.is_some();
             if let Some(mode) = dir.metadata(name)?.and_then(|meta| meta.mode) {
                 if mode & 0o700 != 0o700 && !keeps_mode {
                     dir.chmod_dir(name, mode | 0o700)?;
@@ -610,6 +650,15 @@ fn remove_into(
             }
             remove_into(&child, &here, region, known, w)?;
             drop(child);
+            // Selective: an emptied directory the result does not need goes
+            // (`rmdir` refuses one that still holds anything: kept).
+            if let Some(selection) = &known.selected {
+                if !selection.keep_dirs.contains(rel) && dir.remove_empty_dir(name).is_ok() {
+                    w.removed.dirs += 1;
+                }
+                (w.after_each)(w.removed.files + w.removed.dirs);
+                continue;
+            }
             // Ignored-only: a directory on the way to an ignored root is
             // project structure, kept even when it is left empty.
             if known.only_ignored && region != Region::Ignored {
@@ -632,6 +681,26 @@ fn remove_into(
             };
             if known.only_ignored && region != Region::Ignored {
                 continue;
+            }
+            if let Some(selection) = &known.selected {
+                match known.files.get(rel) {
+                    None => {
+                        return Err(changed(
+                            rel,
+                            "is not in the rescue (it was written after the tree was proven); \
+                             it was kept",
+                        ))
+                    }
+                    Some(witness) if !may_be_verified(&meta, witness) => {
+                        return Err(changed(
+                            rel,
+                            "differs from the file that was rescued (it was written, replaced \
+                             or re-linked after the tree was proven); it was kept",
+                        ))
+                    }
+                    Some(_) if !selection.remove.contains(rel) => continue,
+                    Some(_) => {}
+                }
             }
             let mut data_witness = None;
             if region == Region::Data && !known.unrestricted {
@@ -757,6 +826,7 @@ mod tests {
             protected: [".git".to_string()].into_iter().collect(),
             unrestricted: false,
             only_ignored: false,
+            selected: None,
         };
         let dir = PlatformRootedDir::open(&root).unwrap();
         let mut gate_asked = false;
@@ -1043,6 +1113,70 @@ mod known_tests {
     fn run(temp: &Temp, known: &Known) -> Result<Removed, CheckpointError> {
         let dir = PlatformRootedDir::open(&temp.0).unwrap();
         remove_known(&dir, known, &mut |_| {})
+    }
+
+    /// A recycle's selective removal: only the chosen files go (each through
+    /// the last look), the kept ones stay, an emptied directory that is not
+    /// kept goes, ignored roots and `.git` are never entered; a file the walk
+    /// did not see, or a kept one that changed, stops it and is kept.
+    #[test]
+    fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
+        let t = standard("selected");
+        t.write("notes/HANDOFF.md", "handoff\n");
+        t.write(".env", "SECRET=1\n");
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
+        let remove: HashSet<String> = ["notes/HANDOFF.md", ".env", "docs/notes.md"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let keep_dirs: HashSet<String> = ["src", "docs"].into_iter().map(str::to_string).collect();
+        let selected = known.selected(remove.clone(), keep_dirs.clone());
+        let removed = run(&t, &selected).unwrap();
+        assert_eq!(removed.files, 3);
+        assert_eq!(
+            left(&t),
+            [
+                ".checkpoint-workspace",
+                ".git/HEAD",
+                "src/lib.rs",
+                "target/debug/app"
+            ]
+        );
+        assert!(
+            t.0.join("docs").is_dir(),
+            "a kept directory stays though empty"
+        );
+        assert!(!t.0.join("notes").exists(), "an emptied one goes");
+
+        // Something new after the walk: kept, and nothing else goes.
+        let t = standard("selected-new");
+        t.write(".env", "SECRET=1\n");
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
+        t.write("src/zz-late.rs", "late\n");
+        let selected = known.selected(
+            [".env".to_string(), "src/lib.rs".to_string()]
+                .into_iter()
+                .collect(),
+            keep_dirs.clone(),
+        );
+        let err = run(&t, &selected).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(t.0.join("src/zz-late.rs").is_file());
+
+        // A kept file that changed after the walk: stops, kept.
+        let t = standard("selected-changed");
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
+        std::fs::write(t.0.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+        let selected = known.selected(
+            ["docs/notes.md".to_string()].into_iter().collect(),
+            keep_dirs,
+        );
+        let err = run(&t, &selected).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("src/lib.rs")).unwrap(),
+            "pub fn b() {}\n"
+        );
     }
 
     fn left(temp: &Temp) -> Vec<String> {

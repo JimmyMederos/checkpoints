@@ -1,0 +1,843 @@
+//! `ckpt ws new <name> --recycle`: a released workspace's tree becomes the
+//! new workspace in place (docs/HAZARDS.md H150-H154).
+//!
+//! Every recycled tree is compared, entry by entry (type, permission bits,
+//! bytes, link target, empty directories), with what `git worktree add`
+//! writes for the same commit, outside what `.ckptignore` names (the
+//! carried-forward build output, which must keep its inode and mtime), and
+//! its index with git's own (`git ls-files -s`); `git status` must be clean.
+//! What the previous agent left (untracked and git-ignored files, an
+//! uncommitted edit) must come back whole from `ws restore --to`.
+//!
+//! A recycle refuses a tree it cannot show no process uses, and a machine
+//! always has processes it cannot inspect without privilege (`ssh-agent`,
+//! `systemd --user`), so these tests pass `--sudo-scan` and need
+//! passwordless sudo; without it each says SKIPPED loudly and passes.
+#![cfg(target_os = "linux")]
+#![allow(dead_code)]
+
+#[path = "cli/ws_new_support.rs"]
+mod support;
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use support::{get, snapshot, text, write, Entry, Out, World};
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+fn sudo_ok(test: &str) -> bool {
+    let ok = std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
+    }
+    ok
+}
+
+fn ck(w: &World, args: &[&str]) -> Out {
+    w.ckpt_within(&[], args, LIMIT)
+}
+
+fn ok(w: &World, args: &[&str]) -> checkpoint_format::JsonValue {
+    let mut all = args.to_vec();
+    all.push("--json");
+    let out = ck(w, &all);
+    assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+    out.json()
+}
+
+fn head(w: &World, rev: &str) -> String {
+    w.git(&w.proj(), &["rev-parse", rev]).trim().to_string()
+}
+
+/// The project of [`World::new`], plus ignore rules (committed: target/ and
+/// node_modules/ are rebuildable; .env and *.local git-ignored but
+/// valuable), a second line of history (`c2`: every kind of change against
+/// `c1`), and a saved project head (a workspace save needs one).
+fn world(tag: &str) -> (World, String, String) {
+    let w = World::new(tag);
+    let proj = w.proj();
+    write(
+        &proj,
+        ".gitignore",
+        "target/\nnode_modules/\n.env\n*.local\n",
+    );
+    write(&proj, ".ckptignore", "target/\nnode_modules/\n");
+    // Undo World's exclude of /.ckptignore: here it is tracked.
+    let exclude = proj.join(".git/info/exclude");
+    let kept: String = fs::read_to_string(&exclude)
+        .unwrap()
+        .lines()
+        .filter(|l| *l != "/.ckptignore")
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&exclude, kept).unwrap();
+    for i in 0..40 {
+        write(&proj, &format!("keep/k{i:02}.txt"), &format!("kept {i}\n"));
+    }
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "c1"]);
+    let c1 = head(&w, "HEAD");
+    // c2: content, delete, add, file->dir, dir->file, modes, links, bulk.
+    write(&proj, "src/main.rs", "fn main() { println!(\"c2\"); }\n");
+    fs::remove_file(proj.join("two.txt")).unwrap();
+    write(&proj, "new/added.txt", "added in c2\n");
+    fs::remove_file(proj.join("empty.txt")).unwrap();
+    write(&proj, "empty.txt/inner.txt", "a file became a directory\n");
+    fs::remove_dir_all(proj.join("src/deep")).unwrap();
+    write(&proj, "src/deep", "a directory became a file\n");
+    fs::set_permissions(proj.join("bin/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(proj.join("README.md"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(proj.join("main-link")).unwrap();
+    std::os::unix::fs::symlink("README.md", proj.join("main-link")).unwrap();
+    fs::remove_file(proj.join("keep/k00.txt")).unwrap();
+    std::os::unix::fs::symlink("k01.txt", proj.join("keep/k00.txt")).unwrap();
+    for i in 0..300 {
+        write(
+            &proj,
+            &format!("gen/g{i:03}.txt"),
+            &format!("generated {i}\n"),
+        );
+    }
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "c2"]);
+    let c2 = head(&w, "HEAD");
+    let out = ck(&w, &["save", "-m", "project"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    (w, c1, c2)
+}
+
+/// An agent's day in workspace `name` at `rev`: build output, secrets,
+/// tool state, notes, an uncommitted edit. Then released.
+fn agent_day(w: &World, name: &str, rev: &str) -> PathBuf {
+    ok(w, &["ws", "new", name, "--rev", rev, "--no-sync"]);
+    let ws = w.ws(name);
+    write(&ws, "target/debug/app", "binary built at the old commit\n");
+    write(&ws, "target/debug/.fingerprint/app/dep", "fingerprint\n");
+    write(
+        &ws,
+        "node_modules/left-pad/index.js",
+        "module.exports = 1;\n",
+    );
+    write(&ws, ".env", "SECRET=hunter2\n");
+    write(&ws, "settings.local", "local settings\n");
+    write(&ws, ".claude/settings.local.json", "{\"agent\": \"one\"}\n");
+    write(&ws, "notes/HANDOFF.md", "what I was doing\n");
+    write(&ws, "README.md", "the project, edited and not committed\n");
+    let out = ck(w, &["ws", "release", name]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    ws
+}
+
+fn rebuildable(path: &str) -> bool {
+    path == "target"
+        || path.starts_with("target/")
+        || path == "node_modules"
+        || path.starts_with("node_modules/")
+}
+
+/// The tree at `ws` is git's checkout of `commit` (outside the
+/// carried-forward roots), git sees it clean, and its index is git's.
+fn assert_exact(w: &World, ws: &Path, commit: &str) {
+    let ours: Vec<(String, Entry)> = snapshot(ws)
+        .into_iter()
+        .filter(|(p, _)| !rebuildable(p))
+        .collect();
+    let reference = w.git_checkout_snapshot(commit);
+    if ours != reference {
+        let a: std::collections::BTreeMap<_, _> = ours.iter().cloned().collect();
+        let b: std::collections::BTreeMap<_, _> = reference.iter().cloned().collect();
+        for (k, v) in &a {
+            if b.get(k) != Some(v) {
+                eprintln!("ours   {k}: {v:?} / git {:?}", b.get(k));
+            }
+        }
+        for k in b.keys() {
+            if !a.contains_key(k) {
+                eprintln!("missing {k}");
+            }
+        }
+        panic!("the tree differs from git's checkout of {commit}");
+    }
+    assert_eq!(
+        w.git(ws, &["status", "--porcelain"]),
+        "",
+        "git status is not clean"
+    );
+    assert_eq!(w.git(ws, &["diff"]), "");
+    assert_eq!(w.git(ws, &["diff", "--cached"]), "");
+    assert_eq!(w.git(ws, &["rev-parse", "HEAD"]).trim(), commit);
+    let dir = w.base.join("reference-index");
+    w.git(
+        &w.proj(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            dir.to_str().unwrap(),
+            commit,
+        ],
+    );
+    let theirs = w.staged(&dir);
+    w.git(
+        &w.proj(),
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
+    assert_eq!(w.staged(ws), theirs, "the index differs from git's");
+}
+
+fn identity(path: &Path) -> (u64, i64, i64) {
+    let m = fs::symlink_metadata(path).unwrap();
+    (m.ino(), m.mtime(), m.mtime_nsec())
+}
+
+fn record_by_name(w: &World, name: &str) -> checkpoint_format::JsonValue {
+    w.records()
+        .into_iter()
+        .find(|r| text(r, &["name"]) == name)
+        .unwrap_or_else(|| panic!("no record named {name}"))
+}
+
+// ------------------------------------------------------------------ main
+
+/// The whole promise on one tree: c1 -> c2 (every kind of change), the
+/// build output kept by inode and mtime, the previous agent's files saved
+/// and removed and restorable elsewhere, its branch untouched.
+#[test]
+fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
+    if !sudo_ok("recycling_is_exact_keeps_build_output_and_rescues_the_rest") {
+        return;
+    }
+    let (w, c1, c2) = world("main");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let built = identity(&ws.join("target/debug/app"));
+    let module = identity(&ws.join("node_modules/left-pad/index.js"));
+    let unchanged = identity(&ws.join("keep/k05.txt"));
+    let changed = identity(&ws.join("src/main.rs"));
+    let doc = ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+        ],
+    );
+    assert_eq!(text(&doc, &["action"]), "recycled", "{doc:?}");
+    assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
+    assert_eq!(text(&doc, &["workspace", "state"]), "ready");
+    assert_eq!(
+        text(&doc, &["workspace", "recycled_from", "name"]),
+        "agent-1"
+    );
+    assert_exact(&w, &ws, &c2);
+    // Warm: the build output is the very same files.
+    assert_eq!(identity(&ws.join("target/debug/app")), built);
+    assert_eq!(identity(&ws.join("node_modules/left-pad/index.js")), module);
+    assert!(ws.join("target/debug/.fingerprint/app/dep").is_file());
+    // An unchanged tracked file kept its inode and mtime; a changed one is
+    // a new file with a new mtime.
+    assert_eq!(identity(&ws.join("keep/k05.txt")), unchanged);
+    let now = identity(&ws.join("src/main.rs"));
+    assert_ne!(now.0, changed.0);
+    assert!((now.1, now.2) > (changed.1, changed.2));
+    // The previous agent's files are gone from the tree.
+    for gone in [".env", "settings.local", ".claude", "notes"] {
+        assert!(!ws.join(gone).exists(), "{gone} is still there");
+    }
+    // The branch and the records.
+    assert_eq!(w.git(&ws, &["branch", "--show-current"]).trim(), "agent-2");
+    assert_eq!(head(&w, "refs/heads/agent-1"), c1, "the old branch moved");
+    let old = record_by_name(&w, "agent-1");
+    assert_eq!(text(&old, &["state"]), "recycled");
+    assert_eq!(text(&old, &["recycle", "into_name"]), "agent-2");
+    let new = record_by_name(&w, "agent-2");
+    assert_eq!(text(&new, &["backend"]), "recycled");
+    let marker = fs::read_to_string(ws.join(".checkpoint-workspace")).unwrap();
+    assert!(marker.contains(text(&new, &["workspace_id"])), "{marker}");
+    // ws list shows both for what they are.
+    let out = ck(&w, &["ws", "list"]);
+    assert!(out.stdout.contains("RECYCLED"), "{}", out.stdout);
+    // ws status of the new one is clean of anything unsaved but its own.
+    let out = ck(&w, &["ws", "path", "agent-2"]);
+    assert_eq!(out.stdout.trim(), ws.to_str().unwrap());
+    // The previous agent's work comes back elsewhere, whole.
+    let back = w.base.join("agent-1-back");
+    let id = text(&old, &["workspace_id"]).to_string();
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "restore",
+            &id,
+            "--to",
+            back.to_str().unwrap(),
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        fs::read_to_string(back.join(".env")).unwrap(),
+        "SECRET=hunter2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join(".claude/settings.local.json")).unwrap(),
+        "{\"agent\": \"one\"}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join("notes/HANDOFF.md")).unwrap(),
+        "what I was doing\n"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join("README.md")).unwrap(),
+        "the project, edited and not committed\n"
+    );
+    assert!(fs::read_to_string(back.join("settings.local")).is_ok());
+    assert!(
+        !back.join("target").exists(),
+        "build output is never rescued"
+    );
+    // Back on its own branch, with its edit showing.
+    assert_eq!(
+        w.git(&back, &["branch", "--show-current"]).trim(),
+        "agent-1"
+    );
+    assert!(w
+        .git(&back, &["status", "--porcelain"])
+        .contains(" M README.md"));
+}
+
+/// The same commit: nothing is rewritten, every tracked file keeps its
+/// inode; only the previous agent's own files go.
+#[test]
+fn the_same_commit_rewrites_nothing() {
+    if !sudo_ok("the_same_commit_rewrites_nothing") {
+        return;
+    }
+    let (w, c1, _) = world("same");
+    let ws = agent_day(&w, "agent-1", &c1);
+    // The uncommitted edit makes README.md the one file to rewrite.
+    write(&ws, "README.md", "the project\n");
+    let before = identity(&ws.join("src/main.rs"));
+    let doc = ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle",
+            "--sudo-scan",
+            "--rev",
+            &c1,
+        ],
+    );
+    assert_eq!(get(&doc, &["written"]).as_int(), Some(0), "{doc:?}");
+    assert_exact(&w, &ws, &c1);
+    assert_eq!(identity(&ws.join("src/main.rs")), before);
+}
+
+/// c2 -> c1: every change the other way (directories back to files and
+/// files back to directories, modes, links, a bulk delete).
+#[test]
+fn the_other_way_round_is_exact_too() {
+    if !sudo_ok("the_other_way_round_is_exact_too") {
+        return;
+    }
+    let (w, c1, c2) = world("reverse");
+    let ws = agent_day(&w, "agent-1", &c2);
+    let doc = ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle",
+            "--sudo-scan",
+            "--rev",
+            &c1,
+            "--detach",
+        ],
+    );
+    assert_eq!(text(&doc, &["action"]), "recycled");
+    assert_exact(&w, &ws, &c1);
+    assert!(w.git(&ws, &["branch", "--show-current"]).trim().is_empty());
+    assert_eq!(head(&w, "refs/heads/agent-1"), c2);
+}
+
+// ------------------------------------------------------------- choosing
+
+/// Auto-pick takes the released tree whose commit differs least.
+#[test]
+fn the_warmest_tree_is_picked() {
+    if !sudo_ok("the_warmest_tree_is_picked") {
+        return;
+    }
+    let (w, c1, c2) = world("pick");
+    let far = agent_day(&w, "far", &c1);
+    let near = agent_day(&w, "near", &c2);
+    let doc = ok(&w, &["ws", "new", "next", "--recycle", "--sudo-scan"]);
+    assert_eq!(text(&doc, &["workspace", "path"]), near.to_str().unwrap());
+    assert_eq!(text(&doc, &["workspace", "recycled_from", "name"]), "near");
+    assert_eq!(text(&record_by_name(&w, "far"), &["state"]), "ready");
+    assert!(far.join(".env").is_file(), "the other tree is untouched");
+    assert_exact(&w, &near, &c2);
+}
+
+/// Nothing released: a fresh workspace, and the output says why;
+/// `--no-fallback` and `--recycle-from` refuse instead.
+#[test]
+fn nothing_to_recycle_makes_a_fresh_workspace() {
+    if !sudo_ok("nothing_to_recycle_makes_a_fresh_workspace") {
+        return;
+    }
+    let (w, c1, _) = world("fallback");
+    ok(&w, &["ws", "new", "busy", "--rev", &c1, "--no-sync"]);
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "x",
+            "--recycle",
+            "--sudo-scan",
+            "--no-fallback",
+        ],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-none");
+    let out = ck(
+        &w,
+        &["ws", "new", "x", "--recycle-from", "busy", "--sudo-scan"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-not-released");
+    let doc = ok(&w, &["ws", "new", "x", "--recycle", "--sudo-scan"]);
+    assert_eq!(get(&doc, &["recycle", "fallback"]).as_bool(), Some(true));
+    assert_eq!(text(&doc, &["method"]), "fast");
+    assert_eq!(
+        text(&doc, &["workspace", "path"]),
+        w.slot("slot-02").to_str().unwrap()
+    );
+}
+
+// ------------------------------------------------------------- refusals
+
+/// Every refusal changes nothing: the tree, its git state and the records
+/// are as they were.
+fn assert_untouched(w: &World, ws: &Path, before: &[(String, Entry)], records: usize) {
+    assert_eq!(snapshot(ws), before, "the tree changed");
+    assert_eq!(w.records().len(), records, "a record was left");
+    assert_eq!(text(&record_by_name(w, "agent-1"), &["state"]), "ready");
+    let names = support::names(ws.parent().unwrap());
+    assert!(
+        !names.iter().any(|n| n.starts_with(".ckpt-recycle-")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn a_tree_a_process_uses_is_refused() {
+    if !sudo_ok("a_tree_a_process_uses_is_refused") {
+        return;
+    }
+    let (w, c1, _) = world("held");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let before = snapshot(&ws);
+    let records = w.records().len();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(ws.join("src"))
+        .spawn()
+        .unwrap();
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-in-use");
+    assert_untouched(&w, &ws, &before, records);
+    // Auto-pick passes it over and makes a fresh one... once it is free, it
+    // is taken.
+    let doc = ok(&w, &["ws", "new", "a2", "--recycle", "--sudo-scan"]);
+    assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
+}
+
+#[test]
+fn unreleased_mismatched_staged_and_converting_trees_are_refused() {
+    if !sudo_ok("unreleased_mismatched_staged_and_converting_trees_are_refused") {
+        return;
+    }
+    let (w, c1, c2) = world("refusals");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let records = w.records().len();
+    let try_it = |w: &World, extra: &[&str]| -> Out {
+        let mut args = vec![
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ];
+        args.extend_from_slice(extra);
+        ck(w, &args)
+    };
+    // Not released.
+    assert_eq!(ck(&w, &["ws", "release", "agent-1", "--undo"]).code, 0);
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-not-released",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    assert_eq!(ck(&w, &["ws", "release", "agent-1"]).code, 0);
+    // Staged changes live only in the index a recycle replaces.
+    w.git(&ws, &["add", "README.md"]);
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-staged",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    w.git(&ws, &["restore", "--staged", "README.md"]);
+    // A marker that names another workspace.
+    let marker = ws.join(".checkpoint-workspace");
+    let saved = fs::read(&marker).unwrap();
+    fs::write(
+        &marker,
+        "{\"schema\":1,\"workspace_id\":\"ws-0000000000000000\",\"marker_nonce\":\"x\"}\n",
+    )
+    .unwrap();
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/marker-mismatch",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    fs::write(&marker, saved).unwrap();
+    // A commit whose checkout git converts (CRLF): never written by a
+    // recycle; named, it refuses; auto, it makes a fresh workspace.
+    let proj = w.proj();
+    write(&proj, ".gitattributes", "*.txt eol=crlf\n");
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "crlf"]);
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-git-path",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    let doc = ok(&w, &["ws", "new", "a3", "--recycle", "--sudo-scan"]);
+    assert_eq!(get(&doc, &["recycle", "fallback"]).as_bool(), Some(true));
+    assert_eq!(text(&doc, &["method"]), "git");
+    assert_eq!(snapshot(&ws), before);
+    let _ = c2;
+}
+
+/// A `creating` workspace (a `ws new` that stopped), a reclaiming one and a
+/// recycling one are never recycled, and nothing else acts on a recycling
+/// one.
+#[test]
+fn unfinished_workspaces_are_refused() {
+    if !sudo_ok("unfinished_workspaces_are_refused") {
+        return;
+    }
+    let (w, c1, _) = world("unfinished");
+    let out = w.ckpt_crash(
+        "ws-new:placed-git-unattached",
+        &["ws", "new", "half", "--rev", &c1],
+    );
+    assert_ne!(out.code, 0);
+    let out = ck(
+        &w,
+        &["ws", "new", "a2", "--recycle-from", "half", "--sudo-scan"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-not-ready");
+    // A reclaim that stopped part way.
+    agent_day(&w, "going", &c1);
+    let out = w.ckpt_crash(
+        "ws-reclaim:intent-recorded-tree-in-place",
+        &["ws", "reclaim", "going", "--yes", "--keep-branch"],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let out = ck(
+        &w,
+        &["ws", "new", "a2", "--recycle-from", "going", "--sudo-scan"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-not-ready");
+    // While a recycle is under way, the old workspace is neither reclaimed,
+    // saved, released nor adopted.
+    let ws = agent_day(&w, "agent-1", &c1);
+    let out = w.ckpt_crash(
+        "ws-recycle:clearing-recorded",
+        &[
+            "ws",
+            "new",
+            "a3",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    for args in [
+        vec!["ws", "reclaim", "agent-1", "--yes"],
+        vec!["ws", "save", "agent-1"],
+        vec!["ws", "release", "agent-1"],
+        vec!["ws", "adopt", ws.to_str().unwrap()],
+        vec![
+            "ws",
+            "new",
+            "a4",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    ] {
+        let out = ck(&w, &args);
+        assert_ne!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+    let out = ck(&w, &["ws", "list"]);
+    assert!(out.stdout.contains("RECYCLING"), "{}", out.stdout);
+}
+
+// ------------------------------------------------- written after the proof
+
+/// A file written into the tree after it was proven, met right before the
+/// first removal, stops the run and is kept; `--continue` saves it into the
+/// rescue first, then finishes exactly; `ws restore` brings it back.
+#[test]
+fn a_file_written_after_the_proof_is_kept_and_stops_the_run() {
+    if !sudo_ok("a_file_written_after_the_proof_is_kept_and_stops_the_run") {
+        return;
+    }
+    let (w, c1, c2) = world("late");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let pause = w.base.join("pause");
+    fs::create_dir_all(&pause).unwrap();
+    let signal = pause.join("signal");
+    let release = pause.join("release");
+    let mut command = w.ckpt_command(&[
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        &c2,
+    ]);
+    command
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env(
+            "CHECKPOINT_PAUSE_AT",
+            "ws-recycle:clearing-recorded-before-removal",
+        )
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !signal.exists() {
+        assert!(std::time::Instant::now() < deadline, "never paused");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The previous agent writes once more.
+    write(&ws, "notes/LATE.md", "written after the proof\n");
+    fs::write(&release, "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let out = Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-changed-after-proof");
+    assert_eq!(
+        fs::read_to_string(ws.join("notes/LATE.md")).unwrap(),
+        "written after the proof\n"
+    );
+    // --continue saves it first, then finishes.
+    let doc = ok(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(text(&doc, &["action"]), "recycled");
+    assert_exact(&w, &ws, &c2);
+    let old = record_by_name(&w, "agent-1");
+    let parts = get(&old, &["reclaim", "rescue_checkpoints"])
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(parts, 2, "the late file was saved as a second rescue part");
+    let back = w.base.join("back");
+    let id = text(&old, &["workspace_id"]).to_string();
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "restore",
+            &id,
+            "--to",
+            back.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        fs::read_to_string(back.join("notes/LATE.md")).unwrap(),
+        "written after the proof\n"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join(".env")).unwrap(),
+        "SECRET=hunter2\n"
+    );
+}
+
+/// A tracked file the new commit keeps, edited after the proof, stops the
+/// run too (its edit is kept), and `--continue` saves the edit first.
+#[test]
+fn a_kept_file_edited_after_the_proof_stops_the_run() {
+    if !sudo_ok("a_kept_file_edited_after_the_proof_stops_the_run") {
+        return;
+    }
+    let (w, c1, c2) = world("late-edit");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let pause = w.base.join("pause");
+    fs::create_dir_all(&pause).unwrap();
+    let (signal, release) = (pause.join("signal"), pause.join("release"));
+    let mut command = w.ckpt_command(&[
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        &c2,
+    ]);
+    command
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env(
+            "CHECKPOINT_PAUSE_AT",
+            "ws-recycle:clearing-recorded-before-removal",
+        )
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !signal.exists() {
+        assert!(std::time::Instant::now() < deadline, "never paused");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    write(&ws, "keep/k30.txt", "an edit after the proof\n");
+    fs::write(&release, "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("keep/k30.txt")).unwrap(),
+        "an edit after the proof\n"
+    );
+    let doc = ok(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(text(&doc, &["action"]), "recycled");
+    assert_exact(&w, &ws, &c2);
+    let back = w.base.join("back");
+    let id = text(&record_by_name(&w, "agent-1"), &["workspace_id"]).to_string();
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "restore",
+            &id,
+            "--to",
+            back.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        fs::read_to_string(back.join("keep/k30.txt")).unwrap(),
+        "an edit after the proof\n"
+    );
+}
+
+/// `--dry-run` writes nothing and says what would happen.
+#[test]
+fn a_dry_run_writes_nothing() {
+    if !sudo_ok("a_dry_run_writes_nothing") {
+        return;
+    }
+    let (w, c1, c2) = world("dry");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let before = snapshot(&ws);
+    let records = w.records().len();
+    let doc = ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+            "--dry-run",
+        ],
+    );
+    assert_eq!(text(&doc, &["action"]), "recycle");
+    assert_eq!(text(&doc, &["recycle_from", "name"]), "agent-1");
+    assert!(get(&doc, &["tool_state"]).as_array().unwrap().len() >= 2);
+    assert_untouched(&w, &ws, &before, records);
+}

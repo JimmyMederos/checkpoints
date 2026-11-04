@@ -117,6 +117,42 @@ pub const STATE_RESTORING: &str = "restoring";
 pub const STATE_CREATING: &str = "creating";
 /// The backend recorded for a tree `ws new` made.
 pub const BACKEND_CREATED: &str = "created";
+/// The backend recorded for a workspace `ws new --recycle` made out of a
+/// released tree, in place.
+pub const BACKEND_RECYCLED: &str = "recycled";
+/// `ws new --recycle` is turning this released workspace's tree into another
+/// workspace, in place: its `recycle` object says how far it got. Written
+/// with [`RESTORING_SCHEMA`], so a binary that predates recycling lists it
+/// as damaged and never acts on it. Nothing but `ws new <new> --continue` /
+/// `--abandon` acts on it (see [`crate::recycle`]).
+pub const STATE_RECYCLING: &str = "recycling";
+/// History, like [`STATE_RECLAIMED`]: the tree now belongs to the workspace
+/// `recycle.into_id` names; this record keeps the verified rescue of what the
+/// tree held (`reclaim.rescue_checkpoints`), so `ws restore <ws> --to <dir>`
+/// brings it back elsewhere. Schema 2.
+pub const STATE_RECYCLED: &str = "recycled";
+/// `recycle.phase`: the rescue is proven and recorded; the tree is untouched.
+pub const RECYCLE_INTENT: &str = "intent";
+/// Recorded before the first removal: files the rescue holds are being
+/// removed from the tree.
+pub const RECYCLE_CLEARING: &str = "clearing";
+/// Recorded once every removal is durable: the staged files are being moved
+/// into the tree.
+pub const RECYCLE_PLACING: &str = "placing";
+/// Every file is in place and durable: git (branch, HEAD, index), the marker
+/// and the records are left.
+pub const RECYCLE_ATTACHING: &str = "attaching";
+/// Finished: this record is `recycled`.
+pub const RECYCLE_DONE: &str = "done";
+/// Let go of before the tree changed (the record went back to `ready`), or,
+/// after it changed, with the tree left standing unregistered.
+pub const RECYCLE_ABANDONED: &str = "abandoned";
+
+/// A record that is history: its tree was reclaimed, or handed to another
+/// workspace by a recycle. It claims no path and holds no name.
+pub fn is_history(state: &str) -> bool {
+    state == STATE_RECLAIMED || state == STATE_RECYCLED
+}
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
 /// `create.phase` once the record is ready.
@@ -182,6 +218,172 @@ pub struct Record {
     /// Present from the moment `ws new` starts; kept (`phase: done`) on the
     /// ready record it ends with.
     pub create: Option<CreateInfo>,
+    /// Present from the moment a recycle of this workspace's tree starts
+    /// (`recycling`), kept on the `recycled` record (`phase: done`).
+    pub recycle: Option<RecycleInfo>,
+    /// On a workspace `ws new --recycle` made: the released workspace whose
+    /// tree it took over.
+    pub recycled_from: Option<RecycledFrom>,
+}
+
+/// Which workspace a recycled one took its tree from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycledFrom {
+    pub workspace_id: String,
+    pub name: String,
+    /// The recycle operation (the same `op` on both records).
+    pub op: String,
+}
+
+/// What a recycle is doing (or did) to this workspace's tree, durable in
+/// the OLD workspace's record (see [`crate::recycle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleInfo {
+    pub op: String,
+    /// [`RECYCLE_INTENT`] ... [`RECYCLE_DONE`], or [`RECYCLE_ABANDONED`].
+    pub phase: String,
+    /// The workspace the tree becomes.
+    pub into_id: String,
+    pub into_name: String,
+    /// The revision as given, the commit, and the checkpoint holding its tree.
+    pub rev: String,
+    pub commit: String,
+    pub checkpoint: String,
+    pub branch: Option<String>,
+    pub new_branch: bool,
+    pub common_dir: String,
+    /// The private container beside the tree the new files are staged in
+    /// (named BEFORE it is made).
+    pub staging: String,
+    /// The nonce the tree's marker carries once it is the new workspace's.
+    pub marker_nonce: String,
+    /// The verified rescue, oldest first: one checkpoint, unless files
+    /// changed after the proof and a `--continue` saved them (then the later
+    /// ones hold what was left in the tree when each was taken).
+    pub rescue_checkpoints: Vec<String>,
+    /// Files and bytes the first rescue checkpoint holds.
+    pub saved_files: u64,
+    pub saved_bytes: u64,
+    /// sha256 of the ignore patterns the rescue was made under.
+    pub ignore_digest: String,
+    /// The tree's git layout, branch and commit before the recycle.
+    pub git: Option<GitRecord>,
+    /// `device:inode[:birth ns]` of the tree's root and of its parent.
+    pub dir_identity: String,
+    pub parent_identity: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// What the recycle did to the tree: entries removed, written, kept.
+    pub removed: u64,
+    pub written: u64,
+    pub kept: u64,
+    pub note: Option<String>,
+}
+
+impl RecycleInfo {
+    /// The checkpoint the rescue ended at.
+    pub fn rescue_tip(&self) -> Option<&str> {
+        self.rescue_checkpoints.last().map(String::as_str)
+    }
+
+    pub fn add_note(&mut self, note: &str) {
+        self.note = Some(match self.note.take() {
+            Some(old) if old.contains(note) => old,
+            Some(old) => format!("{old}; then: {note}"),
+            None => note.to_string(),
+        });
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.set("op", JsonValue::from(self.op.as_str()));
+        o.set("phase", JsonValue::from(self.phase.as_str()));
+        o.set("into_id", JsonValue::from(self.into_id.as_str()));
+        o.set("into_name", JsonValue::from(self.into_name.as_str()));
+        o.set("rev", JsonValue::from(self.rev.as_str()));
+        o.set("commit", JsonValue::from(self.commit.as_str()));
+        o.set("checkpoint", JsonValue::from(self.checkpoint.as_str()));
+        o.set("branch", opt(&self.branch));
+        o.set("new_branch", JsonValue::Bool(self.new_branch));
+        o.set("common_dir", JsonValue::from(self.common_dir.as_str()));
+        o.set("staging", JsonValue::from(self.staging.as_str()));
+        o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
+        o.set("rescue_checkpoints", strings_json(&self.rescue_checkpoints));
+        o.set("saved_files", count(self.saved_files));
+        o.set("saved_bytes", count(self.saved_bytes));
+        o.set(
+            "ignore_digest",
+            JsonValue::from(self.ignore_digest.as_str()),
+        );
+        o.set(
+            "git",
+            self.git
+                .as_ref()
+                .map_or(JsonValue::Null, GitRecord::to_json),
+        );
+        o.set("dir_identity", JsonValue::from(self.dir_identity.as_str()));
+        o.set("parent_identity", opt(&self.parent_identity));
+        o.set("started_at", JsonValue::from(self.started_at.as_str()));
+        o.set("finished_at", opt(&self.finished_at));
+        o.set("removed", count(self.removed));
+        o.set("written", count(self.written));
+        o.set("kept", count(self.kept));
+        o.set("note", opt(&self.note));
+        JsonValue::Object(o)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<RecycleInfo, String> {
+        let o = value.as_object().ok_or("recycle is not a JSON object")?;
+        let req = |key: &str| -> Result<String, String> {
+            o.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(format!("recycle: missing string field `{key}`"))
+        };
+        let maybe = |key: &str| -> Option<String> {
+            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+        };
+        let number = |key: &str| -> u64 {
+            o.get(key)
+                .and_then(JsonValue::as_int)
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(0)
+        };
+        let rescue_checkpoints = strings_from(o.get("rescue_checkpoints"), "recycle")?;
+        if rescue_checkpoints.is_empty() {
+            return Err("recycle: no rescue checkpoint".to_string());
+        }
+        Ok(RecycleInfo {
+            op: req("op")?,
+            phase: req("phase")?,
+            into_id: req("into_id")?,
+            into_name: req("into_name")?,
+            rev: req("rev")?,
+            commit: req("commit")?,
+            checkpoint: req("checkpoint")?,
+            branch: maybe("branch"),
+            new_branch: o.get("new_branch") == Some(&JsonValue::Bool(true)),
+            common_dir: req("common_dir")?,
+            staging: req("staging")?,
+            marker_nonce: req("marker_nonce")?,
+            rescue_checkpoints,
+            saved_files: number("saved_files"),
+            saved_bytes: number("saved_bytes"),
+            ignore_digest: req("ignore_digest")?,
+            git: match o.get("git") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(GitRecord::from_json(value)?),
+            },
+            dir_identity: req("dir_identity")?,
+            parent_identity: maybe("parent_identity"),
+            started_at: req("started_at")?,
+            finished_at: maybe("finished_at"),
+            removed: number("removed"),
+            written: number("written"),
+            kept: number("kept"),
+            note: maybe("note"),
+        })
+    }
 }
 
 /// What `ws new` is doing (or did), durable in the record.
@@ -448,7 +650,11 @@ impl Record {
         o.set(
             "schema",
             JsonValue::Int(
-                if self.state == STATE_RESTORING || self.state == STATE_CREATING {
+                if self.state == STATE_RESTORING
+                    || self.state == STATE_CREATING
+                    || self.state == STATE_RECYCLING
+                    || self.state == STATE_RECYCLED
+                {
                     RESTORING_SCHEMA
                 } else {
                     REGISTRY_SCHEMA
@@ -497,6 +703,19 @@ impl Record {
         }
         if let Some(create) = &self.create {
             o.set("create", create.to_json());
+        }
+        if let Some(recycle) = &self.recycle {
+            o.set("recycle", recycle.to_json());
+        }
+        if let Some(from) = &self.recycled_from {
+            o.set(
+                "recycled_from",
+                JsonValue::Object(JsonObject::from([
+                    ("workspace_id", JsonValue::from(from.workspace_id.as_str())),
+                    ("name", JsonValue::from(from.name.as_str())),
+                    ("op", JsonValue::from(from.op.as_str())),
+                ])),
+            );
         }
         JsonValue::Object(o)
     }
@@ -570,6 +789,29 @@ impl Record {
             create: match o.get("create") {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(CreateInfo::from_json(value)?),
+            },
+            recycle: match o.get("recycle") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(RecycleInfo::from_json(value)?),
+            },
+            recycled_from: match o.get("recycled_from") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => {
+                    let f = value
+                        .as_object()
+                        .ok_or("recycled_from is not a JSON object")?;
+                    let field = |key: &str| {
+                        f.get(key)
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned)
+                            .ok_or(format!("recycled_from: missing string field `{key}`"))
+                    };
+                    Some(RecycledFrom {
+                        workspace_id: field("workspace_id")?,
+                        name: field("name")?,
+                        op: field("op")?,
+                    })
+                }
             },
         })
     }
@@ -1181,7 +1423,7 @@ impl Registry {
         let live: Vec<&Record> = by_name
             .iter()
             .copied()
-            .filter(|r| r.state != STATE_RECLAIMED)
+            .filter(|r| !is_history(&r.state))
             .collect();
         match (live.len(), by_name.len()) {
             (1, _) => return Ok(live[0].clone()),
@@ -1210,7 +1452,7 @@ impl Registry {
         if let Some(text) = path.to_str() {
             let mut matches: Vec<&Record> =
                 listing.records.iter().filter(|r| r.path == text).collect();
-            matches.sort_by_key(|r| r.state == STATE_RECLAIMED);
+            matches.sort_by_key(|r| is_history(&r.state));
             if let Some(record) = matches.first() {
                 return Ok((*record).clone());
             }
@@ -1272,7 +1514,7 @@ impl Registry {
             if let Some(other) = listing.records.iter().find(|r| {
                 r.workspace_id != record.workspace_id
                     && r.name == record.name
-                    && r.state != STATE_RECLAIMED
+                    && !is_history(&r.state)
             }) {
                 return Err(refusal(
                     "ws/name-taken",
@@ -1285,7 +1527,7 @@ impl Registry {
             }
             if let Some(other) = listing.records.iter().find(|r| {
                 r.workspace_id != record.workspace_id
-                    && r.state != STATE_RECLAIMED
+                    && !is_history(&r.state)
                     && (r.path == record.path
                         || r.restore
                             .as_ref()
@@ -1414,6 +1656,39 @@ impl Registry {
         }
     }
 
+    /// The lock one recycle of `workspace_id`'s tree holds for its whole run
+    /// (`workspaces/.recycle-<id>.lock`), so two runs never act on one tree.
+    /// `ws/recycle-busy` when another run holds it. Left in place when the
+    /// run ends (see [`Self::create_lock`]).
+    pub fn recycle_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "ws/recycle-busy",
+                format!(
+                    "another recycle of {workspace_id}'s tree is running ({why}); nothing was \
+                     done. Wait for it, then look with `ckpt ws list`"
+                ),
+                detail([("workspace_id", JsonValue::from(workspace_id))]),
+            )
+        };
+        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
+            return Err(busy("not a workspace id".to_string()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(format!(".recycle-{workspace_id}.lock")))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+
     /// The lock one `ws restore` of `workspace_id` holds for its whole run
     /// (`workspaces/.restore-<id>.lock`, an advisory file lock the kernel
     /// releases when the process dies): a second restore of the same
@@ -1481,6 +1756,18 @@ impl Registry {
         f: impl FnOnce() -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
         self.locked(command, f)
+    }
+
+    /// Remove the record of `workspace_id` (the caller holds the store lock
+    /// and has judged it: a recycle's `creating` record that never became a
+    /// workspace).
+    pub(crate) fn remove_locked(&self, workspace_id: &str) -> Result<(), CheckpointError> {
+        let authority = PlatformRootedDir::open(&self.store)?;
+        if authority.metadata(&Self::rel(workspace_id))?.is_some() {
+            authority.remove_entry(&Self::rel(workspace_id))?;
+            authority.sync_directory(REGISTRY_DIR)?;
+        }
+        Ok(())
     }
 
     /// Write `record` as it is (the caller holds the store lock).
@@ -1777,6 +2064,24 @@ impl Registry {
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));
         }
+        // A tree a recycle is turning into another workspace belongs to it.
+        if let Some(busy) = listing
+            .records
+            .iter()
+            .find(|r| r.path == tree_text && r.state == STATE_RECYCLING)
+        {
+            return Err(refusal(
+                "ws/recycling",
+                format!(
+                    "{} is being recycled into workspace `{}` (`ckpt ws new --recycle`); finish it \
+                     with `ckpt ws new {} --continue`",
+                    tree_text,
+                    busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str()),
+                    busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str()),
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
         // 1. Already registered at this path. (A reclaimed record is
         // history: a new tree at the same path is a new workspace.)
         if let Some(existing) = listing
@@ -1849,7 +2154,7 @@ impl Registry {
             listing
                 .records
                 .iter()
-                .any(|r| r.name == name && r.state != STATE_RECLAIMED)
+                .any(|r| r.name == name && !is_history(&r.state))
         };
         let name = match request.name {
             Some(name) if taken(name) => {
@@ -1895,6 +2200,8 @@ impl Registry {
             reclaim: None,
             restore: None,
             create: None,
+            recycle: None,
+            recycled_from: None,
         };
         // Marker first: a crash between the two leaves an unclaimed marker,
         // which a later adopt treats as foreign and replaces. The other

@@ -4,8 +4,18 @@
 //! ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
 //!                    [--path <dir>] [--no-sync] [--threads <n>] [--dry-run]
 //!                    [--store <dir>] [--json]
+//! ckpt ws new <name> --recycle [<the flags above but --path>] [--sudo-scan] [--no-fallback]
+//! ckpt ws new <name> --recycle-from <workspace|slot> [...]
 //! ckpt ws new <name> --continue | --abandon
 //! ```
+//!
+//! `--recycle` turns a released workspace's tree into the new workspace in
+//! place (`checkpoint_workspace::recycle`): the eligible one whose commit
+//! differs least, or a fresh `ws new` when none is (`--no-fallback`
+//! refuses instead). `--recycle-from` names the one to take, and refuses
+//! with the reason when it cannot be. Two flags rather than an optional
+//! value: the argument parser has no optional-value flags, and a bare
+//! `--recycle <x>` would read `<x>` as a second name.
 //!
 //! Creates; never replaces. It deletes only what it made and nobody else
 //! saw: the staging of a tree that was never placed, and its own marker in
@@ -21,6 +31,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_reconcile::Durability;
 use checkpoint_workspace::create::{self, BranchChoice, Method, NewRequest, Resume};
+use checkpoint_workspace::recycle;
 use checkpoint_workspace::registry::Registry;
 
 use crate::args::ParsedArgs;
@@ -76,15 +87,18 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         (false, true) => Resume::Abandon,
         (false, false) => Resume::No,
     };
+    let recycle_from = parsed.flag("recycle-from").map(str::to_string);
+    let recycle = parsed.flag_bool("recycle") || recycle_from.is_some();
     if resume != Resume::No
         && (parsed.flag("rev").is_some()
             || parsed.flag("branch").is_some()
             || detach
-            || parsed.flag("path").is_some())
+            || parsed.flag("path").is_some()
+            || recycle)
     {
         return Err(usage(
             "--continue and --abandon take the interrupted run as it was recorded: no --rev, \
-             --branch, --detach or --path",
+             --branch, --detach, --path or --recycle",
             String::new(),
         ));
     }
@@ -136,6 +150,74 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         resume,
     };
     let registry = Registry::open(&opened.root);
+    let ident = checkpoint_workspace::reclaim::identity_from(
+        opened.config.project_id(),
+        opened.config.root_id(),
+    );
+    if recycle && parsed.flag("path").is_some() {
+        return Err(usage(
+            "--recycle keeps the recycled tree where it is (its build output only works there): \
+             no --path",
+            "--path".to_string(),
+        ));
+    }
+    if parsed.flag_bool("no-fallback") && !recycle {
+        return Err(usage(
+            "--no-fallback goes with --recycle",
+            "--no-fallback".to_string(),
+        ));
+    }
+    let sudo_scan = parsed.flag_bool("sudo-scan");
+    if resume != Resume::No && recycle::is_interrupted(&registry, &request.name)? {
+        let report = recycle::resume(
+            &registry,
+            &ident,
+            &request,
+            resume == Resume::Abandon,
+            sudo_scan,
+        )?;
+        emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
+        return Ok(0);
+    }
+    let mut fallback: Option<(String, Vec<recycle::Considered>)> = None;
+    if recycle {
+        let choice = match &recycle_from {
+            Some(from) => recycle::Choice::Named(from.clone()),
+            None => recycle::Choice::Auto,
+        };
+        let planned = recycle::plan(
+            &registry,
+            recycle::RecycleRequest {
+                new: request.clone(),
+                choice,
+                sudo_scan,
+            },
+        )?;
+        match planned {
+            recycle::Planned::Recycle(plan) => {
+                if parsed.flag_bool("dry-run") {
+                    emit(parsed, &plan.to_json(), &recycle_plan_lines(&plan), stdout)?;
+                    return Ok(0);
+                }
+                let report = recycle::execute(&registry, &ident, *plan)?;
+                emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
+                return Ok(0);
+            }
+            recycle::Planned::Nothing {
+                reason, considered, ..
+            } => {
+                if parsed.flag_bool("no-fallback") || recycle_from.is_some() {
+                    return Err(refusal(
+                        "ws/recycle-none",
+                        format!("nothing was recycled: {reason}"),
+                        JsonObject::from([("considered", recycle::considered_json(&considered))]),
+                    )
+                    .into());
+                }
+                fallback = Some((reason, considered));
+            }
+        }
+    }
     let plan = create::plan(&registry, request)?;
     if parsed.flag_bool("dry-run") {
         let mut lines = vec![format!(
@@ -164,7 +246,9 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                 Method::Git { reason } => format!("git worktree add, because {reason}"),
             },
         ));
-        emit(parsed, &plan.to_json(), &lines, stdout)?;
+        let mut doc = plan.to_json();
+        add_fallback(&mut doc, &mut lines, &fallback);
+        emit(parsed, &doc, &lines, stdout)?;
         return Ok(0);
     }
     let report = create::execute(&registry, plan)?;
@@ -231,8 +315,177 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     for note in &report.notes {
         lines.push(row("note", note.clone()));
     }
-    emit(parsed, &report.to_json(), &lines, stdout)?;
+    let mut doc = report.to_json();
+    add_fallback(&mut doc, &mut lines, &fallback);
+    emit(parsed, &doc, &lines, stdout)?;
     Ok(0)
+}
+
+/// A `--recycle` that found nothing to recycle made a fresh workspace: the
+/// document says so (`recycle: {fallback, reason, considered}`), and so does
+/// a line.
+fn add_fallback(
+    doc: &mut JsonValue,
+    lines: &mut Vec<String>,
+    fallback: &Option<(String, Vec<recycle::Considered>)>,
+) {
+    let Some((reason, considered)) = fallback else {
+        return;
+    };
+    if let JsonValue::Object(o) = doc {
+        o.set(
+            "recycle",
+            JsonValue::Object(JsonObject::from([
+                ("fallback", JsonValue::Bool(true)),
+                ("reason", JsonValue::from(reason.as_str())),
+                ("considered", recycle::considered_json(considered)),
+            ])),
+        );
+    }
+    lines.push(row(
+        "recycle",
+        format!("nothing recycled, so a fresh workspace instead: {reason}"),
+    ));
+}
+
+fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {
+    let mut lines = vec![format!(
+        "would recycle {} ({}) into workspace {} at {}",
+        plan.old.name,
+        plan.old.workspace_id,
+        plan.source.request.name,
+        plan.tree.display()
+    )];
+    lines.push(row(
+        "commit",
+        format!("{} ({})", short(&plan.source.commit), plan.source.rev),
+    ));
+    lines.push(row(
+        "branch",
+        match &plan.source.branch {
+            Some(b) => format!("{b} (new); {} keeps its branch", plan.old.name),
+            None => "none (detached)".to_string(),
+        },
+    ));
+    lines.push(row(
+        "drift",
+        plan.drift.map_or("unknown".to_string(), |n| {
+            format!("about {n} path(s) differ from the tree's commit")
+        }),
+    ));
+    lines.push(row(
+        "rescue",
+        format!(
+            "{} file(s), {} saved and proven before anything changes",
+            plan.saved.0,
+            bytes(plan.saved.1 as f64)
+        ),
+    ));
+    lines.push(row(
+        "carried",
+        format!(
+            "{} file(s), {} of rebuildable output kept as it is ({})",
+            plan.carried.0,
+            bytes(plan.carried.1 as f64),
+            if plan.carried.2.is_empty() {
+                "nothing is ignored".to_string()
+            } else {
+                plan.carried.2.join(", ")
+            }
+        ),
+    ));
+    lines.push(row("policy", plan.policy.describe()));
+    for c in &plan.considered {
+        if let Some((code, why)) = &c.refusal {
+            lines.push(row("skipped", format!("{}: {why} [{code}]", c.name)));
+        }
+    }
+    for note in &plan.tool_state {
+        lines.push(row("state", note.clone()));
+    }
+    for note in &plan.notes {
+        lines.push(row("note", note.clone()));
+    }
+    lines
+}
+
+fn recycle_lines(report: &recycle::RecycleReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.abandoned {
+        lines.push(format!(
+            "abandoned the unfinished recycle into `{}`",
+            report.record.name
+        ));
+    } else {
+        lines.push(format!(
+            "recycled {} into workspace {} at {}",
+            report.old.name, report.record.name, report.record.path
+        ));
+        lines.push(row(
+            "git",
+            format!(
+                "{} at {}; {}",
+                match &report.branch {
+                    Some(b) => format!("new branch {b}"),
+                    None => "detached".to_string(),
+                },
+                short(&report.commit),
+                report.git.detail
+            ),
+        ));
+        lines.push(row(
+            "files",
+            format!(
+                "{} removed, {} written, {} kept as they were{}",
+                report.removed,
+                report.written,
+                report.kept,
+                if report.rehashed > 0 {
+                    format!(" ({} read again to be sure)", report.rehashed)
+                } else {
+                    String::new()
+                }
+            ),
+        ));
+        if !report.carried.2.is_empty() || report.carried.1 > 0 {
+            lines.push(row(
+                "carried",
+                format!(
+                    "{} file(s), {} of rebuildable output ({})",
+                    report.carried.0,
+                    bytes(report.carried.1 as f64),
+                    report.carried.2.join(", ")
+                ),
+            ));
+        }
+        lines.push(row(
+            "rescue",
+            format!(
+                "{}: `ckpt ws restore {} --to <dir>` brings {}'s files back",
+                report
+                    .rescue
+                    .iter()
+                    .map(|c| short(c).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+                report.old.workspace_id,
+                report.old.name
+            ),
+        ));
+        let timing: Vec<String> = report
+            .timings
+            .iter()
+            .map(|(k, v)| format!("{k} {v} ms"))
+            .collect();
+        lines.push(row("time", timing.join(", ")));
+    }
+    for note in &report.notes {
+        lines.push(row("note", note.clone()));
+    }
+    for note in &report.tool_state {
+        lines.push(row("state", format!("{note} (reported, not cleared)")));
+    }
+    lines
 }
 
 fn row(label: &str, text: String) -> String {

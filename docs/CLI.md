@@ -852,7 +852,10 @@ rescue: there is nothing to rescue.
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
                    [--path <dir>] [--no-sync] [--threads <n>] [--dry-run]
                    [--store <dir>] [--json]
+ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [the flags above but --path]
+ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]
 ckpt ws new <name> --continue | --abandon
+ckpt ws path <name|id> [--json]
 ```
 
 `ws new` makes a new linked git worktree of the project's repository and
@@ -883,10 +886,16 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   dropped, ckpt's own marker is removed, and the refusal (`ws/new-git-failed`)
   says the target holds the files of the revision but is not a git worktree,
   quoting git, for you to remove or keep. ckpt never deletes a placed tree.
-- **Where.** `--path`, else `<project parent>/<project name>.ws/<name>`: a
-  sibling of the project, so the project's own `git status` and saves never
-  see its workspaces. The `.ws` directory is made when missing; nothing else
-  is. The target must not exist (`ws/new-target-exists`), its parent must
+- **Where.** `--path`, else the lowest free neutral slot `<project
+  parent>/<project name>.ws/slot-NN` (`slot-01`, `slot-02`, ...: free when
+  nothing is at it and no live record names it): a sibling of the project,
+  so the project's own `git status` and saves never see its workspaces. The
+  workspace's name lives only in the registry; `ckpt ws path <name>` prints
+  its folder (`--json`: `{schema, name, workspace_id, path, state}`). A
+  later workspace can take a released folder over, build output and all
+  (`--recycle`, below), because build tools tie their output to the
+  absolute path. A workspace adopted or made with `--path` keeps its path.
+  The `.ws` directory is made when missing; nothing else is. The target must not exist (`ws/new-target-exists`), its parent must
   exist and be a directory other users cannot rename entries in
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
   it may not be inside the store (`ws/new-target-in-store`). The name follows
@@ -978,6 +987,112 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   plan (`target`, `rev`, `commit`, `branch`, `method`, `cached_checkpoint`)
   and writes nothing.
 
+## Recycling a released workspace: `ws new --recycle`
+
+`ckpt ws new <name> --recycle` turns a released workspace's tree into the new
+workspace IN PLACE, so its build output (`target/`, `node_modules/`, whatever
+`.ckptignore` names) is warm for the next agent. The protocol, its phases and
+crash seams are in `checkpoint_workspace::recycle`; the hazards are H150-H154
+in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
+Two flags rather than an optional value, because no flag takes an optional
+value (a bare `--recycle <x>` would read `<x>` as a second name):
+`--recycle` picks, `--recycle-from <workspace|slot>` names one (by name, id,
+path, or a slot folder of `<project>.ws`).
+
+- **Which tree.** A `ready` workspace of this project whose owner released it
+  (`ws release`; one that merely looks idle never is: `ws/recycle-not-released`),
+  with no running `ws run` session (`ws/session-active`), its tree and marker
+  in place (`ws/marker-mismatch`, `ws/tree-missing`, ...), a linked worktree
+  of the project's repository (`ws/recycle-not-linked`; never the project's
+  own tree, `ws/recycle-project-tree`), that no process of yours uses (the
+  holder scan of `ws reclaim --stale`: `ws/recycle-in-use`; a process it
+  cannot inspect makes it `ws/cannot-tell`, exit 3, unless `--sudo-scan`
+  reads those through `sudo -n`), with nothing `ws reclaim` would refuse
+  (unreadable paths, nested repositories, mounts, an operation in progress,
+  commits only a detached HEAD holds, `ws/...`), no staged changes (the
+  index is replaced: `ws/recycle-staged`), and no path of the new commit
+  inside or above a carried-forward root (`ws/recycle-path-conflict`). Any
+  other state refuses `ws/recycle-not-ready`. A commit the fast path of `ws
+  new` would not write, judged with the tree's own configuration too
+  (`config.worktree`), is never recycled into (`ws/recycle-git-path`).
+  `--recycle` takes the eligible tree whose commit differs from the new one
+  in the fewest paths (the warmest), and passes over the others with their
+  reason (the document's `considered`). When none qualifies, a fresh `ws
+  new` is made and the output says why (`recycle: {fallback, reason,
+  considered}`); `--no-fallback`, or `--recycle-from`, refuses instead
+  (`ws/recycle-none`, or that workspace's own refusal). `--path` is refused:
+  a recycled tree stays where it is.
+- **What happens.** (1) Everything in the tree `.ckptignore` does not name is
+  saved onto the old workspace's head and proven, as a reclaim's rescue is:
+  every object read back and re-hashed, the tree walked again and compared.
+  (2) Both records are written in one store lock: the old one `recycling`
+  (with the rescue, the commit, the branch, the staging directory), the new
+  one `creating`. (3) The files the new commit has and the tree does not (or
+  holds otherwise: content, permission bits, link target) are written into a
+  private container beside the tree, `.ckpt-recycle-<ws>-<op>/files` (mode
+  700), by `ws new`'s writer, each blob checked against its git id. (4) Every
+  file to remove (not in the new commit, or different there) is removed only
+  through the reclaim's last look: moved aside, its content re-hashed on the
+  open handle and compared with the rescue, then unlinked. Untracked and
+  git-ignored files (`.env`, local settings, `.claude/`, notes) all go this
+  way. Every file that stays must still carry the stat it was proven with;
+  a file the rescue does not hold, or one that changed, stops the run and is
+  kept (`ws/recycle-changed-after-proof`). What `.ckptignore` names and
+  `.git` are never entered. Emptied directories the new commit does not have
+  are removed (`rmdir`). (5) Each staged file is renamed into the tree
+  without replacing anything (`ws/recycle-path-taken` when something took its
+  name). (6) The tree is walked once more and must hold exactly the new
+  commit's entries (outside what `.ckptignore` names); the index is written
+  from those stats, the new branch made at the commit (`git update-ref`,
+  never moving a ref: `ws/recycle-branch-taken`), HEAD pointed at it. No
+  hook or filter runs. (7) The marker becomes the new workspace's, the old
+  record `recycled` (its rescue stamped, as a reclaimed one's), the new one
+  `ready` (`recycled_from` names the old). Every directory a removal or a
+  rename touched is synced before the next phase is recorded, in every mode;
+  `--no-sync` skips only the sync of the staged files' bytes.
+- **What stays.** The tree keeps its path, its git worktree registration and
+  every file whose content and mode the new commit has unchanged (same inode,
+  same mtime: what keeps a build warm); rewritten files get the time they are
+  written. The previous agent's branch is never touched. Tool state other
+  programs keep by the folder's path (Claude Code's
+  `~/.claude/projects/<path>`, editors' workspace storage, direnv) is outside
+  the workspace and the store: it is listed (`tool_state`), never cleared.
+- **The way back.** `ckpt ws restore <old id> --to <dir> --yes` brings the
+  previous agent's files back elsewhere, on its own branch when that is
+  still at the commit it was on (the old record's path is the new
+  workspace's, so `--to` is needed).
+- **Interrupted.** A plain rerun refuses `ws/new-interrupted`. `ckpt ws new
+  <name> --continue` finishes from the recorded phase: before the removals
+  it proves the tree again and stages again; during them, anything added or
+  changed since the proof is first saved as one more rescue checkpoint (`ws
+  restore` combines them), then the removals go on; once files are being
+  placed only the renames, git and the records are left. `--abandon` before
+  anything was removed puts the old workspace back exactly (`ready`, still
+  released; the staging is removed); after, nothing more is removed or put
+  back: the old record becomes `recycled` with its rescue, the new record is
+  dropped, ckpt's marker is removed, and the tree is left standing (git still
+  has it registered; the message says how to drop it). `ckpt ws list` shows
+  `RECYCLING` and `RECYCLED`. `ws reclaim`, `ws save`, `ws release`, `ws run`,
+  `ws adopt` and another recycle refuse a recycling workspace (`ws/recycling`,
+  `ws/not-ready`, `ws/recycle-not-ready`); `ws reclaim` of a recycled one
+  refuses `ws/recycled`. A failure (not a crash) before any removal puts the
+  records back as they were.
+- **Output.** Text: what was taken, git, how many files were removed,
+  written and kept, the carried build output's size, the rescue and the
+  command that restores it, the time of each step, notes and tool state.
+  `--json`: `schema` (1), `dry_run`, `action` (`recycled` | `abandoned`),
+  `workspace` (the new record), `recycled_from` (the old one), `method`
+  (`recycle`), `commit`, `branch`, `resumed`, `removed`, `written`, `kept`,
+  `rehashed` (kept files whose content was read again because their stat had
+  moved), `rescue_checkpoints`, `carried {files, bytes, roots}`,
+  `considered [{workspace_id, name, path, drift, eligible, code, reason}]`,
+  `git`, `elapsed_ms`, `tool_state`, `notes`. `--dry-run` prints the plan
+  (`recycle_from`, `drift`, `rescue`, `carried`, `policy`, `considered`,
+  `tool_state`) and writes nothing. Exit 0, 1 for a refusal, 3 when the holder
+  scan or the tree cannot be read.
+- **Not done (v1).** Stale build output is never trimmed; only its size is
+  reported. Windows refuses every `ws` verb.
+
 ## Bringing a workspace back: `ws restore`
 
 `ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--dry-run] [--yes]`
@@ -986,8 +1101,10 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 `checkpoint_workspace::restore`; the hazards are H139-H143 in
 [HAZARDS.md](HAZARDS.md#workspace-restore-ws-restore).
 
-- **Which workspaces.** A `reclaimed` record, or a `restoring` one a run that
-  stopped left (the next run resumes or finishes it). A quarantined or held
+- **Which workspaces.** A `reclaimed` record, a `recycled` one (its tree
+  went to another workspace: restore it with `--to`), or a `restoring` one a
+  run that stopped left (the next run resumes or finishes it); one let go of
+  goes back to the state it came from. A quarantined or held
   workspace still has its tree in the trash area: refused with
   `ws/restore-quarantined`, `--move-back` returns it as it is. An ordinary
   reclaim that has not finished refuses `ws/restore-reclaim-unfinished`, a

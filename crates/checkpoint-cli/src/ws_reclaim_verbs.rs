@@ -771,6 +771,25 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
             "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
             record.name
         )),
+        checkpoint_workspace::registry::STATE_RECYCLING => {
+            let info = record.recycle.as_ref();
+            let into = info.map_or("?", |i| i.into_name.as_str());
+            Some(format!(
+                "RECYCLING into `{into}` (phase {}); `ckpt ws new {into} --continue` finishes it, \
+                 `--abandon` lets go of it",
+                info.map_or("?", |i| i.phase.as_str())
+            ))
+        }
+        checkpoint_workspace::registry::STATE_RECYCLED => {
+            let info = record.recycle.as_ref();
+            Some(format!(
+                "recycled into `{}`; its rescue {}: `ckpt ws restore {} --to <dir>` brings it back",
+                info.map_or("?", |i| i.into_name.as_str()),
+                info.and_then(|i| i.rescue_tip())
+                    .map_or("?", |c| c.get(..12).unwrap_or(c)),
+                record.workspace_id
+            ))
+        }
         checkpoint_workspace::registry::STATE_QUARANTINED => {
             let info = record.reclaim.as_ref();
             Some(format!(

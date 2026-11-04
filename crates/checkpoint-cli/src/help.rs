@@ -630,24 +630,27 @@ identity must agree for a registered tree. Writes nothing to the tree.",
         usage: &[
             "ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]",
             "    [--path <dir>] [--no-sync] [--threads <n>] [--dry-run] [--store <dir>] [--json]",
+            "ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [...]",
+            "ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]",
             "ckpt ws new <name> --continue | --abandon",
         ],
         about: "\
 Makes a new linked git worktree of the project's repository and registers
-it as a workspace, in one step. The commit (--rev, default the project's
-HEAD) is written from the store: its tree is imported into the store once
-(the next workspace of the same tree imports nothing), written by the
-fresh-tree writer of `ckpt materialize` beside the target, placed with one
-rename, and registered with git with an index built from what was just
-written, so `git status` is clean at once and fast. When a checkout could
-write anything but the committed bytes (filters, LFS, ident, CRLF line
-endings, working-tree encodings, symlinks off, sparse checkout) git does
-the checkout instead (`git worktree add`), and the output says why. A new
-branch named --branch (default: the workspace's name) is made at the
-commit; --detach makes none. The tree goes to --path, else
-<project>.ws/<name> beside the project; it must not exist. No repository
-filter or hook runs on the fast path. Rerun with --continue to finish a
-run that stopped, or --abandon to undo one that placed nothing.",
+it, in one step. The commit (--rev, default HEAD) is written from the store
+(imported once per tree) beside the target, placed with one rename, and
+registered with git with an index built from what was written, so `git
+status` is clean at once. When a checkout could write anything but the
+committed bytes (filters, LFS, CRLF, encodings, symlinks off, sparse) git
+does the checkout instead, and the output says why. A new branch (--branch,
+default the name) is made at the commit; --detach makes none. The tree goes
+to --path, else the lowest free slot <project>.ws/slot-NN (the name lives in
+the registry: `ckpt ws path <name>`). No filter or hook runs on the fast
+path. --continue finishes a run that stopped, --abandon undoes one.
+--recycle takes over a RELEASED, unused workspace's tree in place (the one
+whose commit differs least), keeping what .ckptignore names (target/) warm:
+everything else in it is saved and proven, then removed, and tracked files
+are rewritten only where they differ. `ckpt ws restore <old> --to <dir>`
+brings the old files back. With nothing to recycle a fresh one is made.",
         flags: &[
             ("--rev <git-rev>", "the commit to check out (default: HEAD)"),
             (
@@ -665,6 +668,22 @@ run that stopped, or --abandon to undo one that placed nothing.",
             ),
             ("--threads <n>", "writer threads, 1 to 64"),
             ("--dry-run", "print what would be done and change nothing"),
+            (
+                "--recycle",
+                "take over a released workspace's tree in place (warm build output)",
+            ),
+            (
+                "--recycle-from <workspace>",
+                "recycle this workspace (or slot folder), or refuse",
+            ),
+            (
+                "--no-fallback",
+                "with --recycle: refuse instead of making a fresh workspace",
+            ),
+            (
+                "--sudo-scan",
+                "read processes the holder scan cannot inspect, through sudo -n",
+            ),
             ("--continue", "finish a ws new that stopped part way"),
             (
                 "--abandon",
@@ -673,6 +692,7 @@ run that stopped, or --abandon to undo one that placed nothing.",
         ],
         exit: "",
         examples: &[
+            "ckpt ws new agent-5 --recycle --sudo-scan",
             "ckpt ws new agent-3",
             "ckpt ws new agent-4 --rev main --no-sync",
             "ckpt ws new review --rev v1.2 --detach",
@@ -712,6 +732,20 @@ agrees). A vanished tree stays listed as MISSING. --status adds the full
         ],
         exit: "3 when a registry file was unreadable or a status could not be completed.",
         examples: &["ckpt ws list", "ckpt ws list --status"],
+    },
+    Verb {
+        name: "ws path",
+        group: Group::Workspaces,
+        summary: "the folder a workspace lives in",
+        usage: &["ckpt ws path <name|id> [--store <dir>] [--json]"],
+        about: "\
+Prints the folder of a workspace. `ckpt ws new` puts new workspaces in
+neutral slot folders (<project>.ws/slot-NN) and keeps the name in the
+registry, so a later workspace can take a released folder over with its
+build output (`ws new --recycle`).",
+        flags: &[],
+        exit: "",
+        examples: &["ckpt ws path agent-2", "ckpt ws path agent-2 --json"],
     },
     Verb {
         name: "ws save",
@@ -1420,7 +1454,7 @@ mod tests {
             ),
             (
                 include_str!("ws_registry_verbs.rs"),
-                &["ws adopt", "ws list"],
+                &["ws adopt", "ws list", "ws path"],
             ),
             (include_str!("ws_restore_verbs.rs"), &["ws restore"]),
             (include_str!("ws_new_verb.rs"), &["ws new"]),

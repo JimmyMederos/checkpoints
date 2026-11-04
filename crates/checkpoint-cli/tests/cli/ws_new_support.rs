@@ -130,9 +130,22 @@ impl World {
         self.base.join("proj")
     }
 
-    /// Where `ws new <name>` puts a workspace by default.
+    /// Where the workspace `name` lives: its record's path (new workspaces
+    /// go into neutral `slot-NN` folders, the name lives in the registry),
+    /// else `<base>/proj.ws/<name>` (which nothing makes).
     pub fn ws(&self, name: &str) -> PathBuf {
-        self.base.join("proj.ws").join(name)
+        self.records()
+            .iter()
+            .filter(|r| text(r, &["name"]) == name)
+            .filter(|r| !matches!(text(r, &["state"]), "reclaimed" | "recycled"))
+            .map(|r| PathBuf::from(text(r, &["path"])))
+            .next()
+            .unwrap_or_else(|| self.base.join("proj.ws").join(name))
+    }
+
+    /// `<base>/proj.ws/<slot>`.
+    pub fn slot(&self, slot: &str) -> PathBuf {
+        self.base.join("proj.ws").join(slot)
     }
 
     pub fn store(&self) -> PathBuf {
@@ -227,6 +240,57 @@ impl World {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// `ckpt <args>` with extra environment, killed and failed when it has
+    /// not exited within `limit`: a hang fails the test instead of
+    /// blocking it.
+    pub fn ckpt_within(
+        &self,
+        env: &[(&str, String)],
+        args: &[&str],
+        limit: std::time::Duration,
+    ) -> Out {
+        use std::io::Read;
+        let mut command = self.ckpt_command(args);
+        for (k, v) in env {
+            command.env(k, v);
+        }
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ckpt");
+        // Drain both pipes while waiting, so a chatty child cannot block.
+        let mut out_pipe = child.stdout.take().expect("piped");
+        let mut err_pipe = child.stderr.take().expect("piped");
+        let out_reader = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = out_pipe.read_to_end(&mut text);
+            text
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = err_pipe.read_to_end(&mut text);
+            text
+        });
+        let deadline = std::time::Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait ckpt") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ckpt {args:?} did not exit within {limit:?}: killed");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        Out {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned(),
+            stderr: String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned(),
         }
     }
 

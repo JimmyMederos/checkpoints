@@ -704,7 +704,7 @@ pub fn plan(
     }
     let resume =
         match record.state.as_str() {
-            STATE_RECLAIMED => None,
+            STATE_RECLAIMED | crate::registry::STATE_RECYCLED => None,
             STATE_RESTORING => match record.restore.clone().filter(RestoreInfo::in_progress) {
                 Some(op) => Some(op),
                 None => {
@@ -1114,7 +1114,7 @@ pub fn plan(
     for other in listing
         .records
         .iter()
-        .filter(|r| r.workspace_id != record.workspace_id && r.state != STATE_RECLAIMED)
+        .filter(|r| r.workspace_id != record.workspace_id && !crate::registry::is_history(&r.state))
     {
         for (claimed, what) in claims_of(other) {
             let (code, how) = if same_path(&claimed, &target, fold) {
@@ -1394,7 +1394,7 @@ impl Run<'_> {
                     )
                 })?;
             let same = match &resume {
-                None => record.state == STATE_RECLAIMED,
+                None => crate::registry::is_history(&record.state),
                 Some(earlier) => {
                     record.state == STATE_RESTORING
                         && record.restore.as_ref().is_some_and(|r| r.op == earlier.op)
@@ -1414,7 +1414,7 @@ impl Run<'_> {
             for other in listing
                 .records
                 .iter()
-                .filter(|r| r.workspace_id != id && r.state != STATE_RECLAIMED)
+                .filter(|r| r.workspace_id != id && !crate::registry::is_history(&r.state))
             {
                 let theirs = other
                     .restore
@@ -1879,6 +1879,20 @@ impl Run<'_> {
     }
 }
 
+/// The history state a restore of `record` came from, and goes back to when
+/// it is let go of: `recycled` when the rescue it restores is the one a
+/// recycle recorded (its `reclaim.op` is the recycle's), else `reclaimed`.
+fn history_state(record: &Record) -> &'static str {
+    match (&record.recycle, &record.reclaim) {
+        (Some(recycle), Some(info))
+            if recycle.phase == crate::registry::RECYCLE_DONE && recycle.op == info.op =>
+        {
+            crate::registry::STATE_RECYCLED
+        }
+        _ => STATE_RECLAIMED,
+    }
+}
+
 /// Put a `restoring` record back to `reclaimed` (only while it is still the
 /// operation `op`, when one is named) with its rescue stamped again FIRST:
 /// a crash between the two leaves a `restoring` record with a stamped
@@ -1917,7 +1931,7 @@ fn let_go(
                 .retain(|p| std::fs::symlink_metadata(p).is_ok());
             info.note = Some(note.to_string());
         }
-        record.state = STATE_RECLAIMED.to_string();
+        record.state = history_state(&record).to_string();
         record.last_seen_at = now_iso();
         registry.write_locked(&record)?;
         Ok(())

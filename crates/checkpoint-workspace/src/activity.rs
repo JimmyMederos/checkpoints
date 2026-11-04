@@ -93,6 +93,14 @@ impl Activity {
     }
 }
 
+/// Only the process half of [`observe`]: which of the user's processes hold
+/// `tree` (and which could not be looked at), without walking the tree.
+pub fn observe_holders(tree: &Path) -> Activity {
+    let mut activity = Activity::default();
+    scan_processes(tree, &mut activity);
+    activity
+}
+
 /// Gather the activity evidence for `tree` (an absolute, canonical path).
 pub fn observe(tree: &Path) -> Activity {
     let mut activity = Activity::default();

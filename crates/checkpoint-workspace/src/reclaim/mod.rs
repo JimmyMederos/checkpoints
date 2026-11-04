@@ -55,7 +55,9 @@ pub use engine::{
     execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
 };
 pub(crate) use engine::{identity_text, manifest_totals, SPLIT_RESCUE_NOTE};
-pub(crate) use rescue::verify_objects;
+pub(crate) use rescue::{
+    check_tree, marker_agrees, require_live, require_project_head, save_and_tag, verify_objects,
+};
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
@@ -315,6 +317,49 @@ pub fn plan(
                 )]),
             ))
         }
+        crate::registry::STATE_RECYCLING => {
+            return Err(refusal(
+                "ws/recycling",
+                format!(
+                    "{}'s tree is being recycled into workspace `{}`; finish that with `ckpt ws \
+                     new {} --continue` (or `--abandon`)",
+                    record.name,
+                    record
+                        .recycle
+                        .as_ref()
+                        .map_or("?", |r| r.into_name.as_str()),
+                    record
+                        .recycle
+                        .as_ref()
+                        .map_or("?", |r| r.into_name.as_str()),
+                ),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ))
+        }
+        crate::registry::STATE_RECYCLED => {
+            return Err(refusal(
+                "ws/recycled",
+                format!(
+                    "{}'s tree was recycled into workspace `{}`, which has it now; there is no \
+                     tree of {} to reclaim. Its rescue comes back elsewhere with `ckpt ws \
+                     restore {} --to <dir>`",
+                    record.name,
+                    record
+                        .recycle
+                        .as_ref()
+                        .map_or("?", |r| r.into_name.as_str()),
+                    record.name,
+                    record.workspace_id
+                ),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ))
+        }
         crate::registry::STATE_RESTORING => {
             return Err(refusal(
                 "ws/restoring",
@@ -485,7 +530,7 @@ pub fn plan(
         .into_iter()
         .filter(|r| {
             r.workspace_id != record.workspace_id
-                && r.state != STATE_RECLAIMED
+                && !crate::registry::is_history(&r.state)
                 && paths_overlap_inside(&tree, &r.path)
         })
         .map(|r| r.name)

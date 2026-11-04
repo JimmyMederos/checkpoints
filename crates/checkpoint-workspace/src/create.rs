@@ -86,7 +86,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 use crate::git::{run as git_run, run_writing};
 use crate::registry::{
     now_iso, read_marker_at, validate_name, CreateInfo, Record, Registry, BACKEND_CREATED,
-    CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY, STATE_RECLAIMED,
+    CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
 };
 use crate::restore::git::{Attach, GitOutcome, Scratch};
 use import::{GitTree, TreeVerdict};
@@ -163,9 +163,9 @@ pub struct NewPlan {
     pub make_parent: bool,
     pub method: Method,
     /// Fast path: the tree, and the checkpoint already holding it.
-    tree: Option<GitTree>,
-    cached: Option<(String, TreeManifest)>,
-    repo: Option<GitRepo>,
+    pub(crate) tree: Option<GitTree>,
+    pub(crate) cached: Option<(String, TreeManifest)>,
+    pub(crate) repo: Option<GitRepo>,
     /// An interrupted `ws new` of this name being resumed.
     pub resume: Option<Record>,
     pub notes: Vec<String>,
@@ -300,7 +300,7 @@ fn fail(code: &'static str, message: impl Into<String>) -> CheckpointError {
     refusal(code, message, JsonObject::new())
 }
 
-fn new_hex(bytes: usize) -> Result<String, CheckpointError> {
+pub(crate) fn new_hex(bytes: usize) -> Result<String, CheckpointError> {
     Ok(random_bytes_from(&GetrandomSource, bytes)?
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -311,27 +311,61 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
-fn git_text(out: Vec<u8>) -> String {
+pub(crate) fn git_text(out: Vec<u8>) -> String {
     String::from_utf8_lossy(&out).trim().to_string()
 }
 
 /// The reader's limits for `ws new`: generous time and memory (the import
 /// reads every blob), the default object cap.
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         time: Duration::from_secs(600),
         ..Limits::default()
     }
 }
 
-/// The default target: `<project parent>/<project name>.ws/<name>`.
-pub fn default_target(project_root: &Path, name: &str) -> Option<PathBuf> {
+/// The workspaces directory beside the project: `<project parent>/<project
+/// name>.ws`.
+pub fn workspaces_dir(project_root: &Path) -> Option<PathBuf> {
     let base = project_root.file_name()?.to_str()?;
-    Some(project_root.with_file_name(format!("{base}.ws")).join(name))
+    Some(project_root.with_file_name(format!("{base}.ws")))
+}
+
+/// The prefix of a neutral slot folder: `slot-01`, `slot-02`, ...
+pub const SLOT_PREFIX: &str = "slot-";
+
+/// The default target: the lowest free neutral slot,
+/// `<project parent>/<project name>.ws/slot-NN` (two digits at least). A
+/// slot is free when nothing is at its path and no live record names it (as
+/// its path or a restore's target). The workspace's name lives only in the
+/// registry (`ckpt ws path <name>` prints the folder), so a later workspace
+/// can take the same folder over, warm build output and all (`ws new
+/// --recycle`): build tools tie their output to the absolute path.
+pub fn default_target(project_root: &Path, listing: &crate::registry::Listing) -> Option<PathBuf> {
+    let dir = workspaces_dir(project_root)?;
+    let real_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let claimed = |path: &Path| {
+        listing.records.iter().any(|r| {
+            !crate::registry::is_history(&r.state)
+                && (Path::new(&r.path) == path
+                    || r.restore
+                        .as_ref()
+                        .is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))
+        })
+    };
+    (1..10_000u32)
+        .map(|n| format!("{SLOT_PREFIX}{n:02}"))
+        .find(|slot| {
+            let at = dir.join(slot);
+            std::fs::symlink_metadata(&at).is_err()
+                && !claimed(&at)
+                && !claimed(&real_dir.join(slot))
+        })
+        .map(|slot| dir.join(slot))
 }
 
 /// The parent must be a directory other users cannot rename entries in.
-fn refuse_unsafe_parent(parent: &Path) -> Result<(), CheckpointError> {
+pub(crate) fn refuse_unsafe_parent(parent: &Path) -> Result<(), CheckpointError> {
     let meta = std::fs::metadata(parent).map_err(|err| {
         fail(
             "ws/new-no-parent",
@@ -414,7 +448,7 @@ fn resolve_target(raw: &Path) -> Result<(PathBuf, bool), CheckpointError> {
 }
 
 /// The current process umask (git applies it to every file it creates).
-fn umask() -> u32 {
+pub(crate) fn umask() -> u32 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -431,7 +465,7 @@ fn umask() -> u32 {
 }
 
 /// `git rev-parse` for what the in-process reader does not evaluate.
-fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, CheckpointError> {
+pub(crate) fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, CheckpointError> {
     let spec = format!("{rev}^{{commit}}");
     match git_run(
         root,
@@ -462,7 +496,7 @@ fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, CheckpointError> 
 }
 
 /// Refuse a new branch `git worktree add -b` would refuse; see the plan.
-fn check_new_branch(project: &Path, branch: &str) -> Result<(), CheckpointError> {
+pub(crate) fn check_new_branch(project: &Path, branch: &str) -> Result<(), CheckpointError> {
     let refuse = |code: &'static str, why: String| {
         refusal(
             code,
@@ -549,6 +583,24 @@ fn check_new_branch(project: &Path, branch: &str) -> Result<(), CheckpointError>
 
 /// Plan `ws new` (reads only; writes nothing).
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
+    plan_inner(registry, request, true)
+}
+
+/// [`plan`] without a target: the revision, the branch, the repository, the
+/// tree and how its files would come (`ws new --recycle` puts them into a
+/// tree that exists). `target` is empty.
+pub(crate) fn plan_source(
+    registry: &Registry,
+    request: NewRequest,
+) -> Result<NewPlan, CheckpointError> {
+    plan_inner(registry, request, false)
+}
+
+fn plan_inner(
+    registry: &Registry,
+    request: NewRequest,
+    with_target: bool,
+) -> Result<NewPlan, CheckpointError> {
     let started = Instant::now();
     validate_name(&request.name)?;
     let listing = registry.list()?;
@@ -557,11 +609,11 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
         .iter()
         .find(|r| r.name == request.name && r.state == STATE_CREATING)
         .cloned();
-    if let Some(record) = listing
-        .records
-        .iter()
-        .find(|r| r.name == request.name && r.state != STATE_RECLAIMED && r.state != STATE_CREATING)
-    {
+    if let Some(record) = listing.records.iter().find(|r| {
+        r.name == request.name
+            && !crate::registry::is_history(&r.state)
+            && r.state != STATE_CREATING
+    }) {
         return Err(refusal(
             "ws/name-taken",
             format!(
@@ -809,9 +861,77 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
         }
     };
     // 4. The target.
+    let (target, make_parent) = if with_target {
+        plan_target(&request, &listing, &mut notes)?
+    } else {
+        (PathBuf::new(), false)
+    };
+    let mut steps = vec![("plan.git", started.elapsed().as_millis() as u64)];
+    let step = Instant::now();
+    // 5. Fast or slow.
+    let mut tree = None;
+    if fallback.is_none() {
+        if let Some(repo) = &repo {
+            let oid = Oid::from_hex(commit.as_bytes())
+                .ok_or_else(|| fail("ws/new-no-such-rev", "the commit id does not parse"))?;
+            match import::read_tree(repo, oid)? {
+                TreeVerdict::Ok(t) => tree = Some(t),
+                TreeVerdict::Fallback(why) => fallback = Some(why),
+            }
+        }
+    }
+    steps.push(("plan.tree", step.elapsed().as_millis() as u64));
+    finish_plan(
+        request,
+        FinishInputs {
+            started,
+            rev,
+            commit,
+            branch,
+            new_branch,
+            common_dir,
+            target,
+            make_parent,
+            fallback,
+            tree,
+            repo,
+            attr_check,
+            branch_check,
+            notes,
+            steps,
+        },
+    )
+}
+
+/// What [`plan_inner`] hands its last part.
+struct FinishInputs {
+    started: Instant,
+    rev: String,
+    commit: String,
+    branch: Option<String>,
+    new_branch: bool,
+    common_dir: PathBuf,
+    target: PathBuf,
+    make_parent: bool,
+    fallback: Option<String>,
+    tree: Option<GitTree>,
+    repo: Option<GitRepo>,
+    attr_check: Option<AttrCheck>,
+    branch_check: Option<std::thread::JoinHandle<Result<(), CheckpointError>>>,
+    notes: Vec<String>,
+    steps: Vec<(&'static str, u64)>,
+}
+
+/// The target of a fresh `ws new`: `--path`, else the lowest free slot.
+fn plan_target(
+    request: &NewRequest,
+    listing: &crate::registry::Listing,
+    notes: &mut Vec<String>,
+) -> Result<(PathBuf, bool), CheckpointError> {
+    let project = &request.project_root;
     let raw = match &request.path {
         Some(path) => path.clone(),
-        None => default_target(project, &request.name).ok_or_else(|| {
+        None => default_target(project, listing).ok_or_else(|| {
             fail(
                 "ws/new-target-invalid",
                 "the project directory has no name to derive the workspaces directory from; \
@@ -862,8 +982,6 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
             "the registry stores paths as UTF-8 text",
         ));
     }
-    let mut steps = vec![("plan.git", started.elapsed().as_millis() as u64)];
-    let step = Instant::now();
     // A staging directory a crashed run left before its record was written
     // is named by no record: inert, and named here with its removal.
     if let Ok(entries) = std::fs::read_dir(&parent) {
@@ -884,19 +1002,28 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
             }
         }
     }
-    // 5. Fast or slow.
-    let mut tree = None;
-    if fallback.is_none() {
-        if let Some(repo) = &repo {
-            let oid = Oid::from_hex(commit.as_bytes())
-                .ok_or_else(|| fail("ws/new-no-such-rev", "the commit id does not parse"))?;
-            match import::read_tree(repo, oid)? {
-                TreeVerdict::Ok(t) => tree = Some(t),
-                TreeVerdict::Fallback(why) => fallback = Some(why),
-            }
-        }
-    }
-    steps.push(("plan.tree", step.elapsed().as_millis() as u64));
+    Ok((target, make_parent))
+}
+
+fn finish_plan(request: NewRequest, inputs: FinishInputs) -> Result<NewPlan, CheckpointError> {
+    let FinishInputs {
+        started,
+        rev,
+        commit,
+        branch,
+        new_branch,
+        common_dir,
+        target,
+        make_parent,
+        mut fallback,
+        tree,
+        repo,
+        attr_check,
+        branch_check,
+        notes,
+        mut steps,
+    } = inputs;
+    let project = &request.project_root;
     let step = Instant::now();
     let mut attr_check = attr_check;
     if let (None, Some(t), Some(check)) = (&fallback, &tree, attr_check.as_mut()) {
@@ -956,7 +1083,7 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
 /// index of exactly that tree), so every source git reads (each
 /// `.gitattributes` of the tree, `info/attributes`, the global and system
 /// files, macros) is judged by git, on any git version (HAZARDS H145).
-fn checkout_transforms(
+pub(crate) fn checkout_transforms(
     project: &Path,
     common_dir: &Path,
     tree: &GitTree,
@@ -1011,13 +1138,13 @@ type AttrAnswers = Vec<(String, String, String)>;
 /// index of exactly that tree (in the store's `tmp/`, removed after), on a
 /// thread of its own: [`Self::start`] begins with `git read-tree`,
 /// [`Self::send_paths`] hands it the paths, [`Self::answer`] waits.
-struct AttrCheck {
+pub(crate) struct AttrCheck {
     paths: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     handle: std::thread::JoinHandle<Result<(usize, AttrAnswers), String>>,
 }
 
 impl AttrCheck {
-    fn start(project: &Path, store: &Path, tree_hex: String) -> AttrCheck {
+    pub(crate) fn start(project: &Path, store: &Path, tree_hex: String) -> AttrCheck {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let project = project.to_path_buf();
         let store = store.to_path_buf();
@@ -1068,7 +1195,7 @@ impl AttrCheck {
         }
     }
 
-    fn send_paths(&mut self, tree: &GitTree) {
+    pub(crate) fn send_paths(&mut self, tree: &GitTree) {
         let mut input = Vec::with_capacity(tree.rows.len() * 48);
         for path in tree.rows.iter().map(|r| &r.path).chain(&tree.gitlinks) {
             input.extend_from_slice(path.as_bytes());
@@ -1096,7 +1223,7 @@ impl AttrCheck {
 /// The manifest `ws new` writes: the checkpoint's, with git's file modes
 /// under the current umask (0666 / 0777 less the umask, as git creates
 /// them).
-fn manifest_for_checkout(
+pub(crate) fn manifest_for_checkout(
     manifest: &TreeManifest,
     umask: u32,
 ) -> Result<TreeManifest, CheckpointError> {
@@ -1584,7 +1711,7 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
 
 /// The checkpoint holding the plan's tree: the cached one, or a fresh
 /// import. `.2`: imported by this call.
-fn checkpoint_for(
+pub(crate) fn checkpoint_for(
     plan: &mut NewPlan,
     notes: &mut Vec<String>,
 ) -> Result<(String, TreeManifest, bool), CheckpointError> {
@@ -1629,7 +1756,7 @@ fn source_for(plan: &mut NewPlan) -> Result<Source, CheckpointError> {
     )?)))
 }
 
-fn import_note(tree: &GitTree, done: &import::Imported) -> String {
+pub(crate) fn import_note(tree: &GitTree, done: &import::Imported) -> String {
     format!(
         "imported tree {} into the store: {} file(s), {} byte(s) in {} ms",
         short(&tree.tree.to_hex()),
@@ -1677,6 +1804,8 @@ fn new_record(plan: &NewPlan, checkpoint: Option<&str>) -> Result<Record, Checkp
         marker_nonce: nonce.clone(),
         reclaim: None,
         restore: None,
+        recycle: None,
+        recycled_from: None,
         create: Some(CreateInfo {
             op,
             phase: CREATE_INTENT.to_string(),
@@ -2450,7 +2579,7 @@ fn stage_and_place(
 
 /// The store's blobs, each also hashed as a git blob and compared with the
 /// id the commit's tree has at the paths that name it.
-struct GitChecked<'a> {
+pub(crate) struct GitChecked<'a> {
     inner: &'a checkpoint_cas::BlobReader,
     /// Content address -> git blob id.
     expect: std::collections::HashMap<String, Oid>,
@@ -2470,7 +2599,7 @@ impl<'a> GitChecked<'a> {
     /// The expectations, refused before anything is written when the
     /// manifest and the tree do not name the same paths, a link's target is
     /// not its blob, or one content address stands for two git blobs.
-    fn new(
+    pub(crate) fn new(
         inner: &'a checkpoint_cas::BlobReader,
         tree: &GitTree,
         manifest: &TreeManifest,

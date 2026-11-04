@@ -59,7 +59,7 @@ fn finish_and_check(w: &World, seam: &str) {
     assert_eq!(w.git(&ws, &["rev-parse", "HEAD"]).trim(), commit, "{seam}");
     assert!(creating(w).is_empty(), "{seam}");
     // Nothing of the run is left beside the tree.
-    assert_eq!(w.ws_root_names(), ["agent"], "{seam}");
+    assert_eq!(w.ws_root_names(), ["slot-01"], "{seam}");
 }
 
 /// (seam, placed when it fires)
@@ -164,7 +164,7 @@ fn abandon_after_placement_keeps_every_file() {
     ));
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(snapshot(&ws), expected, "every file is still there");
-    assert_eq!(w.ws_root_names(), ["agent"], "nothing aside");
+    assert_eq!(w.ws_root_names(), ["slot-01"], "nothing aside");
     // The name is free again (the branch was never made).
     let out = w.ckpt(&["ws", "new", "agent2", "--branch", "agent", "--no-sync"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -351,19 +351,20 @@ fn a_tree_whose_placement_did_not_land_is_placed_not_deleted() {
         "owner data\n"
     );
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "?? mine.txt\n");
-    assert_eq!(w.ws_root_names(), ["agent"]);
+    assert_eq!(w.ws_root_names(), ["slot-01"]);
 
     let w = World::new("placing-abandon");
     kill(&w, "ws-new:placing-recorded", &[]);
     write(&staged(&w), "mine.txt", "owner data\n");
+    let ws = w.ws("agent");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(
-        std::fs::read_to_string(w.ws("agent").join("mine.txt")).unwrap(),
+        std::fs::read_to_string(ws.join("mine.txt")).unwrap(),
         "owner data\n"
     );
     assert!(w.records().is_empty());
-    assert_eq!(w.ws_root_names(), ["agent"], "nothing in staging");
+    assert_eq!(w.ws_root_names(), ["slot-01"], "nothing in staging");
 
     let w = World::new("placing-blocked");
     kill(&w, "ws-new:placing-recorded", &[]);
