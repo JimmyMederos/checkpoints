@@ -2,8 +2,8 @@
 //! Never pass product output to a shell: even a historical regression must stay
 //! inside the particular temporary world the test owns.
 
-use super::actions::{Owner, git_works, kept};
-use super::worlds::{Entry, World, run, snapshot};
+use super::actions::{git_works, kept, Owner};
+use super::worlds::{run, snapshot, Entry, World};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -12,14 +12,35 @@ use std::process::Command;
 
 /// Every owned-world path, type, permission bits, regular-file bytes and link
 /// target. No symlink is followed and no timestamp (including atime) is read.
-/// There are no lockfile or metadata exclusions: even empty locks are included.
+/// The sole exception is a regular historical stat cache table: reclaim's
+/// checks retain cache bookkeeping by the documented contract (docs/CLI.md,
+/// "Workspace status and historical stat hints"; docs/STORE-FORMAT.md, §2).
+/// Its producer names it `stat-r2-` + 32 lowercase hex digits + `.bin`.
+/// Directories, links, special files and all lock files remain visible.
 pub fn read_state(w: &World) -> Result<BTreeMap<PathBuf, Entry>, String> {
-    fn walk(path: &Path, out: &mut BTreeMap<PathBuf, Entry>) -> std::io::Result<()> {
+    fn walk(path: &Path, cache: &Path, out: &mut BTreeMap<PathBuf, Entry>) -> std::io::Result<()> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
+        let historical_table = path.parent() == Some(cache)
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("stat-r2-")
+                        .and_then(|name| name.strip_suffix(".bin"))
+                        .is_some_and(|hash| {
+                            hash.len() == 32
+                                && hash
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                });
+        if meta.is_file() && historical_table {
+            return Ok(());
+        }
         let mode = meta.mode() & 0o7777;
         let value = if meta.file_type().is_symlink() {
             Entry::Symlink(fs::read_link(path)?)
@@ -33,13 +54,13 @@ pub fn read_state(w: &World) -> Result<BTreeMap<PathBuf, Entry>, String> {
         out.insert(path.to_path_buf(), value);
         if meta.is_dir() {
             for entry in fs::read_dir(path)? {
-                walk(&entry?.path(), out)?;
+                walk(&entry?.path(), cache, out)?;
             }
         }
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(&w.base, &mut out).map_err(|e| e.to_string())?;
+    walk(&w.base, &w.project.join(".checkpoints/cache"), &mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
