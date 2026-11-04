@@ -114,7 +114,7 @@ const A5A_DELETED_HELPER_DIRECT: &str = r##"
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_reconcile::LiveTreeAuthority;
 
-pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
+pub fn bypass(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let rooted = PlatformRootedDir::open(root)?;
     let authority = LiveTreeAuthority::from_rooted(rooted, root)?;
     checkpoint_reconcile::write::create_parents_for(
@@ -132,7 +132,7 @@ const A5B_MUTATING_RESOLVE_DIRECT: &str = r##"
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_reconcile::LiveTreeAuthority;
 
-pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
+pub fn bypass(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let rooted = PlatformRootedDir::open(root)?;
     let authority = LiveTreeAuthority::from_rooted(rooted, root)?;
     checkpoint_reconcile::write::resolve_for_write(&authority, "a/b/c.txt", None, &[])?;
