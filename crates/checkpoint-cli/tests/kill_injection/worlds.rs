@@ -118,13 +118,15 @@ pub fn run(mut command: Command) -> Run {
         }
         std::thread::sleep(std::time::Duration::from_millis(3));
     };
-    // Only the group created above is signaled. Also clear descendants whose
-    // immediate parent returned early; no read waits on their inherited pipes.
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // On timeout the leader has not been reaped, so its group identifier
+    // cannot have been reused. Never signal a group after try_wait reaped it.
+    if status.is_none() {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.wait();
     let text = format!(
         "{}{}",
