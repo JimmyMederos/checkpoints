@@ -393,7 +393,7 @@ pub(super) fn abandon_run(
                 "worktree",
                 "lock",
                 "--reason",
-                "ckpt: an abandoned recycle left this tree; it may hold the only copy of work",
+                ABANDON_LOCK,
                 &run.tree_path.to_string_lossy(),
             ],
         )
@@ -441,6 +441,10 @@ pub(super) fn abandon_run(
 /// deleted for you) and where the tree's HEAD and index stand. Git is left
 /// exactly as the stopped run left it (each step is whole on its own: the
 /// branch made, HEAD moved, the index replaced, in that order).
+/// The reason an abandoned recycle locks the tree's registration with.
+const ABANDON_LOCK: &str =
+    "ckpt: an abandoned recycle left this tree; it may hold the only copy of work";
+
 pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
     let info = run.info();
     let tree = &run.tree_path;
@@ -546,25 +550,32 @@ pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
             }
         ));
         let mut steps = first_steps;
-        steps.push(format!(
-            "{lock}when what you want is out of it: `git -C {c} worktree unlock {t} && git -C \
-             {c} worktree remove {t}`. That deletes every git-ignored file in the tree (the carried \
-             build output and anything else git ignores) without asking; git refuses only for \
-             changes and untracked files, and `--force` deletes those too. If you delete the \
-             tree by hand instead, then the same `git -C {c} worktree unlock {t} && git -C {c} \
-             worktree remove {t}` drops its registration and no other (git keeps a locked one \
-             whatever is there, and a later worktree at that path would meet it; not `git \
-             worktree prune`, which drops every registration whose tree is not there right \
-             now)",
-            lock = if locked {
-                "ckpt locked the worktree (`git worktree lock`) so nothing removes it by \
-                 accident; "
-            } else {
-                "the worktree could not be locked (it may be locked already); "
-            },
-            c = q(&info.common_dir),
-            t = q(&tree.to_string_lossy())
-        ));
+        // The deliberate removal is named only for the recycle's own tree
+        // while its registration carries the lock ckpt just put on it, and
+        // that lock comes off by its admin directory, never by path
+        // (review round 9). Otherwise the state is described and nothing
+        // is named.
+        let ours =
+            crate::restore::git::registration_of(&tree.join(".git"), Path::new(&info.common_dir))
+                .filter(|admin| locked && crate::restore::git::locked_with(admin, ABANDON_LOCK));
+        match ours {
+            Some(admin) => steps.push(format!(
+                "ckpt locked the worktree so nothing removes it by accident; when what you want \
+                 is out of it: `{} && git -C {c} worktree remove {t}`. That deletes every \
+                 git-ignored file in the tree (the carried build output and anything else git \
+                 ignores) without asking; git refuses only for changes and untracked files, \
+                 and `--force` deletes those too",
+                crate::restore::git::unlock_command(&admin),
+                c = q(&info.common_dir),
+                t = q(&tree.to_string_lossy())
+            )),
+            None => steps.push(
+                "ckpt could not lock the worktree (it may be locked already, by you or by git), \
+                 so it names no command to remove it: the tree and its registration are yours \
+                 to keep or remove"
+                    .to_string(),
+            ),
+        }
         if let Some(command) = branch_command {
             steps.push(format!("then `{command}`"));
         }

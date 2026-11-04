@@ -895,11 +895,54 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, Checkpoin
             ));
         }
     }
-    let_go(
-        registry,
-        &record.workspace_id,
-        None,
-        "abandoned with `ws restore --abandon`",
-    )?;
+    // What the operation made in git is let go of first, the one way every
+    // release does (its own lock removed by admin directory, nothing else
+    // touched): no lock may outlive the record that names it (review round
+    // 9). One that cannot be removed keeps the record `restoring`.
+    let mut note = "abandoned with `ws restore --abandon`".to_string();
+    if let Some(op) = &record.restore {
+        let common = record
+            .reclaim
+            .as_ref()
+            .and_then(|i| i.git.as_ref())
+            .and_then(|g| g.common_dir.clone())
+            .map(PathBuf::from);
+        let target = PathBuf::from(&op.target);
+        if let (Some(common), Some(name)) = (common, target.file_name()) {
+            let scratch_tree = target
+                .with_file_name(format!(
+                    "{STAGING_PREFIX}{}-{}-git",
+                    record.workspace_id, op.op
+                ))
+                .join(name);
+            let reason = format!("ckpt {}", op.marker_nonce);
+            let (done, by_hand) = git::release_git(&git::Claim {
+                common: &common,
+                target: &target,
+                scratch_tree: Some(&scratch_tree),
+                reason: &reason,
+                head: "",
+                branch: None,
+            });
+            if !by_hand.is_empty() {
+                return Err(fail(
+                    "ws/restore-git-unfinished",
+                    format!(
+                        "ckpt could not remove its own lock from the worktree registration this \
+                         restore made, so the restore is kept `restoring` (nothing names a lock \
+                         otherwise): remove it by hand (`{}`), then run `ckpt ws restore {} \
+                         --abandon` again",
+                        by_hand.join("`; `"),
+                        record.name
+                    ),
+                    record,
+                ));
+            }
+            for line in done {
+                note.push_str(&format!("; {line}"));
+            }
+        }
+    }
+    let_go(registry, &record.workspace_id, None, &note)?;
     registry.resolve(&record.workspace_id)
 }

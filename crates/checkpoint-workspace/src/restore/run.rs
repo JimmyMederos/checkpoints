@@ -99,8 +99,9 @@ impl Run<'_> {
                 op.started_at = earlier.started_at.clone();
                 op.tree_identity = earlier.tree_identity.clone();
                 op.git_temp = earlier.git_temp.clone();
-                // An attach the earlier run recorded is not run again (its
-                // lock is gone: nothing would prove the registration).
+                // An attach the earlier run recorded is not run again (the
+                // owner may have staged since); the one rule still checks
+                // it by its lock, which stays on until the record is ready.
                 if placed {
                     op.git = earlier.git.clone();
                 }
@@ -482,6 +483,27 @@ impl Run<'_> {
             other => GitOutcome::from_plan(other),
         };
         crash_point("ws-restore:git-attached-record-unfinished");
+        // Not attached: what this restore made in git is let go of BEFORE
+        // the record says ready (review round 9), the one way `ws new` does
+        // too: its own lock, its own registration pointed at the tree,
+        // nothing else touched, nothing but words printed. A crash in
+        // between leaves the record `restoring`, and the rerun finishes.
+        let release = |common: &Path| {
+            git::release_git(&git::Claim {
+                common,
+                target: &self.plan.target,
+                scratch_tree: Some(&scratch_tree),
+                reason: &lock,
+                head: "",
+                branch: None,
+            })
+        };
+        let (mut git_notes, mut by_hand) = (Vec::new(), Vec::new());
+        if git.kind != "attached" {
+            if let Some(common) = &common {
+                (git_notes, by_hand) = release(common);
+            }
+        }
 
         let id = self.id().to_string();
         let op = self.op.clone();
@@ -547,29 +569,23 @@ impl Run<'_> {
             .cloned()
             .collect();
         let mut notes = self.plan.notes.clone();
-        // The record is ready: the lock goes last (review round 8). Not
-        // attached, what this restore made in git is let go of the one way
-        // `ws new` does too: its own lock, its own registration pointed at
-        // the tree, its scratch registration named; nothing else touched.
-        if let Some(common) = &common {
-            let claim = git::Claim {
-                common,
-                target: &self.plan.target,
-                scratch_tree: Some(&scratch_tree),
-                reason: &lock,
-                head: "",
-                branch: None,
-            };
-            let (done, by_hand) = git::release_git(&claim);
-            if git.kind != "attached" {
-                notes.extend(done);
+        // Attached: the record is ready, and the lock goes last (review
+        // round 8). A crash here leaves a ready workspace that the next verb
+        // that writes clears.
+        if git.kind == "attached" {
+            crash_point("ws-restore:ready-lock-unremoved");
+            if let Some(common) = &common {
+                by_hand = release(common).1;
             }
-            if !by_hand.is_empty() {
-                notes.push(format!(
-                    "ckpt did not run these; run them if you want them: `{}`",
-                    by_hand.join("`; `")
-                ));
-            }
+        }
+        notes.extend(git_notes);
+        if !by_hand.is_empty() {
+            notes.push(format!(
+                "ckpt could not remove its own lock from the worktree registration; the next \
+                 `ckpt ws run`, `ws release`, `ws reclaim` or `ws new --recycle` of it removes \
+                 it, or by hand: `{}`",
+                by_hand.join("`; `")
+            ));
         }
         if !leftovers.is_empty() {
             notes.push(format!(

@@ -431,7 +431,7 @@ pub(super) fn plan_target(
     if let Ok(entries) = std::fs::read_dir(&parent) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(note) = staging_note(&parent, &name, common_dir, listing) {
+            if let Some(note) = staging_note(&parent, &name, listing) {
                 notes.push(note);
             }
         }
@@ -694,16 +694,19 @@ pub(crate) fn manifest_for_checkout(
     )
 }
 
-/// What to say of `<parent>/<name>` when it is a `ws new` staging
-/// directory: what it holds, whose it may be, and, only when no live record
-/// of this project names it, how to remove it.
-fn staging_note(
-    parent: &Path,
-    name: &str,
-    common_dir: &Path,
-    listing: &crate::registry::Listing,
-) -> Option<String> {
-    let rest = name.strip_prefix(STAGING_PREFIX)?;
+/// What to say of `<parent>/<name>` when it is a `ws new` or `ws restore`
+/// staging directory: what it holds, whose it may be, and, only for a `ws
+/// new` container of files no live record of this project names, how to
+/// remove it. A git scratch (`-git`) holds a registration's `.git`: it is
+/// described, never given a command (review round 9).
+fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -> Option<String> {
+    let (verb, rest) = match name.strip_prefix(STAGING_PREFIX) {
+        Some(rest) => ("ws new", rest),
+        None => (
+            "ws restore",
+            name.strip_prefix(crate::restore::STAGING_PREFIX)?,
+        ),
+    };
     let id: String = rest.chars().take(3 + 16).collect();
     let path = parent.join(name);
     if let Some(owner) = listing
@@ -711,23 +714,47 @@ fn staging_note(
         .iter()
         .find(|r| r.workspace_id == id && !crate::registry::is_history(&r.state))
     {
-        return (owner.state == STATE_CREATING).then(|| {
-            format!(
-                "{} belongs to the unfinished `ws new {}`: `ckpt ws new {} --continue` or \
-                 `--abandon` it",
-                path.display(),
-                owner.name,
-                owner.name
-            )
-        });
+        return (owner.state == STATE_CREATING || owner.state == crate::registry::STATE_RESTORING)
+            .then(|| {
+                format!(
+                    "{} belongs to the unfinished `{verb}` of {}: finish it, or `--abandon` it",
+                    path.display(),
+                    owner.name
+                )
+            });
     }
     let q = |p: &Path| crate::restore::git::q(&p.to_string_lossy());
-    let whose = "no live record of this project names it (another project's ckpt could, if \
-                 one of its `ws new --path` runs used this directory: look before you remove \
-                 it)";
+    let whose = format!(
+        "no live record of this project names it (another project's ckpt could, if one of its \
+         `{verb}` runs used this directory: look before you remove it)"
+    );
     let children: Vec<std::path::PathBuf> = std::fs::read_dir(&path)
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
+    if name.ends_with("-git") {
+        let registered = children
+            .iter()
+            .find(|c| std::fs::symlink_metadata(c.join(".git")).is_ok_and(|m| m.is_file()));
+        return Some(match registered {
+            Some(tree) => format!(
+                "{} is a `{verb}` git scratch: {} holds the .git of a worktree registration git \
+                 may still have (it may hold a branch), and nothing else; {whose}. Whether to \
+                 drop that registration is yours to decide",
+                path.display(),
+                tree.display()
+            ),
+            None => format!(
+                "{} is a `{verb}` git scratch holding no registration's .git; {whose}",
+                path.display()
+            ),
+        });
+    }
+    if verb != "ws new" {
+        return Some(format!(
+            "{} is a `ws restore` staging directory; {whose}",
+            path.display()
+        ));
+    }
     if children.is_empty() {
         return Some(format!(
             "{} is an empty `ws new` staging directory; {whose}: `rmdir -- {}`",
@@ -740,24 +767,6 @@ fn staging_note(
             "{} was left by an interrupted `ws new` part way through placing its tree; {whose}",
             path.display()
         ));
-    }
-    if name.ends_with("-git") {
-        // A git scratch holds a registration's `.git`, not files.
-        let registered = children.iter().find(|c| c.join(".git").is_file());
-        return Some(match registered {
-            Some(tree) => format!(
-                "{} holds the .git of a worktree registration git still has (it may hold a \
-                 branch), nothing else; {whose}. `{}` drops both",
-                path.display(),
-                crate::restore::git::scratch_drop(common_dir, tree)
-                    .unwrap_or_default()
-                    .join(" && ")
-            ),
-            None => format!(
-                "{} is a `ws new` git scratch holding no registration's .git; {whose}",
-                path.display()
-            ),
-        });
     }
     Some(format!(
         "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \

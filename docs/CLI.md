@@ -899,9 +899,9 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   the one that finds it claimed takes the next free one.
   The `.ws` directory is made when missing; nothing else is. The target must not exist (`ws/new-target-exists`), nor be a path git
   still has a worktree registered at (a locked registration whose tree was
-  deleted by hand, say: `ws/new-target-registered`, which names it and says
-  how to drop it, and only it, once the tree is really gone: `git worktree
-  remove <path>`, after `git worktree unlock <path>` for a locked one; the default slot skips such
+  deleted by hand, say: `ws/new-target-registered`, which names it and its
+  lock's reason, prints no command, and leaves dropping it to you; the
+  default slot skips such
   paths, relative `gitdir`s included), its parent must
   exist and be a directory other users cannot rename entries in
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
@@ -990,21 +990,27 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   a crash after the lock was removed by hand; a HEAD or branch moved by a
   commit; the owner's own `git init`): `--continue` refuses
   (`ws/new-target-exists`, or `ws/new-git-failed`, saying why) and names
-  only `--abandon`, which lets go of it as it is, the same way every
-  release does: the record goes, every lock carrying the run's nonce is
-  removed from its admin directory (`<common>/worktrees/<id>/locked`, never
-  `git worktree unlock` by path), the run's own registration at the target
-  is pointed at the tree (`git worktree repair`, then checked to be the
-  same registration) when it still names the scratch, ckpt's own marker is
-  removed, nothing else is deleted (the tree, its branch and commits, any
-  `.git`), and the only commands printed are the guarded removal of a
-  registration left in ckpt's own scratch and the removal of ckpt's own
-  lock where it could not be removed. `--abandon` of a tree git holds
+  only `--abandon`. The slow path's `--abandon` always lets go (a worktree
+  this run provably made included); the fast path's refuses only for a
+  tree this run provably made, as above. Letting go is the same everywhere:
+  every lock carrying the run's nonce is removed from its admin directory
+  (`<common>/worktrees/<id>/locked`, never `git worktree unlock` by path),
+  the run's own registration at the target is pointed at the tree (`git
+  worktree repair`, then checked to be the same registration) when it still
+  names the scratch, ckpt's own marker is removed, nothing else is deleted
+  (the tree, its branch and commits, any `.git` and any registration), and
+  the record goes last. What is left in git is described in words (which
+  registration, the path it names, that the owner decides); no shell
+  command is printed, except `rm -- <admin>/locked` for the run's own lock
+  when ckpt could not remove it, and then the record is kept (a lock never
+  outlives the record that names it). `--abandon` of a tree git holds
   nothing of lets go of it the same way (every file kept where it is, and
   says so: no checkpoint holds it as it is, so removing it cannot be
   undone). A workspace whose record is `ready` but whose lock a crash left
-  on is never stuck: the next command that reads the registry removes that
-  lock. A placement is recorded (a `placing` sentinel in the staging
+  on is never stuck: `ws list` says so (and changes nothing), reclaim does
+  not take it for the owner's lock, and the next `ckpt ws run`, `ws
+  release`, `ws reclaim` or `ws new --recycle` of it removes it before it
+  acts. A placement is recorded (a `placing` sentinel in the staging
   directory, synced) before its rename, and the rename is synced in every
   mode; a run that finds the sentinel places the tree first (or, when the
   target is taken, refuses `ws/new-placing-blocked` with both kept). A
@@ -1163,13 +1169,13 @@ path, or a slot folder of `<project>.ws`).
   holds (with the `git branch` that keeps them), which git-ignored files
   that are not build output it holds (`git worktree remove` deletes every
   git-ignored file without asking), and how to drop the rest without losing
-  work (never `--force`, never `branch -D`); if the tree is deleted by hand
-  instead, the same `git worktree unlock <tree> && git worktree remove
-  <tree>` drops its registration and no other (never `git worktree prune`:
-  it drops every registration whose tree is not there right now, a
-  worktree moved away or on a disk not mounted included, with its index
-  and HEAD), or git keeps the registration (`ws
-  restore` and the default slot both see it: the slot is skipped); a
+  work (never `--force`, never `branch -D`): only while the registration
+  carries the lock this abandon just put on it, `rm -- <admin>/locked &&
+  git worktree remove <tree>` (ckpt's own lock removed by its admin
+  directory, never `git worktree unlock` by path); when ckpt could not lock
+  it (locked already, by the owner or by git), no command is printed and
+  the tree is the owner's to keep or remove. A registration left behind
+  (`ws restore` and the default slot both see it: the slot is skipped); a
   branch the recycle made that has moved since holds work and is left
   (`ws/recycle-branch-moved` from `--continue`).
 - **Output.** Text: what was taken, git, how many files were removed,
@@ -1260,10 +1266,13 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 - **Git.** A linked worktree whose branch still points at the recorded
   commit, and is checked out nowhere, is registered again: `git worktree add
   --no-checkout` into a scratch beside the target, under a lock whose
-  reason is the restore's nonce (`ckpt <nonce>`, removed once the attach is
-  recorded), its `.git` moved into the tree, `git worktree repair`, `git
-  read-tree HEAD` (no file is written; `git status` shows the edits the tree
-  had). The lock stays on until the record is `ready` and goes last. Hooks
+  reason is the restore's nonce (`ckpt <nonce>`), its `.git` moved into the
+  tree, `git worktree repair`, `git read-tree HEAD` (no file is written;
+  `git status` shows the edits the tree had). Attached, the lock stays on
+  until the record is `ready` and is removed last (a crash in between
+  leaves a ready workspace that `ws list` describes and the next verb that
+  writes clears); not attached, the restore lets go of git before the
+  record says `ready`. Hooks
   are off for those calls and nothing hashes the working files, so no
   filter runs. The scratch goes only once `repair` succeeded. A rerun asks
   the one rule `ws new` asks (the registration carries the restore's lock,
@@ -1276,14 +1285,14 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   without the lock, the owner's own worktree or `git init`, a moved HEAD)
   is not the restore's: the restore finishes as plain files (`git.kind:
   files_only`), git left exactly as it is and described in words, and the
-  restore's own lock and scratch registration are let go of as `ws new
-  --abandon` lets go of them. Otherwise too (`files_only`: the branch moved
+  restore's own lock is removed as `ws new --abandon` removes it (its own
+  registration described in words, no command printed). Otherwise too (`files_only`: the branch moved
   on or is checked out elsewhere, the commit or the repository is gone) the
   files come back alone; no re-attach commands are printed (followed after
   the owner had made the tree a worktree, they replaced its `.git`). A
-  standalone clone's `.git` was never rescued: nothing makes one up; the
-  re-clone commands (`init`,
-  `remote add`, `fetch`, `reset --mixed <commit>`) are printed. A reclaim
+  standalone clone's `.git` was never rescued: nothing makes one up, and
+  no re-clone commands are printed: the detail names the remote, the branch
+  and the commit, and says the tree is plain files. A reclaim
   recorded by an older binary has no branch or commit: files only.
 - **Not restored.** What `.ckptignore` names (never rescued), empty
   directories, directory modes, ownership, extended attributes, timestamps.
@@ -1300,7 +1309,11 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   `ws release` refuse a restoring workspace; a stale run skips it. A
   `restoring` record is written as registry schema 2, which a ckpt that
   predates `ws restore` lists as damaged and does not touch.
-- **Letting go.** `ckpt ws restore <ws> --abandon` puts a `restoring` record
+- **Letting go.** `ckpt ws restore <ws> --abandon` first removes the
+  operation's own lock from any registration it made (by admin directory;
+  one it cannot remove keeps the record `restoring`,
+  `ws/restore-git-unfinished`, with `rm -- <admin>/locked`), then puts a
+  `restoring` record
   (one that stopped, or one whose operation an older ckpt dropped:
   `ws/restore-record-damaged`) back to `reclaimed` and stamps its rescue
   again. It deletes nothing and names any staging left. Refused

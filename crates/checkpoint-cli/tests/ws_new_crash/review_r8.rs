@@ -98,8 +98,9 @@ fn review_r8_slow_continue_adopts_a_tree_with_the_owners_git_init() {
 
 /// R8 (minor): the run stopped with its locked registration in the scratch
 /// (`ws-restore:git-registered-unmoved`), and the owner removed the scratch
-/// by hand. `--abandon` removes the run's lock and names the guarded removal
-/// of that registration (its tree is gone), which works as printed.
+/// by hand. `--abandon` removes the run's lock (by admin directory) and
+/// names that registration and the path it names; since review round 9 it
+/// prints no command for it (round 8 printed a guarded `worktree remove`).
 #[test]
 fn review_r8_abandon_names_the_scratch_registration_whose_scratch_went() {
     let w = World::new("rv8-scratch-gone");
@@ -114,24 +115,15 @@ fn review_r8_abandon_names_the_scratch_registration_whose_scratch_went() {
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_eq!(out.code, 0, "{said}");
-    let at = said.find("`[ ! -e ").expect("the guarded removal") + 1;
-    let command = said[at..].split('`').next().unwrap().to_string();
     assert!(
-        command.contains(&scratch) && command.contains("worktree remove"),
-        "{command}"
+        said.contains(&scratch) && said.contains("which is not there"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("worktree remove") && !said.contains("`[ ! -e "),
+        "{said}"
     );
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
     assert!(!list.lines().any(|l| l.starts_with("locked")), "{list}");
-    let ran = std::process::Command::new("sh")
-        .args(["-c", &command])
-        .output()
-        .unwrap();
-    assert!(
-        ran.status.success(),
-        "{command}: {}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
-    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
-    assert!(!list.contains(&scratch), "{list}");
     assert!(ws.join("README.md").is_file(), "the tree is kept");
 }

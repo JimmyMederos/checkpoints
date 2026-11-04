@@ -276,7 +276,8 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let mut lines = Vec::new();
     if report.record.state == "abandoned" {
         lines.push(format!(
-            "abandoned the unfinished `ws new {}`: nothing of it is left registered",
+            "abandoned the unfinished `ws new {}`: ckpt no longer records it (what is left on \
+             disk and in git, if anything, is said below)",
             report.record.name
         ));
     } else {

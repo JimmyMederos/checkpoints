@@ -1379,16 +1379,12 @@ fn a_standalone_clone_comes_back_as_files_and_its_git_is_never_fabricated() {
     assert!(text(&doc, &["git", "detail"]).contains("standalone clone"));
     assert!(!clone.join(".git").exists(), "no .git is made up");
     assert_eq!(project_snapshot(&clone, &["target"]), expected);
-    let commands: Vec<&str> = get(&doc, &["git", "commands"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
-    assert!(commands
-        .iter()
-        .any(|c| c.contains("remote add origin") && c.contains(bare.to_str().unwrap())));
-    assert!(commands.iter().any(|c| c.contains("reset -q --mixed")));
+    // Since review round 9 described, not scripted: the remote, no commands.
+    let commands = get(&doc, &["git", "commands"]).as_array().unwrap();
+    assert!(commands.is_empty(), "{doc:?}");
+    let detail = text(&doc, &["git", "detail"]);
+    assert!(detail.contains(bare.to_str().unwrap()), "{detail}");
+    assert!(detail.contains("plain files"), "{detail}");
 }
 
 // ---------------------------------------------------------------------

@@ -153,6 +153,15 @@ pub const RECYCLE_DONE: &str = "done";
 /// after it changed, with the tree left standing unregistered.
 pub const RECYCLE_ABANDONED: &str = "abandoned";
 
+/// The admin directory of a READY workspace's worktree registration that
+/// still carries the `ckpt <nonce>` lock of the run that made it (stopped
+/// between its ready record and its unlock). Reads only: the verbs that
+/// write (`ws run`, `ws release`, `ws reclaim`, `ws new --recycle`) remove it
+/// before they act; `ws list` and dry runs only say so (review round 9).
+pub fn leftover_lock(record: &Record) -> Option<PathBuf> {
+    crate::restore::git::own_ready_lock(record)
+}
+
 /// A record that is history: its tree was reclaimed, or handed to another
 /// workspace by a recycle. It claims no path and holds no name.
 pub fn is_history(state: &str) -> bool {

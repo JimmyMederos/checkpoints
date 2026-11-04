@@ -20,6 +20,8 @@ mod review_r6;
 mod review_r7;
 #[path = "ws_new_crash/review_r8.rs"]
 mod review_r8;
+#[path = "ws_new_crash/review_r9.rs"]
+mod review_r9;
 
 use std::os::unix::fs::PermissionsExt;
 use support::{snapshot, text, write, World};
@@ -73,25 +75,35 @@ fn finish_and_check(w: &World, seam: &str) {
 }
 
 /// A ready workspace still carrying this run's `ckpt <nonce>` lock (the
-/// run stopped between the ready record and the unlock) is never stuck: the
-/// next command that loads the record removes that lock, and the workspace
-/// works (reclaim, which refuses a locked worktree, runs).
+/// run stopped between the ready record and the unlock) is never stuck: a
+/// read (`ws list`, a reclaim dry run) only says so and changes nothing
+/// (review round 9), reclaim does not take the lock for the owner's, and
+/// the next verb that writes (`ws release`) removes it.
 fn ready_but_locked_is_cleared(w: &World) {
     let ws = w.ws("agent");
-    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
-    assert!(
-        list.contains("locked ckpt "),
-        "still locked by the run: {list}"
-    );
+    let locked = |w: &World| {
+        w.git(&w.proj(), &["worktree", "list", "--porcelain"])
+            .lines()
+            .any(|l| l.starts_with("locked ckpt "))
+    };
+    assert!(locked(w), "still locked by the run");
     assert!(creating(w).is_empty(), "the record is ready");
     let out = w.ckpt(&["ws", "list"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
-    assert!(!list.lines().any(|l| l.starts_with("locked")), "{list}");
-    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    assert!(
+        out.stdout.contains("ckpt's own lock is still on"),
+        "{}",
+        out.stdout
+    );
+    assert!(locked(w), "a read changes nothing");
     let out = w.ckpt(&["ws", "reclaim", "agent", "--dry-run", "--json"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert!(!said.contains("ws/worktree-locked"), "{said}");
+    assert!(locked(w), "a dry run changes nothing");
+    let out = w.ckpt(&["ws", "release", "agent"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!locked(w), "the verb that writes removed it");
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
 
 /// (seam, the tree is there when it fires, it carries the marker)

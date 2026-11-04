@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use super::registrations::*;
-use super::{q, run, run_writing};
+use super::{run, run_writing};
 
 /// What a resumed run claims.
 pub(crate) struct Claim<'a> {
@@ -106,37 +106,14 @@ pub(crate) fn verdict(c: &Claim<'_>) -> Verdict {
     Verdict::Ours(scratch)
 }
 
-/// The commands that drop a registration left in ckpt's own scratch
-/// (`.ckpt-*/<tree>`, which holds nothing but that registration's `.git`),
-/// and nothing else; `None` for any other path.
-pub(crate) fn scratch_drop(common: &Path, tree: &Path) -> Option<Vec<String>> {
-    let scratch = tree.parent()?;
-    if !scratch
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(".ckpt-"))
-    {
-        return None;
-    }
-    let mut out = Vec::new();
-    if std::fs::symlink_metadata(tree).is_ok() {
-        out.push(format!(
-            "rm -f -- {} && rmdir -- {} {}",
-            q(&tree.join(".git").to_string_lossy()),
-            q(&tree.to_string_lossy()),
-            q(&scratch.to_string_lossy())
-        ));
-    }
-    out.push(remove_command(common, tree, None));
-    Some(out)
-}
-
 /// Let go of what the run made in git: its registration at the target,
 /// when it still names the scratch, is pointed at the tree (and checked to
 /// be the same registration after); every lock carrying the run's reason is
-/// removed by admin directory; a registration left in ckpt's own scratch is
-/// named with its guarded removal. Nothing else is touched. What was done,
-/// and the commands ckpt did not run.
+/// removed by admin directory. Nothing else is touched, and no shell
+/// command is printed for anything (review round 9: delete, don't patch):
+/// what is left is described in words. What was done and what is left,
+/// and `rm -- <admin>/locked` for this run's exact lock where ckpt could
+/// not remove it.
 pub(crate) fn release_git(c: &Claim<'_>) -> (Vec<String>, Vec<String>) {
     let mut done = Vec::new();
     let mut commands = Vec::new();
@@ -151,7 +128,8 @@ pub(crate) fn release_git(c: &Claim<'_>) -> (Vec<String>, Vec<String>) {
             if !repaired || !same || dangling(&admin, &dotgit) {
                 done.push(format!(
                     "the worktree registration this run made ({}) still names the scratch it \
-                     was made in{}; ckpt left it as it is",
+                     was made in{}; git lists such a registration as prunable. ckpt left it as \
+                     it is: it is yours to keep or change",
                     admin.display(),
                     if same {
                         String::new()
@@ -167,47 +145,73 @@ pub(crate) fn release_git(c: &Claim<'_>) -> (Vec<String>, Vec<String>) {
         }
     }
     for reg in locked_by(c.common, c.reason) {
+        let gone = std::fs::symlink_metadata(&reg.tree).is_err();
+        let what = format!(
+            "the worktree registration {} (naming {}{}) was made by this run",
+            reg.admin.display(),
+            reg.tree.display(),
+            if gone { ", which is not there" } else { "" }
+        );
         match unlock_admin(&reg.admin, c.reason) {
             Ok(_) => done.push(format!(
-                "ckpt's lock on the worktree registered at {} was removed",
-                reg.tree.display()
+                "{what}; ckpt removed its own lock from it and left it registered: whether to \
+                 keep or drop it is yours to decide"
             )),
-            Err(e) => commands.push(format!(
-                "{}  # ckpt's lock on {} ({e})",
-                unlock_command(&reg.admin),
-                reg.tree.display()
-            )),
-        }
-        if let Some(drop) = scratch_drop(c.common, &reg.tree) {
-            commands.extend(drop);
+            Err(e) => {
+                done.push(format!(
+                    "{what}; ckpt could not remove its own lock from it ({e}) and left it \
+                     registered: whether to keep or drop it is yours to decide"
+                ));
+                commands.push(unlock_command(&reg.admin));
+            }
         }
     }
     (done, commands)
 }
 
 /// `ckpt <nonce>` left on the registration of a READY workspace's tree (a
-/// run stopped between its ready record and its unlock): removed, by admin
-/// directory, by whatever next loads the record. Best effort: a lock that
-/// cannot be removed stays for the next load.
-pub(crate) fn clear_ready_lock(tree: &Path, nonce: &str) {
-    let dotgit = tree.join(".git");
-    let Ok(text) = std::fs::read_to_string(&dotgit) else {
-        return;
-    };
-    let Some(admin) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
-        return;
-    };
-    let admin = Path::new(admin);
-    let admin = if admin.is_relative() {
-        tree.join(admin)
-    } else {
-        admin.to_path_buf()
-    };
-    if admin
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == "worktrees")
-    {
-        let _ = unlock_admin(&admin, &format!("ckpt {nonce}"));
+/// run stopped between its ready record and its unlock), found through the
+/// recorded repository (`registration_of`: a regular `.git` file of bounded
+/// size, never a symlink or a FIFO, its registration under `<common>`'s
+/// `worktrees/`). `None`: no such lock.
+pub(crate) fn ready_lock(tree: &Path, common: &Path, nonce: &str) -> Option<std::path::PathBuf> {
+    let admin = registration_of(&tree.join(".git"), common)?;
+    locked_with(&admin, &format!("ckpt {nonce}")).then_some(admin)
+}
+
+/// The repository a ckpt-made workspace's record names: `ws new`'s
+/// `create.common_dir`, or the reclaim a restore undid.
+pub(crate) fn recorded_common(record: &crate::registry::Record) -> Option<std::path::PathBuf> {
+    if let Some(create) = &record.create {
+        return Some(create.common_dir.clone().into());
+    }
+    let git = record
+        .restore
+        .as_ref()?
+        .from_reclaim
+        .as_ref()?
+        .git
+        .as_ref()?;
+    git.common_dir.clone().map(Into::into)
+}
+
+/// The admin directory of a READY workspace's registration that still
+/// carries the workspace's own `ckpt <nonce>` lock, if any. Reads only.
+pub(crate) fn own_ready_lock(record: &crate::registry::Record) -> Option<std::path::PathBuf> {
+    if record.state != crate::registry::STATE_READY {
+        return None;
+    }
+    ready_lock(
+        Path::new(&record.path),
+        &recorded_common(record)?,
+        &record.marker_nonce,
+    )
+}
+
+/// Remove it, before a verb that writes acts on the workspace.
+pub(crate) fn clear_own_ready_lock(record: &crate::registry::Record) -> Result<(), String> {
+    match own_ready_lock(record) {
+        Some(admin) => unlock_admin(&admin, &format!("ckpt {}", record.marker_nonce)).map(|_| ()),
+        None => Ok(()),
     }
 }

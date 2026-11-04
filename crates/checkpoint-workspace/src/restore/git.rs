@@ -24,8 +24,8 @@
 //!   worktree, they replaced its `.git` and lost its commit).
 //! - **Standalone clone.** Its `.git` was deleted with the tree and was never
 //!   in the rescue; nothing here fabricates one. Reclaim refused to run with
-//!   unpushed commits, so everything committed is on a remote: the commands
-//!   that re-attach the files to a fresh clone are printed (cloning needs the
+//!   unpushed commits, so everything committed is on a remote: the output
+//!   names the remote and the commit (no commands; cloning needs the
 //!   network and credentials, which do not belong inside a restore).
 //! - **Anything else** (no git, a repository outside the tree that is not a
 //!   linked worktree, a record from before the facts were recorded): files
@@ -162,43 +162,6 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
-/// The commands that re-attach a standalone clone's restored files to a
-/// fresh repository fetched from its remote.
-fn clone_commands(target: &Path, record: &GitRecord) -> Vec<String> {
-    let t = q(&target.to_string_lossy());
-    let url = record
-        .remote
-        .as_deref()
-        .map(q)
-        .unwrap_or_else(|| "'<the repository URL>'".to_string());
-    let mut commands = vec![
-        "# make the restored files a clone again (reclaim refused to run with unpushed commits, \
-         so the remote has every commit; no file is changed):"
-            .to_string(),
-    ];
-    match &record.branch {
-        Some(branch) => commands.push(format!("git -C {t} init -q -b {}", q(branch))),
-        None => commands.push(format!("git -C {t} init -q")),
-    }
-    commands.push(format!("git -C {t} remote add origin {url}"));
-    commands.push(format!("git -C {t} fetch origin"));
-    if let Some(head) = &record.head {
-        commands.push(format!("git -C {t} reset -q --mixed {head}"));
-    }
-    if let Some(branch) = &record.branch {
-        commands.push(format!(
-            "git -C {t} branch -q --set-upstream-to={}",
-            q(&format!("origin/{branch}"))
-        ));
-    }
-    commands.push(format!(
-        "echo {} >> {t}/.git/info/exclude",
-        crate::registry::MARKER_FILE
-    ));
-    commands.push(format!("git -C {t} status"));
-    commands
-}
-
 /// The worktrees the repository at `common` lists: `(path, branch ref)`.
 fn worktrees(common: &Path) -> Result<Vec<(String, Option<String>)>, String> {
     let out = run(common, &["worktree", "list", "--porcelain"]).map_err(|e| e.reason())?;
@@ -235,13 +198,27 @@ pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path
     };
     match record.layout.as_str() {
         "linked_worktree" => plan_linked(record, target),
+        // Described, never scripted (review round 9): what the clone was,
+        // so the owner can clone it again their own way.
         "standalone_clone" => GitPlan::FilesOnly {
             layout: "standalone_clone",
-            reason: "the workspace was a standalone clone: its .git was deleted with the tree \
-                     and is not in the rescue (a rescue never holds a repository), so the files \
-                     are restored without git"
-                .to_string(),
-            commands: clone_commands(target, record),
+            reason: format!(
+                "the workspace was a standalone clone{}{}: its .git was deleted with the tree \
+                 and is not in the rescue (a rescue never holds a repository), so the files \
+                 are restored as plain files, without git (reclaim refused to run with unpushed \
+                 commits, so the remote has every commit)",
+                record
+                    .remote
+                    .as_deref()
+                    .map(|r| format!(" of {r}"))
+                    .unwrap_or_default(),
+                match (&record.branch, &record.head) {
+                    (Some(b), Some(h)) => format!(", on {b} at {}", short(h)),
+                    (None, Some(h)) => format!(", detached at {}", short(h)),
+                    _ => String::new(),
+                }
+            ),
+            commands: Vec::new(),
         },
         _ => GitPlan::FilesOnly {
             layout: "external_repository",
@@ -494,21 +471,18 @@ pub(crate) fn attach(
                     kind: "files_only",
                     detail: format!(
                         "{} holds a .git that is not the worktree registration this run made; \
-                         git was left alone",
-                        target.display()
+                         git was left alone{}",
+                        target.display(),
+                        if dotgit_scratch {
+                            format!(
+                                ", and so is the registration this run made in {}",
+                                target.with_file_name(&scratch.name).display()
+                            )
+                        } else {
+                            String::new()
+                        }
                     ),
-                    commands: if dotgit_scratch {
-                        // The registration left in ckpt's own scratch, and
-                        // only it (review round 8: no git surgery on
-                        // anything ckpt cannot prove is its own).
-                        scratch_drop(
-                            &attach.common_dir,
-                            &target.with_file_name(&scratch.name).join(&scratch.tree),
-                        )
-                        .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    },
+                    commands: Vec::new(),
                 };
             }
         }
@@ -630,11 +604,7 @@ pub(crate) fn attach(
                         target.with_file_name(&scratch.name).display(),
                         err.reason()
                     ),
-                    commands: scratch_drop(
-                        &attach.common_dir,
-                        &target.with_file_name(&scratch.name).join(&scratch.tree),
-                    )
-                    .unwrap_or_default(),
+                    commands: Vec::new(),
                 };
             }
         }

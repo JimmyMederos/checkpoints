@@ -455,10 +455,16 @@ pub fn probe(root: &Path) -> VcsReclaim {
     } else {
         0
     };
-    // A lock a stale reclaim's quarantine took is that reclaim's own (H114).
+    // A lock a stale reclaim's quarantine took is that reclaim's own (H114);
+    // a `ckpt <nonce>` lock on a ready workspace's registration is the one
+    // its own `ws new`/`ws restore` left when it stopped between its ready
+    // record and its unlock, removed by the verb before it acts (review
+    // round 9). Neither is the owner's.
     let locked = linked
         && std::fs::symlink_metadata(git_dir.join("locked")).is_ok()
-        && !super::cleanup::is_quarantine_lock(&git_dir);
+        && !super::cleanup::is_quarantine_lock(&git_dir)
+        && !crate::restore::git::lock_reason_of(&git_dir)
+            .is_some_and(|r| crate::restore::git::is_ckpt_lock(&r));
     VcsReclaim::Git(Box::new(GitReclaim {
         storage,
         linked,

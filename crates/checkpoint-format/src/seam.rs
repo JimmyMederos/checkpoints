@@ -119,6 +119,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+    "ws-restore:ready-lock-unremoved",
     // `ws new`: the windows between the intent and the ready record. Proven
     // in checkpoint-cli's `ws_new_crash.rs` (see WS_NEW_CRASH_POINTS).
     "ws-new:intent-recorded",
@@ -187,6 +188,7 @@ pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+    "ws-restore:ready-lock-unremoved",
 ];
 
 /// The `ws new` slice of [`CRASH_POINTS`]: proven in exactly one suite

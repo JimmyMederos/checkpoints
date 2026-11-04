@@ -58,18 +58,7 @@ impl Registry {
                 Err(err) => Err(err.message),
             };
             match outcome {
-                Ok(record) => {
-                    // A run stopped between its ready record and its unlock
-                    // left its own `ckpt <nonce>` lock: the one load point
-                    // every verb shares removes it (review round 8).
-                    if record.state == STATE_READY {
-                        crate::restore::git::clear_ready_lock(
-                            Path::new(&record.path),
-                            &record.marker_nonce,
-                        );
-                    }
-                    listing.records.push(record)
-                }
+                Ok(record) => listing.records.push(record),
                 Err(reason) => listing.damaged.push(Damaged { file: rel, reason }),
             }
         }
@@ -504,6 +493,9 @@ impl Registry {
                     detail([("state", JsonValue::from(record.state.as_str()))]),
                 ));
             }
+            // A lock its own run left on it (stopped between its ready
+            // record and its unlock) goes before the workspace is used.
+            let _ = crate::restore::git::clear_own_ready_lock(record);
             match (&record.session, ended) {
                 (None, _) => {}
                 (Some(current), Some(gone)) if current.unit == gone => {}
@@ -610,6 +602,7 @@ impl Registry {
                     ]),
                 ));
             }
+            let _ = crate::restore::git::clear_own_ready_lock(record);
             if !released {
                 record.released_at = None;
             } else if record.released_at.is_none() {

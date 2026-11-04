@@ -190,6 +190,37 @@ fn kill_and_recover(w: &World, seam: &str, placed: bool) {
     assert_eq!(staging_in(&w.sb.ws_dir()), Vec::<String>::new(), "{seam}");
 }
 
+/// Killed after the ready record, before the unlock: the workspace is
+/// ready and attached, its registration still carries the restore's lock.
+/// `ws list` only says so; `ws release` (a verb that writes) removes it.
+fn ready_but_locked(w: &World, seam: &str) {
+    let out = w.sb.ckpt_crash(seam, &["ws", "restore", w.name, "--yes"]);
+    assert!(
+        out.stdout.contains(&format!("CRASH-POINT {seam}")),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(record_state(&w.sb, &w.id), "ready", "{seam}");
+    let main = w.main.clone().unwrap();
+    let locked = || {
+        git(&main, &["worktree", "list", "--porcelain"])
+            .lines()
+            .any(|l| l.starts_with("locked ckpt "))
+    };
+    assert!(locked(), "{seam}: still locked");
+    let list = w.sb.ckpt(&["ws", "list"]);
+    assert!(
+        list.stdout.contains("ckpt's own lock is still on"),
+        "{}",
+        list.stdout
+    );
+    assert!(locked(), "{seam}: a read changes nothing");
+    let out = w.sb.ckpt(&["ws", "release", w.name]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!locked(), "{seam}: removed by the verb that writes");
+    assert_eq!(porcelain(&w.tree), w.status, "{seam}");
+}
+
 /// (seam, git world?, is the tree placed when it fires?)
 const CASES: &[(&str, bool, bool)] = &[
     // The intent is recorded and the rescue unstamped; nothing is staged.
@@ -205,6 +236,8 @@ const CASES: &[(&str, bool, bool)] = &[
     ("ws-restore:git-registered-unmoved", true, true),
     // Git is back; the record is not ready yet.
     ("ws-restore:git-attached-record-unfinished", true, true),
+    // The record is ready; the restore's lock is still on (it goes last).
+    ("ws-restore:ready-lock-unremoved", true, true),
 ];
 
 /// Every declared seam is killed and recovered here, and nothing else is
@@ -223,7 +256,11 @@ fn every_ws_restore_seam_is_killed_and_recovered() {
             } else {
                 plain_world(&tag)
             };
-            kill_and_recover(&world, seam, *placed);
+            if *seam == "ws-restore:ready-lock-unremoved" {
+                ready_but_locked(&world, seam);
+            } else {
+                kill_and_recover(&world, seam, *placed);
+            }
         }
         executed.push(seam);
     }
@@ -567,4 +604,82 @@ fn review_r8_restore_reattach_advice_replaces_an_owners_git() {
         mine,
         "following the printed re-attach commands took the tree away from the owner's worktree"
     );
+}
+
+/// R9: a SUCCESSFUL `ws restore --to <dir>/.ckpt-mine/wt1` (attached) ends
+/// with release_git naming, as "ckpt did not run these; run them if you
+/// want them", `rm -f -- <tree>/.git && rmdir ...` for the restored
+/// worktree's own registration: `scratch_drop` takes any parent named
+/// `.ckpt-*` for ckpt's scratch. Followed, the ready workspace loses its
+/// `.git`.
+#[test]
+fn review_r9_successful_restore_names_rm_of_its_own_dotgit_under_a_dot_ckpt_parent() {
+    if !git_available() {
+        return;
+    }
+    let w = git_world("rv9-restore-dot-ckpt");
+    let root = w.sb.ws_dir().join(".ckpt-mine");
+    fs::create_dir_all(&root).unwrap();
+    let to = root.join("wt1");
+    let out = w.sb.ckpt(&[
+        "ws",
+        "restore",
+        w.name,
+        "--to",
+        to.to_str().unwrap(),
+        "--yes",
+    ]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("restore exit {}: {said}", out.code);
+    assert_eq!(out.code, 0, "{said}");
+    assert!(to.join(".git").is_file(), "attached: {said}");
+    assert!(
+        !said.contains(&format!("rm -f -- '{}/.git'", to.display())),
+        "a successful restore names the removal of its own worktree's .git: {said}"
+    );
+    assert!(
+        !said.contains("rm -f") && !said.contains("rmdir") && !said.contains("worktree remove"),
+        "{said}"
+    );
+    let main = w.main.clone().unwrap();
+    let list = git(&main, &["worktree", "list", "--porcelain"]);
+    assert!(!list.lines().any(|l| l.starts_with("locked")), "{list}");
+}
+
+/// R9: the restore stopped after its attach (`ws-restore:git-attached-
+/// record-unfinished`: the registration made under `ckpt <nonce>`, the lock
+/// kept until ready); the owner then deleted the restored tree. The rerun
+/// refuses (the identity changed), `--abandon` is then allowed and puts the
+/// record back to `reclaimed` WITHOUT release_git: the run's lock stays on a
+/// registration no record names, for ever (`Registry::list` clears only
+/// ready records' locks through their tree's `.git`), and the next restore
+/// to that path is told to `--abandon` an unfinished run that is not there.
+#[test]
+fn review_r9_restore_abandon_after_attach_leaks_the_runs_lock() {
+    if !git_available() {
+        return;
+    }
+    let w = git_world("rv9-restore-abandon-lock");
+    let out = w.sb.ckpt_crash(
+        "ws-restore:git-attached-record-unfinished",
+        &["ws", "restore", w.name, "--yes"],
+    );
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    fs::remove_dir_all(&w.tree).unwrap();
+    let ab = w.sb.ckpt(&["ws", "restore", w.name, "--abandon"]);
+    eprintln!("abandon exit {}: {}{}", ab.code, ab.stdout, ab.stderr);
+    let main = w.main.clone().unwrap();
+    let list = git(&main, &["worktree", "list", "--porcelain"]);
+    eprintln!("{list}");
+    let next = w.sb.ckpt(&["ws", "restore", w.name, "--yes"]);
+    eprintln!(
+        "next restore exit {}: {}{}",
+        next.code, next.stdout, next.stderr
+    );
+    assert!(
+        !list.lines().any(|l| l.starts_with("locked ckpt ")),
+        "the abandoned restore left its lock on a registration no record names:\n{list}"
+    );
+    assert_eq!(ab.code, 0, "{}{}", ab.stdout, ab.stderr);
+    assert_ne!(record_state(&w.sb, &w.id), "restoring");
 }

@@ -77,23 +77,33 @@ pub(super) fn slow(
         }
     }
     let placed = resumed && run.placed();
-    // A placed tree is finished only under the one rule (review round 8):
-    // its registration carries this run's lock, at the planned ref and
-    // commit, with no other `.git` at the target. Anything else names only
-    // `--abandon`.
-    if placed {
-        if let Owned::NotOurs(why) = ownership(run, &git_holds(run)) {
+    // Every resume asks the one rule (review rounds 8 and 9), the target
+    // there or not: a registration that carries this run's lock somewhere
+    // other than a tree this run can finish, a moved HEAD or another `.git`
+    // names only `--abandon`, and the record is kept while the lock is on.
+    if resumed {
+        let holds = git_holds(run);
+        if let Owned::NotOurs(why) = ownership(run, &holds) {
             return Err(not_this_runs(run, Some(why)));
+        }
+        if !placed && std::fs::symlink_metadata(&target).is_ok() {
+            // The worktree this run's add made, but holding changes or
+            // files git did not write: not finished as this workspace.
+            let why = (holds.registered && ours_at_target(run).is_some()).then(|| {
+                format!(
+                    "{} is the worktree this run's `git worktree add` made (it carries the \
+                     run's lock), but it holds changes or files git did not write, so ckpt does \
+                     not finish it as this workspace",
+                    target.display()
+                )
+            });
+            return Err(not_this_runs(run, why));
         }
     }
     let t = Instant::now();
     if !placed {
         if std::fs::symlink_metadata(&target).is_ok() {
-            let why = match ownership(run, &git_holds(run)) {
-                Owned::NotOurs(why) => Some(why),
-                Owned::Proven => None,
-            };
-            return Err(not_this_runs(run, why));
+            return Err(not_this_runs(run, None));
         }
         if run.plan.make_parent {
             let parent = run.parent_path();
@@ -138,13 +148,24 @@ pub(super) fn slow(
             None => args.extend(["--detach", target_text.as_str(), commit.as_str()]),
         }
         if let Err(err) = run_writing(&run.plan.request.project_root, &args) {
-            let op = run.create().op.clone();
-            if std::fs::symlink_metadata(&target).is_err() {
-                let _ = run.registry.discard_create(&run.record.workspace_id, &op);
-            }
+            // Nothing made: the record goes, unless a registration carries
+            // this run's lock (then only `--abandon` lets go of it).
+            let kept = std::fs::symlink_metadata(&target).is_ok() || !discard_unless_locked(run);
             return Err(fail(
                 "ws/new-git-failed",
-                format!("`git worktree add` failed: {}", err.reason()),
+                format!(
+                    "`git worktree add` failed: {}{}",
+                    err.reason(),
+                    if kept {
+                        format!(
+                            "; the workspace is recorded as `creating`: `ckpt ws new {} \
+                             --abandon` lets go of it",
+                            run.record.name
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
             ));
         }
         if !modern {

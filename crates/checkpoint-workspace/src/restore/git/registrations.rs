@@ -16,13 +16,24 @@ use super::q;
 /// (`strbuf_rtrim`, git's own `isspace`).
 const GIT_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 
+/// A small regular file's text: never a symlink, a FIFO or a device, never
+/// an unbounded read (review round 9: a `.git` that is a FIFO hung every
+/// verb).
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 /// The `.git` path a registration's admin directory names (its `gitdir`
 /// file), trimmed as git trims it and, when relative
 /// (`worktree.useRelativePaths`), resolved against the admin directory,
 /// never this process's working directory. The one reader of that file for
 /// [`registration_of`] and [`registrations`] (review round 6, finding 7a).
 pub(crate) fn gitdir_of(admin: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(admin.join("gitdir")).ok()?;
+    let text = read_small(&admin.join("gitdir"))?;
     let back = PathBuf::from(text.trim_end_matches(GIT_SPACE));
     if back.as_os_str().is_empty() {
         return None;
@@ -47,11 +58,9 @@ pub(crate) fn gitdir_of(admin: &Path) -> Option<PathBuf> {
 /// the scratch already gone or not (its path then compared lexically below
 /// the nearest directory that resolves: review round 7, finding 1).
 pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(dotgit).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(dotgit).ok()?;
+    // A regular file of a `.git` file's size only: never a symlink, a FIFO
+    // or a device, never an unbounded read (review round 9).
+    let text = read_small(dotgit)?;
     // A relative `gitdir:` (`worktree.useRelativePaths`) is relative to the
     // `.git` file's directory, and the back-pointer to the admin directory:
     // never to this process's working directory (review round 2, 7b).
@@ -191,9 +200,7 @@ pub(crate) fn registered_at(common: &Path, path: &Path) -> Option<Registration> 
 
 /// The reason `admin` is locked with, when it is.
 pub(crate) fn lock_reason_of(admin: &Path) -> Option<String> {
-    std::fs::read_to_string(admin.join("locked"))
-        .ok()
-        .map(|text| text.trim_end_matches(GIT_SPACE).to_string())
+    read_small(&admin.join("locked")).map(|text| text.trim_end_matches(GIT_SPACE).to_string())
 }
 
 /// Whether `admin` is locked with exactly `reason`, read from its `locked`
@@ -228,7 +235,12 @@ pub(crate) fn unlock_admin(admin: &Path, reason: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let lock = admin.join("locked");
-    std::fs::remove_file(&lock).map_err(|e| e.to_string())?;
+    match std::fs::remove_file(&lock) {
+        Ok(()) => {}
+        // Removed meanwhile (another ckpt clearing the same leftover lock).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    }
     if std::fs::symlink_metadata(&lock).is_ok() {
         return Err("it is still there".to_string());
     }

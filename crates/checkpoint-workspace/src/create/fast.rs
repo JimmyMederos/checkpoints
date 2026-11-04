@@ -308,8 +308,7 @@ pub(super) fn fast(
                 // Nothing placed: the container goes, and so does the record
                 // (it never was a workspace).
                 let _ = run.remove_staging();
-                let op = run.create().op.clone();
-                let _ = run.registry.discard_create(&run.record.workspace_id, &op);
+                let _ = discard_unless_locked(run);
                 return Err(err);
             }
         };

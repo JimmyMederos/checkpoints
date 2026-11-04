@@ -49,6 +49,19 @@ pub(super) fn unlock_after_ready(run: &mut Run<'_>) {
     }
 }
 
+/// Drop the record of a run that made nothing, unless a registration
+/// carries this run's lock: no lock may outlive the record that names it
+/// (review round 9). `true`: dropped.
+pub(super) fn discard_unless_locked(run: &Run<'_>) -> bool {
+    if !our_locks(run).is_empty() {
+        return false;
+    }
+    let op = run.create().op.clone();
+    run.registry
+        .discard_create(&run.record.workspace_id, &op)
+        .is_ok()
+}
+
 /// Whose the tree at the target, and what git holds of it, are.
 pub(super) enum Owned {
     /// This run's (or git holds nothing of it yet, on the fast path).
@@ -148,13 +161,29 @@ pub(super) fn release(
         head: &run.plan.commit,
         branch: run.plan.branch.as_deref(),
     };
-    let (done, mut commands) = crate::restore::git::release_git(&claim);
-    // The registration left in this run's own scratch, locked or not.
-    if holds.scratch && !commands.iter().any(|c| c.contains("worktree remove")) {
-        commands.extend(
-            crate::restore::git::scratch_drop(&run.plan.common_dir, &scratch_tree)
-                .unwrap_or_default(),
-        );
+    let (mut done, commands) = crate::restore::git::release_git(&claim);
+    // A lock of this run's that could not be removed keeps the record: no
+    // lock may outlive the record that names it (review round 9).
+    if !commands.is_empty() {
+        return Err(fail(
+            "ws/new-git-failed",
+            format!(
+                "ckpt could not remove its own lock from the worktree registration this run made \
+                 ({}), so the run is kept `creating`: remove the lock by hand (`{}`), then `ckpt \
+                 ws new {} --abandon` again. Nothing was removed",
+                done.join("; "),
+                commands.join("`; `"),
+                run.record.name
+            ),
+        ));
+    }
+    // The registration left in this run's own scratch, described.
+    if holds.scratch && !done.iter().any(|d| d.contains(&run.git_temp_name())) {
+        done.push(format!(
+            "the worktree registration git made in {} (holding only its .git) is left as it is: \
+             whether to keep or drop it is yours to decide",
+            run.parent_path().join(run.git_temp_name()).display()
+        ));
     }
     let marker_removed = placed
         && PlatformRootedDir::open(target)
@@ -199,12 +228,6 @@ pub(super) fn release(
     }
     for line in done {
         text.push_str(&format!(" {line}."));
-    }
-    if !commands.is_empty() {
-        text.push_str(&format!(
-            " ckpt did not run these; run them if you want them: `{}`",
-            commands.join("`; `")
-        ));
     }
     let op = run.create().op.clone();
     run.registry.discard_create(&run.record.workspace_id, &op)?;

@@ -49,9 +49,10 @@ fn review_r7_owners_git_init_with_a_scratch_registration_is_stuck_both_ways() {
     assert_eq!(ab.code, 0, "{said_a}");
     assert!(!said_a.contains("reclaim"), "{said_a}");
     assert!(ckpt_locks(&w).is_empty(), "{:?}", ckpt_locks(&w));
+    // Since round 9 it is described in words, never given a command.
     assert!(
-        said_a.contains("worktree remove"),
-        "names how to drop the scratch registration: {said_a}"
+        said_a.contains("is yours to decide") && !said_a.contains("worktree remove"),
+        "describes the scratch registration: {said_a}"
     );
     assert!(w.records().is_empty());
     assert!(ws.join(".git").is_dir(), "the owner's .git is kept");
@@ -59,8 +60,11 @@ fn review_r7_owners_git_init_with_a_scratch_registration_is_stuck_both_ways() {
     // registration's `.git`, with the commands that drop both.
     let plan = w.ckpt(&["ws", "new", "other", "--dry-run", "--json"]);
     let notes = format!("{:?}", plan.json());
-    assert!(notes.contains("registration git still has"), "{notes}");
-    assert!(notes.contains("worktree remove"), "{notes}");
+    assert!(notes.contains("registration git may still have"), "{notes}");
+    assert!(
+        !notes.contains("worktree remove") && !notes.contains("rm -f"),
+        "{notes}"
+    );
 }
 
 /// The state a `git worktree repair` that failed (or a kill just before
