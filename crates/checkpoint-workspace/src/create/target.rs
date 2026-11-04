@@ -1,0 +1,280 @@
+//! Where a new workspace goes: the default slot, the target and its parent,
+//! and the git facts a plan checks first (umask, revisions, the new branch).
+
+use super::*;
+
+/// The workspaces directory beside the project: `<project parent>/<project
+/// name>.ws`.
+pub fn workspaces_dir(project_root: &Path) -> Option<PathBuf> {
+    let base = project_root.file_name()?.to_str()?;
+    Some(project_root.with_file_name(format!("{base}.ws")))
+}
+
+/// The prefix of a neutral slot folder: `slot-01`, `slot-02`, ...
+pub const SLOT_PREFIX: &str = "slot-";
+
+/// The default target: the lowest free neutral slot,
+/// `<project parent>/<project name>.ws/slot-NN` (two digits at least). A
+/// slot is free when nothing is at its path, no live record names it (as
+/// its path or a restore's target) and git has no worktree registered
+/// there. The workspace's name lives only in the
+/// registry (`ckpt ws path <name>` prints the folder), so a later workspace
+/// can take the same folder over, warm build output and all (`ws new
+/// --recycle`): build tools tie their output to the absolute path.
+pub fn default_target(
+    project_root: &Path,
+    common_dir: &Path,
+    listing: &crate::registry::Listing,
+) -> Option<PathBuf> {
+    let dir = workspaces_dir(project_root)?;
+    let real_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let claimed = |path: &Path| {
+        listing.records.iter().any(|r| {
+            !crate::registry::is_history(&r.state)
+                && (Path::new(&r.path) == path
+                    || r.restore
+                        .as_ref()
+                        .is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))
+        })
+    };
+    // A registration git still has (a locked one whose tree was deleted by
+    // hand) would take a tree attached there over: skipped, its `gitdir`
+    // resolved as `registration_of` resolves it, relative ones too (review
+    // round 5, finding 2).
+    let registered: Vec<PathBuf> = crate::restore::git::registrations(common_dir)
+        .into_iter()
+        .flat_map(|r| {
+            let real = crate::restore::git::place_of(&r.tree);
+            std::iter::once(r.tree).chain(real)
+        })
+        .collect();
+    let held = |path: &Path| {
+        claimed(path)
+            || registered.iter().any(|r| r == path)
+            || crate::restore::git::place_of(path).is_some_and(|p| registered.contains(&p))
+    };
+    (1..10_000u32)
+        .map(|n| format!("{SLOT_PREFIX}{n:02}"))
+        .find(|slot| {
+            let at = dir.join(slot);
+            std::fs::symlink_metadata(&at).is_err() && !held(&at) && !held(&real_dir.join(slot))
+        })
+        .map(|slot| dir.join(slot))
+}
+
+/// The parent must be a directory other users cannot rename entries in.
+pub(crate) fn refuse_unsafe_parent(parent: &Path) -> Result<(), CheckpointError> {
+    let meta = std::fs::metadata(parent).map_err(|err| {
+        fail(
+            "ws/new-no-parent",
+            format!(
+                "{} does not exist or cannot be read ({err}); ws new creates only the \
+                 workspace directory itself (and the default <project>.ws directory)",
+                parent.display()
+            ),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(fail(
+            "ws/new-no-parent",
+            format!("{} is not a directory", parent.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode();
+        let me = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        let foreign_owner = me.is_some_and(|me| meta.uid() != me && meta.uid() != 0);
+        let world_renames = mode & 0o002 != 0 && mode & 0o1000 == 0;
+        if foreign_owner || world_renames {
+            return Err(fail(
+                "ws/new-parent-unsafe",
+                format!(
+                    "{} is {}, so another user could rename the new tree or its staging \
+                     directory while it is written; choose a directory only you control",
+                    parent.display(),
+                    if foreign_owner {
+                        "owned by another user"
+                    } else {
+                        "writable by everyone without the sticky bit"
+                    }
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `<raw>` absolute, its parent's symlinks resolved, its own name kept.
+pub(super) fn resolve_target(raw: &Path) -> Result<(PathBuf, bool), CheckpointError> {
+    let absolute = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| fail("ws/new-target-invalid", e.to_string()))?
+            .join(raw)
+    };
+    let lexical = lexical_resolve(&absolute);
+    let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name()) else {
+        return Err(fail(
+            "ws/new-target-invalid",
+            format!("{} names no new directory", raw.display()),
+        ));
+    };
+    if name.to_str().is_none() {
+        return Err(fail(
+            "ws/new-target-invalid",
+            format!("{} is not valid UTF-8", raw.display()),
+        ));
+    }
+    match std::fs::canonicalize(parent) {
+        Ok(real) => Ok((real.join(name), false)),
+        Err(_) => {
+            // The default `.ws` directory may not exist yet: its own parent
+            // must.
+            let grand = parent.parent().and_then(|g| std::fs::canonicalize(g).ok());
+            match (grand, parent.file_name()) {
+                (Some(grand), Some(dir)) => Ok((grand.join(dir).join(name), true)),
+                _ => Err(fail(
+                    "ws/new-no-parent",
+                    format!("{} does not exist", parent.display()),
+                )),
+            }
+        }
+    }
+}
+
+/// The current process umask (git applies it to every file it creates).
+pub(crate) fn umask() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(value) = line.strip_prefix("Umask:") {
+                    if let Ok(mask) = u32::from_str_radix(value.trim(), 8) {
+                        return mask & 0o777;
+                    }
+                }
+            }
+        }
+    }
+    0o022
+}
+
+/// `git rev-parse` for what the in-process reader does not evaluate.
+pub(crate) fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, CheckpointError> {
+    let spec = format!("{rev}^{{commit}}");
+    match git_run(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+    ) {
+        Ok(out) => {
+            let text = git_text(out);
+            // SHA-1 (40) or SHA-256 (64) object ids.
+            if (text.len() == 40 || text.len() == 64) && text.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                Ok(Some(text))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(crate::git::GitError::Failed { .. }) => Ok(None),
+        Err(err) => Err(fail(
+            "ws/new-git-unavailable",
+            format!("git could not resolve {rev:?}: {}", err.reason()),
+        )),
+    }
+}
+
+/// Refuse a new branch `git worktree add -b` would refuse; see the plan.
+pub(crate) fn check_new_branch(project: &Path, branch: &str) -> Result<(), CheckpointError> {
+    let refuse = |code: &'static str, why: String| {
+        refusal(
+            code,
+            why,
+            JsonObject::from([("branch", JsonValue::from(branch))]),
+        )
+    };
+    match git_run(project, &["check-ref-format", "--branch", branch]) {
+        Ok(out) if String::from_utf8_lossy(&out).trim() == branch => {}
+        Ok(_) | Err(crate::git::GitError::Failed { .. }) => {
+            return Err(refuse(
+                "ws/new-bad-branch",
+                format!(
+                    "{branch:?} is not a branch name git accepts as written; name one with \
+                     --branch, or use --detach"
+                ),
+            ))
+        }
+        Err(err) => {
+            return Err(fail(
+                "ws/new-git-unavailable",
+                format!("git could not check the branch name: {}", err.reason()),
+            ))
+        }
+    }
+    // The branch itself and every ref below it (`for-each-ref` matches a
+    // pattern and everything under it), and each of its ancestors.
+    let full = format!("refs/heads/{branch}");
+    let mut patterns = vec![full.clone()];
+    let mut at = full.as_str();
+    while let Some((up, _)) = at.rsplit_once('/') {
+        if up == "refs/heads" {
+            break;
+        }
+        patterns.push(up.to_string());
+        at = up;
+    }
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    args.extend(patterns.iter().map(String::as_str));
+    let out = git_run(project, &args).map_err(|err| {
+        fail(
+            "ws/new-git-unavailable",
+            format!("git could not list the branches: {}", err.reason()),
+        )
+    })?;
+    for line in git_text(out).lines() {
+        if line == full {
+            return Err(refuse(
+                "ws/new-branch-exists",
+                format!(
+                    "branch {branch} already exists; name a new one with --branch <name>, or \
+                     use --detach"
+                ),
+            ));
+        }
+        if line.starts_with(&format!("{full}/")) || full.starts_with(&format!("{line}/")) {
+            return Err(refuse(
+                "ws/new-branch-conflict",
+                format!(
+                    "branch {branch} cannot be created next to the existing ref {line} (one \
+                     would have to be a directory of the other); name another with --branch, \
+                     or use --detach"
+                ),
+            ));
+        }
+    }
+    let out = git_run(project, &["worktree", "list", "--porcelain"]).map_err(|err| {
+        fail(
+            "ws/new-git-unavailable",
+            format!("git could not list the worktrees: {}", err.reason()),
+        )
+    })?;
+    if git_text(out)
+        .lines()
+        .any(|l| l.strip_prefix("branch ") == Some(full.as_str()))
+    {
+        return Err(refuse(
+            "ws/new-branch-exists",
+            format!("branch {branch} is checked out (unborn) in another worktree"),
+        ));
+    }
+    Ok(())
+}
