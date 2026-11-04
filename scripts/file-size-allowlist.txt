@@ -19,9 +19,6 @@
 1020 crates/checkpoint-reconcile/src/describe/intent.rs
 1014 crates/checkpoint-reconcile/src/fresh.rs
 1473 crates/checkpoint-reconcile/tests/plan_units.rs
-1179 crates/checkpoint-store/src/gc/receipts.rs
-1070 crates/checkpoint-store/src/gc/rescue.rs
-1639 crates/checkpoint-store/src/lock.rs
 2692 crates/checkpoint-workspace/src/create.rs
 1443 crates/checkpoint-workspace/src/reclaim/delete.rs
 2526 crates/checkpoint-workspace/src/reclaim/engine.rs
