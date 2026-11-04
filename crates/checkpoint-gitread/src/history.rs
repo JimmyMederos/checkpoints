@@ -18,7 +18,7 @@ use crate::hash::Oid;
 use crate::objects::{parse_commit, parse_tag};
 use crate::odb::Kind;
 use crate::reflog::{read_reflog, reflog_names, ReflogEntry};
-use crate::refs::{head_from, parse_ref_content, valid_refname, Head, Raw, RefList};
+use crate::refs::{head_from, parse_ref_content, valid_refname, Head, RefList};
 use crate::repo::GitRepo;
 use crate::retained::{Buffer, Charged, Retained};
 
@@ -663,25 +663,6 @@ impl GitRepo {
         Ok(output.finish(out))
     }
 
-    /// The HEAD reflog of a registered worktree (oldest first).
-    pub fn worktree_head_reflog(
-        &self,
-        w: &WorktreeInfo,
-    ) -> Result<Option<Retained<Vec<ReflogEntry>>>> {
-        let b = self.budget();
-        let dir = match &w.id {
-            Some(id) => {
-                check_component(id)?;
-                match self.common.sub_path(&b.text(&["worktrees/", id])?)? {
-                    Some(d) => d,
-                    None => return Ok(None),
-                }
-            }
-            None => self.common.reopen()?,
-        };
-        read_reflog(&dir, "HEAD", &b)
-    }
-
     /// Every configured remote.
     pub fn remotes(&self) -> Result<Retained<Vec<Remote>>> {
         self.remotes_with(&self.budget())
@@ -775,16 +756,6 @@ impl GitRepo {
             tracking_ref,
             tracking_oid,
         })))
-    }
-
-    /// The raw `HEAD` of this worktree, for callers that want the symbolic
-    /// text (`ref: refs/heads/x`).
-    pub fn head_is_symbolic(&self) -> Result<bool> {
-        let b = self.budget();
-        Ok(matches!(
-            self.refs_store().read_head_raw(&b)?,
-            Raw::Symbolic(_)
-        ))
     }
 }
 

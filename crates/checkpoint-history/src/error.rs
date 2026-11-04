@@ -40,11 +40,6 @@ impl Error {
         }
     }
 
-    /// True when this is the OS-level absence (`ENOENT`).
-    pub fn is_not_found(&self) -> bool {
-        matches!(self, Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
-    }
-
     /// Losslessly flatten this lane error for a caller that speaks only the
     /// shared checkpoint error surface. Typed errors pass through; raw I/O
     /// retains its errno detail under the caller's explicit operation name.
