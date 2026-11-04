@@ -27,12 +27,8 @@ checkpoint-capture = { path = "../checkpoint-capture" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 # checkpoint-cas: BlobReader over lane payloads during restore planning
 checkpoint-cas = { path = "../checkpoint-cas" }
-# checkpoint-reconcile: the shared reconciliation planner build_restore_plan
-# routes through
+# checkpoint-reconcile: the shared planner and restore ceremony executor
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
-# checkpoint-restore: the materializer core — ceremony, confirmation,
-# rescue, execution
-checkpoint-restore = { path = "../checkpoint-restore" }
 # checkpoint-verbs: the composition bridge (build_restore_plan,
 # captured_paths) shared with load/take
 checkpoint-verbs = { path = "../checkpoint-verbs" }

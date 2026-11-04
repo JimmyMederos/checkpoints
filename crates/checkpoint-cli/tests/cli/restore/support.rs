@@ -53,10 +53,6 @@ pub(super) fn world_provider(tag: &str, provider: &str, scope: &str) -> World {
     world_with_lanes(tag, provider, scope, false)
 }
 
-pub(super) fn world_mixed(tag: &str) -> World {
-    world_with_lanes(tag, "process", "process", true)
-}
-
 fn world_with_lanes(tag: &str, provider: &str, scope: &str, files: bool) -> World {
     let temp = TempDir::new(tag);
     let store = temp.0.join(".checkpoints");
@@ -111,63 +107,6 @@ fn world_with_lanes(tag: &str, provider: &str, scope: &str, files: bool) -> Worl
     World { temp, store }
 }
 
-pub(super) fn clone_world(source: &World, tag: &str) -> World {
-    fn copy_tree(source: &Path, target: &Path) {
-        std::fs::create_dir_all(target).unwrap();
-        for row in std::fs::read_dir(source).unwrap().map(Result::unwrap) {
-            let destination = target.join(row.file_name());
-            if row.file_type().unwrap().is_dir() {
-                copy_tree(&row.path(), &destination);
-            } else {
-                std::fs::copy(row.path(), destination).unwrap();
-            }
-        }
-    }
-
-    let temp = TempDir::new(tag);
-    let store = temp.0.join(".checkpoints");
-    copy_tree(&source.store, &store);
-    World { temp, store }
-}
-
-pub(super) fn head_id(world: &World) -> String {
-    let text = std::fs::read_to_string(world.store.join("heads/main.json")).unwrap();
-    checkpoint_format::parse_json(&text)
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .get("checkpoint_id")
-        .and_then(JsonValue::as_str)
-        .unwrap()
-        .to_string()
-}
-
-pub(super) fn env_manifest_path(world: &World) -> PathBuf {
-    let id = head_id(world);
-    let record_text = std::fs::read_to_string(
-        world
-            .store
-            .join("records")
-            .join(&id[..2])
-            .join(format!("{id}.json")),
-    )
-    .unwrap();
-    let record = checkpoint_format::parse_json(&record_text).unwrap();
-    let hash = record
-        .as_object()
-        .unwrap()
-        .get("lanes")
-        .and_then(JsonValue::as_object)
-        .unwrap()
-        .get("env")
-        .and_then(JsonValue::as_object)
-        .unwrap()
-        .get("manifest_hash")
-        .and_then(JsonValue::as_str)
-        .unwrap();
-    world.store.join("objects").join(&hash[..2]).join(hash)
-}
-
 pub(super) struct Outcome {
     pub(super) code: i32,
     pub(super) stdout: String,
@@ -177,28 +116,6 @@ pub(super) struct Outcome {
 pub(super) fn run(world: &World, args: &[&str], key: Option<&str>) -> Outcome {
     let mut command = Command::new(BIN);
     command
-        .arg("--store")
-        .arg(&world.store)
-        .args(args)
-        .current_dir(&world.temp.0)
-        .env_remove("CHECKPOINT_RS_NOW_MS")
-        .env_remove("CHECKPOINT_ENV_KEY");
-    if let Some(key) = key {
-        command.env("CHECKPOINT_ENV_KEY", key);
-    }
-    let output = command.output().unwrap();
-    Outcome {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-pub(super) fn run_node(world: &World, args: &[&str], key: Option<&str>) -> Outcome {
-    let cli = js_oracle("bin/checkpoint.mjs");
-    let mut command = Command::new("node");
-    command
-        .arg(cli)
         .arg("--store")
         .arg(&world.store)
         .args(args)
@@ -241,11 +158,4 @@ pub(super) fn tree_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     walk(root, root, &mut out);
     out
-}
-
-/// The retired JS engine, reached only by `#[ignore]`d differential tests.
-fn js_oracle(rel: &str) -> std::path::PathBuf {
-    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
-        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
-    std::path::PathBuf::from(dir).join(rel)
 }

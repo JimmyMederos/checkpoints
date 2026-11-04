@@ -145,7 +145,6 @@ dependencies = [
  "checkpoint-history",
  "checkpoint-integrity",
  "checkpoint-reconcile",
- "checkpoint-restore",
  "checkpoint-salvage",
  "checkpoint-store",
  "checkpoint-verbs",
@@ -157,7 +156,6 @@ name = "checkpoint-conformance"
 version = "0.0.0"
 dependencies = [
  "checkpoint-capture",
- "checkpoint-cas",
  "checkpoint-diff",
  "checkpoint-format",
  "checkpoint-history",
@@ -170,7 +168,6 @@ name = "checkpoint-diff"
 version = "0.0.0"
 dependencies = [
  "checkpoint-capture",
- "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
@@ -265,22 +262,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "checkpoint-restore"
-version = "0.0.0"
-dependencies = [
- "checkpoint-capture",
- "checkpoint-cas",
- "checkpoint-format",
- "checkpoint-fs",
- "checkpoint-history",
- "checkpoint-integrity",
- "checkpoint-reconcile",
- "checkpoint-store",
- "checkpoint-verbs",
- "sha2",
-]
-
-[[package]]
 name = "checkpoint-salvage"
 version = "0.0.0"
 dependencies = [
@@ -315,7 +296,6 @@ dependencies = [
  "checkpoint-history",
  "checkpoint-integrity",
  "checkpoint-reconcile",
- "checkpoint-restore",
  "checkpoint-store",
  "rustix",
  "sha2",

@@ -38,41 +38,12 @@ impl Drop for World {
 pub(super) struct Outcome {
     pub(super) code: i32,
     pub(super) stdout_bytes: Vec<u8>,
-    pub(super) stderr_bytes: Vec<u8>,
     pub(super) stdout: String,
     pub(super) stderr: String,
 }
 
-pub(super) type Runner = fn(&World, &[&str]) -> Outcome;
-
 pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
     run(Path::new(BIN), &[], world, args, None)
-}
-
-pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
-    let script = js_oracle("bin/checkpoint.mjs");
-    run(
-        Path::new("node"),
-        &[script.to_str().unwrap()],
-        world,
-        args,
-        None,
-    )
-}
-
-pub(super) fn rust_with_key_env(world: &World, args: &[&str], value: &str) -> Outcome {
-    run(Path::new(BIN), &[], world, args, Some(value))
-}
-
-pub(super) fn node_with_key_env(world: &World, args: &[&str], value: &str) -> Outcome {
-    let script = js_oracle("bin/checkpoint.mjs");
-    run(
-        Path::new("node"),
-        &[script.to_str().unwrap()],
-        world,
-        args,
-        Some(value),
-    )
 }
 
 fn run(
@@ -101,7 +72,6 @@ fn run(
         stdout: String::from_utf8(output.stdout.clone()).unwrap(),
         stderr: String::from_utf8(output.stderr.clone()).unwrap(),
         stdout_bytes: output.stdout,
-        stderr_bytes: output.stderr,
     }
 }
 
@@ -111,246 +81,11 @@ pub(super) fn init_args<'a>(world: &'a World, tail: &'a [&'a str]) -> Vec<&'a st
     args
 }
 
-pub(super) fn normalized_json(outcome: &Outcome, store: &Path) -> String {
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    assert!(outcome.stderr.is_empty());
-    assert!(outcome.stdout.ends_with('\n'));
-    assert!(!outcome.stdout.ends_with("\n\n"));
-    let value = checkpoint_format::parse_json(&outcome.stdout).unwrap();
-    assert_eq!(
-        outcome.stdout,
-        format!("{}\n", checkpoint_cli::emit::pretty(&value).unwrap())
-    );
-    let mut object = value.into_object().unwrap();
-    assert_eq!(object.keys().collect::<Vec<_>>(), ["store", "config"]);
-    object.set("store", JsonValue::from("<STORE>"));
-    let mut config = object
-        .get("config")
-        .cloned()
-        .unwrap()
-        .into_object()
-        .unwrap();
-    assert_eq!(
-        JsonValue::Object(config.clone()),
-        checkpoint_format::parse_json(&std::fs::read_to_string(store.join("store.json")).unwrap())
-            .unwrap()
-    );
-    assert_eq!(
-        config.keys().collect::<Vec<_>>(),
-        [
-            "created_at",
-            "integrity",
-            "lanes",
-            "project_id",
-            "record_schema_version",
-            "root_id",
-            "schema_version",
-            "settings"
-        ]
-    );
-    config.set("created_at", JsonValue::from("<CREATED_AT>"));
-    config.set("integrity", JsonValue::from("<INTEGRITY>"));
-    let mut settings = config
-        .get("settings")
-        .cloned()
-        .unwrap()
-        .into_object()
-        .unwrap();
-    let mut kdf = settings
-        .get("env_key_kdf")
-        .cloned()
-        .unwrap()
-        .into_object()
-        .unwrap();
-    kdf.set("salt", JsonValue::from("<SALT>"));
-    settings.set("env_key_kdf", JsonValue::Object(kdf));
-    config.set("settings", JsonValue::Object(settings));
-    object.set("config", JsonValue::Object(config));
-    assert!(store.is_absolute());
-    format!(
-        "{}\n",
-        checkpoint_cli::emit::pretty(&JsonValue::Object(object)).unwrap()
-    )
-}
-
-pub(super) fn normalized_text(outcome: &Outcome, store: &Path) -> String {
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    assert!(outcome.stderr.is_empty());
-    outcome.stdout.replace(store.to_str().unwrap(), "<STORE>")
-}
-
-pub(super) fn normalized_snapshot(root: &Path) -> Vec<(String, String, Vec<u8>)> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, String, Vec<u8>)>) {
-        let mut entries = std::fs::read_dir(dir)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>();
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(base)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            let kind = entry.file_type().unwrap();
-            if kind.is_dir() {
-                out.push((rel, "dir".into(), Vec::new()));
-                walk(base, &path, out);
-            } else if kind.is_file() {
-                let mut bytes = std::fs::read(&path).unwrap();
-                if rel == "store.json" {
-                    bytes = validate_and_normalize_config(&bytes);
-                }
-                out.push((rel, "file".into(), bytes));
-            } else {
-                out.push((rel, "other".into(), Vec::new()));
-            }
-        }
-    }
-    if !root.exists() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out
-}
-
-fn validate_and_normalize_config(bytes: &[u8]) -> Vec<u8> {
-    assert!(!bytes.ends_with(b"\n"));
-    let text = std::str::from_utf8(bytes).unwrap();
-    let value = checkpoint_format::parse_json(text).unwrap();
-    assert_eq!(checkpoint_format::canonicalize(&value).unwrap(), text);
-    let mut object = value.into_object().unwrap();
-    let claimed = object.get("integrity").and_then(JsonValue::as_str).unwrap();
-    let actual = checkpoint_format::hash_canonical(&JsonValue::Object(checkpoint_format::omit(
-        &object,
-        &["integrity"],
-    )))
-    .unwrap();
-    assert_eq!(claimed, actual);
-    let created = object
-        .get("created_at")
-        .and_then(JsonValue::as_str)
-        .unwrap();
-    let created_bytes = created.as_bytes();
-    assert_eq!(created_bytes.len(), 24);
-    for index in [4, 7] {
-        assert_eq!(created_bytes[index], b'-');
-    }
-    assert_eq!(created_bytes[10], b'T');
-    for index in [13, 16] {
-        assert_eq!(created_bytes[index], b':');
-    }
-    assert_eq!(created_bytes[19], b'.');
-    assert_eq!(created_bytes[23], b'Z');
-    assert!(created_bytes
-        .iter()
-        .enumerate()
-        .all(
-            |(index, byte)| matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 23)
-                || byte.is_ascii_digit()
-        ));
-    let mut settings = object
-        .get("settings")
-        .cloned()
-        .unwrap()
-        .into_object()
-        .unwrap();
-    let mut kdf = settings
-        .get("env_key_kdf")
-        .cloned()
-        .unwrap()
-        .into_object()
-        .unwrap();
-    let salt = kdf.get("salt").and_then(JsonValue::as_str).unwrap();
-    assert_eq!(salt.len(), 24);
-    assert!(salt.ends_with("=="));
-    assert!(salt[..22]
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')));
-    assert_eq!(checkpoint_integrity::b64::decode_lenient(salt).len(), 16);
-    object.set("created_at", JsonValue::from("2000-01-01T00:00:00.000Z"));
-    kdf.set("salt", JsonValue::from("AAAAAAAAAAAAAAAAAAAAAA=="));
-    settings.set("env_key_kdf", JsonValue::Object(kdf));
-    object.set("settings", JsonValue::Object(settings));
-    checkpoint_format::canonicalize(&JsonValue::Object(
-        checkpoint_format::config::stamp_config(&object).unwrap(),
-    ))
-    .unwrap()
-    .into_bytes()
-}
-
-pub(super) fn raw_snapshot(root: &Path) -> Vec<(String, String, Vec<u8>)> {
-    if !root.exists() {
-        Vec::new()
-    } else {
-        normalized_snapshot_without_config_changes(root)
-    }
-}
-
-fn normalized_snapshot_without_config_changes(root: &Path) -> Vec<(String, String, Vec<u8>)> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, String, Vec<u8>)>) {
-        let mut entries = std::fs::read_dir(dir)
-            .unwrap()
-            .map(Result::unwrap)
-            .collect::<Vec<_>>();
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(base)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if entry.file_type().unwrap().is_dir() {
-                out.push((rel, "dir".into(), Vec::new()));
-                walk(base, &path, out);
-            } else {
-                out.push((rel, "file".into(), std::fs::read(path).unwrap()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out
-}
-
 pub(super) fn config(root: &Path) -> JsonObject {
     checkpoint_format::parse_json(&std::fs::read_to_string(root.join("store.json")).unwrap())
         .unwrap()
         .into_object()
         .unwrap()
-}
-
-pub(super) fn assert_typed_refusal(
-    outcome: &Outcome,
-    code: &str,
-    message: &str,
-    expected_detail: &JsonObject,
-) {
-    assert_eq!(outcome.code, 1);
-    assert!(outcome.stdout_bytes.is_empty());
-    let header = format!("REFUSED [{code}] {message}\n");
-    assert!(outcome.stderr.starts_with(&header), "{}", outcome.stderr);
-    let detail = &outcome.stderr[header.len()..];
-    if expected_detail.is_empty() {
-        assert!(detail.is_empty());
-    } else {
-        let expected_value = JsonValue::Object(expected_detail.clone());
-        assert_eq!(
-            detail,
-            format!(
-                "{}\n",
-                checkpoint_cli::emit::pretty(&expected_value).unwrap()
-            )
-        );
-        assert_eq!(
-            checkpoint_format::parse_json(detail).unwrap(),
-            expected_value
-        );
-    }
-    assert_eq!(outcome.stderr_bytes, outcome.stderr.as_bytes());
 }
 
 /// A refusal as a person sees it: `REFUSED [code] message`, at most one hint
@@ -387,11 +122,4 @@ pub(super) fn assert_envelope(
         envelope.get("details"),
         Some(&JsonValue::Object(expected_detail.clone()))
     );
-}
-
-/// The retired JS engine, reached only by `#[ignore]`d differential tests.
-fn js_oracle(rel: &str) -> std::path::PathBuf {
-    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
-        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
-    std::path::PathBuf::from(dir).join(rel)
 }

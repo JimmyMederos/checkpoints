@@ -1,0 +1,472 @@
+use super::support::{hash, insensitive, manifest, mfile, observation, ofile, plan, posix_policy};
+use checkpoint_reconcile::{
+    plan_reconcile, Boundary, Conflict, Effect, ObservedKind, ReconcilePolicy, TreeManifest,
+    TreeObservation,
+};
+
+#[test]
+fn protected_names_are_inert_in_the_manifest_and_protected_on_disk() {
+    let source = manifest(vec![mfile("sub/.git/hooks/x", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("sub/.git/config", 1, Some('b'), None),
+        ofile("stray.txt", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: "sub/.git/config".to_string(),
+                boundary: Boundary::ProtectedName(".git".to_string()),
+            },
+            Conflict::InertByBoundary {
+                path: "sub/.git/hooks/x".to_string(),
+                boundary: Boundary::ProtectedName(".git".to_string()),
+            },
+        ]
+    );
+    // Only the stray is deletable.
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Delete {
+            path: "stray.txt".to_string(),
+            kind: ObservedKind::File,
+        }]
+    );
+}
+
+#[test]
+fn store_and_floor_prefixes_protect() {
+    let policy = ReconcilePolicy {
+        store_prefix: Some(".checkpoint".to_string()),
+        floor_prefixes: vec!["node_modules/.state".to_string()],
+        ..ReconcilePolicy::default()
+    };
+    let source = manifest(vec![]);
+    let dest = observation(vec![
+        ofile(".checkpoint/store/ab/cdef", 1, Some('a'), None),
+        ofile("node_modules/.state/session", 1, Some('b'), None),
+        ofile("keep.txt", 1, Some('c'), None),
+    ]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".checkpoint/store/ab/cdef".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::ProtectedByBoundary {
+                path: "node_modules/.state/session".to_string(),
+                boundary: Boundary::StateFloor,
+            },
+        ]
+    );
+    assert_eq!(plan.effects.len(), 1);
+}
+
+#[test]
+fn ignored_dest_paths_are_protected_by_the_captured_ignore_set() {
+    let source = TreeManifest::new(
+        None,
+        vec!["build".to_string(), "*.log".to_string()],
+        None,
+        vec![],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("build/out.o", 1, Some('a'), None),
+        ofile("x/error.log", 1, Some('b'), None),
+        ofile("src/main.rs", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByIgnore {
+                path: "build/out.o".to_string(),
+                kind: ObservedKind::File,
+            },
+            Conflict::ProtectedByIgnore {
+                path: "x/error.log".to_string(),
+                kind: ObservedKind::File,
+            },
+        ]
+    );
+    assert_eq!(plan.summary.protected, 2);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Delete {
+            path: "src/main.rs".to_string(),
+            kind: ObservedKind::File,
+        }]
+    );
+}
+
+#[test]
+fn a_scope_disarms_deletes_and_names_only_in_selection_strays() {
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["src".to_string()]),
+        ..ReconcilePolicy::default()
+    };
+    let source = manifest(vec![mfile("src/a.rs", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("src/a.rs", 3, Some('a'), None),
+        ofile("src/stray.rs", 1, Some('b'), None),
+        ofile("outside.txt", 1, Some('c'), None),
+        ofile(".git/config", 1, Some('d'), None),
+    ]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    // No deletes anywhere; the in-selection stray is left_alone; the
+    // out-of-selection stray and the protected path are NOT NAMED.
+    assert!(plan.effects.is_empty());
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "src/stray.rs".to_string(),
+        }]
+    );
+    assert_eq!(plan.summary.left_alone, 1);
+    assert_eq!(plan.summary.deletes, 0);
+}
+
+#[test]
+fn the_empty_selector_means_the_whole_root() {
+    let policy = ReconcilePolicy {
+        scope: Some(vec![String::new()]),
+        ..ReconcilePolicy::default()
+    };
+    let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("stray.txt", 1, Some('b'), None)]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    // Scope active (even though it names everything): deletes disarmed,
+    // stray named left_alone.
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "stray.txt".to_string(),
+        }]
+    );
+    assert!(matches!(plan.effects[0], Effect::CreateFile { .. }));
+}
+
+#[test]
+fn the_manifest_scope_applies_when_the_policy_carries_none() {
+    let source = TreeManifest::new(None, vec![], Some(vec!["src".to_string()]), vec![]).unwrap();
+    let dest = observation(vec![ofile("src/stray.rs", 1, Some('b'), None)]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "src/stray.rs".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn policy_scope_overrides_the_manifest_scope() {
+    // caller scope ?? payload.scope.
+    let source = TreeManifest::new(
+        None,
+        vec![],
+        Some(vec!["src".to_string()]),
+        vec![mfile("docs/d.md", 'a', 3, None)],
+    )
+    .unwrap();
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["docs".to_string()]),
+        ..ReconcilePolicy::default()
+    };
+    let dest = observation(vec![]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(matches!(plan.effects[0], Effect::CreateFile { .. }));
+}
+
+#[test]
+fn a_root_mismatch_refuses_without_an_override() {
+    let source =
+        TreeManifest::new(Some("expected-root".to_string()), vec![], None, vec![]).unwrap();
+    let dest = TreeObservation {
+        root_id: Some("other-root".to_string()),
+        ..observation(vec![])
+    };
+    let err = plan_reconcile(&source, &dest, &ReconcilePolicy::default()).unwrap_err();
+    assert_eq!(err.code, "files/root-mismatch");
+}
+
+#[test]
+fn an_uncomputed_dest_identity_counts_as_a_mismatch() {
+    let source =
+        TreeManifest::new(Some("expected-root".to_string()), vec![], None, vec![]).unwrap();
+    let err =
+        plan_reconcile(&source, &observation(vec![]), &ReconcilePolicy::default()).unwrap_err();
+    assert_eq!(err.code, "files/root-mismatch");
+}
+
+#[test]
+fn accept_different_root_records_the_override() {
+    let source =
+        TreeManifest::new(Some("expected-root".to_string()), vec![], None, vec![]).unwrap();
+    let dest = TreeObservation {
+        root_id: Some("actual-root".to_string()),
+        ..observation(vec![])
+    };
+    let policy = ReconcilePolicy {
+        accept_different_root: true,
+        root_override_captured_for: Some("prove".to_string()),
+        ..ReconcilePolicy::default()
+    };
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    let over = plan.root_override.expect("override recorded");
+    assert_eq!(over.expected_root_id.as_deref(), Some("expected-root"));
+    assert_eq!(over.actual_root_id.as_deref(), Some("actual-root"));
+    assert_eq!(over.captured_for.as_deref(), Some("prove"));
+    assert_eq!(plan.root_id.as_deref(), Some("actual-root"));
+}
+
+#[test]
+fn other_vcs_metadata_and_the_root_workspace_marker_are_protected_too() {
+    let source = manifest(vec![
+        mfile(".jj/repo/store", 'a', 3, None),
+        mfile("deep/.checkpoint-workspace", 'd', 3, None),
+    ]);
+    let dest = observation(vec![
+        ofile(".sl/store/x", 1, Some('b'), None),
+        ofile(".checkpoint-workspace", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".checkpoint-workspace".to_string(),
+                boundary: Boundary::ProtectedName(".checkpoint-workspace".to_string()),
+            },
+            Conflict::InertByBoundary {
+                path: ".jj/repo/store".to_string(),
+                boundary: Boundary::ProtectedName(".jj".to_string()),
+            },
+            Conflict::ProtectedByBoundary {
+                path: ".sl/store/x".to_string(),
+                boundary: Boundary::ProtectedName(".sl".to_string()),
+            },
+        ]
+    );
+    // A marker below the root is ordinary data: it is written.
+    assert!(plan
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::CreateFile { path, .. } if path == "deep/.checkpoint-workspace")));
+}
+
+/// HAZARDS W23: a protected name compared byte for byte. On NTFS (and in a
+/// Linux casefold directory) `.GIT` opens `.git`, so a manifest entry
+/// `.GIT/hooks/post-checkout` was planned as a create and written into the
+/// real repository. Where the destination folds names (`fold_boundaries`,
+/// set from the destination filesystem), the boundary folds too. Where it
+/// does not, `.GIT` is project data that capture saved, and it is restored
+/// (review of W23: folding everywhere made such a checkpoint unrestorable).
+#[test]
+fn a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds() {
+    let source = manifest(vec![
+        mfile(".GIT/hooks/post-checkout", 'a', 3, None),
+        mfile("sub/.Jj/repo/store", 'b', 3, None),
+        // The coarse side of the fold: a dotless i is still `.git`.
+        mfile(".g\u{0131}t/config", 'c', 3, None),
+        mfile(".Checkpoint-Workspace", 'd', 3, None),
+        mfile("ok.txt", 'e', 3, None),
+    ]);
+    let dest = observation(vec![ofile(".Git/config", 1, Some('f'), None)]);
+
+    // A case-sensitive destination: every one is project data.
+    let exact = plan(&source, &dest);
+    assert_eq!(exact.summary.creates, 5, "{:?}", exact.effects);
+    assert_eq!(exact.summary.deletes, 1, "{:?}", exact.effects);
+    assert!(!exact
+        .conflicts
+        .iter()
+        .any(|c| matches!(c, Conflict::InertByBoundary { .. })));
+
+    let folding = ReconcilePolicy {
+        fold_boundaries: true,
+        ..posix_policy()
+    };
+    let plan = plan_reconcile(&source, &dest, &folding).unwrap();
+    let inert: Vec<(&str, &Boundary)> = plan
+        .conflicts
+        .iter()
+        .filter_map(|c| match c {
+            Conflict::InertByBoundary { path, boundary } => Some((path.as_str(), boundary)),
+            _ => None,
+        })
+        .collect();
+    let git = Boundary::ProtectedName(".git".to_string());
+    let jj = Boundary::ProtectedName(".jj".to_string());
+    let marker = Boundary::ProtectedName(".checkpoint-workspace".to_string());
+    assert_eq!(
+        inert,
+        vec![
+            (".Checkpoint-Workspace", &marker),
+            (".GIT/hooks/post-checkout", &git),
+            (".g\u{0131}t/config", &git),
+            ("sub/.Jj/repo/store", &jj),
+        ]
+    );
+    assert!(plan.conflicts.contains(&Conflict::ProtectedByBoundary {
+        path: ".Git/config".to_string(),
+        boundary: git.clone(),
+    }));
+    assert_eq!(
+        plan.effects,
+        vec![Effect::CreateFile {
+            path: "ok.txt".to_string(),
+            hash: Some(hash('e')),
+            size: Some(3),
+            mode: None,
+        }]
+    );
+}
+
+/// HAZARDS W23: the store and floor prefixes compared as strings, so a
+/// manifest entry `.Checkpoints/heads/x.json` (the store inside the tree is
+/// `.checkpoints`) was written into the store on a case-insensitive volume.
+#[test]
+fn a_case_variant_of_the_store_or_a_floor_is_protected() {
+    let exact = ReconcilePolicy {
+        store_prefix: Some(".checkpoints".to_string()),
+        floor_prefixes: vec!["node_modules/.state".to_string()],
+        ..posix_policy()
+    };
+    let source = manifest(vec![
+        mfile(".Checkpoints/heads/x.json", 'a', 3, None),
+        mfile("Node_Modules/.STATE/session", 'b', 3, None),
+    ]);
+    let dest = observation(vec![ofile(".CHECKPOINTS/store.json", 1, Some('c'), None)]);
+    // Case-sensitive: other directories, written and deleted like any.
+    let plain = plan_reconcile(&source, &dest, &exact).unwrap();
+    assert_eq!(plain.summary.creates, 2);
+    assert_eq!(plain.summary.deletes, 1);
+    // A destination that is NTFS, FAT, SMB (detected, `for_destination`):
+    let policy = exact.for_destination(checkpoint_fs::NameSemantics {
+        case_insensitive: true,
+        ntfs_names: true,
+        uncertain: false,
+        may_fold_case: false,
+    });
+    assert!(policy.fold_boundaries && policy.case_insensitive && policy.ntfs_names);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(plan.effects.is_empty(), "{:?}", plan.effects);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".CHECKPOINTS/store.json".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::InertByBoundary {
+                path: ".Checkpoints/heads/x.json".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::InertByBoundary {
+                path: "Node_Modules/.STATE/session".to_string(),
+                boundary: Boundary::StateFloor,
+            },
+        ]
+    );
+}
+
+/// HAZARDS W23: NTFS resolves an 8.3 short name to its long name, so
+/// `GIT~1/hooks/post-checkout` opens `.git/hooks/post-checkout` (the Git
+/// CVE-2014-9390 / CVE-2019-1353 class). Which long name a short name stands
+/// for is the volume's choice, so on an NTFS or case-insensitive destination
+/// every component shaped like a generated short name is refused before
+/// anything changes, a superset of the aliases of protected names.
+#[test]
+fn an_ntfs_destination_refuses_every_possible_short_name_alias() {
+    let source = manifest(vec![
+        mfile("a.txt", 'a', 3, None),
+        mfile("GIT~1/hooks/post-checkout", 'b', 3, None),
+        mfile("CHECKP~1/heads/x.json", 'c', 3, None),
+        mfile("sub/AB12CD~3.TXT", 'd', 3, None),
+        mfile("jj~12/x", 'e', 3, None),
+        // Not short-name shaped: kept.
+        mfile("notes.txt.~1~", 'f', 3, None),
+        mfile("backup~", 'g', 3, None),
+        mfile("LONGERNAME~1", 'h', 3, None),
+    ]);
+    for policy in [
+        ReconcilePolicy {
+            ntfs_names: true,
+            ..posix_policy()
+        },
+        // An unrecognised filesystem (`uncertain`, W24): may resolve aliases.
+        posix_policy().for_destination(checkpoint_fs::NameSemantics {
+            uncertain: true,
+            may_fold_case: false,
+            ..Default::default()
+        }),
+    ] {
+        let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+        assert_eq!(err.code, "files/short-name-alias", "{}", err.message);
+        let paths: Vec<String> = err
+            .detail
+            .get("paths")
+            .and_then(|p| p.as_array())
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_object()
+                    .and_then(|o| o.get("path"))
+                    .and_then(|p| p.as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "CHECKP~1/heads/x.json",
+                "GIT~1/hooks/post-checkout",
+                "jj~12/x",
+                "sub/AB12CD~3.TXT"
+            ]
+        );
+        assert!(err.message.contains("GIT~1/hooks/post-checkout"));
+        assert!(err.message.contains("ckpt take"), "{}", err.message);
+    }
+    // A POSIX destination has no short names: every one is planned. Nor
+    // has a case-insensitive one without Win32 rules (a casefold ext4
+    // directory): `doc~1.txt` is just a name there (review, W23 item 3).
+    let plan = plan(&source, &observation(vec![]));
+    assert_eq!(plan.summary.creates, 8);
+    let plan = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap();
+    assert_eq!(plan.summary.creates, 8);
+}
+
+/// W24: below a root that does not fold, a `chattr +F` directory does; a
+/// path beneath a listed folding directory is judged by folded boundaries.
+#[test]
+fn a_path_under_a_folding_directory_is_judged_by_folded_boundaries() {
+    let source = manifest(vec![
+        mfile("steam/.GIT/hooks/x", 'a', 3, None),
+        mfile("other/.GIT/hooks/x", 'b', 3, None),
+    ]);
+    let policy = ReconcilePolicy {
+        folding_dirs: vec!["steam".to_string()],
+        ..posix_policy()
+    };
+    let plan = plan_reconcile(&source, &observation(vec![]), &policy).unwrap();
+    assert_eq!(plan.summary.creates, 1, "{:?}", plan.effects);
+    assert!(plan.conflicts.contains(&Conflict::InertByBoundary {
+        path: "steam/.GIT/hooks/x".to_string(),
+        boundary: Boundary::ProtectedName(".git".to_string()),
+    }));
+    assert!(checkpoint_reconcile::boundary_differs_by_case(
+        &posix_policy(),
+        "steam/.GIT/hooks/x"
+    ));
+    assert!(!checkpoint_reconcile::boundary_differs_by_case(
+        &posix_policy(),
+        "steam/.git/hooks/x"
+    ));
+}

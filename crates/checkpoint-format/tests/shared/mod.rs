@@ -1,11 +1,10 @@
-//! Shared canonical-input battery, consumed by BOTH the node oracle test
-//! (`tests/oracle.rs`) and the parser-comparison harness
-//! (`tests/parser_comparison/`). One list, two consumers: every case the
-//! oracle is pinned against also passes through both parser candidates.
+//! Shared canonical-input battery for the parser-comparison harness
+//! (`tests/parser_comparison/`).
 //!
 //! Each entry is `(name, raw JSON text)` — the text is what both parsers
 //! must accept/refuse identically and, on acceptance, canonicalize to
-//! identical bytes (the oracle test additionally byte-compares with node).
+//! identical bytes. These inputs were also used for certification against
+//! the retired JavaScript engine.
 
 #[allow(dead_code)] // not every consumer uses every helper
 pub fn canonical_cases() -> Vec<(&'static str, &'static str)> {

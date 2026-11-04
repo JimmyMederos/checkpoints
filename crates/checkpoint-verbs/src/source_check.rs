@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
-use checkpoint_restore::announce::ManifestEntry;
+use checkpoint_reconcile::announce::ManifestEntry;
 
 use crate::plan::PlannedRestore;
 

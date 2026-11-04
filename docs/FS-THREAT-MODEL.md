@@ -54,13 +54,13 @@ broker, whose design and prototype are archived at tag
   must see the whole tree or refuse: a partial capture is a manifest claiming
   authority over a tree it never saw, and a later restore deletes against it.
   Special files are named in `skipped`, never silently dropped. Tests:
-  `capture/tests/capture_lane.rs :: special_files_are_named_in_skipped_and_notices`,
+  `capture/tests/capture_lane/walk_rules.rs :: special_files_are_named_in_skipped_and_notices`,
   `escaping_symlink_is_recorded_not_followed`, `unreadable_directory_refuses_the_capture`,
   `unreadable_file_refuses_typed`; `capture/tests/observe_walk.rs ::
   links_are_recorded_as_links_and_never_followed`;
   `fs/tests/capture_meta.rs :: fifo_is_named_and_classified_special`,
   `socket_is_named_and_classified_special`; `fs/src/path.rs ::
-  refuses_windows_reserved_and_aliasing_shapes`; `reconcile/tests/plan_units.rs ::
+  refuses_windows_reserved_and_aliasing_shapes`; `reconcile/tests/plan_units/effects.rs ::
   special_files_are_named_never_planned`.
 - A3. **Races between inspection and use (TOCTOU).** A path swapped between
   check and open; a file growing between the walk and the read; a lock owner
@@ -73,7 +73,7 @@ broker, whose design and prototype are archived at tag
   `fs/tests/torture.rs :: toctou_intermediate_swap_never_escapes`,
   `toctou_final_component_swap_never_escapes`, `publication_race_never_writes_through_link_or_tears`;
   `fs/tests/fast_walk.rs :: ancestor_swapped_for_symlink_mid_walk_never_escapes`;
-  `capture/tests/capture_lane.rs :: stability_protocol_refuses_after_bounded_retries`;
+  `capture/tests/capture_lane/stability.rs :: stability_protocol_refuses_after_bounded_retries`;
   `store/src/verbs/load/tests.rs :: stale_expect_tip_refuses_tip_moved_without_touching_anything`.
 - A4. **Crashes at persistence boundaries.** A kill at any point of
   stage, fsync, rename, fsync-directory leaves an orphan in `tmp/`, never a half
@@ -83,19 +83,19 @@ broker, whose design and prototype are archived at tag
   process at every named seam and then check the store: `store/tests/crash_seams.rs`,
   `crash_seams_batch.rs`, `crash_seams_packs.rs`, `crash_seams_verbs.rs`,
   `crash_seams_gc.rs`; `verbs/tests/crash_seams_load.rs`;
-  `restore/tests/crash_seams_restore.rs`; `cli/tests/upgrade_crash.rs`;
+  `verbs/tests/crash_seams_restore.rs`; `cli/tests/upgrade_crash.rs`;
   `cli/tests/ws_reclaim_crash.rs`; `store/tests/journal_write.rs ::
   torn_last_line_tolerated_and_reported_as_data`.
 - A5. **Symlink, junction and reparse-point escapes.** Capture records links as
   links and never traverses them. Restore refuses link and boundary escapes
   (`restore/link-escape`, `restore/write-link-escape`, `restore/boundary-escape`).
   Windows reparse points and junctions are in scope. Tests:
-  `capture/tests/capture_lane.rs :: escaping_symlink_is_recorded_not_followed`;
+  `capture/tests/capture_lane/walk_rules.rs :: escaping_symlink_is_recorded_not_followed`;
   `reconcile/tests/materialize_hostile.rs :: link_through_a_symlinked_parent_is_contained_and_typed`;
   `reconcile/src/moved_restore_tests/resolve.rs :: parent_link_swap_escapes_and_refuses`;
   `reconcile/src/moved_restore_tests/write.rs :: create_through_link_to_absent_target_escapes_at_ancestor`;
-  `restore/tests/g4_conf_windows.rs :: junction_parent_swap_refuses` (Windows);
-  `fs/tests/windows_leg.rs :: the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory` (Windows).
+  `verbs/tests/g4_conf_windows.rs :: junction_parent_swap_refuses` (Windows);
+  `fs/tests/windows_leg/containment.rs :: the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory` (Windows).
 - A6. **Case and Unicode collisions.** On case-insensitive destinations the
   planner folds case, refuses folded collisions and names every member of the
   group. `prove` applies the same comparison as restore (a **correction**: the
@@ -107,11 +107,11 @@ broker, whose design and prototype are archived at tag
   earlier versions (32 bare hex, case-folded) are recognised as legacy and
   treated as unconfirmed, so a case-variant sibling directory can neither lend
   its `.ckptignore` nor pass the restore root guard. Tests:
-  `reconcile/tests/plan_units.rs :: case_insensitive_destinations_refuse_folded_collisions`;
+  `reconcile/tests/plan_units/names.rs :: case_insensitive_destinations_refuse_folded_collisions`;
   `reconcile/src/execute/write_pass.rs :: case_variants_count_as_one_name`;
   `verbs/tests/g4_conf/case_collision.rs :: case_collision_planner_refuses_and_names_the_folded_group`;
-  `restore/tests/g4_conf_windows.rs :: case_insensitive_collision_on_real_fs` (Windows);
-  `capture/tests/capture_lane.rs :: root_identity_is_prefixed_canonical_and_never_equal_to_a_legacy_one`,
+  `verbs/tests/g4_conf_windows.rs :: case_insensitive_collision_on_real_fs` (Windows);
+  `capture/tests/capture_lane/contract.rs :: root_identity_is_prefixed_canonical_and_never_equal_to_a_legacy_one`,
   `case_variant_sibling_directories_have_different_root_identities`;
   `fs/tests/torture.rs :: case_and_unicode_colliding_names_are_exactly_addressed`.
   The `prove` fold is **[no test]** that distinguishes it from restore's.
@@ -124,7 +124,7 @@ broker, whose design and prototype are archived at tag
   to be POSIX, or a directory that folds (`fstatfs`, `FS_IOC_GETFLAGS`, a case
   probe; W24, which lists the residuals). On a known POSIX filesystem
   the comparison is exact, so a `.GIT` directory round-trips. Tests:
-  `reconcile/tests/plan_units.rs :: a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds`,
+  `reconcile/tests/plan_units/boundaries.rs :: a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds`,
   `an_ntfs_destination_refuses_every_possible_short_name_alias`;
   `cli/tests/fat_destination.rs` (real vfat);
   `cli/tests/cli/file_verbs/case_names.rs`.
@@ -157,8 +157,8 @@ broker, whose design and prototype are archived at tag
   `format/src/parse/tests.rs :: depth_bound_refuses_instead_of_overflowing`;
   `history/src/records.rs :: a_repeated_node_on_one_path_is_a_cycle`;
   `salvage/tests/hostile.rs :: deep_chains_diamonds_and_dangling_parents_terminate`;
-  `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`;
-  `capture/tests/ignore_alloc.rs`, `capture/src/ignore.rs ::
+  `capture/tests/capture_lane/walk_rules.rs :: walk_budgets_refuse_depth_and_entries`;
+  `capture/tests/ignore_alloc.rs`, `capture/src/ignore/tests.rs ::
   hostile_star_pattern_cannot_hang_the_matcher`.
 - A10. **Replacement between inspection and use inside the store.** A dedup hit
   must not trust the name: an existing corrupt object at the right address is
@@ -222,8 +222,8 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   delete authority. Tests: `fs/src/path.rs :: refuses_traversal_and_absolute_shapes`;
   `fs/tests/torture.rs :: hostile_path_shapes_are_refused_before_any_syscall`;
   `format/src/heads.rs :: name_rule_refuses_with_exact_code_and_detail`;
-  `capture/tests/capture_lane.rs :: scope_normalization_refusals_match_js`;
-  `reconcile/tests/plan_units.rs :: a_scope_disarms_deletes_and_names_only_in_selection_strays`;
+  `capture/tests/capture_lane/contract.rs :: scope_normalization_refusals_match_js`;
+  `reconcile/tests/plan_units/boundaries.rs :: a_scope_disarms_deletes_and_names_only_in_selection_strays`;
   `verbs/tests/take_verb.rs :: selector_outside_the_root_refuses`,
   `an_absolute_selector_is_outside_the_root_not_rerooted`.
 - C6. **Protected boundary checked before the ignore set** on capture: any
@@ -233,12 +233,12 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   or `.svn`, are captured like any directory, but `ws reclaim` treats their
   presence as history it cannot account for and refuses; see `cli/tests/ws_reclaim_safety.rs ::
   another_vcs_directory_at_the_root_is_cannot_tell_not_ignored`.) An ignore-file
-  negation cannot pull a protected path back in. Tests: `capture/tests/capture_lane.rs ::
+  negation cannot pull a protected path back in. Tests: `capture/tests/capture_lane/walk_rules.rs ::
   boundary_precedes_ignore`; `capture/tests/observe_walk.rs ::
   other_vcs_metadata_is_protected_at_any_depth_like_git`,
   `the_workspace_marker_is_protected_at_the_root_only`;
   `capture/tests/state_lane.rs :: floor_inside_store_refuses`;
-  `reconcile/tests/plan_units.rs :: protected_names_are_inert_in_the_manifest_and_protected_on_disk`,
+  `reconcile/tests/plan_units/boundaries.rs :: protected_names_are_inert_in_the_manifest_and_protected_on_disk`,
   `other_vcs_metadata_and_the_root_workspace_marker_are_protected_too`;
   `verbs/tests/take_verb.rs :: other_vcs_metadata_and_the_root_marker_are_boundaries_too`.
 - C7. **Atomic destination-local staging and publication**: stage in the
@@ -278,7 +278,7 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
 - R4. Reads stream under the §8 role budget for the call's purpose. Hashing,
   verification, capture, proof and restoration do not materialise whole objects
   as a `Vec<u8>` by default. Tests: `fs/tests/torture.rs ::
-  sparse_oversized_file_refuses_without_reading`; `capture/src/pipeline.rs ::
+  sparse_oversized_file_refuses_without_reading`; `capture/src/pipeline/ordered.rs ::
   bytes_in_flight_stay_bounded`; `cas/tests/blob_reader.rs ::
   oversized_object_is_refused_not_read`.
 - R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX;
@@ -316,7 +316,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   what they serve.
 - MAY BE HELD BY: verify, prove (read half), diff, log, graph, reachability.
   The read-only verify path writes **nothing**, not even a quarantine.
-  Tests: `integrity/tests/verify.rs :: quarantined_bytes_are_named_not_a_mystery`;
+  Tests: `integrity/tests/verify/receipts.rs :: quarantined_bytes_are_named_not_a_mystery`;
   `store/tests/read_back.rs :: symlinked_store_root_refuses_and_touches_nothing`.
 
 ### 4.2 LockedStoreWriteAuthority
@@ -469,18 +469,18 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `restore/rescue-failed`).
 - REVALIDATION before effects: witnesses are re-checked immediately before the
   first effect; a stale preview or dry run **refuses** rather than executing
-  against a changed tree. Tests: `restore/tests/execute_resume/staleness.rs`
+  against a changed tree. Tests: `verbs/tests/execute_resume/staleness.rs`
   (all, including `destination_change_after_confirmation_stales_the_token`,
   `source_tip_movement_stales_the_token`, `new_uncaptured_file_in_plan_scope_stales_the_token`,
   `equal_total_delete_substitution_stales_the_token`);
-  `restore/tests/execute_resume/consent_matrix.rs :: consent_matrix_every_binding_field_stales_independently`.
+  `verbs/tests/execute_resume/consent_matrix.rs :: consent_matrix_every_binding_field_stales_independently`.
 - MAY BE HELD BY: restore, load, overwrite and take, and nothing else. The
   rescue is minted by the library **before** any unlink and has no opt-out
   flag. Tests: `verbs/tests/load_verb.rs :: the_rescue_is_a_head_you_can_load_back`,
   `without_yes_load_refuses_with_the_full_sentence_and_touches_nothing`,
   `an_unfinished_restore_blocks_a_load_before_any_rescue`;
   `verbs/tests/take_verb.rs :: the_returned_rescue_head_names_the_actual_pre_take_rescue`;
-  `restore/tests/execute_resume/execution.rs :: store_rescue_mints_a_discoverable_head_and_main_never_moves`;
+  `verbs/tests/execute_resume/execution.rs :: store_rescue_mints_a_discoverable_head_and_main_never_moves`;
   `cli/tests/ceremony_real_binary.rs :: fully_confirmed_run_deletes_exactly_the_announced_set`,
   `rescued_bytes_are_independently_recoverable`.
 
@@ -529,7 +529,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   junction inspection, no directory fsync (R5), reserved-name and
   trailing-dot/space refusals, and a `GetProcessTimes`-based liveness probe. The
   backend is the crate's only unsafe module (§6). Tests: `fs/tests/windows_leg.rs`
-  (Windows-only), `restore/tests/g4_conf_windows.rs`; the
+  (Windows-only), `verbs/tests/g4_conf_windows.rs`; the
   expected-failing set on a given Windows image is recorded in the CI results
   rather than here.
 - P3. **macOS** (not supported): the workspace compiles, but the filesystem
@@ -549,7 +549,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 
 - U1. Ordinary crates are `#![forbid(unsafe_code)]`: `checkpoint-format`,
   `-cas`, `-history`, `-capture`, `-reconcile`, `-integrity`, `-store`, `-diff`,
-  `-verbs`, `-restore`, `-workspace`, `-salvage`, `-recover`, `-cli` and
+  `-verbs`, `-workspace`, `-salvage`, `-recover`, `-cli` and
   `checkpoint-conformance`. A change that needs unsafe in one of them does not
   compile.
 - U2. `checkpoint-fs` is `#![deny(unsafe_code)]`, with a single scoped
@@ -574,8 +574,8 @@ U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (th
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |
-| restore content writes | rename-only atomicity; one `syncfs` before `complete` (H132) | `restore/tests/crash_seams_restore.rs` |
-| restore intent | durable rewrite per phase | `restore/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed` |
+| restore content writes | rename-only atomicity; one `syncfs` before `complete` (H132) | `verbs/tests/crash_seams_restore.rs` |
+| restore intent | durable rewrite per phase | `verbs/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed` |
 | GC sweep | receipts before the first unlink; per-unlink receipt after; pack replacement durable before the old pack moves | `store/tests/crash_seams_gc.rs`, `store/tests/gc/receipts.rs` |
 | upgrade | schema rewrite first, loose files removed only after the pack is durable and read back | `cli/tests/upgrade_crash.rs` |
 | workspace reclaim | resumable state machine: rescue, verify, trash, delete, record | `cli/tests/ws_reclaim_crash.rs` |
@@ -615,11 +615,11 @@ Rules:
   never silent truncation (`fs/budget-exceeded` carries `{path, role, size,
   limit}` and names the override). Tests: `fs/src/budget/tests.rs :: override_hint_names_the_env_var_and_role`;
   `recover/tests/hostile/budgets.rs :: record_budget_below_and_at_pass_above_refuses_naming_the_override`;
-  `capture/tests/capture_lane.rs :: injected_cap_refuses_by_name_and_admits_boundary_size`.
+  `capture/tests/capture_lane/contract.rs :: injected_cap_refuses_by_name_and_admits_boundary_size`.
 - B2. A budget breach during a **read** of a historical store is cannot-tell
   class: the store is not damaged for exceeding a budget the writer never had;
   the operation refuses and says why. Damage is a statement about bytes; a
-  budget is a statement about us. Tests: `integrity/tests/verify.rs ::
+  budget is a statement about us. Tests: `integrity/tests/verify/evidence.rs ::
   an_oversized_head_is_cannot_tell_never_damaged`; `salvage/tests/budgets.rs`
   (`budget_exhaustion_is_cannot_tell_and_reads_nothing_past_the_budget` in
   `hostile.rs`).
@@ -629,7 +629,7 @@ Rules:
   `apply_raises_named_roles_only_and_never_lowers`;
   `history/tests/hostile.rs :: record_above_old_default_within_calibrated_bound_reads`;
   `salvage/tests/budgets.rs :: operator_budget_flag_recovers_the_oversized_journal_line`;
-  `cli/src/store.rs :: config_over_calibrated_bound_opens_under_operator_raised_budget`.
+  `cli/src/store/tests.rs :: config_over_calibrated_bound_opens_under_operator_raised_budget`.
 - B4. Parser depth: the parser bounds nesting at `MAX_DEPTH = 1024`
   (`format/src/parse.rs`); the parser and the canonicaliser are iterative, so
   depth is a counter and not stack. A breach on read is cannot-tell class.
@@ -641,7 +641,7 @@ Rules:
   role ceiling; no default whole-object `Vec<u8>` returns. Tests as R4.
 - B6. Traversal is budgeted too: capture refuses a tree beyond its depth and
   entry budgets; history walks and graph reads have their own bounds. Tests:
-  `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`,
+  `capture/tests/capture_lane/walk_rules.rs :: walk_budgets_refuse_depth_and_entries`,
   `capture/tests/observe_walk.rs :: a_budget_breach_still_refuses_because_totals_would_be_short`,
   `the_default_walk_budget_admits_monorepo_sized_trees`;
   `recover/tests/hostile/operation_budgets.rs` (all four);

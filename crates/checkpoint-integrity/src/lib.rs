@@ -8,7 +8,7 @@
 //! directory the operator named or the temporary one it minted, never the
 //! store.)
 //!
-//! The ENV surface is `src/envelope.rs` (open and the wire-compatible seal
+//! The ENV surface is `src/envelope/mod.rs` (open and the wire-compatible seal
 //! path); `receipts.rs` reads the sweep's receipts
 //! (`explain_missing_object` / `why_it_is_gone`).
 //! ENV crypto primitives are carried by the established crates admitted
@@ -33,7 +33,7 @@
 //!   When every `openAll` failure row carries a code in
 //!   {`env/key-missing`, `env/unknown-key`, `env/unknown-key-version`}, verify
 //!   of a sealed store WITHOUT the key reports cannot-tell. Regression-pinned
-//!   in `tests/verify.rs` (`keyless_sealed_values_are_cannot_tell_not_damaged`).
+//!   in `tests/verify/evidence.rs` (`keyless_sealed_values_are_cannot_tell_not_damaged`).
 //! - **Raw JSON parser text is non-contractual** (STORE-FORMAT §7.2). A torn
 //!   record reads `json/malformed:...`; verdicts, codes and counts are
 //!   stable, message text is not compared by the corpus.

@@ -1,8 +1,7 @@
 //! Store-backed behavioral tests: fixture stores written with the
 //! engine's exact byte law (see `tests/common`), exercised through the
-//! read-only readers. These pin BEHAVIOR; byte-for-byte agreement with the
-//! original JavaScript implementation was pinned separately by the
-//! `#[ignore]`d `tests/oracle.rs`.
+//! read-only readers. Byte-for-byte agreement with the original JavaScript
+//! implementation was certified before that engine was retired.
 
 mod common;
 

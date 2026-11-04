@@ -1,8 +1,8 @@
 //! Composition verbs — the layer that lives ABOVE the store.
 //!
-//! The store lock is not reentrant and `checkpoint-restore` already depends
-//! on `checkpoint-store`, so neither of those crates can host a composition
-//! that calls both. This crate owns that seam: every mutation goes through
+//! The store lock is not reentrant, and `checkpoint-reconcile` must stay
+//! below `checkpoint-store`, so neither crate can host a composition that
+//! calls both. This crate owns that seam: every mutation goes through
 //! the restore executor (`execute_restore`), every pointer move through the
 //! store lock, and every plan through the shared reconciliation planner
 //! (`checkpoint_reconcile::plan_reconcile`). No new tree-write mechanics are

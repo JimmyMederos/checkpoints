@@ -1,0 +1,281 @@
+//! The re-check under the held authority: heads planned for closing but
+//! changed between plan and removal are SKIPPED with a reason, recorded
+//! in the run's receipts, and never removed.
+
+use super::execute::decision_row;
+use super::*;
+use crate::gc::receipts::{write_rows, PendingRun};
+use std::path::{Path, PathBuf};
+
+const TIP: &str = "98415d06c14e0ee2492f8dfb17c09761fbac2a82542db4609cabba0c30b84d5d";
+const OTHER: &str = "982971861fd429ef7b0ccccf101f0fb8094a54734ab130870c9c208a2480e938";
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn head_text(name: &str, id: &str, created: &str, rescue: bool, promoted: bool) -> String {
+    let stamp = if rescue { ",\"rescue\":true" } else { "" };
+    format!(
+            "{{\"checkpoint_id\":\"{id}\",\"created_at\":\"{created}\",\"forked_from\":\"main\",\"name\":\"{name}\",\"promoted\":{promoted},\"updated_at\":\"{created}\"{stamp}}}"
+        )
+}
+
+/// A scratch copy of the full-lanes fixture with 10 stamped rescue heads.
+fn store(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "gc-rescue-unit-{label}-{}-{}-{}",
+        std::process::id(),
+        {
+            // The clock alone is not unique (a coarse Windows timer gives two
+            // parallel tests the same reading); this counter is.
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        },
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../checkpoint-conformance/fixtures/full-lanes"),
+        &root,
+    );
+    for index in 0..10 {
+        let name = format!("pre-main-{index:02}");
+        std::fs::write(
+            root.join(format!("heads/{name}.json")),
+            head_text(
+                &name,
+                TIP,
+                &format!("2026-02-01T00:00:{index:02}.000Z"),
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+    }
+    root
+}
+
+fn now() -> f64 {
+    4_102_444_800_000.0
+}
+
+fn progress(root: &Path) -> Vec<(String, String, Option<String>)> {
+    let run = std::fs::read_dir(root.join("gc"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::read_to_string(run.join(HEADS_FILE))
+        .unwrap()
+        .lines()
+        .map(|line| parse_plain_json(line).unwrap().into_object().unwrap())
+        .filter(|row| row.get("record_type") == Some(&JsonValue::from("checkpoint-gc-head-closed")))
+        .map(|row| {
+            let text = |key: &str| row.get(key).and_then(JsonValue::as_str).map(str::to_string);
+            (
+                text("head").unwrap(),
+                text("outcome").unwrap(),
+                text("reason"),
+            )
+        })
+        .collect()
+}
+
+/// Plan, let `change` run, then close; returns the root and the outcome.
+fn closing_after(label: &str, change: impl FnOnce(&Path)) -> (PathBuf, RescueOutcome) {
+    let root = store(label);
+    let authority = PlatformRootedDir::open(&root).unwrap();
+    let reader = StoreReader::from_authority(&root, &authority).unwrap();
+    let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
+    let names: Vec<_> = planned.close.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["pre-main-00", "pre-main-01"]);
+    change(&root);
+    let outcome = close(&authority, &reader, "run_x", &planned, now).unwrap();
+    (root, outcome)
+}
+
+fn skipped(outcome: &RescueOutcome) -> Vec<(&str, &str)> {
+    outcome
+        .skipped
+        .iter()
+        .map(|row| (row.name.as_str(), row.reason))
+        .collect()
+}
+
+#[test]
+fn a_head_whose_tip_moved_since_the_plan_is_skipped_and_the_other_still_closes() {
+    let (root, outcome) = closing_after("moved", |root| {
+        std::fs::write(
+            root.join("heads/pre-main-00.json"),
+            head_text(
+                "pre-main-00",
+                OTHER,
+                "2026-02-01T00:00:00.000Z",
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+    });
+    assert_eq!(skipped(&outcome), [("pre-main-00", "tip-moved")]);
+    assert_eq!(outcome.closed.len(), 1);
+    assert!(root.join("heads/pre-main-00.json").exists());
+    assert!(!root.join("heads/pre-main-01.json").exists());
+    assert_eq!(
+        progress(&root),
+        vec![
+            (
+                "pre-main-00".into(),
+                "skipped".into(),
+                Some("tip-moved".into())
+            ),
+            ("pre-main-01".into(), "closed".into(), None),
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_head_promoted_since_the_plan_is_skipped() {
+    let (root, outcome) = closing_after("promoted", |root| {
+        std::fs::write(
+            root.join("heads/pre-main-00.json"),
+            head_text("pre-main-00", TIP, "2026-02-01T00:00:00.000Z", true, true),
+        )
+        .unwrap();
+    });
+    assert_eq!(skipped(&outcome), [("pre-main-00", "promoted")]);
+    assert!(root.join("heads/pre-main-00.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_head_already_gone_is_skipped_with_a_reason_not_an_error() {
+    let (root, outcome) = closing_after("absent", |root| {
+        std::fs::remove_file(root.join("heads/pre-main-00.json")).unwrap();
+    });
+    assert_eq!(skipped(&outcome), [("pre-main-00", "already-absent")]);
+    assert_eq!(outcome.closed.len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_head_that_became_current_is_skipped() {
+    let (root, outcome) = closing_after("current", |root| {
+        std::fs::write(
+            root.join("current-head.json"),
+            "{\"name\":\"pre-main-00\",\"updated_at\":\"2026-02-02T00:00:00.000Z\"}",
+        )
+        .unwrap();
+    });
+    assert_eq!(skipped(&outcome), [("pre-main-00", "current")]);
+    assert!(root.join("heads/pre-main-00.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_head_that_lost_its_stamp_is_skipped() {
+    let (root, outcome) = closing_after("unstamped", |root| {
+        std::fs::write(
+            root.join("heads/pre-main-01.json"),
+            head_text("pre-main-01", TIP, "2026-02-01T00:00:01.000Z", false, false),
+        )
+        .unwrap();
+    });
+    assert_eq!(skipped(&outcome), [("pre-main-01", "not-a-rescue-head")]);
+    assert!(root.join("heads/pre-main-01.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unparseable_head_is_skipped_never_removed() {
+    let (root, outcome) = closing_after("garbage", |root| {
+        std::fs::write(root.join("heads/pre-main-00.json"), "{ torn").unwrap();
+    });
+    assert_eq!(skipped(&outcome), [("pre-main-00", "unreadable")]);
+    assert_eq!(
+        std::fs::read(root.join("heads/pre-main-00.json")).unwrap(),
+        b"{ torn"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reconcile_settles_decisions_an_interrupted_run_never_recorded() {
+    let root = store("reconcile");
+    let authority = PlatformRootedDir::open(&root).unwrap();
+    let reader = StoreReader::from_authority(&root, &authority).unwrap();
+    let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
+    // Simulate the interrupted run: decisions durable, 00 removed (the
+    // unlink-before-progress window), 01 untouched, no progress rows.
+    authority.ensure_dir_all("gc/run_x").unwrap();
+    let rows: Vec<JsonValue> = planned
+        .close
+        .iter()
+        .enumerate()
+        .map(|(rank, row)| decision_row("run_x", &planned, rank, row))
+        .collect();
+    write_rows(&authority, "gc/run_x/heads.jsonl", &rows).unwrap();
+    std::fs::remove_file(root.join("heads/pre-main-00.json")).unwrap();
+    let pending = vec![PendingRun {
+        run: "run_x".to_string(),
+        decisions: Vec::new(),
+        packs: Vec::new(),
+    }];
+    reconcile_pending(&authority, &pending, now()).unwrap();
+    // Idempotent: a second settle appends nothing.
+    reconcile_pending(&authority, &pending, now()).unwrap();
+    let settled: Vec<_> = std::fs::read_to_string(root.join("gc/run_x/heads.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| parse_plain_json(line).unwrap().into_object().unwrap())
+        .filter(|row| row.get("record_type") == Some(&JsonValue::from("checkpoint-gc-head-closed")))
+        .map(|row| {
+            (
+                row.get("head")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+                row.get("outcome")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+                row.get("reason")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        settled,
+        vec![
+            (
+                "pre-main-00".to_string(),
+                "closed".to_string(),
+                "removed-by-interrupted-run".to_string()
+            ),
+            (
+                "pre-main-01".to_string(),
+                "left-in-place".to_string(),
+                "interrupted-before-removal".to_string()
+            ),
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

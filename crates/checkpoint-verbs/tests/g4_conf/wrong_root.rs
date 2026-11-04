@@ -1,6 +1,6 @@
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{capture_files, open_store, seed_tree, FileRow, TempDir};
 use super::support::{args, authority, files_payload, sha, FakeRescue, THRESHOLDS};
@@ -159,7 +159,7 @@ fn wrong_root_refuses_and_override_announces() {
 
     let plan = RestorePlan {
         source_tip: None,
-        root_override: Some(checkpoint_restore::execute::RootOverrideEvidence {
+        root_override: Some(checkpoint_reconcile::execute::RootOverrideEvidence {
             expected_root_id: format!("captured-for-{}", a.0.display()),
             actual_root_id: format!("live-target-{}", b.0.display()),
         }),

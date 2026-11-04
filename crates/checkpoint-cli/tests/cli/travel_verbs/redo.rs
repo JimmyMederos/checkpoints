@@ -1,6 +1,6 @@
 use checkpoint_format::{JsonObject, JsonValue};
 
-use super::support::{copy_tree, direct_save, direct_store, run, run_js, TempDir, World};
+use super::support::{direct_save, direct_store, run, TempDir, World};
 
 #[test]
 fn redo_immediately_after_undo_recreates_a_fork() {
@@ -332,107 +332,4 @@ fn redo_text_and_journal_row_are_exactly_projected() {
     assert_eq!(row.get("target_seq"), Some(&JsonValue::Int(2)));
     assert!(row.get("inverse").is_none());
     assert!(row.get("forward").is_none());
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn redo_compiled_rust_and_frozen_node_match_normalized_durable_journey() {
-    let source = TempDir::new("redo-diff-source");
-    let rust = TempDir::new("redo-diff-rust");
-    let node = TempDir::new("redo-diff-node");
-    let source_cwd = source.0.join("box");
-    std::fs::create_dir_all(source_cwd.join("work")).unwrap();
-    std::fs::write(source_cwd.join("work/one.txt"), b"one\n").unwrap();
-    for args in [
-        vec!["init", "--project", "redo-diff"],
-        vec![
-            "save",
-            "--files",
-            "--root",
-            "./work",
-            "--store",
-            ".checkpoints",
-        ],
-        vec!["fork", "main", "side", "--load", "--yes"],
-        vec!["undo"],
-    ] {
-        let output = run_js(&source_cwd, &args);
-        assert_eq!(output.code, 0, "{}", output.stderr);
-    }
-    let rust_cwd = rust.0.join("box");
-    let node_cwd = node.0.join("box");
-    copy_tree(&source_cwd, &rust_cwd);
-    copy_tree(&source_cwd, &node_cwd);
-    let rust_out = run(&rust_cwd, &["redo", "--json"]);
-    let node_out = run_js(&node_cwd, &["redo", "--json"]);
-    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
-    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
-    let rust_payload = checkpoint_format::parse_json(rust_out.stdout.trim()).unwrap();
-    let node_payload = checkpoint_format::parse_json(node_out.stdout.trim()).unwrap();
-    let normalize = |value: &JsonValue| {
-        let row = value.as_object().unwrap();
-        JsonObject::from([
-            (
-                "summary",
-                JsonValue::from(
-                    row.get("reapplied")
-                        .and_then(JsonValue::as_str)
-                        .and_then(|value| value.rsplit_once(" (").map(|pair| pair.0))
-                        .unwrap(),
-                ),
-            ),
-            ("target_seq", row.get("target_seq").unwrap().clone()),
-            ("receipt", row.get("receipt").unwrap().clone()),
-            ("notices", row.get("notices").unwrap().clone()),
-        ])
-    };
-    assert_eq!(normalize(&rust_payload), normalize(&node_payload));
-    for subtree in ["records", "objects"] {
-        assert_eq!(
-            super::support::tree_bytes(&rust_cwd.join(".checkpoints").join(subtree)),
-            super::support::tree_bytes(&node_cwd.join(".checkpoints").join(subtree)),
-            "{subtree}"
-        );
-    }
-    let head_facts = |cwd: &std::path::Path| {
-        super::support::tree_bytes(&cwd.join(".checkpoints/heads"))
-            .into_iter()
-            .map(|(name, bytes)| {
-                let value = checkpoint_format::parse_json_bytes(&bytes).unwrap();
-                let head = value.as_object().unwrap();
-                (
-                    name,
-                    JsonObject::from([
-                        ("name", head.get("name").unwrap().clone()),
-                        ("checkpoint_id", head.get("checkpoint_id").unwrap().clone()),
-                        ("promoted", head.get("promoted").unwrap().clone()),
-                        ("forked_from", head.get("forked_from").unwrap().clone()),
-                    ]),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    assert_eq!(head_facts(&rust_cwd), head_facts(&node_cwd));
-    let current_name = |cwd: &std::path::Path| {
-        let bytes = std::fs::read(cwd.join(".checkpoints/current-head.json")).unwrap();
-        checkpoint_format::parse_json_bytes(&bytes)
-            .unwrap()
-            .as_object()
-            .and_then(|value| value.get("name"))
-            .cloned()
-    };
-    assert_eq!(current_name(&rust_cwd), current_name(&node_cwd));
-    let journal_fact = |cwd: &std::path::Path| {
-        let text = std::fs::read_to_string(cwd.join(".checkpoints/journal.jsonl")).unwrap();
-        let value = checkpoint_format::parse_json(text.lines().last().unwrap()).unwrap();
-        let row = value.as_object().unwrap();
-        JsonObject::from([
-            ("kind", row.get("kind").unwrap().clone()),
-            ("target_seq", row.get("target_seq").unwrap().clone()),
-            ("command", row.get("command").unwrap().clone()),
-            ("summary", row.get("summary").unwrap().clone()),
-            ("receipt", row.get("receipt").unwrap().clone()),
-        ])
-    };
-    assert_eq!(journal_fact(&rust_cwd), journal_fact(&node_cwd));
 }

@@ -36,7 +36,7 @@ record here.
 
 | Crate | Why it reduces risk | Governing test |
 |---|---|---|
-| `sha2` 0.10 (no default features) | Portable content-hash fallback and ENV crypto; also the independent cross-check for the accelerated backend. Hand-rolled SHA-256 would be a larger risk. | `checkpoint-format/src/canonical.rs :: sha256_hex_matches_known_vector`; `checkpoint-format/src/sha256.rs` compatibility and portable-vector tests; `checkpoint-format/tests/oracle.rs` (when available) |
+| `sha2` 0.10 (no default features) | Portable content-hash fallback and ENV crypto; also the independent cross-check for the accelerated backend. Hand-rolled SHA-256 would be a larger risk. | `checkpoint-format/src/canonical.rs :: sha256_hex_matches_known_vector`; `checkpoint-format/src/sha256.rs` compatibility and portable-vector tests |
 | `ring` 0.17.14 (no default features; x86-64 Linux/Windows only) | Native SHA-256 acceleration without maintaining custom assembly. The larger native dependency surface is recorded below. | `checkpoint-format/src/sha256.rs` streaming/one-shot and clone tests; `checkpoint-store/tests/idempotency_above_cap.rs`; real save/diff and store read-back tests |
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
 | `rustix` 1.1 (Unix only, feature `fs`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
@@ -278,7 +278,7 @@ edge; no build, test, profile, or resolved-graph scan was run for this review.
   corruption handling, not an independent Checkpoints Adler-32 test. Round trips
   use the same codec for fixture encoding; Git-generated differential fixtures
   provide the independent decoder comparison. Removal seam: the reader's
-  packed decoder in `src/odb.rs`, private loose decoder in `src/odb/loose.rs`,
+  packed decoder in `src/odb/packed.rs`, private loose decoder in `src/odb/loose.rs`,
   and manifest edge remove both `miniz_oxide` and `adler2`. The per-stream output
   cap does not establish a whole-reader memory bound; see the reader README.
 

@@ -747,7 +747,7 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
 /// the very same directory (not one of the same name created since).
 pub fn bind_root(
     run: &RestoreRun,
-    authority: &checkpoint_restore::LiveTreeAuthority,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
 ) -> Result<(), CheckpointError> {
     let Some(prior) = &run.supersede else {
         return Ok(());

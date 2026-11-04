@@ -22,8 +22,10 @@ use checkpoint_history::lanes::{
     read_manifest, read_manifest_if_present, LaneRegistryReader, FILES_LANE, STATE_LANE,
 };
 use checkpoint_history::records::{EntryState, RecordStoreReader};
-use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
-use checkpoint_restore::execute::{
+use checkpoint_reconcile::announce::{
+    assess_delete_set, Announcement, Assessment, DeleteThresholds,
+};
+use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_with, ExecuteArgs, ExecuteOutcome, RestoreContext,
 };
 use checkpoint_store::Publisher;

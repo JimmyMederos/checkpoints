@@ -1,4 +1,4 @@
-use super::support::{clone_world, run, run_node, tree_bytes, world, KEY_B64};
+use super::support::{run, tree_bytes, world, KEY_B64};
 
 #[test]
 fn restore_dry_run_is_descriptor_only_and_byte_zero() {
@@ -63,33 +63,4 @@ fn restore_wrong_key_refuses_without_store_motion() {
         .starts_with("REFUSED [env/unopenable-entries]"));
     assert!(!outcome.stderr.contains("secret-value"));
     assert_eq!(tree_bytes(&world.store), before);
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn restore_compiled_rust_and_frozen_node_match_complete_json_and_text() {
-    let rust_world = world("twin-rust");
-    let node_world = clone_world(&rust_world, "twin-node");
-    let rust_json = run(&rust_world, &["restore", "--json"], Some(KEY_B64));
-    let node_json = run_node(&node_world, &["restore", "--json"], Some(KEY_B64));
-    assert_eq!(
-        rust_json.code, node_json.code,
-        "Rust={} Node={}",
-        rust_json.stderr, node_json.stderr
-    );
-    let rust_payload = checkpoint_format::parse_json(&rust_json.stdout).unwrap();
-    let node_payload = checkpoint_format::parse_json(&node_json.stdout).unwrap();
-    assert_eq!(
-        rust_payload, node_payload,
-        "Rust={}\nNode={}",
-        rust_json.stdout, node_json.stdout
-    );
-    assert_eq!(rust_json.stdout, node_json.stdout);
-
-    let rust_text = run(&rust_world, &["restore"], Some(KEY_B64));
-    let node_text = run_node(&node_world, &["restore"], Some(KEY_B64));
-    assert_eq!(rust_text.code, node_text.code);
-    assert_eq!(rust_text.stdout, node_text.stdout);
-    assert_eq!(rust_text.stderr, node_text.stderr);
-    assert_eq!(tree_bytes(&rust_world.store), tree_bytes(&node_world.store));
 }

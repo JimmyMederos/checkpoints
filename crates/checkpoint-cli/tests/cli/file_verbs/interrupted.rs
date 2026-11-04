@@ -32,7 +32,7 @@ const LOAD_YES: [&str; 6] = [
 /// leaves.
 fn interrupted_project(tag: &str) -> TempDir {
     let temp = TempDir::new(tag);
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed since the save\n").unwrap();
     let crashed = run_crash(&temp.0, "restore:rescued-nothing-deleted", &LOAD_YES);
     assert_ne!(crashed.code, 0, "{}", crashed.stderr);
@@ -159,7 +159,7 @@ fn the_restore_refusal_tells_the_truth_and_its_steps_work() {
 #[test]
 fn an_unreadable_restore_record_blocks_restore_and_save_alike() {
     let temp = TempDir::new("interrupted-unreadable");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed since the save\n").unwrap();
     std::fs::create_dir_all(temp.0.join(".checkpoints/restore")).unwrap();
     let record = temp.0.join(".checkpoints/restore/restore-intent.json");
@@ -213,7 +213,7 @@ fn interrupted_scratch(tag: &str) -> TempDir {
 /// A restore into `rel` (under the temp dir), killed part way.
 fn interrupted_into(tag: &str, rel: &str) -> TempDir {
     let temp = TempDir::new(tag);
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::create_dir_all(temp.0.join(rel)).unwrap();
     std::fs::write(
         temp.0.join(rel).join("stray.txt"),
@@ -337,7 +337,7 @@ fn the_override_refusals_name_the_flags() {
     );
 
     let fresh = TempDir::new("unusual-flag");
-    initialize(&fresh.0, false);
+    initialize(&fresh.0);
     std::fs::create_dir_all(fresh.0.join("scratch")).unwrap();
     std::fs::write(fresh.0.join("scratch/stray.txt"), b"x\n").unwrap();
     let out = run(

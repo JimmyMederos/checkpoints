@@ -1,9 +1,6 @@
-use std::path::Path;
-
 use checkpoint_format::JsonValue;
 
-use super::super::support::copy_dir;
-use super::support::{durable_head_fact, run, run_crash, run_js, TempDir, World};
+use super::support::{run, run_crash, World};
 
 fn prepare_overwrite_world(tag: &str) -> (World, String, String) {
     let world = World::new(tag);
@@ -217,20 +214,6 @@ fn overwrite_usage_missing_and_unknown_dry_run_are_exact() {
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn missing_store_precedes_delete_and_overwrite_usage_like_javascript() {
-    let temp = TempDir::new("head-verb-open-order");
-    for command in ["delete", "overwrite"] {
-        let rust = run(&temp.0, &[command]);
-        let js = run_js(&temp.0, &[command]);
-        assert_eq!(rust.code, 1);
-        assert_eq!(js.code, 1);
-        assert!(rust.stderr.starts_with("REFUSED [cli/no-project]"));
-        assert!(js.stderr.starts_with("REFUSED [cli/no-project]"));
-    }
-}
-
-#[test]
 fn head_verbs_load_the_shared_key_before_any_mutation() {
     for (tag, args) in [
         (
@@ -323,143 +306,4 @@ fn overwrite_both_crash_seams_are_reached_through_the_compiled_cli() {
             .lines()
             .any(|line| line.contains("\"command\":\"overwrite\"")));
     }
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn overwrite_real_binary_matches_frozen_javascript_journey() {
-    let source = TempDir::new("overwrite-differential-source");
-    let cwd = source.0.join("box");
-    let root = cwd.join("work");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("one.txt"), b"one\n").unwrap();
-    assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
-    assert_eq!(
-        run_js(
-            &cwd,
-            &[
-                "save",
-                "--files",
-                "--root",
-                "./work",
-                "--store",
-                ".checkpoints"
-            ]
-        )
-        .code,
-        0
-    );
-    let heads = run_js(&cwd, &["heads", "--json"]);
-    let first = checkpoint_format::parse_json(heads.stdout.trim())
-        .unwrap()
-        .as_object()
-        .and_then(|value| value.get("heads"))
-        .and_then(JsonValue::as_array)
-        .and_then(|heads| heads.first())
-        .and_then(JsonValue::as_object)
-        .and_then(|head| head.get("checkpoint_id"))
-        .and_then(JsonValue::as_str)
-        .unwrap()
-        .to_string();
-    std::fs::write(root.join("one.txt"), b"two\n").unwrap();
-    assert_eq!(
-        run_js(
-            &cwd,
-            &[
-                "save",
-                "--files",
-                "--root",
-                "./work",
-                "--store",
-                ".checkpoints"
-            ]
-        )
-        .code,
-        0
-    );
-    assert_eq!(
-        run_js(&cwd, &["fork", &first[..8], "side", "--yes"]).code,
-        0
-    );
-
-    let twins = TempDir::new("overwrite-differential-twins");
-    let rust = twins.0.join("rust");
-    let js = twins.0.join("js");
-    copy_dir(&cwd, &rust);
-    copy_dir(&cwd, &js);
-    let rust_out = run(&rust, &["overwrite", "main", "side", "--yes"]);
-    let js_out = run_js(&js, &["overwrite", "main", "side", "--yes"]);
-    assert_eq!(rust_out.code, js_out.code, "{}", js_out.stderr);
-    assert_eq!(rust_out.stdout, js_out.stdout);
-    assert_eq!(rust_out.stderr, js_out.stderr);
-
-    let head_fact = |root: &Path, name: &str| {
-        let encoded = name.replace('/', "%2F");
-        let value = checkpoint_format::parse_json(
-            &std::fs::read_to_string(
-                root.join(".checkpoints/heads")
-                    .join(format!("{encoded}.json")),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        durable_head_fact(Some(&value))
-    };
-    assert_eq!(head_fact(&rust, "main"), head_fact(&js, "main"));
-    // A DELIBERATE divergence: the JS engine named the safety head for the
-    // incoming head (`pre-side-*`); this one names it for the head it
-    // preserves (`pre-main-*`, see the_safety_head_is_named_for_the_head_it_preserves).
-    // Same stamp, same fact, different name.
-    let rescue_named = |root: &Path, prefix: &str| {
-        std::fs::read_dir(root.join(".checkpoints/heads"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .find(|name| name.starts_with(prefix) && name.ends_with(".json"))
-            .unwrap()
-            .trim_end_matches(".json")
-            .to_string()
-    };
-    let rust_rescue = rescue_named(&rust, "pre-main-");
-    let js_rescue = rescue_named(&js, "pre-side-");
-    assert_eq!(
-        rust_rescue.trim_start_matches("pre-main-"),
-        js_rescue.trim_start_matches("pre-side-")
-    );
-    assert_eq!(head_fact(&rust, &rust_rescue), head_fact(&js, &js_rescue));
-
-    let row_fact = |root: &Path| {
-        let journal = std::fs::read_to_string(root.join(".checkpoints/journal.jsonl")).unwrap();
-        let row = journal
-            .lines()
-            .filter_map(|line| checkpoint_format::parse_json(line).ok())
-            .find(|row| {
-                row.as_object()
-                    .and_then(|value| value.get("command"))
-                    .and_then(JsonValue::as_str)
-                    == Some("overwrite")
-            })
-            .unwrap();
-        let row = row.as_object().unwrap();
-        JsonValue::Object(checkpoint_format::JsonObject::from([
-            ("summary", row.get("summary").cloned().unwrap()),
-            (
-                "inverse_current",
-                row.get("inverse")
-                    .and_then(JsonValue::as_object)
-                    .and_then(|state| state.get("current"))
-                    .cloned()
-                    .unwrap(),
-            ),
-            (
-                "forward_current",
-                row.get("forward")
-                    .and_then(JsonValue::as_object)
-                    .and_then(|state| state.get("current"))
-                    .cloned()
-                    .unwrap(),
-            ),
-        ]))
-    };
-    assert_eq!(row_fact(&rust), row_fact(&js));
 }

@@ -1,9 +1,7 @@
 use checkpoint_format::JsonValue;
 use checkpoint_store::{HeadStore, MoveOptions, Publisher};
 
-use super::support::{
-    copy_tree, direct_save, direct_store, run, run_js, simple_payload, TempDir, World, FIXED_MS,
-};
+use super::support::{direct_save, direct_store, run, simple_payload, TempDir, World, FIXED_MS};
 
 #[test]
 fn undo_and_escalation_apply_exactly_one_command() {
@@ -449,113 +447,4 @@ fn undo_text_and_journal_row_are_exactly_projected() {
     );
     assert!(row.get("inverse").is_none());
     assert!(row.get("forward").is_none());
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
-    let rust = TempDir::new("undo-diff-rust");
-    let node = TempDir::new("undo-diff-node");
-    let rust_cwd = rust.0.join("box");
-    std::fs::create_dir_all(rust_cwd.join("work")).unwrap();
-    std::fs::write(rust_cwd.join("work/one.txt"), b"one\n").unwrap();
-    assert_eq!(
-        run_js(&rust_cwd, &["init", "--project", "travel-diff"]).code,
-        0
-    );
-    assert_eq!(
-        run_js(
-            &rust_cwd,
-            &[
-                "save",
-                "--files",
-                "--root",
-                "./work",
-                "--store",
-                ".checkpoints"
-            ]
-        )
-        .code,
-        0
-    );
-    assert_eq!(
-        run_js(&rust_cwd, &["fork", "main", "side", "--yes"]).code,
-        0
-    );
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-        .expect("local hostname");
-    std::fs::write(
-        rust_cwd.join(".checkpoints/lock.json"),
-        format!(
-            "{{\"command\":\"dead-holder\",\"host\":\"{}\",\"pid\":99999999,\"started_at\":\"2026-08-27T00:00:00.000Z\"}}",
-            host.trim()
-        ),
-    )
-    .unwrap();
-    let node_cwd = node.0.join("box");
-    copy_tree(&rust_cwd, &node_cwd);
-
-    let rust_out = run(&rust_cwd, &["undo", "--json"]);
-    let node_out = run_js(&node_cwd, &["undo", "--json"]);
-    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
-    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
-    let rust_payload = checkpoint_format::parse_json(rust_out.stdout.trim()).unwrap();
-    let node_payload = checkpoint_format::parse_json(node_out.stdout.trim()).unwrap();
-    let normalize = |value: &JsonValue| {
-        let object = value.as_object().unwrap();
-        checkpoint_format::JsonObject::from([
-            (
-                "reversed_summary",
-                JsonValue::from(
-                    object
-                        .get("reversed")
-                        .and_then(JsonValue::as_str)
-                        .and_then(|value| value.rsplit_once(" (").map(|pair| pair.0))
-                        .unwrap(),
-                ),
-            ),
-            ("target_seq", object.get("target_seq").unwrap().clone()),
-            ("command", object.get("command").unwrap().clone()),
-            ("receipt", object.get("receipt").unwrap().clone()),
-            ("notices", object.get("notices").unwrap().clone()),
-        ])
-    };
-    assert_eq!(normalize(&rust_payload), normalize(&node_payload));
-
-    let durable_fact = |cwd: &std::path::Path| {
-        let current = std::fs::read(cwd.join(".checkpoints/current-head.json")).unwrap();
-        let journal = std::fs::read_to_string(cwd.join(".checkpoints/journal.jsonl")).unwrap();
-        let last = checkpoint_format::parse_json(journal.lines().last().unwrap()).unwrap();
-        let row = last.as_object().unwrap();
-        (
-            current,
-            checkpoint_format::JsonObject::from([
-                ("kind", row.get("kind").unwrap().clone()),
-                ("target_seq", row.get("target_seq").unwrap().clone()),
-                ("command", row.get("command").unwrap().clone()),
-                ("summary", row.get("summary").unwrap().clone()),
-                ("receipt", row.get("receipt").unwrap().clone()),
-            ]),
-        )
-    };
-    assert_eq!(durable_fact(&rust_cwd), durable_fact(&node_cwd));
-    assert_eq!(
-        super::support::tree_bytes(&rust_cwd.join(".checkpoints/heads")),
-        super::support::tree_bytes(&node_cwd.join(".checkpoints/heads"))
-    );
-    assert!(!rust_cwd.join(".checkpoints/heads/side.json").exists());
-    assert!(!node_cwd.join(".checkpoints/heads/side.json").exists());
-
-    let rust_records = (
-        super::support::tree_bytes(&rust_cwd.join(".checkpoints/records")),
-        super::support::tree_bytes(&rust_cwd.join(".checkpoints/objects")),
-    );
-    let node_world_bytes = {
-        let records = super::support::tree_bytes(&node_cwd.join(".checkpoints/records"));
-        let objects = super::support::tree_bytes(&node_cwd.join(".checkpoints/objects"));
-        (records, objects)
-    };
-    assert_eq!(rust_records.0, node_world_bytes.0);
-    assert_eq!(rust_records.1, node_world_bytes.1);
 }

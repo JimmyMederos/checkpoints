@@ -15,8 +15,6 @@ use checkpoint_format::JsonValue;
 
 use std::path::{Component, Path, PathBuf};
 
-use checkpoint_fs::backend::HandleIdentity;
-
 /// Protected directory segments: ANY path segment matching one of
 /// these names is a boundary, wherever it sits under the root.
 pub const PROTECTED_DIR_NAMES: &[&str] = &checkpoint_format::layout::VCS_METADATA_NAMES;
@@ -276,12 +274,6 @@ pub fn resolve_for_unlink(
         }
         Err(e) => cannot_tell(e),
     }
-}
-
-/// Identity witness helper for callers that need to prove their store root
-/// matches the handle they opened it through.
-pub fn witnessed_identity(rooted: &checkpoint_fs::PlatformRootedDir) -> HandleIdentity {
-    rooted.identity()
 }
 
 #[cfg(test)]
