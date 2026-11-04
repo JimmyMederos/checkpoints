@@ -37,9 +37,9 @@ const SANCTIONED_SITES: &[(&str, &str)] = &[
     // execute/* phase internals are pub(crate): no entry needed. confirm_plan
     // is public but observation-only (derives announcement/assessment).
     ("execute/mod.rs", "confirm_plan"),
-    // describe/intent.rs — control-dir bookkeeping (handle over the CONTROL dir,
+    // describe/intent/mod.rs — control-dir bookkeeping (handle over the CONTROL dir,
     // one pinned file; capability note in source).
-    ("describe/intent.rs", "record_intent"),
+    ("describe/intent/mod.rs", "record_intent"),
 ];
 
 #[test]
@@ -54,7 +54,8 @@ fn no_public_function_reaches_a_mutation_primitive_unsanctioned() {
         "describe.rs",
         "describe/observation.rs",
         "describe/husks.rs",
-        "describe/intent.rs",
+        "describe/intent/mod.rs",
+        "describe/intent/advice.rs",
         "describe/measurement.rs",
         "announce.rs",
     ] {
