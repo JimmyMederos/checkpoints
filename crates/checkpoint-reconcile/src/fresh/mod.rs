@@ -84,6 +84,7 @@ use crate::engine::{default_write_threads, BlobSource, DEFAULT_MAX_BLOB_BYTES};
 use crate::manifest::{TreeManifest, TreeObservation};
 use crate::plan::{plan_reconcile, Boundary, Effect, ReconcilePlan};
 use crate::policy::ReconcilePolicy;
+use crate::MODE_OBSERVABLE;
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::NameSemantics;
 

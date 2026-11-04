@@ -1,9 +1,9 @@
 //! Bounded writes into an exclusively created fresh tree.
 
-use super::{fresh_plan, FreshOptions, FreshReport, VerifiedBlobs};
+use super::{FreshOptions, FreshReport, VerifiedBlobs};
 use crate::engine::seams_armed;
 use crate::plan::{Conflict, Effect, ReconcilePlan};
-use crate::MODE_OBSERVABLE;
+use checkpoint_format::seam::crash_point;
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{FreshDir, FreshTree};
@@ -16,7 +16,7 @@ use std::sync::{Condvar, Mutex};
 /// a reopen from the tree's root and an identity check.
 const UNIT: usize = 64;
 
-/// Write every creation of `plan` (from [`fresh_plan`]) into `tree`.
+/// Write every creation of `plan` (from [`super::fresh_plan`]) into `tree`.
 ///
 /// Directories first, in path order (a parent before its children), then
 /// files and links on up to `options.threads` workers. Stops at the first

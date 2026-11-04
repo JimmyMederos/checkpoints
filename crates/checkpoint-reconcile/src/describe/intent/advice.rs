@@ -1,6 +1,6 @@
 //! Recovery instructions for blocked restore intents.
 
-use super::{Lineage, RestoreIntent, RestorePhase, RestoreTarget};
+use super::{RestoreIntent, RestorePhase, RestoreTarget, RESTORE_INTENT_FILE};
 
 // ---------------------------------------------------------------------------
 // What a person is told when an interrupted restore blocks the store.
@@ -11,7 +11,7 @@ use super::{Lineage, RestoreIntent, RestorePhase, RestoreTarget};
 /// is saved, and how to resolve it. One place, so the restore verbs, `ckpt
 /// save` and the other guarded verbs say the same true thing.
 ///
-/// A record that carries its [`Lineage`] is resolved by the verb that wrote it:
+/// A record that carries its [`super::Lineage`] is resolved by the verb that wrote it:
 /// `ckpt <verb> --continue` or `ckpt <verb> --abort`. A record without one
 /// (written by the original JavaScript engine, or a caller that did not say
 /// what the restore was for) cannot be continued or aborted, because nothing
@@ -278,7 +278,10 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
 
 #[cfg(test)]
 mod by_hand_advice_tests {
-    use super::*;
+    use super::{interrupted_restore_advice, release_record_by_hand};
+    use crate::describe::{
+        AnnouncedTotals, Lineage, RestoreIntent, RestorePhase, RestoreTarget, VERB_LOAD,
+    };
 
     fn intent(rescue_ref: &str, rescue_head: Option<&str>) -> RestoreIntent {
         RestoreIntent {
