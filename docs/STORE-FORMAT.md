@@ -325,7 +325,7 @@ retired ones.
   length, with authentic content. This engine reads and restores such entries
   (**format-locked**) and never mints them: it records the length it actually
   hashed (**correction**). Tests for the mint side:
-  `capture/tests/capture_lane.rs :: stability_protocol_retries_a_single_race_then_succeeds`,
+  `capture/tests/capture_lane/stability.rs :: stability_protocol_retries_a_single_race_then_succeeds`,
   `stability_protocol_refuses_after_bounded_retries`,
   `shrink_mid_hash_is_detected_and_retried`,
   `inode_swap_mid_hash_publishes_one_complete_inode_image`,

@@ -54,7 +54,7 @@ broker, whose design and prototype are archived at tag
   must see the whole tree or refuse: a partial capture is a manifest claiming
   authority over a tree it never saw, and a later restore deletes against it.
   Special files are named in `skipped`, never silently dropped. Tests:
-  `capture/tests/capture_lane.rs :: special_files_are_named_in_skipped_and_notices`,
+  `capture/tests/capture_lane/walk_rules.rs :: special_files_are_named_in_skipped_and_notices`,
   `escaping_symlink_is_recorded_not_followed`, `unreadable_directory_refuses_the_capture`,
   `unreadable_file_refuses_typed`; `capture/tests/observe_walk.rs ::
   links_are_recorded_as_links_and_never_followed`;
@@ -73,7 +73,7 @@ broker, whose design and prototype are archived at tag
   `fs/tests/torture.rs :: toctou_intermediate_swap_never_escapes`,
   `toctou_final_component_swap_never_escapes`, `publication_race_never_writes_through_link_or_tears`;
   `fs/tests/fast_walk.rs :: ancestor_swapped_for_symlink_mid_walk_never_escapes`;
-  `capture/tests/capture_lane.rs :: stability_protocol_refuses_after_bounded_retries`;
+  `capture/tests/capture_lane/stability.rs :: stability_protocol_refuses_after_bounded_retries`;
   `store/src/verbs/load/tests.rs :: stale_expect_tip_refuses_tip_moved_without_touching_anything`.
 - A4. **Crashes at persistence boundaries.** A kill at any point of
   stage, fsync, rename, fsync-directory leaves an orphan in `tmp/`, never a half
@@ -90,7 +90,7 @@ broker, whose design and prototype are archived at tag
   links and never traverses them. Restore refuses link and boundary escapes
   (`restore/link-escape`, `restore/write-link-escape`, `restore/boundary-escape`).
   Windows reparse points and junctions are in scope. Tests:
-  `capture/tests/capture_lane.rs :: escaping_symlink_is_recorded_not_followed`;
+  `capture/tests/capture_lane/walk_rules.rs :: escaping_symlink_is_recorded_not_followed`;
   `reconcile/tests/materialize_hostile.rs :: link_through_a_symlinked_parent_is_contained_and_typed`;
   `reconcile/src/moved_restore_tests/resolve.rs :: parent_link_swap_escapes_and_refuses`;
   `reconcile/src/moved_restore_tests/write.rs :: create_through_link_to_absent_target_escapes_at_ancestor`;
@@ -111,7 +111,7 @@ broker, whose design and prototype are archived at tag
   `reconcile/src/execute/write_pass.rs :: case_variants_count_as_one_name`;
   `verbs/tests/g4_conf/case_collision.rs :: case_collision_planner_refuses_and_names_the_folded_group`;
   `restore/tests/g4_conf_windows.rs :: case_insensitive_collision_on_real_fs` (Windows);
-  `capture/tests/capture_lane.rs :: root_identity_is_prefixed_canonical_and_never_equal_to_a_legacy_one`,
+  `capture/tests/capture_lane/contract.rs :: root_identity_is_prefixed_canonical_and_never_equal_to_a_legacy_one`,
   `case_variant_sibling_directories_have_different_root_identities`;
   `fs/tests/torture.rs :: case_and_unicode_colliding_names_are_exactly_addressed`.
   The `prove` fold is **[no test]** that distinguishes it from restore's.
@@ -157,7 +157,7 @@ broker, whose design and prototype are archived at tag
   `format/src/parse/tests.rs :: depth_bound_refuses_instead_of_overflowing`;
   `history/src/records.rs :: a_repeated_node_on_one_path_is_a_cycle`;
   `salvage/tests/hostile.rs :: deep_chains_diamonds_and_dangling_parents_terminate`;
-  `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`;
+  `capture/tests/capture_lane/walk_rules.rs :: walk_budgets_refuse_depth_and_entries`;
   `capture/tests/ignore_alloc.rs`, `capture/src/ignore/tests.rs ::
   hostile_star_pattern_cannot_hang_the_matcher`.
 - A10. **Replacement between inspection and use inside the store.** A dedup hit
@@ -222,7 +222,7 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   delete authority. Tests: `fs/src/path.rs :: refuses_traversal_and_absolute_shapes`;
   `fs/tests/torture.rs :: hostile_path_shapes_are_refused_before_any_syscall`;
   `format/src/heads.rs :: name_rule_refuses_with_exact_code_and_detail`;
-  `capture/tests/capture_lane.rs :: scope_normalization_refusals_match_js`;
+  `capture/tests/capture_lane/contract.rs :: scope_normalization_refusals_match_js`;
   `reconcile/tests/plan_units.rs :: a_scope_disarms_deletes_and_names_only_in_selection_strays`;
   `verbs/tests/take_verb.rs :: selector_outside_the_root_refuses`,
   `an_absolute_selector_is_outside_the_root_not_rerooted`.
@@ -233,7 +233,7 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   or `.svn`, are captured like any directory, but `ws reclaim` treats their
   presence as history it cannot account for and refuses; see `cli/tests/ws_reclaim_safety.rs ::
   another_vcs_directory_at_the_root_is_cannot_tell_not_ignored`.) An ignore-file
-  negation cannot pull a protected path back in. Tests: `capture/tests/capture_lane.rs ::
+  negation cannot pull a protected path back in. Tests: `capture/tests/capture_lane/walk_rules.rs ::
   boundary_precedes_ignore`; `capture/tests/observe_walk.rs ::
   other_vcs_metadata_is_protected_at_any_depth_like_git`,
   `the_workspace_marker_is_protected_at_the_root_only`;
@@ -615,7 +615,7 @@ Rules:
   never silent truncation (`fs/budget-exceeded` carries `{path, role, size,
   limit}` and names the override). Tests: `fs/src/budget/tests.rs :: override_hint_names_the_env_var_and_role`;
   `recover/tests/hostile/budgets.rs :: record_budget_below_and_at_pass_above_refuses_naming_the_override`;
-  `capture/tests/capture_lane.rs :: injected_cap_refuses_by_name_and_admits_boundary_size`.
+  `capture/tests/capture_lane/contract.rs :: injected_cap_refuses_by_name_and_admits_boundary_size`.
 - B2. A budget breach during a **read** of a historical store is cannot-tell
   class: the store is not damaged for exceeding a budget the writer never had;
   the operation refuses and says why. Damage is a statement about bytes; a
@@ -641,7 +641,7 @@ Rules:
   role ceiling; no default whole-object `Vec<u8>` returns. Tests as R4.
 - B6. Traversal is budgeted too: capture refuses a tree beyond its depth and
   entry budgets; history walks and graph reads have their own bounds. Tests:
-  `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`,
+  `capture/tests/capture_lane/walk_rules.rs :: walk_budgets_refuse_depth_and_entries`,
   `capture/tests/observe_walk.rs :: a_budget_breach_still_refuses_because_totals_would_be_short`,
   `the_default_walk_budget_admits_monorepo_sized_trees`;
   `recover/tests/hostile/operation_budgets.rs` (all four);
