@@ -778,6 +778,25 @@ pub fn plan(
             }
         };
 
+    // A recycle that has not readied the workspace it made: finish it first
+    // (its `--continue` reads this record).
+    if let (crate::registry::STATE_RECYCLED, Some(recycle)) =
+        (record.state.as_str(), &record.recycle)
+    {
+        if registry.list()?.records.iter().any(|r| {
+            r.workspace_id == recycle.into_id && r.state == crate::registry::STATE_CREATING
+        }) {
+            return Err(fail(
+                "ws/recycle-unfinished",
+                format!(
+                    "the recycle of {} into `{}` has not finished; `ckpt ws new {} --continue` \
+                     finishes it, then this restore can run",
+                    record.name, recycle.into_name, recycle.into_name
+                ),
+                &record,
+            ));
+        }
+    }
     let store = registry.store().to_path_buf();
     let mut blockers: Vec<Blocker> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -1885,7 +1904,9 @@ impl Run<'_> {
 fn history_state(record: &Record) -> &'static str {
     match (&record.recycle, &record.reclaim) {
         (Some(recycle), Some(info))
-            if recycle.phase == crate::registry::RECYCLE_DONE && recycle.op == info.op =>
+            if (recycle.phase == crate::registry::RECYCLE_DONE
+                || recycle.phase == crate::registry::RECYCLE_ABANDONED)
+                && recycle.op == info.op =>
         {
             crate::registry::STATE_RECYCLED
         }

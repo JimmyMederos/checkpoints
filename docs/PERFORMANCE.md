@@ -25,6 +25,15 @@ the fast path, and reports make, status and ready medians and the ready
 minimum; `BENCH_STRACE=1` adds `strace -f -c` counts of one warm `ws new`
 and one `git worktree add`.
 
+`scripts/bench-ws-recycle.sh <git repo> <old rev> <new rev>` measures the
+time to a BUILT workspace: a fresh `ws new` of `<new rev>` plus a build,
+against `ws new --recycle` of a released tree built at `<old rev>` plus a
+build, with the build output inside the tree (`target/`) and, separately,
+outside it keyed by the tree's path. It prints the load average around each
+step, the recycle's own step times, and checks the recycled tree is clean
+at the new commit. `BENCH_SYNC=0` adds `--no-sync` to both; `BENCH_BUILD`
+replaces the build (`true` measures the checkout alone).
+
 There are no timing thresholds or performance pass/fail gates. Shared runners
 are suitable for correctness smoke tests, but their timing noise must be
 reported when interpreting results.

@@ -218,6 +218,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             }
         }
     }
+    let retry_request = request.clone();
     let plan = create::plan(&registry, request)?;
     if parsed.flag_bool("dry-run") {
         let mut lines = vec![format!(
@@ -251,7 +252,27 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         emit(parsed, &doc, &lines, stdout)?;
         return Ok(0);
     }
-    let report = create::execute(&registry, plan)?;
+    // Two `ws new` started together pick the same lowest free slot; the one
+    // that finds it claimed (nothing of it was written) takes the next.
+    let mut attempt = create::execute(&registry, plan);
+    let mut tries = 0;
+    while let Err(err) = &attempt {
+        let raced = matches!(
+            err.code,
+            "ws/new-path-claimed" | "ws/new-target-appeared" | "ws/new-target-exists"
+        );
+        if !raced
+            || retry_request.path.is_some()
+            || retry_request.resume != Resume::No
+            || tries >= 8
+        {
+            break;
+        }
+        tries += 1;
+        attempt = create::plan(&registry, retry_request.clone())
+            .and_then(|plan| create::execute(&registry, plan));
+    }
+    let report = attempt?;
     let mut lines = Vec::new();
     if report.record.state == "abandoned" {
         lines.push(format!(

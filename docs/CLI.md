@@ -895,6 +895,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   later workspace can take a released folder over, build output and all
   (`--recycle`, below), because build tools tie their output to the
   absolute path. A workspace adopted or made with `--path` keeps its path.
+  Two `ws new` started together that pick the same slot do not both get it:
+  the one that finds it claimed takes the next free one.
   The `.ws` directory is made when missing; nothing else is. The target must not exist (`ws/new-target-exists`), its parent must
   exist and be a directory other users cannot rename entries in
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
@@ -1049,7 +1051,9 @@ path, or a slot folder of `<project>.ws`).
   record `recycled` (its rescue stamped, as a reclaimed one's), the new one
   `ready` (`recycled_from` names the old). Every directory a removal or a
   rename touched is synced before the next phase is recorded, in every mode;
-  `--no-sync` skips only the sync of the staged files' bytes.
+  the staged files themselves are synced in every mode too (a recycle stages
+  few, and the phases recorded after rely on them), so `--no-sync` changes
+  nothing for a recycle.
 - **What stays.** The tree keeps its path, its git worktree registration and
   every file whose content and mode the new commit has unchanged (same inode,
   same mtime: what keeps a build warm); rewritten files get the time they are
@@ -1075,8 +1079,12 @@ path, or a slot folder of `<project>.ws`).
   `RECYCLING` and `RECYCLED`. `ws reclaim`, `ws save`, `ws release`, `ws run`,
   `ws adopt` and another recycle refuse a recycling workspace (`ws/recycling`,
   `ws/not-ready`, `ws/recycle-not-ready`); `ws reclaim` of a recycled one
-  refuses `ws/recycled`. A failure (not a crash) before any removal puts the
-  records back as they were.
+  refuses `ws/recycled`, and `ws restore` of the old one refuses
+  `ws/recycle-unfinished` until the new one is ready. A failure (not a crash)
+  before any removal puts the records back as they were. Changes staged, a
+  commit made on a detached HEAD, or an operation started after the recycle
+  looked stop it right before git is switched (`ws/recycle-staged`,
+  `ws/detached-commits`, `ws/vcs-in-progress`), with the index untouched.
 - **Output.** Text: what was taken, git, how many files were removed,
   written and kept, the carried build output's size, the rescue and the
   command that restores it, the time of each step, notes and tool state.

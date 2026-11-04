@@ -813,6 +813,116 @@ fn a_kept_file_edited_after_the_proof_stops_the_run() {
     );
 }
 
+/// Run a recycle into `agent-2` held at the pause right before the first
+/// removal, do `meanwhile` there, and return what it ended with.
+fn paused_recycle(w: &World, c2: &str, meanwhile: impl FnOnce()) -> Out {
+    let pause = w.base.join("pause");
+    fs::create_dir_all(&pause).unwrap();
+    let (signal, release) = (pause.join("signal"), pause.join("release"));
+    let mut command = w.ckpt_command(&[
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        c2,
+    ]);
+    command
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env(
+            "CHECKPOINT_PAUSE_AT",
+            "ws-recycle:clearing-recorded-before-removal",
+        )
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !signal.exists() {
+        assert!(std::time::Instant::now() < deadline, "never paused");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    meanwhile();
+    fs::write(&release, "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// Changes staged after the recycle looked live only in the index it is
+/// about to replace: the run stops before git is switched, the index kept;
+/// once they are unstaged (or committed), `--continue` finishes.
+#[test]
+fn changes_staged_after_the_look_stop_the_switch() {
+    if !sudo_ok("changes_staged_after_the_look_stop_the_switch") {
+        return;
+    }
+    let (w, c1, c2) = world("late-stage");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let out = paused_recycle(&w, &c2, || {
+        w.git(&ws, &["add", "keep/k07.txt", "-f"]);
+        write(&ws, "keep/k07.txt", "staged edit\n");
+        w.git(&ws, &["add", "keep/k07.txt"]);
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    // The edit itself was written after the proof: kept, run stopped.
+    assert_eq!(out.code_word(), "ws/recycle-changed-after-proof");
+    let staged = w.git(&ws, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged.trim(), "keep/k07.txt", "the index was kept");
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-staged");
+    assert_eq!(
+        w.git(&ws, &["diff", "--cached", "--name-only"]).trim(),
+        "keep/k07.txt"
+    );
+    w.git(&ws, &["restore", "--staged", "keep/k07.txt"]);
+    let doc = ok(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(text(&doc, &["action"]), "recycled");
+    assert_exact(&w, &ws, &c2);
+}
+
+/// A commit that tracks a path `.ckptignore` names cannot be written or
+/// verified by a recycle: named, it refuses; picked, a fresh workspace.
+#[test]
+fn a_commit_tracking_an_ignored_path_is_not_recycled_into() {
+    if !sudo_ok("a_commit_tracking_an_ignored_path_is_not_recycled_into") {
+        return;
+    }
+    let (w, _, _) = world("tracked-ignored");
+    let proj = w.proj();
+    write(&proj, ".ckptignore", "target/\nnode_modules/\ndist/\n");
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "ignore dist"]);
+    let c1 = head(&w, "HEAD");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let before = snapshot(&ws);
+    let records = w.records().len();
+    write(&proj, "dist/bundle.js", "tracked output\n");
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "dist"]);
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-path-conflict");
+    assert_untouched(&w, &ws, &before, records);
+}
+
 /// `--dry-run` writes nothing and says what would happen.
 #[test]
 fn a_dry_run_writes_nothing() {

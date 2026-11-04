@@ -89,8 +89,13 @@ get their warm build output back automatically when a slot is reused.
 
 ## Recycling
 
-`ckpt ws new <name> --recycle [<slot>]` (name to be decided) turns a released
-tree into the new workspace in place.
+Built: `ckpt ws new <name> --recycle` (or `--recycle-from <workspace|slot>`)
+turns a released tree into the new workspace in place, and `ws new` puts new
+workspaces in neutral `slot-NN` folders (`ckpt ws path <name>` finds one);
+see [CLI.md](CLI.md#recycling-a-released-workspace-ws-new---recycle) and
+HAZARDS.md H150-H154. Per-path tool state is reported, not cleared; stale
+build output is not trimmed (its size is reported). `scripts/bench-ws-recycle.sh`
+measures the time to a built workspace against a fresh `ws new`.
 
 Requirements:
 

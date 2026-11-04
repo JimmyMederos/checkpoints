@@ -381,3 +381,34 @@ fn abandon_after_the_clearing_keeps_the_rescue_and_the_tree() {
     assert!(ws.join("target/debug/app").is_file());
     assert_rescued(&w, "abandon-late");
 }
+
+/// A `--continue` from a shell with another umask judges the tree by the
+/// modes the recycle began with (recorded), not by its own.
+#[test]
+fn a_continue_under_another_umask_finishes() {
+    if !sudo_ok("a_continue_under_another_umask_finishes") {
+        return;
+    }
+    let (w, _c1, c2) = setup("umask");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:mid-place", &c2);
+    let mut command = std::process::Command::new("sh");
+    command
+        .current_dir(w.proj())
+        .args(["-c", "umask 0077 && exec \"$0\" \"$@\""])
+        .arg(support::BIN)
+        .args(["ws", "new", "agent-2", "--continue", "--sudo-scan"])
+        .env("HOME", w.base.join("home"))
+        .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
+        .env_remove("CHECKPOINT_CRASH_AT");
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(state_of(&w, "agent-2"), "ready");
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}

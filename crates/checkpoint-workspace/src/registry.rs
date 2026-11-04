@@ -278,6 +278,9 @@ pub struct RecycleInfo {
     pub written: u64,
     pub kept: u64,
     pub note: Option<String>,
+    /// The umask the checkout's modes were judged under (a resumed run in
+    /// another shell uses the same).
+    pub umask: Option<u32>,
 }
 
 impl RecycleInfo {
@@ -329,6 +332,9 @@ impl RecycleInfo {
         o.set("written", count(self.written));
         o.set("kept", count(self.kept));
         o.set("note", opt(&self.note));
+        if let Some(umask) = self.umask {
+            o.set("umask", JsonValue::Int(i64::from(umask)));
+        }
         JsonValue::Object(o)
     }
 
@@ -382,6 +388,11 @@ impl RecycleInfo {
             written: number("written"),
             kept: number("kept"),
             note: maybe("note"),
+            umask: o
+                .get("umask")
+                .and_then(JsonValue::as_int)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n <= 0o777),
         })
     }
 }
