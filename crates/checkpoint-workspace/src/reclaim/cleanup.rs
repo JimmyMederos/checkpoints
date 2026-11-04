@@ -190,10 +190,10 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         .parent()
         .unwrap_or(Path::new(&cleanup.gitdir_expect));
     let common = Path::new(&cleanup.common_dir);
-    let drop_hint = |locked: bool| {
+    let drop_hint = || {
         format!(
             "`{}` drops it and no other",
-            crate::restore::git::drop_command(common, tree, locked)
+            crate::restore::git::remove_command(common, tree, None)
         )
     };
     let said = match std::fs::read_to_string(admin.join("gitdir")) {
@@ -222,13 +222,23 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         );
     }
     if std::fs::symlink_metadata(admin.join("locked")).is_ok() && !is_quarantine_lock(admin) {
+        // Another lock is never removed here, and none is offered for
+        // removal: a lock usually means the tree is on removable media or a
+        // disk not mounted (review round 7, finding 4).
+        let reason = crate::restore::git::lock_reason_of(admin).unwrap_or_default();
+        let whose = if crate::restore::git::is_ckpt_lock(&reason) {
+            "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
+             finish or `--abandon` it first)"
+                .to_string()
+        } else {
+            "by someone else: a lock usually means its tree is on removable media or a disk \
+             not mounted, and git keeps it for that; whether to drop it is yours to decide"
+                .to_string()
+        };
         return finished(
             cleanup,
             "skipped",
-            format!(
-                "the worktree is locked (not by ckpt); once the lock is yours to remove, {}",
-                drop_hint(true)
-            ),
+            format!("the registration is locked (`{reason}`) {whose}; it is left alone"),
         );
     }
     let removal = (|| -> Result<(), checkpoint_format::CheckpointError> {
@@ -246,7 +256,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             format!(
                 "removing the registration failed ({}); {}",
                 err.message,
-                drop_hint(false)
+                drop_hint()
             ),
         ),
     }
@@ -322,9 +332,14 @@ mod tests {
         assert_eq!(locked.state, "skipped");
         let said = locked.detail.unwrap();
         assert!(
-            said.contains("worktree unlock")
-                && said.contains("worktree remove")
-                && !said.contains("prune"),
+            !said.contains("worktree unlock") && !said.contains("prune") && said.contains("yours"),
+            "{said}"
+        );
+        std::fs::write(admin.join("locked"), "ckpt 0123\n").unwrap();
+        let ckpt_lock = run(&pending(&admin, &common, &expect));
+        let said = ckpt_lock.detail.unwrap();
+        assert!(
+            !said.contains("not by ckpt") && said.contains("ckpt ws list"),
             "{said}"
         );
         assert!(admin.exists());

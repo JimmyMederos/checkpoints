@@ -528,27 +528,25 @@ pub(crate) fn attach(
                 return GitOutcome {
                     kind: "files_only",
                     detail: format!(
-                        "{} holds a .git that is not the worktree registration this restore \
-                         made; git was left alone",
+                        "{} holds a .git that is not the worktree registration this run made; \
+                         git was left alone",
                         target.display()
                     ),
                     commands: if dotgit_scratch {
                         // Only that registration: never `git worktree prune`,
                         // which drops every one whose tree is not there right
                         // now (review round 6, finding 4).
-                        let registered = target.with_file_name(&scratch.name).join(&scratch.tree);
-                        let locked = registration_of(&registered.join(".git"), &attach.common_dir)
-                            .is_some_and(|a| a.join("locked").exists());
-                        vec![
+                        std::iter::once(
                             "# drop the registration an interrupted run made in ckpt's scratch \
                              (it holds the branch; the scratch holds nothing but its .git):"
                                 .to_string(),
-                            format!(
-                                "rm -rf -- {}",
-                                q(&target.with_file_name(&scratch.name).to_string_lossy())
-                            ),
-                            drop_command(&attach.common_dir, &registered, locked),
-                        ]
+                        )
+                        .chain(scratch_drop_commands(
+                            &attach.common_dir,
+                            &target.with_file_name(&scratch.name),
+                            &scratch.tree,
+                        ))
+                        .collect()
                     } else {
                         Vec::new()
                     },
@@ -658,10 +656,28 @@ pub(crate) fn attach(
             };
         }
         if let (Some(reason), false) = (&attach.lock, modern) {
-            let _ = run_writing(
+            // Without its lock nothing would prove the registration is this
+            // run's after a stop: none is taken further (review round 7,
+            // finding 5).
+            if let Err(err) = run_writing(
                 &attach.common_dir,
                 &["worktree", "lock", "--reason", reason, &registered],
-            );
+            ) {
+                return GitOutcome {
+                    kind: "partial",
+                    detail: format!(
+                        "locking the worktree registration made in {} failed ({}); it is not \
+                         provably this run's and was taken no further",
+                        target.with_file_name(&scratch.name).display(),
+                        err.reason()
+                    ),
+                    commands: scratch_drop_commands(
+                        &attach.common_dir,
+                        &target.with_file_name(&scratch.name),
+                        &scratch.tree,
+                    ),
+                };
+            }
         }
         crash_point("ws-restore:git-registered-unmoved");
     }
@@ -732,8 +748,9 @@ pub(crate) fn attach(
             );
         }
     }
-    let _ = parent.remove_empty_dir(&scratch.registered_rel());
-    let _ = parent.remove_empty_dir(&scratch.name);
+    // The scratch goes only once `repair` pointed the registration at the
+    // tree: until then its `gitdir` names the scratch, which is how a resume
+    // recognises it (review round 7, finding 1).
     let target_text = target.to_string_lossy().into_owned();
     if let Err(err) = run_writing(&attach.common_dir, &["worktree", "repair", &target_text]) {
         return step_failed(
@@ -742,6 +759,8 @@ pub(crate) fn attach(
             rest(false),
         );
     }
+    let _ = parent.remove_empty_dir(&scratch.registered_rel());
+    let _ = parent.remove_empty_dir(&scratch.name);
     // `repair` goes by paths: with another registration naming this path
     // it can point the tree at THAT one. The tree must be this run's
     // registration, on the planned ref at the planned commit, before its

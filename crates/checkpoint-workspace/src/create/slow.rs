@@ -174,10 +174,25 @@ pub(super) fn slow(
             ));
         }
         if !modern {
-            let _ = run_writing(
+            // Without its lock nothing proves the worktree is this run's
+            // after a stop: the run goes no further (review round 7, finding
+            // 5); `--abandon` lets go of it.
+            if let Err(err) = run_writing(
                 &run.plan.common_dir,
                 &["worktree", "lock", "--reason", &lock, &target_text],
-            );
+            ) {
+                return Err(fail(
+                    "ws/new-git-failed",
+                    format!(
+                        "`git worktree lock` of the worktree just made at {} failed ({}); \
+                         nothing proves it is this run's, so the run goes no further. `ckpt ws \
+                         new {} --abandon` lets go of it and keeps it",
+                        target.display(),
+                        err.reason(),
+                        run.record.name
+                    ),
+                ));
+            }
         }
         crash_point("ws-new:git-added-unmarked");
         let tree = PlatformRootedDir::open(&target)?;

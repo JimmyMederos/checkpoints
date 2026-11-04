@@ -113,7 +113,8 @@ pub(super) fn fast(
         // anybody else made at the target is never marked: review round 6,
         // finding 1); the marker is written again and the run finishes.
         if !run.placed() && std::fs::symlink_metadata(&run.plan.target).is_ok() {
-            if ours_at_target(run).is_some() {
+            let holds = git_holds(run);
+            if holds.registered && matches!(ownership(run, &holds), Owned::Proven) {
                 let tree = PlatformRootedDir::open(&run.plan.target)?;
                 let marker = run
                     .registry
@@ -128,6 +129,12 @@ pub(super) fn fast(
                 return Err(not_this_runs(run));
             }
         }
+    }
+    // Once the attach was recorded nothing is built again: a tree that is no
+    // longer this run's placed one is only let go of (review round 7,
+    // finding 3).
+    if resumed && !run.placed() && run.create().phase != CREATE_INTENT {
+        return Err(not_this_runs(run));
     }
     let placed_before = resumed && run.placed();
     // git was attached and recorded so before the run stopped: what is left
@@ -365,10 +372,14 @@ pub(super) fn fast(
         // attempt may not meet (a timeout, a lock), keeps the record, so
         // --continue can finish.
         let holds = git_holds(run);
+        // git's own commands are said in the text too, not only in --json.
+        let by_hand = if git.commands.is_empty() {
+            String::new()
+        } else {
+            format!(" By hand: `{}`.", git.commands.join("`; `"))
+        };
         if !holds.has_it() && permanent_git_refusal(&git.detail) {
-            let told = release_placed(run, &holds, Some(git_said(&git.detail)));
-            let op = run.create().op.clone();
-            let _ = run.registry.discard_create(&run.record.workspace_id, &op);
+            let told = release(run, &holds, None, Some(git_said(&git.detail)))?;
             return Err(refusal(
                 "ws/new-git-failed",
                 told,
@@ -383,14 +394,14 @@ pub(super) fn fast(
         // registration that took the tree over at `repair`, one without the
         // run's lock) is never finished: `--abandon` is the way out, and
         // says so (review round 6, finding 3).
-        let next = match fast_ownership(run, &holds) {
+        let next = match ownership(run, &holds) {
             Owned::Proven => format!(
                 "fix what git reported, then `ckpt ws new {} --continue`, or `--abandon`",
                 run.record.name
             ),
             Owned::NotOurs(why) => format!(
-                "{why}, so `--continue` cannot finish it: `ckpt ws new {} --abandon` lets go of \
-                 it and keeps the tree, its branch and every commit",
+                "{why}: `--continue` cannot finish it, and `ckpt ws new {} --abandon` lets go \
+                 of it and keeps the tree, its branch and every commit",
                 run.record.name
             ),
         };
@@ -398,7 +409,7 @@ pub(super) fn fast(
             "ws/new-git-failed",
             format!(
                 "the files are in place at {}, but registering them with git did not finish: \
-                 {}.{told} The workspace is recorded as `creating`; {next}",
+                 {}.{told} The workspace is recorded as `creating`; {next}.{by_hand}",
                 run.plan.target.display(),
                 git.detail,
             ),

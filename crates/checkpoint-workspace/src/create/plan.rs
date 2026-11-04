@@ -448,6 +448,27 @@ pub(super) fn plan_target(
                     ));
                     continue;
                 }
+                // A git scratch holds a registration's `.git`, not files: it
+                // goes with that registration (review round 7, finding 5).
+                let registered: Vec<String> = std::fs::read_dir(&path)
+                    .map(|d| {
+                        d.flatten()
+                            .filter(|e| e.path().join(".git").is_file())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(tree) = registered.first().filter(|_| name.ends_with("-git")) {
+                    notes.push(format!(
+                        "{} was left by an interrupted `ws new` whose record is gone; it holds \
+                         the .git of a worktree registration git still has (it may hold a \
+                         branch), nothing else: `{}` drops both",
+                        path.display(),
+                        crate::restore::git::scratch_drop_commands(common_dir, &path, tree)
+                            .join(" && ")
+                    ));
+                    continue;
+                }
                 notes.push(format!(
                     "{} was left by an interrupted `ws new` that recorded nothing (it holds only \
                      files written from the store, never placed); nothing reads it: `rm -rf -- \

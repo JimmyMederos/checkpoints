@@ -467,6 +467,15 @@ impl Run<'_> {
     /// container met after placement is only ever `rmdir`ed (empty), never
     /// emptied.
     fn remove_staging(&self) -> Result<bool, CheckpointError> {
+        // Nothing to remove is nothing to refuse (review round 7, finding 3).
+        let left = self.staging_name().is_some_and(|name| {
+            PlatformRootedDir::open(&self.parent_path())
+                .map(|parent| !matches!(parent.metadata(&name), Ok(None)))
+                .unwrap_or(false)
+        });
+        if !left {
+            return Ok(false);
+        }
         if self.create().phase != CREATE_INTENT {
             return Err(fail(
                 "ws/new-staging-refused",

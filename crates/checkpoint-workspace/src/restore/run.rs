@@ -393,17 +393,13 @@ impl Run<'_> {
         // finding 1); the lock goes once the attach is recorded, whatever git
         // did (the restore finishes with git as it stands).
         let lock = format!("ckpt {}", self.op.marker_nonce);
-        let unlock = |common: &Path| {
-            for reg in git::locked_by(common, &lock) {
-                let _ = git::unlock(common, &reg);
-            }
-        };
+        let mut by_hand: Vec<String> = Vec::new();
         let git = match &git_plan {
             // An earlier run put git back and stopped before the record:
             // nothing is run again (the owner may have staged work since,
             // review F3).
             GitPlan::Attach(attach) if self.op.git.as_deref() == Some("attached") => {
-                unlock(&attach.common_dir);
+                by_hand.extend(git::unlock_all(&attach.common_dir, &lock));
                 GitOutcome {
                     kind: "attached",
                     detail: "registered with the repository again by an earlier run".to_string(),
@@ -417,11 +413,31 @@ impl Run<'_> {
                     name: format!("{STAGING_PREFIX}{}-{}-git", self.id(), self.op.op),
                     tree: target_name.clone(),
                 };
-                let temp = self
-                    .parent_path()?
-                    .join(&scratch.name)
-                    .to_string_lossy()
-                    .into_owned();
+                let scratch_path = self.parent_path()?.join(&scratch.name);
+                // A registration an interrupted attempt left without this
+                // operation's lock (an older ckpt's) is never taken up, nor
+                // finished around: the restore stops, `restoring`, with the
+                // commands that drop it (review round 7, finding 7).
+                if let Some((admin, commands)) = git::unproven_left(
+                    &attach.common_dir,
+                    &self.plan.target,
+                    &scratch_path,
+                    &target_name,
+                    &lock,
+                ) {
+                    return Err(git_unfinished(
+                        &self.plan.record.name,
+                        format!(
+                            "an interrupted attempt left the worktree registration {}, which \
+                             nothing proves this restore made (it does not carry its lock: an \
+                             older ckpt's attempt?); it is not taken up",
+                            admin.display()
+                        ),
+                        commands,
+                        "drop it with these, then",
+                    ));
+                }
+                let temp = scratch_path.to_string_lossy().into_owned();
                 if self.op.git_temp.as_deref() != Some(temp.as_str())
                     || self.op.phase != RESTORE_ATTACHING
                 {
@@ -433,8 +449,22 @@ impl Run<'_> {
                 if outcome.kind == "attached" {
                     self.op.git = Some("attached".to_string());
                     let _ = self.record_op();
+                } else if git::registration_of(&self.plan.target.join(".git"), &attach.common_dir)
+                    .is_some_and(|a| git::dangling(&a, &self.plan.target.join(".git")))
+                {
+                    // The tree's `.git` names a registration whose `gitdir`
+                    // still names the scratch (`repair` failed): finishing
+                    // would leave it prunable, and a prune loses its index
+                    // and HEAD. The restore stops with its lock kept, and
+                    // the next run repairs it (review round 7, finding 1).
+                    return Err(git_unfinished(
+                        &self.plan.record.name,
+                        outcome.detail.clone(),
+                        outcome.commands.clone(),
+                        "fix what git reported, then",
+                    ));
                 }
-                unlock(&attach.common_dir);
+                by_hand.extend(git::unlock_all(&attach.common_dir, &lock));
                 outcome
             }
             other => GitOutcome::from_plan(other),
@@ -505,6 +535,12 @@ impl Run<'_> {
             .cloned()
             .collect();
         let mut notes = self.plan.notes.clone();
+        if !by_hand.is_empty() {
+            notes.push(format!(
+                "ckpt's lock on the registration could not be removed: `{}`",
+                by_hand.join("`; `")
+            ));
+        }
         if !leftovers.is_empty() {
             notes.push(format!(
                 "staging left by an earlier attempt is still there: {}; nothing removes it for \
@@ -658,4 +694,30 @@ fn refuse_mounts(container: &Path) -> Result<(), CheckpointError> {
         ),
         JsonObject::new(),
     ))
+}
+
+/// The refusal of a restore whose git step cannot finish safely: the record
+/// stays `restoring` (the tree is in place and kept), with the commands.
+fn git_unfinished(name: &str, why: String, commands: Vec<String>, then: &str) -> CheckpointError {
+    refusal(
+        "ws/restore-git-unfinished",
+        format!(
+            "the files are in place, but {why}. The workspace stays `restoring`: {then} `ckpt ws \
+             restore {name} --yes` again.{}",
+            if commands.is_empty() {
+                String::new()
+            } else {
+                format!(" By hand: `{}`", commands.join("`; `"))
+            }
+        ),
+        JsonObject::from([(
+            "commands",
+            JsonValue::Array(
+                commands
+                    .iter()
+                    .map(|c| JsonValue::from(c.as_str()))
+                    .collect(),
+            ),
+        )]),
+    )
 }

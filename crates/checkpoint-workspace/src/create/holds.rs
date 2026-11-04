@@ -162,48 +162,12 @@ pub(super) fn remove_own_marker(run: &Run<'_>, tree: &PlatformRootedDir) -> bool
         && !matches!(tree.metadata(MARKER_FILE), Ok(Some(_)))
 }
 
-/// A placed tree git does not hold: ckpt lets go of it and keeps every file
-/// (H148). Its own marker is removed when it is still the one this run wrote
-/// (a marker of this store in an unregistered tree would make every `ckpt`
-/// run inside it act on this store as a workspace of it); anything else in
-/// the tree, the owner's files and a `.git` of their own included, is never
-/// touched. Returns what the owner is told.
 /// What to do with a tree ws new let go of. No checkpoint holds what was
 /// changed or added in it, so removing it is said to be for good.
 pub(super) const UNSAVED_TREE: &str =
     "No checkpoint holds it as it is now (anything changed or added in \
      it is nowhere else), so removing it cannot be undone: copy out what you want, or `ckpt ws \
      adopt` it and `ckpt ws save` it, before you remove it. Or keep it.";
-
-pub(super) fn release_placed(
-    run: &Run<'_>,
-    holds: &GitHolds,
-    git_said_text: Option<&str>,
-) -> String {
-    let marker_removed = PlatformRootedDir::open(&run.plan.target)
-        .map(|tree| remove_own_marker(run, &tree))
-        .unwrap_or(false);
-    format!(
-        "{} holds the files of {}{}{}; nothing in it was removed{} and it is not a registered \
-         workspace. {UNSAVED_TREE}{}",
-        run.plan.target.display(),
-        run.plan.rev,
-        if holds.registered {
-            ""
-        } else {
-            " but is not a git worktree"
-        },
-        git_said_text
-            .map(|t| format!(" (git said: {t})"))
-            .unwrap_or_default(),
-        if marker_removed {
-            " but ckpt's own marker"
-        } else {
-            ""
-        },
-        holds.told(run)
-    )
-}
 
 /// git refusals that another attempt cannot change: the tree is let go of.
 /// Anything else (a timeout, a lock, a full disk) keeps the record for

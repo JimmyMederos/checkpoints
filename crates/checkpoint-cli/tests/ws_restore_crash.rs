@@ -271,3 +271,113 @@ fn a_rerun_after_a_crash_respects_a_target_taken_meanwhile() {
         "the other directory is untouched"
     );
 }
+
+/// The scratch registration a restore killed at
+/// `ws-restore:git-registered-unmoved` left, with its `.git` moved into the
+/// tree and the scratch gone, as a `repair` that never ran leaves it.
+fn repair_not_run(w: &World) -> (PathBuf, PathBuf) {
+    let out = w.sb.ckpt_crash(
+        "ws-restore:git-registered-unmoved",
+        &["ws", "restore", w.name, "--yes"],
+    );
+    assert_ne!(out.code, 0);
+    let scratch = staging_in(&w.sb.ws_dir())
+        .into_iter()
+        .find(|n| n.ends_with("-git"))
+        .expect("the git scratch");
+    let scratch = w.sb.ws_dir().join(scratch);
+    fs::rename(scratch.join("wt1/.git"), w.tree.join(".git")).unwrap();
+    fs::remove_dir(scratch.join("wt1")).unwrap();
+    fs::remove_dir(&scratch).unwrap();
+    let main = w.main.clone().unwrap();
+    let admin = main.join(".git/worktrees/wt1");
+    (main, admin)
+}
+
+/// Review round 7, finding 1 (`ws restore`): from that state the restore
+/// resumes by the operation's lock, runs `repair` and finishes attached: no
+/// registration is left whose `gitdir` names the gone scratch (prunable: a
+/// prune would lose its index and HEAD), and the lock is gone.
+#[test]
+fn a_restore_whose_repair_did_not_run_repairs_and_finishes() {
+    if !git_available() {
+        return;
+    }
+    let w = git_world("rcrash-unrepaired");
+    let (main, admin) = repair_not_run(&w);
+    assert!(fs::read_to_string(admin.join("locked"))
+        .unwrap()
+        .starts_with("ckpt "));
+    let again = w.sb.ckpt(&["ws", "restore", w.name, "--yes", "--json"]);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    let doc = json(&again);
+    assert_eq!(text(&doc, &["git", "kind"]), "attached", "{doc:?}");
+    let list = git(&main, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !list
+            .lines()
+            .any(|l| l.starts_with("prunable") || l.starts_with("locked")),
+        "{list}"
+    );
+    assert_eq!(porcelain(&w.tree), w.status);
+    assert_eq!(record_state(&w.sb, &w.id), "ready");
+}
+
+/// Review round 7, finding 7: the same state left by a ckpt that did not
+/// lock its registration (removed by hand here). Nothing proves the
+/// registration is this restore's, so it is not taken up and the restore
+/// does not finish around it (that would leave a prunable admin): it stays
+/// `restoring` with the commands that drop it; followed, the next run
+/// registers the tree afresh.
+#[test]
+fn a_restore_never_takes_up_a_registration_without_its_lock() {
+    if !git_available() {
+        return;
+    }
+    let w = git_world("rcrash-unlocked");
+    let (main, admin) = repair_not_run(&w);
+    fs::remove_file(admin.join("locked")).unwrap();
+    let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 1, "{said}");
+    assert_eq!(
+        support::refused_code(&out),
+        "ws/restore-git-unfinished",
+        "{said}"
+    );
+    assert_eq!(record_state(&w.sb, &w.id), "restoring");
+    assert_eq!(
+        project_snapshot(&w.tree, &[]),
+        w.expected,
+        "the tree is kept"
+    );
+    let at = said.find("By hand: `").expect("the commands") + "By hand: `".len();
+    let commands: Vec<String> = said[at..]
+        .trim_end()
+        .trim_end_matches('`')
+        .split("`; `")
+        .map(str::to_string)
+        .collect();
+    for command in &commands {
+        let ran = std::process::Command::new("sh")
+            .args(["-c", command.split('`').next().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+    let again = w.sb.ckpt(&["ws", "restore", w.name, "--yes", "--json"]);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(text(&json(&again), &["git", "kind"]), "attached");
+    let list = git(&main, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !list
+            .lines()
+            .any(|l| l.starts_with("prunable") || l.starts_with("locked")),
+        "{list}"
+    );
+    assert_eq!(porcelain(&w.tree), w.status);
+}

@@ -896,9 +896,13 @@ fn review_r6_printed_prune_drops_another_worktrees_staged_work() {
     eprintln!("exit {}: {said}", out.code);
     assert_eq!(out.code_word(), "ws/new-target-registered", "{said}");
     // The command it prints, run as printed.
-    let at_cmd = said.find("`git -C ").expect("a command") + 1;
+    let at_cmd = said.find("`[ ! -e ").expect("a command") + 1;
     let command = said[at_cmd..].split('`').next().unwrap().to_string();
     assert!(command.contains("worktree remove"), "{command}");
+    assert!(
+        command.starts_with(&format!("[ ! -e '{}' ] && ", at.display())),
+        "guarded on the tree being absent: {command}"
+    );
     assert!(!command.contains("worktree prune"), "{command}");
     let ran = std::process::Command::new("sh")
         .args(["-c", &command])

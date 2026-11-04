@@ -244,10 +244,9 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
     // finish a tree this run cannot prove is its own (review round 6,
     // findings 2 and 3).
     let holds = git_holds(&run);
-    let target_exists = std::fs::symlink_metadata(&run.plan.target).is_ok();
     let mut why_not_ours = None;
     if holds.has_it() && create.method == "fast" {
-        match fast_ownership(&run, &holds) {
+        match ownership(&run, &holds) {
             Owned::Proven => {
                 return Err(fail(
                     "ws/new-abandon-placed",
@@ -265,35 +264,10 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
             Owned::NotOurs(why) => why_not_ours = Some(why),
         }
     }
-    // ckpt's own lock goes whatever git's version; the note says so, or
-    // gives the command when it could not (finding 7b).
-    let lock_note = release_lock(&run);
-    // A placed tree is never deleted: it is let go of, every file kept where
-    // it is (its marker removed when it is still this run's).
-    let placed = run.placed();
-    if placed {
-        notes.push(release_placed(&run, &holds, None));
-    } else if target_exists {
-        notes.push(format!(
-            "{} exists and is kept as it is (it holds no marker of this run, so it may be this \
-             workspace's tree with its marker removed, or something else); nothing in it was \
-             touched and it is not a registered workspace. {UNSAVED_TREE}{}",
-            run.plan.target.display(),
-            holds.told(&run)
-        ));
-    } else if holds.branch_left.is_some() || holds.scratch {
-        notes.push(holds.told(&run).trim().to_string());
-    }
-    if let Some(why) = why_not_ours {
-        notes.push(format!(
-            "{why}; it is let go of as it is: no file, branch or commit of it was touched"
-        ));
-    }
-    notes.extend(lock_note);
-    // After placement the container is empty (the rename took its tree):
-    // at most an `rmdir`. Before it, what the container holds was never
-    // public and goes with the record.
-    let removed = if placed || create.phase != CREATE_INTENT {
+    // Staging first, while the record still names it. After placement the
+    // container is empty (the rename took its tree): at most an `rmdir`.
+    // Before it, what the container holds was never public and goes.
+    let removed = if run.placed() || create.phase != CREATE_INTENT {
         if let (Some(name), Ok(parent)) = (
             run.staging_name(),
             PlatformRootedDir::open(&run.parent_path()),
@@ -304,7 +278,11 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
     } else {
         run.remove_staging()?
     };
-    registry.discard_create(&run.record.workspace_id, &create.op)?;
+    // Then the one release every path shares (H155).
+    let told = release(&run, &holds, why_not_ours.as_deref(), None)?;
+    if !told.is_empty() {
+        notes.push(told);
+    }
     if removed {
         notes.push("removed the staging directory the interrupted run left".to_string());
     }

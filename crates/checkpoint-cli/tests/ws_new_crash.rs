@@ -16,6 +16,8 @@ mod support;
 
 #[path = "ws_new_crash/review_r6.rs"]
 mod review_r6;
+#[path = "ws_new_crash/review_r7.rs"]
+mod review_r7;
 
 use std::os::unix::fs::PermissionsExt;
 use support::{snapshot, text, write, World};
