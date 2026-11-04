@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Direct mechanical checks, independent of ckpt and its recovery oracle.
+
+Run with python3 scripts/kill-injection-selftest.py [artifact-directory].
+The optional directory retains evidence; otherwise owned temporary files
+are removed. No dependencies beyond Linux, strace, and Python's stdlib.
+"""
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("driver", HERE / "kill-injection-driver.py")
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+
+
+PROGRAM = r"""
+import os, sys
+root = sys.argv[1]
+os.mkdir(root + '/made')
+fd = os.open(root + '/readme', os.O_RDONLY)
+os.close(fd)
+fd = os.open(root + '/output', os.O_WRONLY | os.O_CREAT, 0o600)
+os.write(fd, b'root-before')
+os.close(fd)
+pid = os.fork()
+if pid == 0:
+    os.setpgrp()  # ckpt gives its Git children independent process groups.
+    fd = os.open(root + '/child', os.O_WRONLY | os.O_CREAT, 0o600)
+    os.write(fd, b'child-first')
+    os.write(fd, b'child-final')
+    os.close(fd)
+    os._exit(0)
+os.waitpid(pid, 0)
+fd = os.open(root + '/root-done', os.O_WRONLY | os.O_CREAT, 0o600)
+os.write(fd, b'root-final')
+os.close(fd)
+"""
+
+
+def invoke(directory, name, target=None, program=PROGRAM):
+    world = directory / (name + "-world")
+    world.mkdir()
+    (world / "readme").write_text("fixture")
+    artifacts = directory / name
+    command = [sys.executable, str(HERE / "kill-injection-driver.py"),
+               "--root", str(world), "--artifacts", str(artifacts)]
+    if target is not None:
+        target_file = directory / (name + "-target.json")
+        target_file.write_text(json.dumps(target))
+        command += ["--target", str(target_file)]
+    command += ["--", sys.executable, "-S", "-c", program, str(world)]
+    output = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=20, check=False)
+    result = json.loads((artifacts / "result.json").read_text())
+    if "error" in result:
+        raise AssertionError(result["error"] + "; " + output.stderr.decode())
+    if "skip" in result:
+        raise AssertionError(result["skip"])
+    assert output.returncode == 0, output.stderr
+    return result, world
+
+
+def request(position, baseline, mode):
+    target = dict(position, mode=mode)
+    target["prefix"] = [
+        {k: p[k] for k in ("syscall", "ordinal", "mutation", "fingerprint")}
+        for p in baseline if p["process"] == position["process"]
+        and p["mutation"] <= position["mutation"]
+    ]
+    target["history"] = [{k: p[k] for k in
+                          ("process", "syscall", "ordinal", "mutation", "fingerprint")}
+                         for p in baseline]
+    return target
+
+
+def key(position):
+    return position["process"], position["syscall"], position["ordinal"]
+
+
+def when_semantics(directory):
+    # Ignore injected SIGUSR1 so all observations can finish. The child is
+    # born after the parent's second write/mkdir: its counters must restart.
+    program = r"""
+import os, signal, sys
+signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+root = sys.argv[1]
+os.write(1, b'one\n'); os.write(1, b'two\n')
+os.mkdir(root + '/p1'); os.mkdir(root + '/p2')
+pid = os.fork()
+if pid == 0:
+    os.write(1, b'child-one\n'); os.write(1, b'child-two\n')
+    os.mkdir(root + '/c1'); os.mkdir(root + '/c2')
+    os._exit(0)
+os.waitpid(pid, 0)
+"""
+    world = directory / "when-world"
+    world.mkdir()
+    trace = directory / "when-strace"
+    result = subprocess.run([
+        "strace", "-f", "--always-show-pid", "-o", str(trace),
+        "-e", "trace=write,mkdir", "-e", "inject=write,mkdir:signal=SIGUSR1:when=2",
+        sys.executable, "-S", "-c", program, str(world)
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+    assert result.returncode == 0, result.stderr
+    seen = {}
+    signals = []
+    for line in trace.read_text().splitlines():
+        match = driver.LINE.match(line)
+        assert match, line
+        pid, body = int(match[1]), match[2]
+        call = driver.CALL.match(body)
+        if call:
+            name = call[1]
+            seen[pid, name] = seen.get((pid, name), 0) + 1
+        if "--- SIGUSR1" in body:
+            signals.append((pid, dict(seen)))
+    assert len(signals) == 4, signals
+    pids = {pid for pid, _ in signals}
+    assert len(pids) == 2, signals
+    for pid in pids:
+        observations = [snapshot for process, snapshot in signals if process == pid]
+        assert len(observations) == 2
+        assert observations[0][pid, "write"] == 2
+        assert observations[1][pid, "mkdir"] == 2
+    return "when=2 injected the second write and second mkdir in each of two tracees"
+
+
+def main(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    evidence = [when_semantics(directory)]
+    counted, _world = invoke(directory, "count")
+    positions = counted["positions"]
+    assert len(positions) == 8, positions
+    assert len({key(position) for position in positions}) == len(positions)
+    root_open = next(p for p in positions if p["process"] == "root" and p["syscall"] == "openat")
+    assert root_open["ordinal"] > 1, root_open
+    assert not any('"readme"' in p["detail"] or '/readme"' in p["detail"] for p in positions)
+    assert positions[-1]["syscall"] == "write" and "root-done" in positions[-1]["detail"]
+    for mode in ("caller", "tree"):
+        hits = []
+        for index, position in enumerate(positions):
+            result, world = invoke(directory, f"{mode}-{index}", request(position, positions, mode))
+            hit = result["killed"]
+            assert hit is not None and key(hit) == key(position), (position, hit)
+            hits.append(key(hit))
+            if position["process"] != "root":
+                assert (world / "root-done").exists() == (mode == "caller"), (mode, position)
+        assert len(hits) == len(set(hits)) and set(hits) == {key(p) for p in positions}
+        evidence.append(f"{mode}: killed all {len(hits)} counted mutation positions exactly once")
+    # subprocess uses vfork/clone-vfork on supported Python/Linux builds.
+    nested = "import subprocess,sys; subprocess.run([sys.executable,'-S','-c',\"import os; os.write(1,b'child')\"],check=True)"
+    vfork, _ = invoke(directory, "vfork", program=nested)
+    assert any(p["process"] != "root" and p["syscall"] == "write" for p in vfork["positions"])
+    evidence.append("subprocess/vfork descendant counted with stable birth lineage")
+    # Threads share SIGSTOP/SIGCONT and die together in caller mode. They
+    # retain separate syscall counters and stable birth identities.
+    threaded = "import threading,os; ts=[threading.Thread(target=lambda: [os.write(1,b'thread') for _ in range(3)]) for _ in range(2)]; [t.start() for t in ts]; [t.join() for t in ts]"
+    thread_count, _ = invoke(directory, "threads-count", program=threaded)
+    assert len(thread_count["positions"]) == 6, thread_count
+    assert len({p["process"] for p in thread_count["positions"]}) == 2
+    for mode in ("caller", "tree"):
+        thread_hits = []
+        for index, position in enumerate(thread_count["positions"]):
+            result, _ = invoke(directory, f"threads-{mode}-{index}",
+                               request(position, thread_count["positions"], mode), threaded)
+            assert key(result["killed"]) == key(position)
+            thread_hits.append(key(result["killed"]))
+        assert set(thread_hits) == {key(p) for p in thread_count["positions"]}
+    evidence.append("thread groups: every candidate held until all siblings acknowledged SIGSTOP")
+    evidence.append("caller kills the calling thread group; tree kills separately grouped child via EXITKILL")
+    nested_threads = "import threading,subprocess,sys; ts=[threading.Thread(target=lambda: subprocess.run([sys.executable,'-S','-c',\"import os; os.setpgrp(); os.write(1,b'child')\"],check=True)) for _ in range(2)]; [t.start() for t in ts]; [t.join() for t in ts]"
+    nested_count, _ = invoke(directory, "thread-children", program=nested_threads)
+    assert len(nested_count["positions"]) == 2
+    assert len({p["process"] for p in nested_count["positions"]}) == 2
+    assert all(p["process"].count(".") == 2 for p in nested_count["positions"])
+    evidence.append("concurrent worker-thread descendants retain their actual spawning-thread lineage")
+    # An intentionally altered syscall must fail, never silently claim a hit.
+    altered = dict(positions[0], syscall="unlink", mode="tree")
+    altered["prefix"] = [{k: altered[k] for k in ("syscall", "ordinal", "mutation", "fingerprint")}]
+    try:
+        invoke(directory, "divergent", altered)
+    except AssertionError as error:
+        assert "non-deterministic syscall prefix" in str(error), error
+    else:
+        raise AssertionError("changed baseline position was accepted")
+    evidence.append("changed syscall prefix rejected before any target kill")
+    evidence.append(f"counted run elapsed {counted['elapsed_ms']}ms")
+    report = "\n".join(evidence) + "\n"
+    (directory / "selftest.txt").write_text(report)
+    print(report, end="")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        main(Path(sys.argv[1]).resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="ckpt-kill-selftest-") as temporary:
+            main(Path(temporary))
