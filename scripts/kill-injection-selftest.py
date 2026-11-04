@@ -50,7 +50,7 @@ def invoke(directory, name, target=None, program=PROGRAM):
     (world / "readme").write_text("fixture")
     artifacts = directory / name
     command = [sys.executable, str(HERE / "kill-injection-driver.py"),
-               "--root", str(world), "--artifacts", str(artifacts)]
+               "--root", str(world), "--artifacts", str(artifacts), "--timeout", "10"]
     if target is not None:
         target_file = directory / (name + "-target.json")
         target_file.write_text(json.dumps(target))
@@ -192,6 +192,93 @@ def main(directory):
     assert len({p["process"] for p in nested_count["positions"]}) == 2
     assert all(p["process"].count(".") == 2 for p in nested_count["positions"])
     evidence.append("concurrent worker-thread descendants retain their actual spawning-thread lineage")
+    # A short-lived tracee can exit between reading /proc/<tid>/stat and
+    # /proc/<tid>/status. Linux then reports either ENOENT or ESRCH. Its
+    # precise clone birth must still account for its buffered trace events.
+    short_lived = "import threading,os; ts=[threading.Thread(target=lambda: None) for _ in range(80)]; [t.start() for t in ts]; [t.join() for t in ts]; os.write(1,b'done')"
+    for index in range(3):
+        vanished, _ = invoke(directory, f"vanished-threads-{index}", program=short_lived)
+        assert vanished["code"] == 0 and vanished["stdout"] == "done"
+        assert len(vanished["positions"]) == 1
+        assert vanished["positions"][0]["process"] == "root"
+    evidence.append("three 80-thread exit races retain exact birth/event accounting")
+    missing = request(positions[-1], positions, "tree")
+    missing["process"] = "root.99999"
+    try:
+        invoke(directory, "missing-target", missing)
+    except AssertionError as error:
+        assert "target counted position was never reached" in str(error), error
+    else:
+        raise AssertionError("an absent target was reported covered")
+    evidence.append("missing target fails explicitly; vanished tracees never become synthetic hits")
+    # Historical clone identity must never grant authority to signal a
+    # non-traced task, nor accept a task traced by some other controller.
+    class FakeProcess:
+        pid = 700001
+    controller = driver.Controller(FakeProcess(), "/world", None, "/artifacts", 0)
+    controller.identities[700002] = "root"
+    controller.leaders[700002] = 700002
+    controller.birth_is_thread[700002] = True
+    original_proc_info = driver.proc_info
+    try:
+        for error_type in (FileNotFoundError, ProcessLookupError):
+            def vanished(_pid, error_type=error_type):
+                raise error_type("owned tracee exited during procfs read")
+            driver.proc_info = vanished
+            historical = driver.Controller(FakeProcess(), "/world", None, "/artifacts", 0)
+            historical.identities[700002] = "root"
+            historical.leaders[700002] = 700002
+            historical.birth_is_thread[700002] = True
+            assert historical.identify(700003, parent_hint=700002, key_hint="root.1") == "root.1"
+            assert historical.leaders[700003] == 700002
+            assert not historical.descriptors
+            try:
+                historical.identify(700004)
+            except driver.PendingBirth:
+                pass
+            else:
+                raise AssertionError("vanished task without a parsed birth was guessed")
+    finally:
+        driver.proc_info = original_proc_info
+    evidence.append("deterministic ENOENT/ESRCH guards retain exact parsed births and defer unknown births")
+    snapshot = {"session": 700001, "tracer": 700099, "state": "t", "parent": 700001,
+                "tgid": 700002, "group": 700001, "start": "1"}
+    driver.proc_info = lambda _pid: dict(snapshot)
+    try:
+        try:
+            controller.identify(700003, parent_hint=700002, key_hint="root.1")
+        except driver.Failure as error:
+            assert "refusing unowned tracee" in str(error)
+        else:
+            raise AssertionError("other-tracer process accepted as owned")
+        snapshot["tracer"] = 0
+        assert controller.identify(700003, parent_hint=700002, key_hint="root.1") == "root.1"
+        assert 700003 not in controller.descriptors
+        try:
+            controller.send(700003, 9)
+        except driver.Failure as error:
+            assert "refusing unowned signal target" in str(error)
+        else:
+            raise AssertionError("historical birth granted live signal authority")
+    finally:
+        driver.proc_info = original_proc_info
+    evidence.append("historical clone identity preserves bookkeeping; live signal ownership stays strict")
+    driver.proc_info = lambda pid: {"session": 700001, "tracer": 0, "state": "t",
+                                   "parent": 700001, "tgid": pid, "group": 700001, "start": "1"}
+    try:
+        restarted = driver.Controller(FakeProcess(), "/world", None, "/artifacts", 0)
+        restarted.identities[700002] = "root"
+        restarted.leaders[700002] = 700002
+        restarted.consume("700002 clone3({flags=CLONE_THREAD}, 88) = ? ERESTARTNOINTR (To be restarted)")
+        restarted.consume("700002 clone3({flags=CLONE_THREAD}, 88) = 700003")
+        assert restarted.identities[700003] == "root.1"
+        assert restarted.births[700002] == 1
+        interrupted = driver.fingerprint("write", "write(1<pipe:[1]>, \"x\", 1) = ? ERESTARTSYS (To be restarted)",
+                                         driver.Normalizer("/world", "/artifacts"))
+        assert "result=ERESTARTSYS" in interrupted
+    finally:
+        driver.proc_info = original_proc_info
+    evidence.append("kernel-restarted clone retains one birth; interrupted mutations retain restart result class")
     # An intentionally altered syscall must fail, never silently claim a hit.
     altered = dict(positions[0], syscall="unlink", mode="tree")
     altered["prefix"] = [{k: altered[k] for k in ("syscall", "ordinal", "mutation", "fingerprint")}]

@@ -115,7 +115,7 @@ def fingerprint(name, body, normalizer):
         paths += re.findall(r"<([^>]*)>", arguments.split(" = ", 1)[0])
     flags = re.findall(r"\bO_[A-Z_]+\b", arguments) if name.startswith("open") else []
     outcome = body.rsplit(" = ", 1)[-1]
-    failure = re.match(r"-\d+\s+([A-Z][A-Z0-9_]+)", outcome)
+    failure = re.match(r"(?:-\d+\s+|\?\s+)([A-Z][A-Z0-9_]+)", outcome)
     result = "result=" + (failure[1] if failure else "ok")
     return normalizer.normalize(name + " " + " ".join(paths + flags + [result]))
 
@@ -171,7 +171,7 @@ class Controller:
             return self.identities[pid]
         try:
             info = proc_info(pid)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             if key_hint is not None and parent_hint in self.identities:
                 # An owned, traced clone may finish without making any
                 # candidate call. Its birth remains valid after it exits.
@@ -186,6 +186,21 @@ class Controller:
             self.identities[pid] = "root"
             self.leaders[pid] = pid
             return "root"
+        if info["session"] == self.process.pid and info["tracer"] == 0:
+            # /proc/stat and /proc/status are not one atomic snapshot: a
+            # retiring thread can still look stopped after its tracer link
+            # was cleared. Only a precise parsed clone return supplies its
+            # historical identity. This grants no pidfd or signal authority.
+            if key_hint is not None and parent_hint in self.identities:
+                self.identities[pid] = key_hint
+                self.leaders[pid] = (self.leaders[parent_hint]
+                                     if self.birth_is_thread.get(parent_hint) else pid)
+                return key_hint
+            if not self.identities and info["parent"] == self.process.pid:
+                self.identities[pid] = "root"
+                self.leaders[pid] = pid
+                return "root"
+            raise PendingBirth()
         if (info["session"] != self.process.pid
                 or (info["tracer"] != self.process.pid and info["state"] not in {"Z", "X"})):
             raise Failure(f"refusing unowned tracee {pid}: {info}")
@@ -208,7 +223,7 @@ class Controller:
                     try:
                         if str(pid) in children.read_text().split():
                             possible.append(task)
-                    except FileNotFoundError:
+                    except (FileNotFoundError, ProcessLookupError):
                         pass
             if len(possible) > 1:
                 # Linux exposes a thread's group leader, not its creating
@@ -299,6 +314,11 @@ class Controller:
             self.unfinished[pid] = body[:-len("<unfinished ...>")]
             return
         if name in SPAWNS:
+            # A stop can interrupt clone before any child exists. The
+            # kernel replays that same logical spawn after ERESTART*;
+            # it must not acquire a second stable birth ordinal.
+            if re.search(r"=\s+\?\s+ERESTART[A-Z_]+\b", body):
+                self.births[pid] -= 1
             child = re.search(r"\)\s+=\s+(\d+)", body)
             if child and int(child[1]) > 0:
                 child_pid = int(child[1])
@@ -331,7 +351,7 @@ class Controller:
         for entry in Path(f"/proc/{leader}/task").iterdir():
             try:
                 status = (entry / "status").read_text()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             state = re.search(r"^State:\s+(\w)", status, re.M)[1]
             if state not in {"Z", "X"}:
