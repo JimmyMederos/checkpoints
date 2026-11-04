@@ -1,6 +1,6 @@
 //! Independent R1–R8 oracle, used unchanged with historical product revisions.
 
-use super::worlds::{self, World, run, snapshot, string};
+use super::worlds::{self, run, snapshot, string, World};
 use checkpoint_format::JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -294,18 +294,6 @@ pub fn check(w: &World, action: Action) -> Outcome {
     // Inspect ready records BEFORE release/abandon can erase evidence. Ready at
     // kill also counts: --continue may legitimately refuse an already-ready run.
     if state(now.as_ref()) == "ready" {
-        if w.kind.is_new() {
-            let intended = if w.kind == worlds::Kind::NewFast {
-                "fast"
-            } else {
-                "git"
-            };
-            if now.as_ref().and_then(|r| string(r, &["create", "method"])) != Some(intended) {
-                outcome.broken.push(format!(
-                    "R8 fixture did not exercise intended {intended} creation path"
-                ));
-            }
-        }
         let attached = w.kind.is_new()
             || now.as_ref().and_then(|r| string(r, &["restore", "git"])) == Some("attached");
         if owner.commit.is_some() && !ready_at_kill && attached {

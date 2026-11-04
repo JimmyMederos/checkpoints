@@ -326,7 +326,11 @@ impl World {
     }
 
     pub fn name(&self) -> &str {
-        if self.kind.is_new() { "agent" } else { "tree" }
+        if self.kind.is_new() {
+            "agent"
+        } else {
+            "tree"
+        }
     }
 
     pub fn sanitize(&self, command: &mut Command) {

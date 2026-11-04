@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use checkpoint_format::{JsonObject, JsonValue, parse_json, stringify_json};
+use checkpoint_format::{parse_json, stringify_json, JsonObject, JsonValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillMode {

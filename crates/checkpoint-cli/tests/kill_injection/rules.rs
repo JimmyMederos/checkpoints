@@ -2,8 +2,8 @@
 //! Never pass product output to a shell: even a historical regression must stay
 //! inside the particular temporary world the test owns.
 
-use super::actions::{Owner, git_works, kept};
-use super::worlds::{Entry, World, run, snapshot};
+use super::actions::{git_works, kept, Owner};
+use super::worlds::{run, snapshot, Entry, World};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;

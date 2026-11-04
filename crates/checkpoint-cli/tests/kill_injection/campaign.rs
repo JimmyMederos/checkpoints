@@ -108,6 +108,29 @@ fn artifacts() -> PathBuf {
     root
 }
 
+// Validate the uncrashed fixture. A killed Git helper may legitimately cause
+// the production command to fall back to another path during recovery.
+fn assert_fixture_path(world: &World) {
+    if !world.kind.is_new() {
+        return;
+    }
+    let records = world.records().expect("read completed fixture registry");
+    let record = records
+        .iter()
+        .find(|record| worlds::string(record, &["name"]) == Some(world.name()))
+        .expect("completed fixture record");
+    let intended = if world.kind == Kind::NewFast {
+        "fast"
+    } else {
+        "git"
+    };
+    assert_eq!(
+        worlds::string(record, &["create", "method"]),
+        Some(intended),
+        "uncrashed fixture exercised the wrong creation path"
+    );
+}
+
 pub fn controls() {
     let scope = Scope::read();
     let start = Instant::now();
@@ -130,6 +153,7 @@ pub fn controls() {
             let world = World::new(kind, "control");
             let out = worlds::run(world.command());
             assert_eq!(out.code, 0, "{kind:?} control creation: {}", out.text);
+            assert_fixture_path(&world);
             let result = oracle::check(&world, action);
             if result.applicable {
                 applicable += 1;
@@ -204,6 +228,7 @@ pub fn run() {
             !counted.positions.is_empty(),
             "empty mutation inventory for {kind:?}"
         );
+        assert_fixture_path(&counting_world);
         let selected = scope.positions(&counted.positions);
         assert!(
             !selected.is_empty(),

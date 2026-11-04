@@ -1,6 +1,6 @@
 //! Owner operations are deliberately independent of ckpt's ownership verdict.
 
-use super::worlds::{World, write};
+use super::worlds::{write, World};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
