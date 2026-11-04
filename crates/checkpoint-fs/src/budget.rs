@@ -304,6 +304,7 @@ impl BudgetPolicy {
     }
 
     /// True when no role is overridden.
+    #[cfg(test)]
     pub fn is_default(&self) -> bool {
         self.overrides.is_empty()
     }
