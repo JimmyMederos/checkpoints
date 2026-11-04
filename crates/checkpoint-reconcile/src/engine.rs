@@ -7,8 +7,8 @@
 //!
 //! THE ENTIRE constructive engine — application function, effect model,
 //! outcomes, and BOTH authority types — lives in THIS ONE CRATE
-//! (checkpoint-restore), whose dependency direction nothing upstream can
-//! invert (checkpoint-restore sits below reconcile/verbs/integrity/cli and
+//! (checkpoint-reconcile), whose dependency direction nothing upstream can
+//! invert (checkpoint-reconcile sits below verbs/integrity/store/cli and
 //! depends on none of them). The single application function
 //! (`apply_effect_internal`) is `pub(crate)`: NO external crate can name
 //! it, and there is no public trait to implement. Every route to mutation

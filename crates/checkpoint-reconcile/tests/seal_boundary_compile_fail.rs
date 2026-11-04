@@ -1,6 +1,6 @@
 //! COMPILE-FAIL BOUNDARY PROOF: every build of this
-//! suite compiles HOSTILE DOWNSTREAM CRATES against checkpoint-reconcile and
-//! checkpoint-restore as ordinary path dependencies, attacking the CURRENT
+//! suite compiles HOSTILE DOWNSTREAM CRATES against checkpoint-reconcile
+//! as an ordinary path dependency, attacking the CURRENT
 //! public APIs.
 //!
 //! REQUIRED OUTCOMES:
@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const RECONCILE: &str = env!("CARGO_MANIFEST_DIR");
-const RESTORE_MANIFEST_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../checkpoint-restore");
 
 const FIXTURE_TOML: &str = r#"
 [package]
@@ -31,7 +30,6 @@ publish = false
 
 [dependencies]
 checkpoint-reconcile = { path = "{{RECONCILE}}" }
-checkpoint-restore = { path = "{{RESTORE}}" }
 checkpoint-fs = { path = "{{FS}}" }
 checkpoint-format = { path = "{{FORMAT}}" }
 "#;
@@ -94,7 +92,6 @@ fn go() {
 const A4_SEAL_FORGE_GHOSTS: &str = r#"
 use checkpoint_reconcile::__conductor_seal::EffectHostSeal;
 use checkpoint_reconcile::EffectSite;
-use checkpoint_restore::engine::apply_effect_internal as direct2;
 pub struct Forge;
 impl EffectHostSeal for Forge {}
 impl<D> EffectSite<D> for Forge {}
@@ -143,20 +140,20 @@ pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
 }
 "##;
 
-/// A6a / A6b — THE FACADE must not resurrect the helpers (one symbol per
-/// fixture, matching A5a/A5b): checkpoint-restore publicly re-exports
-/// `write`; if its re-export leaked either private mutator this would
+/// A6a / A6b — PUBLIC IMPORTS must not resurrect the helpers (one symbol per
+/// fixture, matching A5a/A5b): the public `write` module must not expose
+/// either private mutator; if a public import leaked one this would
 /// compile. It may resolve only observation-only names.
-const A6A_DELETED_HELPER_FACADE: &str = r##"
-use checkpoint_restore::write::create_parents_for;
+const A6A_DELETED_HELPER_IMPORT: &str = r##"
+use checkpoint_reconcile::write::create_parents_for;
 
 pub fn bypass() {
     let _ = create_parents_for;
 }
 "##;
 
-const A6B_MUTATING_RESOLVE_FACADE: &str = r##"
-use checkpoint_restore::write::resolve_for_write;
+const A6B_MUTATING_RESOLVE_IMPORT: &str = r##"
+use checkpoint_reconcile::write::resolve_for_write;
 
 pub fn bypass() {
     let _ = resolve_for_write;
@@ -164,13 +161,13 @@ pub fn bypass() {
 "##;
 
 /// CONTROL for the A6 pair: the observation-only twin MUST remain reachable
-/// through the facade — proving these probes fail on PRIVACY, not because
+/// through the public module — proving these probes fail on PRIVACY, not because
 /// the whole module vanished.
 const A6C_OBSERVATION_TWIN_CONTROL: &str = r##"
-use checkpoint_restore::write::observe_for_write;
+use checkpoint_reconcile::write::observe_for_write;
 
 #[allow(dead_code)]
-fn sanctioned(a: &checkpoint_restore::LiveTreeAuthority) {
+fn sanctioned(a: &checkpoint_reconcile::LiveTreeAuthority) {
     let _ = observe_for_write;
     let _ = a;
 }
@@ -274,19 +271,19 @@ fn only_live_door_requires_typed_evidence(
     authority: &checkpoint_reconcile::LiveTreeAuthority,
     plan: &checkpoint_reconcile::RestorePlan,
 ) -> Result<usize, String> {
-    use checkpoint_restore::{execute_restore, ExecuteArgs};
+    use checkpoint_reconcile::{execute_restore, ExecuteArgs};
     // There IS no way to spawn a destructive run without a RescueSink and a
     // ConsentToken; use the composition verbs' StoreRescue-shaped witness:
     struct Witness;
-    impl checkpoint_restore::rescue::RescueSink for Witness {
+    impl checkpoint_reconcile::RescueSink for Witness {
         fn capture(&self, root: &std::path::Path)
-            -> Result<checkpoint_restore::rescue::RescueRef, checkpoint_format::CheckpointError>
+            -> Result<checkpoint_reconcile::RescueRef, checkpoint_format::CheckpointError>
         {
-            Ok(checkpoint_restore::rescue::RescueRef {
+            Ok(checkpoint_reconcile::RescueRef {
                 ref_: "witness@deadbeef".into(),
                 head: None,
                 id: None,
-                digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+                digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
             })
         }
     }
@@ -317,11 +314,11 @@ fn empty_control() -> std::path::PathBuf {
     p
 }
 
-/// The restore crate's complete safe facade is reachable for legitimate
+/// The reconcile crate's complete safe surface is reachable for legitimate
 /// flows (composition verbs wrap exactly these).
 #[allow(dead_code)]
-fn restore_facade_symbols() {
-    use checkpoint_restore as r;
+fn restore_surface_symbols() {
+    use checkpoint_reconcile as r;
     use r::execute::{ConsentToken as _, ExecuteArgs as _2};  // path re-exports
     let _: Option<r::ExecuteArgs> = None;
     let _ = r::LiveTreeAuthority::identity_summary as fn(&r::LiveTreeAuthority) -> String;
@@ -394,7 +391,6 @@ fn fixture_dir(base: &TempTree, pkg: &str, body: &str) -> PathBuf {
     let toml = FIXTURE_TOML
         .replace("{{PKG}}", pkg)
         .replace("{{RECONCILE}}", &slashed(RECONCILE))
-        .replace("{{RESTORE}}", &slashed(RESTORE_MANIFEST_DIR))
         .replace(
             "{{FS}}",
             &slashed(&format!("{}/../checkpoint-fs", RECONCILE)),
@@ -450,7 +446,7 @@ fn main() {
             // RUNTIME refusal law of the only live door — execute_restore
             // refusing without typed evidence before any rescue/effect — is
             // executed elsewhere, by name:
-            //   crates/checkpoint-restore/tests/execute_resume.rs ::
+            //   crates/checkpoint-verbs/tests/execute_resume.rs ::
             //     confirmation/stale-token/unusual-gate refusals
             //   crates/checkpoint-cli/tests/ceremony_real_binary.rs ::
             //     bare-run refuses cli/no-confirmation with tree untouched;
@@ -485,13 +481,13 @@ fn main() {
                 &["E0603", "resolve_for_write", "private"],
             ),
             (
-                "A6a-deleted-helper-facade",
-                A6A_DELETED_HELPER_FACADE,
+                "A6a-deleted-helper-import",
+                A6A_DELETED_HELPER_IMPORT,
                 &["E0432", "create_parents_for"],
             ),
             (
-                "A6b-mutating-resolve-facade",
-                A6B_MUTATING_RESOLVE_FACADE,
+                "A6b-mutating-resolve-import",
+                A6B_MUTATING_RESOLVE_IMPORT,
                 &["E0603", "resolve_for_write", "private"],
             ),
         ];
@@ -512,7 +508,7 @@ fn main() {
         }
 
         // SANCTIONED TWIN CONTROL (must BUILD): observe_for_write stays
-        // reachable through the facade, proving the A6 refusals come from
+        // reachable through the public module, proving the A6 refusals come from
         // privacy law rather than the module disappearing wholesale.
         {
             let dir = fixture_dir(
@@ -524,11 +520,11 @@ fn main() {
             assert!(
                 ok,
                 "OBSERVATION-TWIN CONTROL FAILED — observe_for_write must stay \
-                 sanctioned through the facade:\n{stderr}"
+                 sanctioned through the public module:\n{stderr}"
             );
         }
         println!(
-            "ok - structural wall: 8 symbol-exact attacks refuse to compile with named diagnostics; facade + observation-twin controls build"
+            "ok - structural wall: 8 symbol-exact attacks refuse to compile with named diagnostics; safe-surface + observation-twin controls build"
         );
     }));
 

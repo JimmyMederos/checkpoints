@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::execute::RestorePlan;
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::execute::RestorePlan;
 
 use super::support::{args, authority, sha, FakeRescue, TempRoot};
 
@@ -58,11 +58,11 @@ fn consent_matrix_every_binding_field_stales_independently() {
         root_override: None,
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &base_plan(),
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -163,7 +163,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         (
             "root override added",
             Box::new(|p| {
-                p.root_override = Some(checkpoint_restore::execute::RootOverrideEvidence {
+                p.root_override = Some(checkpoint_reconcile::execute::RootOverrideEvidence {
                     expected_root_id: "aaa".into(),
                     actual_root_id: "bbb".into(),
                 });
@@ -179,7 +179,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         let control =
             t.0.join(format!("control-{name}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
         std::fs::create_dir_all(&control).unwrap();
-        let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
             &auth,
             &mutated,
             &args(&control),
@@ -189,7 +189,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
             }),
             None,
             None,
-            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+            checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         )
         .unwrap_err();
         // Source-tip mutations may surface as EITHER a digest staleness or
@@ -221,7 +221,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
     let control = t.0.join("control-base-ok");
     std::fs::create_dir_all(&control).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
             &auth,
             &base_plan(),
             &args(&control),
@@ -231,7 +231,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
             }),
             None,
             None,
-            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+            checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         )
     }));
     assert!(

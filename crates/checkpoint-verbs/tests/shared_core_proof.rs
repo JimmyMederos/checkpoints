@@ -30,7 +30,11 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::store::StoreReader;
+use checkpoint_reconcile::announce::{CapturedPaths, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::engine::engine_effect_applications;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_reconcile::LiveTreeAuthority;
+use checkpoint_reconcile::RescueSink;
 #[cfg(unix)]
 use checkpoint_reconcile::MODE_OBSERVABLE;
 use checkpoint_reconcile::{
@@ -39,10 +43,6 @@ use checkpoint_reconcile::{
 };
 #[cfg(unix)]
 use checkpoint_reconcile::{scratch_materialize_parallel, MaterializeOptions};
-use checkpoint_restore::announce::{CapturedPaths, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
-use checkpoint_restore::rescue::RescueSink;
-use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::init_store_legacy_loose;
 use checkpoint_store::publish::Publisher;
 use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
@@ -182,15 +182,12 @@ fn scratch_leg(fx: &Fixture, into: &Path) -> checkpoint_reconcile::MaterializeRe
 
 struct NamedRescue;
 impl RescueSink for NamedRescue {
-    fn capture(
-        &self,
-        root: &Path,
-    ) -> Result<checkpoint_restore::rescue::RescueRef, CheckpointError> {
-        Ok(checkpoint_restore::rescue::RescueRef {
+    fn capture(&self, root: &Path) -> Result<checkpoint_reconcile::RescueRef, CheckpointError> {
+        Ok(checkpoint_reconcile::RescueRef {
             ref_: "shared-core-rescue@deadbeef".to_string(),
             head: Some("shared-core-rescue".to_string()),
             id: None,
-            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }
@@ -210,7 +207,7 @@ fn live_leg(fx: &Fixture, into: &Path) {
         .and_then(JsonValue::as_array)
         .unwrap()
     {
-        entries.push(checkpoint_restore::announce::ManifestEntry::parse(row).unwrap());
+        entries.push(checkpoint_reconcile::announce::ManifestEntry::parse(row).unwrap());
     }
     let plan = RestorePlan {
         source_tip: None,
@@ -368,7 +365,7 @@ fn prove_and_live_restore_enter_the_same_effect_engine() {
         .and_then(JsonValue::as_array)
         .unwrap()
     {
-        entries.push(checkpoint_restore::announce::ManifestEntry::parse(row).unwrap());
+        entries.push(checkpoint_reconcile::announce::ManifestEntry::parse(row).unwrap());
     }
     let plan = RestorePlan {
         source_tip: None,
@@ -574,7 +571,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         .and_then(JsonValue::as_array)
         .unwrap()
     {
-        entries.push(checkpoint_restore::announce::ManifestEntry::parse(row).unwrap());
+        entries.push(checkpoint_reconcile::announce::ManifestEntry::parse(row).unwrap());
     }
     let live_plan = RestorePlan {
         source_tip: None,

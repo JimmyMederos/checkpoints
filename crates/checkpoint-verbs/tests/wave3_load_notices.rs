@@ -2,7 +2,7 @@
 //! explanation.
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_store::{checkpoint, CheckpointArgs};
 use checkpoint_verbs::load::load_save_file;
 

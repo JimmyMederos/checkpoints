@@ -31,8 +31,8 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_reconcile::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_verbs::{RescueRef, RescueSink};
 
 struct TempDir(PathBuf);
@@ -50,9 +50,9 @@ impl Drop for TempDir {
     }
 }
 
-fn authority(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
+fn authority(root: &Path) -> checkpoint_reconcile::LiveTreeAuthority {
     let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
-    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+    checkpoint_reconcile::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
 struct FakeRescue;
@@ -62,7 +62,7 @@ impl RescueSink for FakeRescue {
             ref_: "g4-win-rescue@cafe".to_string(),
             head: Some("g4-win-rescue".to_string()),
             id: None,
-            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }
@@ -623,7 +623,7 @@ fn a_read_only_file_stops_a_direct_execute_before_the_rescue_and_any_change() {
                 ref_: "count@cafe".to_string(),
                 head: Some("count".to_string()),
                 id: None,
-                digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+                digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
             })
         }
     }

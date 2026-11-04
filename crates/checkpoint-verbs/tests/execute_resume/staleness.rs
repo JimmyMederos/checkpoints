@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::describe::{
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
-use checkpoint_restore::execute::RestorePlan;
+use checkpoint_reconcile::execute::RestorePlan;
 
 use super::support::{args, authority, run, sha, FakeRescue, TempRoot};
 
@@ -28,7 +28,7 @@ fn stale_or_missing_confirmation_refuses() {
     let a = args(&control);
 
     // NO token at all refuses.
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &a,
@@ -38,22 +38,22 @@ fn stale_or_missing_confirmation_refuses() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/no-confirmation");
 
     // A token minted against a DIFFERENT root is stale here.
     let other = TempRoot::new("stale-other");
-    let foreign = checkpoint_restore::execute::confirm_plan(
+    let foreign = checkpoint_reconcile::execute::confirm_plan(
         &authority(&other.0),
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &a,
@@ -63,24 +63,24 @@ fn stale_or_missing_confirmation_refuses() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/stale-confirmation");
     assert!(t.0.join("f.txt").exists(), "refusal touched nothing");
 
     // Changing the PLAN after confirmation is the same staleness.
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
     let mut changed = plan.clone();
     changed.delete_paths.push("g.txt".into());
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &changed,
         &a,
@@ -90,7 +90,7 @@ fn stale_or_missing_confirmation_refuses() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/stale-confirmation");
@@ -115,11 +115,11 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
         inert_by_boundary: vec![],
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -131,7 +131,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
     std::fs::rename(&t.0, &moved).unwrap();
     let control = moved.join("control");
     let a = args(&control);
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &a,
@@ -141,7 +141,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/root-identity-changed");
@@ -172,11 +172,11 @@ fn destination_change_after_confirmation_stales_the_token() {
         inert_by_boundary: vec![],
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -186,7 +186,7 @@ fn destination_change_after_confirmation_stales_the_token() {
     std::fs::write(t.0.join("x.txt"), b"different-and-longer").unwrap();
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -196,7 +196,7 @@ fn destination_change_after_confirmation_stales_the_token() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/stale-confirmation");
@@ -224,18 +224,18 @@ fn new_uncaptured_file_in_plan_scope_stales_the_token() {
         inert_by_boundary: vec![],
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
     std::fs::write(t.0.join("y.txt"), b"changed-after-consent").unwrap();
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -245,7 +245,7 @@ fn new_uncaptured_file_in_plan_scope_stales_the_token() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/stale-confirmation");
@@ -296,18 +296,18 @@ fn source_tip_movement_stales_the_token() {
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
     };
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
     plan.source_tip = Some(w2);
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -317,7 +317,7 @@ fn source_tip_movement_stales_the_token() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/stale-confirmation");
@@ -343,11 +343,11 @@ fn boundary_policy_is_part_of_the_plan_identity() {
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
 
-    let confirmed_with_inert = checkpoint_restore::execute::confirm_plan(
+    let confirmed_with_inert = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &base(vec![("skip.txt".into(), "boundary".into())]),
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -378,7 +378,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
             inert_by_boundary: vec![("skip.txt".into(), "boundary".into())],
         },
     ] {
-        let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
             &auth,
             &mutated,
             &args(&control),
@@ -388,7 +388,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
             }),
             None,
             None,
-            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+            checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         )
         .unwrap_err();
         assert_eq!(err.code, "restore/stale-confirmation");
@@ -415,11 +415,11 @@ fn equal_total_delete_substitution_stales_the_token() {
         inert_by_boundary: vec![],
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -428,7 +428,7 @@ fn equal_total_delete_substitution_stales_the_token() {
     std::fs::write(t.0.join("b.txt"), vec![b'B'; 100]).unwrap();
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -438,7 +438,7 @@ fn equal_total_delete_substitution_stales_the_token() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/stale-confirmation");
@@ -489,11 +489,11 @@ fn moved_source_head_refuses_with_old_token() {
         inert_by_boundary: vec![],
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -503,7 +503,7 @@ fn moved_source_head_refuses_with_old_token() {
     // the store's actual state moved.
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -513,7 +513,7 @@ fn moved_source_head_refuses_with_old_token() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/source-tip-moved");

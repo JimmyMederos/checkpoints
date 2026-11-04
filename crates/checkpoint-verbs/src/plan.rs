@@ -35,8 +35,8 @@ use checkpoint_reconcile::manifest::{
 use checkpoint_reconcile::plan::{plan_reconcile, Boundary, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
-use checkpoint_restore::announce::{CapturedPaths, ManifestEntry};
-use checkpoint_restore::execute::{RestorePlan, RootOverrideEvidence};
+use checkpoint_reconcile::announce::{CapturedPaths, ManifestEntry};
+use checkpoint_reconcile::execute::{RestorePlan, RootOverrideEvidence};
 use checkpoint_store::Publisher;
 
 // ---------------------------------------------------------------------------
@@ -88,10 +88,10 @@ pub(crate) fn state_floor_rows(payload: &JsonValue) -> Vec<JsonValue> {
 /// refusal policy shared by load and take.
 pub(crate) fn open_authority(
     root: &Path,
-) -> Result<checkpoint_restore::LiveTreeAuthority, CheckpointError> {
+) -> Result<checkpoint_reconcile::LiveTreeAuthority, CheckpointError> {
     let rooted = checkpoint_fs::PlatformRootedDir::open(root)
         .map_err(|e| error::refusal("verbs/open-failed", e.to_string(), JsonObject::new()))?;
-    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root)
+    checkpoint_reconcile::LiveTreeAuthority::from_rooted(rooted, root)
         .map_err(|e| error::refusal("verbs/open-failed", e.to_string(), JsonObject::new()))
 }
 
@@ -257,7 +257,7 @@ pub fn build_restore_plan(
     _publisher: &Publisher,
     files_payload: &JsonValue,
     target_root: &Path,
-    authority: &checkpoint_restore::LiveTreeAuthority,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
     store_root_real: Option<&Path>,
     floor_paths: Vec<PathBuf>,
     scope: Option<Vec<String>>,
@@ -387,7 +387,7 @@ pub fn build_restore_plan(
         .collect();
 
     // Boundary facts, rendered as the strings the executor and the
-    // announcement renderer already speak (checkpoint-restore::resolve).
+    // announcement renderer already speak (checkpoint-reconcile::resolve).
     let protected_by_boundary: Vec<(String, String)> = rp
         .conflicts
         .iter()
@@ -615,7 +615,7 @@ pub fn build_restore_plan(
 /// by name again (a name can be swapped between open and walk; a witnessed
 /// handle cannot).
 fn observe_tree_through(
-    authority: &checkpoint_restore::LiveTreeAuthority,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
     target_path: &Path,
     real_root: &Path,
     store_root_real: Option<&Path>,
@@ -687,7 +687,7 @@ fn observe_tree_through(
 }
 
 /// The pinned boundary spellings the executor and announcement renderer
-/// already speak (`checkpoint-restore::resolve::boundary_for`):
+/// already speak (`checkpoint-reconcile::resolve::boundary_for`):
 /// `checkpoint-store`, `state-lane-floor`, or the protected name itself.
 fn boundary_string(boundary: &Boundary) -> String {
     match boundary {

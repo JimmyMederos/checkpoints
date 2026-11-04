@@ -12,12 +12,12 @@ mod wave3_malformed_heads;
 
 use std::path::Path;
 
-use checkpoint_restore::announce::{Announcement, OverwriteRow, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_reconcile::announce::{Announcement, OverwriteRow, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_verbs::load::{load_save_file, load_sentence};
 
 use common::*;
 
-const THRESHOLDS: checkpoint_restore::announce::DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
+const THRESHOLDS: checkpoint_reconcile::announce::DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
 
 struct LoadWorld {
     base: TempDir,
@@ -271,13 +271,13 @@ fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
     let w = load_world();
     let control = w.store.store_root.join("restore");
     std::fs::create_dir_all(&control).unwrap();
-    let intent = checkpoint_restore::describe::RestoreIntent {
-        phase: checkpoint_restore::describe::RestorePhase::Writing,
+    let intent = checkpoint_reconcile::describe::RestoreIntent {
+        phase: checkpoint_reconcile::describe::RestorePhase::Writing,
         root: w.project.display().to_string(),
         root_id: "whatever".to_string(),
         rescue_ref: "pre-load-x".to_string(),
         rescue_head: None,
-        announced: checkpoint_restore::describe::AnnouncedTotals {
+        announced: checkpoint_reconcile::describe::AnnouncedTotals {
             count: 0,
             total_bytes: 0,
             overwrite_count: 0,
@@ -292,7 +292,7 @@ fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
         finished_at: None,
         lineage: None,
     };
-    checkpoint_restore::describe::record_intent(&control, &intent).unwrap();
+    checkpoint_reconcile::describe::record_intent(&control, &intent).unwrap();
     let before = rescue_heads(&w.store, "load");
     let err = load(&w, "main", true, false).unwrap_err();
     assert_eq!(err.code, "restore/incomplete-restore-present");
@@ -307,8 +307,8 @@ fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
 fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     // THE DETERMINISTIC SWAP PIN: exact refusal, no
     // rescue minted, no intent written, BOTH trees byte-unchanged.
-    use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
-    use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
+    use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
+    use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs};
     let base = TempDir::new("swap");
     let project = base.0.join("project");
     seed_tree(
@@ -405,9 +405,9 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     );
 }
 
-pub fn open_authority_pub(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
+pub fn open_authority_pub(root: &Path) -> checkpoint_reconcile::LiveTreeAuthority {
     let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
-    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+    checkpoint_reconcile::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
 pub fn files_lane_payload(store: &StoreFixture, record_id: &str) -> checkpoint_format::JsonValue {

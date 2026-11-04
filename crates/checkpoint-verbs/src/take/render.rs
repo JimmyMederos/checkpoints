@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::{Announcement, Assessment};
+use checkpoint_reconcile::announce::{Announcement, Assessment};
 
 pub(super) fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
@@ -123,19 +123,19 @@ pub(super) fn render_take(
             "!! {} now resolves {} and will NOT be written",
             row.path,
             match &row.kind {
-                checkpoint_restore::announce::RefusalKind::OutsideRoot(resolved) => {
+                checkpoint_reconcile::announce::RefusalKind::OutsideRoot(resolved) => {
                     format!("OUTSIDE the root ({})", resolved.display())
                 }
-                checkpoint_restore::announce::RefusalKind::Boundary { boundary, resolved } => {
+                checkpoint_reconcile::announce::RefusalKind::Boundary { boundary, resolved } => {
                     format!(
                         "INSIDE a protected boundary ({boundary}) ({})",
                         resolved.display()
                     )
                 }
-                checkpoint_restore::announce::RefusalKind::ContentUnmeasurableButWritable(_) => {
+                checkpoint_reconcile::announce::RefusalKind::ContentUnmeasurableButWritable(_) => {
                     "where content could not be measured".to_string()
                 }
-                checkpoint_restore::announce::RefusalKind::StructuralRefusal(e) => {
+                checkpoint_reconcile::announce::RefusalKind::StructuralRefusal(e) => {
                     format!("where execution would refuse ({})", e.code)
                 }
             }

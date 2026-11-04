@@ -459,7 +459,7 @@ fn materialize_driver<D: DirHandle>(
     // THE ONE EFFECT ENGINE: every constructive effect below applies through
     // `crate::engine::apply_site_effect` at THIS sealed site — the same implementation the live
     // restore's write pass runs (the mechanical
-    // same-symbol proof lives in checkpoint-restore's shared_core_proof
+    // same-symbol proof lives in checkpoint-verbs' shared_core_proof
     // suite). Scratch-only policy stays HERE: acquisition re-validation and
     // witnessed emptiness above, scratch delete prohibition below, three-pass
     // ordering and stop-on-first-failure semantics around the loop.

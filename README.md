@@ -251,7 +251,6 @@ be moved forward with `ckpt upgrade`).
 | `checkpoint-diff` | checkpoint and tree diffs |
 | `checkpoint-workspace` | content classes, git facts, `ws status`, the registry, `ws save`, `ws reclaim`, sessions and the stale reclaim |
 | `checkpoint-verbs` | load, take, rescue composition |
-| `checkpoint-restore` | restore facade |
 | `checkpoint-cli` | the `ckpt` binary |
 | `checkpoint-salvage` | independent store scan and reconstruction |
 | `checkpoint-recover` | the `checkpoint-recover` binary: engine-independent file recovery |

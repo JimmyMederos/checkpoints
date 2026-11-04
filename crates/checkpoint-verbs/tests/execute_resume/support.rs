@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::CheckpointError;
-use checkpoint_restore::announce::CapturedPaths;
-use checkpoint_restore::execute::{execute_restore, ExecuteArgs, RestorePlan};
-use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_reconcile::announce::CapturedPaths;
+use checkpoint_reconcile::execute::{execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_verbs::{RescueRef, RescueSink};
 
 pub(super) struct TempRoot(pub(super) PathBuf);
@@ -49,7 +49,7 @@ impl RescueSink for FakeRescue {
             ref_: "restore-rescue@cafe".to_string(),
             head: Some("restore-rescue".to_string()),
             id: None,
-            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }
@@ -67,14 +67,14 @@ pub(super) fn run(
     a: &ExecuteArgs,
     rescue: &FakeRescue,
     captured: Option<&CapturedPaths>,
-) -> Result<checkpoint_restore::execute::ExecuteOutcome, checkpoint_format::CheckpointError> {
+) -> Result<checkpoint_reconcile::execute::ExecuteOutcome, checkpoint_format::CheckpointError> {
     let auth = authority(&root.0);
     // CONFIRM FIRST: the typed token binds this exact plan + root.
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         plan,
         captured,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -86,6 +86,6 @@ pub(super) fn run(
         Some(rescue),
         None,
         captured,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
 }

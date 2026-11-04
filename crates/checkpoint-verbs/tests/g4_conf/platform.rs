@@ -2,8 +2,8 @@
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 #[cfg(unix)]
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::TempDir;
 #[cfg(unix)]

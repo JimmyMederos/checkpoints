@@ -22,13 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_restore::describe::{inspect_intent, RestoreInspection};
-use checkpoint_restore::describe::{RestoreTarget, VERB_RESTORE_FILES};
-use checkpoint_restore::execute::{
+use checkpoint_reconcile::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_reconcile::describe::{inspect_intent, RestoreInspection};
+use checkpoint_reconcile::describe::{RestoreTarget, VERB_RESTORE_FILES};
+use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
 };
-use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_verbs::{RescueRef, RescueSink};
 
 const RESCUE_REF: &str = "restore-rescue@deadbeef";
@@ -56,7 +56,7 @@ impl RescueSink for FakeRescue {
             ref_: self.ref_.to_string(),
             head: Some("restore-rescue".to_string()),
             id: None,
-            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }

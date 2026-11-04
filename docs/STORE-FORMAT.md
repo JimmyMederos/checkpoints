@@ -394,7 +394,7 @@ retired ones.
   malformed `lineage` as an unreadable record. `restore/restore.guard` is an empty
   file used only as an OS advisory lock; it carries no data. Tests: `cli/tests/cli/file_verbs/resolve.rs`,
   `store/tests/gc/rescue.rs :: the_target_and_every_rescue_of_an_open_restore_survive_collection`,
-  `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue`,
+  `verbs/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed`,
   `store/tests/gc/rescue.rs :: a_head_named_by_an_in_flight_restore_intent_is_never_closed`.
 - V14. **A 1.x store.** A schema 1.x store has loose objects only. This engine
   opens it and keeps writing loose objects to it (never a pack, so an older

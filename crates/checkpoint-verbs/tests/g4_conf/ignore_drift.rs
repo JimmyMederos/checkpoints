@@ -1,6 +1,6 @@
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::CapturedPaths;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+use checkpoint_reconcile::announce::CapturedPaths;
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{
     capture_files, epoch_ms, name_head, open_store, rescue_heads, seed_tree, set_current,

@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_restore::announce::Announcement;
-use checkpoint_restore::describe::{
+use checkpoint_reconcile::announce::Announcement;
+use checkpoint_reconcile::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 
 use super::support::{args, authority, FakeRescue, TempRoot};
 
@@ -23,7 +23,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
-        root_override: Some(checkpoint_restore::execute::RootOverrideEvidence {
+        root_override: Some(checkpoint_reconcile::execute::RootOverrideEvidence {
             expected_root_id: "captured-root-identity-1234".into(),
             actual_root_id: "live-root-identity-5678".into(),
         }),
@@ -33,7 +33,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
     std::fs::create_dir_all(&control).unwrap();
 
     // Dry run renders it.
-    let dry = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let dry = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &ExecuteArgs {
@@ -46,7 +46,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap();
     let diff_root = dry
@@ -59,15 +59,15 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
     assert!(diff_root.contains(&"live-root-identity-5678"[..12]));
 
     // Real run renders it too (before any consent refusal we confirm).
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
-    let outcome = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let outcome = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -77,7 +77,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap();
     assert!(outcome
@@ -110,10 +110,10 @@ fn cannot_tell_error_detail_changes_the_consequence_receipt() {
         };
         a.cannot_tell_deletes
             .push(("swap/deep.txt".into(), e.clone()));
-        let assessment = checkpoint_restore::announce::assess_delete_set(
+        let assessment = checkpoint_reconcile::announce::assess_delete_set(
             &a,
             None,
-            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+            checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         );
         RestorePlan::consequence_digest(&a, &assessment).unwrap()
     };
@@ -139,7 +139,7 @@ fn out_of_range_announced_total_refuses_with_typed_code() {
         root_id: auth.identity_summary(),
         rescue_ref: "r".into(),
         rescue_head: None,
-        announced: checkpoint_restore::describe::AnnouncedTotals {
+        announced: checkpoint_reconcile::describe::AnnouncedTotals {
             count: 0,
             total_bytes: u64::MAX, // <- wraps i64 if cast unchecked
             overwrite_count: 0,
@@ -166,7 +166,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
     // typed field of the announcement changes the canonical JSON. A
     // second projection that drops a field would show up here as an
     // unchanged digest.
-    use checkpoint_restore::announce::{
+    use checkpoint_reconcile::announce::{
         Announcement, BlockedWrite, DeleteRow, OverwriteRow, RefusalKind, RefusedWrite,
         RootOverride,
     };
@@ -234,7 +234,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
     };
     let json_of = |a: &Announcement| {
         checkpoint_format::stringify_json(
-            &checkpoint_restore::consequence_json::announcement_json(a).unwrap(),
+            &checkpoint_reconcile::consequence_json::announcement_json(a).unwrap(),
         )
         .unwrap()
     };
@@ -470,7 +470,7 @@ fn assessment_serialization_matches_frozen_never_captured_semantics() {
     // the delete targets ABSENT from the captured set — never the whole
     // set, and [] whenever there are no delete targets even when the set
     // could not be read.
-    use checkpoint_restore::announce::{
+    use checkpoint_reconcile::announce::{
         assess_delete_set, Announcement, CapturedPaths, DeleteRow, DeleteThresholds,
     };
     let thresholds = DeleteThresholds {
@@ -492,7 +492,7 @@ fn assessment_serialization_matches_frozen_never_captured_semantics() {
         |paths: &[&str]| CapturedPaths::Enumerated(paths.iter().map(|p| p.to_string()).collect());
     let js = |a: &Announcement, c: Option<&CapturedPaths>| {
         let assessed = assess_delete_set(a, c, thresholds);
-        checkpoint_restore::consequence_json::assessment_json(&assessed).unwrap()
+        checkpoint_reconcile::consequence_json::assessment_json(&assessed).unwrap()
     };
     let never = |v: &JsonValue| -> Vec<String> {
         match v.as_object().and_then(|o| o.get("never_captured")) {
@@ -553,7 +553,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
         source_tip: None,
         root_override: None,
         delete_paths: vec!["doomed.txt".into()],
-        entries: vec![checkpoint_restore::announce::ManifestEntry::Link {
+        entries: vec![checkpoint_reconcile::announce::ManifestEntry::Link {
             path: "link.txt".into(),
             target: "../elsewhere".into(),
         }],
@@ -567,7 +567,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
         &authority,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -584,7 +584,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
         }),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap();
     match inspect_intent(&control).unwrap() {
@@ -612,16 +612,13 @@ impl Drop for TempDirGuard {
 struct RescueProbe {
     head: Option<String>,
 }
-impl checkpoint_restore::rescue::RescueSink for RescueProbe {
-    fn capture(
-        &self,
-        root: &Path,
-    ) -> Result<checkpoint_restore::rescue::RescueRef, CheckpointError> {
-        Ok(checkpoint_restore::rescue::RescueRef {
+impl checkpoint_reconcile::RescueSink for RescueProbe {
+    fn capture(&self, root: &Path) -> Result<checkpoint_reconcile::RescueRef, CheckpointError> {
+        Ok(checkpoint_reconcile::RescueRef {
             ref_: "outcome-head-rescue".to_string(),
             head: self.head.clone(),
             id: None,
-            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }
@@ -631,7 +628,7 @@ fn describe_delete_set_measures_the_real_resolved_landing_place() {
     // END-TO-END VALUE: the resolved
     // path in targets[] must be the ABSOLUTE handle-observed landing
     // place of a real file, not a hand-built literal.
-    use checkpoint_restore::describe::describe_delete_set;
+    use checkpoint_reconcile::describe::describe_delete_set;
     let dir = std::env::temp_dir().join(format!("ckpt-resolved-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
