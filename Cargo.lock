@@ -157,7 +157,6 @@ name = "checkpoint-conformance"
 version = "0.0.0"
 dependencies = [
  "checkpoint-capture",
- "checkpoint-cas",
  "checkpoint-diff",
  "checkpoint-format",
  "checkpoint-history",
@@ -170,7 +169,6 @@ name = "checkpoint-diff"
 version = "0.0.0"
 dependencies = [
  "checkpoint-capture",
- "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
