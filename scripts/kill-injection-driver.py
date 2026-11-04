@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 
 # Include the requested minimum and older/alternate forms used by libc/git.
@@ -150,6 +151,7 @@ class Controller:
         self.positions = []
         self.prefixes = collections.defaultdict(list)
         self.killed = None
+        self.last_event = None
 
     def owned_pidfd(self, leader):
         before = proc_info(leader)
@@ -260,6 +262,7 @@ class Controller:
         signal.pidfd_send_signal(self.descriptors[pid], sig)
 
     def consume(self, line):
+        self.last_event = line
         if self.killed and self.target["mode"] == "tree":
             return
         matched = LINE.match(line)
@@ -340,15 +343,44 @@ class Controller:
                 and self.ordinals[pid, name] == self.target["ordinal"]):
             self.pending_stop[pid] = (position, name, body)
 
+    def group_death_acknowledged(self, leader, timeout=0):
+        fd = next((fd for task, fd in self.descriptors.items()
+                   if self.leaders[task] == leader), None)
+        if fd is None:
+            return False
+        with selectors.DefaultSelector() as watcher:
+            watcher.register(fd, selectors.EVENT_READ)
+            return bool(watcher.select(timeout=timeout))
+
+    def retire_dead_stop(self, leader):
+        if not self.killed and self.target and any(
+                identity == self.target["process"] and self.leaders[task] == leader
+                for task, identity in self.identities.items()):
+            raise Failure("selected process died before the requested target was killed")
+        self.group_stops.pop(leader, None)
+        for task in list(self.pending_stop):
+            if self.leaders[task] == leader:
+                self.pending_stop.pop(task)
+
     def stopped(self, pid):
         leader = self.leaders[pid]
+        if self.group_death_acknowledged(leader):
+            self.retire_dead_stop(leader)
+            return
         stopped = self.group_stops[leader]
         stopped.add(pid)
         # SIGSTOP is a thread-group stop. Every sibling must acknowledge it
         # before any SIGCONT; otherwise one resumed thread can run beyond a
         # candidate while another sibling's old stop is still being decoded.
         live = set()
-        for entry in Path(f"/proc/{leader}/task").iterdir():
+        try:
+            entries = list(Path(f"/proc/{leader}/task").iterdir())
+        except (FileNotFoundError, ProcessLookupError) as error:
+            if self.group_death_acknowledged(leader, timeout=1):
+                self.retire_dead_stop(leader)
+                return
+            raise Failure(f"task directory vanished without original pidfd death acknowledgement: {leader}") from error
+        for entry in entries:
             try:
                 status = (entry / "status").read_text()
             except (FileNotFoundError, ProcessLookupError):
@@ -365,7 +397,13 @@ class Controller:
                 if self.killed and (self.target["mode"] == "tree"
                                     or self.leaders[self.killed["pid"]] == leader):
                     return
-        self.send(pid, signal.SIGCONT)
+        try:
+            self.send(pid, signal.SIGCONT)
+        except ProcessLookupError as error:
+            if self.group_death_acknowledged(leader, timeout=1):
+                self.retire_dead_stop(leader)
+                return
+            raise Failure(f"resume lost process without original pidfd death acknowledgement: {leader}") from error
 
     def completed_stop(self, pid):
         pending = self.pending_stop.pop(pid, None)
@@ -379,13 +417,13 @@ class Controller:
         if any(position[k] != self.target[k] for k in
                ("syscall", "ordinal", "mutation", "fingerprint")):
             raise Failure("target position did not match counting run")
-        self.killed = position
         if self.target["mode"] == "tree":
             # --kill-on-exit sets PTRACE_O_EXITKILL for *every* tracee,
             # including Git children with separate process groups.
             os.killpg(self.process.pid, signal.SIGKILL)
         else:
             self.send(pid, signal.SIGKILL)
+        self.killed = position
 
     def record(self, pid, name, body):
         if not mutating(name, body):
@@ -490,6 +528,7 @@ def run(args):
     started = time.monotonic()
     controller = None
     process = None
+    phase = "launch tracer"
     try:
         with (directory / "stdout").open("wb") as stdout, \
                 (directory / "stderr").open("wb") as stderr, \
@@ -518,11 +557,14 @@ def run(args):
                     buffered += chunk
                     while b"\n" in buffered:
                         line, buffered = buffered.split(b"\n", 1)
+                        phase = "consume trace event"
                         controller.consume(line.decode("utf-8", errors="replace"))
             selector.close()
             if buffered and not (controller.killed and target["mode"] == "tree"):
                 raise Failure("truncated final strace line")
+            phase = "wait tracer exit"
             code = process.wait(timeout=2)
+            phase = "wait owned process death"
             controller.wait_deaths()
             if controller.deferred and not controller.killed:
                 raise Failure("trace ended with unresolved process births: "
@@ -539,6 +581,11 @@ def run(args):
                     "code": code, "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "stdout": (directory / "stdout").read_text(errors="replace"),
                     "stderr": (directory / "stderr").read_text(errors="replace")}
+    except (Failure, OSError, subprocess.SubprocessError) as error:
+        error.kill_injection_context = {"phase": phase,
+            "last_event": controller.last_event if controller else None,
+            "killed": controller.killed if controller else None}
+        raise
     finally:
         if process is not None and process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
@@ -565,7 +612,8 @@ def main():
     try:
         result = run(args)
     except (Failure, OSError, subprocess.SubprocessError) as error:
-        result = {"error": str(error)}
+        result = {"error": str(error), "traceback": traceback.format_exc(),
+                  "context": getattr(error, "kill_injection_context", {})}
     Path(args.artifacts, "result.json").write_text(json.dumps(result))
     return 1 if "error" in result else 0
 

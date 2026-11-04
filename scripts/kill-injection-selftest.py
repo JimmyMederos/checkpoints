@@ -8,6 +8,8 @@ are removed. No dependencies beyond Linux, strace, and Python's stdlib.
 
 import importlib.util
 import json
+import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -132,9 +134,69 @@ os.waitpid(pid, 0)
     return "when=2 injected the second write and second mkdir in each of two tracees"
 
 
+def late_stop_regression():
+    class FakeProcess:
+        pid = 700001
+    # An original owned pidfd is the only authority to retire a vanished
+    # group's notifications. A directory miss alone proves nothing.
+    child = subprocess.Popen([sys.executable, "-S", "-c", "import time; time.sleep(10)"])
+    fd = os.pidfd_open(child.pid)
+    try:
+        fake = child.pid + 1_000_000_000
+        live = driver.Controller(FakeProcess(), "/world", None, "/artifacts", 0)
+        live.identities[fake] = "root.other"
+        live.leaders[fake] = fake
+        live.descriptors[fake] = fd
+        try:
+            live.stopped(fake)
+        except driver.Failure as error:
+            assert "without original pidfd death acknowledgement" in str(error)
+        else:
+            raise AssertionError("bare missing task directory retired a live process")
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        child.wait(timeout=2)
+        selected = {"process": "root.child", "pid": child.pid, "syscall": "write",
+                    "ordinal": 1, "mutation": 1, "fingerprint": "write <ipc> result=ok", "mode": "caller"}
+        late = driver.Controller(FakeProcess(), "/world", selected, "/artifacts", 0)
+        late.identities[child.pid] = "root.child"
+        late.leaders[child.pid] = child.pid
+        late.descriptors[child.pid] = fd
+        late.killed = selected
+        late.group_stops[child.pid].add(child.pid)
+        late.pending_stop[child.pid] = (selected, "write", "write(1, \"x\", 1) = 1")
+        late.consume(f"{child.pid} +++ killed by SIGKILL +++")
+        assert late.killed is selected and not late.group_stops and not late.pending_stop
+        late.killed = None
+        late.pending_stop[child.pid] = (selected, "write", "write(1, \"x\", 1) = 1")
+        try:
+            late.stopped(child.pid)
+        except driver.Failure as error:
+            assert "selected process died before" in str(error)
+        else:
+            raise AssertionError("dead selected process became a synthetic hit")
+        assert late.killed is None
+        def failed_signal(*_args):
+            raise ProcessLookupError("selected process vanished before signal delivery")
+        late.send = failed_signal
+        try:
+            late.completed_stop(child.pid)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("failed SIGKILL was accepted")
+        assert late.killed is None
+    finally:
+        if child.poll() is None:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            child.wait(timeout=2)
+        os.close(fd)
+
+
 def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
     evidence = [when_semantics(directory)]
+    late_stop_regression()
+    evidence.append("late stop/exit acknowledgements require original pidfd death proof; missed/failed kills remain failures")
     counted, _world = invoke(directory, "count")
     positions = counted["positions"]
     assert all(p["cpu"] == counted["affinity"][0] for p in positions)
@@ -210,6 +272,9 @@ def main(directory):
         assert "target counted position was never reached" in str(error), error
     else:
         raise AssertionError("an absent target was reported covered")
+    diagnostics = json.loads((directory / "missing-target" / "result.json").read_text())
+    assert isinstance(diagnostics["error"], str) and "Traceback" in diagnostics["traceback"]
+    assert diagnostics["context"]["phase"] and diagnostics["context"]["killed"] is None
     evidence.append("missing target fails explicitly; vanished tracees never become synthetic hits")
     # Historical clone identity must never grant authority to signal a
     # non-traced task, nor accept a task traced by some other controller.
