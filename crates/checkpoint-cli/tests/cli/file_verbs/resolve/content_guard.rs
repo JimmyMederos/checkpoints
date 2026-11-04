@@ -1,8 +1,11 @@
-use super::super::support::{run, run_crash, run_paused, TempDir};
+use super::super::support::{run, run_paused};
+#[cfg(unix)]
+use super::super::support::{run_crash, TempDir};
 use super::{
     age, assert_stopped_untouched, code_of, edit_all, edited, files, interrupted_load, phase,
     project, rescues_made_since, saved, some_rescue_holds, write, LOAD_YES,
 };
+#[cfg(unix)]
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
