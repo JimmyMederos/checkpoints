@@ -82,9 +82,14 @@ fn start(bin: &Path, tree: &Path, own_cwd: bool) -> Child {
         command.arg("cwd");
     }
     let child = command.spawn().unwrap();
+    // The leader's cwd goes unreadable early in its exit, before the kernel
+    // reports it as a zombie: wait for both, or a loaded machine can see
+    // `State: R` in the gap.
     let leader_gone = (0..300).any(|_| {
         std::thread::sleep(Duration::from_millis(10));
         std::fs::read_link(format!("/proc/{}/cwd", child.id())).is_err()
+            && std::fs::read_to_string(format!("/proc/{}/status", child.id()))
+                .is_ok_and(|status| status.contains("State:\tZ"))
     });
     assert!(leader_gone, "the leader never exited");
     child
