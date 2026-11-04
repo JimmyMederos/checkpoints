@@ -1051,10 +1051,14 @@ path, or a slot folder of `<project>.ws`).
   record `recycled` (its rescue stamped, as a reclaimed one's), the new one
   `ready` (`recycled_from` names the old). Every directory a removal or a
   rename touched is synced before the next phase is recorded, in every mode;
-  the staged files are never synced, in any mode: they are copies the store
-  holds, and each is checked (bits, bytes, link target) right before it is
-  placed, and written again from the store when it is missing, torn or wrong,
-  so `--no-sync` changes nothing for a recycle. A commit the repository no
+  the staged files are never synced: they are copies the store holds, each
+  checked (bits, bytes, link target) right before it is placed and written
+  again from the store when it is missing, torn or wrong. The placed files'
+  bytes are made durable (each `fdatasync`ed, never a filesystem-wide sync)
+  before git is switched; `--no-sync` skips that. A carried root that is a
+  link or a file, not a directory, is not recycled
+  (`ws/recycle-root-not-directory`); every check that could refuse later is
+  made before the first removal. A commit the repository no
   longer has when `--continue` runs refuses `ws/recycle-commit-gone`.
 - **What stays.** The tree keeps its path, its git worktree registration and
   every file whose content and mode the new commit has unchanged (same inode,
@@ -1094,8 +1098,10 @@ path, or a slot folder of `<project>.ws`).
   private name is removed by `--continue` only when it is, byte for byte, the
   rescued file missing beside it; otherwise it is named and the run refuses
   (`ws/aside-entry`). `--abandon` after git was touched leaves git as it
-  stands and names the branch it made, where HEAD and the index are, and the
-  commands that remove them.
+  stands and says where the branch it made, HEAD and the index are, and how
+  to drop them without losing work (never `--force`, never `branch -D`); a
+  branch the recycle made that has moved since holds work and is left
+  (`ws/recycle-branch-moved` from `--continue`).
 - **Output.** Text: what was taken, git, how many files were removed,
   written and kept, the carried build output's size, the rescue and the
   command that restores it, the time of each step, notes and tool state.

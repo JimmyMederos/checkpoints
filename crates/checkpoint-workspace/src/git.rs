@@ -155,7 +155,11 @@ pub(crate) fn run_on_index(
     run_full(root, &[], Some(index), input, args)
 }
 
-fn run_configured(root: &Path, config: &[&str], args: &[&str]) -> Result<Vec<u8>, GitError> {
+pub(crate) fn run_configured(
+    root: &Path,
+    config: &[&str],
+    args: &[&str],
+) -> Result<Vec<u8>, GitError> {
     run_full(root, config, None, None, args)
 }
 

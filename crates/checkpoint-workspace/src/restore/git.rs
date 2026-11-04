@@ -748,7 +748,15 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
         return None;
     }
     let text = std::fs::read_to_string(dotgit).ok()?;
+    // A relative `gitdir:` (`worktree.useRelativePaths`) is relative to the
+    // `.git` file's directory, and the back-pointer to the admin directory:
+    // never to this process's working directory (review round 2, 7b).
     let admin = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    let admin = if admin.is_relative() {
+        dotgit.parent()?.join(admin)
+    } else {
+        admin
+    };
     let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
     let real = std::fs::canonicalize(&admin).ok()?;
     if real.parent() != Some(worktrees.as_path()) || !real.is_dir() {
@@ -756,7 +764,13 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     }
     let back = std::fs::read_to_string(real.join("gitdir")).ok()?;
     let back = PathBuf::from(back.trim());
+    let back = if back.is_relative() {
+        real.join(back)
+    } else {
+        back
+    };
     let canonical = |p: &Path| -> Option<PathBuf> {
+        let p = checkpoint_fs::lexical_resolve(p);
         let parent = std::fs::canonicalize(p.parent()?).ok()?;
         Some(parent.join(p.file_name()?))
     };

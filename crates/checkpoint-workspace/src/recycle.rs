@@ -123,6 +123,10 @@ pub const RECYCLE_SCHEMA: i64 = 1;
 pub const METHOD_RECYCLE: &str = "recycle";
 /// Rounds of save-and-prove for a tree that changes under the first.
 const MAX_ROUNDS: u32 = 3;
+/// What a staged entry was checked as: inode, mtime and ctime (a link has
+/// no inode recorded).
+type StagedId = (Option<u64>, i128, Option<i128>);
+
 /// `recycle.git_step` values (see [`RecycleInfo::git_step`]).
 const GIT_BRANCH_MADE: &str = "branch-made";
 const GIT_HEAD_MOVED: &str = "head-moved";
@@ -734,17 +738,13 @@ fn deep_check(
     {
         return Err(fail("ws/recycle-path-conflict", why));
     }
-    if let Some(root) =
-        root_not_ignored_by(&source.common_dir, &source.commit, &roots, registry.store())?
-    {
-        return Err(fail(
-            "ws/recycle-root-not-ignored",
-            format!(
-                "the new commit's .gitignore rules do not ignore {root}, which `.ckptignore` \
-                 carries forward: `git status` would show it in the recycled tree"
-            ),
-        ));
-    }
+    carried_roots_check(
+        tree,
+        &source.common_dir,
+        &source.commit,
+        &roots,
+        registry.store(),
+    )?;
     // The tree's own configuration (its `config.worktree`, say) applies to
     // what a checkout in it writes: judged as `ws new` judges the project's.
     let mut check = crate::create::AttrCheck::start(tree, registry.store(), new_tree.tree.to_hex());
@@ -846,7 +846,7 @@ fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
             "ws/recycle-staged",
             format!(
                 "{} has staged changes; the index is replaced by a recycle, so they would be \
-                 lost. Commit them or unstage them (`git -C {} restore --staged .`)",
+                 lost. Commit them (or stash them: `git -C {} stash`), then run it again",
                 tree.display(),
                 q(&tree.to_string_lossy())
             ),
@@ -868,7 +868,60 @@ fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
 /// the commit's `.gitignore` files on the way to each root, the
 /// repository's `info/exclude` and the user's global excludes, asked of git
 /// itself (`check-ignore`) in a scratch repository in the store's `tmp/`.
+/// Every carried-forward root must be a real directory (`.ckptignore`
+/// matches by path, git's `dir/` patterns match only a directory, so a link
+/// or a file there can be ignored by one and not the other), and one git
+/// ignores under the new commit's rules. Asked before anything is changed
+/// (at plan time and again right before the clearing): the same question
+/// asked after the placing can only stop a half-converted tree (review
+/// round 2, finding 3).
+fn carried_roots_check(
+    tree: &Path,
+    common: &Path,
+    commit: &str,
+    roots: &[String],
+    store: &Path,
+) -> Result<(), CheckpointError> {
+    for root in roots {
+        match std::fs::symlink_metadata(tree.join(root)) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(meta) => {
+                return Err(fail(
+                    "ws/recycle-root-not-directory",
+                    format!(
+                        "{root}, which `.ckptignore` carries forward, is a {} and not a \
+                         directory: git's directory patterns may not ignore it under the new \
+                         commit, so this tree is not recycled",
+                        if meta.file_type().is_symlink() {
+                            "symbolic link"
+                        } else {
+                            "file"
+                        }
+                    ),
+                ))
+            }
+            Err(err) => {
+                return Err(fail(
+                    "ws/cannot-tell",
+                    format!("{root} could not be looked at: {err}"),
+                ))
+            }
+        }
+    }
+    if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store)? {
+        return Err(fail(
+            "ws/recycle-root-not-ignored",
+            format!(
+                "the new commit's .gitignore rules do not ignore {root}, which `.ckptignore` \
+                 carries forward: `git status` would show it in the recycled tree"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn root_not_ignored_by(
+    tree: &Path,
     common: &Path,
     commit: &str,
     roots: &[String],
@@ -916,10 +969,20 @@ fn root_not_ignored_by(
             std::fs::write(scratch.join(".git/info/exclude"), exclude)
                 .map_err(|e| cannot(e.to_string()))?;
         }
+        // The excludes file the tree itself uses (its repository's or its
+        // `config.worktree`'s `core.excludesFile`; else the user's default,
+        // which the scratch reads the same way).
+        let excludes = git_run(tree, &["config", "--path", "--get", "core.excludesFile"])
+            .map(crate::create::git_text)
+            .ok()
+            .filter(|p| !p.is_empty());
+        let setting = excludes.map(|p| format!("core.excludesFile={p}"));
+        let config: Vec<&str> = setting.iter().map(String::as_str).collect();
         for root in roots {
             std::fs::create_dir_all(scratch.join(root)).map_err(|e| cannot(e.to_string()))?;
-            match git_run(
+            match crate::git::run_configured(
                 &scratch,
+                &config,
                 &["check-ignore", "-q", "--no-index", &format!("{root}/")],
             ) {
                 Ok(_) => {}
@@ -1055,6 +1118,9 @@ struct Run<'r> {
     new: Record,
     tree_path: PathBuf,
     threads: usize,
+    /// Make the placed files' bytes durable before git is switched (not
+    /// under `--no-sync`).
+    durable: bool,
     /// The new commit's tree as git has it, and its manifest with the modes
     /// a checkout gives under this umask.
     git_tree: GitTree,
@@ -1410,6 +1476,18 @@ impl Run<'_> {
                 refused.push(aside.clone());
                 continue;
             };
+            // The rescue's copy must be in the store, whole (read back and
+            // re-hashed), before this one goes (review round 2, finding 5).
+            let held = checkpoint_format::ContentHash::new(hex.clone())
+                .and_then(|h| reader.blobs.read_bytes(&h))
+                .is_ok();
+            if !held {
+                refused.push(format!(
+                    "{aside} (a copy of {original}, whose rescued bytes the store could not \
+                     serve whole)"
+                ));
+                continue;
+            }
             // Removed through the same last look: its content, re-read on
             // the handle the unlink acts on, must still be the rescued one.
             tree.remove_entry_no_xdev_guarded(aside, &|existing| {
@@ -1524,8 +1602,12 @@ impl Run<'_> {
         let mut write = Vec::new();
         for entry in self.checkout.entries() {
             let path = entry.path();
-            let same =
-                present.contains(path) && held.get(path).is_some_and(|old| same_entry(old, entry));
+            // A file hard-linked elsewhere is rewritten, so the result is
+            // git's checkout (a file of its own), not a link to another one
+            // (review round 2, finding 7a).
+            let same = present.contains(path)
+                && held.get(path).is_some_and(|old| same_entry(old, entry))
+                && single_link(&self.tree_path.join(path));
             if same {
                 keep.insert(path.to_string());
             } else {
@@ -1697,11 +1779,7 @@ impl Run<'_> {
     /// Is the staged entry at `rel` (in `dir`) exactly `want`: its kind, its
     /// permission bits, its bytes or link target? Returns the inode and
     /// mtime it was judged with.
-    fn staged_is(
-        dir: &PlatformRootedDir,
-        rel: &str,
-        want: &ManifestEntry,
-    ) -> Option<(Option<u64>, i128)> {
+    fn staged_is(dir: &PlatformRootedDir, rel: &str, want: &ManifestEntry) -> Option<StagedId> {
         let meta = dir.metadata(rel).ok()??;
         match want {
             ManifestEntry::File {
@@ -1722,13 +1800,19 @@ impl Run<'_> {
                 let facts = meta.facts?;
                 let (_, got) = dir.hash_file_streaming(rel, budget).ok()??;
                 let after = dir.metadata(rel).ok()??.facts?;
-                (got == *hash && after.inode == facts.inode && after.mtime_ns == facts.mtime_ns)
-                    .then_some((facts.inode, facts.mtime_ns))
+                (got == *hash
+                    && after.inode == facts.inode
+                    && after.mtime_ns == facts.mtime_ns
+                    && after.ctime_ns == facts.ctime_ns)
+                    .then_some((facts.inode, facts.mtime_ns, facts.ctime_ns))
             }
             ManifestEntry::Link { target, .. } => {
                 let now = dir.symlink_target(rel).ok()??;
-                (meta.kind == EntryKind::Symlink && now == *target)
-                    .then_some((None, meta.facts.map_or(0, |f| f.mtime_ns)))
+                (meta.kind == EntryKind::Symlink && now == *target).then_some((
+                    None,
+                    meta.facts.map_or(0, |f| f.mtime_ns),
+                    None,
+                ))
             }
             _ => None,
         }
@@ -1862,7 +1946,7 @@ impl Run<'_> {
             Some(meta) if meta.kind == EntryKind::Dir => Some(container.open_child_root("files")?),
             _ => None,
         };
-        let mut sources: Vec<(ManifestEntry, String, (Option<u64>, i128))> = Vec::new();
+        let mut sources: Vec<(ManifestEntry, String, StagedId)> = Vec::new();
         let mut redo: Vec<ManifestEntry> = Vec::new();
         for entry in need {
             match files_dir
@@ -1911,7 +1995,7 @@ impl Run<'_> {
         sources.sort_by(|a, b| a.0.path().cmp(b.0.path()));
         let mut touched: BTreeSet<String> = BTreeSet::new();
         let mut first = true;
-        for (entry, dir, (inode, mtime)) in &sources {
+        for (entry, dir, (inode, mtime, ctime)) in &sources {
             let rel = entry.path().to_string();
             let up = rel.rsplit_once('/').map(|(u, _)| u.to_string());
             if let Some(up) = &up {
@@ -1935,6 +2019,22 @@ impl Run<'_> {
             }
             touched.insert(String::new());
             let from = format!("{sname}/{dir}/{rel}");
+            // Still the very file that was checked (a rewrite in place since
+            // moves its ctime, whatever it does to the mtime): else nothing
+            // more is placed, and the next run checks it again.
+            if inode.is_some() {
+                let now = parent.metadata(&from)?.and_then(|m| m.facts);
+                if now.map(|f| (f.inode, f.mtime_ns, f.ctime_ns)) != Some((*inode, *mtime, *ctime))
+                {
+                    return Err(fail(
+                        "ws/recycle-staging",
+                        format!(
+                            "the staged {rel} changed after it was checked; nothing more was \
+                             placed: `--continue` checks it again"
+                        ),
+                    ));
+                }
+            }
             if let Err(err) = parent.rename_noreplace(&from, &format!("{tname}/{rel}")) {
                 return Err(self.stopped(refusal(
                     "ws/recycle-path-taken",
@@ -2285,16 +2385,35 @@ impl Run<'_> {
             }
             match git_run(&common, &["rev-parse", "--verify", "--quiet", &full]) {
                 Ok(out) if ours && crate::create::git_text(out.clone()) == info.commit => {}
+                Ok(out) if ours => {
+                    // This recycle's branch, moved on since it stopped:
+                    // commits were made on it. They are kept; nothing is
+                    // switched over them.
+                    return Err(fail(
+                        "ws/recycle-branch-moved",
+                        format!(
+                            "branch {branch}, which this recycle made at {}, is now at {}: \
+                             commits were made on it since the recycle stopped. They are kept \
+                             and git was not switched further. Keep working there (the tree is \
+                             not a registered workspace until this finishes), or `ckpt ws new {} \
+                             --abandon` to let go of it with the branch and the commits as they \
+                             are",
+                            short(&info.commit),
+                            short(&crate::create::git_text(out)),
+                            self.new.name
+                        ),
+                    ));
+                }
                 Ok(_) => {
                     return Err(fail(
                         "ws/recycle-branch-taken",
                         format!(
-                            "branch {branch} exists and is not one this recycle made (it was \
-                             made after the recycle looked); the tree holds the files of {} but \
-                             git was not switched. Delete that branch or `ckpt ws new {} \
-                             --abandon`",
-                            short(&info.commit),
-                            self.new.name
+                            "a branch {branch} exists that this recycle did not make (it was \
+                             made after the recycle looked); it was left alone and git was not \
+                             switched. Pick another name for one of them: `ckpt ws new {} \
+                             --abandon` lets go of this recycle (the tree keeps the files of {})",
+                            self.new.name,
+                            short(&info.commit)
                         ),
                     ))
                 }
@@ -2313,6 +2432,44 @@ impl Run<'_> {
                             format!("git could not make branch {branch}: {}", e.reason()),
                         )
                     })?;
+                }
+            }
+        }
+        if moved {
+            // HEAD was moved by an earlier run of this operation, and the
+            // index may still be the old one. Whatever it is, it must hold
+            // nothing staged: it must be exactly the new commit's tree (this
+            // run's index, written already) or exactly the old commit's (not
+            // written yet); anything else was staged since and would be lost
+            // when the index is replaced (review round 2, finding 2). HEAD is
+            // left first and the index second, so a crash between them is
+            // this case.
+            let same_as = |rev: &str| {
+                git_run(&tree, &["diff-index", "--cached", "--quiet", rev, "--"]).is_ok()
+            };
+            let old_head = info.git.as_ref().and_then(|g| g.head.clone());
+            let clean = same_as(&info.commit) || old_head.as_deref().is_some_and(same_as);
+            if !clean {
+                return Err(fail(
+                    "ws/recycle-staged",
+                    format!(
+                        "the index of {} holds changes staged after the recycle stopped (it is \
+                         neither the old commit's nor the new one's); it would be replaced, so \
+                         nothing was changed. Commit them or unstage them, then `--continue`",
+                        tree.display()
+                    ),
+                ));
+            }
+            if let crate::reclaim::VcsReclaim::Git(facts) = crate::reclaim::vcs::probe(&tree) {
+                if let Some(kind) = facts.in_progress {
+                    return Err(fail(
+                        "ws/vcs-in-progress",
+                        format!(
+                            "a {kind} was started in {} after the recycle stopped; finish or \
+                             abort it, then `--continue`",
+                            tree.display()
+                        ),
+                    ));
                 }
             }
         }
@@ -2379,6 +2536,92 @@ impl Run<'_> {
             ),
             commands: Vec::new(),
         })
+    }
+
+    /// `fdatasync` every file at `paths` in the tree, a few at a time on a
+    /// small pool of threads: never a filesystem-wide sync, which waits for
+    /// every dirty page of the disk, other processes' builds included.
+    fn sync_files(&self, paths: &[String]) -> Result<(), CheckpointError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // Measured on 544 placed files (round 2): one at a time 1.7-2.2 s;
+        // 8 threads 0.9 s (1.05 s right after a build); writeback started
+        // for all first, then 8 threads, 0.25-0.54 s (0.26 s after a build).
+        let threads = 8;
+        let tree = self.open_tree()?;
+        let opened: Vec<std::fs::File> = paths
+            .iter()
+            .filter_map(|rel| tree.open_regular_file(rel).ok().flatten())
+            .collect();
+        for file in &opened {
+            checkpoint_fs::start_writeback(file);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(opened.len()) {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(file) = opened.get(i) else { break };
+                    if let Err(err) = file.sync_data() {
+                        *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(err.to_string());
+                    }
+                });
+            }
+        });
+        if let Some(why) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(fail(
+                "ws/recycle-not-durable",
+                format!(
+                    "the placed files could not be made durable ({why}); git was not switched: \
+                     `--continue` tries again"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The checks that also run when git is switched, made right before the
+    /// first removal: the tree is still a registered worktree of the
+    /// repository, git is where the recycle saw it (HEAD, nothing staged, no
+    /// detached commit, no operation in progress), and the carried roots
+    /// are real directories the new commit's rules ignore.
+    fn before_clearing(&self) -> Result<(), CheckpointError> {
+        let info = self.info();
+        let common = PathBuf::from(&info.common_dir);
+        if registration_of(&self.tree_path.join(".git"), &common).is_none() {
+            return Err(fail(
+                "ws/recycle-not-linked",
+                format!(
+                    "{} is no longer a registered worktree of {}; nothing was removed",
+                    self.tree_path.display(),
+                    common.display()
+                ),
+            ));
+        }
+        let symbolic = git_run(&self.tree_path, &["symbolic-ref", "-q", "HEAD"])
+            .map(crate::create::git_text)
+            .ok();
+        let head_now = git_run(
+            &self.tree_path,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+        )
+        .map(crate::create::git_text)
+        .ok();
+        self.last_git_look(&self.tree_path, symbolic.as_deref(), head_now.as_deref())?;
+        let roots: Vec<String> = self
+            .proof
+            .as_ref()
+            .map(|p| {
+                p.walked
+                    .ignored_roots
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        carried_roots_check(&self.tree_path, &common, &info.commit, &roots, &self.store)
     }
 
     /// Record how far switching git got (before the step it names).
@@ -2586,6 +2829,9 @@ impl Run<'_> {
             } else {
                 self.stage(&diff)?;
             }
+            // Everything that could refuse later is asked before the first
+            // removal too, so a refusal never leaves a half-converted tree.
+            self.before_clearing()?;
             self.clear(&diff)?;
             self.counts.kept = diff.keep.len() as u64;
             self.counts.written = 0;
@@ -2598,6 +2844,24 @@ impl Run<'_> {
             // placed again, whatever phase the record says.
             self.place()?;
             if phase == RECYCLE_PLACING {
+                // The placed files' bytes are durable before the phase that
+                // trusts them is recorded (their staged copies never were):
+                // this run's own, or, resumed, every file of the commit.
+                if self.durable {
+                    let t = Instant::now();
+                    let paths: Vec<String> = if resumed {
+                        self.checkout
+                            .entries()
+                            .iter()
+                            .filter(|e| matches!(e, ManifestEntry::File { .. }))
+                            .map(|e| e.path().to_string())
+                            .collect()
+                    } else {
+                        self.placed.keys().cloned().collect()
+                    };
+                    self.sync_files(&paths)?;
+                    self.timings.push(("sync", ms(t)));
+                }
                 self.set_phase(RECYCLE_ATTACHING)?;
                 crash_point("ws-recycle:placed-git-unswitched");
             }
@@ -2756,6 +3020,18 @@ fn same_entry(old: &ManifestEntry, new: &ManifestEntry) -> bool {
         (ManifestEntry::Link { target: a, .. }, ManifestEntry::Link { target: b, .. }) => a == b,
         _ => false,
     }
+}
+
+/// The file at `path` has no other name (a link has none to count).
+#[cfg(unix)]
+fn single_link(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || m.nlink() <= 1)
+}
+
+#[cfg(not(unix))]
+fn single_link(_path: &Path) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -3057,6 +3333,7 @@ pub fn execute(
         old: plan.old.clone(),
         new: new.clone(),
         tree_path: canonical,
+        durable: source.request.durability == Durability::Durable,
         threads: source.request.threads,
         git_tree,
         checkout,
@@ -3474,6 +3751,7 @@ pub fn resume(
         old,
         new,
         tree_path,
+        durable: request.durability == Durability::Durable,
         threads: request.threads,
         git_tree,
         checkout,
@@ -3628,7 +3906,7 @@ fn abandon_run(mut run: Run<'_>, from: RecycledFrom) -> Result<RecycleReport, Ch
         notes.push(format!(
             "abandoned after files were removed from {}: nothing more was removed or put back. \
              The tree is left as it stands and is no longer a registered workspace{}; git still \
-             has it registered as a worktree (`git worktree remove --force {}` drops it). The \
+             has it registered as a worktree (how to drop it safely is below). The \
              previous agent's work is in its rescue: `ckpt ws restore {} --to <dir>`{}",
             run.tree_path.display(),
             if marker_removed {
@@ -3636,7 +3914,6 @@ fn abandon_run(mut run: Run<'_>, from: RecycledFrom) -> Result<RecycleReport, Ch
             } else {
                 ""
             },
-            q(&run.tree_path.to_string_lossy()),
             from.workspace_id,
             staging_kept
                 .map(|s| format!(
@@ -3698,13 +3975,37 @@ fn git_left(run: &Run<'_>) -> Option<String> {
         .map(crate::create::git_text)
         .ok();
     let mut out = Vec::new();
+    let mut branch_command = None;
     if let (Some(branch), Some(_)) = (&info.branch, &info.git_step) {
         let full = format!("refs/heads/{branch}");
-        if git_run(common, &["rev-parse", "--verify", "--quiet", &full]).is_ok() {
-            out.push(format!(
-                "the recycle made branch {branch} at {} and left it",
-                short(&info.commit)
-            ));
+        if let Ok(tip) = git_run(common, &["rev-parse", "--verify", "--quiet", &full]) {
+            let tip = crate::create::git_text(tip);
+            let elsewhere = checked_out_elsewhere(common, &full, tree);
+            if tip == info.commit && elsewhere.is_none() {
+                out.push(format!(
+                    "the recycle made branch {branch} at {}, and it is still there with nothing \
+                     on it but that commit",
+                    short(&info.commit)
+                ));
+                // Deletes the branch only while it still points at that very
+                // commit: anything committed on it since makes git refuse.
+                branch_command = Some(format!(
+                    "git -C {} update-ref -d {} {}",
+                    q(&info.common_dir),
+                    q(&full),
+                    info.commit
+                ));
+            } else {
+                out.push(format!(
+                    "branch {branch} (made by this recycle at {}) is now at {}{}: it holds work \
+                     made since; it is yours, keep it",
+                    short(&info.commit),
+                    short(&tip),
+                    elsewhere
+                        .map(|w| format!(" and is checked out in {w}"))
+                        .unwrap_or_default()
+                ));
+            }
         }
     }
     let old = info.git.as_ref();
@@ -3714,7 +4015,7 @@ fn git_left(run: &Run<'_>) -> Option<String> {
                 .and_then(|g| g.branch.as_deref())
                 .map(|b| format!("refs/heads/{b}"))
                 .as_deref();
-    if moved || !out.is_empty() {
+    {
         out.push(format!(
             "the tree's HEAD is {} ({}); its index is {}",
             symbolic.as_deref().unwrap_or("detached"),
@@ -3725,21 +4026,19 @@ fn git_left(run: &Run<'_>) -> Option<String> {
                 "the old one"
             }
         ));
-        let mut commands = vec![format!(
-            "git -C {} worktree remove --force {}",
+        let mut steps = vec![format!(
+            "move out of the tree anything you want to keep, then `git -C {} worktree remove \
+             {}` (git refuses while it holds changes or untracked files; `--force` would \
+             delete everything in it, the carried build output and any work included)",
             q(&info.common_dir),
             q(&tree.to_string_lossy())
         )];
-        if let (Some(branch), Some(_)) = (&info.branch, &info.git_step) {
-            commands.push(format!(
-                "git -C {} branch -D {}",
-                q(&info.common_dir),
-                q(branch)
-            ));
+        if let Some(command) = branch_command {
+            steps.push(format!("then `{command}`"));
         }
-        out.push(format!("to remove them: {}", commands.join(" && ")));
+        out.push(format!("to drop them: {}", steps.join(", ")));
     }
-    (!out.is_empty()).then(|| format!("git: {}", out.join("; ")))
+    Some(format!("git: {}", out.join("; ")))
 }
 
 /// Remove the tree's marker when it is the old workspace's or this
