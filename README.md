@@ -260,14 +260,12 @@ be moved forward with `ckpt upgrade`).
 ## History
 
 This engine began as a Rust rebuild of an earlier JavaScript implementation, and
-was certified against it as a byte-compatible oracle: the golden stores in
-`checkpoint-conformance/` were minted by that implementation. It is retired, and
-this repository is the product. Tests that ran differentially against the old
-engine remain in the tree and are marked `#[ignore]`; they run only when
-`CHECKPOINT_JS_ORACLE` points at a copy of it (and Node is installed), with
-`cargo test -- --ignored`. A normal `cargo test --workspace` does not need
-either. A few identifiers in those tests and in the public API still say "js"
-or "frozen"; they name that history and are not a runtime dependency.
+was certified against it as a byte-compatible oracle. That implementation is
+retired; the differential tests that required it have been removed. The golden
+stores in `checkpoint-conformance/` and the ordinary tests that read them remain,
+along with `checkpoint-conformance/gen/*.mjs`, which record how those stores were
+minted. A normal `cargo test --workspace` needs no copy of the retired engine.
+Some fixture and API identifiers still say "js" or "frozen" to record that history.
 
 ## License
 

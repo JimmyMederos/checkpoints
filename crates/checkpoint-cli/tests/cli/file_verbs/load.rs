@@ -1,8 +1,6 @@
 use checkpoint_format::{canonical_bytes, JsonValue};
 
-use super::support::{
-    initialize, json, normalized, normalized_json_tree, run, run_crash, run_js, tree_bytes, TempDir,
-};
+use super::support::{initialize, json, run, run_crash, tree_bytes, TempDir};
 
 fn current(cwd: &std::path::Path) -> String {
     checkpoint_format::parse_json(
@@ -16,12 +14,8 @@ fn current(cwd: &std::path::Path) -> String {
     .to_string()
 }
 
-fn move_to_side(cwd: &std::path::Path, js: bool) {
-    let outcome = if js {
-        run_js(cwd, &["fork", "main", "side", "--load", "--yes"])
-    } else {
-        run(cwd, &["fork", "main", "side", "--load", "--yes"])
-    };
+fn move_to_side(cwd: &std::path::Path) {
+    let outcome = run(cwd, &["fork", "main", "side", "--load", "--yes"]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert_eq!(current(cwd), "side");
 }
@@ -33,8 +27,8 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 #[test]
 fn load_real_binary_restores_files_moves_pointer_and_reports_json_and_text() {
     let temp = TempDir::new("load-happy");
-    initialize(&temp.0, false);
-    move_to_side(&temp.0, false);
+    initialize(&temp.0);
+    move_to_side(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     std::fs::write(temp.0.join("work/extra.txt"), b"extra\n").unwrap();
     let out = run(
@@ -89,7 +83,7 @@ fn load_real_binary_restores_files_moves_pointer_and_reports_json_and_text() {
 #[test]
 fn load_dry_run_and_unconfirmed_ceremony_change_no_bytes() {
     let temp = TempDir::new("load-dry");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     let before_tree = tree_bytes(&temp.0.join("work"));
     let before_store = tree_bytes(&temp.0.join(".checkpoints"));
@@ -116,7 +110,7 @@ fn load_missing_operand_opens_store_before_usage_and_bad_key_precedes_motion() {
     let absent = run(&temp.0, &["load"]);
     assert_eq!(absent.code, 1);
     assert!(absent.stderr.contains("cli/no-project"));
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     let before = tree_bytes(&temp.0.join(".checkpoints"));
     let bad_key = run(
         &temp.0,
@@ -129,7 +123,7 @@ fn load_missing_operand_opens_store_before_usage_and_bad_key_precedes_motion() {
 #[test]
 fn load_argv_defaults_missing_head_and_at_value_match_the_frozen_boundary() {
     let temp = TempDir::new("load-argv");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
 
     let missing = run(&temp.0, &["load", "does-not-exist", "--yes"]);
     assert_eq!(missing.code, 1);
@@ -173,7 +167,7 @@ fn load_argv_defaults_missing_head_and_at_value_match_the_frozen_boundary() {
 #[test]
 fn load_malformed_head_is_exact_record_bad_id_and_zero_write() {
     let temp = TempDir::new("load-bad-head");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     let head_path = temp.0.join(".checkpoints/heads/main.json");
     let mut head = checkpoint_format::parse_json(&std::fs::read_to_string(&head_path).unwrap())
         .unwrap()
@@ -258,8 +252,8 @@ fn load_pruned_files_lane_moves_only_the_pointer_and_names_cannot_tell() {
     }
 
     let temp = TempDir::new("load-pruned");
-    initialize(&temp.0, false);
-    move_to_side(&temp.0, false);
+    initialize(&temp.0);
+    move_to_side(&temp.0);
     let main = checkpoint_format::parse_json(
         &std::fs::read_to_string(temp.0.join(".checkpoints/heads/main.json")).unwrap(),
     )
@@ -296,7 +290,7 @@ fn load_pruned_files_lane_moves_only_the_pointer_and_names_cannot_tell() {
 #[test]
 fn load_unfinished_restore_and_unusual_deletes_refuse_before_effects() {
     let unfinished = TempDir::new("load-unfinished");
-    initialize(&unfinished.0, false);
+    initialize(&unfinished.0);
     std::fs::write(unfinished.0.join("work/one.txt"), b"changed\n").unwrap();
     let interrupted = run_crash(
         &unfinished.0,
@@ -324,7 +318,7 @@ fn load_unfinished_restore_and_unusual_deletes_refuse_before_effects() {
     assert_eq!(tree_bytes(&unfinished.0.join("work")), before);
 
     let unusual = TempDir::new("load-unusual");
-    initialize(&unusual.0, false);
+    initialize(&unusual.0);
     std::fs::write(unusual.0.join("work/never-one"), b"one").unwrap();
     std::fs::write(unusual.0.join("work/never-two"), b"two").unwrap();
     let before = tree_bytes(&unusual.0.join("work"));
@@ -348,125 +342,10 @@ fn load_unfinished_restore_and_unusual_deletes_refuse_before_effects() {
     assert!(!unusual.0.join("work/never-two").exists());
 }
 
-fn last_load_journal_fact(cwd: &std::path::Path) -> JsonValue {
-    std::fs::read_to_string(cwd.join(".checkpoints/journal.jsonl"))
-        .unwrap()
-        .lines()
-        .filter_map(|line| checkpoint_format::parse_json(line).ok())
-        .filter(|row| {
-            row.as_object()
-                .and_then(|value| value.get("command"))
-                .and_then(JsonValue::as_str)
-                == Some("load")
-        })
-        .map(|row| normalized(&row))
-        .next_back()
-        .expect("load journal row")
-}
-
-fn restore_intent_fact(cwd: &std::path::Path) -> JsonValue {
-    let value = checkpoint_format::parse_json(
-        &std::fs::read_to_string(cwd.join(".checkpoints/restore/restore-intent.json")).unwrap(),
-    )
-    .unwrap();
-    let object = value.as_object().unwrap();
-    JsonValue::Object(checkpoint_format::JsonObject::from(
-        [
-            "record_type",
-            "root",
-            "root_id",
-            "rescue_ref",
-            "rescue_head",
-            "phase",
-            "announced",
-            "confirmed_unusual",
-            "unusual_reasons",
-            "planned_deletes",
-            "planned_writes",
-        ]
-        .map(|key| (key, object.get(key).cloned().unwrap_or(JsonValue::Null))),
-    ))
-}
-
-#[test]
-#[ignore = "intentionally diverges from the retired JS engine: rescue heads carry rescue: true"]
-fn load_compiled_rust_and_frozen_node_match_normalized_journey_and_tree() {
-    let rust = TempDir::new("load-rust-twin");
-    let node = TempDir::new("load-node-twin");
-    initialize(&rust.0, false);
-    initialize(&node.0, true);
-    move_to_side(&rust.0, false);
-    move_to_side(&node.0, true);
-    for cwd in [&rust.0, &node.0] {
-        std::fs::write(cwd.join("work/one.txt"), b"changed\n").unwrap();
-        std::fs::write(cwd.join("work/extra.txt"), b"extra\n").unwrap();
-    }
-    let args = [
-        "load",
-        "main",
-        "--root",
-        "./work",
-        "--yes",
-        "--confirm-unusual",
-        "--json",
-    ];
-    let rust_out = run(&rust.0, &args);
-    let node_out = run_js(&node.0, &args);
-    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
-    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
-    let rust_json = json(&rust_out);
-    let node_json = json(&node_out);
-    for key in ["payload", "plan", "floor_paths", "captured_paths"] {
-        assert!(field(&rust_json, "files")
-            .as_object()
-            .unwrap()
-            .contains_key(key));
-    }
-    assert_eq!(normalized(&rust_json), normalized(&node_json));
-    assert_eq!(
-        tree_bytes(&rust.0.join("work")),
-        tree_bytes(&node.0.join("work"))
-    );
-    assert_eq!(
-        normalized_json_tree(&rust.0.join(".checkpoints/heads"), true),
-        normalized_json_tree(&node.0.join(".checkpoints/heads"), true)
-    );
-    assert_eq!(
-        normalized(
-            &checkpoint_format::parse_json(
-                &std::fs::read_to_string(rust.0.join(".checkpoints/current-head.json")).unwrap(),
-            )
-            .unwrap()
-        ),
-        normalized(
-            &checkpoint_format::parse_json(
-                &std::fs::read_to_string(node.0.join(".checkpoints/current-head.json")).unwrap(),
-            )
-            .unwrap()
-        )
-    );
-    assert_eq!(
-        last_load_journal_fact(&rust.0),
-        last_load_journal_fact(&node.0)
-    );
-    assert_eq!(
-        normalized_json_tree(&rust.0.join(".checkpoints/records"), false),
-        normalized_json_tree(&node.0.join(".checkpoints/records"), false)
-    );
-    assert_eq!(
-        normalized_json_tree(&rust.0.join(".checkpoints/objects"), false),
-        normalized_json_tree(&node.0.join(".checkpoints/objects"), false)
-    );
-    assert_eq!(
-        normalized(&restore_intent_fact(&rust.0)),
-        normalized(&restore_intent_fact(&node.0))
-    );
-}
-
 #[test]
 fn load_stale_at_refuses_before_tree_effects() {
     let temp = TempDir::new("load-stale-at");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     let old = checkpoint_format::parse_json(
         &std::fs::read_to_string(temp.0.join(".checkpoints/heads/main.json")).unwrap(),
     )
@@ -505,47 +384,10 @@ fn load_stale_at_refuses_before_tree_effects() {
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn load_cross_root_requires_consent_then_restores() {
-    let rust = TempDir::new("load-cross-root-rust");
-    let node = TempDir::new("load-cross-root-node");
-    initialize(&rust.0, false);
-    initialize(&node.0, true);
-    for cwd in [&rust.0, &node.0] {
-        std::fs::create_dir_all(cwd.join("other")).unwrap();
-    }
-    let refused = run(&rust.0, &["load", "main", "--root", "./other", "--yes"]);
-    assert_eq!(refused.code, 1);
-    assert!(refused.stderr.contains("REFUSED [files/root-mismatch]"));
-    let args = [
-        "load",
-        "main",
-        "--root",
-        "./other",
-        "--accept-different-root",
-        "--yes",
-        "--json",
-    ];
-    let rust_out = run(&rust.0, &args);
-    let node_out = run_js(&node.0, &args);
-    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
-    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
-    assert_eq!(normalized(&json(&rust_out)), normalized(&json(&node_out)));
-    assert_eq!(
-        std::fs::read(rust.0.join("other/one.txt")).unwrap(),
-        b"saved\n"
-    );
-    assert_eq!(
-        tree_bytes(&rust.0.join("other")),
-        tree_bytes(&node.0.join("other"))
-    );
-}
-
-#[test]
 fn load_files_then_pointer_crash_window_is_reopenable_and_rerunnable() {
     let temp = TempDir::new("load-crash-window");
-    initialize(&temp.0, false);
-    move_to_side(&temp.0, false);
+    initialize(&temp.0);
+    move_to_side(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     let killed = run_crash(
         &temp.0,
@@ -577,7 +419,7 @@ fn load_files_then_pointer_crash_window_is_reopenable_and_rerunnable() {
 #[test]
 fn load_rescue_head_is_independently_loadable_through_the_binary() {
     let temp = TempDir::new("load-rescue-loadable");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"displaced\n").unwrap();
     let first = run(
         &temp.0,

@@ -1,7 +1,6 @@
 use checkpoint_format::JsonValue;
 
-use super::super::support::copy_dir;
-use super::support::{fork_journal_fact, run, run_js, TempDir, World};
+use super::support::{run, World};
 
 #[test]
 fn fork_refusal_precedes_mutation_and_dry_run_is_not_a_flag_of_fork() {
@@ -243,67 +242,5 @@ fn fork_compiled_cli_prefers_a_head_over_the_same_record_prefix() {
             .and_then(JsonValue::as_object)
             .and_then(|head| head.get("forked_from")),
         Some(&JsonValue::from(serial))
-    );
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn fork_real_binary_matches_frozen_javascript_for_the_same_journey() {
-    let source = TempDir::new("fork-differential-source");
-    let source_cwd = source.0.join("box");
-    let source_root = source_cwd.join("work");
-    std::fs::create_dir_all(&source_root).unwrap();
-    std::fs::write(source_root.join("one.txt"), b"one\n").unwrap();
-    let init = run_js(&source_cwd, &["init", "--project", "head-verbs"]);
-    assert_eq!(init.code, 0, "{}", init.stderr);
-    let save = run_js(
-        &source_cwd,
-        &[
-            "save",
-            "--files",
-            "--root",
-            "./work",
-            "--store",
-            ".checkpoints",
-        ],
-    );
-    assert_eq!(save.code, 0, "{}", save.stderr);
-    let twins = TempDir::new("fork-differential-twins");
-    let rust = twins.0.join("rust");
-    let js = twins.0.join("js");
-    copy_dir(&source_cwd, &rust);
-    copy_dir(&source_cwd, &js);
-
-    let rust_out = run(&rust, &["fork", "main", "side", "--yes"]);
-    let js_out = run_js(&js, &["fork", "main", "side", "--yes"]);
-    assert_eq!(
-        rust_out.code, js_out.code,
-        "rust stderr={} js stderr={}",
-        rust_out.stderr, js_out.stderr
-    );
-    assert_eq!(rust_out.stdout, js_out.stdout);
-    assert_eq!(rust_out.stderr, js_out.stderr);
-
-    let rust_head = checkpoint_format::parse_json(
-        &std::fs::read_to_string(rust.join(".checkpoints/heads/side.json")).unwrap(),
-    )
-    .unwrap();
-    let js_head = checkpoint_format::parse_json(
-        &std::fs::read_to_string(js.join(".checkpoints/heads/side.json")).unwrap(),
-    )
-    .unwrap();
-    for key in ["name", "checkpoint_id", "promoted", "forked_from"] {
-        assert_eq!(
-            rust_head.as_object().and_then(|value| value.get(key)),
-            js_head.as_object().and_then(|value| value.get(key)),
-            "head field {key}"
-        );
-    }
-
-    let rust_journal = std::fs::read_to_string(rust.join(".checkpoints/journal.jsonl")).unwrap();
-    let js_journal = std::fs::read_to_string(js.join(".checkpoints/journal.jsonl")).unwrap();
-    assert_eq!(
-        fork_journal_fact(&rust_journal),
-        fork_journal_fact(&js_journal)
     );
 }

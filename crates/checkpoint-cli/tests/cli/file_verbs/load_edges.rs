@@ -1,74 +1,11 @@
 use checkpoint_format::JsonValue;
 
 use super::support::{initialize, run, run_paused, tree_bytes, TempDir};
-#[cfg(unix)]
-use super::support::{json, normalized, run_js};
-
-#[cfg(unix)]
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn load_existing_link_plan_and_announcement_match_frozen_node() {
-    use std::os::unix::fs::symlink;
-
-    let rust = TempDir::new("load-link-rust");
-    let node = TempDir::new("load-link-node");
-    for (cwd, js) in [(&rust.0, false), (&node.0, true)] {
-        let invoke = if js { run_js } else { run };
-        std::fs::create_dir_all(cwd.join("work")).unwrap();
-        std::fs::write(cwd.join("work/target-a"), b"a").unwrap();
-        symlink("target-a", cwd.join("work/link")).unwrap();
-        assert_eq!(invoke(cwd, &["init", "--project", "wave3"]).code, 0);
-        assert_eq!(
-            invoke(
-                cwd,
-                &[
-                    "save",
-                    "--files",
-                    "--root",
-                    "./work",
-                    "--store",
-                    ".checkpoints"
-                ]
-            )
-            .code,
-            0
-        );
-        std::fs::remove_file(cwd.join("work/link")).unwrap();
-        symlink("target-b", cwd.join("work/link")).unwrap();
-    }
-    let args = ["load", "main", "--root", "./work", "--yes", "--json"];
-    let rust_out = run(&rust.0, &args);
-    let node_out = run_js(&node.0, &args);
-    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
-    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
-    let rust_json = json(&rust_out);
-    let node_json = json(&node_out);
-    assert_eq!(normalized(&rust_json), normalized(&node_json));
-    let plan = rust_json
-        .as_object()
-        .and_then(|value| value.get("files"))
-        .and_then(JsonValue::as_object)
-        .and_then(|value| value.get("plan"))
-        .and_then(JsonValue::as_object)
-        .unwrap();
-    for key in ["create", "update", "chmod"] {
-        assert!(!plan
-            .get(key)
-            .and_then(JsonValue::as_array)
-            .unwrap()
-            .iter()
-            .any(|value| value.as_str() == Some("link")));
-    }
-    assert_eq!(
-        std::fs::read_link(rust.0.join("work/link")).unwrap(),
-        std::path::Path::new("target-a")
-    );
-}
 
 #[test]
 fn load_swapped_root_after_planning_refuses_without_store_or_tree_effects() {
     let temp = TempDir::new("load-root-swap");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     let before_store = tree_bytes(&temp.0.join(".checkpoints"));
     let original = temp.0.join("original");
@@ -103,7 +40,7 @@ fn load_swapped_root_after_planning_refuses_without_store_or_tree_effects() {
 #[test]
 fn load_source_tip_moved_after_planning_refuses_without_load_effects() {
     let temp = TempDir::new("load-source-race");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"planned-live\n").unwrap();
     let mut after_intervening_store = Vec::new();
     let mut after_intervening_tree = Vec::new();
@@ -197,7 +134,7 @@ fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn restore_files_refuses_when_the_state_manifest_is_corrupt_not_floorless() {
     let temp = TempDir::new("restore-corrupt-state");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     let blob = main_with_state_lane(&temp.0);
     std::fs::write(temp.0.join("work/extra.txt"), b"stray\n").unwrap();
 

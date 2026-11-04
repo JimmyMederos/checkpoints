@@ -105,42 +105,6 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
     execute(Path::new(BIN), cwd, args)
 }
 
-pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
-    let script = js_oracle("bin/checkpoint.mjs");
-    assert!(
-        script.is_file(),
-        "frozen JS CLI missing: {}",
-        script.display()
-    );
-    let output = Command::new("node")
-        .arg(script)
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
-        .env_remove("CHECKPOINT_RS_NOW_MS")
-        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
-        .output()
-        .expect("run frozen Node CLI");
-    Outcome {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-pub(super) fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("copy mkdir");
-    for entry in std::fs::read_dir(from).expect("copy read dir") {
-        let entry = entry.expect("copy entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("copy type").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).expect("copy file");
-        }
-    }
-}
-
 pub(super) struct World {
     _temp: TempDir,
     pub(super) cwd: PathBuf,
@@ -277,11 +241,4 @@ impl World {
         )
         .expect("append journal");
     }
-}
-
-/// The retired JS engine, reached only by `#[ignore]`d differential tests.
-fn js_oracle(rel: &str) -> std::path::PathBuf {
-    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
-        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
-    std::path::PathBuf::from(dir).join(rel)
 }

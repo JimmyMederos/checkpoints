@@ -13,8 +13,7 @@
 //!   number literal parses as an IEEE-754 double (correctly rounded, same
 //!   as V8), then must satisfy `Number.isInteger` and
 //!   `Number.isSafeInteger` (|n| ≤ 2^53−1). Consequences, each pinned by
-//!   the parser tests and by the differential oracle tests (`tests/oracle.rs`,
-//!   `#[ignore]`d, run against Node): `1e2`/`5.0`/`-0` are accepted and
+//!   the parser tests: `1e2`/`5.0`/`-0` are accepted and
 //!   canonicalize to `100`/`5`/`0`; `1e400` overflows to Infinity and
 //!   refuses `canonical/non-integer`; `9007199254740993` rounds to 2^53 and
 //!   refuses `canonical/unsafe-integer` rather than keeping full precision.
@@ -32,7 +31,7 @@
 //!   only when an astral key competes with a BMP key ≥ U+E000; the
 //!   `"é" vs "z"` pair does NOT distinguish them — byte order and UTF-16
 //!   order agree there. The distinguishing test uses `😀` vs U+E000, and
-//!   the differential oracle battery settles everything against Node).
+//!   key-order tests pin this boundary).
 //! - **Depth bound**: parser and canonicalizer refuse nesting
 //!   past [`parse::MAX_DEPTH`] (1024) — a hostile document refuses, never
 //!   stack-overflows, because both are iterative with explicit heap stacks.

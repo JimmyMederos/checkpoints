@@ -13,9 +13,8 @@
 //!
 //! The tool began as a port of a standalone JavaScript recovery script and
 //! keeps that script's argument and receipt contract ([`cli`], [`receipt`]),
-//! so receipts are byte-identical on honest stores. The `#[ignore]`d tests
-//! in `tests/parity.rs` compare against the retired script. Beyond that
-//! contract it adds the following safety properties. Fresh-output recovery
+//! so receipts are byte-identical on honest stores. Beyond that contract it
+//! adds the following safety properties. Fresh-output recovery
 //! retains the receipt shape; existing output paths now refuse explicitly.
 //!
 //! # Safety properties
