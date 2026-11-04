@@ -53,12 +53,19 @@
 //! staging container (inert: nothing reads it) and the `creating` record;
 //! `ws new <name> --abandon` removes both, `--continue` removes the container
 //! and starts the tree again. A crash after the rename leaves the whole tree
-//! at the target with its marker: `--continue` attaches git (resuming the
-//! `ws restore` attach where it stopped; the index is then filled by `git
-//! read-tree`, never from stat data this run did not take) and readies the
-//! record; `--abandon` lets go of a tree git never got to (unregistered,
-//! ckpt's marker removed, every file kept) and refuses one git has. A plain
-//! rerun names the interrupted operation and refuses.
+//! at the target with its marker. Every resume asks one rule first
+//! ([`own::ownership`], shared with `ws restore`): what git holds at the
+//! target is this run's only when its registration carries the run's lock
+//! (`ckpt <nonce>`, on from the `git worktree add` until the record is
+//! `ready`), at the planned ref and commit, with no other `.git` there.
+//! Then `--continue` finishes git (resuming the `ws restore` attach where it
+//! stopped; the index is then filled by `git read-tree`, never from stat
+//! data this run did not take) and the record, and `--abandon` refuses
+//! (finish it). Anything else is never finished: `--continue` names only
+//! `--abandon`, and `--abandon` lets go of it ([`own::release`]): the record
+//! and the run's own lock go, ckpt's marker is removed, and the tree, its
+//! branch, its commits and any `.git` stay as they are. A plain rerun names
+//! the interrupted operation and refuses.
 //!
 //! **Nothing placed is ever deleted.** The staging container only ever holds
 //! a tree that was never public; no code path moves a placed tree back into
@@ -86,7 +93,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 use crate::git::{run as git_run, run_writing};
 use crate::registry::{
     now_iso, read_marker_at, validate_name, CreateInfo, Record, Registry, BACKEND_CREATED,
-    CREATE_ATTACHED, CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
+    CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
 };
 use crate::restore::git::{Attach, GitOutcome, Scratch};
 use import::{GitTree, TreeVerdict};

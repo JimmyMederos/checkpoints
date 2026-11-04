@@ -425,57 +425,14 @@ pub(super) fn plan_target(
             "the registry stores paths as UTF-8 text",
         ));
     }
-    // A staging directory a crashed run left before its record was written
-    // is named by no record: inert, and named here with its removal.
+    // Staging a crashed run left beside the target is named for what it
+    // holds, and its removal is advised only when no live record of this
+    // project names it (review round 8).
     if let Ok(entries) = std::fs::read_dir(&parent) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix(STAGING_PREFIX) else {
-                continue;
-            };
-            let id: String = rest.chars().take(3 + 16).collect();
-            if !listing.records.iter().any(|r| r.workspace_id == id) {
-                let path = parent.join(&name);
-                // Known to hold only a tree written from the store and never
-                // public: a tree is placed only under a record, and one
-                // whose placement began carries the sentinel. A container
-                // with the sentinel is only named (review round 4).
-                if std::fs::symlink_metadata(path.join(PLACING)).is_ok() {
-                    notes.push(format!(
-                        "{} was left by an interrupted `ws new` whose record is gone, part way \
-                         through placing its tree; look at what it holds before you remove it",
-                        path.display()
-                    ));
-                    continue;
-                }
-                // A git scratch holds a registration's `.git`, not files: it
-                // goes with that registration (review round 7, finding 5).
-                let registered: Vec<String> = std::fs::read_dir(&path)
-                    .map(|d| {
-                        d.flatten()
-                            .filter(|e| e.path().join(".git").is_file())
-                            .map(|e| e.file_name().to_string_lossy().into_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(tree) = registered.first().filter(|_| name.ends_with("-git")) {
-                    notes.push(format!(
-                        "{} was left by an interrupted `ws new` whose record is gone; it holds \
-                         the .git of a worktree registration git still has (it may hold a \
-                         branch), nothing else: `{}` drops both",
-                        path.display(),
-                        crate::restore::git::scratch_drop_commands(common_dir, &path, tree)
-                            .join(" && ")
-                    ));
-                    continue;
-                }
-                notes.push(format!(
-                    "{} was left by an interrupted `ws new` that recorded nothing (it holds only \
-                     files written from the store, never placed); nothing reads it: `rm -rf -- \
-                     {}`",
-                    path.display(),
-                    crate::restore::git::q(&path.to_string_lossy())
-                ));
+            if let Some(note) = staging_note(&parent, &name, common_dir, listing) {
+                notes.push(note);
             }
         }
     }
@@ -735,4 +692,77 @@ pub(crate) fn manifest_for_checkout(
         None,
         entries,
     )
+}
+
+/// What to say of `<parent>/<name>` when it is a `ws new` staging
+/// directory: what it holds, whose it may be, and, only when no live record
+/// of this project names it, how to remove it.
+fn staging_note(
+    parent: &Path,
+    name: &str,
+    common_dir: &Path,
+    listing: &crate::registry::Listing,
+) -> Option<String> {
+    let rest = name.strip_prefix(STAGING_PREFIX)?;
+    let id: String = rest.chars().take(3 + 16).collect();
+    let path = parent.join(name);
+    if let Some(owner) = listing
+        .records
+        .iter()
+        .find(|r| r.workspace_id == id && !crate::registry::is_history(&r.state))
+    {
+        return (owner.state == STATE_CREATING).then(|| {
+            format!(
+                "{} belongs to the unfinished `ws new {}`: `ckpt ws new {} --continue` or \
+                 `--abandon` it",
+                path.display(),
+                owner.name,
+                owner.name
+            )
+        });
+    }
+    let q = |p: &Path| crate::restore::git::q(&p.to_string_lossy());
+    let whose = "no live record of this project names it (another project's ckpt could, if \
+                 one of its `ws new --path` runs used this directory: look before you remove \
+                 it)";
+    let children: Vec<std::path::PathBuf> = std::fs::read_dir(&path)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    if children.is_empty() {
+        return Some(format!(
+            "{} is an empty `ws new` staging directory; {whose}: `rmdir -- {}`",
+            path.display(),
+            q(&path)
+        ));
+    }
+    if std::fs::symlink_metadata(path.join(PLACING)).is_ok() {
+        return Some(format!(
+            "{} was left by an interrupted `ws new` part way through placing its tree; {whose}",
+            path.display()
+        ));
+    }
+    if name.ends_with("-git") {
+        // A git scratch holds a registration's `.git`, not files.
+        let registered = children.iter().find(|c| c.join(".git").is_file());
+        return Some(match registered {
+            Some(tree) => format!(
+                "{} holds the .git of a worktree registration git still has (it may hold a \
+                 branch), nothing else; {whose}. `{}` drops both",
+                path.display(),
+                crate::restore::git::scratch_drop(common_dir, tree)
+                    .unwrap_or_default()
+                    .join(" && ")
+            ),
+            None => format!(
+                "{} is a `ws new` git scratch holding no registration's .git; {whose}",
+                path.display()
+            ),
+        });
+    }
+    Some(format!(
+        "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
+         `rm -rf -- {}`",
+        path.display(),
+        q(&path)
+    ))
 }

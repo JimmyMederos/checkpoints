@@ -41,7 +41,11 @@ fn review_r6_fast_resume_adopts_a_hand_made_worktree() {
     );
     assert_eq!(out.code, 1, "{said}");
     assert_eq!(out.code_word(), "ws/new-target-exists", "{said}");
-    assert!(said.contains("worktree move"), "{said}");
+    // Not this run's: only `--abandon` is named (round 8), no move-away.
+    assert!(
+        said.contains("--abandon") && !said.contains("worktree move"),
+        "{said}"
+    );
     assert_eq!(snapshot(&target), before, "nothing in it was touched");
     assert_eq!(creating(&w).len(), 1, "the record stays for --abandon");
 }
@@ -238,29 +242,29 @@ fn review_r6_worktree_move_advice_fails_on_the_runs_own_lock() {
     let said = format!("{}{}", out.stdout, out.stderr);
     eprintln!("exit {}: {said}", out.code);
     assert_eq!(out.code_word(), "ws/new-target-exists", "{said}");
-    // The printed command, run as printed.
-    let at = said.find("move it with `").expect("the advice") + "move it with `".len();
-    let command = said[at..]
-        .split('`')
-        .next()
-        .unwrap()
-        .replace("<elsewhere>", "");
-    let elsewhere = w.base.join("moved-away");
-    let command = format!("{command}'{}'", elsewhere.display());
-    assert!(command.contains("worktree unlock"), "{command}");
-    let moved = std::process::Command::new("sh")
-        .args(["-c", &command])
-        .output()
-        .unwrap();
+    // Since round 8 no move-away advice is printed at all (no by-path
+    // unlock either): the tree is not this run's (its HEAD moved), so only
+    // `--abandon` is named, and it removes the run's lock, after which git
+    // moves the worktree like any other.
     assert!(
-        moved.status.success(),
-        "the printed `{command}` fails: {}",
-        String::from_utf8_lossy(&moved.stderr)
+        !said.contains("worktree move") && !said.contains("worktree unlock"),
+        "{said}"
     );
-    assert!(elsewhere.join("work.txt").exists());
-    // With the worktree moved away, the run is let go of; it stays theirs.
+    assert!(said.contains("--abandon"), "{said}");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let elsewhere = w.base.join("moved-away");
+    let moved = w.git_out(
+        &w.proj(),
+        &[
+            "worktree",
+            "move",
+            ws.to_str().unwrap(),
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(moved.code, 0, "{}{}", moved.stdout, moved.stderr);
+    assert!(elsewhere.join("work.txt").exists());
 }
 
 /// Round 6, finding 1: the fast path's registration is made under the
@@ -324,7 +328,7 @@ fn a_registration_without_the_runs_lock_is_not_finished() {
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_eq!(out.code, 1, "{said}");
-    assert!(said.contains("not provably"), "{said}");
+    assert!(said.contains("nothing proves"), "{said}");
     assert!(said.contains("--abandon"), "{said}");
     assert!(registered.join(".git").is_file(), "git was left alone");
     let before = snapshot(&ws);

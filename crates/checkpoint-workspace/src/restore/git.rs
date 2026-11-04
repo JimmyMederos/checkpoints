@@ -17,8 +17,11 @@
 //!   `git status` then shows exactly the edits and untracked files the tree
 //!   had when it was reclaimed. No ref is created, moved or deleted.
 //!   Otherwise (the branch moved on, is checked out elsewhere, the commit or
-//!   the repository is gone) the files are restored alone and the exact
-//!   commands that re-attach them are printed, never run.
+//!   the repository is gone, or a registration ckpt cannot prove is its own
+//!   is there) the files are restored alone, and the output says in words
+//!   what git has and that ckpt left it alone: no re-attach commands are
+//!   printed (review round 8: followed after the owner made the tree a
+//!   worktree, they replaced its `.git` and lost its commit).
 //! - **Standalone clone.** Its `.git` was deleted with the tree and was never
 //!   in the rescue; nothing here fabricates one. Reclaim refused to run with
 //!   unpushed commits, so everything committed is on a remote: the commands
@@ -42,7 +45,9 @@ use checkpoint_store::seam::crash_point;
 use crate::git::{run, run_writing};
 use crate::registry::{GitRecord, VcsCleanup};
 
+mod claim;
 mod registrations;
+pub(crate) use claim::*;
 pub(crate) use registrations::*;
 
 /// What restoring will do about version control.
@@ -157,37 +162,6 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
-/// The commands that put a linked worktree's git back around restored files
-/// by hand, detached at `head` (no ref is moved), then onto `branch`.
-fn linked_commands(common: &Path, target: &Path, head: &str, branch: Option<&str>) -> Vec<String> {
-    let parent = target.parent().unwrap_or(Path::new("/"));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let scratch = parent.join(format!(".ckpt-reattach-{name}"));
-    let c = q(&common.to_string_lossy());
-    let t = q(&target.to_string_lossy());
-    let s = q(&scratch.to_string_lossy());
-    let mut commands = vec![
-        "# register the restored files with the repository again (no file in them is changed):"
-            .to_string(),
-        format!("git -C {c} worktree add --detach --no-checkout {s} {head}"),
-        format!("mv {s}/.git {t}/.git"),
-        format!("rmdir {s}"),
-        format!("git -C {c} worktree repair {t}"),
-        format!("git -C {t} read-tree HEAD"),
-        format!("git -C {t} status"),
-    ];
-    if let Some(branch) = branch {
-        commands.push(format!(
-            "# then, to work on {branch} again (git refuses if that would overwrite an edit):"
-        ));
-        commands.push(format!("git -C {t} switch {}", q(branch)));
-    }
-    commands
-}
-
 /// The commands that re-attach a standalone clone's restored files to a
 /// fresh repository fetched from its remote.
 fn clone_commands(target: &Path, record: &GitRecord) -> Vec<String> {
@@ -254,7 +228,7 @@ pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path
                      before the branch and commit were, so the files are restored without git",
                     cleanup.common_dir
                 ),
-                commands: linked_commands(Path::new(&cleanup.common_dir), target, "<commit>", None),
+                commands: Vec::new(),
             };
         }
         return GitPlan::NotGit;
@@ -314,7 +288,6 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
         );
     };
     let common = PathBuf::from(common);
-    let commands = || linked_commands(&common, target, head, record.branch.as_deref());
     if !common.is_dir() {
         return files_only(
             format!(
@@ -342,7 +315,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
         Err(why) => {
             return files_only(
                 format!("the repository's worktrees could not be listed ({why})"),
-                commands(),
+                Vec::new(),
             )
         }
     };
@@ -352,7 +325,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
                 "{} (left by the reclaim, or by an abandoned recycle?)",
                 stale_registration(&common, &reg)
             ),
-            commands(),
+            Vec::new(),
         );
     }
     let Some(branch) = &record.branch else {
@@ -376,7 +349,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
                     "branch {branch} no longer exists in {}; the files are restored without git",
                     common.display()
                 ),
-                commands(),
+                Vec::new(),
             )
         }
     };
@@ -389,7 +362,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
                 short(head),
                 short(&now)
             ),
-            commands(),
+            Vec::new(),
         );
     }
     if let Some((path, _)) = rows
@@ -401,7 +374,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
                 "branch {branch} is checked out in another worktree ({path}); the files are \
                  restored without git"
             ),
-            commands(),
+            Vec::new(),
         );
     }
     GitPlan::Attach(Attach {
@@ -498,14 +471,6 @@ pub(crate) fn attach(
     target: &Path,
     scratch: &Scratch,
 ) -> GitOutcome {
-    let manual = || {
-        linked_commands(
-            &attach.common_dir,
-            target,
-            &attach.head,
-            attach.branch.as_deref(),
-        )
-    };
     // Where an earlier run that stopped part way got to: the registration
     // made (its `.git` still in the scratch), or the `.git` already moved.
     let dotgit_here = parent
@@ -533,20 +498,14 @@ pub(crate) fn attach(
                         target.display()
                     ),
                     commands: if dotgit_scratch {
-                        // Only that registration: never `git worktree prune`,
-                        // which drops every one whose tree is not there right
-                        // now (review round 6, finding 4).
-                        std::iter::once(
-                            "# drop the registration an interrupted run made in ckpt's scratch \
-                             (it holds the branch; the scratch holds nothing but its .git):"
-                                .to_string(),
-                        )
-                        .chain(scratch_drop_commands(
+                        // The registration left in ckpt's own scratch, and
+                        // only it (review round 8: no git surgery on
+                        // anything ckpt cannot prove is its own).
+                        scratch_drop(
                             &attach.common_dir,
-                            &target.with_file_name(&scratch.name),
-                            &scratch.tree,
-                        ))
-                        .collect()
+                            &target.with_file_name(&scratch.name).join(&scratch.tree),
+                        )
+                        .unwrap_or_default()
                     } else {
                         Vec::new()
                     },
@@ -605,7 +564,7 @@ pub(crate) fn attach(
                         target.with_file_name(&scratch.name).display(),
                         err.message
                     ),
-                    manual(),
+                    Vec::new(),
                 );
             }
         }
@@ -613,7 +572,7 @@ pub(crate) fn attach(
             return step_failed(
                 "making the scratch directory for the worktree registration",
                 err.message,
-                manual(),
+                Vec::new(),
             );
         }
         let registered = target.with_file_name(&scratch.name).join(&scratch.tree);
@@ -652,7 +611,7 @@ pub(crate) fn attach(
                     attach.common_dir.display(),
                     err.reason()
                 ),
-                commands: manual(),
+                commands: Vec::new(),
             };
         }
         if let (Some(reason), false) = (&attach.lock, modern) {
@@ -671,29 +630,16 @@ pub(crate) fn attach(
                         target.with_file_name(&scratch.name).display(),
                         err.reason()
                     ),
-                    commands: scratch_drop_commands(
+                    commands: scratch_drop(
                         &attach.common_dir,
-                        &target.with_file_name(&scratch.name),
-                        &scratch.tree,
-                    ),
+                        &target.with_file_name(&scratch.name).join(&scratch.tree),
+                    )
+                    .unwrap_or_default(),
                 };
             }
         }
         crash_point("ws-restore:git-registered-unmoved");
     }
-    let t = q(&target.to_string_lossy());
-    let c = q(&attach.common_dir.to_string_lossy());
-    let rest = |from_move: bool| {
-        let mut commands = Vec::new();
-        if from_move {
-            let s = q(&target.with_file_name(&scratch.name).to_string_lossy());
-            commands.push(format!("mv {s}/{}/.git {t}/.git", scratch.tree));
-            commands.push(format!("rmdir {s}/{} {s}", scratch.tree));
-        }
-        commands.push(format!("git -C {c} worktree repair {t}"));
-        commands.push(format!("git -C {t} read-tree HEAD"));
-        commands
-    };
     // The registration this run made: the one the `.git` this process just
     // made names. A resume (the `.git` in the scratch or already moved into
     // the tree) takes one only when it carries the run's lock, so a
@@ -744,7 +690,7 @@ pub(crate) fn attach(
             return step_failed(
                 "moving the worktree's .git into the restored tree",
                 err.message,
-                rest(true),
+                Vec::new(),
             );
         }
     }
@@ -756,7 +702,7 @@ pub(crate) fn attach(
         return step_failed(
             "pointing the worktree registration at the restored tree",
             err.reason(),
-            rest(false),
+            Vec::new(),
         );
     }
     let _ = parent.remove_empty_dir(&scratch.registered_rel());
@@ -824,11 +770,7 @@ pub(crate) fn attach(
         };
     if !indexed && !installed {
         if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
-            return step_failed(
-                "filling the worktree's index",
-                err.reason(),
-                vec![format!("git -C {t} read-tree HEAD")],
-            );
+            return step_failed("filling the worktree's index", err.reason(), Vec::new());
         }
     }
     // No `update-index --refresh`: it hashes the working files through the

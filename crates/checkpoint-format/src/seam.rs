@@ -127,6 +127,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:placed-git-unattached",
     "ws-new:git-added-unmarked",
     "ws-new:attached-record-unfinished",
+    "ws-new:ready-lock-unremoved",
     // `ckpt ws new --recycle`: a released tree turned into a new workspace in
     // place. Proven in checkpoint-cli's `ws_recycle_crash.rs` (see
     // WS_RECYCLE_CRASH_POINTS).
@@ -201,6 +202,7 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:placed-git-unattached",
     "ws-new:git-added-unmarked",
     "ws-new:attached-record-unfinished",
+    "ws-new:ready-lock-unremoved",
 ];
 
 /// The `ws new --recycle` slice of [`CRASH_POINTS`]: proven in exactly one

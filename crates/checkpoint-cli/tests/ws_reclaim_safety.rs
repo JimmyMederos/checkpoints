@@ -2130,12 +2130,12 @@ fn a_repository_that_cannot_be_read_and_compared_is_never_deleted_whatever_the_r
         // The way forward is spelled out, with what is at risk.
         let git_dir = trash.join(".git");
         assert!(
-            message.contains(&format!("rm -rf {}", git_dir.display())),
+            message.contains(&format!("rm -rf -- '{}'", git_dir.display())),
             "{case}: {message}"
         );
         assert!(
             message.contains(&format!(
-                "git --git-dir {} log --all --oneline",
+                "git --git-dir '{}' log --all --oneline",
                 git_dir.display()
             )),
             "{case}: {message}"

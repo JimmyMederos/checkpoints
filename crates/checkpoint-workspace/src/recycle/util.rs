@@ -317,7 +317,12 @@ pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> O
                 return Some("(a worktree git lists without a path)".to_string());
             };
             let ic = *ignorecase.get_or_insert_with(|| crate::git::ignorecase(common));
-            if !crate::restore::git::same_place(Path::new(p), tree, ic) {
+            // "Here" also needs the tree's own `.git` to be a registration of
+            // this repository: a registration naming the path whose tree now
+            // holds the owner's `git init` still has the branch checked out
+            // (review round 8).
+            let ours = crate::restore::git::registration_of(&tree.join(".git"), common).is_some();
+            if !ours || !crate::restore::git::same_place(Path::new(p), tree, ic) {
                 return Some(p.to_string());
             }
         }

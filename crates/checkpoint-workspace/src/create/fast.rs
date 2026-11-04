@@ -107,41 +107,34 @@ pub(super) fn fast(
         if let Some(note) = run.recover_placing()? {
             run.notes.push(note);
         }
-        // This run's tree, registered with git, whose marker went (a `git
-        // clean -fdx` in it): it is still this workspace's tree when the
-        // registration carries this run's lock, and only then (a worktree
-        // anybody else made at the target is never marked: review round 6,
-        // finding 1); the marker is written again and the run finishes.
+        // Every resume asks the one rule first (review round 8): anything
+        // git holds at the target that is not provably this run's (no lock
+        // of the run's, a moved HEAD, another `.git`) is never marked,
+        // attached or finished: only `--abandon` is named.
+        let holds = git_holds(run);
+        if let Owned::NotOurs(why) = ownership(run, &holds) {
+            return Err(not_this_runs(run, Some(why)));
+        }
+        // This run's registration at the target, whose marker went (a `git
+        // clean -fdx` in it): the lock proves the tree; the marker is
+        // written again and the run finishes.
         if !run.placed() && std::fs::symlink_metadata(&run.plan.target).is_ok() {
-            let holds = git_holds(run);
-            if holds.registered && matches!(ownership(run, &holds), Owned::Proven) {
-                let tree = PlatformRootedDir::open(&run.plan.target)?;
-                let marker = run
-                    .registry
-                    .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
-                tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
-                run.notes.push(format!(
-                    "{} is the worktree this run registered with git (it carries the run's \
-                     lock) but had lost its marker; it was written again",
-                    run.plan.target.display()
-                ));
-            } else {
-                return Err(not_this_runs(run));
+            if !holds.registered {
+                return Err(not_this_runs(run, None));
             }
+            let tree = PlatformRootedDir::open(&run.plan.target)?;
+            let marker = run
+                .registry
+                .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
+            tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
+            run.notes.push(format!(
+                "{} is the worktree this run registered with git (it carries the run's lock) \
+                 but had lost its marker; it was written again",
+                run.plan.target.display()
+            ));
         }
     }
-    // Once the attach was recorded nothing is built again: a tree that is no
-    // longer this run's placed one is only let go of (review round 7,
-    // finding 3).
-    if resumed && !run.placed() && run.create().phase != CREATE_INTENT {
-        return Err(not_this_runs(run));
-    }
     let placed_before = resumed && run.placed();
-    // git was attached and recorded so before the run stopped: what is left
-    // is the lock and the record, once the tree is still this run's.
-    if placed_before && run.create().phase == CREATE_ATTACHED {
-        return finish_attached(run);
-    }
     let checkpoint;
     if placed_before {
         checkpoint = run.create().checkpoint.clone();
@@ -153,7 +146,7 @@ pub(super) fn fast(
                 .push("removed the staging directory the interrupted run left".to_string());
         }
         if resumed && std::fs::symlink_metadata(&run.plan.target).is_ok() {
-            return Err(not_this_runs(run));
+            return Err(not_this_runs(run, None));
         }
         // 1. The checkpoint. A fresh run found it in the cache, or stored
         // its objects already (its record is written below, with the
@@ -424,28 +417,15 @@ pub(super) fn fast(
             )]),
         ));
     }
-    // The attach is recorded before ckpt's lock on the registration goes:
-    // from here on the record and the marker prove it is this run's.
-    let op = run.create().op.clone();
-    let (updated, ()) = run
-        .registry
-        .update("ws-new", &run.record.workspace_id, |r| {
-            if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
-                return Err(fail("ws/busy", "the ws new record changed under this run"));
-            }
-            if let Some(c) = r.create.as_mut() {
-                c.phase = CREATE_ATTACHED.to_string();
-            }
-            Ok(())
-        })?;
-    run.record = updated;
-    unlock_ours(run)?;
     crash_point("ws-new:attached-record-unfinished");
 
     // 4. Ready.
     let t = Instant::now();
     let record = ready(run, checkpoint.clone())?;
     run.timings.push(("record", t.elapsed().as_millis() as u64));
+    // The lock goes last, once the record says `ready` (review round 8).
+    crash_point("ws-new:ready-lock-unremoved");
+    unlock_after_ready(run);
     Ok(NewReport {
         record,
         method: Method::Fast,

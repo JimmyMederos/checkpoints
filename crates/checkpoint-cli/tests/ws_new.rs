@@ -895,24 +895,16 @@ fn review_r6_printed_prune_drops_another_worktrees_staged_work() {
     let said = format!("{}{}", out.stdout, out.stderr);
     eprintln!("exit {}: {said}", out.code);
     assert_eq!(out.code_word(), "ws/new-target-registered", "{said}");
-    // The command it prints, run as printed.
-    let at_cmd = said.find("`[ ! -e ").expect("a command") + 1;
-    let command = said[at_cmd..].split('`').next().unwrap().to_string();
-    assert!(command.contains("worktree remove"), "{command}");
+    // Since round 8 no command is printed for a registration that is not
+    // ckpt's: it is described, for the owner to decide. The owner drops
+    // only that one (by its path), and the moved worktree keeps its work.
+    assert!(said.contains("not with `git worktree prune`"), "{said}");
     assert!(
-        command.starts_with(&format!("[ ! -e '{}' ] && ", at.display())),
-        "guarded on the tree being absent: {command}"
+        !said.contains("worktree remove") && !said.contains("worktree unlock"),
+        "{said}"
     );
-    assert!(!command.contains("worktree prune"), "{command}");
-    let ran = std::process::Command::new("sh")
-        .args(["-c", &command])
-        .output()
-        .unwrap();
-    assert!(
-        ran.status.success(),
-        "{command}: {}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+    assert!(said.contains("yours to decide"), "{said}");
+    w.git(&proj, &["worktree", "remove", at.to_str().unwrap()]);
     fs::rename(&away, &ext).unwrap();
     let staged = w.git_out(&ext, &["diff", "--cached", "--name-only"]);
     assert!(

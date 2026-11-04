@@ -58,7 +58,18 @@ impl Registry {
                 Err(err) => Err(err.message),
             };
             match outcome {
-                Ok(record) => listing.records.push(record),
+                Ok(record) => {
+                    // A run stopped between its ready record and its unlock
+                    // left its own `ckpt <nonce>` lock: the one load point
+                    // every verb shares removes it (review round 8).
+                    if record.state == STATE_READY {
+                        crate::restore::git::clear_ready_lock(
+                            Path::new(&record.path),
+                            &record.marker_nonce,
+                        );
+                    }
+                    listing.records.push(record)
+                }
                 Err(reason) => listing.damaged.push(Damaged { file: rel, reason }),
             }
         }

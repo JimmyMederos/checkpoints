@@ -264,86 +264,11 @@ pub(crate) fn remove_command(common: &Path, tree: &Path, unlock: Option<&Path>) 
     }
 }
 
-/// The commands that drop a registration ckpt made in its scratch
-/// (`<scratch>/<tree>`, which holds nothing but that registration's `.git`)
-/// and nothing else: the scratch goes, then the registration, guarded,
-/// after ckpt's own lock when it carries one.
-pub(crate) fn scratch_drop_commands(common: &Path, scratch: &Path, tree_name: &str) -> Vec<String> {
-    let registered = scratch.join(tree_name);
-    let ours = registration_of(&registered.join(".git"), common)
-        .filter(|admin| lock_reason_of(admin).is_some_and(|r| is_ckpt_lock(&r)));
-    vec![
-        format!("rm -rf -- {}", q(&scratch.to_string_lossy())),
-        remove_command(common, &registered, ours.as_deref()),
-    ]
-}
-
-/// Remove every lock carrying `reason`, by admin directory. The commands
-/// for any that could not be removed.
-pub(crate) fn unlock_all(common: &Path, reason: &str) -> Vec<String> {
-    locked_by(common, reason)
-        .into_iter()
-        .filter_map(|reg| {
-            unlock_admin(&reg.admin, reason).err().map(|e| {
-                format!(
-                    "{}  # ckpt's lock on {} ({e})",
-                    unlock_command(&reg.admin),
-                    reg.tree.display()
-                )
-            })
-        })
-        .collect()
-}
-
-/// A registration an interrupted attach left (the tree's `.git` names it,
-/// or its `.git` is still in the scratch) that does not carry `reason`: an
-/// older ckpt's attempt, or anybody's. It is never taken up; the commands
-/// that drop it, and only it, so that the next run registers the tree
-/// afresh (review round 7, finding 7).
-pub(crate) fn unproven_left(
-    common: &Path,
-    target: &Path,
-    scratch: &Path,
-    tree_name: &str,
-    reason: &str,
-) -> Option<(PathBuf, Vec<String>)> {
-    let dotgit = target.join(".git");
-    if let Some(admin) = registration_of(&dotgit, common) {
-        if locked_with(&admin, reason) {
-            return None;
-        }
-        let pointer = format!("rm -- {}", q(&dotgit.to_string_lossy()));
-        let mut commands = vec![pointer];
-        if dangling(&admin, &dotgit) {
-            // Its `gitdir` still names the scratch: the registration goes by
-            // that path once the scratch is gone.
-            let back = gitdir_of(&admin)?;
-            let tree = checkpoint_fs::lexical_resolve(&back)
-                .parent()?
-                .to_path_buf();
-            if std::fs::symlink_metadata(scratch).is_ok() {
-                commands.push(format!("rm -rf -- {}", q(&scratch.to_string_lossy())));
-            }
-            commands.push(remove_command(common, &tree, None));
-        } else {
-            // A registration of the tree itself: git cannot remove it
-            // without deleting the tree, so its admin directory goes.
-            commands.push(format!("rm -rf -- {}", q(&admin.to_string_lossy())));
-        }
-        return Some((admin, commands));
-    }
-    let admin = registration_of(&scratch.join(tree_name).join(".git"), common)?;
-    if locked_with(&admin, reason) {
-        return None;
-    }
-    Some((admin, scratch_drop_commands(common, scratch, tree_name)))
-}
-
 /// What to say of a registration that stands where a tree is to go: what
-/// it is, and how to drop it (only it) without losing anything. A lock that
-/// is not ckpt's is the owner's to judge: it usually means the tree is on
-/// removable media or a disk not mounted, so no command removes it (review
-/// round 7, finding 4).
+/// it is, in words. It is not ckpt's to drop, so no command is printed
+/// (review round 8): a lock that is not ckpt's usually means the tree is on
+/// removable media or a disk not mounted (round 7, finding 4), and one that
+/// is not locked may be a worktree moved away by hand.
 pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
     let present = std::fs::symlink_metadata(&reg.tree).is_ok();
     let lock = reg.lock.as_deref().filter(|_| reg.locked);
@@ -354,26 +279,23 @@ pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
             Some(reason) if is_ckpt_lock(reason) => format!(
                 "Its tree is not there, and it carries a lock of ckpt's (`{reason}`): an \
                  unfinished `ckpt ws new` or `ckpt ws restore` made it (`ckpt ws list` shows \
-                 it; `--abandon` it). Once nothing of it is wanted, `{}` drops that registration \
-                 and no other",
-                remove_command(common, &reg.tree, Some(&reg.admin))
+                 it; `--abandon` it, or let it finish)"
             ),
             Some(reason) => format!(
                 "Its tree is not there, and it is LOCKED (`{reason}`): a lock usually means its \
                  tree is on removable media or a disk not mounted right now, and git keeps it \
-                 for that. Whether to drop it is yours to decide; ckpt gives no command for it"
+                 for that"
             ),
-            None => format!(
-                "Its tree is not there; if it is gone for good (not moved away, not on a disk \
-                 that is not mounted), `{}` drops that registration and no other (not `git \
-                 worktree prune`: it drops every registration whose tree is not there right now)",
-                remove_command(common, &reg.tree, None)
-            ),
+            None => "Its tree is not there (moved away by hand, on a disk not mounted, or \
+                     deleted)"
+                .to_string(),
         }
     };
     format!(
         "{} has a worktree registered at {} ({}{}); a tree attached there would be taken for \
-         that worktree (its branch, its index). {advice}",
+         that worktree (its branch, its index). {advice}. ckpt leaves it alone: whether to drop \
+         it is yours to decide (not with `git worktree prune`, which drops every registration \
+         whose tree is not there right now)",
         common.display(),
         reg.tree.display(),
         reg.admin.display(),
@@ -481,25 +403,21 @@ mod tests {
             locked: lock.is_some(),
             lock: lock.map(str::to_string),
         };
-        let theirs = stale_registration(&common, &reg(Some("on the usb disk")));
-        assert!(theirs.contains("`on the usb disk`"), "{theirs}");
-        assert!(theirs.contains("yours to decide"), "{theirs}");
-        assert!(
-            !theirs.contains("worktree unlock") && !theirs.contains("worktree remove"),
-            "{theirs}"
-        );
+        for lock in [Some("on the usb disk"), Some("ckpt 0123"), None] {
+            let said = stale_registration(&common, &reg(lock));
+            assert!(said.contains("yours to decide"), "{said}");
+            assert!(
+                !said.contains("worktree unlock")
+                    && !said.contains("worktree remove")
+                    && !said.contains("rm "),
+                "no git surgery on a registration that is not ckpt's: {said}"
+            );
+            if let Some(reason) = lock {
+                assert!(said.contains(&format!("`{reason}`")), "{said}");
+            }
+        }
         let ours = stale_registration(&common, &reg(Some("ckpt 0123")));
-        assert!(
-            ours.contains("--abandon") && ours.contains("[ ! -e "),
-            "{ours}"
-        );
-        let none = stale_registration(&common, &reg(None));
-        let t = q(&base.join("gone/wt").to_string_lossy());
-        assert!(
-            none.contains(&format!("`[ ! -e {t} ] && git -C ")),
-            "{none}"
-        );
-        assert!(!none.contains("worktree unlock"), "{none}");
+        assert!(ours.contains("--abandon"), "{ours}");
         let _ = std::fs::remove_dir_all(base);
     }
 }

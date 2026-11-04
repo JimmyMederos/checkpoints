@@ -203,10 +203,8 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
                 cleanup,
                 "skipped",
                 format!(
-                    "cannot read its gitdir file ({err}), so git cannot tell which tree it is \
-                     either; once you are sure it is the reclaimed tree's, `rm -rf -- {}` drops \
-                     it and no other",
-                    crate::restore::git::q(&admin.to_string_lossy())
+                    "cannot read its gitdir file ({err}), so neither ckpt nor git can tell which \
+                     tree it is; it is left alone, for you to look at"
                 ),
             );
         }

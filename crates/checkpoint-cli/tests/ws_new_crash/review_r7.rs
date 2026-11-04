@@ -164,13 +164,12 @@ fn review_r7_abandon_after_an_unrun_repair_calls_the_worktree_foreign() {
     assert!(!list.contains("prunable"), "{list}");
 }
 
-/// R7-3: a fast run stopped after the attach was recorded and its lock let
-/// go (`ws-new:attached-record-unfinished`); the marker went (`git clean
-/// -fdx`). `--continue` refuses (not provable) and says: move it with `git
-/// worktree move ... <elsewhere>` "and run --continue again". Followed, the
-/// next `--continue` refuses again, with `ws/new-staging-refused` (the
-/// record is in phase `attached`, so its staging is "not removed; look at
-/// it, then remove it yourself"): there is no staging to look at.
+/// R7-3: a fast run stopped after the attach (`ws-new:attached-record-
+/// unfinished`); the marker went. Round 7 found `--continue` advising a
+/// move-away and `--continue` again, which then met `ws/new-staging-refused`.
+/// Since round 8 ckpt's lock stays on until the record is ready, so the
+/// registration is provably this run's: `--continue` writes the marker again
+/// and finishes, with no staging refusal and no lock left.
 #[test]
 fn review_r7_continue_advice_after_the_attach_leads_to_a_staging_refusal() {
     let w = World::new("rv7-move-attached");
@@ -180,40 +179,10 @@ fn review_r7_continue_advice_after_the_attach_leads_to_a_staging_refusal() {
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     eprintln!("continue exit {} {}: {said}", out.code, out.code_word());
-    assert_eq!(out.code_word(), "ws/new-target-exists", "{said}");
-    // After the attach the only way out offered is `--abandon`.
-    assert!(
-        !said.contains("--continue again") && !said.contains("worktree move"),
-        "{said}"
-    );
-    assert!(said.contains("--abandon"), "{said}");
-    // Moved away by hand anyway: `--continue` still says only `--abandon`,
-    // never a staging refusal.
-    let elsewhere = w.base.join("moved-away");
-    w.git(
-        &w.proj(),
-        &[
-            "worktree",
-            "move",
-            ws.to_str().unwrap(),
-            elsewhere.to_str().unwrap(),
-        ],
-    );
-    let again = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    let said = format!("{}{}", again.stdout, again.stderr);
-    eprintln!(
-        "continue again exit {} {}: {said}",
-        again.code,
-        again.code_word()
-    );
-    assert_ne!(
-        again.code_word(),
-        "ws/new-staging-refused",
-        "the advice said to run --continue again: {said}"
-    );
-    assert!(said.contains("--abandon"), "{said}");
-    let ab = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(ab.code, 0, "{}{}", ab.stdout, ab.stderr);
-    assert!(w.records().is_empty());
-    assert_eq!(w.git(&elsewhere, &["status", "--porcelain"]), "");
+    assert_ne!(out.code_word(), "ws/new-staging-refused", "{said}");
+    assert_eq!(out.code, 0, "{said}");
+    assert!(ws.join(".checkpoint-workspace").is_file());
+    assert!(creating(&w).is_empty());
+    assert!(ckpt_locks(&w).is_empty(), "{:?}", ckpt_locks(&w));
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }

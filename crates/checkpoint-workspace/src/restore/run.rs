@@ -388,84 +388,96 @@ impl Run<'_> {
             ));
         }
         let git_plan = self.plan.git.clone();
-        // The registration is made under the operation's own lock, so a
-        // resume takes only the one this operation made (review round 6,
-        // finding 1); the lock goes once the attach is recorded, whatever git
-        // did (the restore finishes with git as it stands).
+        // One ownership rule for the resume (review round 8, shared with `ws
+        // new`): the registration is made under the operation's own lock,
+        // which stays on until the record says `ready`; a registration that
+        // does not carry it, a moved HEAD or another `.git` at the target is
+        // not this restore's, and the restore finishes as plain files with
+        // git left alone. Never `attached` around one it cannot prove.
         let lock = format!("ckpt {}", self.op.marker_nonce);
-        let mut by_hand: Vec<String> = Vec::new();
+        let recorded_common = self
+            .plan
+            .record
+            .reclaim
+            .as_ref()
+            .and_then(|i| i.git.as_ref())
+            .and_then(|g| g.common_dir.clone())
+            .map(PathBuf::from);
+        let common = match &git_plan {
+            GitPlan::Attach(attach) => Some(attach.common_dir.clone()),
+            _ => recorded_common,
+        };
+        let scratch = git::Scratch {
+            name: format!("{STAGING_PREFIX}{}-{}-git", self.id(), self.op.op),
+            tree: target_name.clone(),
+        };
+        let scratch_path = self.parent_path()?.join(&scratch.name);
+        let scratch_tree = scratch_path.join(&target_name);
         let git = match &git_plan {
-            // An earlier run put git back and stopped before the record:
-            // nothing is run again (the owner may have staged work since,
-            // review F3).
-            GitPlan::Attach(attach) if self.op.git.as_deref() == Some("attached") => {
-                by_hand.extend(git::unlock_all(&attach.common_dir, &lock));
-                GitOutcome {
-                    kind: "attached",
-                    detail: "registered with the repository again by an earlier run".to_string(),
-                    commands: Vec::new(),
-                }
-            }
             GitPlan::Attach(attach) => {
-                let mut attach = attach.clone();
-                attach.lock = Some(lock.clone());
-                let scratch = git::Scratch {
-                    name: format!("{STAGING_PREFIX}{}-{}-git", self.id(), self.op.op),
-                    tree: target_name.clone(),
+                let claim = git::Claim {
+                    common: &attach.common_dir,
+                    target: &self.plan.target,
+                    scratch_tree: Some(&scratch_tree),
+                    reason: &lock,
+                    head: &attach.head,
+                    branch: attach.branch.as_deref(),
                 };
-                let scratch_path = self.parent_path()?.join(&scratch.name);
-                // A registration an interrupted attempt left without this
-                // operation's lock (an older ckpt's) is never taken up, nor
-                // finished around: the restore stops, `restoring`, with the
-                // commands that drop it (review round 7, finding 7).
-                if let Some((admin, commands)) = git::unproven_left(
-                    &attach.common_dir,
-                    &self.plan.target,
-                    &scratch_path,
-                    &target_name,
-                    &lock,
-                ) {
-                    return Err(git_unfinished(
-                        &self.plan.record.name,
-                        format!(
-                            "an interrupted attempt left the worktree registration {}, which \
-                             nothing proves this restore made (it does not carry its lock: an \
-                             older ckpt's attempt?); it is not taken up",
-                            admin.display()
+                match git::verdict(&claim) {
+                    git::Verdict::NotOurs(why) => GitOutcome {
+                        kind: "files_only",
+                        detail: format!(
+                            "{why}; ckpt left git as it is, and the files are restored without \
+                             it: what is there is yours to keep or drop"
                         ),
-                        commands,
-                        "drop it with these, then",
-                    ));
+                        commands: Vec::new(),
+                    },
+                    // An earlier run put git back and stopped before the
+                    // record: nothing is run again (the owner may have staged
+                    // work since, review F3).
+                    git::Verdict::Ours(false) if self.op.git.as_deref() == Some("attached") => {
+                        GitOutcome {
+                            kind: "attached",
+                            detail: "registered with the repository again by an earlier run"
+                                .to_string(),
+                            commands: Vec::new(),
+                        }
+                    }
+                    _ => {
+                        let mut attach = attach.clone();
+                        attach.lock = Some(lock.clone());
+                        let temp = scratch_path.to_string_lossy().into_owned();
+                        if self.op.git_temp.as_deref() != Some(temp.as_str())
+                            || self.op.phase != RESTORE_ATTACHING
+                        {
+                            self.op.git_temp = Some(temp);
+                            self.op.phase = RESTORE_ATTACHING.to_string();
+                            self.record_op()?;
+                        }
+                        let outcome = git::attach(&attach, &parent, &self.plan.target, &scratch);
+                        let dotgit = self.plan.target.join(".git");
+                        if outcome.kind == "attached" {
+                            // Its lock stays on until the record is ready, so
+                            // a resume proves it again whatever this write did.
+                            self.op.git = Some("attached".to_string());
+                            let _ = self.record_op();
+                        } else if git::registration_of(&dotgit, &attach.common_dir).is_some_and(
+                            |a| git::locked_with(&a, &lock) && git::dangling(&a, &dotgit),
+                        ) {
+                            // This restore's own registration, still naming
+                            // the scratch (`repair` failed): finishing would
+                            // leave it prunable. The restore stops with its
+                            // lock kept; the next run repairs it.
+                            return Err(git_unfinished(
+                                &self.plan.record.name,
+                                outcome.detail.clone(),
+                                Vec::new(),
+                                "fix what git reported, then",
+                            ));
+                        }
+                        outcome
+                    }
                 }
-                let temp = scratch_path.to_string_lossy().into_owned();
-                if self.op.git_temp.as_deref() != Some(temp.as_str())
-                    || self.op.phase != RESTORE_ATTACHING
-                {
-                    self.op.git_temp = Some(temp);
-                    self.op.phase = RESTORE_ATTACHING.to_string();
-                    self.record_op()?;
-                }
-                let outcome = git::attach(&attach, &parent, &self.plan.target, &scratch);
-                if outcome.kind == "attached" {
-                    self.op.git = Some("attached".to_string());
-                    let _ = self.record_op();
-                } else if git::registration_of(&self.plan.target.join(".git"), &attach.common_dir)
-                    .is_some_and(|a| git::dangling(&a, &self.plan.target.join(".git")))
-                {
-                    // The tree's `.git` names a registration whose `gitdir`
-                    // still names the scratch (`repair` failed): finishing
-                    // would leave it prunable, and a prune loses its index
-                    // and HEAD. The restore stops with its lock kept, and
-                    // the next run repairs it (review round 7, finding 1).
-                    return Err(git_unfinished(
-                        &self.plan.record.name,
-                        outcome.detail.clone(),
-                        outcome.commands.clone(),
-                        "fix what git reported, then",
-                    ));
-                }
-                by_hand.extend(git::unlock_all(&attach.common_dir, &lock));
-                outcome
             }
             other => GitOutcome::from_plan(other),
         };
@@ -535,11 +547,29 @@ impl Run<'_> {
             .cloned()
             .collect();
         let mut notes = self.plan.notes.clone();
-        if !by_hand.is_empty() {
-            notes.push(format!(
-                "ckpt's lock on the registration could not be removed: `{}`",
-                by_hand.join("`; `")
-            ));
+        // The record is ready: the lock goes last (review round 8). Not
+        // attached, what this restore made in git is let go of the one way
+        // `ws new` does too: its own lock, its own registration pointed at
+        // the tree, its scratch registration named; nothing else touched.
+        if let Some(common) = &common {
+            let claim = git::Claim {
+                common,
+                target: &self.plan.target,
+                scratch_tree: Some(&scratch_tree),
+                reason: &lock,
+                head: "",
+                branch: None,
+            };
+            let (done, by_hand) = git::release_git(&claim);
+            if git.kind != "attached" {
+                notes.extend(done);
+            }
+            if !by_hand.is_empty() {
+                notes.push(format!(
+                    "ckpt did not run these; run them if you want them: `{}`",
+                    by_hand.join("`; `")
+                ));
+            }
         }
         if !leftovers.is_empty() {
             notes.push(format!(

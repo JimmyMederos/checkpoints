@@ -77,49 +77,23 @@ pub(super) fn slow(
         }
     }
     let placed = resumed && run.placed();
+    // A placed tree is finished only under the one rule (review round 8):
+    // its registration carries this run's lock, at the planned ref and
+    // commit, with no other `.git` at the target. Anything else names only
+    // `--abandon`.
+    if placed {
+        if let Owned::NotOurs(why) = ownership(run, &git_holds(run)) {
+            return Err(not_this_runs(run, Some(why)));
+        }
+    }
     let t = Instant::now();
     if !placed {
         if std::fs::symlink_metadata(&target).is_ok() {
-            let holds = git_holds(run);
-            // A registered worktree moves with `git worktree move`: a plain
-            // `mv` leaves git's registration pointing at the old path.
-            let away = if holds.registered {
-                let c = crate::restore::git::q(&run.plan.common_dir.to_string_lossy());
-                let t = crate::restore::git::q(&target.to_string_lossy());
-                // git refuses to move a locked worktree: the run's own lock
-                // goes first (review round 6, finding 6).
-                let ours = ours_at_target(run).is_some();
-                format!(
-                    "It is a registered worktree of {}{}: move it with `{}git -C {c} worktree \
-                     move {t} <elsewhere>` (a plain `mv` breaks the registration)",
-                    run.plan.common_dir.display(),
-                    if ours {
-                        ", locked by this run (git moves no locked worktree; the unlock below \
-                         removes that lock, and so does `--abandon`)"
-                    } else {
-                        ""
-                    },
-                    if ours {
-                        format!("git -C {c} worktree unlock {t} && ")
-                    } else {
-                        String::new()
-                    }
-                )
-            } else {
-                "Move it away".to_string()
+            let why = match ownership(run, &git_holds(run)) {
+                Owned::NotOurs(why) => Some(why),
+                Owned::Proven => None,
             };
-            return Err(fail(
-                "ws/new-target-exists",
-                format!(
-                    "{} exists but holds no marker of this run and is not the worktree this \
-                     run's `git worktree add` made, so nothing tells it is this workspace's \
-                     tree; nothing was touched. {away} and run --continue again, or `ckpt ws \
-                     new {} --abandon` (which keeps it).{}",
-                    target.display(),
-                    run.record.name,
-                    holds.told(run)
-                ),
-            ));
+            return Err(not_this_runs(run, why));
         }
         if run.plan.make_parent {
             let parent = run.parent_path();
@@ -202,14 +176,15 @@ pub(super) fn slow(
         tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
         crate::registry::exclude_marker_from_git(&target);
     }
-    // The lock the add was made under goes once the marker says the tree is
-    // this workspace's (a resume that finds it still there lets it go).
-    unlock_ours(run)?;
     run.timings.push(("git", t.elapsed().as_millis() as u64));
     crash_point("ws-new:attached-record-unfinished");
     let t = Instant::now();
     let record = ready(run, None)?;
     run.timings.push(("record", t.elapsed().as_millis() as u64));
+    // The lock the add was made under goes last, once the record says
+    // `ready` (review round 8).
+    crash_point("ws-new:ready-lock-unremoved");
+    unlock_after_ready(run);
     Ok(NewReport {
         record,
         method: Method::Git {
