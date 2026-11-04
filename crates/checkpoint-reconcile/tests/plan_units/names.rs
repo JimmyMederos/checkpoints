@@ -1,9 +1,11 @@
 use super::support::{
     hash, insensitive, manifest, mfile, mlink, observation, ofile, olink, plan, posix_policy,
 };
+#[cfg(windows)]
+use checkpoint_reconcile::Boundary;
 use checkpoint_reconcile::{
-    plan_reconcile, Boundary, Conflict, Effect, ManifestEntry, ObservedKind, ReconcilePlan,
-    ReconcilePolicy, TreeManifest, TreeObservation,
+    plan_reconcile, Conflict, Effect, ManifestEntry, ObservedKind, ReconcilePlan, ReconcilePolicy,
+    TreeManifest, TreeObservation,
 };
 
 #[test]

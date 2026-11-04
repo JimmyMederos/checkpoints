@@ -1,4 +1,6 @@
-use super::support::{field, findings, first_blob, fixture_copy, manifest_blob, state_of};
+use super::support::{
+    field, findings, first_blob, fixture_copy, manifest_blob, state_of, tip_and_parent,
+};
 use checkpoint_format::JsonValue;
 use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::envelope::StaticKeyProvider;

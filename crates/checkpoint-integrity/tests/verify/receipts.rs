@@ -1,5 +1,6 @@
 use super::support::{
     drop_every_live_root, field, findings, first_blob, fixture_copy, manifest_blob, state_of,
+    tip_and_parent,
 };
 use checkpoint_format::JsonValue;
 use checkpoint_history::store::StoreReader;
@@ -86,31 +87,6 @@ fn a_live_record_outranks_the_receipts() {
     assert!(detail.contains("COLLECTED it"), "{detail}");
     assert!(detail.contains("still reaches it"), "{detail}");
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
-}
-
-/// The tip's record id and its parent's, from the fixture's own files.
-fn tip_and_parent(store_root: &Path) -> (String, String) {
-    let head = std::fs::read_to_string(store_root.join("heads").join("main.json")).expect("head");
-    let head = checkpoint_format::parse_json(&head).expect("head json");
-    let tip = field(&head, "checkpoint_id")
-        .and_then(JsonValue::as_str)
-        .expect("tip")
-        .to_string();
-    let record = std::fs::read_to_string(
-        store_root
-            .join("records")
-            .join(&tip[..2])
-            .join(format!("{tip}.json")),
-    )
-    .expect("tip record");
-    let record = checkpoint_format::parse_json(&record).expect("record json");
-    let parent = field(&record, "parents")
-        .and_then(JsonValue::as_array)
-        .and_then(|parents| parents.first())
-        .and_then(JsonValue::as_str)
-        .expect("the fixture's tip has a parent")
-        .to_string();
-    (tip, parent)
 }
 
 /// Receipts that say a sweep took `kind:id`, exactly as a real one writes them.

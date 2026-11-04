@@ -125,3 +125,28 @@ pub(super) fn manifest_blob(store_root: &Path) -> (String, PathBuf) {
     let path = store_root.join("objects").join(&hash[..2]).join(&hash);
     (hash, path)
 }
+
+/// The tip's record id and its parent's, from the fixture's own files.
+pub(super) fn tip_and_parent(store_root: &Path) -> (String, String) {
+    let head = std::fs::read_to_string(store_root.join("heads").join("main.json")).expect("head");
+    let head = checkpoint_format::parse_json(&head).expect("head json");
+    let tip = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("tip")
+        .to_string();
+    let record = std::fs::read_to_string(
+        store_root
+            .join("records")
+            .join(&tip[..2])
+            .join(format!("{tip}.json")),
+    )
+    .expect("tip record");
+    let record = checkpoint_format::parse_json(&record).expect("record json");
+    let parent = field(&record, "parents")
+        .and_then(JsonValue::as_array)
+        .and_then(|parents| parents.first())
+        .and_then(JsonValue::as_str)
+        .expect("the fixture's tip has a parent")
+        .to_string();
+    (tip, parent)
+}
