@@ -285,6 +285,9 @@ pub struct RecycleInfo {
     /// `branch-made` (the new branch is this operation's to make or to find
     /// at the commit), `head-moved` (HEAD may now be the new commit's).
     pub git_step: Option<String>,
+    /// The recycle was asked not to sync the tree's bytes (`--no-sync`): a
+    /// resume may then find a file it placed torn by a power loss.
+    pub no_sync: bool,
 }
 
 impl RecycleInfo {
@@ -341,6 +344,9 @@ impl RecycleInfo {
         }
         if let Some(step) = &self.git_step {
             o.set("git_step", JsonValue::from(step.as_str()));
+        }
+        if self.no_sync {
+            o.set("no_sync", JsonValue::Bool(true));
         }
         JsonValue::Object(o)
     }
@@ -401,6 +407,7 @@ impl RecycleInfo {
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| *n <= 0o777),
             git_step: maybe("git_step"),
+            no_sync: o.get("no_sync") == Some(&JsonValue::Bool(true)),
         })
     }
 }

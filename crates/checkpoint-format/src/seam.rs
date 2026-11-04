@@ -136,6 +136,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-recycle:cleared-unplaced",
     "ws-recycle:mid-place",
     "ws-recycle:placed-git-unswitched",
+    "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
     "ws-recycle:old-recycled-new-unready",
@@ -213,6 +214,7 @@ pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
     "ws-recycle:cleared-unplaced",
     "ws-recycle:mid-place",
     "ws-recycle:placed-git-unswitched",
+    "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
     "ws-recycle:old-recycled-new-unready",
@@ -383,10 +385,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     // to be looked at one last time and `.git` has not been touched.
     "ws-reclaim:contents-deleted-git-standing",
     "ws-reclaim:intent-recorded-before-rename",
-    // `ws new --recycle`: the tree is proven and the clearing recorded;
-    // nothing is removed yet. Proven through the compiled CLI in
+    // `ws new --recycle`: the tree is proven and staged; the last checks and
+    // the clearing are next. Proven through the compiled CLI in
     // `crates/checkpoint-cli/tests/ws_recycle.rs` (see WS_RECYCLE_PAUSE_POINTS).
-    "ws-recycle:clearing-recorded-before-removal",
+    "ws-recycle:staged-before-last-checks",
     // ws restore: the intent is recorded (and the restore lock held) and
     // nothing is staged; the verified tree is staged and about to be renamed
     // into place. Proven through the compiled CLI in
@@ -470,7 +472,7 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
 /// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file
 /// written into the tree after its proof, met right before the first
 /// removal, is kept and stops the run.
-pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &["ws-recycle:clearing-recorded-before-removal"];
+pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &["ws-recycle:staged-before-last-checks"];
 
 /// The `ws restore` pause-seam slice of [`PAUSE_POINTS`]: a second restore,
 /// a reclaim, and a target that appears, each met while a restore holds one

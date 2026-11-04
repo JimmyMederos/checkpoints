@@ -1053,9 +1053,11 @@ path, or a slot folder of `<project>.ws`).
   rename touched is synced before the next phase is recorded, in every mode;
   the staged files are never synced: they are copies the store holds, each
   checked (bits, bytes, link target) right before it is placed and written
-  again from the store when it is missing, torn or wrong. The placed files'
-  bytes are made durable (each `fdatasync`ed, never a filesystem-wide sync)
-  before git is switched; `--no-sync` skips that. A carried root that is a
+  again from the store when it is missing, torn or wrong. Each file's
+  bytes are made durable (`fdatasync`, never a filesystem-wide sync) before
+  its name is in the tree; `--no-sync` skips that, and a resume then moves a
+  file it placed that a power loss tore into the staging directory and writes
+  it again. The new branch and HEAD are written durably too. A carried root that is a
   link or a file, not a directory, is not recycled
   (`ws/recycle-root-not-directory`); every check that could refuse later is
   made before the first removal. A commit the repository no
@@ -1087,9 +1089,13 @@ path, or a slot folder of `<project>.ws`).
   `ws/not-ready`, `ws/recycle-not-ready`); `ws reclaim` of a recycled one
   refuses `ws/recycled`, and `ws restore` of the old one refuses
   `ws/recycle-unfinished` until the new one is ready. A failure (not a crash)
-  before any removal puts the records back as they were. Changes staged, a
+  before any removal puts the records back as they were. Every check that
+  could refuse later (git's state, the new branch, a stale `index.lock`,
+  `HEAD.lock` or branch lock: `ws/recycle-git-locked`, the carried roots) and
+  the holder scan run right before the clearing is recorded, and git's state
+  is asked again before it is switched. Changes staged, a
   commit made on a detached HEAD, or an operation started after the recycle
-  looked stop it right before git is switched (`ws/recycle-staged`,
+  looked stop it (`ws/recycle-staged`,
   `ws/detached-commits`, `ws/vcs-in-progress`), and so does a HEAD that moved
   since the recycle looked (`ws/recycle-head-moved`), with git untouched. A
   carried-forward root the new commit's `.gitignore` rules would not ignore
@@ -1098,8 +1104,12 @@ path, or a slot folder of `<project>.ws`).
   private name is removed by `--continue` only when it is, byte for byte, the
   rescued file missing beside it; otherwise it is named and the run refuses
   (`ws/aside-entry`). `--abandon` after git was touched leaves git as it
-  stands and says where the branch it made, HEAD and the index are, and how
-  to drop them without losing work (never `--force`, never `branch -D`); a
+  stands, locks the worktree (`git worktree lock`) and says where the branch
+  it made, HEAD and the index are, which commits only its detached HEAD
+  holds (with the `git branch` that keeps them), which git-ignored files
+  that are not build output it holds (`git worktree remove` deletes every
+  git-ignored file without asking), and how to drop the rest without losing
+  work (never `--force`, never `branch -D`); a
   branch the recycle made that has moved since holds work and is left
   (`ws/recycle-branch-moved` from `--continue`).
 - **Output.** Text: what was taken, git, how many files were removed,

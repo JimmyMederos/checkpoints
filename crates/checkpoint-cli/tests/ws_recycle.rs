@@ -724,7 +724,7 @@ fn a_file_written_after_the_proof_is_kept_and_stops_the_run() {
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env(
             "CHECKPOINT_PAUSE_AT",
-            "ws-recycle:clearing-recorded-before-removal",
+            "ws-recycle:staged-before-last-checks",
         )
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
@@ -811,7 +811,7 @@ fn a_kept_file_edited_after_the_proof_stops_the_run() {
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env(
             "CHECKPOINT_PAUSE_AT",
-            "ws-recycle:clearing-recorded-before-removal",
+            "ws-recycle:staged-before-last-checks",
         )
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
@@ -879,7 +879,7 @@ fn paused_recycle(w: &World, c2: &str, meanwhile: impl FnOnce()) -> Out {
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env(
             "CHECKPOINT_PAUSE_AT",
-            "ws-recycle:clearing-recorded-before-removal",
+            "ws-recycle:staged-before-last-checks",
         )
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
@@ -917,20 +917,27 @@ fn changes_staged_after_the_look_stop_the_switch() {
         w.git(&ws, &["add", "keep/k07.txt"]);
     });
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    // The staged change is seen right before the first removal (review
-    // round 2, finding 3: every late check is made before the clearing too).
+    // The staged change is seen right before the first removal, before the
+    // clearing is recorded (review rounds 2 and 3): refused and undone, the
+    // old workspace released and ready again, the index kept.
     assert_eq!(out.code_word(), "ws/recycle-staged");
     let staged = w.git(&ws, &["diff", "--cached", "--name-only"]);
     assert_eq!(staged.trim(), "keep/k07.txt", "the index was kept");
-    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/recycle-staged");
-    assert_eq!(
-        w.git(&ws, &["diff", "--cached", "--name-only"]).trim(),
-        "keep/k07.txt"
+    assert_eq!(text(&record_by_name(&w, "agent-1"), &["state"]), "ready");
+    w.git(&ws, &["commit", "-q", "-m", "the staged edit"]);
+    let doc = ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+        ],
     );
-    w.git(&ws, &["restore", "--staged", "keep/k07.txt"]);
-    let doc = ok(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
     assert_eq!(text(&doc, &["action"]), "recycled");
     assert_exact(&w, &ws, &c2);
 }
@@ -1207,27 +1214,40 @@ fn review_r2_a_symlinked_root_is_refused_only_after_the_clearing() {
     }
 }
 
-/// Stop a recycle right after it moved HEAD, by holding `index.lock` (an
-/// editor's git, say) so the index cannot be written. Returns the admin dir.
+/// Stop a recycle right after it moved HEAD, before the index is written.
+/// (Ported from review round 2, which held `index.lock` to stop it there;
+/// since round 3 a lock is refused before the clearing, so a crash seam
+/// stops it instead.) Returns the admin dir.
 fn stopped_after_head_moved(w: &World, ws: &Path, c2: &str) -> PathBuf {
     let admin = PathBuf::from(
         w.git(ws, &["rev-parse", "--absolute-git-dir"])
             .trim()
             .to_string(),
     );
-    let lock = admin.join("index.lock");
-    let out = paused_recycle(w, c2, || {
-        fs::write(&lock, "").unwrap();
-    });
-    eprintln!("first run: exit {}: {}{}", out.code, out.stdout, out.stderr);
-    assert_eq!(out.code, 1);
-    assert_eq!(out.code_word(), "ws/recycle-git-failed");
+    let out = w.ckpt_crash(
+        "ws-recycle:head-moved-index-unwritten",
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            c2,
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
     assert_eq!(
         w.git(ws, &["symbolic-ref", "HEAD"]).trim(),
         "refs/heads/agent-2",
-        "HEAD was moved before the index write failed"
+        "HEAD was moved before the index was written"
     );
-    fs::remove_file(&lock).unwrap();
     admin
 }
 
@@ -1452,4 +1472,187 @@ fn a_worktree_with_relative_paths_is_recognised() {
     );
     assert_eq!(text(&doc, &["action"]), "recycled");
     assert_exact(&w, &ws, &c2);
+}
+
+// ------------------------------------------------------------- review round 3
+
+/// R3-A: `sync_files` opened every placed file at once and dropped the ones
+/// it could not open (EMFILE included), so under a low open-file limit most
+/// placed files were never fdatasync'ed, yet the run succeeded. Run under
+/// `prlimit --nofile=128`: the run either refuses, or reports every
+/// regular file it placed as synced (`synced_files`).
+#[test]
+fn review_r3_sync_silently_skips_files_it_cannot_open() {
+    if !sudo_ok("review_r3_sync_silently_skips_files_it_cannot_open") {
+        return;
+    }
+    if std::process::Command::new("prlimit")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("SKIPPED: no prlimit");
+        return;
+    }
+    let (w, c1, c2) = world("rv3-emfile");
+    agent_day(&w, "agent-1", &c1);
+    let inner = w.ckpt_command(&[
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        &c2,
+        "--json",
+    ]);
+    let mut command = std::process::Command::new("prlimit");
+    command
+        .arg("--nofile=128:128")
+        .arg("--")
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    if let Some(dir) = inner.get_current_dir() {
+        command.current_dir(dir);
+    }
+    for (k, v) in inner.get_envs() {
+        match v {
+            Some(v) => command.env(k, v),
+            None => command.env_remove(k),
+        };
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    eprintln!(
+        "exit {:?}: {stdout}{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.code() != Some(0) {
+        return; // a refusal is honest
+    }
+    let doc = checkpoint_format::parse_json(&stdout).unwrap();
+    let int = |key: &str| get(&doc, &[key]).as_int().unwrap();
+    // c1 -> c2 writes two links (main-link, keep/k00.txt), which hold no
+    // bytes to sync.
+    assert!(
+        int("synced_files") >= int("written") - 2,
+        "{} files were placed but only {} were synced, and the run succeeded",
+        int("written"),
+        int("synced_files")
+    );
+}
+
+/// R3-C: a branch of the new name made between the plan and the switch is
+/// asked about only in `switch_git`, after the clearing and the placing: the
+/// tree is converted, then the run refuses, HEAD and the index still the old
+/// commit's (`before_clearing` does not ask it).
+#[test]
+fn review_r3_a_branch_made_meanwhile_is_seen_only_after_the_clearing() {
+    if !sudo_ok("review_r3_a_branch_made_meanwhile_is_seen_only_after_the_clearing") {
+        return;
+    }
+    let (w, c1, c2) = world("rv3-branch-late");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let before = snapshot(&ws);
+    let records = w.records().len();
+    let out = paused_recycle(&w, &c2, || {
+        w.git(&w.proj(), &["branch", "agent-2", &c1]);
+    });
+    eprintln!("exit {}: {}{}", out.code, out.stdout, out.stderr);
+    assert_eq!(out.code, 1);
+    eprintln!("code {}", out.code_word());
+    eprintln!(
+        "status lines now: {}",
+        w.git(&ws, &["status", "--porcelain"]).lines().count()
+    );
+    eprintln!(
+        "old record now {}",
+        text(&record_by_name(&w, "agent-1"), &["state"])
+    );
+    // A refusal before the clearing would leave the tree as it was.
+    assert_eq!(
+        snapshot(&ws),
+        before,
+        "the tree was converted before the refusal"
+    );
+    assert_eq!(w.records().len(), records);
+}
+
+/// R3-D: an `index.lock` already in the tree's admin directory (a git that
+/// crashed there) is met only when the index is written, after HEAD moved:
+/// nothing before the clearing looks for it.
+#[test]
+fn review_r3_a_stale_index_lock_is_met_only_after_head_moved() {
+    if !sudo_ok("review_r3_a_stale_index_lock_is_met_only_after_head_moved") {
+        return;
+    }
+    let (w, c1, c2) = world("rv3-stale-lock");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let admin = PathBuf::from(
+        w.git(&ws, &["rev-parse", "--absolute-git-dir"])
+            .trim()
+            .to_string(),
+    );
+    fs::write(admin.join("index.lock"), "").unwrap();
+    let before = snapshot(&ws);
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+        ],
+    );
+    eprintln!("exit {}: {}{}", out.code, out.stdout, out.stderr);
+    eprintln!(
+        "HEAD now {}",
+        w.git(&ws, &["symbolic-ref", "-q", "HEAD"]).trim()
+    );
+    assert_ne!(out.code, 0);
+    assert_eq!(snapshot(&ws), before, "converted, HEAD moved, then refused");
+}
+
+/// R3-G: `before_clearing()` runs AFTER `clearing` is recorded, so a
+/// refusal there (HEAD moved, staged, root not ignored) is not undone like
+/// every earlier refusal: the old workspace stays `recycling`. When what
+/// made it refuse also changed a file (an edit committed in the released
+/// tree), `--abandon` no longer finds the tree equal to its rescue, so it
+/// takes the after-the-clearing path although nothing was removed: the old
+/// workspace becomes `recycled` history and the tree is let go of
+/// (unregistered, marker removed).
+#[test]
+fn review_r3_a_refusal_right_before_the_clearing_is_not_undone() {
+    if !sudo_ok("review_r3_a_refusal_right_before_the_clearing_is_not_undone") {
+        return;
+    }
+    let (w, c1, c2) = world("rv3-late-refusal");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let out = paused_recycle(&w, &c2, || {
+        write(
+            &ws,
+            "keep/k07.txt",
+            "a fix committed in the released tree\n",
+        );
+        w.git(&ws, &["commit", "-q", "-am", "late fix"]);
+    });
+    eprintln!("run: exit {}: {}{}", out.code, out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-head-moved");
+    let state = text(&record_by_name(&w, "agent-1"), &["state"]).to_string();
+    eprintln!("old record after the refusal: {state}");
+    let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+    eprintln!("abandon: exit {}: {}{}", out.code, out.stdout, out.stderr);
+    let after = text(&record_by_name(&w, "agent-1"), &["state"]).to_string();
+    eprintln!("old record after the abandon: {after}");
+    assert_eq!(
+        (state.as_str(), after.as_str()),
+        ("ready", "ready"),
+        "nothing was removed, yet the old workspace was not put back"
+    );
 }

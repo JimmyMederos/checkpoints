@@ -220,6 +220,7 @@ const CASES: &[(&str, bool)] = &[
     ("ws-recycle:cleared-unplaced", false),
     ("ws-recycle:mid-place", false),
     ("ws-recycle:placed-git-unswitched", false),
+    ("ws-recycle:head-moved-index-unwritten", false),
     ("ws-recycle:switched-unmarked", false),
     ("ws-recycle:marked-records-unfinished", false),
     ("ws-recycle:old-recycled-new-unready", false),
@@ -610,4 +611,189 @@ fn a_commit_collected_meanwhile_is_named_and_abandonable() {
     let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_rescued(&w, "collected");
+}
+
+/// R3-B: a power loss in `placing` after a rename reached the disk but
+/// before the file's data did (ext4 commits its journal every few seconds,
+/// and every fsync elsewhere on the volume commits it too; the delayed
+/// data comes later) leaves a placed name with no bytes. `place` re-places
+/// only MISSING names, so `verify` refuses it as "changed after it was
+/// proven or placed" on every `--continue`: the run never finishes, and
+/// the advice says to move "what you want to keep" out of the tree.
+/// Simulated here: killed right after the first rename, that file then
+/// emptied.
+#[test]
+fn review_r3_a_placed_file_torn_by_a_power_loss_never_finishes() {
+    if !sudo_ok("review_r3_a_placed_file_torn_by_a_power_loss_never_finishes") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv3-torn-placed");
+    let ws = w.ws("agent-1");
+    // Since round 3 a placed name only ever holds synced bytes, unless the
+    // recycle ran with --no-sync: the case a power loss can tear.
+    let out = w.ckpt_crash(
+        "ws-recycle:mid-place",
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+            "--no-sync",
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    // The first file placed (sources are placed in path order).
+    let first = ws.join("bin/run.sh");
+    let meta = fs::symlink_metadata(&first).unwrap();
+    assert!(meta.is_file(), "bin/run.sh was placed first");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&first)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    for round in 0..2 {
+        let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+        eprintln!(
+            "continue {round}: exit {}: {}{}",
+            out.code, out.stdout, out.stderr
+        );
+        if out.code == 0 {
+            assert_exact(&w, &ws, &c2, "torn");
+            return;
+        }
+    }
+    panic!("--continue cannot get past a placed file a power loss emptied");
+}
+
+/// R3-E: the abandon's way to drop the tree, `git worktree remove <tree>`
+/// "(git refuses while it holds changes or untracked files; `--force` would
+/// delete everything in it, the carried build output and any work
+/// included)", reads as safe for what git does not refuse on. But plain
+/// `worktree remove` deletes every git-IGNORED file without a word: the
+/// carried build output, and ignored work (`.env`, `*.local`) written after
+/// the rescue, which nothing holds.
+#[test]
+fn review_r3_the_abandon_advice_deletes_ignored_work() {
+    if !sudo_ok("review_r3_the_abandon_advice_deletes_ignored_work") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv3-abandon-ignored");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:switched-unmarked", &c2);
+    // Work the agent does in the (clean, switched) tree after the stop.
+    write(&ws, ".env", "SECRET=2, written after the stop\n");
+    assert_eq!(
+        w.git(&ws, &["status", "--porcelain"]),
+        "",
+        "git sees it clean"
+    );
+    let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+    eprintln!("abandon: exit {}: {}{}", out.code, out.stdout, out.stderr);
+    assert_eq!(out.code, 0);
+    let all = format!("{}{}", out.stdout, out.stderr);
+    let start = all.find("worktree remove").expect("advice printed");
+    eprintln!(
+        "advice: ...{}",
+        &all[start.saturating_sub(80)..(start + 300).min(all.len())]
+    );
+    // Follow it as printed (no --force).
+    let removed = w.git_out(&w.proj(), &["worktree", "remove", ws.to_str().unwrap()]);
+    eprintln!("worktree remove: exit {}", removed.code);
+    assert!(
+        ws.join(".env").exists(),
+        "following the printed advice deleted .env written after the rescue (and target/)"
+    );
+}
+
+/// R3-F: a `--detach` recycle stopped after it moved HEAD; the agent works
+/// on in the (complete) tree and commits on the detached HEAD. `--continue`
+/// refuses (HEAD moved) and points at `--abandon`, whose advice is `git
+/// worktree remove <tree>`: git removes it without a word, and the commit,
+/// which only that worktree's HEAD held, is left dangling for `gc`. The
+/// advice never checks for commits only the tree's detached HEAD holds.
+#[test]
+fn review_r3_the_abandon_advice_strands_a_detached_commit() {
+    if !sudo_ok("review_r3_the_abandon_advice_strands_a_detached_commit") {
+        return;
+    }
+    let (w, _c1, c2) = setup("rv3-abandon-detached");
+    let ws = w.ws("agent-1");
+    let out = w.ckpt_crash(
+        "ws-recycle:switched-unmarked",
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--detach",
+            "--rev",
+            &c2,
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    write(&ws, "work.txt", "committed after the stop\n");
+    w.git(&ws, &["add", "work.txt"]);
+    w.git(&ws, &["commit", "-q", "-m", "work on the detached HEAD"]);
+    let work = w.git(&ws, &["rev-parse", "HEAD"]).trim().to_string();
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    eprintln!("continue: exit {}: {}{}", out.code, out.stdout, out.stderr);
+    let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+    eprintln!("abandon: exit {}: {}{}", out.code, out.stdout, out.stderr);
+    assert_eq!(out.code, 0);
+    assert!(out.stdout.contains("worktree remove"), "advice printed");
+    let removed = w.git_out(&w.proj(), &["worktree", "remove", ws.to_str().unwrap()]);
+    eprintln!("worktree remove: exit {}", removed.code);
+    let holders = w.git(
+        &w.proj(),
+        &["for-each-ref", "--contains", &work, "--format=%(refname)"],
+    );
+    assert!(
+        removed.code != 0 || !holders.trim().is_empty(),
+        "following the abandon's advice left commit {work} on no ref (dangling)"
+    );
+}
+
+/// The same truncation after a SYNCED recycle stopped: its placed files'
+/// bytes were durable before their names, so wrong bytes there are an edit
+/// made since, not a torn copy; the run stops, keeps it, and says how to go
+/// on.
+#[test]
+fn a_placed_file_changed_after_a_synced_placement_is_kept() {
+    if !sudo_ok("a_placed_file_changed_after_a_synced_placement_is_kept") {
+        return;
+    }
+    let (w, _c1, c2) = setup("placed-edited");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:mid-place", &c2);
+    let first = ws.join("bin/run.sh");
+    fs::write(&first, "an edit after the placing\n").unwrap();
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-changed-after-proof");
+    assert_eq!(
+        fs::read_to_string(&first).unwrap(),
+        "an edit after the placing\n"
+    );
+    // Moved out of the tree, the commit's file is written again.
+    fs::rename(&first, w.base.join("kept-run.sh")).unwrap();
+    let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c2, "placed-edited");
 }
