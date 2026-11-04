@@ -61,7 +61,7 @@
 //!     "hash H of the N bytes this handle produced in one round". Closing
 //!     the residual needs a second full read (double-hash equality) — 2x
 //!     I/O on EVERY capture — a cost the default does not pay.
-//!     Pinned by the hostile test suite (see tests/capture_lane.rs).
+//!     Pinned by the hostile test suite (see tests/capture_lane/stability.rs).
 //!
 //! (c) Change AFTER close / BEFORE publish (blob write, envelope mint).
 //!     OUT OF SCOPE by construction: once [`CapturedFile`] exists, the bytes

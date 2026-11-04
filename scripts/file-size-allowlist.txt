@@ -1,10 +1,6 @@
 # Files over the 1000-line limit when the ratchet went in (2026-11-04), with
 # their size then. Sizes may only go down. See scripts/check-file-size.sh.
 # Format: <lines> <path>
-1021 crates/checkpoint-capture/src/ignore.rs
-1233 crates/checkpoint-capture/src/pipeline.rs
-1002 crates/checkpoint-capture/src/walk.rs
-1202 crates/checkpoint-capture/tests/capture_lane.rs
 1593 crates/checkpoint-cli/src/help.rs
 1126 crates/checkpoint-cli/src/store.rs
 1263 crates/checkpoint-cli/src/ws_stale_verbs.rs
