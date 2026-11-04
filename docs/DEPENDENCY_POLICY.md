@@ -278,7 +278,7 @@ edge; no build, test, profile, or resolved-graph scan was run for this review.
   corruption handling, not an independent Checkpoints Adler-32 test. Round trips
   use the same codec for fixture encoding; Git-generated differential fixtures
   provide the independent decoder comparison. Removal seam: the reader's
-  packed decoder in `src/odb.rs`, private loose decoder in `src/odb/loose.rs`,
+  packed decoder in `src/odb/packed.rs`, private loose decoder in `src/odb/loose.rs`,
   and manifest edge remove both `miniz_oxide` and `adler2`. The per-stream output
   cap does not establish a whole-reader memory bound; see the reader README.
 
