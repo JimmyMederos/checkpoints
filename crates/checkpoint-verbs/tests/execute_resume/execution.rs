@@ -1,11 +1,11 @@
-use checkpoint_restore::announce::{CapturedPaths, ManifestEntry};
-use checkpoint_restore::describe::{
+use checkpoint_reconcile::announce::{CapturedPaths, ManifestEntry};
+use checkpoint_reconcile::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::CheckpointError;
-use checkpoint_restore::execute::{execute_restore, RestorePlan};
+use checkpoint_reconcile::execute::{execute_restore, RestorePlan};
 use checkpoint_verbs::{RescueRef, RescueSink};
 
 use super::support::{args, authority, run, sha, FakeRescue, TempRoot};
@@ -45,7 +45,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let barriers = checkpoint_restore::execute::tree_durability_barriers();
+    let barriers = checkpoint_reconcile::execute::tree_durability_barriers();
     let outcome = run(
         &t,
         &plan,
@@ -59,7 +59,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
     // H132: the tree was made durable before `complete` was recorded
     // (the order itself is pinned by husk_finalize's unit tests).
     assert!(
-        checkpoint_restore::execute::tree_durability_barriers() > barriers,
+        checkpoint_reconcile::execute::tree_durability_barriers() > barriers,
         "a completed restore ran the durability barrier"
     );
 
@@ -112,17 +112,17 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     // CONFIRMED-FALSE token: the ceremony's second confirmation was
     // explicitly withheld, so the unusual delete set refuses.
     let auth = authority(&t.0);
-    let declined = checkpoint_restore::execute::confirm_plan(
+    let declined = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         Some(&enumerated),
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         false,
     )
     .unwrap_err();
     // The refusal happened at confirmation time; execution is never reached
     // with a receipt that was never minted.
-    let _unused = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let _unused = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -132,7 +132,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
         }),
         None,
         Some(&enumerated),
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(declined.code, "restore/unusual-delete-set");
@@ -193,8 +193,8 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
         plan_digest: Some(plan.digest(&auth.identity_summary()).unwrap()),
         started_at: "t0".into(),
         finished_at: None,
-        lineage: Some(checkpoint_restore::describe::Lineage {
-            target: checkpoint_restore::describe::RestoreTarget {
+        lineage: Some(checkpoint_reconcile::describe::Lineage {
+            target: checkpoint_reconcile::describe::RestoreTarget {
                 verb: "restore-files".into(),
                 target_id: "1".repeat(64),
                 target_head: None,
@@ -239,20 +239,20 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
                 ref_: "pass-two@beef".into(),
                 head: Some("pass-two".into()),
                 id: None,
-                digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+                digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
             })
         }
     }
     let sink = Counting(std::cell::Cell::new(0));
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         &plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
-    let outcome = checkpoint_restore::execute::execute_restore_with(
+    let outcome = checkpoint_reconcile::execute::execute_restore_with(
         &auth,
         &plan,
         &args(&control),
@@ -260,8 +260,8 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
         Some(&sink),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
-        &checkpoint_restore::execute::RestoreContext {
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
+        &checkpoint_reconcile::execute::RestoreContext {
             target: None,
             supersede: Some(prior),
         },
@@ -459,7 +459,7 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
     let mut dry = args(&control);
     dry.dry_run = true;
     let auth = authority(&t.0);
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &dry,
@@ -467,7 +467,7 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
         None,
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(
@@ -526,13 +526,13 @@ fn run_with<S: RescueSink>(
     plan: &RestorePlan,
     sink: &S,
     control: &Path,
-) -> Result<checkpoint_restore::execute::ExecuteOutcome, CheckpointError> {
+) -> Result<checkpoint_reconcile::execute::ExecuteOutcome, CheckpointError> {
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(
+    let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
         plan,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
         true,
     )
     .unwrap();
@@ -544,7 +544,7 @@ fn run_with<S: RescueSink>(
         Some(sink),
         None,
         None,
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
     )
 }
 

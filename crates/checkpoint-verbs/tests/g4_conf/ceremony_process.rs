@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use checkpoint_format::JsonValue;
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 
 use super::common::{
     capture_files, current_name, epoch_ms, name_head, open_store, seed_tree, set_current,

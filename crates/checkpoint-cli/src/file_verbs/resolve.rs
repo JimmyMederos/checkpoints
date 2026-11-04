@@ -19,7 +19,7 @@ use std::io::Write;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::{
     abort_run, check_root_exists, continue_run, open_restore, OpenRestore, Resolution, RestoreRun,

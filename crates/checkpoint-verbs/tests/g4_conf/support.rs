@@ -2,14 +2,14 @@ use std::path::Path;
 
 use checkpoint_format::{JsonValue, RecordId};
 
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_restore::execute::ExecuteArgs;
-use checkpoint_restore::rescue::{RescueRef, RescueSink};
-use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::execute::ExecuteArgs;
+use checkpoint_reconcile::LiveTreeAuthority;
+use checkpoint_reconcile::{RescueRef, RescueSink};
 
 use super::common::StoreFixture;
 
-pub(super) const THRESHOLDS: checkpoint_restore::announce::DeleteThresholds =
+pub(super) const THRESHOLDS: checkpoint_reconcile::announce::DeleteThresholds =
     DEFAULT_DELETE_THRESHOLDS;
 
 pub(super) fn authority(root: &Path) -> LiveTreeAuthority {

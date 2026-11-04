@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-fn test_authority(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
+fn test_authority(root: &Path) -> checkpoint_reconcile::LiveTreeAuthority {
     let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
-    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+    checkpoint_reconcile::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
 mod cases {
@@ -17,7 +17,7 @@ mod cases {
     use checkpoint_capture::payload::CaptureRequest;
     use checkpoint_format::{JsonObject, JsonValue, RecordId};
     use checkpoint_history::lanes::{read_manifest, FILES_LANE};
-    use checkpoint_restore::announce::CapturedPaths;
+    use checkpoint_reconcile::announce::CapturedPaths;
     use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
     use checkpoint_store::Publisher;
     use std::sync::atomic::{AtomicU64, Ordering};

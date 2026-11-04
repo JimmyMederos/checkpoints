@@ -8,12 +8,12 @@
 
 mod common;
 
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_verbs::take::take_files;
 
 use common::*;
 
-const THRESHOLDS: checkpoint_restore::announce::DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
+const THRESHOLDS: checkpoint_reconcile::announce::DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
 
 fn take(
     world: &TwoLineWorld,
@@ -92,7 +92,7 @@ fn calibration_unscoped_restore_would_delete() {
     let w = two_line_world();
     let rooted = checkpoint_fs::PlatformRootedDir::open(&w.project_main).unwrap();
     let authority =
-        checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, &w.project_main).unwrap();
+        checkpoint_reconcile::LiveTreeAuthority::from_rooted(rooted, &w.project_main).unwrap();
     let planned = checkpoint_verbs::plan::build_restore_plan(
         &w.store.publisher,
         &side_payload(&w),
@@ -615,13 +615,13 @@ fn an_unfinished_restore_blocks_a_take_before_any_rescue() {
     // Record an INCOMPLETE restore intent in the SHARED control dir.
     let control = w.store.store_root.join("restore");
     std::fs::create_dir_all(&control).unwrap();
-    let intent = checkpoint_restore::describe::RestoreIntent {
-        phase: checkpoint_restore::describe::RestorePhase::Rescued,
+    let intent = checkpoint_reconcile::describe::RestoreIntent {
+        phase: checkpoint_reconcile::describe::RestorePhase::Rescued,
         root: w.project_main.display().to_string(),
         root_id: "whatever".to_string(),
         rescue_ref: "pre-load-x".to_string(),
         rescue_head: None,
-        announced: checkpoint_restore::describe::AnnouncedTotals {
+        announced: checkpoint_reconcile::describe::AnnouncedTotals {
             count: 0,
             total_bytes: 0,
             overwrite_count: 0,
@@ -636,7 +636,7 @@ fn an_unfinished_restore_blocks_a_take_before_any_rescue() {
         finished_at: None,
         lineage: None,
     };
-    checkpoint_restore::describe::record_intent(&control, &intent).unwrap();
+    checkpoint_reconcile::describe::record_intent(&control, &intent).unwrap();
     let before = rescue_heads_public(&w);
     let err = take(&w, &["src/c.mjs"], true, false).unwrap_err();
     assert_eq!(err.code, "restore/incomplete-restore-present");

@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_store::Publisher;
 use checkpoint_verbs::take::{take_files, TakeOutcome};
 

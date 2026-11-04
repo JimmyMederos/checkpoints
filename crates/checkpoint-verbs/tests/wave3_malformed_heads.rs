@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{canonical_bytes, JsonObject, JsonValue};
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_verbs::load::load_save_file;
 use checkpoint_verbs::take::take_files;
 

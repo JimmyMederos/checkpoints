@@ -2,8 +2,7 @@
 # planner, the ONE constructive effect engine, the scratch rehearsal half,
 # AND the COMPLETE live destructive orchestration
 # — execute_restore — because Rust has no friend crates: co-location is the
-# only structural seal. checkpoint-restore remains as a dependency-free
-# compatibility facade re-exporting these names.
+# only structural seal. Callers use this crate directly.
 [package]
 name = "checkpoint-reconcile"
 version.workspace = true

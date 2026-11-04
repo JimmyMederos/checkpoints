@@ -6,10 +6,6 @@
 2337 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
 1535 crates/checkpoint-cli/tests/ws_restore.rs
 1325 crates/checkpoint-fs/src/windows_impl.rs
-1057 crates/checkpoint-integrity/tests/verify.rs
-1020 crates/checkpoint-reconcile/src/describe/intent.rs
-1014 crates/checkpoint-reconcile/src/fresh.rs
-1473 crates/checkpoint-reconcile/tests/plan_units.rs
 2692 crates/checkpoint-workspace/src/create.rs
 1443 crates/checkpoint-workspace/src/reclaim/delete.rs
 2526 crates/checkpoint-workspace/src/reclaim/engine.rs

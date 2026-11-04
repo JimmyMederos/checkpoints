@@ -16,7 +16,6 @@ members = [
     "crates/checkpoint-recover",
     "crates/checkpoint-store",
     "crates/checkpoint-capture",
-    "crates/checkpoint-restore",
     "crates/checkpoint-diff",
     "crates/checkpoint-verbs",
     "crates/checkpoint-workspace",

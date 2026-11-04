@@ -6,15 +6,15 @@
 use std::path::Path;
 
 use checkpoint_format::CheckpointError;
-use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_restore::describe::{
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::describe::{
     inspect_intent, record_intent, Lineage, RestoreInspection, RestoreIntent, RestorePhase,
     RestoreTarget,
 };
-use checkpoint_restore::execute::{
+use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
 };
-use checkpoint_restore::rescue::{RescueRef, RescueSink};
+use checkpoint_reconcile::{RescueRef, RescueSink};
 
 use super::support::{authority, TempRoot};
 
@@ -25,7 +25,7 @@ impl RescueSink for Sink {
             ref_: "pass-two@beef".into(),
             head: Some("pass-two".into()),
             id: Some("2".repeat(64)),
-            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }
@@ -84,7 +84,7 @@ fn exec(
     ctx: &RestoreContext,
     consent: bool,
     dry_run: bool,
-) -> Result<checkpoint_restore::execute::ExecuteOutcome, CheckpointError> {
+) -> Result<checkpoint_reconcile::execute::ExecuteOutcome, CheckpointError> {
     let auth = authority(&t.0);
     let plan = plan();
     let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
