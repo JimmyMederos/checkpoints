@@ -173,10 +173,21 @@ pub(crate) fn release_git(c: &Claim<'_>) -> (Vec<String>, Vec<String>) {
 /// run stopped between its ready record and its unlock), found through the
 /// recorded repository (`registration_of`: a regular `.git` file of bounded
 /// size, never a symlink or a FIFO, its registration under `<common>`'s
-/// `worktrees/`). `None`: no such lock.
+/// `worktrees/`). When the tree no longer leads to it (deleted, moved, its
+/// `.git` removed or replaced since), it is found by its exact reason: the
+/// nonce is this workspace's alone, so no other registration carries it.
+/// `None`: no such lock.
 pub(crate) fn ready_lock(tree: &Path, common: &Path, nonce: &str) -> Option<std::path::PathBuf> {
-    let admin = registration_of(&tree.join(".git"), common)?;
-    locked_with(&admin, &format!("ckpt {nonce}")).then_some(admin)
+    let reason = format!("ckpt {nonce}");
+    if let Some(admin) = registration_of(&tree.join(".git"), common) {
+        if locked_with(&admin, &reason) {
+            return Some(admin);
+        }
+    }
+    locked_by(common, &reason)
+        .into_iter()
+        .next()
+        .map(|reg| reg.admin)
 }
 
 /// The repository a ckpt-made workspace's record names: `ws new`'s
