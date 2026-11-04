@@ -158,7 +158,7 @@ broker, whose design and prototype are archived at tag
   `history/src/records.rs :: a_repeated_node_on_one_path_is_a_cycle`;
   `salvage/tests/hostile.rs :: deep_chains_diamonds_and_dangling_parents_terminate`;
   `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`;
-  `capture/tests/ignore_alloc.rs`, `capture/src/ignore.rs ::
+  `capture/tests/ignore_alloc.rs`, `capture/src/ignore/tests.rs ::
   hostile_star_pattern_cannot_hang_the_matcher`.
 - A10. **Replacement between inspection and use inside the store.** A dedup hit
   must not trust the name: an existing corrupt object at the right address is
