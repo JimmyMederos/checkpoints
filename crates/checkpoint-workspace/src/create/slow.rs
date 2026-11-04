@@ -3,45 +3,6 @@
 
 use super::*;
 
-/// The reason a slow-path run locks its worktree with while `git worktree
-/// add` makes it (`--lock --reason`): this run's nonce, so a resume tells
-/// the registration this run made from one anybody else made at that path
-/// (review round 5, finding 3). `None` on a git too old for `--reason`.
-pub(super) fn add_lock_reason(run: &Run<'_>) -> Option<String> {
-    crate::git::version(&run.plan.common_dir)
-        .is_some_and(|v| v >= (2, 35))
-        .then(|| format!("ckpt {}", run.create().marker_nonce))
-}
-
-/// The registration at the target, when it carries this run's lock.
-pub(super) fn our_locked_registration(run: &Run<'_>) -> Option<PathBuf> {
-    let reason = add_lock_reason(run)?;
-    let admin =
-        crate::restore::git::registration_of(&run.plan.target.join(".git"), &run.plan.common_dir)?;
-    let locked = std::fs::read_to_string(admin.join("locked")).ok()?;
-    (locked.trim_end() == reason).then_some(admin)
-}
-
-/// Let go of this run's lock on its worktree, when it is still there.
-pub(super) fn unlock_ours(run: &Run<'_>) -> Result<(), CheckpointError> {
-    if our_locked_registration(run).is_none() {
-        return Ok(());
-    }
-    let target = run.plan.target.to_string_lossy().into_owned();
-    run_writing(&run.plan.common_dir, &["worktree", "unlock", &target]).map_err(|err| {
-        fail(
-            "ws/new-git-failed",
-            format!(
-                "`git worktree unlock {target}` failed ({}); the workspace is recorded as \
-                 `creating`: `ckpt ws new {} --continue` tries again",
-                err.reason(),
-                run.record.name
-            ),
-        )
-    })?;
-    Ok(())
-}
-
 /// A resumed slow path whose target is the registration THIS run's `git
 /// worktree add` made: it carries the run's lock (`ckpt <nonce>`), it is at
 /// the planned commit and ref, and it holds nothing git did not write (no
@@ -51,7 +12,7 @@ pub(super) fn unlock_ours(run: &Run<'_>) -> Result<(), CheckpointError> {
 /// recognised and kept; a marker that is not this run's refuses.
 pub(super) fn own_slow_tree(run: &Run<'_>) -> Result<Option<String>, CheckpointError> {
     let target = run.plan.target.clone();
-    if our_locked_registration(run).is_none() {
+    if ours_at_target(run).is_none() {
         return Ok(None);
     }
     if std::fs::symlink_metadata(target.join(MARKER_FILE)).is_ok() {
@@ -123,12 +84,26 @@ pub(super) fn slow(
             // A registered worktree moves with `git worktree move`: a plain
             // `mv` leaves git's registration pointing at the old path.
             let away = if holds.registered {
+                let c = crate::restore::git::q(&run.plan.common_dir.to_string_lossy());
+                let t = crate::restore::git::q(&target.to_string_lossy());
+                // git refuses to move a locked worktree: the run's own lock
+                // goes first (review round 6, finding 6).
+                let ours = ours_at_target(run).is_some();
                 format!(
-                    "It is a registered worktree of {}: move it with `git -C {} worktree move {} \
-                     <elsewhere>` (a plain `mv` breaks the registration)",
+                    "It is a registered worktree of {}{}: move it with `{}git -C {c} worktree \
+                     move {t} <elsewhere>` (a plain `mv` breaks the registration)",
                     run.plan.common_dir.display(),
-                    crate::restore::git::q(&run.plan.common_dir.to_string_lossy()),
-                    crate::restore::git::q(&target.to_string_lossy())
+                    if ours {
+                        ", locked by this run (git moves no locked worktree; the unlock below \
+                         removes that lock, and so does `--abandon`)"
+                    } else {
+                        ""
+                    },
+                    if ours {
+                        format!("git -C {c} worktree unlock {t} && ")
+                    } else {
+                        String::new()
+                    }
                 )
             } else {
                 "Move it away".to_string()
@@ -159,10 +134,14 @@ pub(super) fn slow(
             refuse_unsafe_parent(&parent)?;
         }
         let target_text = target.to_string_lossy().into_owned();
-        let lock = add_lock_reason(run);
+        // Locked with the run's reason as git makes it (git 2.35+), or right
+        // after on an older git (a crash in between leaves a worktree nothing
+        // proves is this run's, which a resume never adopts).
+        let lock = lock_reason(run);
+        let modern = crate::git::version(&run.plan.common_dir).is_some_and(|v| v >= (2, 35));
         let mut args: Vec<&str> = vec!["worktree", "add", "--quiet"];
-        if let Some(reason) = &lock {
-            args.extend(["--lock", "--reason", reason.as_str()]);
+        if modern {
+            args.extend(["--lock", "--reason", lock.as_str()]);
         }
         let mut new_branch = run.plan.new_branch;
         if resumed && new_branch {
@@ -193,6 +172,12 @@ pub(super) fn slow(
                 "ws/new-git-failed",
                 format!("`git worktree add` failed: {}", err.reason()),
             ));
+        }
+        if !modern {
+            let _ = run_writing(
+                &run.plan.common_dir,
+                &["worktree", "lock", "--reason", &lock, &target_text],
+            );
         }
         crash_point("ws-new:git-added-unmarked");
         let tree = PlatformRootedDir::open(&target)?;

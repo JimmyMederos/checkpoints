@@ -159,6 +159,14 @@ pub(crate) fn version(root: &Path) -> Option<(u32, u32)> {
     })
 }
 
+/// `core.ignorecase` of the repository at `root`: git sets it at `git init`
+/// on a case-insensitive filesystem (macOS's default), where two paths that
+/// differ only in case are one.
+pub(crate) fn ignorecase(root: &Path) -> bool {
+    run(root, &["config", "--bool", "--get", "core.ignorecase"])
+        .is_ok_and(|out| String::from_utf8_lossy(&out).trim() == "true")
+}
+
 /// [`run`] reading a private index (`GIT_INDEX_FILE=index`) and fed `input`
 /// on stdin: `ws new` asks `git check-attr --cached` about a commit's tree
 /// through an index of that tree only.

@@ -551,9 +551,11 @@ pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
              {c} worktree remove {t}`. That deletes every git-ignored file in the tree (the carried \
              build output and anything else git ignores) without asking; git refuses only for \
              changes and untracked files, and `--force` deletes those too. If you delete the \
-             tree by hand instead, then `git -C {c} worktree unlock {t} && git -C {c} worktree \
-             prune` drops its registration: git never prunes a locked one, and a later worktree \
-             at that path would meet it",
+             tree by hand instead, then the same `git -C {c} worktree unlock {t} && git -C {c} \
+             worktree remove {t}` drops its registration and no other (git keeps a locked one \
+             whatever is there, and a later worktree at that path would meet it; not `git \
+             worktree prune`, which drops every registration whose tree is not there right \
+             now)",
             lock = if locked {
                 "ckpt locked the worktree (`git worktree lock`) so nothing removes it by \
                  accident; "

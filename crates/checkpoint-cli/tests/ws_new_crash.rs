@@ -14,6 +14,9 @@
 #[path = "cli/ws_new_support.rs"]
 mod support;
 
+#[path = "ws_new_crash/review_r6.rs"]
+mod review_r6;
+
 use std::os::unix::fs::PermissionsExt;
 use support::{snapshot, text, write, World};
 
@@ -429,27 +432,34 @@ fn an_owners_git_init_in_the_tree_does_not_strand_it() {
     }
 }
 
-/// Review 4, finding 2: a registered tree whose marker went (`git clean
-/// -fdx` after git attached it): `--abandon` keeps the record (git has it),
-/// and `--continue` recognises it and finishes.
+/// Review 4, finding 2, as round 6 (finding 1) leaves it: a registered tree
+/// whose marker went (`git clean -fdx` after git attached it and the run let
+/// go of its lock). Nothing proves it is this run's any more (a worktree
+/// anybody made there looks the same), so `--continue` neither marks nor
+/// finishes it, and `--abandon` lets go of the run, keeping the worktree,
+/// its branch and every file.
 #[test]
-fn a_registered_tree_without_its_marker_is_finished_not_dropped() {
+fn a_registered_tree_without_its_marker_is_released_not_adopted() {
     let w = World::new("cleaned");
     kill(&w, "ws-new:attached-record-unfinished", &[]);
     let ws = w.ws("agent");
     w.git(&ws, &["clean", "-q", "-fdx"]);
     assert!(!ws.join(".checkpoint-workspace").exists());
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    let before = snapshot(&ws);
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert!(
-        format!("{}{}", out.stdout, out.stderr).contains("registered as a worktree"),
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(creating(&w).len(), 1);
-    finish_and_check(&w, "after git clean");
+    assert_eq!(out.code_word(), "ws/new-target-exists");
+    assert!(!ws.join(".checkpoint-workspace").exists());
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 0, "{said}");
+    assert!(said.contains("registered as a worktree"), "{said}");
+    assert!(!said.contains("reclaim"), "{said}");
+    assert_eq!(snapshot(&ws), before, "every file kept");
+    assert!(w.records().is_empty());
+    let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]);
+    assert_eq!(w.git(&ws, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
 
 /// Review 4, finding 3: `--abandon` always says where a tree it keeps is,

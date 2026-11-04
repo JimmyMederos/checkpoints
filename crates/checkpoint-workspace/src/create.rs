@@ -86,7 +86,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 use crate::git::{run as git_run, run_writing};
 use crate::registry::{
     now_iso, read_marker_at, validate_name, CreateInfo, Record, Registry, BACKEND_CREATED,
-    CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
+    CREATE_ATTACHED, CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
 };
 use crate::restore::git::{Attach, GitOutcome, Scratch};
 use import::{GitTree, TreeVerdict};
@@ -94,6 +94,7 @@ use import::{GitTree, TreeVerdict};
 mod execute;
 mod fast;
 mod holds;
+mod own;
 mod plan;
 mod slow;
 mod target;
@@ -105,7 +106,7 @@ pub use plan::plan;
 pub(crate) use plan::{checkout_transforms, manifest_for_checkout, plan_source, AttrCheck};
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
-use {execute::*, fast::*, holds::*, slow::*, target::*};
+use {execute::*, fast::*, holds::*, own::*, slow::*, target::*};
 
 /// Every staging container and git scratch `ws new` makes starts with this.
 pub const STAGING_PREFIX: &str = ".ckpt-wsnew-";

@@ -303,14 +303,22 @@ pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> O
     };
     let text = crate::create::git_text(out);
     let mut path: Option<&str> = None;
-    let real_tree = std::fs::canonicalize(tree).ok();
+    // A row is `tree` only when the two are provably one place: a path that
+    // cannot be resolved (a worktree moved with a plain `mv`, or on a disk
+    // not mounted) is elsewhere, never "here" because neither resolves
+    // (review round 6, finding 5). Case is ignored when the repository says
+    // its filesystem does (finding 7c).
+    let mut ignorecase = None;
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             path = Some(p);
         } else if line.strip_prefix("branch ") == Some(full) {
-            let here = path.map(|p| std::fs::canonicalize(p).ok() == real_tree);
-            if here != Some(true) {
-                return path.map(str::to_string);
+            let Some(p) = path else {
+                return Some("(a worktree git lists without a path)".to_string());
+            };
+            let ic = *ignorecase.get_or_insert_with(|| crate::git::ignorecase(common));
+            if !crate::restore::git::same_place(Path::new(p), tree, ic) {
+                return Some(p.to_string());
             }
         }
     }

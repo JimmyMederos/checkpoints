@@ -99,6 +99,11 @@ impl Run<'_> {
                 op.started_at = earlier.started_at.clone();
                 op.tree_identity = earlier.tree_identity.clone();
                 op.git_temp = earlier.git_temp.clone();
+                // An attach the earlier run recorded is not run again (its
+                // lock is gone: nothing would prove the registration).
+                if placed {
+                    op.git = earlier.git.clone();
+                }
                 op.phase = if placed {
                     earlier.phase.clone()
                 } else {
@@ -383,16 +388,31 @@ impl Run<'_> {
             ));
         }
         let git_plan = self.plan.git.clone();
+        // The registration is made under the operation's own lock, so a
+        // resume takes only the one this operation made (review round 6,
+        // finding 1); the lock goes once the attach is recorded, whatever git
+        // did (the restore finishes with git as it stands).
+        let lock = format!("ckpt {}", self.op.marker_nonce);
+        let unlock = |common: &Path| {
+            for reg in git::locked_by(common, &lock) {
+                let _ = git::unlock(common, &reg);
+            }
+        };
         let git = match &git_plan {
             // An earlier run put git back and stopped before the record:
             // nothing is run again (the owner may have staged work since,
             // review F3).
-            GitPlan::Attach(_) if self.op.git.as_deref() == Some("attached") => GitOutcome {
-                kind: "attached",
-                detail: "registered with the repository again by an earlier run".to_string(),
-                commands: Vec::new(),
-            },
+            GitPlan::Attach(attach) if self.op.git.as_deref() == Some("attached") => {
+                unlock(&attach.common_dir);
+                GitOutcome {
+                    kind: "attached",
+                    detail: "registered with the repository again by an earlier run".to_string(),
+                    commands: Vec::new(),
+                }
+            }
             GitPlan::Attach(attach) => {
+                let mut attach = attach.clone();
+                attach.lock = Some(lock.clone());
                 let scratch = git::Scratch {
                     name: format!("{STAGING_PREFIX}{}-{}-git", self.id(), self.op.op),
                     tree: target_name.clone(),
@@ -409,11 +429,12 @@ impl Run<'_> {
                     self.op.phase = RESTORE_ATTACHING.to_string();
                     self.record_op()?;
                 }
-                let outcome = git::attach(attach, &parent, &self.plan.target, &scratch);
+                let outcome = git::attach(&attach, &parent, &self.plan.target, &scratch);
                 if outcome.kind == "attached" {
                     self.op.git = Some("attached".to_string());
                     let _ = self.record_op();
                 }
+                unlock(&attach.common_dir);
                 outcome
             }
             other => GitOutcome::from_plan(other),

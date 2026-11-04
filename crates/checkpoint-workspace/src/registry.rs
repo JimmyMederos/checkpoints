@@ -160,6 +160,12 @@ pub fn is_history(state: &str) -> bool {
 }
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
+/// `create.phase` on the fast path once git is attached (the registration
+/// made, its `.git` in the tree, the index written), before ckpt's lock on
+/// the registration goes: from here on the record, with the tree's marker,
+/// is what proves the registration is this run's (review round 6, finding
+/// 1).
+pub const CREATE_ATTACHED: &str = "attached";
 /// `create.phase` once the record is ready.
 pub const CREATE_DONE: &str = "done";
 
@@ -299,7 +305,7 @@ pub struct RecycleInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateInfo {
     pub op: String,
-    /// [`CREATE_INTENT`] or [`CREATE_DONE`].
+    /// [`CREATE_INTENT`], [`CREATE_ATTACHED`] or [`CREATE_DONE`].
     pub phase: String,
     /// `fast` (materialized from the store) or `git` (`git worktree add`).
     pub method: String,

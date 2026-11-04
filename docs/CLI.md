@@ -900,7 +900,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   The `.ws` directory is made when missing; nothing else is. The target must not exist (`ws/new-target-exists`), nor be a path git
   still has a worktree registered at (a locked registration whose tree was
   deleted by hand, say: `ws/new-target-registered`, which names it and says
-  how to drop it once the tree is really gone; the default slot skips such
+  how to drop it, and only it, once the tree is really gone: `git worktree
+  remove <path>`, after `git worktree unlock <path>` for a locked one; the default slot skips such
   paths, relative `gitdir`s included), its parent must
   exist and be a directory other users cannot rename entries in
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
@@ -917,10 +918,13 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   for each submodule (gitlink), and the workspace marker; placed with one
   no-replace rename; then registered with git (`git worktree add
   --no-checkout`, run in the project so the new worktree gets the project's
-  per-worktree configuration as git would give it, into a scratch beside it, its `.git` moved in, `git worktree
+  per-worktree configuration as git would give it, into a scratch beside it,
+  under a lock whose reason is the run's nonce, `ckpt <nonce>`, its `.git`
+  moved in, `git worktree
   repair`, after which the tree must be the registration this run made, on
   the planned ref at the planned commit, or the run stops with the record
-  kept) with an index `ws new` writes itself from the blob ids and the
+  kept; the attach is recorded, `create.phase: attached`, and only then the
+  lock goes) with an index `ws new` writes itself from the blob ids and the
   `lstat` of every file it just wrote. `git status` right after is clean and
   reads no file. No filter or hook of the repository runs. Every file carries
   the last instant of the second before the write began as its modification
@@ -928,14 +932,17 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   the tree; HAZARDS.md H147).
 - **The slow path.** When `git checkout` could write anything other than the
   committed bytes, `git worktree add` does the checkout (its filters run;
-  hooks do not) and the tree is registered. On git 2.35 and later the add
-  is made under a lock whose reason is the run's nonce (`git worktree add
-  --lock --reason "ckpt <nonce>"`), let go of once the marker is written: a
-  resume adopts a worktree at the target only when it carries that lock, is
+  hooks do not) and the tree is registered. The add is made under a lock
+  whose reason is the run's nonce (`git worktree add --lock --reason "ckpt
+  <nonce>"` on git 2.35 and later; on an older git `git worktree lock
+  --reason` right after the add), let go of once the marker is written: a
+  resume adopts a worktree at the target only when it carries that lock
+  (read from the registration's `locked` file, so on any git version), is
   at the planned ref and commit, and holds nothing git did not write (no
   change, no untracked or ignored file); anything else refuses
   `ws/new-target-exists` (for a registered worktree it says `git worktree
-  move`, never a plain `mv`). The attributes are asked of git:
+  move`, never a plain `mv`, after `git worktree unlock` when it carries
+  this run's lock: git moves no locked worktree). The attributes are asked of git:
   `git check-attr --cached` of `filter`, `ident`, `working-tree-encoding`,
   `eol`, `text` and `crlf` for every path, through a private index of the
   commit's tree, so every attributes source git reads counts, on any git
@@ -972,14 +979,25 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   again, `--abandon` removes both (nothing else was made: git is touched
   only after the rename). After it, the whole tree is at the target with its
   marker: `--continue` finishes git (its index then comes from `git
-  read-tree`) and the record (a registered tree whose marker went, after a
-  `git clean -fdx`, is recognised and its marker written again);
-  `--abandon` of a tree git holds nothing of lets go of it (unregistered,
-  ckpt's marker removed, every file kept where it is, and says so: no
-  checkpoint holds it as it is, so removing it cannot be undone), and of one
-  git has registered refuses
-  (`ws/new-abandon-placed`, saying what git has): finish it with
-  `--continue`. The owner's own `git init` in the tree is not a
+  read-tree`) and the record. A tree at the target is taken for this run's
+  only when it carries this run's marker, or its registration carries this
+  run's lock (a registered tree whose marker went, after a `git clean -fdx`
+  while the lock was on, has its marker written again); anything else, a
+  worktree the owner made at the target included, refuses
+  `ws/new-target-exists` and is never marked. `--abandon` of a tree git
+  holds nothing of lets go of it (unregistered, ckpt's marker removed,
+  every file kept where it is, and says so: no checkpoint holds it as it
+  is, so removing it cannot be undone); of one whose registration is
+  provably this run's (its lock, or the recorded attach and the tree's
+  marker) at the planned ref and commit it refuses (`ws/new-abandon-placed`,
+  saying what git has): finish it with `--continue`. Any other registration
+  (not provably this run's, or one whose HEAD or branch moved since: a
+  commit made in it) `--abandon` lets go of as it is: the record and ckpt's
+  lock go, ckpt's own marker is removed, and the tree, its branch and every
+  commit are kept; `--continue` refuses it (`ws/new-target-exists`, or
+  `ws/new-git-failed` saying what moved) and names `--abandon` as the way
+  out. Nothing advises reclaiming or finishing a tree this run cannot prove
+  is its own. The owner's own `git init` in the tree is not a
   registration. A placement is recorded (a `placing` sentinel in the staging
   directory, synced) before its rename, and the rename is synced in every
   mode; a run that finds the sentinel places the tree first (or, when the
@@ -1140,8 +1158,11 @@ path, or a slot folder of `<project>.ws`).
   that are not build output it holds (`git worktree remove` deletes every
   git-ignored file without asking), and how to drop the rest without losing
   work (never `--force`, never `branch -D`); if the tree is deleted by hand
-  instead, `git worktree unlock <tree> && git worktree prune`, or git keeps
-  the registration (`ws
+  instead, the same `git worktree unlock <tree> && git worktree remove
+  <tree>` drops its registration and no other (never `git worktree prune`:
+  it drops every registration whose tree is not there right now, a
+  worktree moved away or on a disk not mounted included, with its index
+  and HEAD), or git keeps the registration (`ws
   restore` and the default slot both see it: the slot is skipped); a
   branch the recycle made that has moved since holds work and is left
   (`ws/recycle-branch-moved` from `--continue`).
@@ -1232,12 +1253,15 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   (`phase: done`).
 - **Git.** A linked worktree whose branch still points at the recorded
   commit, and is checked out nowhere, is registered again: `git worktree add
-  --no-checkout` into a scratch beside the target, its `.git` moved into the
-  tree, `git worktree repair`, `git read-tree HEAD` (no file is written;
-  `git status` shows the edits the tree had). Hooks are off for those calls
-  and nothing hashes the working files, so no filter runs. A rerun never
-  replaces an index that exists, and leaves a `.git` that is not this
-  restore's registration alone.
+  --no-checkout` into a scratch beside the target, under a lock whose
+  reason is the restore's nonce (`ckpt <nonce>`, removed once the attach is
+  recorded), its `.git` moved into the tree, `git worktree repair`, `git
+  read-tree HEAD` (no file is written; `git status` shows the edits the tree
+  had). Hooks are off for those calls and nothing hashes the working files,
+  so no filter runs. A rerun never replaces an index that exists, takes up
+  only a registration that carries the restore's lock, and leaves any other
+  `.git` or registration alone; an attach the earlier run recorded is not
+  run again.
   Otherwise (`git.kind: files_only`) the files come back alone and the exact
   commands that re-attach them are printed. A standalone clone's `.git` was
   never rescued: nothing makes one up; the re-clone commands (`init`,

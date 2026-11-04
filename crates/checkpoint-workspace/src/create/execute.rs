@@ -237,38 +237,43 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         notes.push(note);
     }
     // What git holds is asked whatever the tree looks like now (its marker
-    // may be gone: `git clean -fdx`). A registration keeps the record, for
-    // --continue (H148).
+    // may be gone: `git clean -fdx`). A registration this run provably made,
+    // at the planned ref and commit, keeps the record, for --continue
+    // (H148). Anything else git holds is let go of: the tree, its branch and
+    // its commits are kept as they are, and nothing says to reclaim or
+    // finish a tree this run cannot prove is its own (review round 6,
+    // findings 2 and 3).
     let holds = git_holds(&run);
     let target_exists = std::fs::symlink_metadata(&run.plan.target).is_ok();
+    let mut why_not_ours = None;
     if holds.has_it() && create.method == "fast" {
-        return Err(fail(
-            "ws/new-abandon-placed",
-            format!(
-                "{} is kept and nothing was removed:{} Finish it with `ckpt ws new {} \
-                 --continue`, then `ckpt ws reclaim {} --yes` if it is not wanted",
-                run.plan.target.display(),
-                holds.told(&run),
-                run.record.name,
-                run.record.name
-            ),
-        ));
+        match fast_ownership(&run, &holds) {
+            Owned::Proven => {
+                return Err(fail(
+                    "ws/new-abandon-placed",
+                    format!(
+                        "{} is kept and nothing was removed:{} It is the worktree this run \
+                         made, so finish it with `ckpt ws new {} --continue`, then `ckpt ws \
+                         reclaim {} --yes` if it is not wanted",
+                        run.plan.target.display(),
+                        holds.told(&run),
+                        run.record.name,
+                        run.record.name
+                    ),
+                ));
+            }
+            Owned::NotOurs(why) => why_not_ours = Some(why),
+        }
     }
-    // A placed tree is never deleted: one git does not hold is let go of,
-    // every file kept where it is.
-    let mut released = false;
-    if run.placed() {
-        if create.method != "fast" {
-            unlock_ours(&run)?;
-        }
+    // ckpt's own lock goes whatever git's version; the note says so, or
+    // gives the command when it could not (finding 7b).
+    let lock_note = release_lock(&run);
+    // A placed tree is never deleted: it is let go of, every file kept where
+    // it is (its marker removed when it is still this run's).
+    let placed = run.placed();
+    if placed {
         notes.push(release_placed(&run, &holds, None));
-        released = true;
     } else if target_exists {
-        // A worktree this run's add made under its lock is let go of
-        // unlocked, as a plain `git worktree add` leaves one.
-        if create.method != "fast" {
-            unlock_ours(&run)?;
-        }
         notes.push(format!(
             "{} exists and is kept as it is (it holds no marker of this run, so it may be this \
              workspace's tree with its marker removed, or something else); nothing in it was \
@@ -276,13 +281,19 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
             run.plan.target.display(),
             holds.told(&run)
         ));
-        released = true;
-    } else if holds.branch_left.is_some() {
+    } else if holds.branch_left.is_some() || holds.scratch {
         notes.push(holds.told(&run).trim().to_string());
     }
+    if let Some(why) = why_not_ours {
+        notes.push(format!(
+            "{why}; it is let go of as it is: no file, branch or commit of it was touched"
+        ));
+    }
+    notes.extend(lock_note);
     // After placement the container is empty (the rename took its tree):
-    // at most an `rmdir`.
-    let removed = if released {
+    // at most an `rmdir`. Before it, what the container holds was never
+    // public and goes with the record.
+    let removed = if placed || create.phase != CREATE_INTENT {
         if let (Some(name), Ok(parent)) = (
             run.staging_name(),
             PlatformRootedDir::open(&run.parent_path()),
@@ -313,7 +324,11 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         resumed: true,
         git: GitOutcome {
             kind: "none",
-            detail: "git holds nothing of this workspace's tree".to_string(),
+            detail: if holds.has_it() {
+                "what git holds of the tree is kept as it is; ckpt no longer records it".to_string()
+            } else {
+                "git holds nothing of this workspace's tree".to_string()
+            },
             commands: Vec::new(),
         },
         index_prepared: false,

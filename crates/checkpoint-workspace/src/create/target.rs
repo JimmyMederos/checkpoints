@@ -40,18 +40,20 @@ pub fn default_target(
     // A registration git still has (a locked one whose tree was deleted by
     // hand) would take a tree attached there over: skipped, its `gitdir`
     // resolved as `registration_of` resolves it, relative ones too (review
-    // round 5, finding 2).
-    let registered: Vec<PathBuf> = crate::restore::git::registrations(common_dir)
-        .into_iter()
-        .flat_map(|r| {
-            let real = crate::restore::git::place_of(&r.tree);
-            std::iter::once(r.tree).chain(real)
-        })
+    // round 5, finding 2), compared ignoring case when the repository says
+    // its filesystem does (review round 6, finding 7c).
+    let registered = crate::restore::git::registrations(common_dir);
+    let ignorecase = !registered.is_empty() && crate::git::ignorecase(common_dir);
+    let registered: Vec<std::ffi::OsString> = registered
+        .iter()
+        .flat_map(|r| crate::restore::git::place_keys(&r.tree, ignorecase))
         .collect();
     let held = |path: &Path| {
         claimed(path)
-            || registered.iter().any(|r| r == path)
-            || crate::restore::git::place_of(path).is_some_and(|p| registered.contains(&p))
+            || (!registered.is_empty()
+                && crate::restore::git::place_keys(path, ignorecase)
+                    .iter()
+                    .any(|k| registered.contains(k)))
     };
     (1..10_000u32)
         .map(|n| format!("{SLOT_PREFIX}{n:02}"))

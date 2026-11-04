@@ -108,25 +108,33 @@ pub(super) fn fast(
             run.notes.push(note);
         }
         // This run's tree, registered with git, whose marker went (a `git
-        // clean -fdx` in it): it is still this workspace's tree; the marker is
-        // written again and the run finishes.
+        // clean -fdx` in it): it is still this workspace's tree when the
+        // registration carries this run's lock, and only then (a worktree
+        // anybody else made at the target is never marked: review round 6,
+        // finding 1); the marker is written again and the run finishes.
         if !run.placed() && std::fs::symlink_metadata(&run.plan.target).is_ok() {
-            let holds = git_holds(run);
-            if holds.registered {
+            if ours_at_target(run).is_some() {
                 let tree = PlatformRootedDir::open(&run.plan.target)?;
                 let marker = run
                     .registry
                     .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
                 tree.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
                 run.notes.push(format!(
-                    "{} is registered with git as this workspace but had lost its marker; it was \
-                     written again",
+                    "{} is the worktree this run registered with git (it carries the run's \
+                     lock) but had lost its marker; it was written again",
                     run.plan.target.display()
                 ));
+            } else {
+                return Err(not_this_runs(run));
             }
         }
     }
     let placed_before = resumed && run.placed();
+    // git was attached and recorded so before the run stopped: what is left
+    // is the lock and the record, once the tree is still this run's.
+    if placed_before && run.create().phase == CREATE_ATTACHED {
+        return finish_attached(run);
+    }
     let checkpoint;
     if placed_before {
         checkpoint = run.create().checkpoint.clone();
@@ -138,17 +146,7 @@ pub(super) fn fast(
                 .push("removed the staging directory the interrupted run left".to_string());
         }
         if resumed && std::fs::symlink_metadata(&run.plan.target).is_ok() {
-            return Err(fail(
-                "ws/new-target-exists",
-                format!(
-                    "{} exists but holds no marker of this run and git has no registration of \
-                     it, so nothing tells it is this workspace's tree; nothing was touched. Move \
-                     it away and run --continue again, or `ckpt ws new {} --abandon` (which \
-                     keeps it)",
-                    run.plan.target.display(),
-                    run.record.name
-                ),
-            ));
+            return Err(not_this_runs(run));
         }
         // 1. The checkpoint. A fresh run found it in the cache, or stored
         // its objects already (its record is written below, with the
@@ -351,6 +349,7 @@ pub(super) fn fast(
         prepared_index: prepared.clone(),
         durable,
         cwd: Some(run.plan.request.project_root.clone()),
+        lock: Some(lock_reason(run)),
     };
     let scratch = Scratch {
         name: run.git_temp_name(),
@@ -380,15 +379,28 @@ pub(super) fn fast(
             ));
         }
         let told = holds.told(run);
+        // What git holds that this run cannot prove is its own (a
+        // registration that took the tree over at `repair`, one without the
+        // run's lock) is never finished: `--abandon` is the way out, and
+        // says so (review round 6, finding 3).
+        let next = match fast_ownership(run, &holds) {
+            Owned::Proven => format!(
+                "fix what git reported, then `ckpt ws new {} --continue`, or `--abandon`",
+                run.record.name
+            ),
+            Owned::NotOurs(why) => format!(
+                "{why}, so `--continue` cannot finish it: `ckpt ws new {} --abandon` lets go of \
+                 it and keeps the tree, its branch and every commit",
+                run.record.name
+            ),
+        };
         return Err(refusal(
             "ws/new-git-failed",
             format!(
                 "the files are in place at {}, but registering them with git did not finish: \
-                 {}.{told} The workspace is recorded as `creating`; fix what git reported, then \
-                 `ckpt ws new {} --continue`, or `--abandon`",
+                 {}.{told} The workspace is recorded as `creating`; {next}",
                 run.plan.target.display(),
                 git.detail,
-                run.record.name
             ),
             JsonObject::from([(
                 "commands",
@@ -401,6 +413,22 @@ pub(super) fn fast(
             )]),
         ));
     }
+    // The attach is recorded before ckpt's lock on the registration goes:
+    // from here on the record and the marker prove it is this run's.
+    let op = run.create().op.clone();
+    let (updated, ()) = run
+        .registry
+        .update("ws-new", &run.record.workspace_id, |r| {
+            if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
+                return Err(fail("ws/busy", "the ws new record changed under this run"));
+            }
+            if let Some(c) = r.create.as_mut() {
+                c.phase = CREATE_ATTACHED.to_string();
+            }
+            Ok(())
+        })?;
+    run.record = updated;
+    unlock_ours(run)?;
     crash_point("ws-new:attached-record-unfinished");
 
     // 4. Ready.

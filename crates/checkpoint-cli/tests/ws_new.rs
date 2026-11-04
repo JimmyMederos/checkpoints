@@ -863,3 +863,62 @@ fn review_r5_explicit_path_attaches_to_a_stale_registration() {
     );
     assert_eq!(w.git(&at, &["status", "--porcelain"]), "");
 }
+
+/// R6 (wording, `prune`): a stale (unlocked) registration where the new
+/// tree is to go. The refusal said `git worktree prune` drops it. `prune`
+/// drops EVERY registration whose tree is not there right now, not only
+/// this one: a worktree that was moved with a plain `mv` (or lives on a
+/// disk that is not mounted) loses its admin directory, and with it its
+/// index (staged work) and its HEAD. Now it says `git worktree remove
+/// <path>`, which drops only the one named (it accepts a missing tree):
+/// followed as printed, the other worktree keeps its staged work.
+#[test]
+fn review_r6_printed_prune_drops_another_worktrees_staged_work() {
+    let w = World::new("rv6-prune");
+    let proj = w.proj();
+    let at = w.base.join("wt");
+    w.git(
+        &proj,
+        &["worktree", "add", "-q", at.to_str().unwrap(), "-b", "old"],
+    );
+    fs::remove_dir_all(&at).unwrap();
+    let ext = w.base.join("ext");
+    w.git(
+        &proj,
+        &["worktree", "add", "-q", ext.to_str().unwrap(), "-b", "ext"],
+    );
+    write(&ext, "staged.txt", "staged only\n");
+    w.git(&ext, &["add", "staged.txt"]);
+    let away = w.base.join("ext-away");
+    fs::rename(&ext, &away).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--path", at.to_str().unwrap()]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("exit {}: {said}", out.code);
+    assert_eq!(out.code_word(), "ws/new-target-registered", "{said}");
+    // The command it prints, run as printed.
+    let at_cmd = said.find("`git -C ").expect("a command") + 1;
+    let command = said[at_cmd..].split('`').next().unwrap().to_string();
+    assert!(command.contains("worktree remove"), "{command}");
+    assert!(!command.contains("worktree prune"), "{command}");
+    let ran = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{command}: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    fs::rename(&away, &ext).unwrap();
+    let staged = w.git_out(&ext, &["diff", "--cached", "--name-only"]);
+    assert!(
+        staged.code == 0 && staged.stdout.contains("staged.txt"),
+        "following the printed command dropped {}'s registration and its staged work: {}{}",
+        ext.display(),
+        staged.stdout,
+        staged.stderr
+    );
+    // Only the stale one went: the path is free for the workspace now.
+    let out = w.ckpt(&["ws", "new", "agent", "--path", at.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}

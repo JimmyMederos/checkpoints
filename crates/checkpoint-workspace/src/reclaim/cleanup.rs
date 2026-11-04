@@ -181,14 +181,33 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             );
         }
     }
-    let prune_hint = format!("run `git -C {} worktree prune`", cleanup.common_dir);
+    // Only this registration is ever named for removal: never `git worktree
+    // prune`, which drops every registration whose tree is not there right
+    // now (a worktree moved away, or on a disk not mounted) with its index
+    // and HEAD (review round 6, finding 4). The tree is gone, so `git
+    // worktree remove` of its path drops only the registration.
+    let tree = Path::new(&cleanup.gitdir_expect)
+        .parent()
+        .unwrap_or(Path::new(&cleanup.gitdir_expect));
+    let common = Path::new(&cleanup.common_dir);
+    let drop_hint = |locked: bool| {
+        format!(
+            "`{}` drops it and no other",
+            crate::restore::git::drop_command(common, tree, locked)
+        )
+    };
     let said = match std::fs::read_to_string(admin.join("gitdir")) {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
             return finished(
                 cleanup,
                 "skipped",
-                format!("cannot read its gitdir file ({err}); {prune_hint}"),
+                format!(
+                    "cannot read its gitdir file ({err}), so git cannot tell which tree it is \
+                     either; once you are sure it is the reclaimed tree's, `rm -rf -- {}` drops \
+                     it and no other",
+                    crate::restore::git::q(&admin.to_string_lossy())
+                ),
             );
         }
     };
@@ -197,7 +216,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             cleanup,
             "skipped",
             format!(
-                "its gitdir names {said}, not {}; {prune_hint}",
+                "its gitdir names {said}, not {}: it is another worktree's now, and is left alone",
                 cleanup.gitdir_expect
             ),
         );
@@ -206,7 +225,10 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         return finished(
             cleanup,
             "skipped",
-            format!("the worktree is locked; unlock it, then {prune_hint}"),
+            format!(
+                "the worktree is locked (not by ckpt); once the lock is yours to remove, {}",
+                drop_hint(true)
+            ),
         );
     }
     let removal = (|| -> Result<(), checkpoint_format::CheckpointError> {
@@ -222,8 +244,9 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             cleanup,
             "skipped",
             format!(
-                "removing the registration failed ({}); {prune_hint}",
-                err.message
+                "removing the registration failed ({}); {}",
+                err.message,
+                drop_hint(false)
             ),
         ),
     }
@@ -288,13 +311,22 @@ mod tests {
         let (base, common, admin) = setup("mismatch");
         let skipped = run(&pending(&admin, &common, "/some/other/place/.git"));
         assert_eq!(skipped.state, "skipped");
-        assert!(skipped.detail.unwrap().contains("worktree prune"));
+        let said = skipped.detail.unwrap();
+        assert!(!said.contains("prune"), "{said}");
+        assert!(said.contains("left alone"), "{said}");
         assert!(admin.exists());
 
         let expect = base.join("ws/w1/.git").to_string_lossy().into_owned();
         std::fs::write(admin.join("locked"), "").unwrap();
         let locked = run(&pending(&admin, &common, &expect));
         assert_eq!(locked.state, "skipped");
+        let said = locked.detail.unwrap();
+        assert!(
+            said.contains("worktree unlock")
+                && said.contains("worktree remove")
+                && !said.contains("prune"),
+            "{said}"
+        );
         assert!(admin.exists());
 
         // An entry that is not directly under <common>/worktrees.

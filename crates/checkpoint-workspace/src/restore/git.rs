@@ -42,6 +42,9 @@ use checkpoint_store::seam::crash_point;
 use crate::git::{run, run_writing};
 use crate::registry::{GitRecord, VcsCleanup};
 
+mod registrations;
+pub(crate) use registrations::*;
+
 /// What restoring will do about version control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitPlan {
@@ -82,6 +85,12 @@ pub struct Attach {
     /// keeps the common directory: the main worktree's, as `git -C <repo>
     /// worktree add` gives.
     pub cwd: Option<PathBuf>,
+    /// The reason the registration is locked with while it is made (`ckpt
+    /// <nonce>`, the run's own): how a run that resumes this attach tells
+    /// the registration it made from any other at that path (review round
+    /// 6, finding 1). The caller unlocks it once it has recorded the attach.
+    /// `None`: a resume proves nothing, and stops.
+    pub lock: Option<String>,
 }
 
 impl GitPlan {
@@ -286,6 +295,7 @@ pub fn resume_plan(git: Option<&GitRecord>) -> Option<GitPlan> {
         prepared_index: None,
         durable: true,
         cwd: None,
+        lock: None,
     }))
 }
 
@@ -354,6 +364,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
             prepared_index: None,
             durable: true,
             cwd: None,
+            lock: None,
         });
     };
     let full = format!("refs/heads/{branch}");
@@ -401,6 +412,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
         prepared_index: None,
         durable: true,
         cwd: None,
+        lock: None,
     })
 }
 
@@ -521,20 +533,26 @@ pub(crate) fn attach(
                         target.display()
                     ),
                     commands: if dotgit_scratch {
-                        let s = q(&target.with_file_name(&scratch.name).to_string_lossy());
+                        // Only that registration: never `git worktree prune`,
+                        // which drops every one whose tree is not there right
+                        // now (review round 6, finding 4).
+                        let registered = target.with_file_name(&scratch.name).join(&scratch.tree);
+                        let locked = registration_of(&registered.join(".git"), &attach.common_dir)
+                            .is_some_and(|a| a.join("locked").exists());
                         vec![
-                            "# drop the registration an interrupted run made (it holds the branch):"
+                            "# drop the registration an interrupted run made in ckpt's scratch \
+                             (it holds the branch; the scratch holds nothing but its .git):"
                                 .to_string(),
-                            format!("rm -rf -- {s}"),
                             format!(
-                                "git -C {} worktree prune",
-                                q(&attach.common_dir.to_string_lossy())
+                                "rm -rf -- {}",
+                                q(&target.with_file_name(&scratch.name).to_string_lossy())
                             ),
+                            drop_command(&attach.common_dir, &registered, locked),
                         ]
                     } else {
                         Vec::new()
                     },
-                }
+                };
             }
         }
     } else {
@@ -603,6 +621,13 @@ pub(crate) fn attach(
         let registered = target.with_file_name(&scratch.name).join(&scratch.tree);
         let registered = registered.to_string_lossy().into_owned();
         let mut args = vec!["worktree", "add", "--no-checkout"];
+        // Locked with the run's reason as git makes it (git 2.35+), or right
+        // after on an older git: a crash in between leaves a registration
+        // nothing proves is this run's, which a resume never takes.
+        let modern = crate::git::version(&attach.common_dir).is_some_and(|v| v >= (2, 35));
+        if let (Some(reason), true) = (&attach.lock, modern) {
+            args.extend(["--lock", "--reason", reason.as_str()]);
+        }
         let what = match &attach.branch {
             Some(branch) if attach.new_branch => {
                 args.push("-b");
@@ -632,6 +657,12 @@ pub(crate) fn attach(
                 commands: manual(),
             };
         }
+        if let (Some(reason), false) = (&attach.lock, modern) {
+            let _ = run_writing(
+                &attach.common_dir,
+                &["worktree", "lock", "--reason", reason, &registered],
+            );
+        }
         crash_point("ws-restore:git-registered-unmoved");
     }
     let t = q(&target.to_string_lossy());
@@ -647,20 +678,48 @@ pub(crate) fn attach(
         commands.push(format!("git -C {t} read-tree HEAD"));
         commands
     };
-    // The registration this run made: the one its `.git` names before it
-    // moves (or, on a resume that finds it moved, the one the tree's `.git`
-    // names now, which the check above accepted).
-    let made = if dotgit_here {
+    // The registration this run made: the one the `.git` this process just
+    // made names. A resume (the `.git` in the scratch or already moved into
+    // the tree) takes one only when it carries the run's lock, so a
+    // registration anybody else made at that path is never taken for it
+    // (review round 6, finding 1); without that proof it stops here, before
+    // `repair` or anything else touches git.
+    let scratch_dotgit = target
+        .with_file_name(&scratch.name)
+        .join(&scratch.tree)
+        .join(".git");
+    let found = if dotgit_here {
         admin.clone()
     } else {
-        registration_of(
-            &target
-                .with_file_name(&scratch.name)
-                .join(&scratch.tree)
-                .join(".git"),
-            &attach.common_dir,
-        )
+        registration_of(&scratch_dotgit, &attach.common_dir)
     };
+    let fresh = !dotgit_here && !dotgit_scratch;
+    let proven = fresh
+        || found.as_ref().is_some_and(|a| {
+            attach
+                .lock
+                .as_deref()
+                .is_some_and(|reason| locked_with(a, reason))
+        });
+    if !proven {
+        return GitOutcome {
+            kind: "partial",
+            detail: format!(
+                "the worktree registration {} {} is not provably the one this run made (it does \
+                 not carry the run's lock); git was left alone",
+                found
+                    .as_ref()
+                    .map_or("there".to_string(), |a| a.display().to_string()),
+                if dotgit_here {
+                    format!("that {}'s .git names", target.display())
+                } else {
+                    format!("in {}", target.with_file_name(&scratch.name).display())
+                }
+            ),
+            commands: Vec::new(),
+        };
+    }
+    let made = found;
     if !dotgit_here {
         if let Err(err) = parent.rename_noreplace(
             &format!("{}/.git", scratch.registered_rel()),
@@ -693,29 +752,44 @@ pub(crate) fn attach(
         .ok()
         .map(text);
     let want_ref = attach.branch.as_ref().map(|b| format!("refs/heads/{b}"));
-    if made.is_none()
-        || admin.as_ref().and_then(|a| std::fs::canonicalize(a).ok())
-            != made.as_ref().and_then(|a| std::fs::canonicalize(a).ok())
-        || symbolic != want_ref
-        || head.as_deref() != Some(attach.head.as_str())
-    {
+    let same_registration = made.is_some()
+        && admin.as_ref().and_then(|a| std::fs::canonicalize(a).ok())
+            == made.as_ref().and_then(|a| std::fs::canonicalize(a).ok());
+    // Said by the check that failed: the registration, the ref, the commit.
+    let failed = if !same_registration {
+        Some(format!(
+            "{}'s .git names {}, not the registration this run made ({}): another registration \
+             at this path took the tree over",
+            target.display(),
+            admin
+                .as_ref()
+                .map_or("no registration".to_string(), |a| a.display().to_string()),
+            made.as_ref()
+                .map_or("none".to_string(), |m| m.display().to_string())
+        ))
+    } else if symbolic != want_ref {
+        Some(format!(
+            "{} is the registration this run made, but on {}, not {}",
+            target.display(),
+            symbolic.as_deref().unwrap_or("a detached HEAD"),
+            want_ref.as_deref().unwrap_or("a detached HEAD")
+        ))
+    } else if head.as_deref() != Some(attach.head.as_str()) {
+        Some(format!(
+            "{} is the registration this run made, but its HEAD is at {}, not {}",
+            target.display(),
+            head.as_deref().map_or("no commit", short),
+            short(&attach.head)
+        ))
+    } else {
+        None
+    };
+    if let Some(failed) = failed {
         return GitOutcome {
             kind: "partial",
             detail: format!(
-                "after `git worktree repair`, {} is not the registration this run made{} (it \
-                 names {}, on {} at {}; this run wants {} at {}); its index was not touched. \
-                 Look at `git -C {} worktree list` before going on",
-                target.display(),
-                made.as_ref()
-                    .map(|m| format!(" ({})", m.display()))
-                    .unwrap_or_default(),
-                admin
-                    .as_ref()
-                    .map_or("no registration".to_string(), |a| a.display().to_string()),
-                symbolic.as_deref().unwrap_or("a detached HEAD"),
-                head.as_deref().map_or("?", short),
-                want_ref.as_deref().unwrap_or("a detached HEAD"),
-                short(&attach.head),
+                "after `git worktree repair`, {failed}; its index was not touched. Look at `git \
+                 -C {} worktree list` before going on",
                 q(&attach.common_dir.to_string_lossy())
             ),
             commands: Vec::new(),
@@ -792,152 +866,6 @@ fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<(
         }
     }
     Ok(())
-}
-
-/// The worktree registration `dotgit` (a `.git` FILE) points at, when it is
-/// one of `common`'s: `gitdir: <common>/worktrees/<name>`, a directory.
-///
-/// The registration must also point BACK at this `.git` (its `gitdir` file
-/// names it), so a `.git` file copied from another worktree is never taken
-/// for this one's: acting on it would move that worktree's HEAD and index.
-/// The one other back-pointer accepted is a `.git` in a ckpt scratch
-/// directory beside the tree (`.ckpt-*/<tree name>/.git`): where `ws new`
-/// and `ws restore` register a worktree before its `.git` moves in, so a run
-/// that stopped between the move and `git worktree repair` is recognised.
-pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(dotgit).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(dotgit).ok()?;
-    // A relative `gitdir:` (`worktree.useRelativePaths`) is relative to the
-    // `.git` file's directory, and the back-pointer to the admin directory:
-    // never to this process's working directory (review round 2, 7b).
-    let admin = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-    let admin = if admin.is_relative() {
-        dotgit.parent()?.join(admin)
-    } else {
-        admin
-    };
-    let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
-    let real = std::fs::canonicalize(&admin).ok()?;
-    if real.parent() != Some(worktrees.as_path()) || !real.is_dir() {
-        return None;
-    }
-    let back = std::fs::read_to_string(real.join("gitdir")).ok()?;
-    let back = PathBuf::from(back.trim());
-    let back = if back.is_relative() {
-        real.join(back)
-    } else {
-        back
-    };
-    let here = place_of(dotgit)?;
-    let there = place_of(&back)?;
-    if there == here {
-        return Some(real);
-    }
-    // `<tree parent>/.ckpt-*/<tree name>/.git`.
-    let tree = here.parent()?;
-    let scratch_tree = there.parent()?;
-    let scratch = scratch_tree.parent()?;
-    let from_scratch = scratch.parent() == tree.parent()
-        && scratch_tree.file_name() == tree.file_name()
-        && scratch
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".ckpt-"));
-    from_scratch.then_some(real)
-}
-
-/// Where `p` lies, for comparing paths: resolved lexically, its parent
-/// resolved through the filesystem (the leaf itself may be gone).
-pub(crate) fn place_of(p: &Path) -> Option<PathBuf> {
-    let p = checkpoint_fs::lexical_resolve(p);
-    let parent = std::fs::canonicalize(p.parent()?).ok()?;
-    Some(parent.join(p.file_name()?))
-}
-
-/// One worktree registration of a repository, read from its admin
-/// directory `<common>/worktrees/<entry>/`.
-#[derive(Debug, Clone)]
-pub(crate) struct Registration {
-    /// The admin directory.
-    pub admin: PathBuf,
-    /// The tree its `gitdir` names (that file's directory).
-    pub tree: PathBuf,
-    /// `git worktree lock` was run on it: git keeps it whatever is there.
-    pub locked: bool,
-}
-
-/// Every worktree registration of `common`, read from the files (no git
-/// process). A relative `gitdir` (`worktree.useRelativePaths`) is relative
-/// to the admin directory, as in [`registration_of`]. Best effort: what
-/// cannot be read is left out.
-pub(crate) fn registrations(common: &Path) -> Vec<Registration> {
-    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let admin = entry.path();
-            let text = std::fs::read_to_string(admin.join("gitdir")).ok()?;
-            let back = PathBuf::from(text.trim_end_matches(['\n', '\r']));
-            let back = if back.is_relative() {
-                admin.join(back)
-            } else {
-                back
-            };
-            let tree = checkpoint_fs::lexical_resolve(&back)
-                .parent()?
-                .to_path_buf();
-            Some(Registration {
-                locked: std::fs::symlink_metadata(admin.join("locked")).is_ok(),
-                admin,
-                tree,
-            })
-        })
-        .collect()
-}
-
-/// The registration of `common` whose tree is at `path` (compared as
-/// written and as resolved through the filesystem).
-pub(crate) fn registered_at(common: &Path, path: &Path) -> Option<Registration> {
-    let want = place_of(path);
-    let lexical = checkpoint_fs::lexical_resolve(path);
-    registrations(common)
-        .into_iter()
-        .find(|r| r.tree == lexical || (want.is_some() && place_of(&r.tree) == want))
-}
-
-/// What to say of a registration that stands where a tree is to go: what
-/// it is, and how to drop it without losing anything.
-pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
-    let c = q(&common.to_string_lossy());
-    let p = q(&reg.tree.to_string_lossy());
-    let present = std::fs::symlink_metadata(&reg.tree).is_ok();
-    format!(
-        "{} has a worktree registered at {} ({}{}); a tree attached there would be taken for \
-         that worktree (its branch, its index). {}",
-        common.display(),
-        reg.tree.display(),
-        reg.admin.display(),
-        if reg.locked { ", LOCKED" } else { "" },
-        if present {
-            "Something is at that path: it may be that worktree; look at it first".to_string()
-        } else if reg.locked {
-            format!(
-                "Its tree is gone; once you are sure nothing you want was there, `git -C {c} \
-                 worktree unlock {p} && git -C {c} worktree prune` drops it (git keeps a \
-                 locked registration whatever is there)"
-            )
-        } else {
-            format!(
-                "Its tree is gone; once you are sure nothing you want was there, `git -C {c} \
-                 worktree prune` drops it"
-            )
-        }
-    )
 }
 
 /// A plan that refuses a missing scratch name: the caller always has one.
