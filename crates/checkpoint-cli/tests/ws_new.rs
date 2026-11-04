@@ -91,8 +91,13 @@ fn from_head_it_is_git_s_checkout_clean_and_registered() {
     let out = w.ckpt(&["ws", "list", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("agent-1"));
+    // It lives in the first neutral slot; its name is in the registry.
+    assert_eq!(ws, w.slot("slot-01"));
+    let out = w.ckpt(&["ws", "path", "agent-1"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout.trim(), ws.to_str().unwrap());
     // Nothing is left beside it.
-    assert_eq!(w.ws_root_names(), ["agent-1"]);
+    assert_eq!(w.ws_root_names(), ["slot-01"]);
     // The project itself was not touched.
     assert_eq!(w.git(&w.proj(), &["status", "--porcelain"]), "");
 }
@@ -201,12 +206,13 @@ fn refusals_write_nothing() {
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-branch-exists");
     // The target exists.
-    fs::create_dir_all(w.ws("there")).unwrap();
-    write(&w.ws("there"), "mine.txt", "mine\n");
-    let out = w.ckpt(&["ws", "new", "there"]);
+    let there = w.slot("slot-01");
+    fs::create_dir_all(&there).unwrap();
+    write(&there, "mine.txt", "mine\n");
+    let out = w.ckpt(&["ws", "new", "there", "--path", there.to_str().unwrap()]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-target-exists");
-    assert_eq!(names(&w.ws("there")), ["mine.txt"]);
+    assert_eq!(names(&there), ["mine.txt"]);
     // --branch and --detach together.
     let out = w.ckpt(&["ws", "new", "x", "--branch", "b", "--detach"]);
     assert_eq!(out.code, 2);
@@ -216,7 +222,7 @@ fn refusals_write_nothing() {
     assert_eq!(text(&out.json(), &["method"]), "fast");
     assert!(!w.ws("dry").exists());
     assert_eq!(w.records().len(), before);
-    assert_eq!(w.ws_root_names(), ["there"]);
+    assert_eq!(w.ws_root_names(), ["slot-01"]);
     let branches = w.git(&w.proj(), &["branch", "--list"]);
     assert!(
         !branches.contains("dry") && !branches.contains("there"),
@@ -731,7 +737,7 @@ fn a_linked_worktree_project_passes_on_its_own_worktree_config() {
     let out = w.ckpt_in(&linked, &["ws", "new", "agent", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(text(&out.json(), &["method"]), "fast");
-    let ws = w.base.join("linked.ws/agent");
+    let ws = w.base.join("linked.ws/slot-01");
     let ours = w.git(&ws, &["config", "--worktree", "--get", "user.name"]);
     let reference = w.base.join("ref-linked");
     w.git(
@@ -747,4 +753,168 @@ fn a_linked_worktree_project_passes_on_its_own_worktree_config() {
     let theirs = w.git(&reference, &["config", "--worktree", "--get", "user.name"]);
     assert_eq!(ours, theirs);
     assert_eq!(ours.trim(), "linked-only");
+}
+
+/// Round 4, finding 3: a slot whose tree was deleted by hand while git kept
+/// its registration (a locked worktree, as an abandoned recycle leaves it)
+/// is not the default target: `git worktree add` would refuse it, and the
+/// next free slot is taken instead.
+#[test]
+fn review_r4_a_slot_git_still_has_registered_is_skipped() {
+    let w = World::new("rv4-slot-registered");
+    let proj = w.proj();
+    let slot = w.slot("slot-01");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    w.git(
+        &proj,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            slot.to_str().unwrap(),
+        ],
+    );
+    w.git(&proj, &["worktree", "lock", slot.to_str().unwrap()]);
+    fs::remove_dir_all(&slot).unwrap();
+    let doc = w.new_ws(&["next", "--no-sync"]);
+    assert_eq!(
+        text(&doc, &["workspace", "path"]),
+        w.slot("slot-02").to_str().unwrap()
+    );
+    // The registration is left as it was.
+    let list = w.git(&proj, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains(slot.to_str().unwrap()), "{list}");
+}
+
+/// R5: a locked registration whose tree was deleted by hand (what an
+/// abandoned recycle leaves when the owner deletes the tree without the
+/// unlock) is skipped by the default slot only when its `gitdir` is
+/// absolute. With `worktree.useRelativePaths` (git 2.48+) the gitdir is
+/// relative, the slot is taken, and the new workspace is attached to the
+/// STALE registration: on the old branch, with the old index, while ckpt
+/// says "new branch agent ... git status is clean".
+#[test]
+fn review_r5_default_slot_takes_a_relative_stale_registration() {
+    let w = World::new("rv5-relpath");
+    let proj = w.proj();
+    w.git(&proj, &["config", "worktree.useRelativePaths", "true"]);
+    let slot = w.slot("slot-01");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    w.git(
+        &proj,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            slot.to_str().unwrap(),
+            "-b",
+            "mine",
+        ],
+    );
+    write(&slot, "theirs.txt", "their work\n");
+    w.git(&slot, &["add", "theirs.txt"]);
+    w.git(&slot, &["commit", "-q", "-m", "theirs"]);
+    w.git(&proj, &["worktree", "lock", slot.to_str().unwrap()]);
+    fs::remove_dir_all(&slot).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--json"]);
+    eprintln!("{}{}", out.stdout, out.stderr);
+    if out.code != 0 {
+        return;
+    }
+    let ws = w.ws("agent");
+    let branch = w.git(&ws, &["symbolic-ref", "HEAD"]);
+    assert_ne!(
+        ws, slot,
+        "the default slot was the path git still has registered (relative gitdir)"
+    );
+    assert_eq!(branch.trim(), "refs/heads/agent");
+}
+
+/// R5: the same stale registration at an explicit `--path` (absolute
+/// gitdir, plain git config): `ws new` succeeds and says the index is
+/// clean, but `git worktree repair` attached the tree to the stale
+/// registration (branch `mine`, its index), and `git status` shows the
+/// owner's committed file as deleted. A `git commit -a` in the workspace
+/// commits that deletion onto the owner's branch.
+#[test]
+fn review_r5_explicit_path_attaches_to_a_stale_registration() {
+    let w = World::new("rv5-stale-path");
+    let proj = w.proj();
+    let at = w.base.join("wt");
+    w.git(
+        &proj,
+        &["worktree", "add", "-q", at.to_str().unwrap(), "-b", "mine"],
+    );
+    write(&at, "theirs.txt", "their work\n");
+    w.git(&at, &["add", "theirs.txt"]);
+    w.git(&at, &["commit", "-q", "-m", "theirs"]);
+    w.git(&proj, &["worktree", "lock", at.to_str().unwrap()]);
+    fs::remove_dir_all(&at).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--path", at.to_str().unwrap()]);
+    eprintln!("{}{}", out.stdout, out.stderr);
+    if out.code != 0 {
+        return;
+    }
+    assert_eq!(
+        w.git(&at, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/agent",
+        "ws new said `new branch agent`, but the tree is on the stale registration's branch"
+    );
+    assert_eq!(w.git(&at, &["status", "--porcelain"]), "");
+}
+
+/// R6 (wording, `prune`): a stale (unlocked) registration where the new
+/// tree is to go. The refusal said `git worktree prune` drops it. `prune`
+/// drops EVERY registration whose tree is not there right now, not only
+/// this one: a worktree that was moved with a plain `mv` (or lives on a
+/// disk that is not mounted) loses its admin directory, and with it its
+/// index (staged work) and its HEAD. Now it says `git worktree remove
+/// <path>`, which drops only the one named (it accepts a missing tree):
+/// followed as printed, the other worktree keeps its staged work.
+#[test]
+fn review_r6_printed_prune_drops_another_worktrees_staged_work() {
+    let w = World::new("rv6-prune");
+    let proj = w.proj();
+    let at = w.base.join("wt");
+    w.git(
+        &proj,
+        &["worktree", "add", "-q", at.to_str().unwrap(), "-b", "old"],
+    );
+    fs::remove_dir_all(&at).unwrap();
+    let ext = w.base.join("ext");
+    w.git(
+        &proj,
+        &["worktree", "add", "-q", ext.to_str().unwrap(), "-b", "ext"],
+    );
+    write(&ext, "staged.txt", "staged only\n");
+    w.git(&ext, &["add", "staged.txt"]);
+    let away = w.base.join("ext-away");
+    fs::rename(&ext, &away).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--path", at.to_str().unwrap()]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("exit {}: {said}", out.code);
+    assert_eq!(out.code_word(), "ws/new-target-registered", "{said}");
+    // Since round 8 no command is printed for a registration that is not
+    // ckpt's: it is described, for the owner to decide. The owner drops
+    // only that one (by its path), and the moved worktree keeps its work.
+    assert!(said.contains("not with `git worktree prune`"), "{said}");
+    assert!(
+        !said.contains("worktree remove") && !said.contains("worktree unlock"),
+        "{said}"
+    );
+    assert!(said.contains("yours to decide"), "{said}");
+    w.git(&proj, &["worktree", "remove", at.to_str().unwrap()]);
+    fs::rename(&away, &ext).unwrap();
+    let staged = w.git_out(&ext, &["diff", "--cached", "--name-only"]);
+    assert!(
+        staged.code == 0 && staged.stdout.contains("staged.txt"),
+        "following the printed command dropped {}'s registration and its staged work: {}{}",
+        ext.display(),
+        staged.stdout,
+        staged.stderr
+    );
+    // Only the stale one went: the path is free for the workspace now.
+    let out = w.ckpt(&["ws", "new", "agent", "--path", at.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }

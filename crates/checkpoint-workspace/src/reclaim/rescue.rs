@@ -95,7 +95,7 @@ pub struct SaveReceipt {
 /// workspace's line the store's current one (`checkpoint` sets `current`
 /// when none is set), and the project's next plain `ckpt save` would then
 /// land on it.
-fn require_project_head(store: &Path) -> Result<(), CheckpointError> {
+pub(crate) fn require_project_head(store: &Path) -> Result<(), CheckpointError> {
     let reader = StoreReader::new(store);
     let named = match reader.heads.current() {
         Ok(CurrentHead::Name(value)) => value.as_str().is_some(),

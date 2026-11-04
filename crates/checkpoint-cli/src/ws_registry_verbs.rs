@@ -199,6 +199,8 @@ fn row_health(row: &Row) -> &'static str {
         STATE_RECLAIMED => "reclaimed",
         checkpoint_workspace::registry::STATE_RESTORING => "restoring",
         checkpoint_workspace::registry::STATE_CREATING => "creating",
+        checkpoint_workspace::registry::STATE_RECYCLING => "recycling",
+        checkpoint_workspace::registry::STATE_RECYCLED => "recycled",
         STATE_PRESERVED => "preserved",
         STATE_DAMAGED => "damaged",
         _ => health(&row.live),
@@ -422,6 +424,8 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
             STATE_RECLAIMED => "RECLAIMED",
             checkpoint_workspace::registry::STATE_RESTORING => "RESTORING",
             checkpoint_workspace::registry::STATE_CREATING => "CREATING",
+            checkpoint_workspace::registry::STATE_RECYCLING => "RECYCLING",
+            checkpoint_workspace::registry::STATE_RECYCLED => "RECYCLED",
             STATE_PRESERVED => "PRESERVED",
             STATE_DAMAGED => "DAMAGED",
             checkpoint_workspace::registry::STATE_QUARANTINED => "QUARANTINED",
@@ -435,6 +439,14 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         lines.push(line);
         if let Some(note) = crate::ws_reclaim_verbs::state_note(&row.record) {
             lines.push(format!("      {note}"));
+        }
+        if let Some(admin) = checkpoint_workspace::registry::leftover_lock(&row.record) {
+            lines.push(format!(
+                "      ckpt's own lock is still on its worktree registration ({}): the run that \
+                 made it stopped before removing it; the next `ckpt ws run`, `ws release`, `ws \
+                 reclaim` or `ws new --recycle` of it removes it",
+                admin.display()
+            ));
         }
         if let Some(session) = &row.record.session {
             use checkpoint_workspace::session::{session_state, ScopeState};
@@ -520,4 +532,41 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         lines.push(format!("  DAMAGED {}: {}", d.file, d.reason));
     }
     lines
+}
+
+/// `ckpt ws path <workspace> [--json]`: the folder a workspace lives in
+/// (`ws new` puts new ones in neutral `slot-NN` folders; the name lives in
+/// the registry). By name, id or path; a name shared with history (a
+/// reclaimed or recycled record) prefers the live workspace.
+pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    let selector = match parsed.positional.len() {
+        2 => parsed.positional[1].clone(),
+        n if n < 2 => {
+            return Err(usage(
+                "ws path takes a workspace: `ckpt ws path <name>`",
+                String::new(),
+            ))
+        }
+        _ => {
+            return Err(usage(
+                "ws path takes exactly one workspace",
+                parsed.positional[2..].join(" "),
+            ))
+        }
+    };
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(&selector)?;
+    let doc = JsonValue::Object(JsonObject::from([
+        ("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA)),
+        ("name", JsonValue::from(record.name.as_str())),
+        (
+            "workspace_id",
+            JsonValue::from(record.workspace_id.as_str()),
+        ),
+        ("path", JsonValue::from(record.path.as_str())),
+        ("state", JsonValue::from(record.state.as_str())),
+    ]));
+    emit(parsed, &doc, std::slice::from_ref(&record.path), stdout)?;
+    Ok(0)
 }

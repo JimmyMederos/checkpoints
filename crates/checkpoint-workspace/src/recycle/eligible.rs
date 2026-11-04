@@ -1,0 +1,713 @@
+//! Which released workspace a recycle may take: the quick and deep checks,
+//! the holder scan, carried roots, and the tool state that is reported.
+
+use super::*;
+
+/// Plan a recycle (reads only; writes nothing).
+pub fn plan(registry: &Registry, request: RecycleRequest) -> Result<Planned, CheckpointError> {
+    let started = Instant::now();
+    if request.new.path.is_some() {
+        return Err(fail(
+            "ws/recycle-path",
+            "a recycled tree stays where it is (its build output only works there), so \
+             --recycle takes no --path",
+        ));
+    }
+    let source = crate::create::plan_source(registry, request.new.clone())?;
+    let named = matches!(request.choice, Choice::Named(_));
+    let nothing = |reason: String, considered: Vec<Considered>, notes: Vec<String>| {
+        Ok(Planned::Nothing {
+            reason,
+            considered,
+            notes,
+        })
+    };
+    if let Method::Git { reason } = &source.method {
+        let why = format!(
+            "a checkout of {} is not written from the store ({reason}), so its bytes are \
+             git's to write: a recycle never writes them",
+            short(&source.commit)
+        );
+        if named {
+            return Err(fail("ws/recycle-git-path", why));
+        }
+        return nothing(why, Vec::new(), source.notes.clone());
+    }
+    let (Some(tree), Some(repo)) = (source.tree.clone(), source.repo.as_ref()) else {
+        return nothing(
+            "the new commit's tree could not be read in process".to_string(),
+            Vec::new(),
+            source.notes.clone(),
+        );
+    };
+    let listing = registry.list()?;
+    let project_real = std::fs::canonicalize(&source.request.project_root)
+        .unwrap_or_else(|_| source.request.project_root.clone());
+    let candidates: Vec<Record> = match &request.choice {
+        Choice::Named(selector) => vec![resolve_named(registry, &source, selector)?],
+        Choice::Auto => listing
+            .records
+            .iter()
+            .filter(|r| r.state == STATE_READY && r.released_at.is_some())
+            .filter(|r| r.project_id == source.request.project_id)
+            .cloned()
+            .collect(),
+    };
+    let new_rows: HashMap<&str, (u32, Oid)> = tree
+        .rows
+        .iter()
+        .map(|r| (r.path.as_str(), (r.mode, r.oid)))
+        .collect();
+    let mut considered: Vec<Considered> = Vec::new();
+    for record in &candidates {
+        let mut row = Considered {
+            workspace_id: record.workspace_id.clone(),
+            name: record.name.clone(),
+            path: record.path.clone(),
+            drift: None,
+            refusal: None,
+        };
+        if let Err(err) = quick_check(record, &source, &project_real) {
+            if named {
+                return Err(err);
+            }
+            row.refusal = Some((err.code, err.message));
+        } else {
+            row.drift = drift_of(repo, Path::new(&record.path), &new_rows, &tree);
+        }
+        considered.push(row);
+    }
+    // Warmest first: fewest paths to rewrite; an unknown drift last.
+    let mut order: Vec<usize> = (0..considered.len())
+        .filter(|i| considered[*i].refusal.is_none())
+        .collect();
+    order.sort_by_key(|i| (considered[*i].drift.is_none(), considered[*i].drift, *i));
+    let mut steps: Vec<(&'static str, u64)> = vec![("plan.candidates", ms(started))];
+    for index in order {
+        let record = candidates[index].clone();
+        match deep_check(
+            registry,
+            &record,
+            &source,
+            &tree,
+            request.sudo_scan,
+            &mut steps,
+        ) {
+            Ok(found) => {
+                let drift = considered[index].drift;
+                let mut notes = source.notes.clone();
+                notes.extend(found.notes);
+                let tool_state = tool_state_notes(Path::new(&record.path));
+                return Ok(Planned::Recycle(Box::new(RecyclePlan {
+                    tree: PathBuf::from(&record.path),
+                    old: record,
+                    drift,
+                    considered,
+                    saved: found.saved,
+                    carried: found.carried,
+                    policy: found.policy,
+                    old_git: found.git,
+                    sudo_scan: request.sudo_scan,
+                    notes,
+                    tool_state,
+                    steps,
+                    source,
+                })));
+            }
+            Err(err) => {
+                if named {
+                    return Err(err);
+                }
+                considered[index].refusal = Some((err.code, err.message));
+            }
+        }
+    }
+    let reason = if considered.is_empty() {
+        "no workspace of this project is released (`ckpt ws release <name>` releases one)"
+            .to_string()
+    } else {
+        format!(
+            "none of the {} released workspace(s) can be recycled: {}",
+            considered.len(),
+            considered
+                .iter()
+                .filter_map(|c| c
+                    .refusal
+                    .as_ref()
+                    .map(|(code, _)| format!("{} ({code})", c.name)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    nothing(reason, considered, source.notes.clone())
+}
+
+/// `--recycle-from <selector>`: a workspace by name, id or path, or a slot
+/// folder of the project's workspaces directory by its name.
+pub(super) fn resolve_named(
+    registry: &Registry,
+    source: &NewPlan,
+    selector: &str,
+) -> Result<Record, CheckpointError> {
+    match registry.resolve(selector) {
+        Ok(record) => Ok(record),
+        Err(err) if err.code == "ws/no-such-workspace" && !selector.contains('/') => {
+            match crate::create::workspaces_dir(&source.request.project_root) {
+                Some(dir) if dir.join(selector).exists() => {
+                    registry.resolve(&dir.join(selector).to_string_lossy())
+                }
+                _ => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// The checks that read only the record, the marker and git's
+/// registration: anything that fails here is never looked at further.
+pub(super) fn quick_check(
+    record: &Record,
+    source: &NewPlan,
+    project_real: &Path,
+) -> Result<(), CheckpointError> {
+    match record.state.as_str() {
+        STATE_READY => {}
+        other => {
+            return Err(fail(
+                "ws/recycle-not-ready",
+                format!(
+                    "{} is {other}, not a ready workspace: only a released ready workspace's \
+                     tree is recycled",
+                    record.name
+                ),
+            ))
+        }
+    }
+    if record.released_at.is_none() {
+        return Err(fail(
+            "ws/recycle-not-released",
+            format!(
+                "{} was never released: a tree is recycled only after `ckpt ws release {}` \
+                 says its owner is done with it (looking idle is not enough)",
+                record.name, record.name
+            ),
+        ));
+    }
+    if record.project_id != source.request.project_id {
+        return Err(fail(
+            "ws/recycle-other-project",
+            format!("{} belongs to another project of this store", record.name),
+        ));
+    }
+    if let Some(session) = &record.session {
+        use crate::session::{session_state, ScopeState};
+        match session_state(session) {
+            ScopeState::Ended => {}
+            ScopeState::Running { processes } => {
+                return Err(fail(
+                    "ws/session-active",
+                    format!(
+                        "{}'s `ws run` session is still running ({processes} process(es) in {})",
+                        record.name, session.unit
+                    ),
+                ))
+            }
+            ScopeState::CannotTell(why) => {
+                return Err(fail(
+                    "ws/cannot-tell",
+                    format!(
+                        "whether {}'s `ws run` session ({}) ended cannot be told: {why}",
+                        record.name, session.unit
+                    ),
+                ))
+            }
+        }
+    }
+    crate::reclaim::require_live(record)?;
+    let tree = Path::new(&record.path);
+    let real = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.to_path_buf());
+    if real == project_real {
+        return Err(fail(
+            "ws/recycle-project-tree",
+            "the project's own tree is never recycled",
+        ));
+    }
+    if registration_of(&tree.join(".git"), &source.common_dir).is_none() {
+        return Err(fail(
+            "ws/recycle-not-linked",
+            format!(
+                "{} is not a linked worktree of {} (its .git is not a registration of that \
+                 repository): a recycle switches a worktree of this project's repository, \
+                 nothing else",
+                record.path,
+                source.common_dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// How many paths differ (content, mode, presence) between the commit the
+/// tree's HEAD names and the new tree. `None` when that cannot be read.
+pub(super) fn drift_of(
+    repo: &GitRepo,
+    tree: &Path,
+    new_rows: &HashMap<&str, (u32, Oid)>,
+    new_tree: &GitTree,
+) -> Option<u64> {
+    let head = crate::git_metadata::head(tree)?;
+    let oid = Oid::from_hex(head.as_bytes())?;
+    let TreeVerdict::Ok(old) = import::read_tree(repo, oid).ok()? else {
+        return None;
+    };
+    let mut differ = 0u64;
+    let mut seen = 0usize;
+    for row in &old.rows {
+        match new_rows.get(row.path.as_str()) {
+            Some((mode, oid)) => {
+                seen += 1;
+                if *mode != row.mode || *oid != row.oid {
+                    differ += 1;
+                }
+            }
+            None => differ += 1,
+        }
+    }
+    differ += (new_tree.rows.len() - seen.min(new_tree.rows.len())) as u64;
+    Some(differ)
+}
+
+/// What the deep look at a candidate found.
+pub(super) struct Found {
+    saved: (u64, u64),
+    carried: (u64, u64, Vec<String>),
+    policy: ResolvedPolicy,
+    git: GitRecord,
+    notes: Vec<String>,
+}
+
+/// Everything else: the holder scan, the reclaim plan's refusals, git's
+/// state, the layout against the new commit, the tree's own configuration.
+pub(super) fn deep_check(
+    registry: &Registry,
+    record: &Record,
+    source: &NewPlan,
+    new_tree: &GitTree,
+    sudo_scan: bool,
+    steps: &mut Vec<(&'static str, u64)>,
+) -> Result<Found, CheckpointError> {
+    let tree = Path::new(&record.path);
+    let t = Instant::now();
+    holders_check(tree, sudo_scan)?;
+    steps.push(("plan.holders", ms(t)));
+    let t = Instant::now();
+    crate::reclaim::require_project_head(registry.store())?;
+    let plan = crate::reclaim::plan(
+        registry,
+        record.clone(),
+        &crate::reclaim::ReclaimOptions {
+            // The previous agent's branch stays where it is: commits on it
+            // are not lost by a recycle.
+            keep_branch: true,
+            stale: false,
+        },
+    )?;
+    let crate::reclaim::Plan::Fresh(plan) = plan else {
+        return Err(fail(
+            "ws/recycle-not-ready",
+            format!("{} is not a ready workspace", record.name),
+        ));
+    };
+    if let Some(blocker) = plan
+        .blockers
+        .iter()
+        .find(|b| b.cannot_tell)
+        .or_else(|| plan.blockers.first())
+    {
+        return Err(blocker_error(blocker));
+    }
+    let Some(status) = plan.status.as_ref() else {
+        return Err(fail("ws/cannot-tell", "the tree could not be looked at"));
+    };
+    let crate::reclaim::VcsReclaim::Git(git) = &plan.vcs else {
+        return Err(fail(
+            "ws/recycle-not-linked",
+            format!("{} is not a git worktree git can read", record.path),
+        ));
+    };
+    let same_repo = std::fs::canonicalize(&git.common_dir).ok()
+        == std::fs::canonicalize(&source.common_dir).ok();
+    if !git.linked || git.storage != crate::reclaim::Storage::Outside || !same_repo {
+        return Err(fail(
+            "ws/recycle-not-linked",
+            format!(
+                "{} is not a linked worktree of {}",
+                record.path,
+                source.common_dir.display()
+            ),
+        ));
+    }
+    staged_check(tree)?;
+    let roots: Vec<String> = status
+        .classification
+        .ignored_roots
+        .iter()
+        .map(|r| r.path.clone())
+        .collect();
+    if let Some(why) = layout_conflict(&roots, new_tree)
+        .or_else(|| ignored_in_commit(&status.policy.ignore, new_tree))
+    {
+        return Err(fail("ws/recycle-path-conflict", why));
+    }
+    carried_roots_check(
+        tree,
+        &source.common_dir,
+        &source.commit,
+        &roots,
+        registry.store(),
+    )?;
+    // The tree's own configuration (its `config.worktree`, say) applies to
+    // what a checkout in it writes: judged as `ws new` judges the project's.
+    let mut check = crate::create::AttrCheck::start(tree, registry.store(), new_tree.tree.to_hex());
+    check.send_paths(new_tree);
+    if let Some(why) =
+        crate::create::checkout_transforms(tree, &source.common_dir, new_tree, Some(check))
+    {
+        return Err(fail(
+            "ws/recycle-git-path",
+            format!(
+                "a checkout in {} would not be the raw blobs ({why}); a recycle never writes \
+                 such a tree",
+                record.path
+            ),
+        ));
+    }
+    steps.push(("plan.check", ms(t)));
+    let c = &status.classification;
+    let mut roots_sorted = roots;
+    roots_sorted.sort();
+    Ok(Found {
+        saved: plan.saved_totals(),
+        carried: (c.ignored.files, c.ignored.bytes, roots_sorted),
+        policy: status.policy.clone(),
+        git: GitRecord {
+            layout: "linked_worktree".to_string(),
+            branch: git.branch.clone(),
+            head: git.head.clone(),
+            common_dir: Some(git.common_dir.to_string_lossy().into_owned()),
+            remote: None,
+        },
+        notes: Vec::new(),
+    })
+}
+
+pub(super) fn blocker_error(blocker: &Blocker) -> CheckpointError {
+    refusal(blocker.code, blocker.message.clone(), JsonObject::new())
+}
+
+/// Refuse a tree any process of the user holds, or one where that cannot
+/// be told (unless `--sudo-scan` reads the processes the scan could not).
+pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), CheckpointError> {
+    let mut seen = crate::activity::observe_holders(tree);
+    if sudo_scan {
+        if let Err(why) = crate::activity::rescan_with_sudo(tree, &mut seen) {
+            return Err(fail(
+                "ws/cannot-tell",
+                format!(
+                    "--sudo-scan failed: {why}; whether a process uses the tree cannot be told"
+                ),
+            ));
+        }
+    }
+    if let Some(holder) = seen.holders.first() {
+        return Err(refusal(
+            "ws/recycle-in-use",
+            format!(
+                "{} (pid {}) is using {} ({} {}): a tree in use is never recycled",
+                if holder.command.is_empty() {
+                    "a process"
+                } else {
+                    &holder.command
+                },
+                holder.pid,
+                tree.display(),
+                holder.how,
+                holder.path
+            ),
+            JsonObject::from([("pid", JsonValue::Int(i64::from(holder.pid)))]),
+        ));
+    }
+    if !seen.process_scan || !seen.unreadable_processes.is_empty() {
+        let names: Vec<String> = seen
+            .unreadable_processes
+            .iter()
+            .take(6)
+            .map(|(pid, command)| format!("{command} {pid}"))
+            .collect();
+        return Err(fail(
+            "ws/cannot-tell",
+            format!(
+                "whether any process uses {} cannot be told ({} of your processes cannot be \
+                 inspected without privilege: {}); --sudo-scan reads them",
+                tree.display(),
+                seen.unreadable_processes.len(),
+                names.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Staged changes live only in the worktree's index, which a recycle
+/// replaces: refused (commit or unstage them).
+pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
+    match git_run(tree, &["diff-index", "--cached", "--quiet", "HEAD", "--"]) {
+        Ok(_) => Ok(()),
+        Err(crate::git::GitError::Failed { .. }) => Err(fail(
+            "ws/recycle-staged",
+            format!(
+                "{} has staged changes; the index is replaced by a recycle, so they would be \
+                 lost. Commit them (or stash them: `git -C {} stash`), then run it again",
+                tree.display(),
+                q(&tree.to_string_lossy())
+            ),
+        )),
+        Err(err) => Err(fail(
+            "ws/cannot-tell",
+            format!(
+                "the index of {} could not be read: {}",
+                tree.display(),
+                err.reason()
+            ),
+        )),
+    }
+}
+
+/// A path of the new commit that lies in, at or above a carried-forward
+/// (ignored) root, or a root inside a gitlink: the tree cannot be both.
+/// The first of `roots` that git would NOT ignore under `commit`'s rules:
+/// the commit's `.gitignore` files on the way to each root, the
+/// repository's `info/exclude` and the user's global excludes, asked of git
+/// itself (`check-ignore`) in a scratch repository in the store's `tmp/`.
+/// Every carried-forward root must be a real directory (`.ckptignore`
+/// matches by path, git's `dir/` patterns match only a directory, so a link
+/// or a file there can be ignored by one and not the other), and one git
+/// ignores under the new commit's rules. Asked before anything is changed
+/// (at plan time and again right before the clearing): the same question
+/// asked after the placing can only stop a half-converted tree (review
+/// round 2, finding 3).
+pub(super) fn carried_roots_check(
+    tree: &Path,
+    common: &Path,
+    commit: &str,
+    roots: &[String],
+    store: &Path,
+) -> Result<(), CheckpointError> {
+    for root in roots {
+        match std::fs::symlink_metadata(tree.join(root)) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(meta) => {
+                return Err(fail(
+                    "ws/recycle-root-not-directory",
+                    format!(
+                        "{root}, which `.ckptignore` carries forward, is a {} and not a \
+                         directory: git's directory patterns may not ignore it under the new \
+                         commit, so this tree is not recycled",
+                        if meta.file_type().is_symlink() {
+                            "symbolic link"
+                        } else {
+                            "file"
+                        }
+                    ),
+                ))
+            }
+            Err(err) => {
+                return Err(fail(
+                    "ws/cannot-tell",
+                    format!("{root} could not be looked at: {err}"),
+                ))
+            }
+        }
+    }
+    if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store)? {
+        return Err(fail(
+            "ws/recycle-root-not-ignored",
+            format!(
+                "the new commit's .gitignore rules do not ignore {root}, which `.ckptignore` \
+                 carries forward: `git status` would show it in the recycled tree"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn root_not_ignored_by(
+    tree: &Path,
+    common: &Path,
+    commit: &str,
+    roots: &[String],
+    store: &Path,
+) -> Result<Option<String>, CheckpointError> {
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let cannot = |why: String| {
+        fail(
+            "ws/cannot-tell",
+            format!("whether git ignores the carried build output cannot be told: {why}"),
+        )
+    };
+    let scratch = store
+        .join("tmp")
+        .join(format!("recycle-ignore-{}", crate::create::new_hex(8)?));
+    std::fs::create_dir_all(&scratch).map_err(|e| cannot(e.to_string()))?;
+    let result = (|| {
+        git_run(&scratch, &["init", "-q"]).map_err(|e| cannot(e.reason()))?;
+        let mut dirs: BTreeSet<String> = BTreeSet::new();
+        for root in roots {
+            dirs.insert(String::new());
+            let mut at = root.as_str();
+            while let Some((up, _)) = at.rsplit_once('/') {
+                dirs.insert(up.to_string());
+                at = up;
+            }
+        }
+        for dir in &dirs {
+            let file = if dir.is_empty() {
+                ".gitignore".to_string()
+            } else {
+                format!("{dir}/.gitignore")
+            };
+            if let Ok(bytes) = git_run(common, &["cat-file", "blob", &format!("{commit}:{file}")]) {
+                let path = scratch.join(&file);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| cannot(e.to_string()))?;
+                }
+                std::fs::write(&path, bytes).map_err(|e| cannot(e.to_string()))?;
+            }
+        }
+        if let Ok(exclude) = std::fs::read(common.join("info/exclude")) {
+            std::fs::write(scratch.join(".git/info/exclude"), exclude)
+                .map_err(|e| cannot(e.to_string()))?;
+        }
+        // The excludes file the tree itself uses (its repository's or its
+        // `config.worktree`'s `core.excludesFile`; else the user's default,
+        // which the scratch reads the same way).
+        let excludes = git_run(tree, &["config", "--path", "--get", "core.excludesFile"])
+            .map(crate::create::git_text)
+            .ok()
+            .filter(|p| !p.is_empty());
+        let setting = excludes.map(|p| format!("core.excludesFile={p}"));
+        let config: Vec<&str> = setting.iter().map(String::as_str).collect();
+        for root in roots {
+            std::fs::create_dir_all(scratch.join(root)).map_err(|e| cannot(e.to_string()))?;
+            match crate::git::run_configured(
+                &scratch,
+                &config,
+                &["check-ignore", "-q", "--no-index", &format!("{root}/")],
+            ) {
+                Ok(_) => {}
+                Err(crate::git::GitError::Failed { .. }) => return Ok(Some(root.clone())),
+                Err(e) => return Err(cannot(e.reason())),
+            }
+        }
+        Ok(None)
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
+}
+
+/// A path of the new commit that `.ckptignore` names: the walk that verifies
+/// the result never sees it, so a recycle could neither write nor verify it.
+pub(super) fn ignored_in_commit(
+    ignore: &checkpoint_capture::IgnoreSet,
+    tree: &GitTree,
+) -> Option<String> {
+    tree.rows
+        .iter()
+        .map(|r| r.path.as_str())
+        .chain(tree.gitlinks.iter().map(String::as_str))
+        .find(|path| checkpoint_capture::ignore::is_ignored(path, ignore))
+        .map(|path| {
+            format!(
+                "the new commit tracks {path}, which `.ckptignore` names as rebuildable output: \
+                 a recycle carries such paths forward unseen, so it cannot write or verify it"
+            )
+        })
+}
+
+pub(super) fn layout_conflict(roots: &[String], tree: &GitTree) -> Option<String> {
+    let under = |path: &str, root: &str| {
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for root in roots {
+        for path in tree
+            .rows
+            .iter()
+            .map(|r| r.path.as_str())
+            .chain(tree.gitlinks.iter().map(String::as_str))
+        {
+            if under(path, root) {
+                return Some(format!(
+                    "the new commit tracks {path}, inside {root}, which `.ckptignore` names as \
+                     rebuildable output that a recycle carries forward untouched"
+                ));
+            }
+            if under(root, path) {
+                return Some(format!(
+                    "the new commit has {path} where the tree holds the rebuildable {root} \
+                     inside a directory of that name"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Where other programs keep state by this folder's path, so a later agent
+/// in the same folder can see an earlier one's history. Reported, never
+/// touched: they are outside the workspace and the store.
+pub fn tool_state_notes(tree: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let text = tree.to_string_lossy();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let key: String = text
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let claude = home.join(".claude/projects").join(&key);
+        out.push(format!(
+            "Claude Code keeps sessions and memory for this folder in {}{}",
+            claude.display(),
+            if claude.exists() {
+                " (present: the previous agent's history is there)"
+            } else {
+                " (not present now)"
+            }
+        ));
+    }
+    out.push(
+        "editors (VS Code, Cursor) keep per-folder state under their workspaceStorage, keyed by \
+         the folder's path; direnv's `allow` and shell history tools (zoxide, atuin) key by it too"
+            .to_string(),
+    );
+    out.push(
+        "a build directory kept outside the tree but keyed by its path (a CARGO_TARGET_DIR \
+         under ~/.cache/<tool>/<hash of the path>) is reused as well: that is the warm build"
+            .to_string(),
+    );
+    out
+}
+
+// ---------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------

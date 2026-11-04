@@ -1,14 +1,9 @@
 # Files over the 1000-line limit when the ratchet went in (2026-11-04), with
 # their size then. Sizes may only go down. See scripts/check-file-size.sh.
 # Format: <lines> <path>
-1593 crates/checkpoint-cli/src/help.rs
+1307 crates/checkpoint-cli/src/help.rs
 1263 crates/checkpoint-cli/src/ws_stale_verbs.rs
 2337 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
-1535 crates/checkpoint-cli/tests/ws_restore.rs
+1514 crates/checkpoint-cli/tests/ws_restore.rs
 1325 crates/checkpoint-fs/src/windows_impl.rs
-2692 crates/checkpoint-workspace/src/create.rs
-1443 crates/checkpoint-workspace/src/reclaim/delete.rs
 2526 crates/checkpoint-workspace/src/reclaim/engine.rs
-1051 crates/checkpoint-workspace/src/reclaim/mod.rs
-2019 crates/checkpoint-workspace/src/registry.rs
-2064 crates/checkpoint-workspace/src/restore.rs

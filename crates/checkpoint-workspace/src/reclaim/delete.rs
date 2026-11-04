@@ -116,6 +116,17 @@ pub struct Known {
     /// Remove ONLY the ignored roots (see [`Known::ignored_only`]): project
     /// data, protected metadata and the directories that hold them stay.
     only_ignored: bool,
+    /// Remove only a chosen set of verified files (see [`Known::selected`]).
+    selected: Option<Selection>,
+}
+
+/// What a selective removal (a recycle) removes and keeps.
+#[derive(Debug, Clone, Default)]
+struct Selection {
+    /// Project-data paths to remove, each through the last look.
+    remove: HashSet<String>,
+    /// Directories that stay even when they are left empty.
+    keep_dirs: HashSet<String>,
 }
 
 impl Known {
@@ -184,6 +195,28 @@ impl Known {
             protected: HashSet::new(),
             unrestricted: false,
             only_ignored: true,
+            selected: None,
+        }
+    }
+
+    /// The same accounting, limited to removing `remove` (a recycle, see
+    /// [`crate::recycle`]): each of those files goes only through the last
+    /// look at its content (H75), exactly as in [`remove_known`]; every other
+    /// verified file stays, and must still carry the stamp it was verified
+    /// with (a first look, without a read: a write after the proof stops the
+    /// removal); a file the accounting does not know (written after the
+    /// proof) stops it too, and is kept. Ignored roots and protected
+    /// metadata are never entered: they stay as they are. A directory is
+    /// removed only when it is left empty and is not in `keep_dirs` (`rmdir`
+    /// cannot remove content); its mode is never changed.
+    pub fn selected(&self, remove: HashSet<String>, keep_dirs: HashSet<String>) -> Known {
+        Known {
+            files: self.files.clone(),
+            ignored: self.ignored.clone(),
+            protected: self.protected.clone(),
+            unrestricted: false,
+            only_ignored: false,
+            selected: Some(Selection { remove, keep_dirs }),
         }
     }
 
@@ -526,6 +559,11 @@ fn remove_into(
             ));
         }
         let region = known.region(rel, inherited);
+        // Selective: ignored roots and protected metadata are carried as they
+        // are, never entered.
+        if known.selected.is_some() && region != Region::Data {
+            continue;
+        }
         // Ignored-only: everything that is not an ignored root, or on the way
         // to one, is left alone (and so is the repository: no gate).
         if known.only_ignored && region != Region::Ignored && !known.leads_to_ignored(rel) {
@@ -581,7 +619,8 @@ fn remove_into(
                     };
                     // Ignored-only never changes a project directory's
                     // mode (directory modes are not in the rescue: H10).
-                    if known.only_ignored && region != Region::Ignored {
+                    if (known.only_ignored && region != Region::Ignored) || known.selected.is_some()
+                    {
                         return Err(first);
                     }
                     match meta.mode {
@@ -602,7 +641,8 @@ fn remove_into(
                     &here,
                 ));
             }
-            let keeps_mode = known.only_ignored && region != Region::Ignored;
+            let keeps_mode =
+                (known.only_ignored && region != Region::Ignored) || known.selected.is_some();
             if let Some(mode) = dir.metadata(name)?.and_then(|meta| meta.mode) {
                 if mode & 0o700 != 0o700 && !keeps_mode {
                     dir.chmod_dir(name, mode | 0o700)?;
@@ -610,6 +650,15 @@ fn remove_into(
             }
             remove_into(&child, &here, region, known, w)?;
             drop(child);
+            // Selective: an emptied directory the result does not need goes
+            // (`rmdir` refuses one that still holds anything: kept).
+            if let Some(selection) = &known.selected {
+                if !selection.keep_dirs.contains(rel) && dir.remove_empty_dir(name).is_ok() {
+                    w.removed.dirs += 1;
+                }
+                (w.after_each)(w.removed.files + w.removed.dirs);
+                continue;
+            }
             // Ignored-only: a directory on the way to an ignored root is
             // project structure, kept even when it is left empty.
             if known.only_ignored && region != Region::Ignored {
@@ -632,6 +681,26 @@ fn remove_into(
             };
             if known.only_ignored && region != Region::Ignored {
                 continue;
+            }
+            if let Some(selection) = &known.selected {
+                match known.files.get(rel) {
+                    None => {
+                        return Err(changed(
+                            rel,
+                            "is not in the rescue (it was written after the tree was proven); \
+                             it was kept",
+                        ))
+                    }
+                    Some(witness) if !may_be_verified(&meta, witness) => {
+                        return Err(changed(
+                            rel,
+                            "differs from the file that was rescued (it was written, replaced \
+                             or re-linked after the tree was proven); it was kept",
+                        ))
+                    }
+                    Some(_) if !selection.remove.contains(rel) => continue,
+                    Some(_) => {}
+                }
             }
             let mut data_witness = None;
             if region == Region::Data && !known.unrestricted {
@@ -692,752 +761,14 @@ fn remove_into(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(label: &str) -> Temp {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "ckpt-ws-delete-{label}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Temp(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn ignored_only_frees_the_ignored_roots_and_leaves_everything_else() {
-        let temp = Temp::new("ignored-only");
-        let root = temp.path().join("tree");
-        for (rel, body) in [
-            ("src/lib.rs", "pub fn a() {}\n"),
-            ("notes.md", "notes\n"),
-            ("target/debug/app", "binary"),
-            ("target/debug/deps/x.rlib", "rlib"),
-            ("crates/a/target/b.o", "object"),
-            ("crates/a/src/lib.rs", "fn b() {}\n"),
-            (".git/HEAD", "ref: refs/heads/main\n"),
-            (".checkpoint-workspace", "{}"),
-            ("build.log", "log"),
-        ] {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        }
-        std::fs::create_dir_all(root.join("empty-project-dir")).unwrap();
-        let full = Known {
-            files: HashMap::from([(
-                "src/lib.rs".to_string(),
-                Witness::Content {
-                    hash: "not consulted".to_string(),
-                    size: 0,
-                },
-            )]),
-            ignored: ["target", "crates/a/target", "build.log"]
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-            protected: [".git".to_string()].into_iter().collect(),
-            unrestricted: false,
-            only_ignored: false,
-        };
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let mut gate_asked = false;
-        let removed = remove_known_gated(&dir, &full.ignored_only(), &mut |_| {}, &mut || {
-            gate_asked = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(
-            !gate_asked,
-            "the repository is not touched, so its gate is not asked"
-        );
-        assert_eq!(removed.files, 4, "{removed:?}");
-        assert_eq!(removed.bytes, 6 + 4 + 6 + 3);
-        for gone in ["target", "crates/a/target", "build.log"] {
-            assert!(!root.join(gone).exists(), "{gone} should be freed");
-        }
-        for kept in [
-            "src/lib.rs",
-            "notes.md",
-            "crates/a/src/lib.rs",
-            ".git/HEAD",
-            ".checkpoint-workspace",
-            "empty-project-dir",
-            "crates/a",
-        ] {
-            assert!(root.join(kept).exists(), "{kept} must stay");
-        }
-    }
-
-    /// Review: ignored-only never changes a project directory's mode (they
-    /// are not in the rescue, H10). An ignored root it cannot reach without
-    /// that stops the walk instead.
-    #[test]
-    fn ignored_only_never_changes_a_project_directorys_mode() {
-        let temp = Temp::new("ignored-only-mode");
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(root.join("locked/target")).unwrap();
-        std::fs::write(root.join("locked/target/x.o"), "o").unwrap();
-        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o500))
-            .unwrap();
-        let full = Known {
-            ignored: ["locked/target".to_string()].into_iter().collect(),
-            ..Known::default()
-        };
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let result = remove_known(&dir, &full.ignored_only(), &mut |_| {});
-        let mode = std::fs::metadata(root.join("locked"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-        assert_eq!(mode, 0o500, "the project directory's mode is untouched");
-        // Its contents could go (`target/` itself is writable), but removing
-        // `target/` from the read-only project directory needs a chmod the
-        // walk will not make: it stops there instead.
-        assert!(
-            result.is_err(),
-            "the walk stops rather than chmod: {result:?}"
-        );
-        assert!(root.join("locked/target").is_dir());
-    }
-
-    #[test]
-    fn ignored_only_still_refuses_a_repository_that_appeared_inside_an_ignored_root() {
-        let temp = Temp::new("ignored-only-repo");
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(root.join("target/vendored/.git")).unwrap();
-        std::fs::write(root.join("target/vendored/.git/HEAD"), "x").unwrap();
-        std::fs::write(root.join("keep.txt"), "x").unwrap();
-        let full = Known {
-            ignored: ["target".to_string()].into_iter().collect(),
-            ..Known::default()
-        };
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let err = remove_known(&dir, &full.ignored_only(), &mut |_| {}).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify", "{}", err.message);
-        assert!(root.join("target/vendored/.git/HEAD").exists());
-        assert!(root.join("keep.txt").exists());
-    }
-
-    #[test]
-    fn it_empties_a_tree_counts_what_it_removed_and_leaves_the_root() {
-        let temp = Temp::new("tree");
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
-        std::fs::write(root.join("a/b/c/deep.txt"), b"12345").unwrap();
-        std::fs::write(root.join("a/top.txt"), b"123").unwrap();
-        std::fs::write(root.join("root.txt"), b"1").unwrap();
-        std::fs::create_dir(root.join("empty")).unwrap();
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let mut seen = Vec::new();
-        let removed = remove_contents(&dir, &mut |n| seen.push(n)).unwrap();
-        assert_eq!(removed.files, 3);
-        assert_eq!(removed.dirs, 4);
-        assert_eq!(removed.bytes, 9);
-        assert_eq!(seen.first(), Some(&1));
-        assert_eq!(seen.last(), Some(&7));
-        assert!(root.is_dir());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_directory_on_another_volume_is_never_entered_and_fails_the_delete() {
-        // A real mount needs root, so the comparison is injected at the
-        // authority level: the directory named `mnt` is reported as a
-        // different volume. The descent, the refusal and the guarantee that
-        // nothing inside is touched are the real code.
-        use std::os::unix::fs::MetadataExt;
-        let temp = Temp::new("mount");
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(root.join("a/mnt/deeper")).unwrap();
-        std::fs::write(root.join("a/mnt/keep.txt"), b"not ours").unwrap();
-        std::fs::write(root.join("a/mnt/deeper/keep2.txt"), b"not ours either").unwrap();
-        std::fs::write(root.join("a/ours.txt"), b"ours").unwrap();
-        let foreign = std::fs::metadata(root.join("a/mnt")).unwrap().ino();
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let err = remove_contents_with(&dir, &mut |_| {}, &|_, child| child.inode != foreign)
-            .unwrap_err();
-        assert_eq!(err.code, "ws/delete-failed");
-        assert!(err.message.contains("a/mnt"), "{}", err.message);
-        assert!(err.message.contains("mount point"), "{}", err.message);
-        assert_eq!(
-            std::fs::read(root.join("a/mnt/keep.txt")).unwrap(),
-            b"not ours"
-        );
-        assert!(root.join("a/mnt/deeper/keep2.txt").exists());
-        // The production comparison (device equality) finds nothing odd
-        // here and deletes everything.
-        remove_contents(&dir, &mut |_| {}).unwrap();
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_symlink_is_removed_as_a_link_and_its_target_is_never_entered() {
-        let temp = Temp::new("links");
-        let outside = temp.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("precious"), b"keep me").unwrap();
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("to-dir")).unwrap();
-        std::os::unix::fs::symlink(outside.join("precious"), root.join("to-file")).unwrap();
-        std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let removed = remove_contents(&dir, &mut |_| {}).unwrap();
-        assert_eq!(removed.files, 3);
-        assert_eq!(removed.bytes, 0, "a link weighs nothing");
-        assert_eq!(std::fs::read(outside.join("precious")).unwrap(), b"keep me");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn read_only_directories_are_made_writable_and_removed() {
-        let temp = Temp::new("readonly");
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(root.join("mod/inner")).unwrap();
-        std::fs::write(root.join("mod/inner/file"), b"x").unwrap();
-        std::fs::write(root.join("mod/file"), b"y").unwrap();
-        std::fs::set_permissions(
-            root.join("mod/inner"),
-            std::fs::Permissions::from_mode(0o555),
-        )
-        .unwrap();
-        std::fs::set_permissions(root.join("mod"), std::fs::Permissions::from_mode(0o555)).unwrap();
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let removed = remove_contents(&dir, &mut |_| {}).unwrap();
-        assert_eq!(removed.files, 2);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_name_that_is_not_utf8_fails_loudly_and_removes_nothing_else_silently() {
-        use std::os::unix::ffi::OsStrExt;
-        let temp = Temp::new("nonutf8");
-        let root = temp.path().join("tree");
-        std::fs::create_dir_all(&root).unwrap();
-        let odd = std::ffi::OsStr::from_bytes(b"bad-\xff-name");
-        std::fs::write(root.join(odd), b"x").unwrap();
-        let dir = PlatformRootedDir::open(&root).unwrap();
-        let err = remove_contents(&dir, &mut |_| {}).unwrap_err();
-        assert_eq!(err.code, "ws/delete-failed");
-        assert!(root.join(odd).exists(), "it is still there, not skipped");
-    }
-}
+mod tests;
 
 /// The accounting: the delete removes only what the verified walk saw,
 /// unchanged, and what is ignored or approved on purpose. Every case here
 /// uses a real tree, a real walk and real files.
 #[cfg(all(test, unix))]
-mod known_tests {
-    use super::*;
-    use crate::classify::Policy;
-    use crate::observe::observe_files;
-    use checkpoint_capture::{Boundary, IgnoreSet};
-    use std::path::{Path, PathBuf};
-
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(label: &str) -> Temp {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "ckpt-ws-known-{label}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Temp(path)
-        }
-
-        /// Write a file, then age its mtime by an hour, so a later rewrite
-        /// differs from it whatever the filesystem's timestamp granularity
-        /// (a coarse clock would otherwise let a rewrite in the same tick
-        /// look untouched, and the test would flake).
-        fn write(&self, rel: &str, body: &str) {
-            let path = self.0.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// The walk a reclaim proves the tree with, over `.ckptignore` = `target/`.
-    fn walk(root: &Path) -> Walked {
-        let rooted = PlatformRootedDir::open(root).unwrap();
-        let policy = Policy {
-            ignore: IgnoreSet::from_text("target/\n"),
-            boundary: Boundary::new(root),
-        };
-        observe_files(&rooted, &policy).unwrap()
-    }
-
-    /// The digest of every file under `root` (what the rescue manifest holds):
-    /// the delete compares every file's content with these before it unlinks.
-    fn digests_of(root: &Path) -> HashMap<String, String> {
-        fn visit(root: &Path, here: &Path, out: &mut HashMap<String, String>) {
-            for entry in std::fs::read_dir(here).unwrap() {
-                let entry = entry.unwrap();
-                let kind = entry.file_type().unwrap();
-                if kind.is_dir() {
-                    visit(root, &entry.path(), out);
-                } else if kind.is_file() {
-                    let rel = entry
-                        .path()
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned();
-                    let bytes = std::fs::read(entry.path()).unwrap();
-                    out.insert(rel, checkpoint_format::sha256_hex(&bytes));
-                }
-            }
-        }
-        let mut out = HashMap::new();
-        visit(root, root, &mut out);
-        out
-    }
-
-    fn standard(label: &str) -> Temp {
-        let t = Temp::new(label);
-        t.write("src/lib.rs", "pub fn a() {}\n");
-        t.write("docs/notes.md", "notes\n");
-        t.write("target/debug/app", "binary");
-        t.write(".git/HEAD", "ref: refs/heads/main\n");
-        t.write(".checkpoint-workspace", "{}");
-        t
-    }
-
-    fn run(temp: &Temp, known: &Known) -> Result<Removed, CheckpointError> {
-        let dir = PlatformRootedDir::open(&temp.0).unwrap();
-        remove_known(&dir, known, &mut |_| {})
-    }
-
-    fn left(temp: &Temp) -> Vec<String> {
-        let mut out = Vec::new();
-        fn walk_dir(root: &Path, here: &Path, out: &mut Vec<String>) {
-            for entry in std::fs::read_dir(here).unwrap() {
-                let entry = entry.unwrap();
-                let rel = entry
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                if entry.file_type().unwrap().is_dir() {
-                    walk_dir(root, &entry.path(), out);
-                } else {
-                    out.push(rel);
-                }
-            }
-        }
-        walk_dir(&temp.0, &temp.0, &mut out);
-        out.sort();
-        out
-    }
-
-    #[test]
-    fn exactly_what_was_verified_ignored_or_approved_is_removed() {
-        let t = standard("exact");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        let removed = run(&t, &known).unwrap();
-        assert!(left(&t).is_empty());
-        // 2 data files + target/debug/app + .git/HEAD + the marker.
-        assert_eq!(removed.files, 5);
-    }
-
-    #[test]
-    fn a_file_created_after_the_walk_stops_the_delete_and_survives() {
-        let t = standard("created");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        t.write("src/new.rs", "written late\n");
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(err.message.contains("src/new.rs"), "{}", err.message);
-        assert!(left(&t).contains(&"src/new.rs".to_string()));
-        assert_eq!(
-            std::fs::read_to_string(t.0.join("src/new.rs")).unwrap(),
-            "written late\n"
-        );
-    }
-
-    #[test]
-    fn a_known_file_that_changed_stops_the_delete_whatever_its_size() {
-        // Same size, so a size check alone would pass it: the stamp's
-        // mtime/ctime/inode catch it.
-        let t = standard("changed");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        std::fs::write(t.0.join("docs/notes.md"), "NOTES\n").unwrap();
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(err.message.contains("docs/notes.md"), "{}", err.message);
-        assert_eq!(
-            std::fs::read_to_string(t.0.join("docs/notes.md")).unwrap(),
-            "NOTES\n"
-        );
-    }
-
-    #[test]
-    fn a_known_file_replaced_by_another_with_the_same_content_stops_the_delete() {
-        let t = standard("replaced");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        std::fs::remove_file(t.0.join("docs/notes.md")).unwrap();
-        t.write("docs/notes.md", "notes\n");
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(left(&t).contains(&"docs/notes.md".to_string()));
-    }
-
-    #[test]
-    fn a_link_is_recognised_by_its_target() {
-        let t = standard("link");
-        std::os::unix::fs::symlink("src/lib.rs", t.0.join("alias")).unwrap();
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        std::fs::remove_file(t.0.join("alias")).unwrap();
-        std::os::unix::fs::symlink("elsewhere", t.0.join("alias")).unwrap();
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(err.message.contains("alias"), "{}", err.message);
-        assert!(std::fs::symlink_metadata(t.0.join("alias")).is_ok());
-    }
-
-    #[test]
-    fn anything_beneath_an_ignored_root_goes_without_accounting() {
-        let t = standard("ignored");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        t.write("target/late/obj.o", "late build output");
-        std::fs::create_dir_all(t.0.join("target/empty-late")).unwrap();
-        let removed = run(&t, &known).unwrap();
-        assert!(left(&t).is_empty());
-        assert!(removed.files >= 6);
-    }
-
-    #[test]
-    fn a_new_empty_directory_carries_no_data_and_goes() {
-        let t = standard("emptydir");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        std::fs::create_dir_all(t.0.join("src/fresh/deeper")).unwrap();
-        run(&t, &known).unwrap();
-        assert!(left(&t).is_empty());
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn metadata_that_arrives_beneath_an_ignored_root_stops_the_delete() {
-        for name in [".git", ".jj", ".sl", ".checkpoint-workspace"] {
-            let t = standard("late-meta");
-            let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-            t.write(&format!("target/late/lib/{name}"), "x");
-            let err = run(&t, &known).unwrap_err();
-            assert_eq!(err.code, "ws/changed-after-verify", "{name}");
-            assert!(
-                err.message.contains(&format!("target/late/lib/{name}")),
-                "{name}"
-            );
-            assert!(
-                t.0.join(format!("target/late/lib/{name}")).exists(),
-                "{name}"
-            );
-        }
-        // A store beneath an ignored root, too.
-        let t = standard("late-store");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        t.write("target/late/s/store.json", "{}");
-        for sub in ["heads", "records", "objects"] {
-            std::fs::create_dir_all(t.0.join("target/late/s").join(sub)).unwrap();
-        }
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(err.message.contains("target/late/s"), "{}", err.message);
-    }
-
-    #[test]
-    fn only_the_approved_protected_metadata_is_removable() {
-        // The root's own `.git` and the marker were approved by the plan.
-        // A nested repository the walk meets now was not.
-        let t = standard("protected");
-        t.write("vendor/dep/.git/HEAD", "ref: refs/heads/main\n");
-        t.write("vendor/dep/lib.c", "int x;\n");
-        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(left(&t).contains(&"vendor/dep/.git/HEAD".to_string()));
-    }
-
-    #[test]
-    fn without_a_stat_identity_a_file_is_recognised_by_its_digest() {
-        // Where the platform gives no stat tuple (Windows), the digest the
-        // rescue manifest holds stands in for it, re-computed on the file.
-        let t = standard("content");
-        let mut walked = walk(&t.0);
-        for entry in &mut walked.entries {
-            entry.stamp = None;
-        }
-        let digest = |body: &str| checkpoint_format::sha256_hex(body.as_bytes());
-        let hashes: HashMap<String, String> = [
-            ("src/lib.rs".to_string(), digest("pub fn a() {}\n")),
-            ("docs/notes.md".to_string(), digest("notes\n")),
-        ]
-        .into();
-        let known = Known::from_walk(&walked, &hashes);
-        // Unchanged: removed.
-        run(&t, &known).unwrap();
-        assert!(left(&t).is_empty());
-
-        // Same size, different bytes: stopped.
-        let t = standard("content-changed");
-        let mut walked = walk(&t.0);
-        for entry in &mut walked.entries {
-            entry.stamp = None;
-        }
-        let known = Known::from_walk(&walked, &hashes);
-        std::fs::write(t.0.join("docs/notes.md"), "NOTES\n").unwrap();
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(left(&t).contains(&"docs/notes.md".to_string()));
-
-        // No stamp and no digest: it can never be proven, so it is never removed.
-        let t = standard("content-unknown");
-        let mut walked = walk(&t.0);
-        for entry in &mut walked.entries {
-            entry.stamp = None;
-        }
-        let known = Known::from_walk(&walked, &HashMap::new());
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(
-            left(&t).contains(&"src/lib.rs".to_string())
-                || left(&t).contains(&"docs/notes.md".to_string())
-        );
-    }
-}
+mod known_tests;
 
 /// Hard links, the change time, and the content check that decides (H75).
 #[cfg(all(test, unix))]
-mod witness_tests {
-    use super::*;
-    use crate::classify::Policy;
-    use crate::observe::observe_files;
-    use checkpoint_capture::{Boundary, IgnoreSet};
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, SystemTime};
-
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(label: &str) -> Temp {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "ckpt-ws-witness-{label}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Temp(path)
-        }
-
-        /// `age`: how long ago the mtime is set (None: leave it fresh).
-        fn write(&self, rel: &str, body: &str, age: Option<u64>) {
-            let path = self.0.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, body).unwrap();
-            if let Some(secs) = age {
-                set_mtime(&path, SystemTime::now() - Duration::from_secs(secs));
-            }
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn set_mtime(path: &Path, when: SystemTime) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(when)
-            .unwrap();
-    }
-
-    fn walk(root: &Path) -> Walked {
-        let rooted = PlatformRootedDir::open(root).unwrap();
-        let policy = Policy {
-            ignore: IgnoreSet::none(),
-            boundary: Boundary::new(root),
-        };
-        observe_files(&rooted, &policy).unwrap()
-    }
-
-    fn digests(files: &[(&str, &str)]) -> HashMap<String, String> {
-        files
-            .iter()
-            .map(|(p, body)| {
-                (
-                    p.to_string(),
-                    checkpoint_format::sha256_hex(body.as_bytes()),
-                )
-            })
-            .collect()
-    }
-
-    fn run(temp: &Temp, known: &Known) -> Result<Removed, CheckpointError> {
-        let dir = PlatformRootedDir::open(&temp.0).unwrap();
-        remove_known(&dir, known, &mut |_| {})
-    }
-
-    #[test]
-    fn every_name_of_a_hard_linked_file_is_removed_though_each_unlink_moves_the_others_ctime() {
-        let t = Temp::new("hardlink");
-        t.write("a.txt", "shared\n", Some(3600));
-        for n in 0..4 {
-            std::fs::hard_link(t.0.join("a.txt"), t.0.join(format!("l{n}.txt"))).unwrap();
-        }
-        let hashes = digests(&[("a.txt", "shared\n")]);
-        let mut all = hashes.clone();
-        for n in 0..4 {
-            all.insert(format!("l{n}.txt"), hashes["a.txt"].clone());
-        }
-        let known = Known::from_walk(&walk(&t.0), &all);
-        let removed = run(&t, &known).unwrap();
-        assert_eq!(removed.files, 5);
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn without_a_digest_a_hard_link_sibling_cannot_be_proven_and_stops_the_delete() {
-        let t = Temp::new("hardlink-nohash");
-        t.write("a.txt", "shared\n", Some(3600));
-        std::fs::hard_link(t.0.join("a.txt"), t.0.join("b.txt")).unwrap();
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        // Nothing was removed blind: every file needs its digest.
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn a_same_size_write_that_keeps_the_mtime_is_caught_by_re_reading_the_content() {
-        // Only the change time moves, which a hard link's sibling going
-        // moves too. The digest settles it.
-        let t = Temp::new("same-tick");
-        t.write("notes.md", "notes\n", Some(3600));
-        let mtime = std::fs::metadata(t.0.join("notes.md"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        let known = Known::from_walk(&walk(&t.0), &digests(&[("notes.md", "notes\n")]));
-        std::fs::write(t.0.join("notes.md"), "NOTES\n").unwrap();
-        set_mtime(&t.0.join("notes.md"), mtime);
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert_eq!(
-            std::fs::read_to_string(t.0.join("notes.md")).unwrap(),
-            "NOTES\n"
-        );
-    }
-
-    #[test]
-    fn a_just_written_file_is_compared_with_its_digest_and_goes_when_it_matches() {
-        let t = Temp::new("fresh");
-        t.write("fresh.txt", "fresh\n", None);
-        let known = Known::from_walk(&walk(&t.0), &digests(&[("fresh.txt", "fresh\n")]));
-        // Unchanged: the content agrees and the file goes.
-        run(&t, &known).unwrap();
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
-
-        // No digest to compare with: never removed blind.
-        let t = Temp::new("fresh-nohash");
-        t.write("fresh.txt", "fresh\n", None);
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(t.0.join("fresh.txt").exists());
-    }
-
-    /// The walk as the verifying one saw it, made to have begun long after
-    /// every time in it: under the old rule (hash only inside the racy margin
-    /// of the walk) each file here would have been accepted on its stamp.
-    fn walked_long_after(root: &Path) -> Walked {
-        let mut walked = walk(root);
-        let newest = walked
-            .entries
-            .iter()
-            .filter_map(|e| e.stamp.map(|s| s.newest_ns()))
-            .max()
-            .unwrap();
-        walked.started_at_ns = newest + 3_600_000_000_000;
-        walked
-    }
-
-    /// H75: a stamp that has not moved since the verifying walk is no proof
-    /// that the bytes have not (a store through a shared mapping into a page
-    /// that is already dirty moves neither time). Here the stamp is EXACTLY
-    /// the one the walk recorded, and old; the rescue holds other bytes. The
-    /// content, read on the handle before the unlink, stops the delete, and
-    /// the file is put back as it is.
-    #[test]
-    fn an_unmoved_stamp_is_not_proof_the_bytes_are_the_rescued_ones() {
-        let t = Temp::new("unmoved");
-        t.write("db.bin", "SECOND", Some(3600));
-        let known = Known::from_walk(&walked_long_after(&t.0), &digests(&[("db.bin", "FIRST!")]));
-        let err = run(&t, &known).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(err.message.contains("db.bin"), "{}", err.message);
-        assert_eq!(
-            std::fs::read_to_string(t.0.join("db.bin")).unwrap(),
-            "SECOND"
-        );
-        // Nothing is left at a private name: the entry went back.
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
-    }
-
-    /// However old its stamp, a file the rescue manifest has no digest for is
-    /// never removed on the stamp alone; with its digest it goes.
-    #[test]
-    fn an_old_file_without_a_digest_is_never_removed_on_its_stamp_alone() {
-        let t = Temp::new("old");
-        t.write("old.txt", "old\n", Some(3600));
-        let walked = walked_long_after(&t.0);
-        let err = run(&t, &Known::from_walk(&walked, &HashMap::new())).unwrap_err();
-        assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(t.0.join("old.txt").exists());
-        let known = Known::from_walk(&walked, &digests(&[("old.txt", "old\n")]));
-        run(&t, &known).unwrap();
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
-    }
-}
+mod witness_tests;

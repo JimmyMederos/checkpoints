@@ -1,0 +1,217 @@
+//! Real-process kill proofs for `ckpt ws new --recycle` (docs/HAZARDS.md
+//! H151).
+//!
+//! Every seam in `checkpoint_format::seam::WS_RECYCLE_CRASH_POINTS` is armed
+//! in a child `ckpt`, which aborts there. A cold reader then finds the old
+//! workspace `recycling` (or, at the last seam, `recycled`) and the new one
+//! `creating`; before the clearing the tree is exactly as the agent left it.
+//! `--continue` finishes it into the exact new tree (git's checkout of the
+//! commit outside the carried build output, a clean `git status`, git's own
+//! index), and the previous agent's files come back whole from `ws restore
+//! --to`: no byte the rescue does not hold was removed at any seam.
+//! `--abandon` before the clearing puts the old workspace back as it was;
+//! after it, it keeps the rescue and leaves the tree standing. The executed
+//! set is asserted equal to the declared slice.
+//!
+//! Needs passwordless sudo for `--sudo-scan` (see `ws_recycle.rs`).
+#![cfg(target_os = "linux")]
+#![allow(dead_code)]
+
+#[path = "cli/ws_new_support.rs"]
+mod support;
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::Duration;
+
+use support::{snapshot, text, write, Entry, Out, World};
+
+#[path = "ws_recycle_crash/review.rs"]
+mod review;
+#[path = "ws_recycle_crash/review_r4.rs"]
+mod review_r4;
+#[path = "ws_recycle_crash/seams.rs"]
+mod seams;
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+fn sudo_ok(test: &str) -> bool {
+    let ok = std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
+    }
+    ok
+}
+
+fn ck(w: &World, args: &[&str]) -> Out {
+    w.ckpt_within(&[], args, LIMIT)
+}
+
+fn rev(w: &World, name: &str) -> String {
+    w.git(&w.proj(), &["rev-parse", name]).trim().to_string()
+}
+
+/// A project (ignore rules committed, a saved head), a workspace `agent-1`
+/// at `c1` with a day's work in it, released, and `c2` to recycle into.
+fn setup(tag: &str) -> (World, String, String) {
+    let w = World::new(tag);
+    let proj = w.proj();
+    write(&proj, ".gitignore", "target/\n.env\n");
+    write(&proj, ".ckptignore", "target/\n");
+    let exclude = proj.join(".git/info/exclude");
+    let kept: String = fs::read_to_string(&exclude)
+        .unwrap()
+        .lines()
+        .filter(|l| *l != "/.ckptignore")
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&exclude, kept).unwrap();
+    for i in 0..20 {
+        write(&proj, &format!("keep/k{i:02}.txt"), &format!("kept {i}\n"));
+    }
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "c1"]);
+    let c1 = rev(&w, "HEAD");
+    write(&proj, "src/main.rs", "fn main() { println!(\"c2\"); }\n");
+    fs::remove_file(proj.join("two.txt")).unwrap();
+    fs::remove_dir_all(proj.join("src/deep")).unwrap();
+    write(&proj, "src/deep", "now a file\n");
+    fs::set_permissions(proj.join("bin/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+    for i in 0..30 {
+        write(
+            &proj,
+            &format!("gen/g{i:02}.txt"),
+            &format!("generated {i}\n"),
+        );
+    }
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "c2"]);
+    let c2 = rev(&w, "HEAD");
+    assert_eq!(ck(&w, &["save", "-m", "project"]).code, 0);
+    let out = ck(&w, &["ws", "new", "agent-1", "--rev", &c1, "--no-sync"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let ws = w.ws("agent-1");
+    write(&ws, "target/debug/app", "built\n");
+    write(&ws, ".env", "SECRET=1\n");
+    write(&ws, "notes/HANDOFF.md", "handoff\n");
+    write(&ws, "keep/k03.txt", "edited, not committed\n");
+    assert_eq!(ck(&w, &["ws", "release", "agent-1"]).code, 0);
+    (w, c1, c2)
+}
+
+fn state_of(w: &World, name: &str) -> String {
+    w.records()
+        .iter()
+        .find(|r| text(r, &["name"]) == name)
+        .map(|r| text(r, &["state"]).to_string())
+        .unwrap_or_else(|| "absent".to_string())
+}
+
+fn old_id(w: &World) -> String {
+    w.records()
+        .iter()
+        .find(|r| text(r, &["name"]) == "agent-1")
+        .map(|r| text(r, &["workspace_id"]).to_string())
+        .unwrap()
+}
+
+fn kill(w: &World, seam: &str, c2: &str) {
+    let out = w.ckpt_crash(
+        seam,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            c2,
+        ],
+    );
+    assert_ne!(
+        out.code, 0,
+        "{seam}: did not crash: {}{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains(&format!("CRASH-POINT {seam}")),
+        "{seam}: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+fn rebuildable(path: &str) -> bool {
+    path == "target" || path.starts_with("target/")
+}
+
+fn assert_exact(w: &World, ws: &Path, commit: &str, seam: &str) {
+    let ours: Vec<(String, Entry)> = snapshot(ws)
+        .into_iter()
+        .filter(|(p, _)| !rebuildable(p))
+        .collect();
+    assert_eq!(ours, w.git_checkout_snapshot(commit), "{seam}: the tree");
+    assert_eq!(w.git(ws, &["status", "--porcelain"]), "", "{seam}: status");
+    assert_eq!(w.git(ws, &["rev-parse", "HEAD"]).trim(), commit, "{seam}");
+    let dir = w.base.join("reference-index");
+    w.git(
+        &w.proj(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            dir.to_str().unwrap(),
+            commit,
+        ],
+    );
+    let theirs = w.staged(&dir);
+    w.git(
+        &w.proj(),
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
+    assert_eq!(w.staged(ws), theirs, "{seam}: the index");
+}
+
+/// The previous agent's files come back whole from the rescue.
+fn assert_rescued(w: &World, seam: &str) {
+    let back = w.base.join("restored");
+    let id = old_id(w);
+    let out = ck(
+        w,
+        &[
+            "ws",
+            "restore",
+            &id,
+            "--to",
+            back.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
+    assert_eq!(
+        fs::read_to_string(back.join(".env")).unwrap(),
+        "SECRET=1\n",
+        "{seam}"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join("notes/HANDOFF.md")).unwrap(),
+        "handoff\n",
+        "{seam}"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join("keep/k03.txt")).unwrap(),
+        "edited, not committed\n",
+        "{seam}"
+    );
+    assert_eq!(
+        fs::read_to_string(back.join("two.txt")).unwrap(),
+        "second commit\n",
+        "{seam}"
+    );
+}

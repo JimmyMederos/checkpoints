@@ -525,6 +525,10 @@ impl<D: DirHandle> Aside<'_, D> {
             rel,
             ..
         } = self;
+        // The window a crash can leave a moved-aside file in (proven by
+        // `ws new --recycle`'s crash suite: its resume removes such a file
+        // only when it is the rescued copy of a file it was removing).
+        checkpoint_format::seam::crash_point("fs:aside-checked-before-unlink");
         let removed = match &held {
             Held::File(file) => dir.remove_opened_file(OsStr::new(&aside), file),
             _ => dir.remove_file(OsStr::new(&aside)),

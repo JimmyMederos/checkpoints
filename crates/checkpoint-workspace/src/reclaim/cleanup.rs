@@ -181,14 +181,31 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             );
         }
     }
-    let prune_hint = format!("run `git -C {} worktree prune`", cleanup.common_dir);
+    // Only this registration is ever named for removal: never `git worktree
+    // prune`, which drops every registration whose tree is not there right
+    // now (a worktree moved away, or on a disk not mounted) with its index
+    // and HEAD (review round 6, finding 4). The tree is gone, so `git
+    // worktree remove` of its path drops only the registration.
+    let tree = Path::new(&cleanup.gitdir_expect)
+        .parent()
+        .unwrap_or(Path::new(&cleanup.gitdir_expect));
+    let common = Path::new(&cleanup.common_dir);
+    let drop_hint = || {
+        format!(
+            "`{}` drops it and no other",
+            crate::restore::git::remove_command(common, tree, None)
+        )
+    };
     let said = match std::fs::read_to_string(admin.join("gitdir")) {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
             return finished(
                 cleanup,
                 "skipped",
-                format!("cannot read its gitdir file ({err}); {prune_hint}"),
+                format!(
+                    "cannot read its gitdir file ({err}), so neither ckpt nor git can tell which \
+                     tree it is; it is left alone, for you to look at"
+                ),
             );
         }
     };
@@ -197,16 +214,29 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             cleanup,
             "skipped",
             format!(
-                "its gitdir names {said}, not {}; {prune_hint}",
+                "its gitdir names {said}, not {}: it is another worktree's now, and is left alone",
                 cleanup.gitdir_expect
             ),
         );
     }
     if std::fs::symlink_metadata(admin.join("locked")).is_ok() && !is_quarantine_lock(admin) {
+        // Another lock is never removed here, and none is offered for
+        // removal: a lock usually means the tree is on removable media or a
+        // disk not mounted (review round 7, finding 4).
+        let reason = crate::restore::git::lock_reason_of(admin).unwrap_or_default();
+        let whose = if crate::restore::git::is_ckpt_lock(&reason) {
+            "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
+             finish or `--abandon` it first)"
+                .to_string()
+        } else {
+            "by someone else: a lock usually means its tree is on removable media or a disk \
+             not mounted, and git keeps it for that; whether to drop it is yours to decide"
+                .to_string()
+        };
         return finished(
             cleanup,
             "skipped",
-            format!("the worktree is locked; unlock it, then {prune_hint}"),
+            format!("the registration is locked (`{reason}`) {whose}; it is left alone"),
         );
     }
     let removal = (|| -> Result<(), checkpoint_format::CheckpointError> {
@@ -222,8 +252,9 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             cleanup,
             "skipped",
             format!(
-                "removing the registration failed ({}); {prune_hint}",
-                err.message
+                "removing the registration failed ({}); {}",
+                err.message,
+                drop_hint()
             ),
         ),
     }
@@ -288,13 +319,27 @@ mod tests {
         let (base, common, admin) = setup("mismatch");
         let skipped = run(&pending(&admin, &common, "/some/other/place/.git"));
         assert_eq!(skipped.state, "skipped");
-        assert!(skipped.detail.unwrap().contains("worktree prune"));
+        let said = skipped.detail.unwrap();
+        assert!(!said.contains("prune"), "{said}");
+        assert!(said.contains("left alone"), "{said}");
         assert!(admin.exists());
 
         let expect = base.join("ws/w1/.git").to_string_lossy().into_owned();
         std::fs::write(admin.join("locked"), "").unwrap();
         let locked = run(&pending(&admin, &common, &expect));
         assert_eq!(locked.state, "skipped");
+        let said = locked.detail.unwrap();
+        assert!(
+            !said.contains("worktree unlock") && !said.contains("prune") && said.contains("yours"),
+            "{said}"
+        );
+        std::fs::write(admin.join("locked"), "ckpt 0123\n").unwrap();
+        let ckpt_lock = run(&pending(&admin, &common, &expect));
+        let said = ckpt_lock.detail.unwrap();
+        assert!(
+            !said.contains("not by ckpt") && said.contains("ckpt ws list"),
+            "{said}"
+        );
         assert!(admin.exists());
 
         // An entry that is not directly under <common>/worktrees.

@@ -905,6 +905,31 @@ null}`, kept with `phase: done` (staging and git_temp cleared) on the ready
 record it ends with, and the backend `created`. A `creating` record is
 written with `schema: 2`, like `restoring`.
 
+`ws new --recycle` adds two states and two fields (HAZARDS.md H150-H154).
+The OLD workspace, whose tree is taken over in place, becomes `recycling`,
+then `recycled`, with the `recycle` object `{op, phase (intent | clearing |
+placing | attaching | done | abandoned), into_id, into_name, rev, commit,
+checkpoint (the new commit's import), branch | null, new_branch, common_dir,
+staging (the private container beside the tree, named before it is made),
+marker_nonce (the new workspace's), rescue_checkpoints [oldest first: one,
+unless a `--continue` saved files that changed after the proof as a later
+part], saved_files, saved_bytes (what the first part holds), ignore_digest,
+git {layout, branch, head, common_dir, remote} (the tree's git before the
+recycle), dir_identity, parent_identity | null, started_at, finished_at |
+null, removed, written, kept, note | null}`. A `recycled` record is history,
+like `reclaimed` (it claims no path and holds no name); it also gets a
+`reclaim` object in the shape `ws restore` reads (`phase: done`, the same
+`op`, `rescue_checkpoints`, `git`) and `rescue_head` (its own head, stamped
+as a rescue), so `ws restore <id> --to <dir>` brings the previous agent's
+files back; a restore of it that is let go of returns it to `recycled`.
+Both states are written with `schema: 2`. The NEW workspace is a `creating`
+record (`create.method: recycle`, backend `recycled`) until it is `ready`,
+and keeps `recycled_from {workspace_id, name, op}`. The two records of the
+intent are written in one store lock (the new one first); the old one's
+phase is the operation's state. A recycle holds the advisory lock
+`workspaces/.recycle-<old workspace_id>.lock` (and the new one's
+`.new-<id>.lock`) while it runs.
+
 ### 12.1 `ws new`'s imports
 
 A commit's tree imported by `ws new` is an ordinary checkpoint (one `files`

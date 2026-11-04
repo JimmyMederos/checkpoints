@@ -113,3 +113,16 @@ pub type PlatformDir = backend::std_impl::StdDir;
 pub type PlatformDir = backend::windows_impl::WinDir;
 #[cfg(not(any(target_os = "linux", windows)))]
 pub type PlatformDir = backend::unavailable_impl::UnavailableDir;
+
+/// Ask the kernel to start writing `file`'s dirty pages back now, without
+/// waiting (`posix_fadvise(DONTNEED)`, which on Linux begins writeback of
+/// the range); a later `sync_data` then waits for less. Best effort: an
+/// error, or a platform without it, changes nothing but speed.
+pub fn start_writeback(file: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}

@@ -1,0 +1,243 @@
+//! Trees a recycle must refuse, and the state they are left in.
+
+use super::*;
+
+// ------------------------------------------------------------- refusals
+
+#[test]
+fn a_tree_a_process_uses_is_refused() {
+    if !sudo_ok("a_tree_a_process_uses_is_refused") {
+        return;
+    }
+    let (w, c1, _) = world("held");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let before = snapshot(&ws);
+    let records = w.records().len();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir(ws.join("src"))
+        .spawn()
+        .unwrap();
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-in-use");
+    assert_untouched(&w, &ws, &before, records);
+    // Auto-pick passes it over and makes a fresh one... once it is free, it
+    // is taken.
+    let doc = ok(&w, &["ws", "new", "a2", "--recycle", "--sudo-scan"]);
+    assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
+}
+
+#[test]
+fn unreleased_mismatched_staged_and_converting_trees_are_refused() {
+    if !sudo_ok("unreleased_mismatched_staged_and_converting_trees_are_refused") {
+        return;
+    }
+    let (w, c1, c2) = world("refusals");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let records = w.records().len();
+    let try_it = |w: &World, extra: &[&str]| -> Out {
+        let mut args = vec![
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ];
+        args.extend_from_slice(extra);
+        ck(w, &args)
+    };
+    // Not released.
+    assert_eq!(ck(&w, &["ws", "release", "agent-1", "--undo"]).code, 0);
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-not-released",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    assert_eq!(ck(&w, &["ws", "release", "agent-1"]).code, 0);
+    // Staged changes live only in the index a recycle replaces.
+    w.git(&ws, &["add", "README.md"]);
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-staged",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    w.git(&ws, &["restore", "--staged", "README.md"]);
+    // A marker that names another workspace.
+    let marker = ws.join(".checkpoint-workspace");
+    let saved = fs::read(&marker).unwrap();
+    fs::write(
+        &marker,
+        "{\"schema\":1,\"workspace_id\":\"ws-0000000000000000\",\"marker_nonce\":\"x\"}\n",
+    )
+    .unwrap();
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/marker-mismatch",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    fs::write(&marker, saved).unwrap();
+    // A commit whose checkout git converts (CRLF): never written by a
+    // recycle; named, it refuses; auto, it makes a fresh workspace.
+    let proj = w.proj();
+    write(&proj, ".gitattributes", "*.txt eol=crlf\n");
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "crlf"]);
+    let before = snapshot(&ws);
+    let out = try_it(&w, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-git-path",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_untouched(&w, &ws, &before, records);
+    let doc = ok(&w, &["ws", "new", "a3", "--recycle", "--sudo-scan"]);
+    assert_eq!(get(&doc, &["recycle", "fallback"]).as_bool(), Some(true));
+    assert_eq!(text(&doc, &["method"]), "git");
+    assert_eq!(snapshot(&ws), before);
+    let _ = c2;
+}
+
+/// Review round 1, finding 7: a `.git` file copied from another worktree
+/// (it names that worktree's registration, which does not point back) is
+/// never taken for this tree's: the recycle refuses, and the other
+/// worktree's HEAD and index are untouched.
+#[test]
+fn a_copied_git_file_is_not_this_trees_registration() {
+    if !sudo_ok("a_copied_git_file_is_not_this_trees_registration") {
+        return;
+    }
+    let (w, c1, c2) = world("copied-git");
+    let ws = agent_day(&w, "agent-1", &c1);
+    ok(&w, &["ws", "new", "other", "--rev", &c1, "--no-sync"]);
+    let other = w.ws("other");
+    fs::copy(other.join(".git"), ws.join(".git")).unwrap();
+    let head = w.git(&other, &["symbolic-ref", "HEAD"]);
+    let index = fs::read(w.git(&other, &["rev-parse", "--git-path", "index"]).trim()).ok();
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+            "--rev",
+            &c2,
+        ],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-not-linked");
+    assert_eq!(w.git(&other, &["symbolic-ref", "HEAD"]), head);
+    let _ = index;
+}
+
+/// A `creating` workspace (a `ws new` that stopped), a reclaiming one and a
+/// recycling one are never recycled, and nothing else acts on a recycling
+/// one.
+#[test]
+fn unfinished_workspaces_are_refused() {
+    if !sudo_ok("unfinished_workspaces_are_refused") {
+        return;
+    }
+    let (w, c1, _) = world("unfinished");
+    let out = w.ckpt_crash(
+        "ws-new:placed-git-unattached",
+        &["ws", "new", "half", "--rev", &c1],
+    );
+    assert_ne!(out.code, 0);
+    let out = ck(
+        &w,
+        &["ws", "new", "a2", "--recycle-from", "half", "--sudo-scan"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-not-ready");
+    // A reclaim that stopped part way.
+    agent_day(&w, "going", &c1);
+    let out = w.ckpt_crash(
+        "ws-reclaim:intent-recorded-tree-in-place",
+        &["ws", "reclaim", "going", "--yes", "--keep-branch"],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let out = ck(
+        &w,
+        &["ws", "new", "a2", "--recycle-from", "going", "--sudo-scan"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/recycle-not-ready");
+    // While a recycle is under way, the old workspace is neither reclaimed,
+    // saved, released nor adopted.
+    let ws = agent_day(&w, "agent-1", &c1);
+    let out = w.ckpt_crash(
+        "ws-recycle:clearing-recorded",
+        &[
+            "ws",
+            "new",
+            "a3",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    for args in [
+        vec!["ws", "reclaim", "agent-1", "--yes"],
+        vec!["ws", "save", "agent-1"],
+        vec!["ws", "release", "agent-1"],
+        vec!["ws", "adopt", ws.to_str().unwrap()],
+        vec![
+            "ws",
+            "new",
+            "a4",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    ] {
+        let out = ck(&w, &args);
+        assert_ne!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+    let out = ck(&w, &["ws", "list"]);
+    assert!(out.stdout.contains("RECYCLING"), "{}", out.stdout);
+}

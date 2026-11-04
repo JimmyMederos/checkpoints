@@ -72,6 +72,11 @@ use checkpoint_format::{
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, GetrandomSource};
 
+mod ops;
+mod records;
+
+use records::*;
+
 /// Registry directory inside the store.
 pub const REGISTRY_DIR: &str = "workspaces";
 /// The in-tree marker file.
@@ -117,6 +122,51 @@ pub const STATE_RESTORING: &str = "restoring";
 pub const STATE_CREATING: &str = "creating";
 /// The backend recorded for a tree `ws new` made.
 pub const BACKEND_CREATED: &str = "created";
+/// The backend recorded for a workspace `ws new --recycle` made out of a
+/// released tree, in place.
+pub const BACKEND_RECYCLED: &str = "recycled";
+/// `ws new --recycle` is turning this released workspace's tree into another
+/// workspace, in place: its `recycle` object says how far it got. Written
+/// with [`RESTORING_SCHEMA`], so a binary that predates recycling lists it
+/// as damaged and never acts on it. Nothing but `ws new <new> --continue` /
+/// `--abandon` acts on it (see [`crate::recycle`]).
+pub const STATE_RECYCLING: &str = "recycling";
+/// History, like [`STATE_RECLAIMED`]: the tree now belongs to the workspace
+/// `recycle.into_id` names; this record keeps the verified rescue of what the
+/// tree held (`reclaim.rescue_checkpoints`), so `ws restore <ws> --to <dir>`
+/// brings it back elsewhere. Schema 2.
+pub const STATE_RECYCLED: &str = "recycled";
+/// `recycle.phase`: the rescue is proven and recorded; the tree is untouched.
+pub const RECYCLE_INTENT: &str = "intent";
+/// Recorded before the first removal: files the rescue holds are being
+/// removed from the tree.
+pub const RECYCLE_CLEARING: &str = "clearing";
+/// Recorded once every removal is durable: the staged files are being moved
+/// into the tree.
+pub const RECYCLE_PLACING: &str = "placing";
+/// Every file is in place and durable: git (branch, HEAD, index), the marker
+/// and the records are left.
+pub const RECYCLE_ATTACHING: &str = "attaching";
+/// Finished: this record is `recycled`.
+pub const RECYCLE_DONE: &str = "done";
+/// Let go of before the tree changed (the record went back to `ready`), or,
+/// after it changed, with the tree left standing unregistered.
+pub const RECYCLE_ABANDONED: &str = "abandoned";
+
+/// The admin directory of a READY workspace's worktree registration that
+/// still carries the `ckpt <nonce>` lock of the run that made it (stopped
+/// between its ready record and its unlock). Reads only: the verbs that
+/// write (`ws run`, `ws release`, `ws reclaim`, `ws new --recycle`) remove it
+/// before they act; `ws list` and dry runs only say so (review round 9).
+pub fn leftover_lock(record: &Record) -> Option<PathBuf> {
+    crate::restore::git::own_ready_lock(record)
+}
+
+/// A record that is history: its tree was reclaimed, or handed to another
+/// workspace by a recycle. It claims no path and holds no name.
+pub fn is_history(state: &str) -> bool {
+    state == STATE_RECLAIMED || state == STATE_RECYCLED
+}
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
 /// `create.phase` once the record is ready.
@@ -182,6 +232,76 @@ pub struct Record {
     /// Present from the moment `ws new` starts; kept (`phase: done`) on the
     /// ready record it ends with.
     pub create: Option<CreateInfo>,
+    /// Present from the moment a recycle of this workspace's tree starts
+    /// (`recycling`), kept on the `recycled` record (`phase: done`).
+    pub recycle: Option<RecycleInfo>,
+    /// On a workspace `ws new --recycle` made: the released workspace whose
+    /// tree it took over.
+    pub recycled_from: Option<RecycledFrom>,
+}
+
+/// Which workspace a recycled one took its tree from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycledFrom {
+    pub workspace_id: String,
+    pub name: String,
+    /// The recycle operation (the same `op` on both records).
+    pub op: String,
+}
+
+/// What a recycle is doing (or did) to this workspace's tree, durable in
+/// the OLD workspace's record (see [`crate::recycle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleInfo {
+    pub op: String,
+    /// [`RECYCLE_INTENT`] ... [`RECYCLE_DONE`], or [`RECYCLE_ABANDONED`].
+    pub phase: String,
+    /// The workspace the tree becomes.
+    pub into_id: String,
+    pub into_name: String,
+    /// The revision as given, the commit, and the checkpoint holding its tree.
+    pub rev: String,
+    pub commit: String,
+    pub checkpoint: String,
+    pub branch: Option<String>,
+    pub new_branch: bool,
+    pub common_dir: String,
+    /// The private container beside the tree the new files are staged in
+    /// (named BEFORE it is made).
+    pub staging: String,
+    /// The nonce the tree's marker carries once it is the new workspace's.
+    pub marker_nonce: String,
+    /// The verified rescue, oldest first: one checkpoint, unless files
+    /// changed after the proof and a `--continue` saved them (then the later
+    /// ones hold what was left in the tree when each was taken).
+    pub rescue_checkpoints: Vec<String>,
+    /// Files and bytes the first rescue checkpoint holds.
+    pub saved_files: u64,
+    pub saved_bytes: u64,
+    /// sha256 of the ignore patterns the rescue was made under.
+    pub ignore_digest: String,
+    /// The tree's git layout, branch and commit before the recycle.
+    pub git: Option<GitRecord>,
+    /// `device:inode[:birth ns]` of the tree's root and of its parent.
+    pub dir_identity: String,
+    pub parent_identity: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// What the recycle did to the tree: entries removed, written, kept.
+    pub removed: u64,
+    pub written: u64,
+    pub kept: u64,
+    pub note: Option<String>,
+    /// The umask the checkout's modes were judged under (a resumed run in
+    /// another shell uses the same).
+    pub umask: Option<u32>,
+    /// How far switching git got, each written BEFORE its step:
+    /// `branch-made` (the new branch is this operation's to make or to find
+    /// at the commit), `head-moved` (HEAD may now be the new commit's).
+    pub git_step: Option<String>,
+    /// The recycle was asked not to sync the tree's bytes (`--no-sync`): a
+    /// resume may then find a file it placed torn by a power loss.
+    pub no_sync: bool,
 }
 
 /// What `ws new` is doing (or did), durable in the record.
@@ -351,53 +471,6 @@ pub struct ReclaimInfo {
     pub inside_workspace: Option<String>,
 }
 
-impl ReclaimInfo {
-    /// The checkpoints a restore must combine, oldest first.
-    pub fn rescue_parts(&self) -> Vec<String> {
-        if self.rescue_checkpoints.is_empty() {
-            self.rescue_checkpoint.iter().cloned().collect()
-        } else {
-            self.rescue_checkpoints.clone()
-        }
-    }
-
-    /// THE ONE WRITER of `rescue_checkpoint` once a reclaim is under way
-    /// (review N1): record `tip` as the checkpoint the delete is verified
-    /// against, keeping `rescue_checkpoints` ending with it. `whole`: nothing
-    /// has been deleted yet, so `tip` alone is the rescue, and `totals` (its
-    /// manifest's files and bytes, when known) become the saved counts.
-    /// Otherwise `tip` is added after the earlier parts, which hold what was
-    /// deleted before it was saved.
-    pub fn record_rescue_tip(&mut self, tip: &str, whole: bool, totals: Option<(u64, u64)>) {
-        let previous = self.rescue_checkpoint.replace(tip.to_string());
-        if whole {
-            self.rescue_checkpoints = vec![tip.to_string()];
-            if let Some((files, bytes)) = totals {
-                self.saved_files = files;
-                self.saved_bytes = bytes;
-            }
-            return;
-        }
-        if self.rescue_checkpoints.is_empty() {
-            self.rescue_checkpoints.extend(previous);
-        }
-        if self.rescue_checkpoints.last().map(String::as_str) != Some(tip) {
-            self.rescue_checkpoints.retain(|c| c != tip);
-            self.rescue_checkpoints.push(tip.to_string());
-        }
-    }
-
-    /// Add `note` to what the record says, keeping what it said before
-    /// (an earlier note can be the only account of a split rescue).
-    pub fn add_note(&mut self, note: &str) {
-        self.note = Some(match self.note.take() {
-            Some(old) if old.contains(note) => old,
-            Some(old) => format!("{old}; then: {note}"),
-            None => note.to_string(),
-        });
-    }
-}
-
 /// Reclaim began; the tree may still stand at the record's path.
 pub const PHASE_INTENT: &str = "intent";
 /// The tree is in the trash area, verified rescued, and being removed.
@@ -420,446 +493,6 @@ pub struct VcsCleanup {
     /// `pending`, `done` or `skipped`.
     pub state: String,
     pub detail: Option<String>,
-}
-
-fn opt(value: &Option<String>) -> JsonValue {
-    value.as_deref().map_or(JsonValue::Null, JsonValue::from)
-}
-
-fn strings_json(items: &[String]) -> JsonValue {
-    JsonValue::Array(items.iter().map(|p| JsonValue::from(p.as_str())).collect())
-}
-
-fn strings_from(value: Option<&JsonValue>, what: &str) -> Result<Vec<String>, String> {
-    match value {
-        None | Some(JsonValue::Null) => Ok(Vec::new()),
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect::<Option<Vec<String>>>()
-            .ok_or(format!("{what}: a list holds a non-string")),
-        Some(_) => Err(format!("{what}: not a list")),
-    }
-}
-
-impl Record {
-    pub fn to_json(&self) -> JsonValue {
-        let mut o = JsonObject::new();
-        o.set(
-            "schema",
-            JsonValue::Int(
-                if self.state == STATE_RESTORING || self.state == STATE_CREATING {
-                    RESTORING_SCHEMA
-                } else {
-                    REGISTRY_SCHEMA
-                },
-            ),
-        );
-        o.set("workspace_id", JsonValue::from(self.workspace_id.as_str()));
-        o.set("name", JsonValue::from(self.name.as_str()));
-        o.set("path", JsonValue::from(self.path.as_str()));
-        o.set("project_id", opt(&self.project_id));
-        o.set(
-            "base",
-            JsonValue::Object(JsonObject::from([
-                ("checkpoint", opt(&self.base_checkpoint)),
-                ("vcs_rev", opt(&self.base_vcs_rev)),
-            ])),
-        );
-        o.set("policy_hash", opt(&self.policy_hash));
-        o.set("backend", JsonValue::from(self.backend.as_str()));
-        o.set("state", JsonValue::from(self.state.as_str()));
-        o.set("created_at", JsonValue::from(self.created_at.as_str()));
-        o.set("last_seen_at", JsonValue::from(self.last_seen_at.as_str()));
-        if self.rescue_head.is_some() {
-            o.set("rescue_head", opt(&self.rescue_head));
-        }
-        if self.released_at.is_some() {
-            o.set("released_at", opt(&self.released_at));
-        }
-        if let Some(session) = &self.session {
-            o.set(
-                "session",
-                JsonValue::Object(JsonObject::from([
-                    ("unit", JsonValue::from(session.unit.as_str())),
-                    ("started_at", JsonValue::from(session.started_at.as_str())),
-                    ("runner", opt(&session.runner)),
-                    ("keep", JsonValue::Bool(session.keep)),
-                ])),
-            );
-        }
-        o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
-        if let Some(reclaim) = &self.reclaim {
-            o.set("reclaim", reclaim.to_json());
-        }
-        if let Some(restore) = &self.restore {
-            o.set("restore", restore.to_json());
-        }
-        if let Some(create) = &self.create {
-            o.set("create", create.to_json());
-        }
-        JsonValue::Object(o)
-    }
-
-    /// Strict decode: wrong shape is an error string, not a guess.
-    pub fn from_json(value: &JsonValue) -> Result<Record, String> {
-        let o = value.as_object().ok_or("not a JSON object")?;
-        let schema = o.get("schema").and_then(JsonValue::as_int);
-        if schema != Some(REGISTRY_SCHEMA) && schema != Some(RESTORING_SCHEMA) {
-            return Err(format!("unsupported schema {schema:?}"));
-        }
-        let req = |key: &str| -> Result<String, String> {
-            o.get(key)
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-                .ok_or(format!("missing string field `{key}`"))
-        };
-        let maybe = |key: &str| -> Option<String> {
-            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
-        };
-        let base = o.get("base").and_then(JsonValue::as_object);
-        let base_field = |key: &str| {
-            base.and_then(|b| b.get(key))
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-        };
-        Ok(Record {
-            workspace_id: req("workspace_id")?,
-            name: req("name")?,
-            path: req("path")?,
-            project_id: maybe("project_id"),
-            base_checkpoint: base_field("checkpoint"),
-            base_vcs_rev: base_field("vcs_rev"),
-            policy_hash: maybe("policy_hash"),
-            backend: req("backend")?,
-            state: req("state")?,
-            created_at: req("created_at")?,
-            last_seen_at: req("last_seen_at")?,
-            rescue_head: maybe("rescue_head"),
-            released_at: maybe("released_at"),
-            session: match o.get("session") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => {
-                    let s = value.as_object().ok_or("session is not a JSON object")?;
-                    let field = |key: &str| {
-                        s.get(key)
-                            .and_then(JsonValue::as_str)
-                            .map(str::to_owned)
-                            .ok_or(format!("session: missing string field `{key}`"))
-                    };
-                    Some(Session {
-                        unit: field("unit")?,
-                        started_at: field("started_at")?,
-                        runner: s
-                            .get("runner")
-                            .and_then(JsonValue::as_str)
-                            .map(str::to_owned),
-                        keep: s.get("keep") == Some(&JsonValue::Bool(true)),
-                    })
-                }
-            },
-            marker_nonce: req("marker_nonce")?,
-            reclaim: match o.get("reclaim") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => Some(ReclaimInfo::from_json(value)?),
-            },
-            restore: match o.get("restore") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => Some(RestoreInfo::from_json(value)?),
-            },
-            create: match o.get("create") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => Some(CreateInfo::from_json(value)?),
-            },
-        })
-    }
-}
-
-impl CreateInfo {
-    pub fn to_json(&self) -> JsonValue {
-        let mut o = JsonObject::new();
-        o.set("op", JsonValue::from(self.op.as_str()));
-        o.set("phase", JsonValue::from(self.phase.as_str()));
-        o.set("method", JsonValue::from(self.method.as_str()));
-        o.set("rev", JsonValue::from(self.rev.as_str()));
-        o.set("commit", JsonValue::from(self.commit.as_str()));
-        o.set("branch", opt(&self.branch));
-        o.set("new_branch", JsonValue::Bool(self.new_branch));
-        o.set("common_dir", JsonValue::from(self.common_dir.as_str()));
-        o.set("checkpoint", opt(&self.checkpoint));
-        o.set("staging", opt(&self.staging));
-        o.set("git_temp", opt(&self.git_temp));
-        o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
-        o.set("started_at", JsonValue::from(self.started_at.as_str()));
-        o.set("finished_at", opt(&self.finished_at));
-        JsonValue::Object(o)
-    }
-
-    pub fn from_json(value: &JsonValue) -> Result<CreateInfo, String> {
-        let o = value.as_object().ok_or("create is not a JSON object")?;
-        let req = |key: &str| -> Result<String, String> {
-            o.get(key)
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-                .ok_or(format!("create: missing string field `{key}`"))
-        };
-        let maybe = |key: &str| -> Option<String> {
-            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
-        };
-        Ok(CreateInfo {
-            op: req("op")?,
-            phase: req("phase")?,
-            method: req("method")?,
-            rev: req("rev")?,
-            commit: req("commit")?,
-            branch: maybe("branch"),
-            new_branch: o.get("new_branch") == Some(&JsonValue::Bool(true)),
-            common_dir: req("common_dir")?,
-            checkpoint: maybe("checkpoint"),
-            staging: maybe("staging"),
-            git_temp: maybe("git_temp"),
-            marker_nonce: req("marker_nonce")?,
-            started_at: req("started_at")?,
-            finished_at: maybe("finished_at"),
-        })
-    }
-}
-
-impl RestoreInfo {
-    pub fn to_json(&self) -> JsonValue {
-        let mut o = JsonObject::new();
-        o.set("op", JsonValue::from(self.op.as_str()));
-        o.set("phase", JsonValue::from(self.phase.as_str()));
-        o.set("target", JsonValue::from(self.target.as_str()));
-        o.set("name", JsonValue::from(self.name.as_str()));
-        o.set("checkpoint", JsonValue::from(self.checkpoint.as_str()));
-        o.set("checkpoints", strings_json(&self.checkpoints));
-        if let Some(reclaim) = &self.from_reclaim {
-            o.set("from_reclaim", reclaim.to_json());
-        }
-        o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
-        o.set("staging", strings_json(&self.staging));
-        o.set("tree_identity", opt(&self.tree_identity));
-        o.set("git_temp", opt(&self.git_temp));
-        o.set("reclaim_op", opt(&self.reclaim_op));
-        o.set("started_at", JsonValue::from(self.started_at.as_str()));
-        o.set("restored_at", opt(&self.restored_at));
-        o.set("git", opt(&self.git));
-        o.set("note", opt(&self.note));
-        JsonValue::Object(o)
-    }
-
-    pub fn from_json(value: &JsonValue) -> Result<RestoreInfo, String> {
-        let o = value.as_object().ok_or("restore is not a JSON object")?;
-        let req = |key: &str| -> Result<String, String> {
-            o.get(key)
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-                .ok_or(format!("restore: missing string field `{key}`"))
-        };
-        let maybe = |key: &str| -> Option<String> {
-            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
-        };
-        let staging = strings_from(o.get("staging"), "restore: staging")?;
-        Ok(RestoreInfo {
-            op: req("op")?,
-            phase: req("phase")?,
-            target: req("target")?,
-            name: req("name")?,
-            checkpoint: req("checkpoint")?,
-            checkpoints: strings_from(o.get("checkpoints"), "restore: checkpoints")?,
-            from_reclaim: match o.get("from_reclaim") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => Some(ReclaimInfo::from_json(value)?),
-            },
-            marker_nonce: req("marker_nonce")?,
-            staging,
-            tree_identity: maybe("tree_identity"),
-            git_temp: maybe("git_temp"),
-            reclaim_op: maybe("reclaim_op"),
-            started_at: req("started_at")?,
-            restored_at: maybe("restored_at"),
-            git: maybe("git"),
-            note: maybe("note"),
-        })
-    }
-
-    /// Is this restore still under way (not finished, not abandoned)?
-    pub fn in_progress(&self) -> bool {
-        self.phase != RESTORE_DONE && self.phase != RESTORE_ABANDONED
-    }
-}
-
-impl GitRecord {
-    pub fn to_json(&self) -> JsonValue {
-        JsonValue::Object(JsonObject::from([
-            ("layout", JsonValue::from(self.layout.as_str())),
-            ("branch", opt(&self.branch)),
-            ("head", opt(&self.head)),
-            ("common_dir", opt(&self.common_dir)),
-            ("remote", opt(&self.remote)),
-        ]))
-    }
-
-    pub fn from_json(value: &JsonValue) -> Result<GitRecord, String> {
-        let o = value.as_object().ok_or("git is not a JSON object")?;
-        let maybe = |key: &str| -> Option<String> {
-            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
-        };
-        Ok(GitRecord {
-            layout: maybe("layout").ok_or("git: missing string field `layout`")?,
-            branch: maybe("branch"),
-            head: maybe("head"),
-            common_dir: maybe("common_dir"),
-            remote: maybe("remote"),
-        })
-    }
-}
-
-fn count(value: u64) -> JsonValue {
-    JsonValue::Int(i64::try_from(value).unwrap_or(i64::MAX))
-}
-
-impl ReclaimInfo {
-    pub fn to_json(&self) -> JsonValue {
-        let mut o = JsonObject::new();
-        o.set("op", JsonValue::from(self.op.as_str()));
-        o.set("phase", JsonValue::from(self.phase.as_str()));
-        o.set("trash_path", JsonValue::from(self.trash_path.as_str()));
-        o.set("dir_identity", opt(&self.dir_identity));
-        o.set("ignore_digest", opt(&self.ignore_digest));
-        o.set("delete_started", JsonValue::Bool(self.delete_started));
-        o.set("history_snapshot", opt(&self.history_snapshot));
-        o.set("gate_passed", JsonValue::Bool(self.gate_passed));
-        o.set("rescue_checkpoint", opt(&self.rescue_checkpoint));
-        o.set("started_at", JsonValue::from(self.started_at.as_str()));
-        o.set("reclaimed_at", opt(&self.reclaimed_at));
-        o.set("keep_branch", JsonValue::Bool(self.keep_branch));
-        o.set("saved_files", count(self.saved_files));
-        o.set("saved_bytes", count(self.saved_bytes));
-        o.set("ignored_files", count(self.ignored_files));
-        o.set("ignored_bytes", count(self.ignored_bytes));
-        o.set(
-            "bytes_freed",
-            self.bytes_freed.map_or(JsonValue::Null, count),
-        );
-        o.set(
-            "vcs_cleanup",
-            self.vcs_cleanup
-                .as_ref()
-                .map_or(JsonValue::Null, VcsCleanup::to_json),
-        );
-        o.set("note", opt(&self.note));
-        if self.due_at.is_some() {
-            o.set("due_at", opt(&self.due_at));
-        }
-        if let Some(git) = &self.git {
-            o.set("git", git.to_json());
-        }
-        if !self.rescue_checkpoints.is_empty() {
-            o.set("rescue_checkpoints", strings_json(&self.rescue_checkpoints));
-        }
-        if self.parent_identity.is_some() {
-            o.set("parent_identity", opt(&self.parent_identity));
-        }
-        if self.inside_workspace.is_some() {
-            o.set("inside_workspace", opt(&self.inside_workspace));
-        }
-        JsonValue::Object(o)
-    }
-
-    pub fn from_json(value: &JsonValue) -> Result<ReclaimInfo, String> {
-        let o = value.as_object().ok_or("reclaim is not a JSON object")?;
-        let req = |key: &str| -> Result<String, String> {
-            o.get(key)
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-                .ok_or(format!("reclaim: missing string field `{key}`"))
-        };
-        let maybe = |key: &str| -> Option<String> {
-            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
-        };
-        let number = |key: &str| -> Result<u64, String> {
-            o.get(key)
-                .and_then(JsonValue::as_int)
-                .and_then(|n| u64::try_from(n).ok())
-                .ok_or(format!("reclaim: missing count field `{key}`"))
-        };
-        Ok(ReclaimInfo {
-            op: req("op")?,
-            phase: req("phase")?,
-            trash_path: req("trash_path")?,
-            dir_identity: maybe("dir_identity"),
-            ignore_digest: maybe("ignore_digest"),
-            delete_started: o.get("delete_started") == Some(&JsonValue::Bool(true)),
-            history_snapshot: maybe("history_snapshot"),
-            gate_passed: o.get("gate_passed") == Some(&JsonValue::Bool(true)),
-            rescue_checkpoint: maybe("rescue_checkpoint"),
-            started_at: req("started_at")?,
-            reclaimed_at: maybe("reclaimed_at"),
-            keep_branch: o.get("keep_branch") == Some(&JsonValue::Bool(true)),
-            saved_files: number("saved_files")?,
-            saved_bytes: number("saved_bytes")?,
-            ignored_files: number("ignored_files")?,
-            ignored_bytes: number("ignored_bytes")?,
-            bytes_freed: o
-                .get("bytes_freed")
-                .and_then(JsonValue::as_int)
-                .and_then(|n| u64::try_from(n).ok()),
-            vcs_cleanup: match o.get("vcs_cleanup") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => Some(VcsCleanup::from_json(value)?),
-            },
-            note: maybe("note"),
-            due_at: maybe("due_at"),
-            git: match o.get("git") {
-                None | Some(JsonValue::Null) => None,
-                Some(value) => Some(GitRecord::from_json(value)?),
-            },
-            rescue_checkpoints: strings_from(o.get("rescue_checkpoints"), "reclaim")?,
-            parent_identity: maybe("parent_identity"),
-            inside_workspace: maybe("inside_workspace"),
-        })
-    }
-}
-
-impl VcsCleanup {
-    pub fn to_json(&self) -> JsonValue {
-        JsonValue::Object(JsonObject::from([
-            ("kind", JsonValue::from(self.kind.as_str())),
-            ("admin_dir", JsonValue::from(self.admin_dir.as_str())),
-            ("common_dir", JsonValue::from(self.common_dir.as_str())),
-            (
-                "gitdir_expect",
-                JsonValue::from(self.gitdir_expect.as_str()),
-            ),
-            ("state", JsonValue::from(self.state.as_str())),
-            ("detail", opt(&self.detail)),
-        ]))
-    }
-
-    pub fn from_json(value: &JsonValue) -> Result<VcsCleanup, String> {
-        let o = value
-            .as_object()
-            .ok_or("vcs_cleanup is not a JSON object")?;
-        let req = |key: &str| -> Result<String, String> {
-            o.get(key)
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-                .ok_or(format!("vcs_cleanup: missing string field `{key}`"))
-        };
-        Ok(VcsCleanup {
-            kind: req("kind")?,
-            admin_dir: req("admin_dir")?,
-            common_dir: req("common_dir")?,
-            gitdir_expect: req("gitdir_expect")?,
-            state: req("state")?,
-            detail: o
-                .get("detail")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned),
-        })
-    }
 }
 
 /// A registry file that could not be read as a record.
@@ -1069,848 +702,6 @@ fn derived_name(tree: &Path) -> String {
         "workspace".to_string()
     } else {
         cleaned
-    }
-}
-
-impl Registry {
-    pub fn open(store: impl Into<PathBuf>) -> Registry {
-        Registry {
-            store: store.into(),
-        }
-    }
-
-    pub fn store(&self) -> &Path {
-        &self.store
-    }
-
-    fn rel(id: &str) -> String {
-        format!("{REGISTRY_DIR}/{id}.json")
-    }
-
-    /// Every record, without taking the lock. A store with no registry is an
-    /// empty listing; a file that cannot be read is listed as damaged.
-    pub fn list(&self) -> Result<Listing, CheckpointError> {
-        let mut listing = Listing::default();
-        if std::fs::symlink_metadata(&self.store).is_err() {
-            return Ok(listing);
-        }
-        let authority = PlatformRootedDir::open(&self.store)?;
-        let Some(entries) = authority.read_dir(REGISTRY_DIR)? else {
-            return Ok(listing);
-        };
-        let mut names: Vec<String> = entries
-            .iter()
-            .filter_map(|e| e.name.to_str().map(str::to_owned))
-            .collect();
-        names.sort();
-        for name in names {
-            let Some(stem) = is_record_file(&name) else {
-                continue;
-            };
-            let rel = format!("{REGISTRY_DIR}/{name}");
-            let outcome = match authority.read_file_bounded(&rel, RECORD_BUDGET) {
-                Ok(Some(bytes)) => parse_json_bytes(&bytes)
-                    .map_err(|e| e.message)
-                    .and_then(|v| Record::from_json(&v))
-                    .and_then(|r| {
-                        if r.workspace_id == stem {
-                            Ok(r)
-                        } else {
-                            Err(format!(
-                                "file is named {stem} but the record says {}",
-                                r.workspace_id
-                            ))
-                        }
-                    }),
-                // Vanished between listing and reading (a concurrent reclaim).
-                Ok(None) => continue,
-                Err(err) => Err(err.message),
-            };
-            match outcome {
-                Ok(record) => listing.records.push(record),
-                Err(reason) => listing.damaged.push(Damaged { file: rel, reason }),
-            }
-        }
-        listing.records.sort_by(|a, b| {
-            (&a.created_at, &a.workspace_id).cmp(&(&b.created_at, &b.workspace_id))
-        });
-        Ok(listing)
-    }
-
-    pub(crate) fn write_record(
-        &self,
-        authority: &PlatformRootedDir,
-        record: &Record,
-    ) -> Result<(), CheckpointError> {
-        let mut bytes = canonical_bytes(&record.to_json())?;
-        bytes.push(b'\n');
-        authority.durable_write(
-            &Self::rel(&record.workspace_id),
-            &bytes,
-            PublishOptions::DURABLE,
-        )?;
-        Ok(())
-    }
-
-    /// Run `f` under the store lock, waiting for other holders as long as
-    /// the caller's lock-wait policy allows (`--lock-timeout`; a library
-    /// caller that set none gets the default).
-    pub(crate) fn locked<T>(
-        &self,
-        command: &str,
-        f: impl FnOnce() -> Result<T, CheckpointError>,
-    ) -> Result<T, CheckpointError> {
-        let wait = checkpoint_store::lock_wait().unwrap_or(checkpoint_store::DEFAULT_LOCK_WAIT);
-        with_lock_waiting(&self.store, command, Some(wait), |_| f())
-    }
-
-    /// Find one workspace by id, by name, or by the path of its tree. A live
-    /// record wins over a reclaimed one of the same name. Refuses
-    /// `ws/no-such-workspace` or, when a name is ambiguous among reclaimed
-    /// records, `ws/ambiguous` (use the id).
-    pub fn resolve(&self, selector: &str) -> Result<Record, CheckpointError> {
-        let listing = self.list()?;
-        if let Some(record) = listing.records.iter().find(|r| r.workspace_id == selector) {
-            return Ok(record.clone());
-        }
-        let by_name: Vec<&Record> = listing
-            .records
-            .iter()
-            .filter(|r| r.name == selector)
-            .collect();
-        let live: Vec<&Record> = by_name
-            .iter()
-            .copied()
-            .filter(|r| r.state != STATE_RECLAIMED)
-            .collect();
-        match (live.len(), by_name.len()) {
-            (1, _) => return Ok(live[0].clone()),
-            (0, 1) => return Ok(by_name[0].clone()),
-            (0, 0) => {}
-            _ => {
-                return Err(refusal(
-                    "ws/ambiguous",
-                    format!("more than one workspace is named `{selector}`; use its id"),
-                    detail([(
-                        "ids",
-                        JsonValue::Array(
-                            by_name
-                                .iter()
-                                .map(|r| JsonValue::from(r.workspace_id.as_str()))
-                                .collect(),
-                        ),
-                    )]),
-                ));
-            }
-        }
-        let path = match std::fs::canonicalize(selector) {
-            Ok(canonical) => strip_verbatim(canonical),
-            Err(_) => checkpoint_fs::lexical_resolve(Path::new(selector)),
-        };
-        if let Some(text) = path.to_str() {
-            let mut matches: Vec<&Record> =
-                listing.records.iter().filter(|r| r.path == text).collect();
-            matches.sort_by_key(|r| r.state == STATE_RECLAIMED);
-            if let Some(record) = matches.first() {
-                return Ok((*record).clone());
-            }
-        }
-        Err(refusal(
-            "ws/no-such-workspace",
-            format!("no workspace is registered as `{selector}` (by id, name or path)"),
-            detail([
-                ("selector", JsonValue::from(selector)),
-                (
-                    "damaged_registry_files",
-                    count(listing.damaged.len() as u64),
-                ),
-            ]),
-        ))
-    }
-
-    /// Read-modify-write one record under the store lock. `f` sees the
-    /// record as it is NOW (not as the caller last read it) and may refuse;
-    /// nothing is written then. Refuses `ws/no-such-workspace` when the
-    /// record is gone.
-    pub fn update<T>(
-        &self,
-        command: &str,
-        workspace_id: &str,
-        mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
-    ) -> Result<(Record, T), CheckpointError> {
-        self.locked(command, || {
-            let listing = self.list()?;
-            let mut record = listing
-                .records
-                .into_iter()
-                .find(|r| r.workspace_id == workspace_id)
-                .ok_or_else(|| {
-                    refusal(
-                        "ws/no-such-workspace",
-                        format!("workspace {workspace_id} is no longer registered"),
-                        detail([("workspace_id", JsonValue::from(workspace_id))]),
-                    )
-                })?;
-            let value = f(&mut record)?;
-            let authority = PlatformRootedDir::open(&self.store)?;
-            self.write_record(&authority, &record)?;
-            Ok((record, value))
-        })
-    }
-
-    /// `ws new`'s intent: write the `creating` record, under the store lock,
-    /// unless its name is taken by a live workspace or its path is claimed by
-    /// another record (`ws/name-taken`, `ws/new-path-claimed`).
-    pub fn begin_create(&self, record: &Record) -> Result<(), CheckpointError> {
-        self.locked("ws-new", || self.begin_create_locked(record))
-    }
-
-    /// [`Self::begin_create`] for a caller that already holds the store lock.
-    pub fn begin_create_locked(&self, record: &Record) -> Result<(), CheckpointError> {
-        {
-            let listing = self.list()?;
-            if let Some(other) = listing.records.iter().find(|r| {
-                r.workspace_id != record.workspace_id
-                    && r.name == record.name
-                    && r.state != STATE_RECLAIMED
-            }) {
-                return Err(refusal(
-                    "ws/name-taken",
-                    format!(
-                        "a workspace named `{}` is already registered ({}, {})",
-                        record.name, other.workspace_id, other.state
-                    ),
-                    detail([("name", JsonValue::from(record.name.as_str()))]),
-                ));
-            }
-            if let Some(other) = listing.records.iter().find(|r| {
-                r.workspace_id != record.workspace_id
-                    && r.state != STATE_RECLAIMED
-                    && (r.path == record.path
-                        || r.restore
-                            .as_ref()
-                            .is_some_and(|op| op.in_progress() && op.target == record.path))
-            }) {
-                return Err(refusal(
-                    "ws/new-path-claimed",
-                    format!(
-                        "{} is already the path of workspace `{}` ({})",
-                        record.path, other.name, other.state
-                    ),
-                    detail([("workspace_id", JsonValue::from(other.workspace_id.as_str()))]),
-                ));
-            }
-            let authority = PlatformRootedDir::open(&self.store)?;
-            self.write_record(&authority, record)
-        }
-    }
-
-    /// Remove the record of a `ws new` that never placed a tree (it never
-    /// was a workspace). Only a `creating` record of operation `op`.
-    pub fn discard_create(&self, workspace_id: &str, op: &str) -> Result<(), CheckpointError> {
-        self.locked("ws-new", || {
-            let listing = self.list()?;
-            let Some(record) = listing
-                .records
-                .iter()
-                .find(|r| r.workspace_id == workspace_id)
-            else {
-                return Ok(());
-            };
-            if record.state != STATE_CREATING
-                || record.create.as_ref().map(|c| c.op.as_str()) != Some(op)
-            {
-                return Err(refusal(
-                    "ws/busy",
-                    "the workspace record changed under this run; nothing was removed",
-                    detail([("workspace_id", JsonValue::from(workspace_id))]),
-                ));
-            }
-            let authority = PlatformRootedDir::open(&self.store)?;
-            authority.remove_entry(&Self::rel(workspace_id))?;
-            let _ = authority.sync_directory(REGISTRY_DIR);
-            Ok(())
-        })
-    }
-
-    /// The lock a stale reclaim run (`ws reclaim --stale --yes`) and a
-    /// `--move-back` hold for their whole duration, so two of them never act
-    /// on the same store at once (a timer overlapping a person's run). Not
-    /// the store lock: the reclaim takes that one in short turns while it
-    /// works. `ws/stale-busy` when another run holds it.
-    pub fn stale_run_lock(&self) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| {
-            refusal(
-                "ws/stale-busy",
-                format!("another stale reclaim or move-back is running on this store ({why}); nothing was done"),
-                JsonObject::new(),
-            )
-        };
-        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(".stale-run.lock"))
-            .map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
-            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
-        }
-    }
-
-    /// The bytes of a marker naming `workspace_id` with `nonce`, for a tree
-    /// of this store (`ws restore` writes one into the tree it stages).
-    pub(crate) fn marker_bytes(
-        &self,
-        workspace_id: &str,
-        nonce: &str,
-    ) -> Result<Vec<u8>, CheckpointError> {
-        let store_real = std::fs::canonicalize(&self.store)
-            .map(strip_verbatim)
-            .unwrap_or_else(|_| self.store.clone());
-        Marker {
-            workspace_id: workspace_id.to_string(),
-            marker_nonce: nonce.to_string(),
-        }
-        .to_bytes(&store_real)
-    }
-
-    /// The lock one `ws new` of a workspace holds from its intent (or, for
-    /// `--continue` / `--abandon`, from before it looks again) until it ends,
-    /// so a second run of the same name never removes or rebuilds what the
-    /// first is making. `ws/new-busy` when another run holds it. The file
-    /// (`workspaces/.new-<id>.lock`, empty) is left in place when the run
-    /// ends, as `ws restore`'s is: removing a lock file another process may
-    /// have open would let two runs hold "the" lock at once.
-    pub fn create_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| {
-            refusal(
-                "ws/new-busy",
-                format!(
-                    "another `ws new` of {workspace_id} is running ({why}); nothing was done. \
-                     Wait for it, then look with `ckpt ws list`"
-                ),
-                detail([("workspace_id", JsonValue::from(workspace_id))]),
-            )
-        };
-        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
-            return Err(busy("not a workspace id".to_string()));
-        }
-        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!(".new-{workspace_id}.lock")))
-            .map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
-            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
-        }
-    }
-
-    /// The lock one `ws restore` of `workspace_id` holds for its whole run
-    /// (`workspaces/.restore-<id>.lock`, an advisory file lock the kernel
-    /// releases when the process dies): a second restore of the same
-    /// workspace refuses `ws/restore-busy` instead of racing it, and a
-    /// `restoring` record whose lock is free is one a crashed run left.
-    pub fn restore_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| {
-            refusal(
-                "ws/restore-busy",
-                format!(
-                    "another `ws restore` of {workspace_id} is running ({why}); nothing was done. \
-                     Wait for it, then look with `ckpt ws list`"
-                ),
-                detail([("workspace_id", JsonValue::from(workspace_id))]),
-            )
-        };
-        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
-            return Err(busy("not a workspace id".to_string()));
-        }
-        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!(".restore-{workspace_id}.lock")))
-            .map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
-            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
-        }
-    }
-
-    /// Refuse `ws/restore-busy` when a restore of `workspace_id` holds its
-    /// lock now. Creates nothing: a look (`--dry-run`) leaves the store as it
-    /// was.
-    pub fn restore_running(&self, workspace_id: &str) -> Result<(), CheckpointError> {
-        let path = self
-            .store
-            .join(REGISTRY_DIR)
-            .join(format!(".restore-{workspace_id}.lock"));
-        let Ok(file) = std::fs::File::open(&path) else {
-            return Ok(());
-        };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(()),
-            Err(_) => Err(refusal(
-                "ws/restore-busy",
-                format!(
-                    "a `ws restore` of {workspace_id} is running; look again when it has \
-                     finished (`ckpt ws list`)"
-                ),
-                detail([("workspace_id", JsonValue::from(workspace_id))]),
-            )),
-        }
-    }
-
-    /// Run `f` under the store lock (the registry's own short critical
-    /// section, for a caller that must read and write several things in one
-    /// turn).
-    pub(crate) fn with_store_lock<T>(
-        &self,
-        command: &str,
-        f: impl FnOnce() -> Result<T, CheckpointError>,
-    ) -> Result<T, CheckpointError> {
-        self.locked(command, f)
-    }
-
-    /// Write `record` as it is (the caller holds the store lock).
-    pub(crate) fn write_locked(&self, record: &Record) -> Result<(), CheckpointError> {
-        let authority = PlatformRootedDir::open(&self.store)?;
-        self.write_record(&authority, record)
-    }
-
-    /// Record that a `ws run` session in `unit` is about to start: the
-    /// workspace is in use (no longer released). Only a ready workspace with
-    /// no session on record; the caller has shown any earlier session ended
-    /// and passes `ended` to clear it.
-    pub fn begin_session(
-        &self,
-        workspace_id: &str,
-        unit: &str,
-        runner: Option<String>,
-        ended: Option<&str>,
-    ) -> Result<Record, CheckpointError> {
-        let (record, ()) = self.update("ws run", workspace_id, |record| {
-            if record.state != STATE_READY {
-                return Err(refusal(
-                    "ws/not-ready",
-                    format!(
-                        "workspace {} is {}, not ready{}",
-                        record.name,
-                        record.state,
-                        if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
-                            format!("; `ckpt ws reclaim {} --move-back` returns it", record.name)
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    detail([("state", JsonValue::from(record.state.as_str()))]),
-                ));
-            }
-            match (&record.session, ended) {
-                (None, _) => {}
-                (Some(current), Some(gone)) if current.unit == gone => {}
-                (Some(current), _) => {
-                    return Err(refusal(
-                        "ws/session-active",
-                        format!(
-                            "workspace {} already has a session ({}); one at a time",
-                            record.name, current.unit
-                        ),
-                        detail([("unit", JsonValue::from(current.unit.as_str()))]),
-                    ));
-                }
-            }
-            record.session = Some(Session {
-                unit: unit.to_string(),
-                started_at: now_iso(),
-                runner: runner.clone(),
-                keep: false,
-            });
-            record.released_at = None;
-            record.last_seen_at = now_iso();
-            Ok(())
-        })?;
-        Ok(record)
-    }
-
-    /// The session in `unit` never started (its scope never ran the
-    /// command): clear it and put back the release it replaced. Nothing is
-    /// recorded as having happened. A word given during the session is the
-    /// latest and stands: after `ws release --undo` the workspace is kept,
-    /// after `ws release` it is released.
-    pub fn abandon_session(
-        &self,
-        workspace_id: &str,
-        unit: &str,
-        released_before: Option<String>,
-    ) -> Result<(), CheckpointError> {
-        self.update("ws run", workspace_id, |record| {
-            if let Some(session) = record.session.take_if(|s| s.unit == unit) {
-                if !session.keep && record.released_at.is_none() {
-                    record.released_at = released_before.clone();
-                }
-            }
-            Ok(())
-        })
-        .map(|_| ())
-    }
-
-    /// Clear a session shown to have ended WITHOUT recording a release
-    /// (`ws release --undo`: the person keeps the workspace).
-    pub fn clear_ended_session(
-        &self,
-        workspace_id: &str,
-        unit: &str,
-    ) -> Result<(), CheckpointError> {
-        self.update("ws release", workspace_id, |record| {
-            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
-                record.session = None;
-            }
-            Ok(())
-        })
-        .map(|_| ())
-    }
-
-    /// The session in `unit` was seen to end: clear it and record the
-    /// release (if none is recorded). Only when that is still the record's
-    /// session; anything else is left alone. Returns whether it wrote.
-    pub fn end_session(&self, workspace_id: &str, unit: &str) -> Result<bool, CheckpointError> {
-        let (_, wrote) = self.update("ws run", workspace_id, |record| {
-            if record.session.as_ref().is_none_or(|s| s.unit != unit) {
-                return Ok(false);
-            }
-            let keep = record.session.as_ref().is_some_and(|s| s.keep);
-            record.session = None;
-            if record.released_at.is_none() && !keep {
-                record.released_at = Some(now_iso());
-            }
-            Ok(true)
-        })?;
-        Ok(wrote)
-    }
-
-    /// Mark a ready workspace released (`released`) or in use again, under
-    /// the store lock. Only a `ready` record can change: a reclaim in
-    /// progress or done owns the record's lifecycle. Releasing twice keeps
-    /// the first time.
-    pub fn set_released(
-        &self,
-        workspace_id: &str,
-        released: bool,
-    ) -> Result<Record, CheckpointError> {
-        let (record, ()) = self.update("ws release", workspace_id, |record| {
-            if record.state != STATE_READY {
-                return Err(refusal(
-                    "ws/not-ready",
-                    format!(
-                        "workspace {} is {}, not ready: only a ready workspace can be released or taken back",
-                        record.name, record.state
-                    ),
-                    detail([
-                        ("workspace_id", JsonValue::from(record.workspace_id.as_str())),
-                        ("state", JsonValue::from(record.state.as_str())),
-                    ]),
-                ));
-            }
-            if !released {
-                record.released_at = None;
-            } else if record.released_at.is_none() {
-                record.released_at = Some(now_iso());
-            }
-            // A running session's end follows the latest word: kept after
-            // `--undo`, a release again after `ws release`.
-            if let Some(session) = record.session.as_mut() {
-                session.keep = !released;
-            }
-            Ok(())
-        })?;
-        Ok(record)
-    }
-
-    /// Register an existing working tree. See the module docs for what it
-    /// writes; it never moves, renames or deletes anything.
-    pub fn adopt(&self, request: AdoptRequest<'_>) -> Result<AdoptOutcome, CheckpointError> {
-        if let Some(name) = request.name {
-            validate_name(name)?;
-        }
-        let tree = canonical_tree(request.tree)?;
-        let tree_text = tree
-            .to_str()
-            .ok_or_else(|| {
-                refusal(
-                    "ws/path-not-utf8",
-                    "the registry stores paths as UTF-8 text; this path is not",
-                    detail([("path", JsonValue::from(tree.to_string_lossy().as_ref()))]),
-                )
-            })?
-            .to_owned();
-        let meta = std::fs::metadata(&tree).map_err(|e| {
-            refusal(
-                "ws/path-unreadable",
-                format!("cannot inspect {tree_text}: {e}"),
-                detail([("path", JsonValue::from(tree_text.as_str()))]),
-            )
-        })?;
-        if !meta.is_dir() {
-            return Err(refusal(
-                "ws/not-a-directory",
-                format!("{tree_text} is not a directory"),
-                detail([("path", JsonValue::from(tree_text.as_str()))]),
-            ));
-        }
-        let store_real = std::fs::canonicalize(&self.store)
-            .map(strip_verbatim)
-            .unwrap_or_else(|_| self.store.clone());
-        if tree.starts_with(&store_real) {
-            return Err(refusal(
-                "ws/inside-store",
-                "a store's own directory cannot be registered as a workspace",
-                detail([
-                    ("path", JsonValue::from(tree_text.as_str())),
-                    (
-                        "store",
-                        JsonValue::from(store_real.to_string_lossy().as_ref()),
-                    ),
-                ]),
-            ));
-        }
-
-        let outcome = self.locked("ws-adopt", || {
-            self.adopt_locked(&request, &tree, &tree_text, &store_real)
-        })?;
-        let git_excluded = exclude_marker_from_git(&tree);
-        Ok(AdoptOutcome {
-            git_excluded,
-            ..outcome
-        })
-    }
-
-    fn adopt_locked(
-        &self,
-        request: &AdoptRequest<'_>,
-        tree: &Path,
-        tree_text: &str,
-        store_real: &Path,
-    ) -> Result<AdoptOutcome, CheckpointError> {
-        let listing = self.list()?;
-        let authority = PlatformRootedDir::open(&self.store)?;
-        let tree_dir = PlatformRootedDir::open(tree)?;
-        let marker = read_marker(&tree_dir)?;
-        let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
-            record,
-            kind,
-            git_excluded: None,
-        };
-
-        if let Some(retained) = listing.records.iter().find(|record| {
-            record.state == STATE_PRESERVED
-                && (record.path == tree_text
-                    || matches!(&marker, MarkerRead::Valid(m)
-                        if m.workspace_id == record.workspace_id
-                            && m.marker_nonce == record.marker_nonce))
-        }) {
-            return Err(refusal(
-                "ws/preserved",
-                "this workspace is preserved with retained artifacts; recover into a fresh workspace instead of re-adopting its identity",
-                detail([("workspace_id", JsonValue::from(retained.workspace_id.as_str()))]),
-            ));
-        }
-
-        // A path whose workspace is being reclaimed is not ours to adopt:
-        // its tree is (or is about to be) in the trash area.
-        if let Some(busy) = listing
-            .records
-            .iter()
-            .find(|r| r.path == tree_text && r.state == STATE_RECLAIMING)
-        {
-            return Err(refusal(
-                "ws/reclaiming",
-                format!(
-                    "{} is being reclaimed ({}); finish it with `ckpt ws reclaim {} --yes`",
-                    tree_text, busy.workspace_id, busy.name
-                ),
-                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
-            ));
-        }
-        // A path a restore is bringing a workspace back to belongs to that
-        // restore: the tree there (or about to be) is that workspace's, with
-        // a marker the record takes only when the restore finishes.
-        if let Some(busy) = listing.records.iter().find(|r| {
-            r.state == STATE_RESTORING
-                && r.restore
-                    .as_ref()
-                    .is_some_and(|op| op.target == tree_text || r.path == tree_text)
-        }) {
-            return Err(refusal(
-                "ws/restoring",
-                format!(
-                    "{} is being restored there ({}); finish it with `ckpt ws restore {} --yes`",
-                    busy.name, busy.workspace_id, busy.name
-                ),
-                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
-            ));
-        }
-        // A path `ws new` is creating a workspace at belongs to that run.
-        if let Some(busy) = listing.records.iter().find(|r| {
-            r.state == STATE_CREATING
-                && (r.path == tree_text
-                    || matches!(&marker, MarkerRead::Valid(m) if m.workspace_id == r.workspace_id))
-        }) {
-            return Err(refusal(
-                "ws/creating",
-                format!(
-                    "{} is being created there by `ckpt ws new` ({}); finish it with `ckpt ws \
-                     new {} --continue`",
-                    busy.name, busy.workspace_id, busy.name
-                ),
-                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
-            ));
-        }
-        // 1. Already registered at this path. (A reclaimed record is
-        // history: a new tree at the same path is a new workspace.)
-        if let Some(existing) = listing
-            .records
-            .iter()
-            .find(|r| r.path == tree_text && r.state == STATE_READY)
-        {
-            let agrees = matches!(&marker, MarkerRead::Valid(m)
-                if m.workspace_id == existing.workspace_id
-                    && m.marker_nonce == existing.marker_nonce);
-            if agrees {
-                return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
-            }
-            let bytes = Marker {
-                workspace_id: existing.workspace_id.clone(),
-                marker_nonce: existing.marker_nonce.clone(),
-            }
-            .to_bytes(store_real)?;
-            tree_dir.durable_write(MARKER_FILE, &bytes, PublishOptions::DURABLE)?;
-            let mut touched = existing.clone();
-            touched.last_seen_at = now_iso();
-            self.write_record(&authority, &touched)?;
-            return Ok(outcome(touched, AdoptKind::MarkerRepaired));
-        }
-
-        // 2. The marker names a registered workspace that lives elsewhere.
-        let mut kind = AdoptKind::Registered;
-        if let MarkerRead::Valid(m) = &marker {
-            if let Some(old) = listing.records.iter().find(|r| {
-                r.workspace_id == m.workspace_id
-                    && r.marker_nonce == m.marker_nonce
-                    && r.state == STATE_READY
-            }) {
-                if liveness(old).is_ok() {
-                    // The original still stands: this tree is a copy of it
-                    // and gets a fresh identity.
-                    kind = AdoptKind::Copied {
-                        of: old.workspace_id.clone(),
-                    };
-                } else {
-                    let from = old.path.clone();
-                    let mut moved = old.clone();
-                    moved.path = tree_text.to_owned();
-                    moved.last_seen_at = now_iso();
-                    self.write_record(&authority, &moved)?;
-                    return Ok(outcome(moved, AdoptKind::Moved { from }));
-                }
-            }
-        }
-
-        // 3. New identity.
-        self.register_new(
-            request, &listing, &authority, &tree_dir, tree_text, store_real, kind,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn register_new(
-        &self,
-        request: &AdoptRequest<'_>,
-        listing: &Listing,
-        authority: &PlatformRootedDir,
-        tree_dir: &PlatformRootedDir,
-        tree_text: &str,
-        store_real: &Path,
-        kind: AdoptKind,
-    ) -> Result<AdoptOutcome, CheckpointError> {
-        // A reclaimed workspace gives its name back.
-        let taken = |name: &str| {
-            listing
-                .records
-                .iter()
-                .any(|r| r.name == name && r.state != STATE_RECLAIMED)
-        };
-        let name = match request.name {
-            Some(name) if taken(name) => {
-                return Err(refusal(
-                    "ws/name-taken",
-                    format!("a workspace named `{name}` is already registered"),
-                    detail([("name", JsonValue::from(name))]),
-                ));
-            }
-            Some(name) => name.to_owned(),
-            None => {
-                let base = derived_name(Path::new(tree_text));
-                let mut candidate = base.clone();
-                let mut n = 2;
-                while taken(&candidate) {
-                    candidate = format!("{base}-{n}");
-                    n += 1;
-                }
-                candidate
-            }
-        };
-        let id_bytes = random_bytes_from(&GetrandomSource, 8)?;
-        let nonce_bytes = random_bytes_from(&GetrandomSource, 16)?;
-        let now = now_iso();
-        // The effective policy: the tree's own file, else the project's.
-        let policy_hash = crate::policy::effective_hash(Path::new(tree_text), store_real);
-        let record = Record {
-            workspace_id: format!("ws-{}", hex(&id_bytes)),
-            name,
-            path: tree_text.to_owned(),
-            project_id: request.project_id.map(str::to_owned),
-            base_checkpoint: None,
-            base_vcs_rev: None,
-            policy_hash,
-            backend: BACKEND_ADOPTED.to_string(),
-            state: STATE_READY.to_string(),
-            created_at: now.clone(),
-            last_seen_at: now,
-            rescue_head: None,
-            released_at: None,
-            session: None,
-            marker_nonce: hex(&nonce_bytes),
-            reclaim: None,
-            restore: None,
-            create: None,
-        };
-        // Marker first: a crash between the two leaves an unclaimed marker,
-        // which a later adopt treats as foreign and replaces. The other
-        // order would leave a record whose tree can never agree with it.
-        let marker_bytes = Marker {
-            workspace_id: record.workspace_id.clone(),
-            marker_nonce: record.marker_nonce.clone(),
-        }
-        .to_bytes(store_real)?;
-        tree_dir.durable_write(MARKER_FILE, &marker_bytes, PublishOptions::DURABLE)?;
-        self.write_record(authority, &record)?;
-        Ok(AdoptOutcome {
-            record,
-            kind,
-            git_excluded: None,
-        })
     }
 }
 

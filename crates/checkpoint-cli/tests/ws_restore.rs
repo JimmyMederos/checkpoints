@@ -1211,8 +1211,12 @@ fn a_linked_worktree_whose_branch_did_not_move_is_registered_again() {
     reclaim_yes(&sb, "wt1");
 }
 
+/// The branch moved on since the reclaim: the files come back alone, and
+/// since review round 8 no re-attach commands are printed (followed after
+/// the owner had made the tree a worktree, they replaced its `.git`): the
+/// detail says in words what git has.
 #[test]
-fn a_linked_worktree_whose_branch_moved_comes_back_as_files_with_the_commands() {
+fn a_linked_worktree_whose_branch_moved_comes_back_as_files_without_git_surgery() {
     if !git_available() {
         eprintln!("SKIPPED: no git");
         return;
@@ -1231,38 +1235,17 @@ fn a_linked_worktree_whose_branch_moved_comes_back_as_files_with_the_commands() 
         text(&doc, &["git", "detail"]).contains("moved on"),
         "{doc:?}"
     );
-    let commands: Vec<&str> = get(&doc, &["git", "commands"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
-    assert!(commands
-        .iter()
-        .any(|c| c.contains("worktree add --detach --no-checkout")));
-    assert!(commands.iter().any(|c| c.contains("worktree repair")));
+    assert!(
+        get(&doc, &["git", "commands"])
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{doc:?}"
+    );
     // Files only: no .git fabricated, the repository untouched.
     assert_eq!(project_snapshot(&wt, &["target"]), expected);
     assert!(!wt.join(".git").exists());
     assert!(!git(&main, &["worktree", "list"]).contains("wt1"));
-    // The printed commands work as printed.
-    for command in commands
-        .iter()
-        .filter(|c| !c.starts_with('#') && !c.contains("switch"))
-    {
-        let ran = std::process::Command::new("sh")
-            .args(["-c", command])
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(
-            ran.status.success(),
-            "{command}: {}",
-            String::from_utf8_lossy(&ran.stderr)
-        );
-    }
-    assert!(git(&main, &["worktree", "list"]).contains("wt1"));
-    assert!(status_lines(&wt).iter().any(|l| l.contains("notes/")));
 }
 
 /// Review F3: a rerun after git was put back never redoes `read-tree` over
@@ -1396,16 +1379,12 @@ fn a_standalone_clone_comes_back_as_files_and_its_git_is_never_fabricated() {
     assert!(text(&doc, &["git", "detail"]).contains("standalone clone"));
     assert!(!clone.join(".git").exists(), "no .git is made up");
     assert_eq!(project_snapshot(&clone, &["target"]), expected);
-    let commands: Vec<&str> = get(&doc, &["git", "commands"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
-    assert!(commands
-        .iter()
-        .any(|c| c.contains("remote add origin") && c.contains(bare.to_str().unwrap())));
-    assert!(commands.iter().any(|c| c.contains("reset -q --mixed")));
+    // Since review round 9 described, not scripted: the remote, no commands.
+    let commands = get(&doc, &["git", "commands"]).as_array().unwrap();
+    assert!(commands.is_empty(), "{doc:?}");
+    let detail = text(&doc, &["git", "detail"]);
+    assert!(detail.contains(bare.to_str().unwrap()), "{detail}");
+    assert!(detail.contains("plain files"), "{detail}");
 }
 
 // ---------------------------------------------------------------------

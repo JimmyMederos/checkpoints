@@ -314,7 +314,8 @@ fn main() {
     // HERE; the materialize:* windows are proven by checkpoint-reconcile's
     // pause_seams_materialize harness, while the load/take planned-before-
     // confirm windows are proven through checkpoint-cli's compiled-binary
-    // load_edges/take_edges harnesses. This suite therefore compares against
+    // load_edges/take_edges harnesses (and `ws new --recycle`'s window through
+    // checkpoint-cli's ws_recycle.rs). This suite therefore compares against
     // only its own slice of the shared registry.
     let mut executed = PROVEN.lock().unwrap().clone();
     executed.sort();
@@ -332,6 +333,7 @@ fn main() {
                 && !checkpoint_format::seam::LOCK_TAKEOVER_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::WS_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS.contains(&name.as_str())
+                && !checkpoint_format::seam::WS_RECYCLE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::RESTORE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::FRESH_TREE_PAUSE_POINTS.contains(&name.as_str())

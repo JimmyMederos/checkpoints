@@ -242,6 +242,7 @@ pub(crate) fn is_aside_name(name: &str) -> bool {
         || name.starts_with(crate::restore::STAGING_PREFIX)
         || name.starts_with(checkpoint_reconcile::FRESH_STAGING_PREFIX)
         || name.starts_with(crate::create::STAGING_PREFIX)
+        || name.starts_with(crate::recycle::STAGING_PREFIX)
 }
 
 #[cfg(test)]

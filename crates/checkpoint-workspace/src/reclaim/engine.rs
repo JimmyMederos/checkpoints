@@ -178,10 +178,9 @@ pub fn execute(
         Plan::Fresh(plan) => &plan.record,
         Plan::Resume(plan) => &plan.record,
     };
-    // Written by the linked-worktree prototype (archived at tag
-    // `archive/prototypes-2026-11-02`, not on main). Its operations are only resolvable
-    // by that prototype's own tools; ordinary reclaim must never plan or
-    // resume one. Keep this guard: users may have registries it wrote.
+    // Written by the linked-worktree prototype (archived at tag `archive/prototypes-2026-11-02`,
+    // not on main); only its own tools resolve its operations, so ordinary reclaim never plans
+    // or resumes one. Keep this guard: users may have registries it wrote.
     if record.backend == "broker-linked-prototype" {
         return Err(refusal(
             "ws/vcs-unsupported",
@@ -199,6 +198,7 @@ pub fn execute(
                     JsonObject::new(),
                 ));
             }
+            let _ = crate::restore::git::clear_own_ready_lock(&plan.record);
             Run::new(registry, ident, &plan.record, &plan.op).fresh(&plan)
         }
         Plan::Resume(plan) => {
@@ -1004,7 +1004,7 @@ impl<'a> Run<'a> {
             .into_iter()
             .filter(|r| {
                 r.workspace_id != self.record.workspace_id
-                    && r.state != STATE_RECLAIMED
+                    && !crate::registry::is_history(&r.state)
                     && Path::new(&r.path) != tree
                     && tree.starts_with(&r.path)
             })
@@ -1512,24 +1512,24 @@ impl<'a> Run<'a> {
         let intact = git.join("HEAD").is_file()
             || std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_file());
         let cannot_read = super::CANNOT_TELL_CODES.contains(&err.code);
+        let qgit = crate::restore::git::q(&git.to_string_lossy());
         let state = if cannot_read || !intact {
             // A repository that cannot be read and compared is NEVER removed
             // on a guess, whatever an earlier run recorded.
             format!(
                 "The repository in the trash could not be read and compared, so it was NOT \
                  deleted{}. At risk is any commit, stash or ref in it that exists nowhere \
-                 else. Look first: `git --git-dir {} log --all --oneline` (or move the tree \
-                 back: `mv {trash} {}`). When you have saved what you need, remove it by hand \
-                 (`rm -rf {}`) and run `ckpt ws reclaim {name} --yes`, which then finishes the \
-                 record (there is nothing left to delete)",
+                 else. Look first: `git --git-dir {qgit} log --all --oneline` (or move the tree \
+                 back: `mv {} {}`). When you have saved what you need, remove it by hand \
+                 (`rm -rf -- {qgit}`) and run `ckpt ws reclaim {name} --yes`, which then finishes \
+                 the record (there is nothing left to delete)",
                 if began_removal {
                     " (an earlier run had started to remove it)"
                 } else {
                     ""
                 },
-                git.display(),
-                self.record.path,
-                git.display()
+                crate::restore::git::q(trash),
+                crate::restore::git::q(&self.record.path),
             )
         } else {
             "Nothing in the repository was deleted. Deal with it (push or save what is in \

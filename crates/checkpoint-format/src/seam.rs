@@ -119,13 +119,31 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+    "ws-restore:ready-lock-unremoved",
     // `ws new`: the windows between the intent and the ready record. Proven
     // in checkpoint-cli's `ws_new_crash.rs` (see WS_NEW_CRASH_POINTS).
     "ws-new:intent-recorded",
     "ws-new:staged-unplaced",
     "ws-new:placing-recorded",
     "ws-new:placed-git-unattached",
+    "ws-new:git-added-unmarked",
     "ws-new:attached-record-unfinished",
+    "ws-new:ready-lock-unremoved",
+    // `ckpt ws new --recycle`: a released tree turned into a new workspace in
+    // place. Proven in checkpoint-cli's `ws_recycle_crash.rs` (see
+    // WS_RECYCLE_CRASH_POINTS).
+    "ws-recycle:intent-recorded",
+    "ws-recycle:staged-tree-untouched",
+    "ws-recycle:clearing-recorded",
+    "ws-recycle:mid-clear",
+    "ws-recycle:cleared-unplaced",
+    "ws-recycle:mid-place",
+    "ws-recycle:placed-git-unswitched",
+    "ws-recycle:head-moved-index-unwritten",
+    "ws-recycle:switched-unmarked",
+    "ws-recycle:marked-records-unfinished",
+    "ws-recycle:old-recycled-new-unready",
+    "fs:aside-checked-before-unlink",
     // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
     // built in a staging container beside the target and placed with one
     // rename. Proven in checkpoint-cli's `materialize_crash.rs` (see
@@ -170,6 +188,7 @@ pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
     "ws-restore:placed-record-unfinished",
     "ws-restore:git-registered-unmoved",
     "ws-restore:git-attached-record-unfinished",
+    "ws-restore:ready-lock-unremoved",
 ];
 
 /// The `ws new` slice of [`CRASH_POINTS`]: proven in exactly one suite
@@ -183,7 +202,31 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:staged-unplaced",
     "ws-new:placing-recorded",
     "ws-new:placed-git-unattached",
+    "ws-new:git-added-unmarked",
     "ws-new:attached-record-unfinished",
+    "ws-new:ready-lock-unremoved",
+];
+
+/// The `ws new --recycle` slice of [`CRASH_POINTS`]: proven in exactly one
+/// suite (`crates/checkpoint-cli/tests/ws_recycle_crash.rs`), each killed in a
+/// real process and recovered: the tree is the old one (its rescue proven and
+/// recorded) or, once files were removed, the exact new one after
+/// `--continue`; no byte the rescue does not hold is ever removed.
+pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
+    "ws-recycle:intent-recorded",
+    "ws-recycle:staged-tree-untouched",
+    "ws-recycle:clearing-recorded",
+    "ws-recycle:mid-clear",
+    "ws-recycle:cleared-unplaced",
+    "ws-recycle:mid-place",
+    "ws-recycle:placed-git-unswitched",
+    "ws-recycle:head-moved-index-unwritten",
+    "ws-recycle:switched-unmarked",
+    "ws-recycle:marked-records-unfinished",
+    "ws-recycle:old-recycled-new-unready",
+    // The guarded removal's window between its last look and its unlink
+    // (checkpoint-fs), killed under a recycle's clearing.
+    "fs:aside-checked-before-unlink",
 ];
 
 /// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly
@@ -348,6 +391,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     // to be looked at one last time and `.git` has not been touched.
     "ws-reclaim:contents-deleted-git-standing",
     "ws-reclaim:intent-recorded-before-rename",
+    // `ws new --recycle`: the tree is proven and staged; the last checks and
+    // the clearing are next. Proven through the compiled CLI in
+    // `crates/checkpoint-cli/tests/ws_recycle.rs` (see WS_RECYCLE_PAUSE_POINTS).
+    "ws-recycle:staged-before-last-checks",
     // ws restore: the intent is recorded (and the restore lock held) and
     // nothing is staged; the verified tree is staged and about to be renamed
     // into place. Proven through the compiled CLI in
@@ -427,6 +474,11 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
     // renames the tree (docs/HAZARDS.md R13).
     "ws-reclaim:intent-recorded-before-rename",
 ];
+
+/// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file
+/// written into the tree after its proof, met right before the first
+/// removal, is kept and stops the run.
+pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &["ws-recycle:staged-before-last-checks"];
 
 /// The `ws restore` pause-seam slice of [`PAUSE_POINTS`]: a second restore,
 /// a reclaim, and a target that appears, each met while a restore holds one
