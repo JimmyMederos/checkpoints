@@ -195,6 +195,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{run_buffered, run_buffered_with_budget, BufferBudget};
+    #[cfg(target_os = "linux")]
     use crate::pipeline::MAX_AHEAD_ITEMS;
 
     fn finishes(f: impl FnOnce() + Send + 'static) {

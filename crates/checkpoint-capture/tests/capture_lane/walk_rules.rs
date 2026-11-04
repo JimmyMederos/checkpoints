@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use checkpoint_capture::{capture_files, CaptureRequest, MemorySink};
-use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_format::JsonValue;
 use checkpoint_fs::StdRootedDir;
 
 use super::support::{field, reads_through_chmod_zero, TempDir};

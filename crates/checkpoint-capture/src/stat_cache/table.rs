@@ -66,7 +66,7 @@ impl Learned {
         Some(Learned {
             stamp,
             read_at_ns,
-            hash: hex_to_bytes(hash_hex)?,
+            hash: super::hex_to_bytes(hash_hex)?,
         })
     }
 }
