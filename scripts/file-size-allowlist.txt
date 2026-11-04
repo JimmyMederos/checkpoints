@@ -17,10 +17,6 @@
 1105 crates/checkpoint-fs/tests/windows_leg.rs
 1109 crates/checkpoint-gitread/src/odb.rs
 1734 crates/checkpoint-gitread/src/status.rs
-1057 crates/checkpoint-integrity/tests/verify.rs
-1020 crates/checkpoint-reconcile/src/describe/intent.rs
-1014 crates/checkpoint-reconcile/src/fresh.rs
-1473 crates/checkpoint-reconcile/tests/plan_units.rs
 1179 crates/checkpoint-store/src/gc/receipts.rs
 1070 crates/checkpoint-store/src/gc/rescue.rs
 1640 crates/checkpoint-store/src/lock.rs

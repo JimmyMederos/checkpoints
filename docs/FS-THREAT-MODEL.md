@@ -60,7 +60,7 @@ broker, whose design and prototype are archived at tag
   links_are_recorded_as_links_and_never_followed`;
   `fs/tests/capture_meta.rs :: fifo_is_named_and_classified_special`,
   `socket_is_named_and_classified_special`; `fs/src/path.rs ::
-  refuses_windows_reserved_and_aliasing_shapes`; `reconcile/tests/plan_units.rs ::
+  refuses_windows_reserved_and_aliasing_shapes`; `reconcile/tests/plan_units/effects.rs ::
   special_files_are_named_never_planned`.
 - A3. **Races between inspection and use (TOCTOU).** A path swapped between
   check and open; a file growing between the walk and the read; a lock owner
@@ -107,7 +107,7 @@ broker, whose design and prototype are archived at tag
   earlier versions (32 bare hex, case-folded) are recognised as legacy and
   treated as unconfirmed, so a case-variant sibling directory can neither lend
   its `.ckptignore` nor pass the restore root guard. Tests:
-  `reconcile/tests/plan_units.rs :: case_insensitive_destinations_refuse_folded_collisions`;
+  `reconcile/tests/plan_units/names.rs :: case_insensitive_destinations_refuse_folded_collisions`;
   `reconcile/src/execute/write_pass.rs :: case_variants_count_as_one_name`;
   `verbs/tests/g4_conf/case_collision.rs :: case_collision_planner_refuses_and_names_the_folded_group`;
   `verbs/tests/g4_conf_windows.rs :: case_insensitive_collision_on_real_fs` (Windows);
@@ -124,7 +124,7 @@ broker, whose design and prototype are archived at tag
   to be POSIX, or a directory that folds (`fstatfs`, `FS_IOC_GETFLAGS`, a case
   probe; W24, which lists the residuals). On a known POSIX filesystem
   the comparison is exact, so a `.GIT` directory round-trips. Tests:
-  `reconcile/tests/plan_units.rs :: a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds`,
+  `reconcile/tests/plan_units/boundaries.rs :: a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds`,
   `an_ntfs_destination_refuses_every_possible_short_name_alias`;
   `cli/tests/fat_destination.rs` (real vfat);
   `cli/tests/cli/file_verbs/case_names.rs`.
@@ -223,7 +223,7 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   `fs/tests/torture.rs :: hostile_path_shapes_are_refused_before_any_syscall`;
   `format/src/heads.rs :: name_rule_refuses_with_exact_code_and_detail`;
   `capture/tests/capture_lane.rs :: scope_normalization_refusals_match_js`;
-  `reconcile/tests/plan_units.rs :: a_scope_disarms_deletes_and_names_only_in_selection_strays`;
+  `reconcile/tests/plan_units/boundaries.rs :: a_scope_disarms_deletes_and_names_only_in_selection_strays`;
   `verbs/tests/take_verb.rs :: selector_outside_the_root_refuses`,
   `an_absolute_selector_is_outside_the_root_not_rerooted`.
 - C6. **Protected boundary checked before the ignore set** on capture: any
@@ -238,7 +238,7 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   other_vcs_metadata_is_protected_at_any_depth_like_git`,
   `the_workspace_marker_is_protected_at_the_root_only`;
   `capture/tests/state_lane.rs :: floor_inside_store_refuses`;
-  `reconcile/tests/plan_units.rs :: protected_names_are_inert_in_the_manifest_and_protected_on_disk`,
+  `reconcile/tests/plan_units/boundaries.rs :: protected_names_are_inert_in_the_manifest_and_protected_on_disk`,
   `other_vcs_metadata_and_the_root_workspace_marker_are_protected_too`;
   `verbs/tests/take_verb.rs :: other_vcs_metadata_and_the_root_marker_are_boundaries_too`.
 - C7. **Atomic destination-local staging and publication**: stage in the
@@ -316,7 +316,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   what they serve.
 - MAY BE HELD BY: verify, prove (read half), diff, log, graph, reachability.
   The read-only verify path writes **nothing**, not even a quarantine.
-  Tests: `integrity/tests/verify.rs :: quarantined_bytes_are_named_not_a_mystery`;
+  Tests: `integrity/tests/verify/receipts.rs :: quarantined_bytes_are_named_not_a_mystery`;
   `store/tests/read_back.rs :: symlinked_store_root_refuses_and_touches_nothing`.
 
 ### 4.2 LockedStoreWriteAuthority
@@ -619,7 +619,7 @@ Rules:
 - B2. A budget breach during a **read** of a historical store is cannot-tell
   class: the store is not damaged for exceeding a budget the writer never had;
   the operation refuses and says why. Damage is a statement about bytes; a
-  budget is a statement about us. Tests: `integrity/tests/verify.rs ::
+  budget is a statement about us. Tests: `integrity/tests/verify/evidence.rs ::
   an_oversized_head_is_cannot_tell_never_damaged`; `salvage/tests/budgets.rs`
   (`budget_exhaustion_is_cannot_tell_and_reads_nothing_past_the_budget` in
   `hostile.rs`).

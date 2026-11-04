@@ -197,7 +197,7 @@ available; see the README's History section).
   record Y) is `record/misfiled`, which verify reports DAMAGED. Salvage
   re-files such a record under its verified id. Tests: `history/tests/hostile.rs
   :: a_record_filed_under_another_id_is_refused_not_served`;
-  `integrity/tests/verify.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
+  `integrity/tests/verify/evidence.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
 - R4. Hashes verify over the **parsed** object, not the file bytes: a record
   file with non-canonical whitespace or key order still verifies if its content
   hashes match. Byte-canonicality is a write-side property. **Format-locked
@@ -246,7 +246,7 @@ available; see the README's History section).
   quarantines; `verify` names an existing quarantine file as evidence. Tests:
   `store/tests/cas_repair.rs :: corrupt_object_is_quarantined_and_republished`,
   `unfileable_quarantine_refuses_and_leaves_the_damaged_bytes`;
-  `integrity/tests/verify.rs :: quarantined_bytes_are_named_not_a_mystery`.
+  `integrity/tests/verify/receipts.rs :: quarantined_bytes_are_named_not_a_mystery`.
 - B4. Descriptors: only `{kind: "whole", hash}` is legal; anything else is
   `cas/bad-descriptor`. Test: `cas/tests/blob_reader.rs ::
   descriptors_of_any_other_shape_are_refused_by_name`.
@@ -350,7 +350,7 @@ retired ones.
   cannot-tell into a confident "unexplained". That is a **correction**: on a
   store with a torn interior receipt line this engine answers cannot-tell where
   the original might have answered "retired" or "unexplained". A torn **last**
-  receipt line is tolerated as a crash artifact. Tests: `integrity/tests/verify.rs ::
+  receipt line is tolerated as a crash artifact. Tests: `integrity/tests/verify/receipts.rs ::
   a_torn_interior_receipt_line_means_the_receipts_cannot_be_read`,
   `a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated`,
   `unreadable_receipts_are_cannot_tell_not_damage`.
@@ -367,7 +367,7 @@ retired ones.
   `heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one`,
   `a_torn_tail_cut_inside_a_character_is_tolerated_and_healed`,
   `invalid_utf8_in_a_terminated_line_still_refuses`;
-  `integrity/tests/verify.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
+  `integrity/tests/verify/evidence.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
   `salvage/src/journal.rs :: blank_lines_drop_anywhere`, `torn_interior_line_is_damage`;
   `history/tests/hostile.rs :: symlinked_journal_is_refused_not_swallowed_as_torn_tail`.
   Unknown-kind pass-through is **[no test]**.
@@ -430,7 +430,7 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
 - The closed OS-code list: `EPERM, EACCES, EBUSY, EMFILE, ENFILE, EAGAIN, EIO,
   ETIMEDOUT, EISDIR, UNKNOWN`. **Format-locked.** Tests:
   `format/src/os_code.rs :: cannot_tell_vocabulary_is_covered`;
-  `integrity/tests/verify.rs :: unreadable_object_is_cannot_tell_never_damage`,
+  `integrity/tests/verify/evidence.rs :: unreadable_object_is_cannot_tell_never_damage`,
   `a_directory_at_an_object_address_is_cannot_tell_eisdir`.
 - ENOENT is **absent**: an answer, never cannot-tell. Absent is not unreadable
   and not empty, anywhere. Tests: `cas/tests/blob_reader.rs ::
@@ -442,14 +442,14 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   **correction**: the original engine reported DAMAGED (exit 1) because it
   checked error codes the envelope never throws. A wrong key, by contrast, is
   damage: a key under which neither the documented derivation nor a retired
-  one (§4.4) authenticates. Tests: `integrity/tests/verify.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
+  one (§4.4) authenticates. Tests: `integrity/tests/verify/evidence.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
   `wrong_key_is_damage_not_cannot_tell`; `cli/tests/cli/key_routes.rs ::
   a_wrong_key_is_still_damage_and_warns_nothing`.
 - Any unreadable input flips a reachability or verify walk to `complete: false`
   / cannot-tell with reasons, never to a confident answer. Tests:
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
   `every_silently_shortened_parent_class_blocks_a_compound_walk`;
-  `integrity/tests/verify.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
+  `integrity/tests/verify/evidence.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
 - `prove` classifies an object its rehearsal could not read the way `verify`
   does: an errno from the list above, or our own size budget, is
   `prove/restore-cannot-tell` (exit 3), never "not proved"; a corrupt or
@@ -458,7 +458,7 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   an_object_the_restore_cannot_read_is_cannot_tell_not_refused`;
   `cli/tests/cli.rs :: prove_exits_three_when_an_object_cannot_be_read`.
 - A budget breach on read is cannot-tell-class: a statement about our limit, not
-  about the bytes. Tests: `integrity/tests/verify.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
+  about the bytes. Tests: `integrity/tests/verify/evidence.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
   `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
 - A pack that is present but cannot be loaded makes "not found" cannot-tell,
   never absent. Tests: `cas/tests/packs.rs :: torn_pack_is_cannot_tell_never_absent`;
@@ -472,7 +472,7 @@ Any PRESENT member that fails a checkable invariant:
   that no receipt explains is DAMAGED; one that a GC receipt explains is
   `retired`, a separate verdict excluded from the worst-of rollup. A live record
   that reaches an object is damaged whatever the receipts say. Tests:
-  `integrity/tests/verify.rs :: sweep_receipts_make_a_missing_object_retired_not_damage`,
+  `integrity/tests/verify/receipts.rs :: sweep_receipts_make_a_missing_object_retired_not_damage`,
   `a_plan_without_a_swept_row_is_not_retirement`, `a_live_record_outranks_the_receipts`,
   `a_missing_record_a_live_head_reaches_is_damaged_naming_its_referrer`,
   `a_missing_lane_manifest_a_live_head_reaches_is_damaged_naming_its_referrer`,
