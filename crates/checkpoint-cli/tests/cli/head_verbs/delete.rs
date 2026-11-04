@@ -1,9 +1,6 @@
-use std::path::Path;
-
 use checkpoint_format::JsonValue;
 
-use super::super::support::copy_dir;
-use super::support::{run, run_crash, run_js, TempDir, World};
+use super::support::{run, run_crash, World};
 
 #[test]
 fn delete_usage_guards_force_and_json_are_exact() {
@@ -127,92 +124,6 @@ fn delete_promoted_last_and_embedded_name_edges_are_exact() {
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn delete_null_current_refuses_before_mutation_like_javascript() {
-    let source = TempDir::new("delete-null-source");
-    let cwd = source.0.join("box");
-    let root = cwd.join("work");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("one.txt"), b"one\n").unwrap();
-    assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
-    assert_eq!(
-        run_js(
-            &cwd,
-            &[
-                "save",
-                "--files",
-                "--root",
-                "./work",
-                "--store",
-                ".checkpoints"
-            ]
-        )
-        .code,
-        0
-    );
-    assert_eq!(run_js(&cwd, &["fork", "main", "side", "--yes"]).code, 0);
-    let twins = TempDir::new("delete-null-twins");
-    let rust = twins.0.join("rust");
-    let js = twins.0.join("js");
-    copy_dir(&cwd, &rust);
-    copy_dir(&cwd, &js);
-    std::fs::write(rust.join(".checkpoints/current-head.json"), b"null\n").unwrap();
-    std::fs::write(js.join(".checkpoints/current-head.json"), b"null\n").unwrap();
-    let rust_out = run(&rust, &["delete", "side"]);
-    let js_out = run_js(&js, &["delete", "side"]);
-    assert_eq!(rust_out.code, 1, "{}", rust_out.stderr);
-    assert_eq!(js_out.code, 1, "{}", js_out.stderr);
-    assert!(
-        rust_out.stderr.starts_with("REFUSED [EINVAL] store read"),
-        "{}",
-        rust_out.stderr
-    );
-    assert!(js_out.stderr.contains("TypeError"));
-    assert!(rust.join(".checkpoints/heads/side.json").is_file());
-    assert!(js.join(".checkpoints/heads/side.json").is_file());
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn delete_scalar_current_matches_javascript_undefined_semantics() {
-    let source = TempDir::new("delete-scalar-source");
-    let cwd = source.0.join("box");
-    let root = cwd.join("work");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("one.txt"), b"one\n").unwrap();
-    assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
-    assert_eq!(
-        run_js(
-            &cwd,
-            &[
-                "save",
-                "--files",
-                "--root",
-                "./work",
-                "--store",
-                ".checkpoints"
-            ]
-        )
-        .code,
-        0
-    );
-    assert_eq!(run_js(&cwd, &["fork", "main", "side", "--yes"]).code, 0);
-    let twins = TempDir::new("delete-scalar-twins");
-    let rust = twins.0.join("rust");
-    let js = twins.0.join("js");
-    copy_dir(&cwd, &rust);
-    copy_dir(&cwd, &js);
-    std::fs::write(rust.join(".checkpoints/current-head.json"), b"42\n").unwrap();
-    std::fs::write(js.join(".checkpoints/current-head.json"), b"42\n").unwrap();
-    let rust_out = run(&rust, &["delete", "side"]);
-    let js_out = run_js(&js, &["delete", "side"]);
-    assert_eq!(rust_out.code, js_out.code);
-    assert_eq!(rust_out.stdout, js_out.stdout);
-    assert!(!rust.join(".checkpoints/heads/side.json").exists());
-    assert!(!js.join(".checkpoints/heads/side.json").exists());
-}
-
-#[test]
 fn delete_unreadable_shapes_and_slash_filename_are_pinned() {
     let world = World::new("delete-hostile-cli");
     assert_eq!(
@@ -260,66 +171,4 @@ fn delete_crash_seam_is_reached_through_the_compiled_cli() {
     assert!(!journal
         .lines()
         .any(|line| line.contains("\"command\":\"delete\"")));
-}
-
-#[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
-fn delete_real_binary_matches_frozen_javascript_journey() {
-    let source = TempDir::new("delete-differential-source");
-    let cwd = source.0.join("box");
-    let root = cwd.join("work");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("one.txt"), b"one\n").unwrap();
-    assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
-    assert_eq!(
-        run_js(
-            &cwd,
-            &[
-                "save",
-                "--files",
-                "--root",
-                "./work",
-                "--store",
-                ".checkpoints"
-            ]
-        )
-        .code,
-        0
-    );
-    assert_eq!(run_js(&cwd, &["fork", "main", "side", "--yes"]).code, 0);
-    let twins = TempDir::new("delete-differential-twins");
-    let rust = twins.0.join("rust");
-    let js = twins.0.join("js");
-    copy_dir(&cwd, &rust);
-    copy_dir(&cwd, &js);
-    let rust_out = run(&rust, &["delete", "side"]);
-    let js_out = run_js(&js, &["delete", "side"]);
-    assert_eq!(rust_out.code, js_out.code, "{}", js_out.stderr);
-    assert_eq!(rust_out.stdout, js_out.stdout);
-    assert_eq!(rust_out.stderr, js_out.stderr);
-    assert!(!rust.join(".checkpoints/heads/side.json").exists());
-    assert!(!js.join(".checkpoints/heads/side.json").exists());
-
-    let fact = |root: &Path| {
-        let text = std::fs::read_to_string(root.join(".checkpoints/journal.jsonl")).unwrap();
-        text.lines()
-            .filter_map(|line| checkpoint_format::parse_json(line).ok())
-            .find(|row| {
-                row.as_object()
-                    .and_then(|value| value.get("command"))
-                    .and_then(JsonValue::as_str)
-                    == Some("delete")
-            })
-            .and_then(|row| {
-                row.as_object().map(|row| {
-                    JsonValue::Object(checkpoint_format::JsonObject::from([
-                        ("summary", row.get("summary").cloned().unwrap()),
-                        ("inverse", row.get("inverse").cloned().unwrap()),
-                        ("forward", row.get("forward").cloned().unwrap()),
-                    ]))
-                })
-            })
-            .unwrap()
-    };
-    assert_eq!(fact(&rust), fact(&js));
 }

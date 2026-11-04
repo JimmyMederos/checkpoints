@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 checkpoint-format = { path = "../crates/checkpoint-format" }
-checkpoint-cas = { path = "../crates/checkpoint-cas" }
 checkpoint-history = { path = "../crates/checkpoint-history" }
 checkpoint-integrity = { path = "../crates/checkpoint-integrity" }
 checkpoint-diff = { path = "../crates/checkpoint-diff" }

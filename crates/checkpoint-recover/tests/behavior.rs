@@ -1,7 +1,5 @@
 //! Pure-Rust behavioral tests over hand-built stores — no node, no engine.
-//! These run on every `cargo test` and cover the contract points the parity
-//! harness (`parity.rs`, `#[ignore]`d, needs the retired script) then
-//! byte-compares against the original script: blob verification, ref
+//! These run on every `cargo test` and cover blob verification, ref
 //! resolution, containment refusals,
 //! symlink failure counting, mode preservation, verify-only discipline, and
 //! the exit-code/usage contract through the real binary.

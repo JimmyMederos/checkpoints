@@ -178,9 +178,7 @@ does. All hashes are lowercase-hex SHA-256 over canonical UTF-8 bytes. This
 substrate is **format-locked** in full. Tests: `format/src/canonical.rs ::
 scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
 `string_escaping_is_json_stringify_exact`, `unsafe_integers_refuse_at_canonicalize`,
-`sha256_hex_matches_known_vector`; `format/tests/oracle.rs ::
-byte_exact_against_frozen_js_engine` (ignored unless the JS oracle is
-available; see the README's History section).
+`sha256_hex_matches_known_vector`.
 
 ### 4.1 Records
 
@@ -266,7 +264,6 @@ Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the
 `seal_then_open_roundtrips`, `every_seal_gets_a_fresh_salt_and_nonce`,
 `malformed_field_sizes_are_key_errors`;
 `integrity/tests/crypto_seal.rs :: js_corpus_envelopes_open_in_rust`,
-`js_engine_opens_a_rust_sealed_envelope` (needs the JS oracle),
 `truncated_tag_is_malformed_never_reduced_strength_accept`,
 `short_kdf_salt_and_wrong_length_keys_refuse_exactly`.
 
@@ -582,8 +579,8 @@ would reopen it.
   decode boundaries is format-locked. The envelope plaintext path decodes with
   U+FFFD replacement in both directions, exactly as the original did: refusing
   authentic-but-invalid sealed plaintext would weaken the recovery promise. The
-  lossy decode never reaches canonical JSON. Test: `format/tests/oracle.rs ::
-  lone_surrogate_divergence_is_pinned`.
+  lossy decode never reaches canonical JSON. Test: `format/src/parse/tests.rs ::
+  lone_surrogates_refuse`.
 - CL-7. **Head name versus filename mismatch** (format-locked acceptance). See V10.
 - CL-8. **Quarantine name collision** (implementation detail). See V6.
 - CL-9. **Head listing order** is view-only, never persisted, and not asserted
@@ -602,8 +599,7 @@ would reopen it.
   directly, so a `..` entry wrote outside `--out`. `checkpoint-recover`
   refuses an escaping path typed (`fs/path-invalid`), counts it in `bad`, exits
   1, and recovers the rest. Tests: `recover/tests/behavior.rs ::
-  escaping_entry_paths_are_refused_typed_and_counted`;
-  `recover/tests/parity.rs :: divergence_escaping_entry_path_js_escapes_rust_refuses`.
+  escaping_entry_paths_are_refused_typed_and_counted`.
 - CL-13. **recover: record and manifest JSON is parsed by the restricted value
   model** (correction). Floats, lone surrogates, invalid UTF-8 and excessive
   depth refuse typed (exit 1, no receipt) where the original's permissive parser

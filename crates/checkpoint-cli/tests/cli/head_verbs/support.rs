@@ -56,27 +56,6 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
     }
 }
 
-pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
-    let script = js_oracle("bin/checkpoint.mjs");
-    assert!(
-        script.is_file(),
-        "frozen JS CLI missing: {}",
-        script.display()
-    );
-    let output = Command::new("node")
-        .arg(script)
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
-        .output()
-        .expect("Node is mandatory for fork differential");
-    Outcome {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
 pub(super) fn run_crash(cwd: &Path, seam: &str, args: &[&str]) -> Outcome {
     let output = Command::new(BIN)
         .args(args)
@@ -91,80 +70,6 @@ pub(super) fn run_crash(cwd: &Path, seam: &str, args: &[&str]) -> Outcome {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
-}
-
-pub(super) fn durable_head_fact(value: Option<&JsonValue>) -> JsonValue {
-    let Some(head) = value.and_then(JsonValue::as_object) else {
-        return JsonValue::Null;
-    };
-    JsonValue::Object(checkpoint_format::JsonObject::from([
-        ("name", head.get("name").cloned().unwrap_or(JsonValue::Null)),
-        (
-            "checkpoint_id",
-            head.get("checkpoint_id")
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-        (
-            "promoted",
-            head.get("promoted").cloned().unwrap_or(JsonValue::Null),
-        ),
-        (
-            "forked_from",
-            head.get("forked_from").cloned().unwrap_or(JsonValue::Null),
-        ),
-        (
-            "previous_checkpoint_id",
-            head.get("previous_checkpoint_id")
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-        (
-            "last_move_reason",
-            head.get("last_move_reason")
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-    ]))
-}
-
-pub(super) fn fork_journal_fact(text: &str) -> JsonValue {
-    let row_value = text
-        .lines()
-        .filter_map(|line| checkpoint_format::parse_json(line).ok())
-        .find(|row| {
-            row.as_object()
-                .and_then(|value| value.get("command"))
-                .and_then(JsonValue::as_str)
-                == Some("fork")
-        })
-        .expect("fork journal row");
-    let row = row_value.as_object().unwrap();
-    let snapshot = |key: &str| row.get(key).and_then(JsonValue::as_object).unwrap();
-    let before = snapshot("inverse");
-    let after = snapshot("forward");
-    let before_side = before
-        .get("heads")
-        .and_then(JsonValue::as_object)
-        .and_then(|heads| heads.get("side"));
-    let after_side = after
-        .get("heads")
-        .and_then(JsonValue::as_object)
-        .and_then(|heads| heads.get("side"));
-    JsonValue::Object(checkpoint_format::JsonObject::from([
-        ("command", row.get("command").cloned().unwrap()),
-        ("summary", row.get("summary").cloned().unwrap()),
-        (
-            "inverse_current",
-            before.get("current").cloned().unwrap_or(JsonValue::Null),
-        ),
-        ("inverse_side", durable_head_fact(before_side)),
-        (
-            "forward_current",
-            after.get("current").cloned().unwrap_or(JsonValue::Null),
-        ),
-        ("forward_side", durable_head_fact(after_side)),
-    ]))
 }
 
 pub(super) struct World {
@@ -217,11 +122,4 @@ impl World {
             })
             .cloned()
     }
-}
-
-/// The retired JS engine, reached only by `#[ignore]`d differential tests.
-fn js_oracle(rel: &str) -> std::path::PathBuf {
-    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
-        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
-    std::path::PathBuf::from(dir).join(rel)
 }

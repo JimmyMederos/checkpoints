@@ -260,24 +260,3 @@ pub fn witness_source(store_root: &Path, head_name: &str) -> Result<String, Chec
         resolve_head_record_id(store_root, head_name)?
     ))
 }
-
-/// Resolve the CURRENT tip's immutable record id (composition convenience).
-pub fn resolve_current_record_id(store_root: &Path) -> Result<Option<String>, CheckpointError> {
-    let layout = checkpoint_format::layout(store_root);
-    let heads_reader =
-        checkpoint_history::heads::HeadStoreReader::new(&layout.heads_dir, &layout.current_file);
-    match heads_reader.current().map_err(|e| {
-        fmt_refusal(
-            "restore/source-head-read-failed",
-            e.to_string(),
-            checkpoint_format::JsonObject::new(),
-        )
-    })? {
-        checkpoint_history::heads::CurrentHead::Name(n) => n
-            .as_str()
-            .map(str::to_string)
-            .map(|name| resolve_head_record_id(store_root, &name))
-            .transpose(),
-        _ => Ok(None),
-    }
-}

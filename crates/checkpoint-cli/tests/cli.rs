@@ -1,11 +1,7 @@
 //! End-to-end tests for the ckpt binary against the committed conformance corpus.
 
-#[path = "cli/diff.rs"]
-mod diff;
 #[path = "cli/file_verbs.rs"]
 mod file_verbs;
-#[path = "cli/gc.rs"]
-mod gc;
 #[path = "cli/general.rs"]
 mod general;
 #[path = "cli/head_verbs.rs"]

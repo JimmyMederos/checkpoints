@@ -398,9 +398,9 @@ impl StoreLock {
         Ok(lock)
     }
 
-    /// Override the host identity (tests simulate foreign holders by writing
-    /// stamps for OTHER hosts; this override exists so a test can pin the
-    /// LOCAL side deterministically).
+    /// Override the local host identity so tests can deterministically
+    /// simulate foreign holders by writing stamps for other hosts.
+    #[cfg(test)]
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = host.into();
         self
@@ -414,6 +414,7 @@ impl StoreLock {
 
     /// Shrink the unreadable-lock grace window (tests; production keeps
     /// [`UNREADABLE_LOCK_GRACE_MS`]).
+    #[cfg(test)]
     pub fn with_unreadable_grace_ms(mut self, ms: u64) -> Self {
         self.unreadable_grace = Duration::from_millis(ms);
         self
@@ -1190,9 +1191,7 @@ enum Probe {
     Absent,
     /// A process, with its start time when the platform reports one.
     Present(Option<String>),
-    /// The probe itself failed: say nothing (callers treat it as alive).
-    /// (The Windows probe cannot tell this apart and never builds it.)
-    #[cfg_attr(windows, allow(dead_code))]
+    /// The probe failed; callers conservatively treat it as alive.
     Unknown,
 }
 

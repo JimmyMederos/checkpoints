@@ -109,15 +109,6 @@ pub fn key_error(
     CheckpointError::new(ErrorKind::Key, code, message, detail)
 }
 
-/// Build a lock error (`CheckpointLockError`).
-pub fn lock_error(
-    code: &'static str,
-    message: impl Into<String>,
-    detail: JsonObject,
-) -> CheckpointError {
-    CheckpointError::new(ErrorKind::Lock, code, message, detail)
-}
-
 impl CheckpointError {
     /// Wrap a raw OS error. The errno spelling (`ENOENT`, `EACCES`, `EIO`, …)
     /// becomes BOTH `code` and `detail["code"]` — that is exactly where

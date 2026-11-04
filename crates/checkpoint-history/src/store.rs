@@ -373,10 +373,4 @@ pub mod defaults {
     pub use crate::graph::DIVERGENCE_LIMIT;
     pub use crate::graph::{GraphDetail, DEFAULT_GRAPH_BUDGET_BYTES};
     pub use crate::records::TRAVERSE_LIMIT;
-
-    /// The default `read_graph` zoom level.
-    pub const GRAPH_DETAIL: GraphDetail = GraphDetail::Full;
-    pub const GRAPH_BUDGET_BYTES: u64 = DEFAULT_GRAPH_BUDGET_BYTES;
-    pub const LOG_LIMIT: i64 = 20;
-    pub const JOURNAL_HISTORY_LIMIT: i64 = 10;
 }

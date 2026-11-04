@@ -3,7 +3,7 @@ use super::support::{initialize, run, run_paused, tree_bytes, TempDir};
 #[test]
 fn take_swapped_root_after_planning_refuses_without_store_or_tree_effects() {
     let temp = TempDir::new("take-root-swap");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     let before_store = tree_bytes(&temp.0.join(".checkpoints"));
     let original = temp.0.join("original");
@@ -34,7 +34,7 @@ fn take_swapped_root_after_planning_refuses_without_store_or_tree_effects() {
 #[test]
 fn take_source_tip_moved_after_planning_refuses_without_take_effects() {
     let temp = TempDir::new("take-source-race");
-    initialize(&temp.0, false);
+    initialize(&temp.0);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     let mut after_save_store = Vec::new();
     let mut after_save_tree = Vec::new();
