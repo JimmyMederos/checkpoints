@@ -69,7 +69,9 @@ pub struct GitFacts {
 pub(crate) enum GitError {
     Missing,
     Io(String),
+    /// git exited with a status other than 0 (kept), and said `stderr`.
     Failed {
+        code: i32,
         stderr: String,
     },
     /// git did not answer in time and was killed.
@@ -86,7 +88,7 @@ impl GitError {
         match self {
             GitError::Missing => "the git executable was not found".to_string(),
             GitError::Io(message) => format!("git could not be run: {message}"),
-            GitError::Failed { stderr } => format!("git failed: {}", failure_line(stderr)),
+            GitError::Failed { stderr, .. } => format!("git failed: {}", failure_line(stderr)),
             GitError::TimedOut { seconds } => format!(
                 "git did not answer within {seconds} s and was stopped (set \
                  {GIT_TIMEOUT_ENV} to allow longer)"
@@ -209,6 +211,40 @@ fn run_full(
     input: Option<Vec<u8>>,
     args: &[&str],
 ) -> Result<Vec<u8>, GitError> {
+    let out = run_raw(root, config, &[], index, input, args)?;
+    if out.code == 0 {
+        Ok(out.stdout)
+    } else {
+        Err(GitError::Failed {
+            code: out.code,
+            stderr: out.stderr,
+        })
+    }
+}
+
+/// What a git that ran to its end said: its exit status, stdout and stderr.
+pub(crate) struct RawOut {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+/// Run git as [`run_writing`]'s environment does (`config` settings, the
+/// redirecting variables removed), with `env` set on top (`GIT_DIR`,
+/// `GIT_WORK_TREE` for a private registration), and return whatever it
+/// said with its exit status. A git that did not run to its end is an
+/// error: a signal (`Killed`), the deadline, a spawn failure, and an outer
+/// git that reports a child of its own killed by a signal ("died of
+/// signal"): none of them said anything (review of the hardening, finding
+/// 5).
+pub(crate) fn run_raw(
+    root: &Path,
+    config: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+    args: &[&str],
+) -> Result<RawOut, GitError> {
     let mut command = Command::new("git");
     command.args(["-c", "core.fsmonitor=false"]);
     for setting in config {
@@ -238,6 +274,9 @@ fn run_full(
             command.env_remove(name);
         }
     }
+    for (name, value) in env {
+        command.env(name, value);
+    }
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
@@ -248,15 +287,18 @@ fn run_full(
             Bounded::Wait(message) => GitError::Io(message),
             Bounded::TimedOut { seconds } => GitError::TimedOut { seconds },
         })?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else if output.status.code().is_none() {
-        Err(GitError::Killed)
-    } else {
-        Err(GitError::Failed {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+    let Some(code) = output.status.code() else {
+        return Err(GitError::Killed);
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if code != 0 && stderr.contains("died of signal") {
+        return Err(GitError::Killed);
     }
+    Ok(RawOut {
+        code,
+        stdout: output.stdout,
+        stderr,
+    })
 }
 
 /// How long `systemctl` (a session's scope) or `sudo` (`--sudo-scan`) may
@@ -461,7 +503,7 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
         ],
     ) {
         Ok(out) => out,
-        Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => {
+        Err(GitError::Failed { stderr, .. }) if stderr.contains("not a git repository") => {
             // "Not a repository" is only an answer where there is no `.git`.
             // A `.git` that git cannot make sense of (a damaged HEAD, say) is
             // a repository we cannot read, which must never read as "none".
@@ -610,7 +652,7 @@ pub fn history_snapshot(root: &Path) -> Result<Option<String>, String> {
             Ok(out) => acc.extend_from_slice(&out),
             // An unborn HEAD or a detached one answers "no" to a question,
             // quietly: that is a fact, part of the snapshot.
-            Err(GitError::Failed { stderr }) if silent_no && stderr.trim().is_empty() => {
+            Err(GitError::Failed { stderr, .. }) if silent_no && stderr.trim().is_empty() => {
                 acc.extend_from_slice(b"no");
             }
             // Anything else that went wrong (git missing, a deadline, a

@@ -319,7 +319,7 @@ pub fn probe(root: &Path) -> VcsReclaim {
         ],
     ) {
         Ok(out) => text(out),
-        Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => {
+        Err(GitError::Failed { stderr, .. }) if stderr.contains("not a git repository") => {
             // See git::probe: a `.git` that git cannot describe is "cannot
             // tell", never "no repository here".
             return match crate::git::vcs_entry_at(root, &[".git"]) {
