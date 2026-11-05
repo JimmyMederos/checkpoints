@@ -389,8 +389,8 @@ pub(super) fn plan_target(
         ));
     }
     // A path git still has a worktree registered at, whatever the branch
-    // mode: `git worktree repair` would point the new tree at that
-    // registration, its branch and its index (review round 5, finding 1).
+    // mode: the new registration would name the same tree as that one, its
+    // branch and its index (review round 5, finding 1).
     if let Some(reg) = crate::restore::git::registered_at(common_dir, &target) {
         return Err(refusal(
             "ws/new-target-registered",

@@ -9,13 +9,15 @@
 //!   removes only the worktree's registration). The restored tree is
 //!   registered with it again ONLY when the branch still points at the
 //!   recorded commit and no worktree has it checked out (a detached HEAD:
-//!   when the commit is still there). `git worktree add --no-checkout`
-//!   registers a scratch directory beside the target (nothing is checked
-//!   out, no file is written but the `.git` file), that `.git` file is moved
-//!   into the restored tree, `git worktree repair` points the registration at
-//!   it, and `git read-tree HEAD` fills the index without touching a file:
-//!   `git status` then shows exactly the edits and untracked files the tree
-//!   had when it was reclaimed. No ref is created, moved or deleted.
+//!   when the commit is still there). It is registered the way `ws new`
+//!   registers ([`crate::register`]; no `git worktree add` or `repair`): a
+//!   private registration whose index `git read-tree` of the commit fills
+//!   without touching a file, published with one no-replace rename, then the
+//!   tree placed behind the `placing` sentinel: `git status` then shows
+//!   exactly the edits and untracked files the tree had when it was
+//!   reclaimed. No ref is created, moved or deleted. A commit git cannot
+//!   vouch for is never taken for gone: the plan refuses, and `--files-only`
+//!   is the owner's way to bring the files back without git.
 //!   Otherwise (the branch moved on, is checked out elsewhere, the commit or
 //!   the repository is gone, or a registration ckpt cannot prove is its own
 //!   is there) the files are restored alone, and the output says in words
@@ -31,9 +33,10 @@
 //!   linked worktree, a record from before the facts were recorded): files
 //!   only, and the output says which.
 //!
-//! Every git call goes through [`crate::git::run`] / `run_writing`: the
-//! environment that redirects git is removed, fsmonitor and (for the calls
-//! that write) hooks are off, and a git that hangs is killed.
+//! Every git call goes through [`crate::git::run`] or
+//! [`crate::register::gitio`]: the environment that redirects git is
+//! removed, fsmonitor and (for the calls that write) hooks are off, and a
+//! git that hangs is killed.
 
 use std::path::{Path, PathBuf};
 

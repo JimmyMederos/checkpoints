@@ -953,7 +953,7 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   placed and is forgotten (the next run imports afresh).
 - **Registered, then placed.** ckpt never runs `git worktree add` or `git
   worktree repair`. Everything is built privately first: the registration
-  in P, `<common>/ckpt-staging/<ws>-<op>/` (`commondir`, `gitdir` naming
+  in P, `<common>/ckpt-staging/.ckpt-wsnew-<ws>-<op>/` (`commondir`, `gitdir` naming
   `<target>/.git`, HEAD, the index, the project's `config.worktree`
   without `core.bare`/`core.worktree`, and `locked`, whose reason is the
   run's nonce, `ckpt <nonce>`), and the tree in S,

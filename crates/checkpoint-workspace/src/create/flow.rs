@@ -64,7 +64,11 @@ impl Run<'_> {
             .unwrap_or_else(|| RegisterInfo {
                 private: admin::private_path(
                     &self.plan.common_dir,
-                    &format!("{}-{}", self.record.workspace_id, self.create().op),
+                    &format!(
+                        ".ckpt-wsnew-{}-{}",
+                        self.record.workspace_id,
+                        self.create().op
+                    ),
                 )
                 .to_string_lossy()
                 .into_owned(),

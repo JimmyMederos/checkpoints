@@ -51,12 +51,8 @@ pub(crate) fn gitdir_of(admin: &Path) -> Option<PathBuf> {
 /// The registration must also point BACK at this `.git` (its `gitdir` file
 /// names it), so a `.git` file copied from another worktree is never taken
 /// for this one's: acting on it would move that worktree's HEAD and index.
-/// The one other back-pointer accepted is a `.git` in a ckpt scratch
-/// directory beside the tree (`.ckpt-*/<tree name>/.git`): where `ws new`
-/// and `ws restore` register a worktree before its `.git` moves in, so a run
-/// that stopped between the move and `git worktree repair` is recognised,
-/// the scratch already gone or not (its path then compared lexically below
-/// the nearest directory that resolves: review round 7, finding 1).
+/// Only for registrations ckpt did not make: its own are found by their
+/// exact lock ([`crate::register::admin::find_by_lock`]).
 pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     // A regular file of a `.git` file's size only: never a symlink, a FIFO
     // or a device, never an unbounded read (review round 9).

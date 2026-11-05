@@ -180,9 +180,12 @@ pub(super) fn new_record(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let register = crate::registry::RegisterInfo {
-        private: crate::register::admin::private_path(&plan.common_dir, &format!("{id}-{op}"))
-            .to_string_lossy()
-            .into_owned(),
+        private: crate::register::admin::private_path(
+            &plan.common_dir,
+            &format!(".ckpt-wsnew-{id}-{op}"),
+        )
+        .to_string_lossy()
+        .into_owned(),
         wid: crate::register::admin::free_id(&plan.common_dir, &tree_name),
         manifest: Vec::new(),
     };

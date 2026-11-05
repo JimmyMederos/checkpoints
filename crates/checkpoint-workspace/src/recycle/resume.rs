@@ -456,25 +456,18 @@ pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
         .map(crate::create::git_text)
         .ok();
     let mut out = Vec::new();
-    let mut branch_command = None;
     if let (Some(branch), Some(_)) = (&info.branch, &info.git_step) {
         let full = format!("refs/heads/{branch}");
         if let Ok(tip) = git_run(common, &["rev-parse", "--verify", "--quiet", &full]) {
             let tip = crate::create::git_text(tip);
             let elsewhere = checked_out_elsewhere(common, &full, tree);
             if tip == info.commit && elsewhere.is_none() {
+                // Described, never a deletion command: a branch is the
+                // owner's to keep or drop (no `update-ref -d` is printed).
                 out.push(format!(
                     "the recycle made branch {branch} at {}, and it is still there with nothing \
-                     on it but that commit",
+                     on it but that commit: it is yours to keep or delete",
                     short(&info.commit)
-                ));
-                // Deletes the branch only while it still points at that very
-                // commit: anything committed on it since makes git refuse.
-                branch_command = Some(format!(
-                    "git -C {} update-ref -d {} {}",
-                    q(&info.common_dir),
-                    q(&full),
-                    info.commit
                 ));
             } else {
                 out.push(format!(
@@ -575,9 +568,6 @@ pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
                  to keep or remove"
                     .to_string(),
             ),
-        }
-        if let Some(command) = branch_command {
-            steps.push(format!("then `{command}`"));
         }
         out.push(format!("to drop them: {}", steps.join(", ")));
     }

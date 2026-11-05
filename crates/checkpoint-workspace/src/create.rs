@@ -30,48 +30,41 @@
 //! (`<parent>/.ckpt-wsnew-<ws>-<op>/tree`, named in the record before it is
 //! made), with the empty directory of every gitlink and the workspace
 //! marker. Every file is then `lstat`ed, still inside the container, for the
-//! index ([`index`]); the tree is synced (unless `--no-sync`) and placed with
-//! one no-replace rename. Then git: `git worktree add --no-checkout` into a
-//! scratch beside it, its `.git` moved in, `git worktree repair`, and the
-//! prepared index installed (the `ws restore` attach, [`crate::restore::git`]).
-//! No repository filter or hook runs at any point. `git status` right after
-//! is clean and has nothing to re-read.
+//! index ([`index`]). No repository filter or hook runs at any point. `git
+//! status` right after is clean and has nothing to re-read.
 //!
 //! **Slow path.** When a checkout could write anything but the raw blobs
 //! ([`attrs`]: filters, LFS, `ident`, CRLF conversion, working-tree
 //! encodings, `core.symlinks=false`, sparse checkout, submodule recursion),
-//! or the reader cannot read the repository or the tree, `git worktree add`
-//! does the checkout (filters run, hooks do not) and the result is
-//! registered. The output says which path ran and why.
+//! or the reader cannot read the repository or the tree, git does the
+//! checkout into the same private container through the run's private
+//! registration (`GIT_DIR=<P> GIT_WORK_TREE=<S>/tree git read-tree -u
+//! --reset`: filters run, hooks do not). The output says which path ran and
+//! why.
+//!
+//! **Registration, then placement** ([`crate::register`]; the design is the
+//! atomic registration of 2026-11-05). ckpt never runs `git worktree add` or
+//! `git worktree repair`: the registration is built privately under
+//! `<common>/ckpt-staging/`, the branch made create-only, the registration
+//! published with one no-replace rename into `<common>/worktrees/`, and the
+//! tree placed with one no-replace rename behind a durable `placing`
+//! sentinel. Each step is recorded before it is taken.
 //!
 //! **Record.** A `creating` record (schema 2) is written before anything
-//! outside the store is touched; it names the staging container and the git
-//! scratch. The record becomes `ready` (backend `created`) only after git is
-//! attached. See the crash rules below.
+//! outside the store is touched; it names the staging container and the
+//! private registration. The record becomes `ready` (backend `created`) only
+//! once the tree is placed and its links are proven, and ckpt's lock (`ckpt
+//! <nonce>`) is removed last.
 //!
-//! **Interrupted.** A crash before the rename leaves the target absent, the
-//! staging container (inert: nothing reads it) and the `creating` record;
-//! `ws new <name> --abandon` removes both, `--continue` removes the container
-//! and starts the tree again. A crash after the rename leaves the whole tree
-//! at the target with its marker. Every resume asks one rule first
-//! ([`own::ownership`], shared with `ws restore`): what git holds at the
-//! target is this run's only when its registration carries the run's lock
-//! (`ckpt <nonce>`, on from the `git worktree add` until the record is
-//! `ready`), at the planned ref and commit, with no other `.git` there.
-//! Then `--continue` finishes git (resuming the `ws restore` attach where it
-//! stopped; the index is filled while the registration is still in the
-//! scratch, before its `.git` moves into the tree, so git never works in the
-//! tree without one: H157) and the record. Anything else is never finished:
-//! `--continue` names only `--abandon`. `--abandon` lets go in every state
-//! ([`own::release`]), a tree this run provably made included: the record
-//! and the run's own lock go, ckpt's marker is removed, and the tree, its
-//! branch, its commits and any `.git` stay as they are. A plain rerun names
-//! the interrupted operation and refuses.
-//!
-//! **Nothing placed is ever deleted.** The staging container only ever holds
-//! a tree that was never public; no code path moves a placed tree back into
-//! one. When git refuses after the rename (a branch made meanwhile), ckpt
-//! lets go of the tree the same way and says what is there (HAZARDS H148).
+//! **Interrupted.** `--continue` and `--abandon` decide in one place,
+//! [`crate::register::resume`], from the record's phase and read-only
+//! evidence. Before the sentinel the tree was never public: what is private
+//! is built again or removed. After it nothing of the tree is deleted or
+//! rewritten: `--continue` only places a tree still in staging and finishes
+//! one whose `.git` and registration name each other with the planned HEAD;
+//! anything else names only `--abandon`, which removes ckpt's lock and
+//! marker and keeps the rest (HAZARDS H148, H155). A plain rerun names the
+//! interrupted operation and refuses.
 
 pub mod attrs;
 pub mod import;

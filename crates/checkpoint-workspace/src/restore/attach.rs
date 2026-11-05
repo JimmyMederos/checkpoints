@@ -158,9 +158,12 @@ impl Run<'_> {
         if self.op.register.is_none() {
             let target_name = self.target_name()?;
             self.op.register = Some(RegisterInfo {
-                private: admin::private_path(&common, &format!("{}-{}", self.id(), self.op.op))
-                    .to_string_lossy()
-                    .into_owned(),
+                private: admin::private_path(
+                    &common,
+                    &format!(".ckpt-restore-{}-{}", self.id(), self.op.op),
+                )
+                .to_string_lossy()
+                .into_owned(),
                 wid: admin::free_id(&common, &target_name),
                 manifest: Vec::new(),
             });

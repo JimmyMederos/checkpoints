@@ -173,7 +173,7 @@ fn unfinished_workspaces_are_refused() {
     }
     let (w, c1, _) = world("unfinished");
     let out = w.ckpt_crash(
-        "ws-new:placed-git-unattached",
+        "ws-new:placed-recorded",
         &["ws", "new", "half", "--rev", &c1],
     );
     assert_ne!(out.code, 0);

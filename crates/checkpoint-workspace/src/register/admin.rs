@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use super::gitio::{self, Answer, Head};
 
-/// Where P lives: `<common>/ckpt-staging/<op>`.
+/// Where P lives: `<common>/ckpt-staging/<name>`, named with the
+/// operation's staging grammar (`.ckpt-wsnew-<ws>-<op>`,
+/// `.ckpt-restore-<ws>-<op>`), the same as its staging container S.
 pub(crate) fn private_path(common: &Path, op: &str) -> PathBuf {
     common.join("ckpt-staging").join(op)
 }
