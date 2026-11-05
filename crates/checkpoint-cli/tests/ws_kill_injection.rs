@@ -20,8 +20,9 @@
 //! once per mode/action; divergence and missing positions fail, never skip.
 //!
 //! Linux qualification on product baseline `bcac958a`: 791 counted mutations,
-//! all 488 sampled positions reached in 438 seconds; the three-test invocation
-//! with `--test-threads=1` took 457 seconds. Full mode would schedule 6,328 cells
+//! 61 distinct positions expanded to 488 mode/action cells, all reached in
+//! 438 seconds. The three-test invocation with `--test-threads=1` took 457
+//! seconds. Full mode would schedule 6,328 cells
 //! (about 95 minutes at the sampled rate, an estimate, not a measured full run).
 //! It is therefore opt-in. Counts and timings change with the product and host.
 //!
