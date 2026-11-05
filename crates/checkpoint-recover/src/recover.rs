@@ -698,6 +698,7 @@ mod tests {
             }
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let fixture = Fixture(std::env::temp_dir().join(format!(
             "ckpt-recover-acquired-root-{}-{}",
             std::process::id(),

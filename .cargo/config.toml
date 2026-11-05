@@ -1,0 +1,9 @@
+# Every test's scratch goes under one directory that only ckpt's tests use,
+# so leftovers from killed or panicked runs never mix with anything else in
+# /tmp and the whole directory is safe to remove while no test is running.
+# `std::env::temp_dir()` follows TMPDIR on Unix (Windows uses TMP/TEMP and is
+# unaffected). Not inside the repository: tests rely on their scratch being
+# outside any git repository and any `.checkpoints` store. An explicitly set
+# TMPDIR is kept (`force = false`).
+[env]
+TMPDIR = { value = "/tmp/ckpt-tests", force = false }

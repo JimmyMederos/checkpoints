@@ -13,6 +13,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let path = std::env::temp_dir().join(format!(
             "ckpt-size-report-{label}-{}-{}",
             std::process::id(),

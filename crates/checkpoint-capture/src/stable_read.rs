@@ -494,6 +494,7 @@ mod buffer_tests {
 
     #[test]
     fn retry_releases_the_old_capacity_before_reserving_the_new_observation() {
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let path = std::env::temp_dir().join(format!("ckpt-retry-capacity-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         let file = path.join("file");

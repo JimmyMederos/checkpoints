@@ -1,7 +1,31 @@
 use super::*;
 
-fn scratch() -> PathBuf {
-    fresh_directory(&std::env::temp_dir()).unwrap()
+/// One test's run directory, removed when the test ends. The driver itself
+/// keeps every run it makes (there is no recursive cleanup in it); its own
+/// tests must not leave thousands of `ckpt-perf-*` directories in /tmp.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch() -> Scratch {
+    Scratch(fresh_directory(&std::env::temp_dir()).unwrap())
 }
 
 #[test]

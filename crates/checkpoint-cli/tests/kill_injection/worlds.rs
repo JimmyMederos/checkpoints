@@ -85,6 +85,7 @@ pub struct Run {
 /// an orphan retaining stdout from blocking output collection after exit.
 pub fn run(mut command: Command) -> Run {
     static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
     let stem = std::env::temp_dir().join(format!(
         "ckpt-kill-output-{}-{}",
         std::process::id(),
@@ -176,6 +177,7 @@ impl World {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(32)
             .collect();
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let base = std::env::temp_dir().join(format!(
             "ckpt-kill-{tag}-{}-{}",
             std::process::id(),

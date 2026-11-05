@@ -22,6 +22,7 @@ impl TempDir {
     pub fn new(label: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         for _ in 0..100 {
+            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
             let candidate = std::env::temp_dir().join(format!(
                 "ckpt-recover-test-{label}-{}-{}",
                 std::process::id(),

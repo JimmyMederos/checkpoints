@@ -306,6 +306,7 @@ fn already_open_queries_still_refuse_zero_time_budgets() {
         }
     }
 
+    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
     let path = std::env::temp_dir().join(format!(
         "ckpt-gitread-open-budget-{}",
         std::time::SystemTime::now()
