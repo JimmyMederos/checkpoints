@@ -456,19 +456,23 @@ impl Run<'_> {
                             self.record_op()?;
                         }
                         let outcome = git::attach(&attach, &parent, &self.plan.target, &scratch);
-                        let dotgit = self.plan.target.join(".git");
                         if outcome.kind == "attached" {
                             // Its lock stays on until the record is ready, so
                             // a resume proves it again whatever this write did.
                             self.op.git = Some("attached".to_string());
                             let _ = self.record_op();
-                        } else if git::registration_of(&dotgit, &attach.common_dir).is_some_and(
-                            |a| git::locked_with(&a, &lock) && git::dangling(&a, &dotgit),
-                        ) {
-                            // This restore's own registration, still naming
-                            // the scratch (`repair` failed): finishing would
-                            // leave it prunable. The restore stops with its
-                            // lock kept; the next run repairs it.
+                        } else if outcome.kind == "partial"
+                            && !git::locked_by(&attach.common_dir, &lock).is_empty()
+                        {
+                            // A git step on this restore's own registration
+                            // failed part way (a git that died, `repair` that
+                            // could not write): the restore stays `restoring`
+                            // with its lock, never `ready` around a git that
+                            // is half done, and the next run takes it up
+                            // where it stopped (review of the hardening,
+                            // finding 4). What is not this restore's is
+                            // decided by the verdict on that run, before any
+                            // git step.
                             return Err(git_unfinished(
                                 &self.plan.record.name,
                                 outcome.detail.clone(),

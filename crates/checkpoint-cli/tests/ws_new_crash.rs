@@ -140,10 +140,14 @@ const CASES: &[(&str, bool, bool)] = &[
     // The slow path only (`git worktree add`): the worktree is made under
     // this run's lock, the marker not yet written. The resume tells it by
     // the lock (review round 5, finding 3).
-    ("ws-new:git-added-unmarked", true, false),
-    // The slow path only: the marker excluded from git, not written yet
-    // (H159).
-    ("ws-new:excluded-unmarked", true, false),
+    // The slow path only, which checks out in its private scratch: nothing is
+    // at the target until the whole tree is renamed there.
+    ("ws-new:git-added-unmarked", false, false),
+    // The marker excluded from git, not written yet (H159).
+    ("ws-new:excluded-unmarked", false, false),
+    ("ws-new:marked-unplaced", false, false),
+    // Renamed into place, git not pointed at it yet.
+    ("ws-new:placed-unrepaired", true, true),
     ("ws-new:attached-record-unfinished", true, true),
     // The record is ready; ckpt's lock is still on (review round 8: it goes
     // last). The next ckpt command that reads the record removes it.
@@ -151,7 +155,12 @@ const CASES: &[(&str, bool, bool)] = &[
 ];
 
 /// The seams only the slow path (`git worktree add`) reaches.
-const SLOW_ONLY: &[&str] = &["ws-new:git-added-unmarked", "ws-new:excluded-unmarked"];
+const SLOW_ONLY: &[&str] = &[
+    "ws-new:git-added-unmarked",
+    "ws-new:excluded-unmarked",
+    "ws-new:marked-unplaced",
+    "ws-new:placed-unrepaired",
+];
 
 #[test]
 fn every_ws_new_seam_is_killed_and_recovered() {
@@ -717,9 +726,10 @@ fn review_r5_ws_new_offers_update_ref_d_of_a_checked_out_branch() {
     );
 }
 
-/// Round 5, finding 3: an abandon of a slow-path run stopped right after
-/// `git worktree add` keeps the worktree (git's own, every file kept), lets
-/// go of the run's lock on it, and says so.
+/// Round 5, finding 3, as the hardening leaves it: a slow-path run stopped
+/// right after its `git worktree add`, which now checks out in the run's
+/// private scratch. Nothing is at the target; `--abandon` removes that
+/// never-placed checkout and the run's lock with it, and keeps the branch.
 #[test]
 fn review_r5_abandon_after_the_add_unlocks_and_keeps_the_worktree() {
     let w = World::new("rv5-abandon-added");
@@ -728,19 +738,25 @@ fn review_r5_abandon_after_the_add_unlocks_and_keeps_the_worktree() {
     w.git(&w.proj(), &["add", "-A"]);
     w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
     kill(&w, "ws-new:git-added-unmarked", &[]);
-    let ws = w.ws("agent");
+    let target = std::path::PathBuf::from(text(&creating(&w)[0], &["path"]));
+    assert!(
+        !target.exists(),
+        "nothing is at the target before it is whole"
+    );
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
     assert!(
         list.contains("locked ckpt "),
         "made under the run's lock: {list}"
     );
-    let before = snapshot(&ws);
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_eq!(out.code, 0, "{said}");
-    assert!(said.contains("registered as a worktree"), "{said}");
-    assert_eq!(snapshot(&ws), before, "every file kept");
+    assert!(said.contains("was never placed"), "{said}");
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
     assert!(!list.contains("locked"), "{list}");
     assert!(creating(&w).is_empty());
+    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
+    assert!(w
+        .git(&w.proj(), &["branch", "--list", "agent"])
+        .contains("agent"));
 }

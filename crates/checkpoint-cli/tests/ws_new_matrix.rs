@@ -451,6 +451,14 @@ fn matrix_excluded_unmarked() {
     run_seam("ws-new:excluded-unmarked");
 }
 #[test]
+fn matrix_marked_unplaced() {
+    run_seam("ws-new:marked-unplaced");
+}
+#[test]
+fn matrix_placed_unrepaired() {
+    run_seam("ws-new:placed-unrepaired");
+}
+#[test]
 fn matrix_attached_record_unfinished() {
     run_seam("ws-new:attached-record-unfinished");
 }
@@ -473,6 +481,8 @@ fn every_ws_new_seam_is_in_the_matrix() {
         "ws-new:git-indexed-unmoved",
         "ws-new:index-written-unlinked",
         "ws-new:excluded-unmarked",
+        "ws-new:marked-unplaced",
+        "ws-new:placed-unrepaired",
         "ws-new:attached-record-unfinished",
         "ws-new:ready-lock-unremoved",
     ];
@@ -495,7 +505,10 @@ fn gap_slow_add_killed_before_checkout() {
     let target = PathBuf::from(text(&rec, &["path"]));
     let nonce = text(&rec, &["create", "marker_nonce"]).to_string();
     let commit = text(&rec, &["create", "commit"]).to_string();
-    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    // Where the slow path's add checks out: the run's own scratch (the tree
+    // is renamed to the target once whole).
+    let at = PathBuf::from(text(&rec, &["create", "git_temp"])).join(target.file_name().unwrap());
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     w.git(
         &w.proj(),
         &[
@@ -508,7 +521,7 @@ fn gap_slow_add_killed_before_checkout() {
             &format!("ckpt {nonce}"),
             "-b",
             "agent",
-            target.to_str().unwrap(),
+            at.to_str().unwrap(),
             &commit,
         ],
     );

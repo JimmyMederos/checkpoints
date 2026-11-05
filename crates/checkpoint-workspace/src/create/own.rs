@@ -81,22 +81,27 @@ pub(super) fn ownership(run: &Run<'_>, holds: &GitHolds) -> Owned {
         .join(run.target_name());
     let fast = run.plan.method == Method::Fast;
     let reason = lock_reason(run);
+    // Both paths register in the scratch first (the slow path checks the
+    // whole tree out there): a registration there that carries the run's
+    // lock is the run's.
     let claim = crate::restore::git::Claim {
         common: &run.plan.common_dir,
         target: &run.plan.target,
-        scratch_tree: fast.then_some(scratch_tree.as_path()),
+        scratch_tree: Some(scratch_tree.as_path()),
         reason: &reason,
         head: &run.plan.commit,
         branch: run.plan.branch.as_deref(),
     };
     match crate::restore::git::verdict(&claim) {
         crate::restore::git::Verdict::NotOurs(why) => Owned::NotOurs(why),
-        crate::restore::git::Verdict::Ours(true) if !run.placed() => Owned::NotOurs(format!(
+        crate::restore::git::Verdict::Ours(true) if fast && !run.placed() => {
+            Owned::NotOurs(format!(
             "the worktree git registered in {} carries this run's lock, but the tree at {} does \
              not carry this run's marker",
             run.parent_path().join(run.git_temp_name()).display(),
             run.plan.target.display()
-        )),
+        ))
+        }
         crate::restore::git::Verdict::Nothing if !fast && run.placed() => Owned::NotOurs(format!(
             "git holds no registration of {} any more{}",
             run.plan.target.display(),

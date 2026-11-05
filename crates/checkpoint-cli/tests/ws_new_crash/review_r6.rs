@@ -209,9 +209,10 @@ fn review_r6_fast_commit_after_attach_is_stuck_both_ways() {
     assert!(!list.contains("locked"), "{list}");
 }
 
-/// R6 (wording fix 5, `git worktree move`): a slow-path run stopped right
-/// after its `git worktree add` (the worktree still carries the run's
-/// lock); the owner commits in it, so the resume does not adopt it and
+/// R6 (wording fix 5, `git worktree move`): a slow-path run stopped once
+/// its tree was placed (since the hardening the add checks out in a private
+/// scratch, so this is the first point the owner can reach it; the worktree
+/// still carries the run's lock); the owner commits in it, so the resume does not adopt it and
 /// says to move it away with `git worktree move`. git refuses to move a
 /// locked worktree, so the printed advice failed. Now it unlocks first.
 #[test]
@@ -221,7 +222,7 @@ fn review_r6_worktree_move_advice_fails_on_the_runs_own_lock() {
     write(&w.proj(), "lines.txt", "a\nb\n");
     w.git(&w.proj(), &["add", "-A"]);
     w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
-    kill(&w, "ws-new:git-added-unmarked", &[]);
+    kill(&w, "ws-new:placed-unrepaired", &[]);
     let ws = w.ws("agent");
     write(&ws, "work.txt", "committed work\n");
     w.git(&ws, &["add", "work.txt"]);

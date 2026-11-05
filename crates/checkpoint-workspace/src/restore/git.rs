@@ -752,9 +752,9 @@ pub(crate) fn attach(
     // The index was filled before the move. One missing now was removed by
     // hand (no `git add` could have made a partial one: an index existed the
     // whole time git could work here): it is filled again from HEAD.
-    if admin.as_ref().is_some_and(|a| !a.join("index").exists()) {
-        if let Err(err) = run_writing(target, &["read-tree", "HEAD"]) {
-            return step_failed("filling the worktree's index", err.reason(), Vec::new());
+    if let Some(admin) = admin.as_ref().filter(|a| !a.join("index").exists()) {
+        if let Err(why) = index_from_head(target, admin, attach.durable, false) {
+            return step_failed("filling the worktree's index", why, Vec::new());
         }
     }
     // No `update-index --refresh`: it hashes the working files through the
@@ -799,9 +799,87 @@ fn fill_index(attach: &Attach, admin: Option<&Path>, scratch_tree: &Path) -> Res
             Err(_) => {}
         }
     }
-    run_writing(scratch_tree, &["read-tree", "HEAD"])
-        .map(|_| ())
-        .map_err(|err| err.reason())
+    index_from_head(scratch_tree, admin, attach.durable, false)
+}
+
+/// ckpt's own name for an index it is building in `admin` (git's lock on it
+/// is `index.ckpt-new.lock`, ckpt's too).
+fn index_temp(admin: &Path) -> std::path::PathBuf {
+    admin.join("index.ckpt-new")
+}
+
+/// Remove what a crashed run of ckpt left of its own index build.
+fn clear_index_temp(admin: &Path) -> std::io::Result<()> {
+    let temp = index_temp(admin);
+    for path in [temp.clone(), temp.with_file_name("index.ckpt-new.lock")] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Make the built `index.ckpt-new` the registration's `index`: hard-linked
+/// (never replacing one that is there), or, for a tree no one else can see
+/// yet (`replace`), renamed over it.
+fn publish_index(admin: &Path, durable: bool, replace: bool) -> std::io::Result<()> {
+    let temp = index_temp(admin);
+    let index = admin.join("index");
+    if replace {
+        std::fs::rename(&temp, &index)?;
+    } else {
+        let linked = std::fs::hard_link(&temp, &index);
+        let _ = std::fs::remove_file(&temp);
+        linked?;
+    }
+    if durable {
+        if let Ok(dir) = std::fs::File::open(admin) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// The index of the registration `admin` (whose tree is `tree`) from HEAD,
+/// built under ckpt's own name (`GIT_INDEX_FILE`), so git's `index.lock` is
+/// never taken (H158, review of the hardening, findings 2 and 4), then
+/// published. A git that died after writing it whole (its exit says failure,
+/// the index it left says HEAD) counts as done. With `replace` false an
+/// index that is there already is kept.
+pub(crate) fn index_from_head(
+    tree: &Path,
+    admin: &Path,
+    durable: bool,
+    replace: bool,
+) -> Result<(), String> {
+    clear_index_temp(admin).map_err(|err| err.to_string())?;
+    let temp = index_temp(admin);
+    if let Err(err) = crate::git::run_writing_on_index(tree, &temp, &["read-tree", "HEAD"]) {
+        let whole = temp.is_file()
+            && crate::git::run_on_index(
+                tree,
+                &temp,
+                None,
+                &["diff", "--cached", "--quiet", "HEAD"],
+            )
+            .is_ok();
+        if !whole {
+            let _ = clear_index_temp(admin);
+            return Err(err.reason());
+        }
+    }
+    if durable {
+        if let Ok(file) = std::fs::File::open(&temp) {
+            let _ = file.sync_all();
+        }
+    }
+    match publish_index(admin, durable, replace) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && !replace => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// Install `bytes` as `<admin>/index`: written to ckpt's own `index.ckpt-new`
@@ -811,13 +889,8 @@ fn fill_index(attach: &Attach, admin: Option<&Path>, scratch_tree: &Path) -> Res
 /// one in git's way).
 fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<()> {
     use std::io::Write as _;
-    let temp = admin.join("index.ckpt-new");
-    let index = admin.join("index");
-    match std::fs::remove_file(&temp) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
+    clear_index_temp(admin)?;
+    let temp = index_temp(admin);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -831,15 +904,7 @@ fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<(
         return Err(err);
     }
     crash_point("ws-new:index-written-unlinked");
-    let linked = std::fs::hard_link(&temp, &index);
-    let _ = std::fs::remove_file(&temp);
-    linked?;
-    if durable {
-        if let Ok(dir) = std::fs::File::open(admin) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
+    publish_index(admin, durable, false)
 }
 
 /// A plan that refuses a missing scratch name: the caller always has one.

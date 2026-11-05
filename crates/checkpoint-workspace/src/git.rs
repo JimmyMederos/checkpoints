@@ -179,6 +179,17 @@ pub(crate) fn run_on_index(
     run_full(root, &[], Some(index), input, args)
 }
 
+/// [`run_writing`] with git's index at `index` (`GIT_INDEX_FILE`): git then
+/// takes `<index>.lock`, never the worktree's own `index.lock`, so a git
+/// killed part way leaves nothing in the way of the next git (H158).
+pub(crate) fn run_writing_on_index(
+    root: &Path,
+    index: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>, GitError> {
+    run_full(root, &["core.hooksPath=/dev/null"], Some(index), None, args)
+}
+
 pub(crate) fn run_configured(
     root: &Path,
     config: &[&str],

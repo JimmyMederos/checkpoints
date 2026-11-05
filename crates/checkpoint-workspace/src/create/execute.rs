@@ -172,12 +172,14 @@ pub(super) fn new_record(
             .to_string_lossy()
             .into_owned()
     });
-    let git_temp = fast.then(|| {
+    // Both paths register in a scratch of this operation's own first (the
+    // slow path checks the whole tree out there).
+    let git_temp = Some(
         parent
             .join(format!("{STAGING_PREFIX}{id}-{op}-git"))
             .to_string_lossy()
-            .into_owned()
-    });
+            .into_owned(),
+    );
     let now = now_iso();
     Ok(Record {
         workspace_id: id,
@@ -244,6 +246,29 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
     // step keeps failing included (H158, H161). Nothing says to reclaim or
     // finish a tree this run cannot prove is its own (review round 6,
     // findings 2 and 3).
+    // The slow path's checkout still in its private scratch (never at the
+    // target, never seen by anyone: git's files from HEAD and this run's
+    // marker) goes with the run, as unplaced staging does; its branch stays.
+    if create.method != "fast" {
+        if let Some(_admin) = super::slow::ours_in_scratch(&run) {
+            let stree = super::slow::scratch_tree(&run);
+            let stree_text = stree.to_string_lossy().into_owned();
+            if crate::git::run_writing(
+                &run.plan.common_dir,
+                &["worktree", "remove", "--force", "--force", &stree_text],
+            )
+            .is_ok()
+            {
+                if let Ok(parent) = PlatformRootedDir::open(&run.parent_path()) {
+                    let _ = parent.remove_empty_dir(&run.git_temp_name());
+                }
+                notes.push(format!(
+                    "removed the checkout this run's `git worktree add` had made in its own                      scratch {} (it was never placed)",
+                    stree.display()
+                ));
+            }
+        }
+    }
     let holds = git_holds(&run);
     let why_not_ours = match ownership(&run, &holds) {
         Owned::NotOurs(why) if holds.has_it() => Some(why),

@@ -133,6 +133,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:git-indexed-unmoved",
     "ws-new:index-written-unlinked",
     "ws-new:excluded-unmarked",
+    "ws-new:marked-unplaced",
+    "ws-new:placed-unrepaired",
     "ws-new:attached-record-unfinished",
     "ws-new:ready-lock-unremoved",
     // `ckpt ws new --recycle`: a released tree turned into a new workspace in
@@ -215,6 +217,8 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:git-indexed-unmoved",
     "ws-new:index-written-unlinked",
     "ws-new:excluded-unmarked",
+    "ws-new:marked-unplaced",
+    "ws-new:placed-unrepaired",
     "ws-new:attached-record-unfinished",
     "ws-new:ready-lock-unremoved",
 ];
