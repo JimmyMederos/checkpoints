@@ -179,12 +179,18 @@ fn worktrees(common: &Path) -> Result<Vec<(String, Option<String>)>, String> {
 }
 
 /// Decide what to do about git. Asks git (read-only); writes nothing.
-pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path) -> GitPlan {
+/// `Err`: git did not answer a question the plan asks (it died, could not
+/// run, timed out): nothing is decided, and the restore stops.
+pub fn plan(
+    git: Option<&GitRecord>,
+    cleanup: Option<&VcsCleanup>,
+    target: &Path,
+) -> Result<GitPlan, String> {
     let Some(record) = git else {
         // A record from before the facts were recorded: a linked worktree
         // still says so through its cleanup.
         if let Some(cleanup) = cleanup {
-            return GitPlan::FilesOnly {
+            return Ok(GitPlan::FilesOnly {
                 layout: "linked_worktree",
                 reason: format!(
                     "the workspace was a linked worktree of {}, but its reclaim was recorded \
@@ -192,12 +198,12 @@ pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path
                     cleanup.common_dir
                 ),
                 commands: Vec::new(),
-            };
+            });
         }
-        return GitPlan::NotGit;
+        return Ok(GitPlan::NotGit);
     };
-    match record.layout.as_str() {
-        "linked_worktree" => plan_linked(record, target),
+    Ok(match record.layout.as_str() {
+        "linked_worktree" => return plan_linked(record, target),
         // Described, never scripted (review round 9): what the clone was,
         // so the owner can clone it again their own way.
         "standalone_clone" => GitPlan::FilesOnly {
@@ -229,7 +235,7 @@ pub fn plan(git: Option<&GitRecord>, cleanup: Option<&VcsCleanup>, target: &Path
             ),
             commands: Vec::new(),
         },
-    }
+    })
 }
 
 /// The registration an interrupted run of this restore began: its own
@@ -250,34 +256,49 @@ pub fn resume_plan(git: Option<&GitRecord>) -> Option<GitPlan> {
     }))
 }
 
-fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
+fn plan_linked(record: &GitRecord, target: &Path) -> Result<GitPlan, String> {
     let files_only = |reason: String, commands: Vec<String>| GitPlan::FilesOnly {
         layout: "linked_worktree",
         reason,
         commands,
     };
     let (Some(common), Some(head)) = (&record.common_dir, &record.head) else {
-        return files_only(
+        return Ok(files_only(
             "the workspace was a linked worktree with no commit recorded; the files are \
              restored without git"
                 .to_string(),
             Vec::new(),
-        );
+        ));
     };
     let common = PathBuf::from(common);
     if !common.is_dir() {
-        return files_only(
+        return Ok(files_only(
             format!(
                 "the repository {} is gone, so the files are restored without git; clone the \
                  repository again and register them with it by hand",
                 common.display()
             ),
             Vec::new(),
-        );
+        ));
     }
     let commit = format!("{head}^{{commit}}");
-    if run(&common, &["cat-file", "-e", &commit]).is_err() {
-        return files_only(
+    // Only git's own "no" (an exit status) says the commit is gone; a git
+    // that died or could not run said nothing, and the plan stops (review of
+    // the hardening: a killed git child was taken for an absent commit).
+    let present = match run(&common, &["cat-file", "-e", &commit]) {
+        Ok(_) => true,
+        Err(crate::git::GitError::Failed { .. }) => false,
+        Err(err) => {
+            return Err(format!(
+                "git did not answer whether commit {} is in {} ({})",
+                short(head),
+                common.display(),
+                err.reason()
+            ))
+        }
+    };
+    if !present {
+        return Ok(files_only(
             format!(
                 "commit {} the worktree was on is no longer in {}; the files are restored \
                  without git",
@@ -285,28 +306,27 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
                 common.display()
             ),
             Vec::new(),
-        );
+        ));
     }
     let rows = match worktrees(&common) {
         Ok(rows) => rows,
         Err(why) => {
-            return files_only(
-                format!("the repository's worktrees could not be listed ({why})"),
-                Vec::new(),
-            )
+            return Err(format!(
+                "the repository's worktrees could not be listed ({why})"
+            ))
         }
     };
     if let Some(reg) = registered_at(&common, target) {
-        return files_only(
+        return Ok(files_only(
             format!(
                 "{} (left by the reclaim, or by an abandoned recycle?)",
                 stale_registration(&common, &reg)
             ),
             Vec::new(),
-        );
+        ));
     }
     let Some(branch) = &record.branch else {
-        return GitPlan::Attach(Attach {
+        return Ok(GitPlan::Attach(Attach {
             common_dir: common,
             branch: None,
             head: head.clone(),
@@ -315,23 +335,30 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
             durable: true,
             cwd: None,
             lock: None,
-        });
+        }));
     };
     let full = format!("refs/heads/{branch}");
     let now = match run(&common, &["rev-parse", "-q", "--verify", &full]) {
         Ok(out) => text(out),
+        Err(err) if !matches!(err, crate::git::GitError::Failed { .. }) => {
+            return Err(format!(
+                "git did not answer whether branch {branch} is in {} ({})",
+                common.display(),
+                err.reason()
+            ))
+        }
         Err(_) => {
-            return files_only(
+            return Ok(files_only(
                 format!(
                     "branch {branch} no longer exists in {}; the files are restored without git",
                     common.display()
                 ),
                 Vec::new(),
-            )
+            ))
         }
     };
     if &now != head {
-        return files_only(
+        return Ok(files_only(
             format!(
                 "branch {branch} moved on since the reclaim (it was at {}, it is at {}); \
                  attaching the files to it would show the newer commits as edits, so the files \
@@ -340,21 +367,21 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
                 short(&now)
             ),
             Vec::new(),
-        );
+        ));
     }
     if let Some((path, _)) = rows
         .iter()
         .find(|(_, b)| b.as_deref() == Some(full.as_str()))
     {
-        return files_only(
+        return Ok(files_only(
             format!(
                 "branch {branch} is checked out in another worktree ({path}); the files are \
                  restored without git"
             ),
             Vec::new(),
-        );
+        ));
     }
-    GitPlan::Attach(Attach {
+    Ok(GitPlan::Attach(Attach {
         common_dir: common,
         branch: Some(branch.clone()),
         head: head.clone(),
@@ -363,7 +390,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> GitPlan {
         durable: true,
         cwd: None,
         lock: None,
-    })
+    }))
 }
 
 /// How version control came back.
@@ -514,15 +541,26 @@ pub(crate) fn attach(
             };
         }
         if !attach.new_branch {
-            if let GitPlan::FilesOnly {
-                reason, commands, ..
-            } = plan_linked(&record, target)
-            {
-                return GitOutcome {
-                    kind: "files_only",
-                    detail: reason,
-                    commands,
-                };
+            match plan_linked(&record, target) {
+                Ok(GitPlan::FilesOnly {
+                    reason, commands, ..
+                }) => {
+                    return GitOutcome {
+                        kind: "files_only",
+                        detail: reason,
+                        commands,
+                    };
+                }
+                // git said nothing: nothing is decided, and the run that
+                // called stays where it is for the next one (never `ready`).
+                Err(why) => {
+                    return GitOutcome {
+                        kind: "unanswered",
+                        detail: why,
+                        commands: Vec::new(),
+                    };
+                }
+                Ok(_) => {}
             }
         }
         // The registration itself. The scratch is made here, empty; a
@@ -575,8 +613,41 @@ pub(crate) fn attach(
         args.push(what);
         let cwd = attach.cwd.as_deref().unwrap_or(&attach.common_dir);
         if let Err(err) = run_writing(cwd, &args) {
+            // A git that got part way (a registration carrying this run's
+            // lock is there now, in this run's own scratch, holding only its
+            // `.git`) is taken back, and the step is tried again by the next
+            // run; so is one that died or could not run without saying
+            // anything. Only git's own refusal is an answer (review of the
+            // hardening: a killed `worktree add` was taken for a refusal).
+            let half_made = attach.lock.as_deref().is_some_and(|reason| {
+                registration_of(
+                    &target
+                        .with_file_name(&scratch.name)
+                        .join(&scratch.tree)
+                        .join(".git"),
+                    &attach.common_dir,
+                )
+                .is_some_and(|a| locked_with(&a, reason))
+            });
+            if half_made {
+                let _ = run_writing(
+                    &attach.common_dir,
+                    &["worktree", "remove", "--force", "--force", &registered],
+                );
+            }
             let _ = parent.remove_empty_dir(&scratch.registered_rel());
             let _ = parent.remove_empty_dir(&scratch.name);
+            if half_made || !matches!(err, crate::git::GitError::Failed { .. }) {
+                return GitOutcome {
+                    kind: "unanswered",
+                    detail: format!(
+                        "registering the worktree with {} did not finish ({})",
+                        attach.common_dir.display(),
+                        err.reason()
+                    ),
+                    commands: Vec::new(),
+                };
+            }
             return GitOutcome {
                 kind: "files_only",
                 detail: format!(

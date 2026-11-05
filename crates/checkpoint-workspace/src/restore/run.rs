@@ -461,8 +461,9 @@ impl Run<'_> {
                             // a resume proves it again whatever this write did.
                             self.op.git = Some("attached".to_string());
                             let _ = self.record_op();
-                        } else if outcome.kind == "partial"
-                            && !git::locked_by(&attach.common_dir, &lock).is_empty()
+                        } else if outcome.kind == "unanswered"
+                            || (outcome.kind == "partial"
+                                && !git::locked_by(&attach.common_dir, &lock).is_empty())
                         {
                             // A git step on this restore's own registration
                             // failed part way (a git that died, `repair` that

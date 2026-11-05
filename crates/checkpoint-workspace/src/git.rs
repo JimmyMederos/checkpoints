@@ -76,6 +76,9 @@ pub(crate) enum GitError {
     TimedOut {
         seconds: u64,
     },
+    /// git ended by a signal (no exit status): it said nothing, so its
+    /// failure is never taken for a "no" (a commit absent, a branch gone).
+    Killed,
 }
 
 impl GitError {
@@ -88,6 +91,7 @@ impl GitError {
                 "git did not answer within {seconds} s and was stopped (set \
                  {GIT_TIMEOUT_ENV} to allow longer)"
             ),
+            GitError::Killed => "git was killed before it answered".to_string(),
         }
     }
 }
@@ -246,6 +250,8 @@ fn run_full(
         })?;
     if output.status.success() {
         Ok(output.stdout)
+    } else if output.status.code().is_none() {
+        Err(GitError::Killed)
     } else {
         Err(GitError::Failed {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),

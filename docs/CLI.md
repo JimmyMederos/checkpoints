@@ -1306,7 +1306,14 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   container (through its handle, never across a mount) and puts the record
   back to `reclaimed` with the rescue stamped again. `ckpt ws list` shows
   `RESTORING`. `ws reclaim`, `ws adopt` of its target, `ws save`, `ws run` and
-  `ws release` refuse a restoring workspace; a stale run skips it. A
+  `ws release` refuse a restoring workspace; a stale run skips it. A git
+  step on the restore's own registration that fails part way (a git that
+  died, a `repair` that could not write) keeps the record `restoring` with
+  its lock (`ws/restore-git-unfinished`), never `ready` around a half-done
+  git; the next run takes it up. A git that died or could not run while the
+  plan asks it something (is the commit there, is the branch, which
+  worktrees hold it) is never taken for an answer: the restore refuses
+  (`ws/restore-git-unanswered`) and changes nothing. A
   `restoring` record is written as registry schema 2, which a ckpt that
   predates `ws restore` lists as damaged and does not touch.
 - **Letting go.** `ckpt ws restore <ws> --abandon` first removes the

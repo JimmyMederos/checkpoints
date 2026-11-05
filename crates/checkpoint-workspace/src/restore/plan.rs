@@ -538,7 +538,17 @@ pub fn plan(
             recorded_git,
             record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
             &target,
-        ),
+        )
+        .map_err(|why| {
+            refusal(
+                "ws/restore-git-unanswered",
+                format!(
+                    "{why}; nothing was changed. Run the restore again: a git that died is \
+                     never taken for an answer"
+                ),
+                JsonObject::new(),
+            )
+        })?,
     };
     let op = match &resume {
         Some(op) => op.op.clone(),
