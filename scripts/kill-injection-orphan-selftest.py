@@ -126,13 +126,14 @@ def negative_controls(driver):
         assert c.killed is (None if setting == 'no-hit' else selected)
 
     info = dict(tgid=999, session=777, tracer=777, start='123', state='T')
-    for setting in ('wrong-tracer', 'wrong-session', 'changed-start', 'siblings'):
+    for setting in ('wrong-tracer', 'wrong-session', 'changed-start', 'siblings', 'selected-group'):
         c = controller()
         first = dict(info)
         after = dict(info)
         if setting == 'wrong-tracer': first['tracer'] = 778
         if setting == 'wrong-session': first['session'] = 778
         if setting == 'changed-start': after['start'] = '456'
+        if setting == 'selected-group': first['tgid'] = 888
         c.owned_pidfd = lambda _pid: os.open('/dev/null', os.O_RDONLY)
         entries = [Path('/proc/999/task/999'), Path('/proc/999/task/1000')]
         with mock.patch.object(driver, 'proc_info', side_effect=[first, after]), \
@@ -157,6 +158,19 @@ def negative_controls(driver):
         assert 'unresolved process births' in str(error)
     else:
         raise AssertionError('pre-cut deferred event disappeared after a hit')
+
+    for owned in (False, True):
+        c = controller()
+        c.deferred[999].append(('999 write(1, "x", 1) = 1', False))
+        if owned:
+            c.orphan_tails[999] = dict(fd=-1, start='123')
+        c.dead = lambda _fd: False
+        try:
+            c.check_pending()
+        except driver.Failure as error:
+            assert 'unresolved process births' in str(error)
+        else:
+            raise AssertionError('unknown or still-live post-cut tail was accepted')
 
     c = controller()
     c.identities[999] = 'root.other'
