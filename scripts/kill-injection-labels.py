@@ -23,6 +23,8 @@ R8 = "R8 untouched run did not become ready (state creating)"
 
 def classify(message, target, result, trace):
     """Fail closed: every predicate is required; every raw rule is retained."""
+    if "error" in result or "skip" in result:
+        return None
     lines = message.splitlines()
     if len(lines) < 5 or not re.fullmatch(
         r"FAIL New(?:Fast|Slow)/(?:Caller|Tree)/root(?:\.\d+)+/"
@@ -61,8 +63,20 @@ def classify(message, target, result, trace):
     execs = [line for line in own_trace if "execve(" in line]
     if not any(re.search(r'"update-ref", "refs/heads/agent", "[0-9a-f]{40,64}", ""\]', line) for line in execs):
         return None
-    if not any("+++ killed by SIGKILL +++" in line for line in own_trace):
-        return None
+    if mode == "Caller":
+        if result.get("code") != 1 or not any(
+            "+++ killed by SIGKILL +++" in line for line in own_trace
+        ):
+            return None
+    else:
+        # Tree mode terminates strace itself, so no final death line is
+        # expected. A successful top-level driver result is emitted only
+        # AFTER wait_deaths verifies pidfd death and the private session.
+        # Error/timeout context containing a proposed hit is not that result.
+        if result.get("code") != -9 or "initial ckpt => -9\n" not in message:
+            return None
+        if not any("--- stopped by SIGSTOP ---" in line for line in own_trace):
+            return None
     # The interruption must be on ref-lock/reflog work, before ref publication.
     detail = killed["detail"]
     if not any(path in detail for path in (
