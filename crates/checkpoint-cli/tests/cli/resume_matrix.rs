@@ -14,6 +14,10 @@
 //! - R5 reads (`ws list`, a reclaim dry run) change nothing and never hang;
 //! - R6 every shell command ckpt prints, followed as printed, keeps R1 and
 //!   leaves a working worktree working.
+//!
+//! The cells the contract narrows (H162, H165, H166) carry a `Label` and
+//! their own asserted outcome (`check_label`); every other cell keeps every
+//! rule, and a run the owner left provable must finish (R3+).
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -49,6 +53,31 @@ pub enum Action {
     CommitThenMove,
     /// The owner's `git status` (git may write the index while it looks).
     GitStatus,
+    /// An edit inside ckpt's hidden staging `S/tree` while it has no
+    /// sentinel, before placement (H165).
+    EditStaging,
+    /// The placed tree moved back into its staging, `S/tree`, which the
+    /// placement rename emptied (design R3.1).
+    MoveBackIntoStaging,
+    /// `refs/heads/<branch>.lock` left as by a `git update-ref` killed while
+    /// it created the branch (H166).
+    RefLock,
+}
+
+/// A cell whose outcome the contract narrows, asserted exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    /// H162: a placed tree that lost ckpt's marker is let go of: refused as
+    /// not the run's (`<verb>-not-ours`, or a restore's plan refusing the
+    /// unmarked target, `ws/restore-target-exists`), everything kept.
+    H162,
+    /// H165: an edit inside the hidden staging before placement may be
+    /// rebuilt over or carried into the tree; the run still finishes.
+    H165,
+    /// H166: a ref lock on the branch the run creates: refused with the
+    /// named reason (`<verb>-branch-locked`, or git's failure to create the
+    /// branch), the lock and everything else kept.
+    H166,
 }
 
 pub const ACTIONS: &[Action] = &[
@@ -72,6 +101,9 @@ pub const ACTIONS: &[Action] = &[
     Action::SymlinkTree,
     Action::CommitThenMove,
     Action::GitStatus,
+    Action::EditStaging,
+    Action::MoveBackIntoStaging,
+    Action::RefLock,
 ];
 
 /// What the owner did, to check afterwards.
@@ -88,6 +120,34 @@ pub struct Owner {
     /// Whether the tree is still provably the run's: when false, a run that
     /// was not ready at the crash must not end ready on it.
     pub provable: bool,
+    /// Paths relative to the tree that may appear in it without being
+    /// protected by R1 (an H165 edit, rebuilt over or carried along).
+    pub loose: Vec<String>,
+    /// The contract's narrowing this cell falls under, if any.
+    pub label: Option<Label>,
+    /// The owner removed a staged tree that may have been public (its
+    /// staging carried the sentinel): the run cannot finish.
+    pub tree_gone: bool,
+    /// The placed tree moved back into its staging: (target, staging tree).
+    /// Until ckpt places it again, the owner's files are found there.
+    pub moved_back: Option<(PathBuf, PathBuf)>,
+}
+
+/// ckpt's staging directories beside `target` (`.ckpt-*`).
+fn stagings(target: &Path) -> Vec<PathBuf> {
+    let Some(parent) = target.parent() else {
+        return Vec::new();
+    };
+    fs::read_dir(parent)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".ckpt-"))
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A git runner (each suite's environment: HOME, author).
@@ -123,8 +183,12 @@ fn git_works(git: Git, tree: &Path) -> bool {
 
 /// `<common>/worktrees/<id>/locked` reasons, by admin directory name.
 pub fn locks(common: &Path) -> BTreeMap<String, String> {
+    locks_in(common, "worktrees")
+}
+
+fn locks_in(common: &Path, dir: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+    if let Ok(entries) = fs::read_dir(common.join(dir)) {
         for entry in entries.flatten() {
             if let Ok(reason) = fs::read_to_string(entry.path().join("locked")) {
                 out.insert(
@@ -163,6 +227,7 @@ pub fn read_state(common: &Path, registry: &Path) -> Vec<(String, Vec<u8>)> {
     }
     let mut out = Vec::new();
     walk(common, &common.join("worktrees"), &mut out);
+    walk(common, &common.join("ckpt-staging"), &mut out);
     walk(registry, registry, &mut out);
     out.sort();
     out
@@ -285,19 +350,13 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
             fs::remove_file(marker).unwrap();
         }
         Action::RmStaging => {
-            let parent = target.parent().unwrap();
-            let staging: Vec<PathBuf> = fs::read_dir(parent)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter(|e| e.file_name().to_string_lossy().starts_with(".ckpt-"))
-                        .map(|e| e.path())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let staging = stagings(target);
             if staging.is_empty() {
                 return None;
             }
+            owner.tree_gone = staging
+                .iter()
+                .any(|s| s.join("placing").exists() && s.join("tree").exists());
             for dir in staging {
                 let _ = Command::new("chmod")
                     .arg("-R")
@@ -321,8 +380,8 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
             owner.provable = false;
         }
         Action::ReadOnlyGitdir => {
-            // git's `worktree repair` cannot rewrite the gitdir of ckpt's
-            // registration; the owner then stages work in the tree.
+            // The gitdir of ckpt's registration made read-only (ckpt only
+            // reads it); the owner then stages work in the tree.
             let ours: Vec<PathBuf> = locks(&common)
                 .into_iter()
                 .filter(|(_, reason)| reason.starts_with("ckpt "))
@@ -392,6 +451,51 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
             }
             try_ok(git, target, &["status", "--porcelain"])?;
         }
+        Action::EditStaging => {
+            let tree = stagings(target)
+                .into_iter()
+                .find(|s| !s.join("placing").exists() && s.join("tree").is_dir())?
+                .join("tree");
+            let _ = Command::new("chmod").arg("u+rwx").arg(&tree).output();
+            write(&tree, "owner-in-staging.txt", "edited inside the staging\n");
+            owner.loose.push("owner-in-staging.txt".to_string());
+            owner.label = Some(Label::H165);
+        }
+        Action::MoveBackIntoStaging => {
+            if !fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+            let staging = stagings(target)
+                .into_iter()
+                .find(|s| !s.join("tree").exists())?;
+            owner.files.push(write(
+                target,
+                "owner/moved-back.md",
+                "moved back and forth\n",
+            ));
+            fs::rename(target, staging.join("tree")).unwrap();
+            owner.moved_back = Some((target.to_path_buf(), staging.join("tree")));
+        }
+        Action::RefLock => {
+            let has_branch = git(
+                proj,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .0 == 0;
+            if has_branch {
+                return None;
+            }
+            let lock = common.join("refs/heads").join(format!("{branch}.lock"));
+            fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            fs::write(&lock, "").unwrap();
+            owner.files.push((lock, Vec::new()));
+            owner.label = Some(Label::H166);
+        }
         Action::HandMade => {
             if exists {
                 return None;
@@ -407,14 +511,16 @@ pub fn act(git: Git, action: Action, proj: &Path, target: &Path, branch: &str) -
                 ],
             )
             .0 == 0;
+            // git refuses a path its registration names (ckpt's published
+            // one, locked): the action does not apply then.
             if has_branch {
-                ok(git, proj, &["worktree", "add", "-q", "--detach", t, "HEAD"]);
+                try_ok(git, proj, &["worktree", "add", "-q", "--detach", t, "HEAD"])?;
             } else {
-                ok(
+                try_ok(
                     git,
                     proj,
                     &["worktree", "add", "-q", "-b", branch, t, "HEAD"],
-                );
+                )?;
             }
             owner
                 .files
@@ -436,6 +542,15 @@ fn write(root: &Path, rel: &str, body: &str) -> (PathBuf, Vec<u8>) {
 pub fn owner_kept(git: Git, proj: &Path, owner: &Owner, cell: &str) -> Vec<String> {
     let mut broken = Vec::new();
     for (path, bytes) in &owner.files {
+        let moved = owner.moved_back.as_ref().and_then(|(from, to)| {
+            let rel = path.strip_prefix(from).ok()?;
+            Some(to.join(rel))
+        });
+        let path = match moved {
+            Some(there) if !path.exists() && there.exists() => there,
+            _ => path.clone(),
+        };
+        let path = &path;
         match fs::read(path) {
             Ok(now) if &now == bytes => {}
             Ok(_) => broken.push(format!("{cell}: R1 {} changed", path.display())),
@@ -653,13 +768,54 @@ pub fn bounded(mut command: Command, limit: std::time::Duration) -> (i32, String
     (status.code().unwrap_or(-1), text)
 }
 
-/// R4: `ckpt <nonce>` locks left in `<common>/worktrees`.
+/// R4: `ckpt <nonce>` locks left in `<common>/worktrees`, or in a private
+/// admin directory under `<common>/ckpt-staging`.
 pub fn ckpt_locks(common: &Path) -> Vec<String> {
+    let staged = locks_in(common, "ckpt-staging")
+        .into_iter()
+        .map(|(admin, reason)| (format!("ckpt-staging/{admin}"), reason));
     locks(common)
         .into_iter()
+        .chain(staged)
         .filter(|(_, reason)| reason.starts_with("ckpt "))
         .map(|(admin, reason)| format!("{admin}: {reason}"))
         .collect()
+}
+
+/// The `[ws/...]` code a refusal names, if any.
+pub fn code_word(said: &str) -> String {
+    said.find("[ws/")
+        .and_then(|at| {
+            said[at + 1..]
+                .find(']')
+                .map(|end| said[at + 1..at + 1 + end].to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The outcome a labelled cell must have (`verb` is `ws/new` or
+/// `ws/restore`; `code`/`said` are the first `--continue` or rerun).
+pub fn check_label(label: Label, verb: &str, code: i32, said: &str, cell: &str) -> Vec<String> {
+    let word = code_word(said);
+    let fine = match label {
+        Label::H165 => code == 0,
+        Label::H162 => {
+            code != 0
+                && (word == format!("{verb}-not-ours") || word == format!("{verb}-target-exists"))
+        }
+        Label::H166 => {
+            code != 0
+                && (word == format!("{verb}-branch-locked") || word == format!("{verb}-git-failed"))
+        }
+    };
+    if fine {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{cell}: {label:?} expected its own outcome, got {code} [{word}]: {}",
+            said.lines().last().unwrap_or("")
+        )]
+    }
 }
 
 /// GAP R7 (review-scratch): a workspace ckpt recorded as ready and attached
@@ -695,6 +851,7 @@ pub fn git_truth(
                 .ok()
                 .map(|r| r.to_string_lossy().into_owned())
         })
+        .chain(owner.loose.iter().cloned())
         .collect();
     let ours = |path: &str| {
         mine.iter()
@@ -755,6 +912,7 @@ pub fn owner_paths(owner: &Owner, tree: &Path) -> Vec<String> {
         .iter()
         .filter_map(|(p, _)| p.strip_prefix(tree).ok())
         .map(|r| r.to_string_lossy().into_owned())
+        .chain(owner.loose.iter().cloned())
         .collect()
 }
 
@@ -768,19 +926,23 @@ pub fn status_paths(git: Git, tree: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Actions after which the run is still provably the run's and nothing
-/// the owner did stands in its way: the run should finish (GAP R3+).
-pub fn should_finish(action: Action) -> bool {
-    matches!(
-        action,
-        Action::Nothing
-            | Action::OwnerFile
-            | Action::StageEdit
-            | Action::RmMarker
-            | Action::Prune
-            | Action::RmStaging
-            | Action::GitStatus
-    )
+/// After this action the run is still provably the run's and nothing the
+/// owner did stands in its way: the run must finish (R3+). A labelled cell
+/// is judged by `check_label` instead.
+pub fn should_finish(action: Action, owner: &Owner) -> bool {
+    owner.label.is_none()
+        && !owner.tree_gone
+        && matches!(
+            action,
+            Action::Nothing
+                | Action::OwnerFile
+                | Action::StageEdit
+                | Action::RmMarker
+                | Action::Prune
+                | Action::RmStaging
+                | Action::GitStatus
+                | Action::MoveBackIntoStaging
+        )
 }
 
 /// GAP R6+: every `ckpt ...` command printed in backticks (no placeholder,

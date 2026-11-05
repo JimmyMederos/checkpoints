@@ -2,6 +2,7 @@
 //! re-attach git.
 
 use super::*;
+use crate::register::evidence::SENTINEL;
 
 impl Run<'_> {
     pub(super) fn id(&self) -> &str {
@@ -375,6 +376,11 @@ impl Run<'_> {
                 .map_err(|_| appeared("now holds something"))?,
             Ok(TargetState::Placed) | Err(_) => return Err(appeared("appeared")),
         }
+        // The placement is recorded in the container before it happens, as
+        // the registered path records it (R3.1): a tree found in a container
+        // holding the sentinel may have been public, and is never named for
+        // removal.
+        container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
         if let Err(err) = container.rename_noreplace_into("tree", &parent, &target_name) {
             return Err(match std::fs::symlink_metadata(&self.plan.target) {
                 Ok(_) => appeared("appeared"),
@@ -393,10 +399,13 @@ impl Run<'_> {
         self.staging = None;
         let _ = parent.sync_directory("");
         crash_point("ws-restore:placed-record-unfinished");
-        // The container is empty now; `rmdir` removes nothing else.
-        let _ = parent.remove_empty_dir(&sname);
         self.op.phase = RESTORE_PLACED.to_string();
         let _ = self.record_op();
+        // The container holds only the sentinel now; `rmdir` removes
+        // nothing else.
+        let _ = container.remove_entry(SENTINEL);
+        drop(container);
+        let _ = parent.remove_empty_dir(&sname);
         Ok(())
     }
 
@@ -505,13 +514,23 @@ impl Run<'_> {
         // A container an interrupted attempt left EMPTY (it crashed after
         // its rename) goes: `rmdir` cannot remove content. Anything else is
         // named and left.
+        // One that holds only the sentinel of a placement that landed (the
+        // tree at the target is this restore's) loses the sentinel first.
         for path in &op.staging {
+            let here = Path::new(path);
+            if std::fs::symlink_metadata(here.join("tree")).is_err() {
+                let _ = std::fs::remove_file(here.join(SENTINEL));
+            }
             let _ = std::fs::remove_dir(path);
         }
+        // An earlier attempt's container is named only as the plan named it
+        // (one that may hold a once-placed tree is described there instead).
+        let earlier: Vec<&String> = self.plan.resume.iter().flat_map(|r| &r.staging).collect();
         let leftovers: Vec<String> = op
             .staging
             .iter()
             .filter(|p| std::fs::symlink_metadata(p).is_ok())
+            .filter(|p| !earlier.contains(p) || self.plan.leftovers.contains(p))
             .cloned()
             .collect();
         let mut notes = self.plan.notes.clone();

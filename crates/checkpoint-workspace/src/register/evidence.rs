@@ -82,6 +82,12 @@ impl Evidence {
     }
 }
 
+/// A target that is a symbolic link is never the run's (H160), wherever it
+/// points.
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }

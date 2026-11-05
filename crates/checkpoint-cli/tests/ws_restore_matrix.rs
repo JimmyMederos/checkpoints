@@ -4,7 +4,8 @@
 //! `resume_matrix::ACTIONS`, then what an owner runs next: `ws list` (a
 //! read), the restore again, `--abandon` if that refused, `ws release` if
 //! the workspace is ready, and every shell command ckpt printed, followed as
-//! printed. Each cell keeps the rules R1–R6 in `cli/resume_matrix.rs`.
+//! printed. Each cell keeps the rules R1–R6 in `cli/resume_matrix.rs`, or
+//! (a labelled cell: H162, H165) its own asserted outcome.
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
 
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use matrix::{Action, ACTIONS};
+use matrix::{Action, Label, ACTIONS};
 use support::{ckpt_command, record_state};
 use ws_sandbox::{git, repo, with_origin, Sandbox};
 
@@ -190,7 +191,14 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
     if w.common.is_none() && matches!(action, Action::Prune | Action::HandMade) {
         return None;
     }
-    let owner = matrix::act(&git_run, action, &proj, &w.target, "owner-branch")?;
+    // A restore makes no branch: a ref lock (H166) has nothing to stand in.
+    if action == Action::RefLock {
+        return None;
+    }
+    let mut owner = matrix::act(&git_run, action, &proj, &w.target, "owner-branch")?;
+    if action == Action::RmMarker {
+        owner.label = Some(Label::H162);
+    }
     let mut broken = Vec::new();
     let mut said: Vec<String> = Vec::new();
     let common = w.common.clone().unwrap_or_else(|| w.sb.0.join("no-git"));
@@ -272,48 +280,23 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
             "{name}: an untouched restore did not finish: {out}"
         ));
     }
-    if action != Action::Nothing && matrix::should_finish(action) && !ready_at_crash && code != 0 {
-        // Reported, not failed: refusing to finish and leaving `--abandon`
-        // (which keeps everything) is the chosen trade (H155: when in doubt,
-        // let go); R3 still requires the way out.
-        let note = format!(
-            "{name}: LIVENESS R3+ a restore the owner left provable did not finish: {}",
-            out.lines()
-                .filter(|l| l.contains("REFUSED") || l.contains("blocked") || l.contains("[ws/"))
-                .collect::<Vec<_>>()
-                .join(" | ")
-                .chars()
-                .take(600)
-                .collect::<String>()
-        );
-        eprintln!("{note}");
+    // R3+: a restore still provably the run's finishes; a labelled cell has
+    // exactly its own outcome (R2.8).
+    if !ready_at_crash {
+        if let Some(label) = owner.label {
+            broken.extend(matrix::check_label(label, "ws/restore", code, &out, &name));
+        } else if action != Action::Nothing && matrix::should_finish(action, &owner) && code != 0 {
+            broken.push(format!(
+                "{name}: R3+ a restore the owner left provable did not finish: [{}] {}",
+                matrix::code_word(&out),
+                out.lines().last().unwrap_or("")
+            ));
+        }
     }
     if code != 0 && record_state(&w.sb, &w.id) == "restoring" {
         let (abandon, out2) = ckpt(&w, &["ws", "restore", w.name, "--abandon"], 120);
         said.push(out2.clone());
         way_out.push_str(&format!(", --abandon {abandon}"));
-        // A git step that failed for a reason outside ckpt (here a gitdir
-        // the owner made read-only) keeps the record and says git's words;
-        // the way out is to fix that and run it again, which must finish.
-        if record_state(&w.sb, &w.id) == "restoring"
-            && action == Action::ReadOnlyGitdir
-            && out.contains("[ws/restore-git-unfinished]")
-            && out.contains("Permission denied")
-        {
-            for entry in std::fs::read_dir(common.join("worktrees"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let gitdir = entry.path().join("gitdir");
-                if gitdir.is_file() {
-                    support::chmod(&gitdir, 0o644);
-                }
-            }
-            let (again, out3) = ckpt(&w, &restore_args(&w, &["--yes"]), 120);
-            said.push(out3.clone());
-            way_out.push_str(&format!(", fixed and rerun {again}"));
-        }
         if record_state(&w.sb, &w.id) == "restoring" {
             broken.push(format!("{name}: R3 no way out: {out}\n---\n{out2}"));
         }
@@ -460,20 +443,28 @@ fn matrix_placed_record_unfinished() {
     run_seam("ws-restore:placed-record-unfinished");
 }
 #[test]
-fn matrix_git_registered_unmoved() {
-    run_seam("ws-restore:git-registered-unmoved");
+fn matrix_registering_recorded() {
+    run_seam("ws-restore:registering-recorded");
 }
 #[test]
-fn matrix_git_moved_unrepaired() {
-    run_seam("ws-restore:git-moved-unrepaired");
+fn matrix_published() {
+    run_seam("ws-restore:published");
 }
 #[test]
-fn matrix_git_indexed_unmoved() {
-    run_seam("ws-restore:git-indexed-unmoved");
+fn matrix_sentinel_written() {
+    run_seam("ws-restore:sentinel-written");
 }
 #[test]
-fn matrix_git_attached_record_unfinished() {
-    run_seam("ws-restore:git-attached-record-unfinished");
+fn matrix_placing_recorded() {
+    run_seam("ws-restore:placing-recorded");
+}
+#[test]
+fn matrix_renamed_unrecorded() {
+    run_seam("ws-restore:renamed-unrecorded");
+}
+#[test]
+fn matrix_placed_recorded() {
+    run_seam("ws-restore:placed-recorded");
 }
 #[test]
 fn matrix_ready_lock_unremoved() {
@@ -489,10 +480,12 @@ fn every_ws_restore_seam_is_in_the_matrix() {
         "ws-restore:files-written-unverified",
         "ws-restore:staged-recorded-unplaced",
         "ws-restore:placed-record-unfinished",
-        "ws-restore:git-registered-unmoved",
-        "ws-restore:git-moved-unrepaired",
-        "ws-restore:git-indexed-unmoved",
-        "ws-restore:git-attached-record-unfinished",
+        "ws-restore:registering-recorded",
+        "ws-restore:published",
+        "ws-restore:sentinel-written",
+        "ws-restore:placing-recorded",
+        "ws-restore:renamed-unrecorded",
+        "ws-restore:placed-recorded",
         "ws-restore:ready-lock-unremoved",
     ];
     here.sort_unstable();

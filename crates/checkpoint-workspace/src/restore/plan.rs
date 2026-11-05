@@ -198,22 +198,38 @@ pub fn plan(
             }
         }
     }
-    let leftovers: Vec<String> = resume
+    // A container whose placement began (its sentinel is there), or one
+    // holding a tree after this operation recorded its placement (the placed
+    // tree moved back into it), may hold what was public (R3.1): described,
+    // never named for removal.
+    let placed_once = resume
+        .as_ref()
+        .is_some_and(|op| crate::register::evidence::may_have_been_public(&op.phase, false));
+    let mut leftovers: Vec<String> = Vec::new();
+    for path in resume
         .iter()
         .chain(record.restore.iter())
         .flat_map(|op| op.staging.iter())
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
-        // A container whose placement began (its sentinel is there) is the
-        // operation's own, and what it may hold may have been public (R3.1):
-        // never named for removal.
-        .filter(|path| {
-            std::fs::symlink_metadata(Path::new(path).join(crate::register::evidence::SENTINEL))
-                .is_err()
-        })
-        .cloned()
-        .collect::<std::collections::BTreeSet<String>>()
-        .into_iter()
-        .collect();
+        .collect::<std::collections::BTreeSet<&String>>()
+    {
+        let here = Path::new(path);
+        let sentinel =
+            std::fs::symlink_metadata(here.join(crate::register::evidence::SENTINEL)).is_ok();
+        let tree = std::fs::symlink_metadata(here.join("tree")).is_ok();
+        if sentinel && !tree {
+            // The placement landed; the run that finishes clears it.
+            continue;
+        }
+        if tree && (sentinel || placed_once) {
+            notes.push(format!(
+                "{} may hold the tree this restore placed (or one that was public): ckpt does                  not remove it; look before you do",
+                here.join("tree").display()
+            ));
+        } else {
+            leftovers.push(path.clone());
+        }
+    }
 
     let name = match (&options.name, &resume) {
         (Some(name), _) => {

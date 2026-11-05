@@ -90,7 +90,9 @@ impl Run<'_> {
     }
 
     fn target_state(&self) -> Target {
-        if self.placed() {
+        if evidence::is_symlink(&self.plan.target) {
+            Target::Other
+        } else if self.placed() {
             Target::Ours
         } else if std::fs::symlink_metadata(&self.plan.target).is_ok() {
             Target::Other

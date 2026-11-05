@@ -235,6 +235,40 @@ fn refusals_write_nothing() {
     assert_eq!(out.code_word(), "ws/name-taken");
 }
 
+/// Atomic registration, plan refusals: a `gitdir:` conditional include in
+/// effect (matched now or not: it can apply differently to the private and
+/// the published registration), and refs kept in reftable (per-worktree
+/// refs a private registration cannot hold), are refused before anything is
+/// written, with their own code.
+#[test]
+fn repositories_ckpt_cannot_register_privately_are_refused_first() {
+    let w = World::new("unregistrable");
+    let elsewhere = w.base.join("elsewhere");
+    fs::write(
+        w.base.join("home/.gitconfig"),
+        format!(
+            "[includeIf \"gitdir:{}/\"]\n\tpath = /dev/null\n",
+            elsewhere.display()
+        ),
+    )
+    .unwrap();
+    let out = w.ckpt(&["ws", "new", "a"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-conditional-config");
+    fs::remove_file(w.base.join("home/.gitconfig")).unwrap();
+    let migrated = w.git_out(&w.proj(), &["refs", "migrate", "--ref-format=reftable"]);
+    if migrated.code != 0 {
+        eprintln!("SKIPPED reftable: {}", migrated.stderr);
+    } else {
+        let out = w.ckpt(&["ws", "new", "b"]);
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/new-ref-storage");
+    }
+    assert!(w.records().is_empty());
+    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
+    assert!(!w.proj().join(".git/ckpt-staging").exists());
+}
+
 #[test]
 fn a_gitlink_is_an_empty_directory_as_git_makes_it() {
     let w = World::new("gitlink");
