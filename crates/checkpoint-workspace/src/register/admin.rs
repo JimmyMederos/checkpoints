@@ -261,9 +261,31 @@ pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, 
     }
 }
 
+/// Is `text` (a `locked` file's content) exactly `lock`, as ckpt writes it
+/// (`ckpt <nonce>\n`; git's `worktree lock --reason` writes no newline)?
+/// Nothing else is ckpt's: no other whitespace is forgiven.
+fn is_lock(text: &str, lock: &str) -> bool {
+    text.strip_suffix('\n')
+        .map(|t| t.strip_suffix('\r').unwrap_or(t))
+        .unwrap_or(text)
+        == lock
+}
+
+/// What an entry of `<common>/worktrees` is: a directory (`Yes`), anything
+/// else (`No`), or a stat that failed (`Unknown`: never taken for "not a
+/// directory").
+fn entry_is_dir(path: &Path) -> Answer<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Answer::Yes(()),
+        Ok(_) => Answer::No,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Answer::No,
+        Err(e) => Answer::Unknown(fail("looking at", path, e)),
+    }
+}
+
 /// Every entry of `<common>/worktrees` whose `locked` is exactly `lock`,
 /// whether or not its other files parse (review 2, finding 3). Unknown: the
-/// directory, or an entry's `locked`, cannot be read.
+/// directory, an entry, or an entry's `locked`, cannot be read.
 pub(crate) fn find_by_lock(common: &Path, lock: &str) -> Answer<Vec<PathBuf>> {
     let dir = common.join("worktrees");
     let entries = match std::fs::read_dir(&dir) {
@@ -277,13 +299,15 @@ pub(crate) fn find_by_lock(common: &Path, lock: &str) -> Answer<Vec<PathBuf>> {
             Ok(entry) => entry,
             Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
         };
+        match entry_is_dir(&entry.path()) {
+            Answer::Yes(()) => {}
+            // A non-directory entry has no `locked`: not ours.
+            Answer::No => continue,
+            Answer::Unknown(why) => return Answer::Unknown(why),
+        }
         match gitio::read_small(&entry.path().join("locked")) {
-            Ok(Some(text)) if text.trim_end_matches(['\n', '\r', ' ', '\t']) == lock => {
-                out.push(entry.path())
-            }
+            Ok(Some(text)) if is_lock(&text, lock) => out.push(entry.path()),
             Ok(_) => {}
-            // A non-directory entry has no `locked` (ENOTDIR): not ours.
-            Err(_) if !entry.path().is_dir() => {}
             Err(why) => return Answer::Unknown(why),
         }
     }
@@ -296,7 +320,7 @@ pub(crate) fn find_by_lock(common: &Path, lock: &str) -> Answer<Vec<PathBuf>> {
 pub(crate) fn release_lock(admin: &Path, lock: &str) -> Result<bool, String> {
     let path = admin.join("locked");
     match gitio::read_small(&path)? {
-        Some(text) if text.trim_end_matches(['\n', '\r', ' ', '\t']) == lock => {}
+        Some(text) if is_lock(&text, lock) => {}
         _ => return Ok(false),
     }
     match std::fs::remove_file(&path) {
@@ -327,14 +351,18 @@ pub(crate) fn pristine(admin: &Path, recorded: &Manifest) -> Answer<bool> {
 /// Take a pristine A back: renamed, no-replace, to `private` (atomic: git
 /// sees A whole or not at all), then removed there. Only for a run that
 /// never placed its tree (the caller's guard, R3.1), with the target absent.
+/// `Ok(false)`: A is not pristine (changed since the decision). An A whose
+/// bytes cannot be read is an error, never "not pristine".
 pub(crate) fn unpublish(
     common: &Path,
     admin: &Path,
     private: &Path,
     recorded: &Manifest,
 ) -> Result<bool, String> {
-    if pristine(admin, recorded) != Answer::Yes(true) {
-        return Ok(false);
+    match pristine(admin, recorded) {
+        Answer::Yes(true) => {}
+        Answer::Yes(false) | Answer::No => return Ok(false),
+        Answer::Unknown(why) => return Err(why),
     }
     let root = checkpoint_fs::PlatformRootedDir::open(common).map_err(|e| e.message)?;
     let rel = |p: &Path| -> Result<String, String> {
@@ -365,7 +393,13 @@ pub(crate) fn branch_in_use(
     ours: Option<&Path>,
 ) -> Answer<Option<PathBuf>> {
     let want = Head::Branch(format!("refs/heads/{branch}"));
-    let bare = matches!(gitio::config_get(common, "core.bare"), Answer::Yes(v) if v == "true");
+    // A bare repository's HEAD is no worktree's (typed boolean: `yes`, `1`
+    // are true; an unanswered query stops).
+    let bare = match gitio::config_bool(common, "core.bare") {
+        Answer::Yes(()) => true,
+        Answer::No => false,
+        Answer::Unknown(why) => return Answer::Unknown(why),
+    };
     if !bare {
         match gitio::read_head(&common.join("HEAD")) {
             Answer::Yes(head) if head == want => return Answer::Yes(Some(common.to_path_buf())),
@@ -388,7 +422,12 @@ pub(crate) fn branch_in_use(
             Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
         };
         let path = entry.path();
-        if !path.is_dir() || (ours.is_some() && canon(&path) == ours) {
+        match entry_is_dir(&path) {
+            Answer::Yes(()) => {}
+            Answer::No => continue,
+            Answer::Unknown(why) => return Answer::Unknown(why),
+        }
+        if ours.is_some() && canon(&path) == ours {
             continue;
         }
         match gitio::read_head(&path.join("HEAD")) {
@@ -416,31 +455,55 @@ pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(),
 /// The admin directory a tree's `.git` gitfile names, exactly as written:
 /// a regular file read with a bound, `gitdir: <path>`. `None` otherwise.
 pub(crate) fn gitfile_target(tree: &Path) -> Answer<PathBuf> {
-    match gitio::read_small(&tree.join(".git")) {
+    let dotgit = tree.join(".git");
+    match std::fs::symlink_metadata(&dotgit) {
+        Ok(meta) if meta.is_dir() => return Answer::No,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::No,
+        Err(e) => return Answer::Unknown(fail("looking at", &dotgit, e)),
+    }
+    match gitio::read_small(&dotgit) {
         Ok(Some(text)) => match text.trim_end_matches(['\n', '\r']).strip_prefix("gitdir: ") {
             Some(path) => Answer::Yes(PathBuf::from(path)),
             None => Answer::No,
         },
         Ok(None) => Answer::No,
-        Err(_) if tree.join(".git").is_dir() => Answer::No,
         Err(why) => Answer::Unknown(why),
     }
 }
 
-/// R2.2's two-way link: `<tree>/.git` names exactly `admin`, and `admin`'s
-/// `gitdir` names exactly `<tree>/.git`.
-pub(crate) fn linked(tree: &Path, admin: &Path) -> Answer<bool> {
+/// The back half of the link: `admin`'s `gitdir` names exactly
+/// `<target>/.git` (read, never rewritten).
+pub(crate) fn names_target(admin: &Path, target: &Path) -> Answer<bool> {
+    match gitio::read_small(&admin.join("gitdir")) {
+        Ok(Some(text)) => {
+            Answer::Yes(Path::new(text.trim_end_matches(['\n', '\r'])) == target.join(".git"))
+        }
+        Ok(None) => Answer::Yes(false),
+        Err(why) => Answer::Unknown(why),
+    }
+}
+
+/// R2.2's two-way link, for the tree whose `.git` is at `tree` and which
+/// is (or is to be) at `target`: `<tree>/.git` names exactly `admin`, and
+/// `admin`'s `gitdir` names exactly `<target>/.git`. For a tree at its
+/// target, `tree == target`; for a tree still in staging after it may have
+/// been public, `tree` is `S/tree` (checked without rewriting either).
+pub(crate) fn linked_at(tree: &Path, admin: &Path, target: &Path) -> Answer<bool> {
     let forward = match gitfile_target(tree) {
         Answer::Yes(path) => path == admin,
         Answer::No => false,
         Answer::Unknown(why) => return Answer::Unknown(why),
     };
-    let back = match gitio::read_small(&admin.join("gitdir")) {
-        Ok(Some(text)) => Path::new(text.trim_end_matches(['\n', '\r'])) == tree.join(".git"),
-        Ok(None) => false,
-        Err(why) => return Answer::Unknown(why),
-    };
-    Answer::Yes(forward && back)
+    match names_target(admin, target) {
+        Answer::Yes(back) => Answer::Yes(forward && back),
+        other => other,
+    }
+}
+
+/// R2.2's two-way link for a tree at its target.
+pub(crate) fn linked(tree: &Path, admin: &Path) -> Answer<bool> {
+    linked_at(tree, admin, tree)
 }
 
 /// The marker's line in `<common>/info/exclude` (shared by every worktree),

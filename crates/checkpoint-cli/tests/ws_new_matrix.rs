@@ -16,6 +16,9 @@ mod support;
 #[path = "cli/resume_matrix.rs"]
 mod matrix;
 
+#[path = "cli/resume_follow.rs"]
+mod follow;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -58,7 +61,7 @@ fn refs(w: &World) -> Vec<String> {
 }
 
 fn ckpt(w: &World, args: &[&str], limit: u64) -> (i32, String) {
-    matrix::bounded(w.ckpt_command(args), Duration::from_secs(limit))
+    follow::bounded(w.ckpt_command(args), Duration::from_secs(limit))
 }
 
 /// One cell; `None` when the seam is not on this path or the action does
@@ -96,7 +99,19 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         None => w.ws("agent"),
     };
     let common = w.proj().join(".git");
-    let mut owner = matrix::act(&git, action, &w.proj(), &target, "agent")?;
+    let staging: Option<PathBuf> = records_in(&w, "creating")
+        .first()
+        .map(|r| text(r, &["create", "staging"]).to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut owner = matrix::act(
+        &git,
+        action,
+        &w.proj(),
+        &target,
+        staging.as_deref(),
+        "agent",
+    )?;
     if action == Action::RmMarker {
         owner.label = Some(Label::H162);
     }
@@ -204,6 +219,11 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
     if !ready_at_crash {
         if let Some(label) = owner.label {
             broken.extend(matrix::check_label(label, "ws/new", code, &out, &name));
+        } else if action == Action::ChangeAdminHead && code == 0 {
+            // A published registration whose HEAD changed is never finished.
+            broken.push(format!(
+                "{name}: a registration whose HEAD changed was finished"
+            ));
         } else if action != Action::Nothing && matrix::should_finish(action, &owner) && code != 0 {
             broken.push(format!(
                 "{name}: R3+ a run the owner left provable did not finish: [{}] {}",
@@ -338,7 +358,7 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
     }
 
     // R6: every printed command, followed as printed.
-    broken.extend(matrix::follow(
+    broken.extend(follow::follow(
         &git,
         &w.proj(),
         &target,
@@ -346,7 +366,7 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         &said,
         &name,
     ));
-    broken.extend(matrix::follow_ckpt(&|a| ckpt(&w, a, 60), &said, &name));
+    broken.extend(follow::follow_ckpt(&|a| ckpt(&w, a, 60), &said, &name));
     broken.extend(matrix::owner_kept(
         &git,
         &w.proj(),
@@ -439,6 +459,10 @@ fn matrix_placed_recorded() {
     run_seam("ws-new:placed-recorded");
 }
 #[test]
+fn matrix_staging_cleared() {
+    run_seam("ws-new:staging-cleared");
+}
+#[test]
 fn matrix_ready_lock_unremoved() {
     run_seam("ws-new:ready-lock-unremoved");
 }
@@ -458,6 +482,7 @@ fn every_ws_new_seam_is_in_the_matrix() {
         "ws-new:placing-recorded",
         "ws-new:renamed-unrecorded",
         "ws-new:placed-recorded",
+        "ws-new:staging-cleared",
         "ws-new:ready-lock-unremoved",
     ];
     here.sort_unstable();

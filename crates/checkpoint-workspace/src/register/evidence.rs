@@ -59,6 +59,18 @@ pub(crate) struct Evidence {
     pub link: Option<Answer<bool>>,
     /// Another worktree that has the branch checked out.
     pub in_use: Option<Answer<Option<PathBuf>>>,
+    /// Of the one found, with the tree still in staging (S/tree): its
+    /// gitfile names A and A's `gitdir` names `<target>/.git` (read only:
+    /// a tree that may have been public is never rewritten).
+    pub staged_link: Option<Answer<bool>>,
+    /// Of the one found: its `gitdir` names `<target>/.git`.
+    pub names_target: Option<Answer<bool>>,
+    /// Is the planned commit readable (R3.3: `commit_present`, whose only
+    /// answers are Yes and Unknown)?
+    pub commit: Answer<()>,
+    /// The first file-system look that failed (not "not there": a stat or
+    /// a listing that errored). Every decision stops on it.
+    pub io: Option<String>,
 }
 
 /// R3.1: once the sentinel exists, or the record says placing, placed or
@@ -88,17 +100,27 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-fn exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+/// Is `path` there? An error other than "not found" is kept in `io` and
+/// answers false (the decision stops on `io` before reading this).
+fn exists(path: &Path, io: &mut Option<String>) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            io.get_or_insert(format!("{} cannot be looked at ({e})", path.display()));
+            false
+        }
+    }
 }
 
 /// Gather the facts. `target` says what stands at the target (the caller
 /// knows its marker or identity rules).
 pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evidence {
-    let private = exists(Path::new(&planned.register.private));
-    let staging = exists(planned.staging);
-    let sentinel = exists(&planned.staging.join(SENTINEL));
-    let staged_tree = exists(&planned.staging.join("tree"));
+    let mut io = None;
+    let private = exists(Path::new(&planned.register.private), &mut io);
+    let staging = exists(planned.staging, &mut io);
+    let sentinel = exists(&planned.staging.join(SENTINEL), &mut io);
+    let staged_tree = exists(&planned.staging.join("tree"), &mut io);
     let branch = planned.branch.map(|b| gitio::branch_tip(planned.common, b));
     let branch_lock = planned
         .branch
@@ -120,6 +142,14 @@ pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evid
     let in_use = planned
         .branch
         .map(|b| admin::branch_in_use(planned.common, b, single.as_deref()));
+    let staged_link = single
+        .as_ref()
+        .filter(|_| staged_tree)
+        .map(|a| admin::linked_at(&planned.staging.join("tree"), a, planned.target));
+    let names_target = single
+        .as_ref()
+        .map(|a| admin::names_target(a, planned.target));
+    let commit = gitio::commit_present(planned.common, planned.commit);
     Evidence {
         phase: phase.to_string(),
         private,
@@ -134,5 +164,9 @@ pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evid
         pristine,
         link,
         in_use,
+        staged_link,
+        names_target,
+        commit,
+        io,
     }
 }

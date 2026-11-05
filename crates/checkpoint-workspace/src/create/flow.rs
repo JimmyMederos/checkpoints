@@ -237,20 +237,29 @@ fn restart(
 /// `config.worktree` when `extensions.worktreeConfig` is on.
 fn build_private(run: &Run<'_>) -> Result<(), CheckpointError> {
     let info = run.register_info();
-    let worktree_config =
-        match crate::register::gitio::config_get(&run.plan.common_dir, "extensions.worktreeconfig")
-        {
-            crate::register::gitio::Answer::Yes(v) if v == "true" => crate::git::run(
+    use crate::register::gitio::{config_bool, Answer};
+    // Typed boolean (finding 5): `yes`, `1`, `on` are on; unanswered stops.
+    let worktree_config = match config_bool(&run.plan.common_dir, "extensions.worktreeconfig") {
+        Answer::Yes(()) => {
+            // The invoking worktree's own git directory; not finding it is
+            // unanswered, never "no config.worktree".
+            let out = crate::git::run(
                 &run.plan.request.project_root,
                 &["rev-parse", "--absolute-git-dir"],
             )
-            .ok()
-            .map(|out| PathBuf::from(git_text(out)).join("config.worktree")),
-            crate::register::gitio::Answer::Unknown(why) => {
-                return Err(engine::unanswered(engine::Verb::New, &why))
+            .map_err(|e| engine::unanswered(engine::Verb::New, &e.reason()))?;
+            let dir = git_text(out);
+            if dir.is_empty() {
+                return Err(engine::unanswered(
+                    engine::Verb::New,
+                    "git named no git directory for the project",
+                ));
             }
-            _ => None,
-        };
+            Some(PathBuf::from(dir).join("config.worktree"))
+        }
+        Answer::No => None,
+        Answer::Unknown(why) => return Err(engine::unanswered(engine::Verb::New, &why)),
+    };
     admin::build_private(&admin::Build {
         common: &run.plan.common_dir,
         private: Path::new(&info.private),
@@ -285,6 +294,17 @@ fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
     Ok(())
 }
 
+/// Ask the decider ([`resume::next`]) about the run as it is now; its
+/// stops and not-ours answers are refusals.
+fn decide(run: &Run<'_>) -> Result<(Next, evidence::Evidence, RegisterInfo), CheckpointError> {
+    let (ev, info) = judge(run);
+    match resume::next(&ev, &planned(run, &run.staging_path(), &run.lock(), &info)) {
+        Next::Stop(stop) => Err(stopped(run, stop)),
+        Next::NotOurs(why) => Err(not_ours(run, &why)),
+        next => Ok((next, ev, info)),
+    }
+}
+
 /// The run, fresh or resumed, both paths.
 pub(super) fn run_new(
     run: &mut Run<'_>,
@@ -294,17 +314,11 @@ pub(super) fn run_new(
     let fast = run.plan.method == Method::Fast;
     let mut built: Option<FastBuilt> = None;
     let mut next = if resumed {
-        let (ev, info) = judge(run);
-        let next = resume::next(&ev, &planned(run, &run.staging_path(), &run.lock(), &info));
-        match next {
-            Next::Stop(stop) => return Err(stopped(run, stop)),
-            Next::NotOurs(why) => return Err(not_ours(run, &why)),
-            Next::Restart => {
-                restart(run, &ev, &info)?;
-                Next::Restart
-            }
-            other => other,
+        let (next, ev, info) = decide(run)?;
+        if next == Next::Restart {
+            restart(run, &ev, &info)?;
         }
+        next
     } else {
         Next::Restart
     };
@@ -345,20 +359,38 @@ pub(super) fn run_new(
         engine::make_branch(&spec, run, ours)?;
         next = Next::Publish;
     }
-    if next == Next::Publish {
-        let admin_dir = engine::publish(&spec, run)?;
-        next = Next::Place(admin_dir);
-    }
-    if let Next::Adopt(admin_dir) = &next {
-        engine::adopt(&spec, run, admin_dir)?;
-        next = Next::Place(admin_dir.clone());
-    }
-    if let Next::Place(admin_dir) = &next {
+    // Publication, adoption and placement never lead to ready by
+    // themselves: once the tree is placed the decider is asked again, and
+    // only its `Finish` (every proof: the two-way link, the planned HEAD,
+    // ref and readable commit, the branch free) goes on.
+    let placing = match &next {
+        Next::Publish => {
+            engine::publish(&spec, run)?;
+            true
+        }
+        Next::Adopt(admin_dir) => {
+            engine::adopt(&spec, run, admin_dir)?;
+            true
+        }
+        Next::Place(_) => true,
+        _ => false,
+    };
+    if placing {
         engine::place(&spec, run)?;
-        next = Next::Finish(admin_dir.clone());
+        next = decide(run)?.0;
     }
-    if let Next::Finish(_) = &next {
-        engine::clear_staging(&spec)?;
+    match &next {
+        Next::Finish(_) => {
+            engine::clear_staging(&spec)?;
+            // Placed and recorded, the sentinel and S gone, not yet ready.
+            crash_point("ws-new:staging-cleared");
+        }
+        other => {
+            return Err(not_ours(
+                run,
+                &format!("the run could not be proven ready as it stands ({other:?})"),
+            ))
+        }
     }
     run.timings.push(("git", t.elapsed().as_millis() as u64));
     // Steps 9 and 10: ready, then the lock, last.
@@ -404,28 +436,7 @@ pub(super) fn run_new(
 /// wrote: judged on the open handle of the very entry the unlink acts on
 /// (anything else, swapped in meanwhile, is put back untouched).
 pub(super) fn remove_own_marker(run: &Run<'_>, tree: &PlatformRootedDir) -> bool {
-    let id = run.record.workspace_id.clone();
-    let nonce = run.create().marker_nonce.clone();
-    let guard = |existing: checkpoint_fs::Existing<'_>| -> Result<(), CheckpointError> {
-        use std::io::Read as _;
-        let not_ours = || fail("ws/new-marker-not-ours", "the marker is not this run's");
-        match existing {
-            checkpoint_fs::Existing::File(file) => {
-                let mut bytes = Vec::new();
-                file.take(16 * 1024)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| not_ours())?;
-                match crate::registry::Marker::parse(&bytes) {
-                    Some(m) if m.workspace_id == id && m.marker_nonce == nonce => Ok(()),
-                    _ => Err(not_ours()),
-                }
-            }
-            _ => Err(not_ours()),
-        }
-    };
-    tree.remove_entry_no_xdev_guarded(MARKER_FILE, &guard)
-        .is_ok()
-        && !matches!(tree.metadata(MARKER_FILE), Ok(Some(_)))
+    engine::remove_own_marker(tree, &run.record.workspace_id, &run.create().marker_nonce)
 }
 
 /// What to do with a tree ws new let go of. No checkpoint holds what was
@@ -470,7 +481,8 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
         )
         .map_err(failed)?
         {
-            let _ = admin::release_lock(found, &lock);
+            // Changed since the decision: kept, and only ckpt's lock goes.
+            admin::release_lock(found, &lock).map_err(failed)?;
         }
     }
     let mut left = Vec::new();
@@ -499,6 +511,11 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
         admin::remove_private(Path::new(&info.private)).map_err(failed)?;
     }
     let removed = plan.remove_staging && run.remove_staging()?;
+    if ev.may_have_been_public() {
+        // A tree kept in S may have been public: S keeps that in itself
+        // before the record that says so is dropped (finding 3).
+        engine::keep_public_mark(&staging)?;
+    }
     if !plan.remove_staging {
         let spec_parent = run.parent_path();
         if let Ok(parent) = PlatformRootedDir::open(&spec_parent) {

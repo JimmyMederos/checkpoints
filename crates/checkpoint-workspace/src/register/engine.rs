@@ -290,6 +290,58 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
     clear_staging(spec)
 }
 
+/// Remove ckpt's marker from `tree` only if it is still the one this
+/// operation wrote (`id`, `nonce`): judged on the open handle of the very
+/// entry the unlink acts on (anything else, swapped in meanwhile, is put
+/// back untouched). True when this operation's marker is gone.
+pub(crate) fn remove_own_marker(tree: &PlatformRootedDir, id: &str, nonce: &str) -> bool {
+    let marker = crate::registry::MARKER_FILE;
+    let guard = |existing: checkpoint_fs::Existing<'_>| -> Result<(), CheckpointError> {
+        use std::io::Read as _;
+        let not_ours = || {
+            fail(
+                "ws/marker-not-ours",
+                "the marker is not this operation's".to_string(),
+            )
+        };
+        match existing {
+            checkpoint_fs::Existing::File(file) => {
+                let mut bytes = Vec::new();
+                file.take(16 * 1024)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| not_ours())?;
+                match crate::registry::Marker::parse(&bytes) {
+                    Some(m) if m.workspace_id == id && m.marker_nonce == nonce => Ok(()),
+                    _ => Err(not_ours()),
+                }
+            }
+            _ => Err(not_ours()),
+        }
+    };
+    tree.remove_entry_no_xdev_guarded(marker, &guard).is_ok()
+        && !matches!(tree.metadata(marker), Ok(Some(_)))
+}
+
+/// A retained staging container that may hold a tree that was public keeps
+/// that history in itself (finding 3): the `placing` sentinel, written
+/// durably when it is missing (create-only: nothing there is replaced).
+/// Every scan that names staging for removal skips a container holding it.
+/// A container that is gone, or holds no tree, needs no mark.
+pub(crate) fn keep_public_mark(staging: &Path) -> Result<(), CheckpointError> {
+    let container = match PlatformRootedDir::open(staging) {
+        Ok(container) => container,
+        Err(_) if matches!(std::fs::symlink_metadata(staging), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
+            return Ok(())
+        }
+        Err(e) => return Err(e),
+    };
+    if container.metadata("tree")?.is_none() || container.metadata(SENTINEL)?.is_some() {
+        return Ok(());
+    }
+    container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
+    Ok(())
+}
+
 /// After placement: the sentinel goes, then S (empty but for it).
 pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
     let parent_path = spec.target.parent().unwrap_or(spec.target);

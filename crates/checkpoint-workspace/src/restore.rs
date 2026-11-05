@@ -862,6 +862,14 @@ fn let_go(
             }
         }
         if let Some(info) = record.restore.as_mut() {
+            // A kept container that may hold a tree that was public keeps
+            // that history in itself before the phase that said so is
+            // overwritten (finding 3).
+            if crate::register::evidence::may_have_been_public(&info.phase, false) {
+                for path in &info.staging {
+                    crate::register::engine::keep_public_mark(Path::new(path))?;
+                }
+            }
             info.phase = RESTORE_ABANDONED.to_string();
             info.staging
                 .retain(|p| std::fs::symlink_metadata(p).is_ok());

@@ -17,6 +17,7 @@
 //! place that decides.
 
 pub(crate) mod admin;
+pub(crate) mod config;
 pub(crate) mod engine;
 pub(crate) mod evidence;
 pub(crate) mod gitio;

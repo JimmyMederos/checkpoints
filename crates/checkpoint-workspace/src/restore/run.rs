@@ -107,9 +107,20 @@ impl Run<'_> {
                 if placed {
                     op.git = earlier.git.clone();
                 }
-                op.phase = if placed {
+                // A registration's phase is the decider's to read as it was
+                // (finding 2): never rolled back here, so its publication
+                // history and its unanswered facts reach `resume::next`.
+                // A plain restore whose tree is not at the target starts a
+                // new attempt; a container of the earlier one that may hold
+                // a tree that was public keeps that in itself first.
+                op.phase = if placed || earlier.register.is_some() {
                     earlier.phase.clone()
                 } else {
+                    if crate::register::evidence::may_have_been_public(&earlier.phase, false) {
+                        for path in &earlier.staging {
+                            crate::register::engine::keep_public_mark(Path::new(path))?;
+                        }
+                    }
                     RESTORE_INTENT.to_string()
                 };
             } else if let Some(abandoned) = record
@@ -399,13 +410,17 @@ impl Run<'_> {
         self.staging = None;
         let _ = parent.sync_directory("");
         crash_point("ws-restore:placed-record-unfinished");
+        // The sentinel goes only once `placed` is durably recorded
+        // (finding 3): a failed record write keeps it, and the error.
         self.op.phase = RESTORE_PLACED.to_string();
-        let _ = self.record_op();
+        self.record_op()?;
         // The container holds only the sentinel now; `rmdir` removes
         // nothing else.
         let _ = container.remove_entry(SENTINEL);
         drop(container);
         let _ = parent.remove_empty_dir(&sname);
+        // Placed and recorded, the sentinel and S gone, not yet ready.
+        crash_point("ws-restore:staging-cleared");
         Ok(())
     }
 
@@ -531,6 +546,9 @@ impl Run<'_> {
             .iter()
             .filter(|p| std::fs::symlink_metadata(p).is_ok())
             .filter(|p| !earlier.contains(p) || self.plan.leftovers.contains(p))
+            // One holding the sentinel may hold what was public: never named
+            // for removal (the plan describes it).
+            .filter(|p| std::fs::symlink_metadata(Path::new(p).join(SENTINEL)).is_err())
             .cloned()
             .collect();
         let mut notes = self.plan.notes.clone();

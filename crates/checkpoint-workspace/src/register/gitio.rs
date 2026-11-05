@@ -54,23 +54,40 @@ impl Head {
 /// The bound every git file ckpt reads is held to.
 const SMALL: u64 = 64 * 1024;
 
-/// A small regular file's text, read without following a symlink and never
-/// blocking (no FIFO, no device). `Ok(None)`: it is not there.
+/// A small regular file's text. The file is opened no-follow and
+/// non-blocking through its parent directory's handle, its type checked on
+/// the opened handle (fstat), and at most the bound read from that same
+/// handle: a symlink, a FIFO or a device swapped in after a check is never
+/// followed, waited on, or read past the bound. `Ok(None)`: it is not there.
 pub(crate) fn read_small(path: &Path) -> Result<Option<String>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} cannot be read ({e})", path.display())),
+    use std::io::Read as _;
+    let cannot = |why: String| format!("{} cannot be read ({why})", path.display());
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(cannot("not a file name".to_string()));
     };
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if meta.len() > SMALL {
+    let dir = match checkpoint_fs::PlatformRootedDir::open(parent) {
+        Ok(dir) => dir,
+        Err(_) if matches!(std::fs::symlink_metadata(parent), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(cannot(e.message)),
+    };
+    let file = match dir.open_regular_file(name) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(cannot(e.message)),
+    };
+    let mut bytes = Vec::new();
+    file.take(SMALL + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| cannot(e.to_string()))?;
+    if bytes.len() as u64 > SMALL {
         return Err(format!("{} is larger than a git file is", path.display()));
     }
-    std::fs::read_to_string(path)
+    String::from_utf8(bytes)
         .map(Some)
-        .map_err(|e| format!("{} cannot be read ({e})", path.display()))
+        .map_err(|_| cannot("not text".to_string()))
 }
 
 fn why(err: &GitError) -> String {
@@ -236,43 +253,79 @@ pub(crate) fn config_get(root: &Path, key: &str) -> Answer<String> {
     }
 }
 
-/// Every configuration key in effect for the repository at `root` (`git
-/// config -l -z --name-only`, includes resolved), lower-cased as git
-/// reports them.
-pub(crate) fn config_keys(root: &Path) -> Answer<Vec<String>> {
-    let out = match run(root, &[], None, &["config", "-l", "-z", "--name-only"]) {
+/// One git boolean of the repository at `root`, as git itself reads it
+/// (`git config --type=bool --get <key>`: `yes`, `on`, `1`, `TRUE` and a
+/// valueless key are all true). Yes: true (exit 0, `true`, empty stderr).
+/// No: false (exit 0, `false`, empty stderr) or unset (exit 1, no output,
+/// empty stderr). Unknown: anything else, an invalid boolean included (git
+/// exits 128 naming it).
+pub(crate) fn config_bool(root: &Path, key: &str) -> Answer<()> {
+    let out = match run(root, &[], None, &["config", "--type=bool", "--get", key]) {
         Ok(out) => out,
         Err(why) => return Answer::Unknown(why),
     };
-    if out.code != 0 {
+    let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    match (out.code, out.stderr.trim().is_empty(), text.as_str()) {
+        (0, true, "true") => Answer::Yes(()),
+        (0, true, "false") | (1, true, "") => Answer::No,
+        (code, _, _) => Answer::Unknown(format!(
+            "git did not say whether {key} is on (exit {code}, {text:?}: {})",
+            crate::git::failure_line(&out.stderr)
+        )),
+    }
+}
+
+/// The listing `git config <args> -l -z`, parsed: (origin, key, value)
+/// triples when `--show-origin` is among `args`, else (`""`, key, value).
+/// Unknown: any exit but 0, anything on stderr, or a malformed listing
+/// (finding 8 of the Git I/O audit).
+pub(crate) fn config_list(
+    root: &Path,
+    args: &[&str],
+) -> Answer<Vec<(String, String, Option<String>)>> {
+    let mut all = vec!["config"];
+    all.extend_from_slice(args);
+    all.extend(["-l", "-z"]);
+    let out = match run(root, &[], None, &all) {
+        Ok(out) => out,
+        Err(why) => return Answer::Unknown(why),
+    };
+    if out.code != 0 || !out.stderr.trim().is_empty() {
         return Answer::Unknown(format!(
             "git did not list its configuration (exit {}: {})",
             out.code,
             crate::git::failure_line(&out.stderr)
         ));
     }
-    Answer::Yes(
-        out.stdout
-            .split(|b| *b == 0)
-            .filter(|k| !k.is_empty())
-            .map(|k| String::from_utf8_lossy(k).into_owned())
-            .collect(),
-    )
-}
-
-/// The include git would read for a `gitdir:` or `gitdir/i:` condition, in
-/// effect for the repository whether or not it matches now (R2.5, R3: the
-/// condition can match the private admin directory and the published one
-/// differently). Yes: the first such key.
-pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
-    match config_keys(root) {
-        Answer::Yes(keys) => keys
-            .into_iter()
-            .find(|k| k.starts_with("includeif.gitdir:") || k.starts_with("includeif.gitdir/i:"))
-            .map_or(Answer::No, Answer::Yes),
-        Answer::No => Answer::No,
-        Answer::Unknown(why) => Answer::Unknown(why),
+    let Ok(text) = String::from_utf8(out.stdout) else {
+        return Answer::Unknown("git's configuration listing is not text".to_string());
+    };
+    let mut fields: Vec<&str> = text.split('\0').collect();
+    if fields.last() == Some(&"") {
+        fields.pop();
     }
+    let origins = args.contains(&"--show-origin");
+    let step = if origins { 2 } else { 1 };
+    if !fields.len().is_multiple_of(step) {
+        return Answer::Unknown("git's configuration listing is malformed".to_string());
+    }
+    let mut rows = Vec::new();
+    for chunk in fields.chunks(step) {
+        let (origin, entry) = if origins {
+            (chunk[0], chunk[1])
+        } else {
+            ("", chunk[0])
+        };
+        let (key, value) = match entry.split_once('\n') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (entry, None),
+        };
+        if key.is_empty() {
+            return Answer::Unknown("git's configuration listing is malformed".to_string());
+        }
+        rows.push((origin.to_string(), key.to_string(), value));
+    }
+    Answer::Yes(rows)
 }
 
 /// Does the repository keep its refs in the files backend (the only one a
@@ -438,28 +491,32 @@ mod tests {
     }
 
     #[test]
-    fn a_gitdir_include_counts_matched_or_not_and_onbranch_does_not() {
-        let (base, _) = repo("include");
-        let common = base.join(".git");
-        assert_eq!(gitdir_include(&base), Answer::No);
-        let git = |args: &[&str]| {
+    fn a_boolean_is_read_as_git_reads_it() {
+        let (base, _) = repo("bool");
+        let set = |value: &str| {
             assert!(Command::new("git")
                 .arg("-C")
                 .arg(&base)
-                .args(args)
+                .args(["config", "core.sparseCheckout", value])
                 .status()
                 .unwrap()
                 .success())
         };
-        git(&["config", "includeIf.onbranch:agent.path", "/nowhere"]);
-        assert_eq!(gitdir_include(&base), Answer::No);
-        git(&[
-            "config",
-            "includeIf.gitdir:/never/matches/.path",
-            "/nowhere",
-        ]);
-        assert!(matches!(gitdir_include(&base), Answer::Yes(_)));
-        assert_eq!(files_ref_backend(&common), Answer::Yes("files".into()));
+        assert_eq!(config_bool(&base, "core.sparsecheckout"), Answer::No);
+        for (value, want) in [
+            ("yes", Answer::Yes(())),
+            ("1", Answer::Yes(())),
+            ("TRUE", Answer::Yes(())),
+            ("off", Answer::No),
+        ] {
+            set(value);
+            assert_eq!(config_bool(&base, "core.sparsecheckout"), want, "{value}");
+        }
+        set("maybe");
+        assert!(matches!(
+            config_bool(&base, "core.sparsecheckout"),
+            Answer::Unknown(_)
+        ));
         let _ = std::fs::remove_dir_all(base);
     }
 }

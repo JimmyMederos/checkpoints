@@ -1,0 +1,250 @@
+//! The repositories a registration ckpt builds by hand can serve (R2.5),
+//! judged from configuration before anything is written.
+//!
+//! **Conditional includes.** An `includeIf "gitdir:..."` (or `gitdir/i:`)
+//! can match the private admin directory P and the published one A
+//! differently, so the checkout made through P would not be what git does
+//! through A. Git resolves includes in the invoking worktree's context
+//! (its HEAD, its path), but P has the planned branch's HEAD and its own
+//! path: an include that is inactive now (`onbranch:<the new branch>`) can
+//! become active at P and reach a `gitdir:` condition behind it (finding 4
+//! of the implementation review). So the question is asked of the whole
+//! include closure, every include followed whatever its condition: any
+//! `gitdir:` condition anywhere in it refuses. Equivalence of P and A is
+//! never computed; a configuration whose closure cannot be read is Unknown.
+//!
+//! **Layouts.** Sparse checkout and partial clones are refused (R2.5: a
+//! hand-made registration's checkout and index would not be git's).
+
+use std::path::{Path, PathBuf};
+
+use super::gitio::{self, Answer};
+
+/// Git's own bound on include depth.
+const DEPTH: usize = 10;
+
+fn is_include(key: &str) -> bool {
+    key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path"))
+}
+
+fn is_gitdir_condition(key: &str) -> bool {
+    key.starts_with("includeif.gitdir:") || key.starts_with("includeif.gitdir/i:")
+}
+
+/// Where an include's `path` value leads, from the file that names it.
+fn resolve(value: &str, from: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(rest) = value.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| format!("include {value:?} needs HOME, which is not set"))?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    if value.starts_with('%') || value.starts_with('~') {
+        return Err(format!("include {value:?} is not a path ckpt resolves"));
+    }
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    match from.and_then(Path::parent) {
+        Some(dir) => Ok(dir.join(path)),
+        None => Err(format!(
+            "include {value:?} is relative to no file (it is not set in a file)"
+        )),
+    }
+}
+
+/// The first `gitdir:` condition in the include closure of the
+/// configuration in effect at `root`, followed whatever each include's
+/// condition says now. Yes: the key and the file that holds it.
+pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
+    // The base files (system, global, the repository's, the worktree's),
+    // their own keys only.
+    let base = match gitio::config_list(root, &["--show-origin", "--no-includes"]) {
+        Answer::Yes(rows) => rows,
+        Answer::No => Vec::new(),
+        Answer::Unknown(why) => return Answer::Unknown(why),
+    };
+    let mut queue: Vec<(PathBuf, usize)> = Vec::new();
+    for (origin, key, value) in &base {
+        // Git names the repository's own files relative to where it ran.
+        let file = origin.strip_prefix("file:").map(|f| {
+            let f = PathBuf::from(f);
+            if f.is_relative() {
+                root.join(f)
+            } else {
+                f
+            }
+        });
+        if is_gitdir_condition(key) {
+            return Answer::Yes(format!(
+                "{key}, in {}",
+                file.as_deref()
+                    .map_or(origin.clone(), |f| f.display().to_string())
+            ));
+        }
+        if is_include(key) {
+            let Some(value) = value else { continue };
+            match resolve(value, file.as_deref()) {
+                Ok(path) => queue.push((path, 1)),
+                Err(why) => return Answer::Unknown(why),
+            }
+        }
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    while let Some((file, depth)) = queue.pop() {
+        if depth > DEPTH {
+            return Answer::Unknown(format!(
+                "the configuration's includes nest deeper than git follows (at {})",
+                file.display()
+            ));
+        }
+        // Git follows a symlinked include and skips a missing one.
+        let real = match std::fs::canonicalize(&file) {
+            Ok(real) => real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Answer::Unknown(format!(
+                    "the included configuration {} cannot be looked at ({e})",
+                    file.display()
+                ))
+            }
+        };
+        if seen.contains(&real) {
+            continue;
+        }
+        seen.push(real.clone());
+        let path = real.to_string_lossy().into_owned();
+        let rows = match gitio::config_list(root, &["--file", &path, "--no-includes"]) {
+            Answer::Yes(rows) => rows,
+            Answer::No => Vec::new(),
+            Answer::Unknown(why) => return Answer::Unknown(why),
+        };
+        for (_, key, value) in &rows {
+            if is_gitdir_condition(key) {
+                return Answer::Yes(format!("{key}, in {}", real.display()));
+            }
+            if is_include(key) {
+                let Some(value) = value else { continue };
+                match resolve(value, Some(&real)) {
+                    Ok(next) => queue.push((next, depth + 1)),
+                    Err(why) => return Answer::Unknown(why),
+                }
+            }
+        }
+    }
+    Answer::No
+}
+
+/// A layout the registration ckpt makes cannot serve: sparse checkout in
+/// the invoking worktree (`core.sparseCheckout`), or a partial clone
+/// (`extensions.partialClone`). Yes: what it is, in words.
+pub(crate) fn unsupported_layout(root: &Path, common: &Path) -> Answer<String> {
+    match gitio::config_bool(root, "core.sparsecheckout") {
+        Answer::Yes(()) => {
+            return Answer::Yes("sparse checkout is on (core.sparseCheckout)".into())
+        }
+        Answer::No => {}
+        Answer::Unknown(why) => return Answer::Unknown(why),
+    }
+    match gitio::config_get(common, "extensions.partialclone") {
+        Answer::Yes(remote) => Answer::Yes(format!(
+            "it is a partial clone (extensions.partialClone = {remote})"
+        )),
+        Answer::No => Answer::No,
+        Answer::Unknown(why) => Answer::Unknown(why),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn repo(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("ckpt-config-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success());
+        base
+    }
+
+    fn git(base: &Path, args: &[&str]) {
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(base)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn a_gitdir_include_counts_matched_or_not_and_onbranch_does_not() {
+        let base = repo("include");
+        assert_eq!(gitdir_include(&base), Answer::No);
+        git(
+            &base,
+            &["config", "includeIf.onbranch:agent.path", "/nowhere"],
+        );
+        assert_eq!(gitdir_include(&base), Answer::No);
+        git(
+            &base,
+            &[
+                "config",
+                "includeIf.gitdir:/never/matches/.path",
+                "/nowhere",
+            ],
+        );
+        assert!(matches!(gitdir_include(&base), Answer::Yes(_)));
+        assert_eq!(
+            gitio::files_ref_backend(&base.join(".git")),
+            Answer::Yes("files".into())
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Finding 4: a `gitdir:` include reached only through an include that
+    /// is inactive now (`onbranch:` the branch the run will make).
+    #[test]
+    fn a_gitdir_include_behind_an_inactive_include_counts() {
+        let base = repo("nested");
+        let outer = base.join("outer.inc");
+        let inner = base.join("inner.inc");
+        std::fs::write(&inner, "[core]\n\tautocrlf = true\n").unwrap();
+        std::fs::write(
+            &outer,
+            format!(
+                "[includeIf \"gitdir:**/ckpt-staging/**\"]\n\tpath = {}\n",
+                inner.display()
+            ),
+        )
+        .unwrap();
+        git(
+            &base,
+            &["config", "includeIf.onbranch:agent.path", "outer.inc"],
+        );
+        // Relative to the repository's config file, as git resolves it.
+        std::fs::rename(&outer, base.join(".git/outer.inc")).unwrap();
+        assert!(matches!(gitdir_include(&base), Answer::Yes(k) if k.contains("gitdir:")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn sparse_checkout_and_partial_clones_are_named() {
+        let base = repo("layout");
+        let common = base.join(".git");
+        assert_eq!(unsupported_layout(&base, &common), Answer::No);
+        git(&base, &["config", "core.sparseCheckout", "yes"]);
+        assert!(matches!(unsupported_layout(&base, &common), Answer::Yes(_)));
+        git(&base, &["config", "core.sparseCheckout", "false"]);
+        git(&base, &["config", "extensions.partialClone", "origin"]);
+        assert!(matches!(unsupported_layout(&base, &common), Answer::Yes(_)));
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

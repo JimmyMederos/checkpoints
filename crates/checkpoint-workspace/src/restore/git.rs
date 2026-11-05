@@ -269,7 +269,19 @@ fn plan_linked(record: &GitRecord, target: &Path) -> Result<GitPlan, CheckpointE
         ));
     };
     let common = PathBuf::from(common);
-    if !common.is_dir() {
+    // Gone only when the file system says so: a look that fails is not an
+    // answer (the audit's "I/O errors read as absence").
+    let gone = match std::fs::metadata(&common) {
+        Ok(meta) => !meta.is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            return Err(unanswered(format!(
+                "the repository {} cannot be looked at ({e})",
+                common.display()
+            )))
+        }
+    };
+    if gone {
         return Ok(files_only(
             format!(
                 "the repository {} is gone, so the files are restored without git; clone the \

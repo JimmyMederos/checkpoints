@@ -242,6 +242,8 @@ const CASES: &[(&str, bool, bool)] = &[
     // Renamed into place; phase `placed` not recorded, then recorded.
     ("ws-restore:renamed-unrecorded", true, true),
     ("ws-restore:placed-recorded", true, true),
+    // The sentinel and S removed; the record not yet ready (both paths).
+    ("ws-restore:staging-cleared", true, true),
     // The record is ready; the restore's lock is still on (it goes last).
     ("ws-restore:ready-lock-unremoved", true, true),
 ];

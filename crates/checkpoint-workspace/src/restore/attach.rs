@@ -150,11 +150,38 @@ impl Run<'_> {
         ))
     }
 
+    /// Ask the decider about the restore as it is now; its stops and
+    /// not-ours answers are refusals.
+    fn decide(
+        &self,
+        attach: &Attach,
+    ) -> Result<(Next, evidence::Evidence, RegisterInfo), CheckpointError> {
+        let (ev, info) = self.judge(attach)?;
+        let staging = staging_of(&self.op, &self.parent_path()?);
+        let lock = self.lock();
+        let planned = Planned {
+            common: &attach.common_dir,
+            target: &self.plan.target,
+            staging: &staging,
+            lock: &lock,
+            commit: &attach.head,
+            head: head_spec(attach),
+            branch: attach.branch.as_deref(),
+            new_branch: false,
+            register: &info,
+        };
+        let name = &self.plan.record.name;
+        match resume::next(&ev, &planned) {
+            Next::Stop(stop) => Err(stopped(name, stop)),
+            Next::NotOurs(why) => Err(not_ours(name, &why)),
+            next => Ok((next, ev, info)),
+        }
+    }
+
     /// The restore of a linked worktree, fresh or resumed.
     pub(super) fn attached(mut self, attach: Attach) -> Result<RestoreReport, CheckpointError> {
         let name = self.plan.record.name.clone();
         let common = attach.common_dir.clone();
-        let lock = self.lock();
         if self.op.register.is_none() {
             let target_name = self.target_name()?;
             self.op.register = Some(RegisterInfo {
@@ -171,22 +198,8 @@ impl Run<'_> {
         }
         let mut next = Next::Restart;
         if self.plan.resume.is_some() {
-            let (ev, info) = self.judge(&attach)?;
-            let staging = staging_of(&self.op, &self.parent_path()?);
-            let planned = Planned {
-                common: &common,
-                target: &self.plan.target,
-                staging: &staging,
-                lock: &lock,
-                commit: &attach.head,
-                head: head_spec(&attach),
-                branch: attach.branch.as_deref(),
-                new_branch: false,
-                register: &info,
-            };
-            next = match resume::next(&ev, &planned) {
-                Next::Stop(stop) => return Err(stopped(&name, stop)),
-                Next::NotOurs(why) => return Err(not_ours(&name, &why)),
+            let (decided, ev, info) = self.decide(&attach)?;
+            next = match decided {
                 Next::Restart => {
                     if let Some(found) = ev.admin() {
                         let taken = admin::unpublish(
@@ -242,23 +255,40 @@ impl Run<'_> {
             new_branch: None,
             seams: &SEAMS,
         };
-        if next == Next::Publish {
-            let found = engine::publish(&spec, &mut self)?;
-            next = Next::Place(found);
-        }
-        if let Next::Adopt(found) = &next {
-            engine::adopt(&spec, &mut self, found)?;
-            next = Next::Place(found.clone());
-        }
-        if let Next::Place(found) = &next {
+        // Publication, adoption and placement never lead to ready by
+        // themselves: once the tree is placed the decider is asked again,
+        // and only its `Finish` goes on (finding 1).
+        let placing = match &next {
+            Next::Publish => {
+                engine::publish(&spec, &mut self)?;
+                true
+            }
+            Next::Adopt(found) => {
+                engine::adopt(&spec, &mut self, found)?;
+                true
+            }
+            Next::Place(_) => true,
+            _ => false,
+        };
+        if placing {
             // The staged tree is let go of by this run's handles first: the
             // placement goes through its own.
             self.staging = None;
             engine::place(&spec, &mut self)?;
-            next = Next::Finish(found.clone());
+            next = self.decide(&attach)?.0;
         }
-        if let Next::Finish(_) = &next {
-            engine::clear_staging(&spec)?;
+        match &next {
+            Next::Finish(_) => {
+                engine::clear_staging(&spec)?;
+                // Placed and recorded, the sentinel and S gone, not ready.
+                crash_point("ws-restore:staging-cleared");
+            }
+            other => {
+                return Err(not_ours(
+                    &name,
+                    &format!("the restore could not be proven ready as it stands ({other:?})"),
+                ))
+            }
         }
         self.check_placed()?;
         let git = GitOutcome {
@@ -280,17 +310,13 @@ impl Run<'_> {
     /// `config.worktree` copied when `extensions.worktreeConfig` is on.
     fn build_private(&self, attach: &Attach) -> Result<(), CheckpointError> {
         let info = Journal::register(self);
-        let worktree_config = match crate::register::gitio::config_get(
-            &attach.common_dir,
-            "extensions.worktreeconfig",
-        ) {
-            crate::register::gitio::Answer::Yes(v) if v == "true" => {
-                Some(attach.common_dir.join("config.worktree"))
-            }
-            crate::register::gitio::Answer::Unknown(why) => {
-                return Err(engine::unanswered(Verb::Restore, &why))
-            }
-            _ => None,
+        use crate::register::gitio::{config_bool, Answer};
+        // Typed boolean (finding 5): `yes`, `1`, `on` are on; unanswered
+        // stops.
+        let worktree_config = match config_bool(&attach.common_dir, "extensions.worktreeconfig") {
+            Answer::Yes(()) => Some(attach.common_dir.join("config.worktree")),
+            Answer::No => None,
+            Answer::Unknown(why) => return Err(engine::unanswered(Verb::Restore, &why)),
         };
         admin::build_private(&admin::Build {
             common: &attach.common_dir,
@@ -388,7 +414,8 @@ pub(super) fn abandon_attached(
         if !admin::unpublish(&common, found, Path::new(&info.private), &info.manifest)
             .map_err(failed)?
         {
-            let _ = admin::release_lock(found, &lock);
+            // Changed since the decision: kept, and only ckpt's lock goes.
+            admin::release_lock(found, &lock).map_err(failed)?;
         }
     }
     for found in &plan.release {
@@ -419,8 +446,8 @@ pub(super) fn abandon_attached(
     for tree in [target.clone(), staging.join("tree")] {
         if let Ok(dir) = PlatformRootedDir::open(&tree) {
             if matches!(read_marker_at(&dir), Ok(Some(m)) if m.workspace_id == record.workspace_id && m.marker_nonce == op.marker_nonce)
+                && engine::remove_own_marker(&dir, &record.workspace_id, &op.marker_nonce)
             {
-                let _ = dir.remove_entry(crate::registry::MARKER_FILE);
                 notes.push(format!(
                     "{} is kept as plain files; nothing in it was removed but ckpt's own marker",
                     tree.display()

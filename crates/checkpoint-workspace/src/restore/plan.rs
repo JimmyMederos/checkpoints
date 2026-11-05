@@ -564,6 +564,23 @@ pub fn plan(
                     | crate::registry::PHASE_PLACED
             )
     });
+    // `--files-only` is a promise not to ask git anything; an operation
+    // that already built a registration is let go of first, by the state
+    // table's own rules (finding 6).
+    if options.files_only && resume.as_ref().is_some_and(|op| op.register.is_some()) {
+        return Err(fail(
+            "ws/restore-files-only-in-flight",
+            format!(
+                "an earlier run of this restore was putting git back (it built a worktree \
+                 registration), so `--files-only` cannot take it up as it stands. Nothing was \
+                 changed: `ckpt ws restore {} --abandon` lets go of it (by the same rules as \
+                 always), then `ckpt ws restore {} --files-only --yes` restores the files without \
+                 git",
+                record.name, record.name
+            ),
+            &record,
+        ));
+    }
     let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
         Some(resumed) => resumed,
         None => git::plan(

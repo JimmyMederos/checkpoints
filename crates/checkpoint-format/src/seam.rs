@@ -123,6 +123,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-restore:placing-recorded",
     "ws-restore:renamed-unrecorded",
     "ws-restore:placed-recorded",
+    "ws-restore:staging-cleared",
     "ws-restore:ready-lock-unremoved",
     // `ws new`: the windows between the intent and the ready record. Proven
     // in checkpoint-cli's `ws_new_crash.rs` (see WS_NEW_CRASH_POINTS).
@@ -136,6 +137,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:placing-recorded",
     "ws-new:renamed-unrecorded",
     "ws-new:placed-recorded",
+    "ws-new:staging-cleared",
     "ws-new:ready-lock-unremoved",
     // `ckpt ws new --recycle`: a released tree turned into a new workspace in
     // place. Proven in checkpoint-cli's `ws_recycle_crash.rs` (see
@@ -200,6 +202,7 @@ pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
     "ws-restore:placing-recorded",
     "ws-restore:renamed-unrecorded",
     "ws-restore:placed-recorded",
+    "ws-restore:staging-cleared",
     "ws-restore:ready-lock-unremoved",
 ];
 
@@ -220,6 +223,7 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:placing-recorded",
     "ws-new:renamed-unrecorded",
     "ws-new:placed-recorded",
+    "ws-new:staging-cleared",
     "ws-new:ready-lock-unremoved",
 ];
 

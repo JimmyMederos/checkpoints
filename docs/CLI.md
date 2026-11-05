@@ -908,11 +908,15 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `ws adopt`'s rules and must be free (`ws/name-taken`).
 - **Repositories it does not register.** A repository whose refs are kept
   in another backend than files (`extensions.refStorage`, reftable:
-  `ws/new-ref-storage`), and one whose configuration has any `includeIf
-  "gitdir:..."` or `"gitdir/i:..."`, matched now or not
-  (`ws/new-conditional-config`: it can apply differently to the
-  registration ckpt prepares and to the one it publishes), are refused
-  before anything is written. A git that does not answer refuses
+  `ws/new-ref-storage`); one whose configuration has any `includeIf
+  "gitdir:..."` or `"gitdir/i:..."`, matched now or not, anywhere in its
+  include closure (every include followed whatever its condition, so one
+  behind an `onbranch:` include the new branch would turn on counts too:
+  `ws/new-conditional-config`, since it can apply differently to the
+  registration ckpt prepares and to the one it publishes); and sparse
+  checkout or a partial clone (`ws/new-unsupported-repository`) are
+  refused before anything is written. Booleans are read as git reads them
+  (`yes`, `1`, `on`). A git that does not answer refuses
   `ws/new-git-unanswered`.
 - **How (the fast path).** The commit's tree is a checkpoint in the store:
   the first workspace of a tree imports it (every blob read in process,
@@ -1001,8 +1005,11 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   a tree still in S to the target when that is free (when it is taken,
   `ws/new-placing-blocked`, both kept), and finishes a tree at the target
   only when it carries the run's marker, its `.git` and the registration
-  name each other exactly, and HEAD, the branch and the commit are the
-  planned ones. Anything else (a commit or a branch switch since, the
+  name each other exactly, HEAD, the branch and the commit are the
+  planned ones, the branch is checked out nowhere else and git can read
+  the commit. A tree still in S is checked the same way before it is
+  placed, without rewriting anything, and once it is placed every check is
+  made again before the record says ready. Anything else (a commit or a branch switch since, the
   owner's own `git init`, a marker gone after `git clean -fdx`, a tree
   moved, deleted or replaced by a symlink, the registration gone) refuses
   `ws/new-not-ours` and names only `--abandon`. `--abandon` then places a
@@ -1292,9 +1299,14 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   as missing, so "missing" is never taken for gone), the restore refuses
   `ws/restore-git-unanswered` and names `--files-only`: with it, git is
   not asked and the files come back alone (`files_only`). A repository
-  `ws new` does not register (reftable, a `gitdir:` conditional include)
-  refuses `ws/restore-ref-storage` or `ws/restore-conditional-config`;
-  `--files-only` restores its files. A standalone clone's `.git` was never
+  `ws new` does not register (reftable, a `gitdir:` conditional include,
+  sparse checkout, a partial clone) refuses `ws/restore-ref-storage`,
+  `ws/restore-conditional-config` or `ws/restore-unsupported-repository`;
+  `--files-only` restores its files. `--files-only` on a restore an earlier
+  run left part way through putting git back (it had built a
+  registration) refuses `ws/restore-files-only-in-flight` and changes
+  nothing: `ckpt ws restore <ws> --abandon` lets go of that run first,
+  then `--files-only --yes` restores the files without git. A standalone clone's `.git` was never
   rescued: nothing makes one up, and no re-clone commands are printed: the
   detail names the remote, the branch and the commit, and says the tree is
   plain files. A reclaim recorded by an older binary has no branch or

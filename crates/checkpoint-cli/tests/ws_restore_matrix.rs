@@ -18,6 +18,9 @@ mod support;
 #[path = "cli/resume_matrix.rs"]
 mod matrix;
 
+#[path = "cli/resume_follow.rs"]
+mod follow;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -131,7 +134,7 @@ fn git_run(dir: &Path, args: &[&str]) -> (i32, String) {
 }
 
 fn ckpt(w: &World, args: &[&str], limit: u64) -> (i32, String) {
-    matrix::bounded(ckpt_command(&w.sb, args), Duration::from_secs(limit))
+    follow::bounded(ckpt_command(&w.sb, args), Duration::from_secs(limit))
 }
 
 fn restore_args<'a>(w: &'a World, extra: &[&'a str]) -> Vec<&'a str> {
@@ -195,7 +198,24 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
     if action == Action::RefLock {
         return None;
     }
-    let mut owner = matrix::act(&git_run, action, &proj, &w.target, "owner-branch")?;
+    let staging: Option<PathBuf> = (record_state(&w.sb, &w.id) == "restoring")
+        .then(|| {
+            let rec = w.sb.record(&w.id);
+            ws_sandbox::get(&rec, &["restore", "staging"])
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        })
+        .flatten();
+    let mut owner = matrix::act(
+        &git_run,
+        action,
+        &proj,
+        &w.target,
+        staging.as_deref(),
+        "owner-branch",
+    )?;
     if action == Action::RmMarker {
         owner.label = Some(Label::H162);
     }
@@ -285,6 +305,11 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
     if !ready_at_crash {
         if let Some(label) = owner.label {
             broken.extend(matrix::check_label(label, "ws/restore", code, &out, &name));
+        } else if action == Action::ChangeAdminHead && code == 0 {
+            // A published registration whose HEAD changed is never finished.
+            broken.push(format!(
+                "{name}: a registration whose HEAD changed was finished"
+            ));
         } else if action != Action::Nothing && matrix::should_finish(action, &owner) && code != 0 {
             broken.push(format!(
                 "{name}: R3+ a restore the owner left provable did not finish: [{}] {}",
@@ -378,10 +403,10 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
             broken.push(format!("{name}: R1 ref moved or gone: {r}"));
         }
     }
-    broken.extend(matrix::follow(
+    broken.extend(follow::follow(
         &git_run, &proj, &w.target, &owner, &said, &name,
     ));
-    broken.extend(matrix::follow_ckpt(&|a| ckpt(&w, a, 60), &said, &name));
+    broken.extend(follow::follow_ckpt(&|a| ckpt(&w, a, 60), &said, &name));
     broken.extend(matrix::owner_kept(
         &git_run,
         &proj,
@@ -467,6 +492,10 @@ fn matrix_placed_recorded() {
     run_seam("ws-restore:placed-recorded");
 }
 #[test]
+fn matrix_staging_cleared() {
+    run_seam("ws-restore:staging-cleared");
+}
+#[test]
 fn matrix_ready_lock_unremoved() {
     run_seam("ws-restore:ready-lock-unremoved");
 }
@@ -486,6 +515,7 @@ fn every_ws_restore_seam_is_in_the_matrix() {
         "ws-restore:placing-recorded",
         "ws-restore:renamed-unrecorded",
         "ws-restore:placed-recorded",
+        "ws-restore:staging-cleared",
         "ws-restore:ready-lock-unremoved",
     ];
     here.sort_unstable();

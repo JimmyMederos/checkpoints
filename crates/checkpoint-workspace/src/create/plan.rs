@@ -782,9 +782,10 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
 }
 
 /// The plan-time refusals of the atomic registration (R2.5, R3), shared
-/// with `ws restore`: a ref backend other than files, and any
-/// `includeIf "gitdir:..."` / `"gitdir/i:..."` in effect. An unanswered
-/// question refuses too.
+/// with `ws restore`: a ref backend other than files; any `includeIf
+/// "gitdir:..."` / `"gitdir/i:..."` anywhere in the include closure,
+/// whatever the conditions on the way (`register::config`); sparse
+/// checkout and partial clones. An unanswered question refuses too.
 pub(crate) fn refuse_unregistrable(
     project: &Path,
     common_dir: &Path,
@@ -823,7 +824,29 @@ pub(crate) fn refuse_unregistrable(
         }
         Answer::Unknown(why) => return Err(unanswered(why)),
     }
-    match gitio::gitdir_include(project) {
+    match crate::register::config::unsupported_layout(project, common_dir) {
+        Answer::No => {}
+        Answer::Yes(what) => {
+            return Err(refusal(
+                if restore {
+                    "ws/restore-unsupported-repository"
+                } else {
+                    "ws/new-unsupported-repository"
+                },
+                format!(
+                    "{what}: a registration ckpt makes by hand would not check out or index                      what git does there, so ckpt does not make one. Nothing was written{}",
+                    if restore {
+                        "; `--files-only` restores the files without git"
+                    } else {
+                        ""
+                    }
+                ),
+                JsonObject::new(),
+            ))
+        }
+        Answer::Unknown(why) => return Err(unanswered(why)),
+    }
+    match crate::register::config::gitdir_include(project) {
         Answer::No => Ok(()),
         Answer::Yes(key) => Err(refusal(
             if restore {

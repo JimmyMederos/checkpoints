@@ -141,6 +141,8 @@ const CASES: &[(&str, bool, bool)] = &[
     // Renamed into place; phase `placed` not recorded, then recorded.
     ("ws-new:renamed-unrecorded", true, true),
     ("ws-new:placed-recorded", true, true),
+    // The sentinel and S removed; the record not yet ready.
+    ("ws-new:staging-cleared", true, true),
     // The record is ready; ckpt's lock is still on (it goes last).
     ("ws-new:ready-lock-unremoved", true, true),
 ];
