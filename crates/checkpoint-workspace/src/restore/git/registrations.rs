@@ -76,37 +76,9 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
         return None;
     }
     let back = gitdir_of(&real)?;
-    let here = place_of(dotgit)?;
-    if place_of(&back).as_ref() == Some(&here) {
-        return Some(real);
-    }
-    let there = place_lenient(&back)?;
-    // `<tree parent>/.ckpt-*/<tree name>/.git`.
-    let tree = here.parent()?;
-    let scratch_tree = there.parent()?;
-    let scratch = scratch_tree.parent()?;
-    let from_scratch = scratch.parent() == tree.parent()
-        && scratch_tree.file_name() == tree.file_name()
-        && scratch
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".ckpt-"));
-    from_scratch.then_some(real)
-}
-
-/// Where `p` lies when part of it is gone: resolved lexically, its nearest
-/// existing ancestor resolved through the filesystem and the rest appended.
-fn place_lenient(p: &Path) -> Option<PathBuf> {
-    let p = checkpoint_fs::lexical_resolve(p);
-    let mut rest = Vec::new();
-    let mut at = p.as_path();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(at) {
-            return Some(rest.iter().rev().fold(real, |acc: PathBuf, n| acc.join(n)));
-        }
-        rest.push(at.file_name()?.to_os_string());
-        at = at.parent()?;
-    }
+    // The registration must name this very `.git` back (registrations
+    // ckpt did not make are only read; its own are found by their lock).
+    (place_of(&back) == place_of(dotgit)).then_some(real)
 }
 
 /// Where `p` lies, for comparing paths: resolved lexically, its parent
@@ -250,13 +222,6 @@ pub(crate) fn unlock_admin(admin: &Path, reason: &str) -> Result<bool, String> {
 /// The command that removes ckpt's lock from `admin` by hand.
 pub(crate) fn unlock_command(admin: &Path) -> String {
     format!("rm -- {}", q(&admin.join("locked").to_string_lossy()))
-}
-
-/// Whether the registration `admin` names a `.git` other than `dotgit`'s
-/// place (a `gitdir` still naming the scratch it was made in, say): git
-/// lists such a one as prunable, and a prune would lose its index and HEAD.
-pub(crate) fn dangling(admin: &Path, dotgit: &Path) -> bool {
-    gitdir_of(admin).and_then(|back| place_of(&back)) != place_of(dotgit)
 }
 
 /// The command that drops the registration of `tree`, only while nothing

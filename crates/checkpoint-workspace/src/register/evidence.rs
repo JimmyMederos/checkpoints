@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::admin::{self, HeadSpec};
 use super::gitio::{self, Answer, Head};
-use crate::registry::{RegisterInfo, CREATE_DONE, PHASE_PLACED, PHASE_PLACING, RESTORE_DONE};
+use crate::registry::{RegisterInfo, CREATE_DONE, PHASE_PLACED, PHASE_PLACING};
 
 /// The PLACING sentinel's name inside the staging container S.
 pub(crate) const SENTINEL: &str = "placing";
@@ -63,12 +63,9 @@ pub(crate) struct Evidence {
 
 /// R3.1: once the sentinel exists, or the record says placing, placed or
 /// done, the tree may have been public, for the rest of the operation.
+/// (`CREATE_DONE` and `RESTORE_DONE` are the same word.)
 pub(crate) fn may_have_been_public(phase: &str, sentinel: bool) -> bool {
-    sentinel
-        || matches!(
-            phase,
-            PHASE_PLACING | PHASE_PLACED | CREATE_DONE | RESTORE_DONE
-        )
+    sentinel || matches!(phase, PHASE_PLACING | PHASE_PLACED | CREATE_DONE)
 }
 
 impl Evidence {

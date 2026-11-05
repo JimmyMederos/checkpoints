@@ -457,7 +457,7 @@ impl RegisterInfo {
             .and_then(JsonValue::as_array)
             .ok_or("register: missing manifest")?
         {
-            match row.as_array().map(|r| &r[..]) {
+            match row.as_array() {
                 Some([JsonValue::Str(n), JsonValue::Str(d)]) => {
                     manifest.push((n.clone(), d.clone()))
                 }

@@ -203,6 +203,13 @@ pub fn plan(
         .chain(record.restore.iter())
         .flat_map(|op| op.staging.iter())
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        // A container whose placement began (its sentinel is there) is the
+        // operation's own, and what it may hold may have been public (R3.1):
+        // never named for removal.
+        .filter(|path| {
+            std::fs::symlink_metadata(Path::new(path).join(crate::register::evidence::SENTINEL))
+                .is_err()
+        })
         .cloned()
         .collect::<std::collections::BTreeSet<String>>()
         .into_iter()
@@ -529,26 +536,26 @@ pub fn plan(
     }
 
     let recorded_git = record.reclaim.as_ref().and_then(|i| i.git.as_ref());
-    let attaching = resume
-        .as_ref()
-        .is_some_and(|op| placed && op.phase == RESTORE_ATTACHING);
+    // A restore that was publishing its registration is taken up as it
+    // stands (its own registration may hold the branch now): the checks
+    // of the plan would read it as "checked out elsewhere".
+    let attaching = resume.as_ref().is_some_and(|op| {
+        op.register.is_some()
+            && matches!(
+                op.phase.as_str(),
+                crate::registry::PHASE_REGISTERING
+                    | crate::registry::PHASE_PLACING
+                    | crate::registry::PHASE_PLACED
+            )
+    });
     let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
         Some(resumed) => resumed,
         None => git::plan(
             recorded_git,
             record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
             &target,
-        )
-        .map_err(|why| {
-            refusal(
-                "ws/restore-git-unanswered",
-                format!(
-                    "{why}; nothing was changed. Run the restore again: a git that died is \
-                     never taken for an answer"
-                ),
-                JsonObject::new(),
-            )
-        })?,
+            options.files_only,
+        )?,
     };
     let op = match &resume {
         Some(op) => op.op.clone(),

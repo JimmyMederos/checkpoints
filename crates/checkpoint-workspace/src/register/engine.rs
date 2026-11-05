@@ -50,7 +50,6 @@ pub(crate) struct Spec<'a> {
     pub target: &'a Path,
     /// S, the staging container (its `tree` is what is placed).
     pub staging: &'a Path,
-    pub lock: &'a str,
     pub commit: &'a str,
     pub head: HeadSpec,
     /// A branch this operation creates.

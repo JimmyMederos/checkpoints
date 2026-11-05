@@ -78,7 +78,6 @@ pub mod import;
 pub mod index;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
@@ -91,7 +90,7 @@ use checkpoint_reconcile::{fresh_plan, write_fresh_tree, Durability, FreshOption
 use checkpoint_store::seam::crash_point;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
-use crate::git::{run as git_run, run_writing};
+use crate::git::run as git_run;
 use crate::registry::{
     now_iso, read_marker_at, validate_name, CreateInfo, Record, Registry, BACKEND_CREATED,
     CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
@@ -110,7 +109,9 @@ pub(crate) use execute::checkpoint_for;
 pub use execute::execute;
 pub(crate) use fast::GitChecked;
 pub use plan::plan;
-pub(crate) use plan::{checkout_transforms, manifest_for_checkout, plan_source, AttrCheck};
+pub(crate) use plan::{
+    checkout_transforms, manifest_for_checkout, plan_source, refuse_unregistrable, AttrCheck,
+};
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
 use {execute::*, fast::*, flow::*, slow::*, target::*};

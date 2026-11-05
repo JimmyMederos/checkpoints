@@ -329,7 +329,6 @@ pub(super) fn run_new(
         common: &run.plan.common_dir.clone(),
         target: &run.plan.target.clone(),
         staging: &staging,
-        lock: &lock,
         commit: &commit,
         head,
         new_branch: new_branch.as_deref(),

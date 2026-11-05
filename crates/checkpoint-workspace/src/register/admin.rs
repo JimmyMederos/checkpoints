@@ -434,7 +434,7 @@ pub(crate) fn linked(tree: &Path, admin: &Path) -> Answer<bool> {
         Answer::Unknown(why) => return Answer::Unknown(why),
     };
     let back = match gitio::read_small(&admin.join("gitdir")) {
-        Ok(Some(text)) => PathBuf::from(text.trim_end_matches(['\n', '\r'])) == tree.join(".git"),
+        Ok(Some(text)) => Path::new(text.trim_end_matches(['\n', '\r'])) == tree.join(".git"),
         Ok(None) => false,
         Err(why) => return Answer::Unknown(why),
     };
@@ -445,10 +445,7 @@ pub(crate) fn linked(tree: &Path, admin: &Path) -> Answer<bool> {
 /// written before the marker exists so `git add -A` never takes it (H159).
 pub(crate) fn exclude_marker(common: &Path) -> Result<(), String> {
     let path = common.join("info").join("exclude");
-    let current = match gitio::read_small(&path) {
-        Ok(text) => text.unwrap_or_default(),
-        Err(why) => return Err(why),
-    };
+    let current = gitio::read_small(&path)?.unwrap_or_default();
     let marker = crate::registry::MARKER_FILE;
     if current.lines().any(|l| l.trim() == marker) {
         return Ok(());

@@ -230,17 +230,18 @@ const CASES: &[(&str, bool, bool)] = &[
     ("ws-restore:files-written-unverified", false, false),
     // Verified, marked, its identity recorded; not renamed.
     ("ws-restore:staged-recorded-unplaced", false, false),
-    // Renamed into place; the record still says `staged`.
+    // Files only: renamed into place; the record still says `staged`.
     ("ws-restore:placed-record-unfinished", false, true),
-    // `git worktree add` registered the scratch; its `.git` not moved yet.
-    ("ws-restore:git-registered-unmoved", true, true),
-    // The index filled while the registration is still in the scratch
-    // (H157), its `.git` not moved yet.
-    ("ws-restore:git-indexed-unmoved", true, true),
-    // The `.git` moved into the tree, `repair` not run.
-    ("ws-restore:git-moved-unrepaired", true, true),
-    // Git is back; the record is not ready yet.
-    ("ws-restore:git-attached-record-unfinished", true, true),
+    // A linked worktree, through the atomic registration: phase
+    // `registering` (P's manifest and id recorded); P published as A.
+    ("ws-restore:registering-recorded", true, false),
+    ("ws-restore:published", true, false),
+    // The sentinel; phase `placing`: the rename not made.
+    ("ws-restore:sentinel-written", true, false),
+    ("ws-restore:placing-recorded", true, false),
+    // Renamed into place; phase `placed` not recorded, then recorded.
+    ("ws-restore:renamed-unrecorded", true, true),
+    ("ws-restore:placed-recorded", true, true),
     // The record is ready; the restore's lock is still on (it goes last).
     ("ws-restore:ready-lock-unremoved", true, true),
 ];
@@ -314,95 +315,6 @@ fn a_rerun_after_a_crash_respects_a_target_taken_meanwhile() {
     );
 }
 
-/// The scratch registration a restore killed at
-/// `ws-restore:git-registered-unmoved` left, with its `.git` moved into the
-/// tree and the scratch gone, as a `repair` that never ran leaves it.
-fn repair_not_run(w: &World) -> (PathBuf, PathBuf) {
-    let out = w.sb.ckpt_crash(
-        "ws-restore:git-registered-unmoved",
-        &["ws", "restore", w.name, "--yes"],
-    );
-    assert_ne!(out.code, 0);
-    let scratch = staging_in(&w.sb.ws_dir())
-        .into_iter()
-        .find(|n| n.ends_with("-git"))
-        .expect("the git scratch");
-    let scratch = w.sb.ws_dir().join(scratch);
-    fs::rename(scratch.join("wt1/.git"), w.tree.join(".git")).unwrap();
-    fs::remove_dir(scratch.join("wt1")).unwrap();
-    fs::remove_dir(&scratch).unwrap();
-    let main = w.main.clone().unwrap();
-    let admin = main.join(".git/worktrees/wt1");
-    (main, admin)
-}
-
-/// Review round 7, finding 1 (`ws restore`): from that state the restore
-/// resumes by the operation's lock, runs `repair` and finishes attached: no
-/// registration is left whose `gitdir` names the gone scratch (prunable: a
-/// prune would lose its index and HEAD), and the lock is gone.
-#[test]
-fn a_restore_whose_repair_did_not_run_repairs_and_finishes() {
-    if !git_available() {
-        return;
-    }
-    let w = git_world("rcrash-unrepaired");
-    let (main, admin) = repair_not_run(&w);
-    assert!(fs::read_to_string(admin.join("locked"))
-        .unwrap()
-        .starts_with("ckpt "));
-    let again = w.sb.ckpt(&["ws", "restore", w.name, "--yes", "--json"]);
-    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
-    let doc = json(&again);
-    assert_eq!(text(&doc, &["git", "kind"]), "attached", "{doc:?}");
-    let list = git(&main, &["worktree", "list", "--porcelain"]);
-    assert!(
-        !list
-            .lines()
-            .any(|l| l.starts_with("prunable") || l.starts_with("locked")),
-        "{list}"
-    );
-    assert_eq!(porcelain(&w.tree), w.status);
-    assert_eq!(record_state(&w.sb, &w.id), "ready");
-}
-
-/// Review round 7, finding 7, under round 8's one rule: the same state left
-/// by a ckpt that did not lock its registration (the lock removed by hand
-/// here). Nothing proves the registration is this restore's, so it is not
-/// taken up: the restore finishes as plain files, git left exactly as it is
-/// (the registration and the tree's `.git` kept), and no command to remove
-/// anything is printed.
-#[test]
-fn a_restore_never_takes_up_a_registration_without_its_lock() {
-    if !git_available() {
-        return;
-    }
-    let w = git_world("rcrash-unlocked");
-    let (main, admin) = repair_not_run(&w);
-    fs::remove_file(admin.join("locked")).unwrap();
-    let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes", "--json"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code, 0, "{said}");
-    let doc = json(&out);
-    assert_eq!(text(&doc, &["git", "kind"]), "files_only", "{doc:?}");
-    assert!(
-        !said.contains("rm -rf") && !said.contains("rm -- "),
-        "{said}"
-    );
-    assert!(
-        text(&doc, &["git", "detail"]).contains("left git as it is"),
-        "{doc:?}"
-    );
-    assert_eq!(record_state(&w.sb, &w.id), "ready");
-    assert_eq!(
-        project_snapshot(&w.tree, &[]),
-        w.expected,
-        "the tree is kept"
-    );
-    assert!(admin.is_dir(), "the registration is left alone");
-    assert!(w.tree.join(".git").is_file(), "its .git is left alone");
-    let _ = main;
-}
-
 /// Review round 8, Q1: a restore stopped in its attach
 /// (`ws-restore:git-registered-unmoved`). The owner, wanting git back, makes
 /// the restored files a worktree by hand (ckpt's own printed re-attach
@@ -419,7 +331,7 @@ fn review_r8_restore_drop_advice_deletes_an_owners_worktree() {
     }
     let w = git_world("rv8-owner-wt");
     let out = w.sb.ckpt_crash(
-        "ws-restore:git-registered-unmoved",
+        "ws-restore:renamed-unrecorded",
         &["ws", "restore", w.name, "--yes"],
     );
     assert_ne!(out.code, 0);
@@ -452,19 +364,27 @@ fn review_r8_restore_drop_advice_deletes_an_owners_worktree() {
     let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     eprintln!("restore exit {}: {said}", out.code);
-    // Under the one rule the owner's worktree is not this restore's: it
-    // finishes as plain files, git left alone, and no command is printed.
-    assert_eq!(out.code, 0, "{said}");
+    // The tree's `.git` is the owner's registration now: not this
+    // restore's (the two-way link is gone). The rerun refuses with no
+    // command; `--abandon` lets go: the owner's worktree, commit and index
+    // stay, and so do the files.
+    assert_eq!(out.code, 1, "{said}");
+    assert!(
+        said.contains("ws/restore-not-ours") && said.contains("--abandon"),
+        "{said}"
+    );
     assert!(
         !said.contains("By hand") && !said.contains("rm -rf"),
         "{said}"
     );
-    assert_eq!(record_state(&w.sb, &w.id), "ready");
+    let ab = w.sb.ckpt(&["ws", "restore", w.name, "--abandon"]);
+    assert_eq!(ab.code, 0, "{}{}", ab.stdout, ab.stderr);
+    assert_ne!(record_state(&w.sb, &w.id), "restoring");
     assert_eq!(git(&w.tree, &["rev-parse", "HEAD"]).trim(), mine, "{said}");
     assert!(git(&w.tree, &["diff", "--cached", "--name-only"]).contains("staged.txt"));
     let list = git(&main, &["worktree", "list", "--porcelain"]);
     assert!(
-        !list.lines().any(|l| l.starts_with("locked")),
+        !list.lines().any(|l| l.starts_with("locked ckpt ")),
         "ckpt's lock went: {list}"
     );
     let refs = git(&main, &["for-each-ref", "--contains", &mine]);
@@ -490,17 +410,10 @@ fn review_r8_restore_unlocks_before_its_attach_is_recorded() {
     }
     let w = git_world("rv8-unrecorded");
     let out = w.sb.ckpt_crash(
-        "ws-restore:git-attached-record-unfinished",
+        "ws-restore:placed-recorded",
         &["ws", "restore", w.name, "--yes"],
     );
     assert_ne!(out.code, 0);
-    let file =
-        w.sb.store()
-            .join("workspaces")
-            .join(format!("{}.json", w.id));
-    let text = fs::read_to_string(&file).unwrap();
-    assert!(text.contains("\"git\":\"attached\""), "{text}");
-    fs::write(&file, text.replace("\"git\":\"attached\"", "\"git\":null")).unwrap();
     write(&w.tree, "staged.txt", "staged work\n");
     git(&w.tree, &["add", "staged.txt"]);
     let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes"]);
@@ -540,7 +453,7 @@ fn review_r8_restore_reattach_advice_replaces_an_owners_git() {
     }
     let w = git_world("rv8-reattach");
     let out = w.sb.ckpt_crash(
-        "ws-restore:placed-record-unfinished",
+        "ws-restore:renamed-unrecorded",
         &["ws", "restore", w.name, "--yes"],
     );
     assert_ne!(out.code, 0);
@@ -568,46 +481,24 @@ fn review_r8_restore_reattach_advice_replaces_an_owners_git() {
     git(&w.tree, &["commit", "-q", "-m", "mine"]);
     let mine = git(&w.tree, &["rev-parse", "HEAD"]).trim().to_string();
     let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes", "--json"]);
-    eprintln!("rerun exit {}: {}{}", out.code, out.stdout, out.stderr);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    let doc = json(&out);
-    assert_eq!(text(&doc, &["git", "kind"]), "files_only", "{doc:?}");
-    let commands: Vec<String> = get(&doc, &["git", "commands"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
-    eprintln!("commands: {commands:#?}");
+    let said = format!("{}{}", out.stdout, out.stderr);
+    eprintln!("rerun exit {}: {said}", out.code);
+    // Not this restore's: refused, with no command at all (no re-attach
+    // advice exists any more); `--abandon` keeps the owner's worktree.
+    assert_eq!(out.code, 1, "{said}");
+    assert!(said.contains("ws/restore-not-ours"), "{said}");
     assert!(
-        commands.is_empty(),
-        "no re-attach commands are printed: {commands:?}"
+        !said.contains("worktree") || !said.contains("mv "),
+        "{said}"
     );
-    for command in commands.iter().filter(|c| !c.starts_with('#')) {
-        let ran = std::process::Command::new("sh")
-            .args(["-c", command])
-            .output()
-            .unwrap();
-        eprintln!(
-            "ran {command}: {} {}",
-            ran.status,
-            String::from_utf8_lossy(&ran.stderr)
-        );
-    }
+    let ab = w.sb.ckpt(&["ws", "restore", w.name, "--abandon"]);
+    assert_eq!(ab.code, 0, "{}{}", ab.stdout, ab.stderr);
+    assert!(w.tree.join("mine.txt").exists());
+    assert_eq!(git(&w.tree, &["rev-parse", "HEAD"]).trim(), mine);
     let list = git(&main, &["worktree", "list", "--porcelain"]);
-    let reachable = git(&main, &["for-each-ref", "--contains", &mine]);
-    eprintln!(
-        "after: mine.txt exists {}; worktrees: {list}; refs containing {mine}: {reachable:?}",
-        w.tree.join("mine.txt").exists()
-    );
     assert!(
-        w.tree.join("mine.txt").exists(),
-        "following the printed re-attach commands deleted the owner's committed file from the tree"
-    );
-    assert_eq!(
-        git(&w.tree, &["rev-parse", "HEAD"]).trim(),
-        mine,
-        "following the printed re-attach commands took the tree away from the owner's worktree"
+        !list.lines().any(|l| l.starts_with("locked ckpt ")),
+        "{list}"
     );
 }
 
@@ -666,7 +557,7 @@ fn review_r9_restore_abandon_after_attach_leaks_the_runs_lock() {
     }
     let w = git_world("rv9-restore-abandon-lock");
     let out = w.sb.ckpt_crash(
-        "ws-restore:git-attached-record-unfinished",
+        "ws-restore:placed-recorded",
         &["ws", "restore", w.name, "--yes"],
     );
     assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -687,4 +578,58 @@ fn review_r9_restore_abandon_after_attach_leaks_the_runs_lock() {
     );
     assert_eq!(ab.code, 0, "{}{}", ab.stdout, ab.stderr);
     assert_ne!(record_state(&w.sb, &w.id), "restoring");
+}
+
+/// R3.3: git maps an object it cannot read to the same "missing" as an
+/// absent one, so a restore never takes "missing" for an answer: with the
+/// repository's pack index unreadable, the restore refuses
+/// (`ws/restore-git-unanswered`) and changes nothing; the owner's explicit
+/// `--files-only` restores the files without asking git anything.
+#[test]
+fn a_commit_git_reports_missing_is_unknown_and_files_only_is_the_owners_choice() {
+    if !git_available() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .unwrap()
+        .stdout
+        == b"0\n"
+    {
+        return; // root reads anything
+    }
+    let w = git_world("rcrash-files-only");
+    let main = w.main.clone().unwrap();
+    git(&main, &["repack", "-adq"]);
+    let pack = main.join(".git/objects/pack");
+    let idx: Vec<_> = fs::read_dir(&pack)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "idx"))
+        .collect();
+    for p in &idx {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    for p in &idx {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    assert_eq!(out.code, 1, "{said}");
+    assert!(said.contains("ws/restore-git-unanswered"), "{said}");
+    assert!(said.contains("--files-only"), "{said}");
+    assert!(!w.tree.exists(), "nothing was placed");
+    assert_eq!(record_state(&w.sb, &w.id), "reclaimed");
+    let out =
+        w.sb.ckpt(&["ws", "restore", w.name, "--files-only", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["git", "kind"]), "files_only", "{doc:?}");
+    assert!(!w.tree.join(".git").exists());
+    assert_eq!(project_snapshot(&w.tree, &[]), w.expected);
+    let list = git(&main, &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked"), "{list}");
 }
