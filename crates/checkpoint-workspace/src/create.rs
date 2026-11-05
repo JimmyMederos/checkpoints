@@ -96,13 +96,12 @@ use crate::registry::{
     now_iso, read_marker_at, validate_name, CreateInfo, Record, Registry, BACKEND_CREATED,
     CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
 };
-use crate::restore::git::{Attach, GitOutcome, Scratch};
+use crate::restore::git::GitOutcome;
 use import::{GitTree, TreeVerdict};
 
 mod execute;
 mod fast;
-mod holds;
-mod own;
+mod flow;
 mod plan;
 mod slow;
 mod target;
@@ -114,7 +113,7 @@ pub use plan::plan;
 pub(crate) use plan::{checkout_transforms, manifest_for_checkout, plan_source, AttrCheck};
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
-use {execute::*, fast::*, holds::*, own::*, slow::*, target::*};
+use {execute::*, fast::*, flow::*, slow::*, target::*};
 
 /// Every staging container and git scratch `ws new` makes starts with this.
 pub const STAGING_PREFIX: &str = ".ckpt-wsnew-";
@@ -392,16 +391,6 @@ impl Run<'_> {
             .map(str::to_string)
     }
 
-    fn git_temp_name(&self) -> String {
-        self.create()
-            .git_temp
-            .as_deref()
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{STAGING_PREFIX}{}-git", self.record.workspace_id))
-    }
-
     /// Whether the tree at the target is the one this operation placed.
     fn placed(&self) -> bool {
         let Ok(tree) = PlatformRootedDir::open(&self.plan.target) else {
@@ -410,59 +399,6 @@ impl Run<'_> {
         matches!(read_marker_at(&tree), Ok(Some(m))
             if m.workspace_id == self.record.workspace_id
                 && m.marker_nonce == self.create().marker_nonce)
-    }
-
-    /// A placement this operation began (its sentinel is in the staging
-    /// container) is finished before anything else: a tree still in the
-    /// container (the run stopped at the rename, or a power loss undid an
-    /// unsynced one) is renamed to the target when the target is free, and
-    /// refused, both kept and named, when it is not. Never deletes a file.
-    fn recover_placing(&self) -> Result<Option<String>, CheckpointError> {
-        let Some(sname) = self.staging_name() else {
-            return Ok(None);
-        };
-        let Ok(parent) = PlatformRootedDir::open(&self.parent_path()) else {
-            return Ok(None);
-        };
-        let sentinel = format!("{sname}/{PLACING}");
-        if matches!(parent.metadata(&sentinel), Ok(None)) {
-            return Ok(None);
-        }
-        let staged = format!("{sname}/tree");
-        let target = self.target_name();
-        let mut note = None;
-        if !matches!(parent.metadata(&staged), Ok(None)) {
-            if !matches!(parent.metadata(&target), Ok(None)) {
-                return Err(fail(
-                    "ws/new-placing-blocked",
-                    format!(
-                        "this workspace's tree was being placed and is still in {}, and {} is \
-                         taken meanwhile; nothing was touched. Move one of them, then run the \
-                         command again",
-                        self.parent_path().join(&staged).display(),
-                        self.plan.target.display()
-                    ),
-                ));
-            }
-            parent.rename_noreplace(&staged, &target)?;
-            parent.sync_directory("").map_err(|err| {
-                fail(
-                    "ws/new-placed-not-durable",
-                    format!(
-                        "the tree was placed at {} but the directory could not be synced ({})",
-                        self.plan.target.display(),
-                        err.message
-                    ),
-                )
-            })?;
-            note = Some(format!(
-                "the placement an earlier run began was finished: the tree is at {}",
-                self.plan.target.display()
-            ));
-        }
-        parent.remove_entry(&sentinel)?;
-        let _ = parent.remove_empty_dir(&sname);
-        Ok(note)
     }
 
     /// Remove this operation's staging container, through handles, when it
@@ -475,48 +411,6 @@ impl Run<'_> {
     /// container met after placement is only ever `rmdir`ed (empty), never
     /// emptied.
     fn remove_staging(&self) -> Result<bool, CheckpointError> {
-        // Nothing to remove is nothing to refuse (review round 7, finding 3).
-        let left = self.staging_name().is_some_and(|name| {
-            PlatformRootedDir::open(&self.parent_path())
-                .map(|parent| !matches!(parent.metadata(&name), Ok(None)))
-                .unwrap_or(false)
-        });
-        if !left {
-            return Ok(false);
-        }
-        if self.create().phase != CREATE_INTENT {
-            return Err(fail(
-                "ws/new-staging-refused",
-                format!(
-                    "the record of this `ws new` is in phase {:?}, not before placement, so its \
-                     staging directory is not removed; look at it, then remove it yourself",
-                    self.create().phase
-                ),
-            ));
-        }
-        if self.placed() {
-            if let (Some(name), Ok(parent)) = (
-                self.staging_name(),
-                PlatformRootedDir::open(&self.parent_path()),
-            ) {
-                let _ = parent.remove_empty_dir(&name);
-            }
-            return Ok(false);
-        }
-        if let (Some(name), Ok(parent)) = (
-            self.staging_name(),
-            PlatformRootedDir::open(&self.parent_path()),
-        ) {
-            if !matches!(parent.metadata(&format!("{name}/{PLACING}")), Ok(None)) {
-                return Err(fail(
-                    "ws/new-staging-refused",
-                    format!(
-                        "{} holds a tree that was being placed; it is not removed",
-                        self.parent_path().join(&name).display()
-                    ),
-                ));
-            }
-        }
         let Some(name) = self.staging_name() else {
             return Ok(false);
         };
@@ -526,6 +420,19 @@ impl Run<'_> {
         };
         if parent.metadata(&name)?.is_none() {
             return Ok(false);
+        }
+        // With its sentinel the tree may have been public (R3.1): never.
+        if parent
+            .metadata(&format!("{name}/{}", crate::register::evidence::SENTINEL))?
+            .is_some()
+        {
+            return Err(fail(
+                "ws/new-staging-refused",
+                format!(
+                    "{} holds a tree that was being placed; it is not removed",
+                    self.parent_path().join(&name).display()
+                ),
+            ));
         }
         let container = parent.open_child_root(&name)?;
         crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;

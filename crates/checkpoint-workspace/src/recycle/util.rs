@@ -398,6 +398,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
             marker_nonce: nonce.clone(),
             started_at: now.clone(),
             finished_at: None,
+            register: None,
         }),
         recycle: None,
         recycled_from: Some(RecycledFrom {

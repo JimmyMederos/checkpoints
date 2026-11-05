@@ -282,6 +282,11 @@ pub(super) fn plan_inner(
             PathBuf::from(git_text(out))
         }
     };
+    // 3b. What a hand-made registration cannot serve (R2.5): refs not in
+    // the files backend, and any `gitdir:` include in effect, matched or
+    // not (it can match the private admin directory and the published one
+    // differently).
+    refuse_unregistrable(project, &common_dir, "ws/new")?;
     // 4. The target.
     let (target, make_parent) = if with_target {
         plan_target(&request, &common_dir, &listing, &mut notes)?
@@ -762,7 +767,7 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
             q(&path)
         ));
     }
-    if std::fs::symlink_metadata(path.join(PLACING)).is_ok() {
+    if std::fs::symlink_metadata(path.join(crate::register::evidence::SENTINEL)).is_ok() {
         return Some(format!(
             "{} was left by an interrupted `ws new` part way through placing its tree; {whose}",
             path.display()
@@ -774,4 +779,66 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
         path.display(),
         q(&path)
     ))
+}
+
+/// The plan-time refusals of the atomic registration (R2.5, R3), shared
+/// with `ws restore`: a ref backend other than files, and any
+/// `includeIf "gitdir:..."` / `"gitdir/i:..."` in effect. An unanswered
+/// question refuses too.
+pub(crate) fn refuse_unregistrable(
+    project: &Path,
+    common_dir: &Path,
+    verb: &str,
+) -> Result<(), CheckpointError> {
+    use crate::register::gitio::{self, Answer};
+    let restore = verb == "ws/restore";
+    let unanswered = |why: String| {
+        refusal(
+            if restore {
+                "ws/restore-git-unanswered"
+            } else {
+                "ws/new-git-unanswered"
+            },
+            format!("git did not answer ({why}); nothing was written"),
+            JsonObject::new(),
+        )
+    };
+    match gitio::files_ref_backend(common_dir) {
+        Answer::Yes(_) => {}
+        Answer::No => {
+            return Err(refusal(
+                if restore {
+                    "ws/restore-ref-storage"
+                } else {
+                    "ws/new-ref-storage"
+                },
+                format!(
+                    "{} keeps its refs in a backend other than files (extensions.refStorage), \
+                     whose per-worktree refs a registration ckpt makes cannot hold; nothing was \
+                     written",
+                    common_dir.display()
+                ),
+                JsonObject::new(),
+            ))
+        }
+        Answer::Unknown(why) => return Err(unanswered(why)),
+    }
+    match gitio::gitdir_include(project) {
+        Answer::No => Ok(()),
+        Answer::Yes(key) => Err(refusal(
+            if restore {
+                "ws/restore-conditional-config"
+            } else {
+                "ws/new-conditional-config"
+            },
+            format!(
+                "the repository's configuration has a conditional include on the git directory \
+                 ({key}); it can apply differently to the registration ckpt prepares and to the \
+                 one it publishes, so ckpt does not make one here (matched now or not). Nothing \
+                 was written"
+            ),
+            JsonObject::from([("include", JsonValue::from(key.as_str()))]),
+        )),
+        Answer::Unknown(why) => Err(unanswered(why)),
+    }
 }

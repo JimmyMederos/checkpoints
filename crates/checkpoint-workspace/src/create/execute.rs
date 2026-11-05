@@ -80,18 +80,18 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
         plan,
         record,
     };
-    let mut report = match run.plan.method.clone() {
-        Method::Fast => fast(&mut run, resumed, source),
-        Method::Git { reason } => {
-            if !resumed {
-                let t = Instant::now();
-                registry.begin_create(&run.record)?;
-                run.timings.push(("intent", t.elapsed().as_millis() as u64));
-                crash_point("ws-new:intent-recorded");
-            }
-            slow(&mut run, &reason, resumed)
+    if let Method::Git { reason } = run.plan.method.clone() {
+        run.notes.push(format!(
+            "checked out by git, in private, then registered (slower): {reason}"
+        ));
+        if !resumed {
+            let t = Instant::now();
+            registry.begin_create(&run.record)?;
+            run.timings.push(("intent", t.elapsed().as_millis() as u64));
+            crash_point("ws-new:intent-recorded");
         }
-    }?;
+    }
+    let mut report = run_new(&mut run, resumed, source)?;
     report.timings.push((
         "total",
         started.elapsed().as_millis() as u64 + run.plan.plan_ms,
@@ -165,21 +165,27 @@ pub(super) fn new_record(
     let op = new_hex(4)?;
     let nonce = new_hex(16)?;
     let parent = plan.target.parent().unwrap_or(&plan.target);
-    let fast = plan.method == Method::Fast;
-    let staging = fast.then(|| {
+    // Both paths stage the tree in a private container of this operation's
+    // own, and build its registration privately in the repository (design
+    // section 2: P and S).
+    let staging = Some(
         parent
             .join(format!("{STAGING_PREFIX}{id}-{op}"))
             .to_string_lossy()
-            .into_owned()
-    });
-    // Both paths register in a scratch of this operation's own first (the
-    // slow path checks the whole tree out there).
-    let git_temp = Some(
-        parent
-            .join(format!("{STAGING_PREFIX}{id}-{op}-git"))
-            .to_string_lossy()
             .into_owned(),
     );
+    let tree_name = plan
+        .target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let register = crate::registry::RegisterInfo {
+        private: crate::register::admin::private_path(&plan.common_dir, &format!("{id}-{op}"))
+            .to_string_lossy()
+            .into_owned(),
+        wid: crate::register::admin::free_id(&plan.common_dir, &tree_name),
+        manifest: Vec::new(),
+    };
     let now = now_iso();
     Ok(Record {
         workspace_id: id,
@@ -212,16 +218,18 @@ pub(super) fn new_record(
             common_dir: plan.common_dir.to_string_lossy().into_owned(),
             checkpoint: checkpoint.map(str::to_string),
             staging,
-            git_temp,
+            git_temp: None,
             marker_nonce: nonce,
             started_at: now,
             finished_at: None,
+            register: Some(register),
         }),
     })
 }
 
-/// `--abandon`: undo an interrupted `ws new`. Before placement its staging
-/// goes; after it the tree stays, every file of it (H148).
+/// `--abandon`: undo an interrupted `ws new` (design section 4, R3.1).
+/// Before anything may have been public, everything private goes; after,
+/// nothing is deleted. See [`abandon_run`].
 pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointError> {
     let record = plan.resume.clone().expect("abandon plans carry the record");
     let run = Run {
@@ -231,71 +239,8 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         plan,
         record,
     };
-    let mut notes = Vec::new();
     let create = run.create().clone();
-    // A placement an earlier run began is finished first (its tree is
-    // never treated as staging).
-    if let Some(note) = run.recover_placing()? {
-        notes.push(note);
-    }
-    // What git holds is asked whatever the tree looks like now (its marker
-    // may be gone: `git clean -fdx`). `--abandon` always lets go, on both
-    // paths: letting go deletes nothing (the tree, its branch, its commits
-    // and its registration are kept as they are), so it is the way out
-    // whatever state the run stopped in, a provably-ours tree whose git
-    // step keeps failing included (H158, H161). Nothing says to reclaim or
-    // finish a tree this run cannot prove is its own (review round 6,
-    // findings 2 and 3).
-    // The slow path's checkout still in its private scratch (never at the
-    // target, never seen by anyone: git's files from HEAD and this run's
-    // marker) goes with the run, as unplaced staging does; its branch stays.
-    if create.method != "fast" {
-        if let Some(_admin) = super::slow::ours_in_scratch(&run) {
-            let stree = super::slow::scratch_tree(&run);
-            let stree_text = stree.to_string_lossy().into_owned();
-            if crate::git::run_writing(
-                &run.plan.common_dir,
-                &["worktree", "remove", "--force", "--force", &stree_text],
-            )
-            .is_ok()
-            {
-                if let Ok(parent) = PlatformRootedDir::open(&run.parent_path()) {
-                    let _ = parent.remove_empty_dir(&run.git_temp_name());
-                }
-                notes.push(format!(
-                    "removed the checkout this run's `git worktree add` had made in its own                      scratch {} (it was never placed)",
-                    stree.display()
-                ));
-            }
-        }
-    }
-    let holds = git_holds(&run);
-    let why_not_ours = match ownership(&run, &holds) {
-        Owned::NotOurs(why) if holds.has_it() => Some(why),
-        _ => None,
-    };
-    // Staging first, while the record still names it. After placement the
-    // container is empty (the rename took its tree): at most an `rmdir`.
-    // Before it, what the container holds was never public and goes.
-    let removed = if run.placed() || create.phase != CREATE_INTENT {
-        if let (Some(name), Ok(parent)) = (
-            run.staging_name(),
-            PlatformRootedDir::open(&run.parent_path()),
-        ) {
-            let _ = parent.remove_empty_dir(&name);
-        }
-        false
-    } else {
-        run.remove_staging()?
-    };
-    // Then the one release every path shares (H155).
-    let told = release(&run, &holds, why_not_ours.as_deref(), None)?;
-    if !told.is_empty() {
-        notes.push(told);
-    }
-    if removed {
-        notes.push("removed the staging directory the interrupted run left".to_string());
-    }
+    let notes = abandon_run(&run)?;
     let mut record = run.record.clone();
     record.state = "abandoned".to_string();
     Ok(NewReport {
@@ -312,11 +257,8 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         resumed: true,
         git: GitOutcome {
             kind: "none",
-            detail: if holds.has_it() {
-                "what git holds of the tree is kept as it is; ckpt no longer records it".to_string()
-            } else {
-                "git holds nothing of this workspace's tree".to_string()
-            },
+            detail: "ckpt no longer records this workspace; what is left is said in the notes"
+                .to_string(),
             commands: Vec::new(),
         },
         index_prepared: false,

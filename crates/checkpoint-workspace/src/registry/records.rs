@@ -381,6 +381,9 @@ impl CreateInfo {
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         o.set("started_at", JsonValue::from(self.started_at.as_str()));
         o.set("finished_at", opt(&self.finished_at));
+        if let Some(register) = &self.register {
+            o.set("register", register.to_json());
+        }
         JsonValue::Object(o)
     }
 
@@ -410,7 +413,62 @@ impl CreateInfo {
             marker_nonce: req("marker_nonce")?,
             started_at: req("started_at")?,
             finished_at: maybe("finished_at"),
+            register: RegisterInfo::read(o.get("register"))?,
         })
+    }
+}
+
+impl RegisterInfo {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("private", JsonValue::from(self.private.as_str())),
+            ("wid", JsonValue::from(self.wid.as_str())),
+            (
+                "manifest",
+                JsonValue::Array(
+                    self.manifest
+                        .iter()
+                        .map(|(n, d)| {
+                            JsonValue::Array(vec![
+                                JsonValue::from(n.as_str()),
+                                JsonValue::from(d.as_str()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]))
+    }
+
+    fn read(value: Option<&JsonValue>) -> Result<Option<RegisterInfo>, String> {
+        let Some(value) = value.filter(|v| **v != JsonValue::Null) else {
+            return Ok(None);
+        };
+        let o = value.as_object().ok_or("register is not a JSON object")?;
+        let s = |key: &str| -> Result<String, String> {
+            o.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(format!("register: missing string field `{key}`"))
+        };
+        let mut manifest = Vec::new();
+        for row in o
+            .get("manifest")
+            .and_then(JsonValue::as_array)
+            .ok_or("register: missing manifest")?
+        {
+            match row.as_array().map(|r| &r[..]) {
+                Some([JsonValue::Str(n), JsonValue::Str(d)]) => {
+                    manifest.push((n.clone(), d.clone()))
+                }
+                _ => return Err("register: a manifest row is not [name, digest]".to_string()),
+            }
+        }
+        Ok(Some(RegisterInfo {
+            private: s("private")?,
+            wid: s("wid")?,
+            manifest,
+        }))
     }
 }
 
@@ -435,6 +493,9 @@ impl RestoreInfo {
         o.set("restored_at", opt(&self.restored_at));
         o.set("git", opt(&self.git));
         o.set("note", opt(&self.note));
+        if let Some(register) = &self.register {
+            o.set("register", register.to_json());
+        }
         JsonValue::Object(o)
     }
 
@@ -470,6 +531,7 @@ impl RestoreInfo {
             restored_at: maybe("restored_at"),
             git: maybe("git"),
             note: maybe("note"),
+            register: RegisterInfo::read(o.get("register"))?,
         })
     }
 

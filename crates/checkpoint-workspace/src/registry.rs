@@ -169,6 +169,17 @@ pub fn is_history(state: &str) -> bool {
 }
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
+/// `create.phase` / `restore.phase` of the atomic registration (H148,
+/// H155): the branch is being made (`git update-ref`, create-only).
+pub const PHASE_BRANCHING: &str = "branching";
+/// The private admin directory is about to be published (its final
+/// manifest and id are recorded).
+pub const PHASE_REGISTERING: &str = "registering";
+/// The sentinel is written and the tree is being renamed to the target:
+/// from here it may have been public (R3.1).
+pub const PHASE_PLACING: &str = "placing";
+/// The tree is at the target; the sentinel and staging go next.
+pub const PHASE_PLACED: &str = "placed";
 /// `create.phase` once the record is ready.
 pub const CREATE_DONE: &str = "done";
 
@@ -331,6 +342,19 @@ pub struct CreateInfo {
     pub marker_nonce: String,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// The registration this operation is publishing.
+    pub register: Option<RegisterInfo>,
+}
+
+/// The atomic registration an operation is making (H155): where its private
+/// admin directory is, the worktree id it publishes under, and, recorded
+/// immediately before the publishing rename, that directory's final
+/// manifest (each file's name and SHA-256: R3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterInfo {
+    pub private: String,
+    pub wid: String,
+    pub manifest: Vec<(String, String)>,
 }
 
 /// What a restore has done and is about to do, durable in the record.
@@ -371,6 +395,8 @@ pub struct RestoreInfo {
     /// How version control came back (`attached`, `files_only`, ...).
     pub git: Option<String>,
     pub note: Option<String>,
+    /// The registration this restore is publishing (a linked worktree).
+    pub register: Option<RegisterInfo>,
 }
 
 /// Version-control facts a reclaim records so a restore can put git back.
