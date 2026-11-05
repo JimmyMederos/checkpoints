@@ -19,6 +19,12 @@
 //! selection overrides. Every selected position must actually be killed exactly
 //! once per mode/action; divergence and missing positions fail, never skip.
 //!
+//! Linux qualification on product baseline `bcac958a`: 791 counted mutations,
+//! all 488 sampled positions reached in 438 seconds; the three-test invocation
+//! with `--test-threads=1` took 457 seconds. Full mode would schedule 6,328 cells
+//! (about 95 minutes at the sampled rate, an estimate, not a measured full run).
+//! It is therefore opt-in. Counts and timings change with the product and host.
+//!
 //! Reproduction controls (explicitly partial coverage): `CKPT_KILL_WORLD`
 //! (NewFast, NewSlow, RestorePlain, RestoreLinked), `CKPT_KILL_MODE` (Caller,Tree),
 //! `CKPT_KILL_ACTION` (Nothing,StageEdit,Commit,DeleteTree), `CKPT_KILL_STRIDE`,
