@@ -1,0 +1,456 @@
+//! Steps 3 to 8 and 10 of the protocol (design section 3, R2.4, R2.7),
+//! shared by `ws new` and `ws restore`: the branch, the publication of the
+//! private admin directory, the placement of the tree, and the last unlock.
+//! Each durable record write comes before the step it names.
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject};
+use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+use checkpoint_store::seam::crash_point;
+
+use super::admin::{self, HeadSpec};
+use super::evidence::SENTINEL;
+use super::gitio::{self, Answer};
+use crate::registry::{
+    RegisterInfo, PHASE_BRANCHING, PHASE_PLACED, PHASE_PLACING, PHASE_REGISTERING,
+};
+
+/// Where the operation records its progress (the `creating` or
+/// `restoring` record), durably, before each step.
+pub(crate) trait Journal {
+    fn phase(&self) -> String;
+    fn register(&self) -> RegisterInfo;
+    /// Record `phase` (and `register`, when given) in one durable write.
+    fn record(
+        &mut self,
+        phase: &str,
+        register: Option<RegisterInfo>,
+    ) -> Result<(), CheckpointError>;
+}
+
+/// The crash seams of one verb, step by step.
+pub(crate) struct Seams {
+    /// `ws restore` makes no branch: none.
+    pub branching: Option<&'static str>,
+    pub branch_made: Option<&'static str>,
+    pub registering: &'static str,
+    pub published: &'static str,
+    pub sentinel: &'static str,
+    pub placing: &'static str,
+    pub renamed: &'static str,
+    pub placed: &'static str,
+}
+
+/// What the steps act on.
+pub(crate) struct Spec<'a> {
+    pub verb: Verb,
+    pub common: &'a Path,
+    pub target: &'a Path,
+    /// S, the staging container (its `tree` is what is placed).
+    pub staging: &'a Path,
+    pub commit: &'a str,
+    pub head: HeadSpec,
+    /// A branch this operation creates.
+    pub new_branch: Option<&'a str>,
+    pub seams: &'a Seams,
+}
+
+/// Which verb runs the steps: the refusal codes are its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verb {
+    New,
+    Restore,
+}
+
+impl Verb {
+    /// `<verb>-<what>` as a static code.
+    pub(crate) fn code(self, what: &str) -> &'static str {
+        match (self, what) {
+            (Verb::New, "git-unanswered") => "ws/new-git-unanswered",
+            (Verb::New, "branch-exists") => "ws/new-branch-exists",
+            (Verb::New, "git-failed") => "ws/new-git-failed",
+            (Verb::New, "register-failed") => "ws/new-register-failed",
+            (Verb::New, "branch-in-use") => "ws/new-branch-in-use",
+            (Verb::New, "placing-blocked") => "ws/new-placing-blocked",
+            (Verb::New, "place-failed") => "ws/new-place-failed",
+            (Verb::New, "placed-not-durable") => "ws/new-placed-not-durable",
+            (Verb::Restore, "git-unanswered") => "ws/restore-git-unanswered",
+            (Verb::Restore, "branch-in-use") => "ws/restore-branch-in-use",
+            (Verb::Restore, "placing-blocked") => "ws/restore-placing-blocked",
+            (Verb::Restore, "place-failed") => "ws/restore-place-failed",
+            (Verb::Restore, "placed-not-durable") => "ws/restore-placed-not-durable",
+            (Verb::Restore, _) => "ws/restore-git-unfinished",
+            (Verb::New, _) => "ws/new-git-failed",
+        }
+    }
+}
+
+fn fail(code: &'static str, message: String) -> CheckpointError {
+    refusal(code, message, JsonObject::new())
+}
+
+/// The text every stop of an unanswered git says.
+pub(crate) fn unanswered(verb: Verb, why: &str) -> CheckpointError {
+    fail(
+        verb.code("git-unanswered"),
+        format!(
+            "git did not answer ({why}); nothing was changed and everything this run made is \
+             kept. Check the repository, then run the command again"
+        ),
+    )
+}
+
+/// Step 3: phase `branching`, then `git update-ref refs/heads/<b> <commit>
+/// ""` (create-only: it fails if the branch exists). `ours`: the record
+/// already says this run made it (a resume), so a branch at the planned
+/// commit is taken up.
+pub(crate) fn make_branch(
+    spec: &Spec<'_>,
+    journal: &mut dyn Journal,
+    ours: bool,
+) -> Result<(), CheckpointError> {
+    let Some(branch) = spec.new_branch else {
+        return Ok(());
+    };
+    match gitio::branch_tip(spec.common, branch) {
+        Answer::Yes(tip) if ours && tip == spec.commit => return Ok(()),
+        Answer::Yes(tip) => {
+            return Err(fail(
+                spec.verb.code("branch-exists"),
+                format!(
+                    "branch {branch} exists (at {}) and this run did not make it; nothing was \
+                     changed",
+                    tip.get(..12).unwrap_or(&tip)
+                ),
+            ))
+        }
+        Answer::Unknown(why) => return Err(unanswered(spec.verb, &why)),
+        Answer::No => {}
+    }
+    journal.record(PHASE_BRANCHING, None)?;
+    if let Some(seam) = spec.seams.branching {
+        crash_point(seam);
+    }
+    let full = format!("refs/heads/{branch}");
+    if let Err(why) = gitio::write(
+        spec.common,
+        &[],
+        None,
+        &["update-ref", &full, spec.commit, ""],
+    ) {
+        // What git said is reported; the record stays (a resume looks at
+        // the branch again: made, absent, or held by a ref lock, H166).
+        return Err(fail(
+            spec.verb.code("git-failed"),
+            format!(
+                "creating branch {branch} failed ({why}); everything this run made is kept: run \
+                 the command again with `--continue`, or `--abandon`"
+            ),
+        ));
+    }
+    if let Some(seam) = spec.seams.branch_made {
+        crash_point(seam);
+    }
+    Ok(())
+}
+
+/// Steps 4 and 5 (R2.4, R3.2): the branch checked out nowhere else; the
+/// final manifest of P and the worktree id recorded durably with phase
+/// `registering`; the private gitfile made to name that id; P renamed,
+/// no-replace, to `worktrees/<wid>`, with the next free id on a collision.
+pub(crate) fn publish(
+    spec: &Spec<'_>,
+    journal: &mut dyn Journal,
+) -> Result<PathBuf, CheckpointError> {
+    let branch = match &spec.head {
+        HeadSpec::Branch(b) => Some(b.as_str()),
+        HeadSpec::Detached(_) => None,
+    };
+    if let Some(branch) = branch {
+        match admin::branch_in_use(spec.common, branch, None) {
+            Answer::Yes(Some(other)) => return Err(in_use(spec.verb, branch, &other)),
+            Answer::Unknown(why) => return Err(unanswered(spec.verb, &why)),
+            _ => {}
+        }
+    }
+    let mut info = journal.register();
+    let private = PathBuf::from(&info.private);
+    info.manifest =
+        admin::manifest(&private).map_err(|why| fail(spec.verb.code("register-failed"), why))?;
+    let tree = spec.staging.join("tree");
+    loop {
+        journal.record(PHASE_REGISTERING, Some(info.clone()))?;
+        admin::write_gitfile(&tree, spec.common, &info.wid)
+            .map_err(|why| fail(spec.verb.code("register-failed"), why))?;
+        crash_point(spec.seams.registering);
+        match admin::publish(spec.common, &private, &info.wid) {
+            Ok(true) => break,
+            Ok(false) => info.wid = admin::free_id(spec.common, &info.wid),
+            Err(why) => return Err(fail(spec.verb.code("register-failed"), why)),
+        }
+    }
+    crash_point(spec.seams.published);
+    Ok(spec.common.join("worktrees").join(&info.wid))
+}
+
+/// The refusal when another worktree has the branch checked out (R2.3).
+pub(crate) fn in_use(verb: Verb, branch: &str, other: &Path) -> CheckpointError {
+    fail(
+        verb.code("branch-in-use"),
+        format!(
+            "branch {branch} is checked out in another worktree ({}); git keeps a branch to one \
+             worktree, so this run does not publish its own. Nothing was removed",
+            other.display()
+        ),
+    )
+}
+
+/// R2.4.3, before placement only: the record and the private gitfile take
+/// the id of the admin directory found by its lock.
+pub(crate) fn adopt(
+    spec: &Spec<'_>,
+    journal: &mut dyn Journal,
+    admin_dir: &Path,
+) -> Result<(), CheckpointError> {
+    let wid = admin_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut info = journal.register();
+    if info.wid != wid {
+        info.wid = wid.clone();
+        let phase = journal.phase();
+        journal.record(&phase, Some(info))?;
+    }
+    admin::write_gitfile(&spec.staging.join("tree"), spec.common, &wid)
+        .map_err(|why| fail(spec.verb.code("register-failed"), why))
+}
+
+/// Steps 6 to 8 (R2.7): the sentinel, durably; phase `placing`; the tree
+/// renamed, no-replace, to the target and the parent synced; phase
+/// `placed`; the sentinel and S removed. Nothing in the tree is rewritten.
+pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), CheckpointError> {
+    let parent_path = spec.target.parent().unwrap_or(spec.target);
+    let parent = PlatformRootedDir::open(parent_path)?;
+    let sname = spec
+        .staging
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tname = spec
+        .target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_none() {
+        let container = parent.open_child_root(&sname)?;
+        container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
+        crash_point(spec.seams.sentinel);
+    }
+    if journal.phase() != PHASE_PLACING {
+        journal.record(PHASE_PLACING, None)?;
+    }
+    crash_point(spec.seams.placing);
+    if parent.metadata(&format!("{sname}/tree"))?.is_some() {
+        if parent.metadata(&tname)?.is_some() {
+            return Err(blocked(spec));
+        }
+        let container = parent.open_child_root(&sname)?;
+        if let Err(err) = container.rename_noreplace_into("tree", &parent, &tname) {
+            return Err(if parent.metadata(&tname)?.is_some() {
+                blocked(spec)
+            } else {
+                fail(
+                    spec.verb.code("place-failed"),
+                    format!(
+                        "could not rename the tree to {}: {}; it is kept in {}",
+                        spec.target.display(),
+                        err.message,
+                        spec.staging.join("tree").display()
+                    ),
+                )
+            });
+        }
+        parent.sync_directory("").map_err(|err| {
+            fail(
+                spec.verb.code("placed-not-durable"),
+                format!(
+                    "the tree was placed at {} but its directory could not be synced ({})",
+                    spec.target.display(),
+                    err.message
+                ),
+            )
+        })?;
+        crash_point(spec.seams.renamed);
+    }
+    journal.record(PHASE_PLACED, None)?;
+    crash_point(spec.seams.placed);
+    clear_staging(spec)
+}
+
+/// Remove ckpt's marker from `tree` only if it is still the one this
+/// operation wrote (`id`, `nonce`): judged on the open handle of the very
+/// entry the unlink acts on (anything else, swapped in meanwhile, is put
+/// back untouched). True when this operation's marker is gone.
+pub(crate) fn remove_own_marker(tree: &PlatformRootedDir, id: &str, nonce: &str) -> bool {
+    let marker = crate::registry::MARKER_FILE;
+    let guard = |existing: checkpoint_fs::Existing<'_>| -> Result<(), CheckpointError> {
+        use std::io::Read as _;
+        let not_ours = || {
+            fail(
+                "ws/marker-not-ours",
+                "the marker is not this operation's".to_string(),
+            )
+        };
+        match existing {
+            checkpoint_fs::Existing::File(file) => {
+                let mut bytes = Vec::new();
+                file.take(16 * 1024)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| not_ours())?;
+                match crate::registry::Marker::parse(&bytes) {
+                    Some(m) if m.workspace_id == id && m.marker_nonce == nonce => Ok(()),
+                    _ => Err(not_ours()),
+                }
+            }
+            _ => Err(not_ours()),
+        }
+    };
+    tree.remove_entry_no_xdev_guarded(marker, &guard).is_ok()
+        && !matches!(tree.metadata(marker), Ok(Some(_)))
+}
+
+/// A retained staging container that may hold a tree that was public keeps
+/// that history in itself (finding 3): the `placing` sentinel, written
+/// durably when it is missing (create-only: nothing there is replaced).
+/// Every scan that names staging for removal skips a container holding it.
+/// A container that is gone, or holds no tree, needs no mark.
+pub(crate) fn keep_public_mark(staging: &Path) -> Result<(), CheckpointError> {
+    let container = match PlatformRootedDir::open(staging) {
+        Ok(container) => container,
+        Err(_) if matches!(std::fs::symlink_metadata(staging), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
+            return Ok(())
+        }
+        Err(e) => return Err(e),
+    };
+    if container.metadata("tree")?.is_none() || container.metadata(SENTINEL)?.is_some() {
+        return Ok(());
+    }
+    // No-replace: an entry that appeared at the name since the look is kept
+    // (whatever it is, it marks the container: the scans test the name).
+    let written =
+        container.durable_write_noreplace(SENTINEL, b"placing\n", None, PublishOptions::DURABLE);
+    sentinel_settled(written.map(drop), || {
+        container.metadata(SENTINEL).map(|m| m.is_some())
+    })
+}
+
+/// The write's outcome, settled: EEXIST is success only when the sentinel
+/// is there now. The write can fail EEXIST before publishing (its own
+/// staging name taken), with nothing at the name (finding 2 of the third
+/// implementation check): then the original error stands.
+fn sentinel_settled(
+    written: Result<(), CheckpointError>,
+    present: impl FnOnce() -> Result<bool, CheckpointError>,
+) -> Result<(), CheckpointError> {
+    match written {
+        Err(e) if e.code == "EEXIST" => match present()? {
+            true => Ok(()),
+            false => Err(e),
+        },
+        other => other,
+    }
+}
+
+/// After placement: the sentinel goes, then S (empty but for it).
+pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
+    let parent_path = spec.target.parent().unwrap_or(spec.target);
+    let parent = PlatformRootedDir::open(parent_path)?;
+    let sname = spec
+        .staging
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if parent.metadata(&format!("{sname}/tree"))?.is_some() {
+        return Ok(());
+    }
+    if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_some() {
+        parent.remove_entry(&format!("{sname}/{SENTINEL}"))?;
+    }
+    let _ = parent.remove_empty_dir(&sname);
+    Ok(())
+}
+
+fn blocked(spec: &Spec<'_>) -> CheckpointError {
+    fail(
+        spec.verb.code("placing-blocked"),
+        format!(
+            "this workspace's tree was being placed and is still in {}, and {} is taken; \
+             nothing was touched. Move one of them, then run the command again",
+            spec.staging.join("tree").display(),
+            spec.target.display()
+        ),
+    )
+}
+
+/// Step 10 (and every release): this operation's lock removed from every
+/// admin directory carrying it, by exact content. What could not be
+/// removed, with the one command that removes it by hand.
+pub(crate) fn unlock(common: &Path, lock: &str) -> Vec<String> {
+    let found = match admin::find_by_lock(common, lock) {
+        Answer::Yes(found) => found,
+        Answer::No => Vec::new(),
+        Answer::Unknown(why) => {
+            return vec![format!(
+                "ckpt could not look for its own lock ({why}); the next ckpt command that writes \
+                 to this workspace removes it"
+            )]
+        }
+    };
+    let mut left = Vec::new();
+    for dir in found {
+        if let Err(why) = admin::release_lock(&dir, lock) {
+            left.push(format!(
+                "ckpt could not remove its own lock from {} ({why}): `{}` removes it",
+                dir.display(),
+                admin::release_lock_command(&dir)
+            ));
+        }
+    }
+    left
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn error(errno: i32) -> CheckpointError {
+        CheckpointError::io(
+            std::io::Error::from_raw_os_error(errno),
+            "stage placing",
+            JsonObject::new(),
+        )
+    }
+
+    /// Finding 2 of the third implementation check: EEXIST from the write
+    /// counts only when the sentinel is there now.
+    #[test]
+    fn an_eexist_is_success_only_with_the_sentinel_there() {
+        let eexist = || error(17);
+        assert_eq!(eexist().code, "EEXIST");
+        // Its own staging name taken, nothing at the sentinel's name.
+        let absent = sentinel_settled(Err(eexist()), || Ok(false));
+        assert_eq!(absent.unwrap_err().code, "EEXIST");
+        // Something at the name: it marks the container.
+        assert!(sentinel_settled(Err(eexist()), || Ok(true)).is_ok());
+        // The look fails: that error, not success.
+        let look = sentinel_settled(Err(eexist()), || Err(error(13)));
+        assert_eq!(look.unwrap_err().code, "EACCES");
+        // Any other failure stands, and is not looked past.
+        let other = sentinel_settled(Err(error(28)), || panic!("not asked"));
+        assert_eq!(other.unwrap_err().code, "ENOSPC");
+        assert!(sentinel_settled(Ok(()), || panic!("not asked")).is_ok());
+    }
+}

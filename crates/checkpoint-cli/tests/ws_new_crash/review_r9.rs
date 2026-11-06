@@ -21,7 +21,7 @@ fn slow_world_r9(tag: &str) -> World {
 #[test]
 fn review_r9_slow_continue_after_the_tree_went_leaks_the_runs_lock() {
     let w = slow_world_r9("rv9-slow-gone");
-    kill(&w, "ws-new:attached-record-unfinished", &[]);
+    kill(&w, "ws-new:placed-recorded", &[]);
     let ws = w.ws("agent");
     std::fs::remove_dir_all(&ws).unwrap();
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
@@ -96,84 +96,6 @@ fn review_r9_list_hangs_on_a_dotgit_that_is_a_fifo() {
     );
 }
 
-/// R9: the fast run stopped after its `.git` moved into the tree and before
-/// `git worktree repair` (its registration still names the scratch, which
-/// is gone); the owner committed and staged work in the tree, so the one
-/// rule says "not ours" and `--abandon` releases. When `repair` fails in
-/// that release, release_git says it "left it as it is", then names the
-/// guarded `worktree remove` of the SCRATCH path, computed from the
-/// registration's stale `gitdir`: the very registration the tree's `.git`
-/// uses. Followed, it drops the owner's worktree registration (index and
-/// HEAD).
-#[test]
-fn review_r9_abandon_names_removal_of_the_trees_own_registration() {
-    let w = World::new("rv9-repair-fails");
-    kill(&w, "ws-restore:git-registered-unmoved", &[]);
-    let ws = w.ws("agent");
-    let parent = ws.parent().unwrap().to_path_buf();
-    let scratch = w
-        .ws_root_names()
-        .into_iter()
-        .find(|n| n.ends_with("-git"))
-        .expect("the git scratch");
-    let scratch = parent.join(scratch);
-    let tree_name = ws.file_name().unwrap();
-    // The stop between the move and `repair`: the .git is in the tree, the
-    // scratch gone, the registration still names it.
-    std::fs::rename(scratch.join(tree_name).join(".git"), ws.join(".git")).unwrap();
-    std::fs::remove_dir(scratch.join(tree_name)).unwrap();
-    std::fs::remove_dir(&scratch).unwrap();
-    // The owner works in it: a commit, and a staged file.
-    write(&ws, "work.txt", "committed work\n");
-    w.git(&ws, &["add", "work.txt"]);
-    w.git(&ws, &["commit", "-q", "-m", "owner work"]);
-    write(&ws, "staged.txt", "staged only\n");
-    w.git(&ws, &["add", "staged.txt"]);
-    let admin = std::fs::read_to_string(ws.join(".git")).unwrap();
-    let admin = std::path::PathBuf::from(admin.trim().strip_prefix("gitdir:").unwrap().trim());
-    // `repair` cannot write the registration's gitdir.
-    std::fs::set_permissions(admin.join("gitdir"), std::fs::Permissions::from_mode(0o444)).unwrap();
-    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    eprintln!("continue exit {} {}: {said}", out.code, out.code_word());
-    assert_ne!(out.code, 0, "{said}");
-    let ab = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    let told = format!("{}{}", ab.stdout, ab.stderr);
-    eprintln!("abandon exit {} {}: {told}", ab.code, ab.code_word());
-    assert_eq!(ab.code, 0, "{told}");
-    // No command at all is printed for a registration (review round 9).
-    assert!(
-        !told.contains("`[ ! -e ") && !told.contains("worktree remove") && !told.contains("rm -f"),
-        "{told}"
-    );
-    assert!(admin.is_dir(), "the registration is kept");
-    assert_eq!(w.git_out(&ws, &["status", "--porcelain"]).code, 0);
-    let Some(at) = told.find("`[ ! -e ") else {
-        return;
-    };
-    let command = told[at + 1..].split('`').next().unwrap().to_string();
-    eprintln!("following: {command}");
-    let ran = std::process::Command::new("sh")
-        .args(["-c", &command])
-        .output()
-        .unwrap();
-    eprintln!(
-        "ran: {} {}",
-        ran.status,
-        String::from_utf8_lossy(&ran.stderr)
-    );
-    let status = w.git_out(&ws, &["status", "--porcelain"]);
-    assert!(
-        admin.is_dir() && status.code == 0,
-        "following the printed `{command}` dropped the registration {} the owner's tree \
-         uses (git status: {} {}{})",
-        admin.display(),
-        status.code,
-        status.stdout,
-        status.stderr
-    );
-}
-
 /// R9: `scratch_drop` decides "ckpt's own scratch" by the parent's name
 /// alone (`.ckpt-*`). For a workspace made with `--path` under a directory
 /// whose name starts with `.ckpt-` (a hidden workspaces root), the release
@@ -189,7 +111,7 @@ fn review_r9_release_names_rm_of_a_worktrees_dotgit_under_a_dot_ckpt_parent() {
     let ws = root.join("agent");
     kill(
         &w,
-        "ws-new:attached-record-unfinished",
+        "ws-new:placed-recorded",
         &["--path", ws.to_str().unwrap()],
     );
     assert!(ws.join(".git").is_file());

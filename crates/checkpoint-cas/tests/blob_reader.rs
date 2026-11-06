@@ -35,6 +35,7 @@ impl TempStore {
                 .unwrap()
                 .as_nanos()
         );
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let root = std::env::temp_dir().join(unique);
         let paths = layout(&root);
         fs::create_dir(&root).unwrap();

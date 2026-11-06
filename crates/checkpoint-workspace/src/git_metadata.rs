@@ -33,6 +33,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
+            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
             let path = std::env::temp_dir().join(format!(
                 "checkpoint-head-{}-{}",
                 std::process::id(),

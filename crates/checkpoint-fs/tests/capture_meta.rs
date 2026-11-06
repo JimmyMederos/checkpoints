@@ -21,6 +21,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let path = std::env::temp_dir().join(format!(
             "ckpt-fs-capture-meta-{label}-{}-{}",
             std::process::id(),
@@ -111,6 +112,7 @@ fn regular_file_has_no_special_kind() {
 fn symlink_target_is_verbatim_even_when_it_escapes_the_root() {
     let base = TempDir::new("link-target");
     // A victim OUTSIDE the temp root entirely.
+    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
     let outside = std::env::temp_dir().join(format!(
         "ckpt-fs-capture-meta-outside-{}.txt",
         std::process::id()

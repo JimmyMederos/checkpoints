@@ -4,7 +4,8 @@
 //! `resume_matrix::ACTIONS`, then what an owner runs next: `ws list` (a
 //! read), the restore again, `--abandon` if that refused, `ws release` if
 //! the workspace is ready, and every shell command ckpt printed, followed as
-//! printed. Each cell keeps the rules R1–R6 in `cli/resume_matrix.rs`.
+//! printed. Each cell keeps the rules R1–R6 in `cli/resume_matrix.rs`, or
+//! (a labelled cell: H162, H165) its own asserted outcome.
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
 
@@ -17,11 +18,14 @@ mod support;
 #[path = "cli/resume_matrix.rs"]
 mod matrix;
 
+#[path = "cli/resume_follow.rs"]
+mod follow;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use matrix::{Action, ACTIONS};
+use matrix::{Action, Label, ACTIONS};
 use support::{ckpt_command, record_state};
 use ws_sandbox::{git, repo, with_origin, Sandbox};
 
@@ -39,12 +43,17 @@ struct World {
     target: PathBuf,
     common: Option<PathBuf>,
     to: Option<PathBuf>,
+    /// GAP: the tree's files before the reclaim (what the restore must
+    /// bring back), and `git status` paths then (a git tree).
+    expected: Vec<(String, support::Entry)>,
+    baseline: Vec<String>,
 }
 
 fn world(tag: &str, kind: Kind) -> World {
     let sb = Sandbox::new(tag);
     if kind == Kind::Plain {
         let tree = sb.tree("alpha");
+        let expected = support::project_snapshot(&tree, &["target"]);
         let id = sb.adopt(&tree);
         let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -55,6 +64,8 @@ fn world(tag: &str, kind: Kind) -> World {
             target: tree,
             common: None,
             to: None,
+            expected,
+            baseline: Vec::new(),
         };
     }
     let main = repo(&sb, "main");
@@ -73,6 +84,8 @@ fn world(tag: &str, kind: Kind) -> World {
     );
     git(&tree, &["push", "-q", "origin", "feature"]);
     ws_sandbox::dirty(&tree);
+    let expected = support::project_snapshot(&tree, &["target"]);
+    let baseline = matrix::status_paths(&git_run, &tree);
     let id = sb.adopt(&tree);
     let out = sb.ckpt(&["ws", "reclaim", "wt1", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -90,6 +103,8 @@ fn world(tag: &str, kind: Kind) -> World {
         target,
         common: Some(main.join(".git")),
         to,
+        expected,
+        baseline,
     }
 }
 
@@ -119,7 +134,7 @@ fn git_run(dir: &Path, args: &[&str]) -> (i32, String) {
 }
 
 fn ckpt(w: &World, args: &[&str], limit: u64) -> (i32, String) {
-    matrix::bounded(ckpt_command(&w.sb, args), Duration::from_secs(limit))
+    follow::bounded(ckpt_command(&w.sb, args), Duration::from_secs(limit))
 }
 
 fn restore_args<'a>(w: &'a World, extra: &[&'a str]) -> Vec<&'a str> {
@@ -140,6 +155,30 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
         &format!("rmx-{}", name.replace('/', "-").to_lowercase()),
         kind,
     );
+    let refs_of = |w: &World| -> Vec<String> {
+        match &w.common {
+            Some(c) => git_run(
+                c.parent().unwrap(),
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
+            .1
+            .lines()
+            .map(str::to_string)
+            .collect(),
+            None => Vec::new(),
+        }
+    };
+    let refs_before = refs_of(&w);
+    let feature_head = w
+        .common
+        .as_ref()
+        .map(|c| {
+            git_run(c.parent().unwrap(), &["rev-parse", "feature"])
+                .1
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
     let out = w.sb.ckpt_crash(seam, &restore_args(&w, &["--yes"]));
     if !out.stdout.contains(&format!("CRASH-POINT {seam}")) {
         return None;
@@ -155,7 +194,31 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
     if w.common.is_none() && matches!(action, Action::Prune | Action::HandMade) {
         return None;
     }
-    let owner = matrix::act(&git_run, action, &proj, &w.target, "owner-branch")?;
+    // A restore makes no branch: a ref lock (H166) has nothing to stand in.
+    if action == Action::RefLock {
+        return None;
+    }
+    let staging: Option<PathBuf> = (record_state(&w.sb, &w.id) == "restoring")
+        .then(|| {
+            let rec = w.sb.record(&w.id);
+            ws_sandbox::get(&rec, &["restore", "staging"])
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        })
+        .flatten();
+    let mut owner = matrix::act(
+        &git_run,
+        action,
+        &proj,
+        &w.target,
+        staging.as_deref(),
+        "owner-branch",
+    )?;
+    if action == Action::RmMarker {
+        owner.label = Some(Label::H162);
+    }
     let mut broken = Vec::new();
     let mut said: Vec<String> = Vec::new();
     let common = w.common.clone().unwrap_or_else(|| w.sb.0.join("no-git"));
@@ -174,6 +237,57 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
         ));
     }
 
+    // GAP R9 (review-scratch): other verbs at a workspace being restored
+    // refuse it, a refusal changes nothing, and none removes the tree.
+    if !ready_at_crash {
+        let t = w.target.to_string_lossy().into_owned();
+        let elsewhere = w.sb.0.join("elsewhere").join(w.name);
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        let e = elsewhere.to_string_lossy().into_owned();
+        let mut verbs: Vec<Vec<&str>> = vec![
+            vec!["ws", "reclaim", w.name, "--yes"],
+            vec!["ws", "release", w.name],
+            vec!["ws", "run", w.name, "--", "true"],
+        ];
+        // (`ws restore <name> --to <elsewhere> --yes` re-targets an
+        // unplaced restore by design; it is left out so it does not
+        // change what the cell checks.)
+        let _ = &e;
+        if std::fs::symlink_metadata(&w.target).is_ok_and(|m| m.is_dir()) {
+            verbs.push(vec!["ws", "adopt", t.as_str()]);
+        }
+        for args in verbs {
+            let before = matrix::read_state(&common, &registry);
+            let existed = std::fs::symlink_metadata(&w.target).is_ok();
+            let (code, out) = ckpt(&w, &args, 60);
+            said.push(out.clone());
+            if code == 0 {
+                broken.push(format!(
+                    "{name}: R9 `ckpt {}` acted on the workspace being restored: {}",
+                    args.join(" "),
+                    out.lines().next().unwrap_or("")
+                ));
+            } else if matrix::read_state(&common, &registry) != before {
+                broken.push(format!(
+                    "{name}: R9 `ckpt {}` refused but changed git's worktree admin or the registry",
+                    args.join(" ")
+                ));
+            }
+            if existed && std::fs::symlink_metadata(&w.target).is_err() {
+                broken.push(format!(
+                    "{name}: R9 `ckpt {}` removed the tree",
+                    args.join(" ")
+                ));
+            }
+        }
+        broken.extend(matrix::owner_kept(
+            &git_run,
+            &proj,
+            &owner,
+            &format!("{name} (R9)"),
+        ));
+    }
+
     // R3: the restore again, then --abandon if it refused.
     let (code, out) = ckpt(&w, &restore_args(&w, &["--yes"]), 120);
     said.push(out.clone());
@@ -186,34 +300,77 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
             "{name}: an untouched restore did not finish: {out}"
         ));
     }
+    // R3+: a restore still provably the run's finishes; a labelled cell has
+    // exactly its own outcome (R2.8).
+    if !ready_at_crash {
+        if let Some(label) = owner.label {
+            broken.extend(matrix::check_label(label, "ws/restore", code, &out, &name));
+        } else if action == Action::ChangeAdminHead && code == 0 {
+            // A published registration whose HEAD changed is never finished.
+            broken.push(format!(
+                "{name}: a registration whose HEAD changed was finished"
+            ));
+        } else if action != Action::Nothing && matrix::should_finish(action, &owner) && code != 0 {
+            broken.push(format!(
+                "{name}: R3+ a restore the owner left provable did not finish: [{}] {}",
+                matrix::code_word(&out),
+                out.lines().last().unwrap_or("")
+            ));
+        }
+    }
     if code != 0 && record_state(&w.sb, &w.id) == "restoring" {
         let (abandon, out2) = ckpt(&w, &["ws", "restore", w.name, "--abandon"], 120);
         said.push(out2.clone());
         way_out.push_str(&format!(", --abandon {abandon}"));
-        // A git step that failed for a reason outside ckpt (here a gitdir
-        // the owner made read-only) keeps the record and says git's words;
-        // the way out is to fix that and run it again, which must finish.
-        if record_state(&w.sb, &w.id) == "restoring"
-            && action == Action::ReadOnlyGitdir
-            && out.contains("[ws/restore-git-unfinished]")
-            && out.contains("Permission denied")
-        {
-            for entry in std::fs::read_dir(common.join("worktrees"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let gitdir = entry.path().join("gitdir");
-                if gitdir.is_file() {
-                    support::chmod(&gitdir, 0o644);
-                }
-            }
-            let (again, out3) = ckpt(&w, &restore_args(&w, &["--yes"]), 120);
-            said.push(out3.clone());
-            way_out.push_str(&format!(", fixed and rerun {again}"));
-        }
         if record_state(&w.sb, &w.id) == "restoring" {
             broken.push(format!("{name}: R3 no way out: {out}\n---\n{out2}"));
+        }
+    }
+
+    // GAP R2/R7/R8: what the ready record says is what is there.
+    if record_state(&w.sb, &w.id) == "ready" {
+        let rec = w.sb.record(&w.id);
+        let attached = rec
+            .as_object()
+            .and_then(|o| o.get("restore"))
+            .and_then(|r| r.as_object())
+            .and_then(|r| r.get("git"))
+            .and_then(|g| g.as_str())
+            == Some("attached");
+        let named = ws_sandbox::text(&rec, &["path"]).to_string();
+        if attached && !owner.provable && !ready_at_crash && Path::new(&named) == w.target.as_path()
+        {
+            broken.push(format!(
+                "{name}: R2 recorded `attached` around a tree it cannot prove is its own"
+            ));
+        }
+        let at_target = std::fs::symlink_metadata(&w.target).is_ok_and(|m| m.is_dir())
+            && std::path::Path::new(&named) == w.target.as_path();
+        if attached && at_target && !ready_at_crash {
+            let head_may_move =
+                ready_at_crash || owner.commit.is_some() || action == Action::SwitchBranch;
+            broken.extend(matrix::git_truth(
+                &git_run,
+                &w.target,
+                &owner,
+                Some("refs/heads/feature"),
+                &feature_head,
+                head_may_move,
+                &w.baseline,
+                &name,
+            ));
+        }
+        if at_target && !matches!(action, Action::HandMade) {
+            let mine = matrix::owner_paths(&owner, &w.target);
+            let have: Vec<_> = support::project_snapshot(&w.target, &["target"])
+                .into_iter()
+                .filter(|(p, _)| !mine.iter().any(|m| m == p))
+                .collect();
+            if have != w.expected {
+                broken.push(format!(
+                    "{name}: R8 the restored tree is not what was reclaimed (plus the owner's files)"
+                ));
+            }
         }
     }
 
@@ -234,8 +391,27 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
 
     // R1 and R6.
     broken.extend(matrix::owner_kept(&git_run, &proj, &owner, &name));
-    broken.extend(matrix::follow(
+    // GAP R1: no branch ckpt did not make is moved or deleted.
+    let refs_after = refs_of(&w);
+    for r in &refs_before {
+        let name_of = r.split(' ').next().unwrap_or("");
+        let moved_by_owner = owner
+            .commit
+            .as_ref()
+            .is_some_and(|c| refs_after.contains(&format!("{name_of} {c}")));
+        if !refs_after.contains(r) && !moved_by_owner {
+            broken.push(format!("{name}: R1 ref moved or gone: {r}"));
+        }
+    }
+    broken.extend(follow::follow(
         &git_run, &proj, &w.target, &owner, &said, &name,
+    ));
+    broken.extend(follow::follow_ckpt(&|a| ckpt(&w, a, 60), &said, &name));
+    broken.extend(matrix::owner_kept(
+        &git_run,
+        &proj,
+        &owner,
+        &format!("{name} (R6+)"),
     ));
     eprintln!(
         "{name}: {way_out}{}",
@@ -292,12 +468,32 @@ fn matrix_placed_record_unfinished() {
     run_seam("ws-restore:placed-record-unfinished");
 }
 #[test]
-fn matrix_git_registered_unmoved() {
-    run_seam("ws-restore:git-registered-unmoved");
+fn matrix_registering_recorded() {
+    run_seam("ws-restore:registering-recorded");
 }
 #[test]
-fn matrix_git_attached_record_unfinished() {
-    run_seam("ws-restore:git-attached-record-unfinished");
+fn matrix_published() {
+    run_seam("ws-restore:published");
+}
+#[test]
+fn matrix_sentinel_written() {
+    run_seam("ws-restore:sentinel-written");
+}
+#[test]
+fn matrix_placing_recorded() {
+    run_seam("ws-restore:placing-recorded");
+}
+#[test]
+fn matrix_renamed_unrecorded() {
+    run_seam("ws-restore:renamed-unrecorded");
+}
+#[test]
+fn matrix_placed_recorded() {
+    run_seam("ws-restore:placed-recorded");
+}
+#[test]
+fn matrix_staging_cleared() {
+    run_seam("ws-restore:staging-cleared");
 }
 #[test]
 fn matrix_ready_lock_unremoved() {
@@ -313,8 +509,13 @@ fn every_ws_restore_seam_is_in_the_matrix() {
         "ws-restore:files-written-unverified",
         "ws-restore:staged-recorded-unplaced",
         "ws-restore:placed-record-unfinished",
-        "ws-restore:git-registered-unmoved",
-        "ws-restore:git-attached-record-unfinished",
+        "ws-restore:registering-recorded",
+        "ws-restore:published",
+        "ws-restore:sentinel-written",
+        "ws-restore:placing-recorded",
+        "ws-restore:renamed-unrecorded",
+        "ws-restore:placed-recorded",
+        "ws-restore:staging-cleared",
         "ws-restore:ready-lock-unremoved",
     ];
     here.sort_unstable();

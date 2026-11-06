@@ -121,6 +121,7 @@ fn listed_names_retain_output_only_and_release_all_traversal_storage() {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
     }
+    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
     let root = std::env::temp_dir().join(format!(
         "gitread-reflog-names-{}",
         std::time::SystemTime::now()

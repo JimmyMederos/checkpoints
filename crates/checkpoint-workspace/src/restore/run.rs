@@ -2,6 +2,7 @@
 //! re-attach git.
 
 use super::*;
+use crate::register::evidence::SENTINEL;
 
 impl Run<'_> {
     pub(super) fn id(&self) -> &str {
@@ -99,15 +100,27 @@ impl Run<'_> {
                 op.started_at = earlier.started_at.clone();
                 op.tree_identity = earlier.tree_identity.clone();
                 op.git_temp = earlier.git_temp.clone();
+                op.register = earlier.register.clone();
                 // An attach the earlier run recorded is not run again (the
                 // owner may have staged since); the one rule still checks
                 // it by its lock, which stays on until the record is ready.
                 if placed {
                     op.git = earlier.git.clone();
                 }
-                op.phase = if placed {
+                // A registration's phase is the decider's to read as it was
+                // (finding 2): never rolled back here, so its publication
+                // history and its unanswered facts reach `resume::next`.
+                // A plain restore whose tree is not at the target starts a
+                // new attempt; a container of the earlier one that may hold
+                // a tree that was public keeps that in itself first.
+                op.phase = if placed || earlier.register.is_some() {
                     earlier.phase.clone()
                 } else {
+                    if crate::register::evidence::may_have_been_public(&earlier.phase, false) {
+                        for path in &earlier.staging {
+                            crate::register::engine::keep_public_mark(Path::new(path))?;
+                        }
+                    }
                     RESTORE_INTENT.to_string()
                 };
             } else if let Some(abandoned) = record
@@ -167,10 +180,18 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Steps 2 to 5.
+    /// Steps 2 to 5, for a restore that attaches no git.
     pub(super) fn stage_and_place(&mut self) -> Result<(), CheckpointError> {
+        self.stage()?;
+        self.place_plain()
+    }
+
+    /// Steps 2 to 4: the rescue staged in a new private container,
+    /// verified exactly, made durable, marked; its identity and phase
+    /// `staged` recorded.
+    pub(super) fn stage(&mut self) -> Result<(), CheckpointError> {
         let parent_path = self.parent_path()?;
-        let target_name = self.target_name()?;
+        self.target_name()?;
         let parent = PlatformRootedDir::open(&parent_path)?;
         let sname = format!("{STAGING_PREFIX}{}-{}", self.id(), new_hex(4)?);
         let spath = parent_path.join(&sname);
@@ -296,7 +317,30 @@ impl Run<'_> {
         self.record_op()?;
         crash_point("ws-restore:staged-recorded-unplaced");
         pause_point("ws-restore:staged-before-rename");
+        Ok(())
+    }
 
+    /// Step 5 of a restore that attaches no git: the staged tree renamed,
+    /// no-replace, to the target.
+    pub(super) fn place_plain(&mut self) -> Result<(), CheckpointError> {
+        let parent_path = self.parent_path()?;
+        let target_name = self.target_name()?;
+        let (parent, container, sname, spath, identity) = match (&self.parent, &self.staging) {
+            (Some(parent), Some(staging)) => (
+                parent.try_clone()?,
+                staging.container.try_clone()?,
+                staging.name.clone(),
+                staging.path.clone(),
+                self.op.tree_identity.clone().unwrap_or_default(),
+            ),
+            _ => {
+                return Err(refusal(
+                    "ws/restore-staging-unavailable",
+                    "the staged tree is not held by this run",
+                    JsonObject::new(),
+                ))
+            }
+        };
         // 5. Place.
         refuse_mounts(&spath)?;
         if identity_of(&container, "tree").as_deref() != Some(identity.as_str()) {
@@ -343,6 +387,11 @@ impl Run<'_> {
                 .map_err(|_| appeared("now holds something"))?,
             Ok(TargetState::Placed) | Err(_) => return Err(appeared("appeared")),
         }
+        // The placement is recorded in the container before it happens, as
+        // the registered path records it (R3.1): a tree found in a container
+        // holding the sentinel may have been public, and is never named for
+        // removal.
+        container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
         if let Err(err) = container.rename_noreplace_into("tree", &parent, &target_name) {
             return Err(match std::fs::symlink_metadata(&self.plan.target) {
                 Ok(_) => appeared("appeared"),
@@ -361,15 +410,31 @@ impl Run<'_> {
         self.staging = None;
         let _ = parent.sync_directory("");
         crash_point("ws-restore:placed-record-unfinished");
-        // The container is empty now; `rmdir` removes nothing else.
-        let _ = parent.remove_empty_dir(&sname);
+        // The sentinel goes only once `placed` is durably recorded
+        // (finding 3): a failed record write keeps it, and the error.
         self.op.phase = RESTORE_PLACED.to_string();
-        let _ = self.record_op();
+        self.record_op()?;
+        // The container holds only the sentinel now; `rmdir` removes
+        // nothing else.
+        let _ = container.remove_entry(SENTINEL);
+        drop(container);
+        let _ = parent.remove_empty_dir(&sname);
+        // Placed and recorded, the sentinel and S gone, not yet ready.
+        crash_point("ws-restore:staging-cleared");
         Ok(())
     }
 
-    /// Steps 6 and 7: git, then the ready record.
+    /// Step 7 of a restore that attaches no git: the placed tree checked to
+    /// be this restore's, then the ready record. Git is as the plan said:
+    /// none, or the files alone, said in words.
     pub(super) fn finish(mut self) -> Result<RestoreReport, CheckpointError> {
+        self.check_placed()?;
+        let git = GitOutcome::from_plan(&self.plan.git.clone());
+        self.write_ready(git, Vec::new())
+    }
+
+    /// The tree at the target is the one this restore placed (its identity).
+    pub(super) fn check_placed(&mut self) -> Result<(), CheckpointError> {
         let target_name = self.target_name()?;
         let parent = match self.parent.take() {
             Some(parent) => parent,
@@ -388,123 +453,16 @@ impl Run<'_> {
                 JsonObject::new(),
             ));
         }
-        let git_plan = self.plan.git.clone();
-        // One ownership rule for the resume (review round 8, shared with `ws
-        // new`): the registration is made under the operation's own lock,
-        // which stays on until the record says `ready`; a registration that
-        // does not carry it, a moved HEAD or another `.git` at the target is
-        // not this restore's, and the restore finishes as plain files with
-        // git left alone. Never `attached` around one it cannot prove.
-        let lock = format!("ckpt {}", self.op.marker_nonce);
-        let recorded_common = self
-            .plan
-            .record
-            .reclaim
-            .as_ref()
-            .and_then(|i| i.git.as_ref())
-            .and_then(|g| g.common_dir.clone())
-            .map(PathBuf::from);
-        let common = match &git_plan {
-            GitPlan::Attach(attach) => Some(attach.common_dir.clone()),
-            _ => recorded_common,
-        };
-        let scratch = git::Scratch {
-            name: format!("{STAGING_PREFIX}{}-{}-git", self.id(), self.op.op),
-            tree: target_name.clone(),
-        };
-        let scratch_path = self.parent_path()?.join(&scratch.name);
-        let scratch_tree = scratch_path.join(&target_name);
-        let git = match &git_plan {
-            GitPlan::Attach(attach) => {
-                let claim = git::Claim {
-                    common: &attach.common_dir,
-                    target: &self.plan.target,
-                    scratch_tree: Some(&scratch_tree),
-                    reason: &lock,
-                    head: &attach.head,
-                    branch: attach.branch.as_deref(),
-                };
-                match git::verdict(&claim) {
-                    git::Verdict::NotOurs(why) => GitOutcome {
-                        kind: "files_only",
-                        detail: format!(
-                            "{why}; ckpt left git as it is, and the files are restored without \
-                             it: what is there is yours to keep or drop"
-                        ),
-                        commands: Vec::new(),
-                    },
-                    // An earlier run put git back and stopped before the
-                    // record: nothing is run again (the owner may have staged
-                    // work since, review F3).
-                    git::Verdict::Ours(false) if self.op.git.as_deref() == Some("attached") => {
-                        GitOutcome {
-                            kind: "attached",
-                            detail: "registered with the repository again by an earlier run"
-                                .to_string(),
-                            commands: Vec::new(),
-                        }
-                    }
-                    _ => {
-                        let mut attach = attach.clone();
-                        attach.lock = Some(lock.clone());
-                        let temp = scratch_path.to_string_lossy().into_owned();
-                        if self.op.git_temp.as_deref() != Some(temp.as_str())
-                            || self.op.phase != RESTORE_ATTACHING
-                        {
-                            self.op.git_temp = Some(temp);
-                            self.op.phase = RESTORE_ATTACHING.to_string();
-                            self.record_op()?;
-                        }
-                        let outcome = git::attach(&attach, &parent, &self.plan.target, &scratch);
-                        let dotgit = self.plan.target.join(".git");
-                        if outcome.kind == "attached" {
-                            // Its lock stays on until the record is ready, so
-                            // a resume proves it again whatever this write did.
-                            self.op.git = Some("attached".to_string());
-                            let _ = self.record_op();
-                        } else if git::registration_of(&dotgit, &attach.common_dir).is_some_and(
-                            |a| git::locked_with(&a, &lock) && git::dangling(&a, &dotgit),
-                        ) {
-                            // This restore's own registration, still naming
-                            // the scratch (`repair` failed): finishing would
-                            // leave it prunable. The restore stops with its
-                            // lock kept; the next run repairs it.
-                            return Err(git_unfinished(
-                                &self.plan.record.name,
-                                outcome.detail.clone(),
-                                Vec::new(),
-                                "fix what git reported, then",
-                            ));
-                        }
-                        outcome
-                    }
-                }
-            }
-            other => GitOutcome::from_plan(other),
-        };
-        crash_point("ws-restore:git-attached-record-unfinished");
-        // Not attached: what this restore made in git is let go of BEFORE
-        // the record says ready (review round 9), the one way `ws new` does
-        // too: its own lock, its own registration pointed at the tree,
-        // nothing else touched, nothing but words printed. A crash in
-        // between leaves the record `restoring`, and the rerun finishes.
-        let release = |common: &Path| {
-            git::release_git(&git::Claim {
-                common,
-                target: &self.plan.target,
-                scratch_tree: Some(&scratch_tree),
-                reason: &lock,
-                head: "",
-                branch: None,
-            })
-        };
-        let (mut git_notes, mut by_hand) = (Vec::new(), Vec::new());
-        if git.kind != "attached" {
-            if let Some(common) = &common {
-                (git_notes, by_hand) = release(common);
-            }
-        }
+        self.parent = Some(parent);
+        Ok(())
+    }
 
+    /// The ready record, then what the report says.
+    pub(super) fn write_ready(
+        self,
+        git: GitOutcome,
+        mut git_notes: Vec<String>,
+    ) -> Result<RestoreReport, CheckpointError> {
         let id = self.id().to_string();
         let op = self.op.clone();
         let head = self.plan.head.clone();
@@ -556,37 +514,45 @@ impl Run<'_> {
             self.registry.write_locked(&record)?;
             Ok(record)
         })?;
+        // Attached: the record is ready, and the lock goes last (review
+        // round 8; design step 10). A crash here leaves a ready workspace
+        // that the next verb that writes clears.
+        if git.kind == "attached" {
+            crash_point("ws-restore:ready-lock-unremoved");
+            if let GitPlan::Attach(attach) = &self.plan.git {
+                git_notes.extend(crate::register::engine::unlock(
+                    &attach.common_dir,
+                    &format!("ckpt {}", op.marker_nonce),
+                ));
+            }
+        }
         // A container an interrupted attempt left EMPTY (it crashed after
         // its rename) goes: `rmdir` cannot remove content. Anything else is
         // named and left.
+        // One that holds only the sentinel of a placement that landed (the
+        // tree at the target is this restore's) loses the sentinel first.
         for path in &op.staging {
+            let here = Path::new(path);
+            if std::fs::symlink_metadata(here.join("tree")).is_err() {
+                let _ = std::fs::remove_file(here.join(SENTINEL));
+            }
             let _ = std::fs::remove_dir(path);
         }
+        // An earlier attempt's container is named only as the plan named it
+        // (one that may hold a once-placed tree is described there instead).
+        let earlier: Vec<&String> = self.plan.resume.iter().flat_map(|r| &r.staging).collect();
         let leftovers: Vec<String> = op
             .staging
             .iter()
             .filter(|p| std::fs::symlink_metadata(p).is_ok())
+            .filter(|p| !earlier.contains(p) || self.plan.leftovers.contains(p))
+            // One holding the sentinel may hold what was public: never named
+            // for removal (the plan describes it).
+            .filter(|p| std::fs::symlink_metadata(Path::new(p).join(SENTINEL)).is_err())
             .cloned()
             .collect();
         let mut notes = self.plan.notes.clone();
-        // Attached: the record is ready, and the lock goes last (review
-        // round 8). A crash here leaves a ready workspace that the next verb
-        // that writes clears.
-        if git.kind == "attached" {
-            crash_point("ws-restore:ready-lock-unremoved");
-            if let Some(common) = &common {
-                by_hand = release(common).1;
-            }
-        }
         notes.extend(git_notes);
-        if !by_hand.is_empty() {
-            notes.push(format!(
-                "ckpt could not remove its own lock from the worktree registration; the next \
-                 `ckpt ws run`, `ws release`, `ws reclaim` or `ws new --recycle` of it removes \
-                 it, or by hand: `{}`",
-                by_hand.join("`; `")
-            ));
-        }
         if !leftovers.is_empty() {
             notes.push(format!(
                 "staging left by an earlier attempt is still there: {}; nothing removes it for \
@@ -740,30 +706,4 @@ fn refuse_mounts(container: &Path) -> Result<(), CheckpointError> {
         ),
         JsonObject::new(),
     ))
-}
-
-/// The refusal of a restore whose git step cannot finish safely: the record
-/// stays `restoring` (the tree is in place and kept), with the commands.
-fn git_unfinished(name: &str, why: String, commands: Vec<String>, then: &str) -> CheckpointError {
-    refusal(
-        "ws/restore-git-unfinished",
-        format!(
-            "the files are in place, but {why}. The workspace stays `restoring`: {then} `ckpt ws \
-             restore {name} --yes` again.{}",
-            if commands.is_empty() {
-                String::new()
-            } else {
-                format!(" By hand: `{}`", commands.join("`; `"))
-            }
-        ),
-        JsonObject::from([(
-            "commands",
-            JsonValue::Array(
-                commands
-                    .iter()
-                    .map(|c| JsonValue::from(c.as_str()))
-                    .collect(),
-            ),
-        )]),
-    )
 }

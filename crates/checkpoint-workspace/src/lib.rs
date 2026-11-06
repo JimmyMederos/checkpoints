@@ -44,6 +44,7 @@ pub mod observe;
 pub mod policy;
 pub mod reclaim;
 pub mod recycle;
+pub(crate) mod register;
 pub mod registry;
 pub mod restore;
 pub mod saved;

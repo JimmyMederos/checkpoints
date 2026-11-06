@@ -235,6 +235,7 @@ fn index_parser_agrees_with_git_and_never_panics() {
                         .output()
                         .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
                         .unwrap_or_default();
+                    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
                     let dump = std::env::temp_dir().join(format!("gitread-violation-{i}.idx"));
                     let _ = std::fs::write(&dump, &fixed);
                     violations.push(format!(

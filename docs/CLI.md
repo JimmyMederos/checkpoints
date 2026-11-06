@@ -880,12 +880,11 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   not accept exactly as written (`ws/new-bad-branch`: `HEAD`, `@{-1}`,
   `-x`), a branch that exists or is checked out (unborn) in a worktree
   (`ws/new-branch-exists`), and a ref above or below it, loose or packed
-  (`ws/new-branch-conflict`: a branch agent next to agent/x). Should git still
-  refuse once the tree is placed (another run made the branch meanwhile),
-  ckpt lets go of the tree and keeps every file where it is: the record is
-  dropped, ckpt's own marker is removed, and the refusal (`ws/new-git-failed`)
-  says the target holds the files of the revision but is not a git worktree,
-  quoting git, for you to remove or keep. ckpt never deletes a placed tree.
+  (`ws/new-branch-conflict`: a branch agent next to agent/x). The branch is made
+  privately, before anything is public, with `git update-ref
+  refs/heads/<b> <commit> ""` (create-only): a branch someone made
+  meanwhile is never taken (`ws/new-branch-exists`, the run kept for
+  `--abandon`).
 - **Where.** `--path`, else the lowest free neutral slot `<project
   parent>/<project name>.ws/slot-NN` (`slot-01`, `slot-02`, ...: free when
   nothing is at it and no live record names it): a sibling of the project,
@@ -907,6 +906,20 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
   it may not be inside the store (`ws/new-target-in-store`). The name follows
   `ws adopt`'s rules and must be free (`ws/name-taken`).
+- **Repositories it does not register.** A repository whose refs are kept
+  in another backend than files (`extensions.refStorage`, reftable:
+  `ws/new-ref-storage`); one whose configuration has any `includeIf
+  "gitdir:..."` or `"gitdir/i:..."`, matched now or not, anywhere in its
+  include closure (every include followed whatever its condition, so one
+  behind an `onbranch:` include the new branch would turn on counts too:
+  `ws/new-conditional-config`, since it can apply differently to the
+  registration ckpt prepares and to the one it publishes); and sparse
+  checkout, a partial clone, a promisor remote or a partial clone filter,
+  in effect now or set anywhere in that closure
+  (`ws/new-unsupported-repository`), are refused before anything is
+  written. Booleans are read as git reads them
+  (`yes`, `1`, `on`). A git that does not answer refuses
+  `ws/new-git-unanswered`.
 - **How (the fast path).** The commit's tree is a checkpoint in the store:
   the first workspace of a tree imports it (every blob read in process,
   verified against its git id, written into the store once; the checkpoint is
@@ -915,32 +928,18 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   same tree (any commit with that tree) imports nothing. The tree is written by
   `materialize`'s writer into `<parent>/.ckpt-wsnew-<ws>-<op>/tree` (mode
   700) with git's file modes under your umask, the empty directory git makes
-  for each submodule (gitlink), and the workspace marker; placed with one
-  no-replace rename; then registered with git (`git worktree add
-  --no-checkout`, run in the project so the new worktree gets the project's
-  per-worktree configuration as git would give it, into a scratch beside it,
-  under a lock whose reason is the run's nonce, `ckpt <nonce>`, its `.git`
-  moved in, `git worktree
-  repair`, after which the tree must be the registration this run made, on
-  the planned ref at the planned commit, or the run stops with the record
-  kept; the lock stays on until the record is `ready`, and goes last) with
-  an index `ws new` writes itself from the blob ids and the
+  for each submodule (gitlink), and the workspace marker; registered and placed as
+  below, with an index `ws new` writes itself from the blob ids and the
   `lstat` of every file it just wrote. `git status` right after is clean and
   reads no file. No filter or hook of the repository runs. Every file carries
   the last instant of the second before the write began as its modification
   time (so git's racy-clean rule never makes the first `git status` re-read
   the tree; HAZARDS.md H147).
 - **The slow path.** When `git checkout` could write anything other than the
-  committed bytes, `git worktree add` does the checkout (its filters run;
-  hooks do not) and the tree is registered. The add is made under a lock
-  whose reason is the run's nonce (`git worktree add --lock --reason "ckpt
-  <nonce>"` on git 2.35 and later; on an older git `git worktree lock
-  --reason` right after the add, whose failure stops the run), removed last,
-  once the record is `ready`: a resume adopts a worktree at the target only
-  when it carries that lock (read from the registration's `locked` file, so
-  on any git version), is at the planned ref and commit, and holds nothing
-  git did not write (no change, no untracked or ignored file); anything
-  else refuses `ws/new-target-exists`, naming only `--abandon`. The attributes are asked of git:
+  committed bytes, git does the checkout (its filters run; hooks do not):
+  `GIT_DIR=<P> GIT_WORK_TREE=<S>/tree git read-tree -u --reset <commit>`
+  through the run's private registration P, into its private staging S,
+  and the tree is registered and placed as below. The attributes are asked of git:
   `git check-attr --cached` of `filter`, `ident`, `working-tree-encoding`,
   `eol`, `text` and `crlf` for every path, through a private index of the
   commit's tree, so every attributes source git reads counts, on any git
@@ -948,8 +947,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   rules under `core.eol=crlf` take the slow path; so do `core.autocrlf=true`,
   `core.symlinks=false`, sparse checkout, `submodule.recurse`, `attr.tree`,
   a conditional include that could apply to the new worktree and not to the
-  project (`includeIf "onbranch:..."`, a `gitdir:` pattern that is not a
-  plain directory outside the repository's git directory), a repository the
+  project (`includeIf "onbranch:..."`; a `gitdir:` one is refused, above),
+  a repository the
   reader cannot read (a SHA-256 one, say), and a tree it cannot import.
   `text`, `text=auto`, `eol=lf`, `binary` and every attribute git does not use
   for conversion keep the fast path. The output (`method`,
@@ -958,10 +957,28 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   commit names for its path, so the index is true by construction; a stored
   copy that disagrees refuses `ws/new-content-mismatch` before anything is
   placed and is forgotten (the next run imports afresh).
+- **Registered, then placed.** ckpt never runs `git worktree add` or `git
+  worktree repair`. Everything is built privately first: the registration
+  in P, `<common>/ckpt-staging/.ckpt-wsnew-<ws>-<op>/` (`commondir`, `gitdir` naming
+  `<target>/.git`, HEAD, the index, the project's `config.worktree`
+  without `core.bare`/`core.worktree`, and `locked`, whose reason is the
+  run's nonce, `ckpt <nonce>`), and the tree in S,
+  `<parent>/.ckpt-wsnew-<ws>-<op>/tree` (mode 700), with its `.git` file
+  and ckpt's marker (excluded from git, in `<common>/info/exclude`, before
+  it is written). Then, each step recorded before it is taken: the branch;
+  a fingerprint of P (each file's name and digest) and the worktree id; P
+  renamed, replacing nothing, to `<common>/worktrees/<id>` (the next free
+  id when that is taken); a `placing` sentinel written durably into S; S's
+  tree renamed, replacing nothing, to the target (the parent synced in
+  every mode); the sentinel and S removed; the record `ready`; and last
+  ckpt's lock removed, by its exact text. Nothing is at the target before
+  the tree is whole and its registration complete; `git worktree list`
+  shows it, locked by ckpt, from the publication until the record is
+  ready.
 - **The record.** A `creating` record (registry schema 2) naming the target,
-  the staging directory and the git scratch is durable before the tree can
-  appear at the target; it becomes `ready` (backend `created`, `base.vcs_rev`
-  the commit, `base.checkpoint` the import) once git is attached, with its
+  S, and P with the planned worktree id is durable before any of them
+  exists; it becomes `ready` (backend `created`, `base.vcs_rev`
+  the commit, `base.checkpoint` the import) once the tree is placed and registered, with its
   `create` object kept (`phase: done`). Every `ws` verb then works on it.
   `ws reclaim` and `ws adopt` of its path refuse a `creating` workspace
   (`ws/creating`); `ws save`, `ws run` and `ws release` refuse it as not
@@ -972,57 +989,57 @@ replaces or deletes anything that exists, so it takes no `--yes`.
 - **Interrupted.** A plain rerun of the same name refuses
   `ws/new-interrupted`. One `--continue` or `--abandon` runs at a time (a
   second, or one while the first run still works, refuses `ws/new-busy`).
-  Before the rename a crash leaves the target absent, the staging directory
-  and the `creating` record: `--continue` removes the staging and builds
-  again, `--abandon` removes both (nothing else was made: git is touched
-  only after the rename). After it, the whole tree is at the target with its
-  marker. Every resume (fast path and slow) asks one rule, the same `ws
-  restore` asks: what git holds at the target is this run's if and only
-  if its registration carries this run's lock (on from the `git worktree
-  add` until the record is `ready`, removed last), HEAD, the ref and the
-  commit are the planned ones, and nothing at the target is a `.git` other
-  than that registration. This run's: `--continue` finishes git (its index
-  then comes from `git read-tree`; a tree whose marker went, after a `git
-  clean -fdx`, has it written again) and the record, and `--abandon`
-  refuses (`ws/new-abandon-placed`, saying what git has: finish it with
-  `--continue`, then `ckpt ws reclaim` if it is not wanted). Not this
-  run's (no lock of the run's: a worktree the owner made at the target, or
-  a crash after the lock was removed by hand; a HEAD or branch moved by a
-  commit; the owner's own `git init`): `--continue` refuses
-  (`ws/new-target-exists`, or `ws/new-git-failed`, saying why) and names
-  only `--abandon`. The slow path's `--abandon` always lets go (a worktree
-  this run provably made included); the fast path's refuses only for a
-  tree this run provably made, as above. Letting go is the same everywhere:
-  every lock carrying the run's nonce is removed from its admin directory
-  (`<common>/worktrees/<id>/locked`, never `git worktree unlock` by path),
-  the run's own registration at the target is pointed at the tree (`git
-  worktree repair`, then checked to be the same registration) when it still
-  names the scratch, ckpt's own marker is removed, nothing else is deleted
-  (the tree, its branch and commits, any `.git` and any registration), and
-  the record goes last. What is left in git is described in words (which
-  registration, the path it names, that the owner decides); no shell
-  command is printed, except `rm -- <admin>/locked` for the run's own lock
-  when ckpt could not remove it, and then the record is kept (a lock never
-  outlives the record that names it). `--abandon` of a tree git holds
-  nothing of lets go of it the same way (every file kept where it is, and
-  says so: no checkpoint holds it as it is, so removing it cannot be
-  undone). A workspace whose record is `ready` but whose lock a crash left
+  Both decide from the record and what is there, in one place, and never
+  take a git that does not answer for an answer. `--continue` stops on any
+  question git did not answer, before it changes anything
+  (`ws/new-git-unanswered`, everything kept); `--abandon` needs fewer
+  answers, since one missing only makes it keep more (a registration it
+  cannot read stays registered), and it stops when it cannot tell which
+  locks are the run's. Until the sentinel is written the tree was never
+  public: P and S are the run's own, `--continue` builds again what is missing and
+  goes on, `--abandon` removes them, and a registration the run published
+  is taken back only while it is still byte for byte what the run
+  recorded and the target is absent (otherwise only ckpt's lock is
+  removed from it and it is described). A branch the run made is kept and
+  taken up, and named by `--abandon`; a git lock left on it by a
+  `update-ref` that stopped part way (`refs/heads/<b>.lock`) stops the run
+  (`ws/new-branch-locked`: whose it is cannot be known, so ckpt leaves it
+  and says so; HAZARDS.md H166), and so does another worktree that has the
+  branch checked out (`ws/new-branch-in-use`). Once the sentinel exists,
+  or the record says `placing` or later, the tree may have been public:
+  from then on nothing of it is deleted or rewritten. `--continue` renames
+  a tree still in S to the target when that is free (when it is taken,
+  `ws/new-placing-blocked`, both kept), and finishes a tree at the target
+  only when it carries the run's marker, its `.git` and the registration
+  name each other exactly, HEAD, the branch and the commit are the
+  planned ones, the branch is checked out nowhere else and git can read
+  the commit. A tree still in S is checked the same way before it is
+  placed, without rewriting anything, and once it is placed every check is
+  made again before the record says ready. Anything else (a commit or a branch switch since, the
+  owner's own `git init`, a marker gone after `git clean -fdx`, a tree
+  moved, deleted or replaced by a symlink, the registration gone) refuses
+  `ws/new-not-ours` and names only `--abandon`. `--abandon` then places a
+  tree still in S at a free target, removes ckpt's lock from every
+  registration that carries it (by admin directory) and ckpt's own marker
+  (only while it is still the one this run wrote), deletes nothing else,
+  says in words what is left (the registration, the path it names, the
+  branch: yours to keep or drop) and drops the record. No shell command
+  about git is printed, except `rm -- <admin>/locked` for the run's own
+  lock when ckpt could not remove it, and then the record is kept (a lock
+  never outlives the record that names it). Editing inside S or P before
+  the sentinel is outside the contract: it may be built over (HAZARDS.md
+  H165). A workspace whose record is `ready` but whose lock a crash left
   on is never stuck: `ws list` says so (and changes nothing), reclaim does
   not take it for the owner's lock, and the next `ckpt ws run`, `ws
   release`, `ws reclaim` or `ws new --recycle` of it removes it before it
-  acts. A placement is recorded (a `placing` sentinel in the staging
-  directory, synced) before its rename, and the rename is synced in every
-  mode; a run that finds the sentinel places the tree first (or, when the
-  target is taken, refuses `ws/new-placing-blocked` with both kept). A
-  failure, not a crash, before the rename removes its staging and its
-  record; a git refusal another attempt may not meet (a timeout, a lock)
-  keeps the record for another `--continue`. The only things `ws new` ever
-  deletes are the staging of a tree that was never placed (a container
-  holding the sentinel refuses `ws/new-staging-refused`) and its own marker
-  in a tree it lets go of. A staging
-  directory no record names (a crash in the moment before the record was
-  durable) is named by the next `ws new` there with its `rm -rf` (HAZARDS.md
-  H148).
+  acts. A failure of the fast path's store write removes its staging and
+  its record (nothing else was made); any later failure keeps the record
+  and says what failed, for `--continue` or `--abandon`. The
+  only things `ws new` ever deletes are its own P and S before anything was
+  public (a container holding the sentinel refuses `ws/new-staging-refused`)
+  and its own marker in a tree it lets go of. A staging directory no record
+  names (a crash in the moment before the record was durable) is named by
+  the next `ws new` there with its `rm -rf` (HAZARDS.md H148).
 - **Output.** Text: the path, the branch and commit, how the files came
   (store or git, imported or not, synced), the time of each step, and notes.
   `--json`: `schema` (1), `dry_run`, `workspace` (the record without its
@@ -1196,7 +1213,7 @@ path, or a slot folder of `<project>.ws`).
 
 ## Bringing a workspace back: `ws restore`
 
-`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--dry-run] [--yes]`
+`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]`
 is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 --stale`): park, then unpark. The protocol and its crash seams are in
 `checkpoint_workspace::restore`; the hazards are H139-H143 in
@@ -1264,36 +1281,42 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   nonce, no release and no session, and `restore` keeps what was done
   (`phase: done`).
 - **Git.** A linked worktree whose branch still points at the recorded
-  commit, and is checked out nowhere, is registered again: `git worktree add
-  --no-checkout` into a scratch beside the target, under a lock whose
-  reason is the restore's nonce (`ckpt <nonce>`), its `.git` moved into the
-  tree, `git worktree repair`, `git read-tree HEAD` (no file is written;
-  `git status` shows the edits the tree had). Attached, the lock stays on
-  until the record is `ready` and is removed last (a crash in between
-  leaves a ready workspace that `ws list` describes and the next verb that
-  writes clears); not attached, the restore lets go of git before the
-  record says `ready`. Hooks
-  are off for those calls and nothing hashes the working files, so no
-  filter runs. The scratch goes only once `repair` succeeded. A rerun asks
-  the one rule `ws new` asks (the registration carries the restore's lock,
-  at the planned ref and commit, with no other `.git` at the target): the
-  restore's own registration is taken up (`repair` run again when that is
-  all that is left; an index that exists is never replaced; an attach the
-  earlier run recorded is not run again), and one whose `repair` failed
-  stops the restore (`ws/restore-git-unfinished`, the record kept
-  `restoring`) for the next run to repair. Anything else (a registration
-  without the lock, the owner's own worktree or `git init`, a moved HEAD)
-  is not the restore's: the restore finishes as plain files (`git.kind:
-  files_only`), git left exactly as it is and described in words, and the
-  restore's own lock is removed as `ws new --abandon` removes it (its own
-  registration described in words, no command printed). Otherwise too (`files_only`: the branch moved
-  on or is checked out elsewhere, the commit or the repository is gone) the
-  files come back alone; no re-attach commands are printed (followed after
-  the owner had made the tree a worktree, they replaced its `.git`). A
-  standalone clone's `.git` was never rescued: nothing makes one up, and
-  no re-clone commands are printed: the detail names the remote, the branch
-  and the commit, and says the tree is plain files. A reclaim
-  recorded by an older binary has no branch or commit: files only.
+  commit, and is checked out nowhere, is registered again, the way `ws new`
+  registers (no `git worktree add` or `repair` runs): a private
+  registration under `<common>/ckpt-staging/`, its index from `git
+  read-tree` of the commit (no file is written; `git status` shows the
+  edits the tree had), locked with the restore's nonce, fingerprinted in
+  the record and published with one rename that replaces nothing; then the
+  verified tree is placed behind the same `placing` sentinel, the record
+  becomes `ready` and the lock is removed last. Hooks are off for those
+  calls and nothing hashes the working files, so no filter runs. A rerun
+  asks what `ws new --continue` asks (the same state table): the restore's
+  own registration is taken up while it is proven the restore's (its
+  exact lock, the two-way link, the planned ref and commit, the marker);
+  anything else (the owner's own worktree or `git init`, a moved HEAD, a
+  tree moved or replaced) refuses `ws/restore-not-ours` and names only
+  `--abandon`; a tree still in the staging with the target taken refuses
+  `ws/restore-placing-blocked`, both kept; another worktree that has the
+  branch checked out refuses `ws/restore-branch-in-use`. Otherwise (`git.kind:
+  files_only`: the branch moved on or is checked out elsewhere, the
+  repository is gone) the files come back alone, git left exactly as it
+  is and described in words; no re-attach command is printed. When git
+  cannot say whether the commit is there (it reports an unreadable object
+  as missing, so "missing" is never taken for gone), the restore refuses
+  `ws/restore-git-unanswered` and names `--files-only`: with it, git is
+  not asked and the files come back alone (`files_only`). A repository
+  `ws new` does not register (reftable, a `gitdir:` conditional include,
+  sparse checkout, a partial clone, a promisor remote) refuses `ws/restore-ref-storage`,
+  `ws/restore-conditional-config` or `ws/restore-unsupported-repository`;
+  `--files-only` restores its files. `--files-only` on a restore an earlier
+  run left part way through putting git back (it had built a
+  registration) refuses `ws/restore-files-only-in-flight` and changes
+  nothing: `ckpt ws restore <ws> --abandon` lets go of that run first,
+  then `--files-only --yes` restores the files without git. A standalone clone's `.git` was never
+  rescued: nothing makes one up, and no re-clone commands are printed: the
+  detail names the remote, the branch and the commit, and says the tree is
+  plain files. A reclaim recorded by an older binary has no branch or
+  commit: files only.
 - **Not restored.** What `.ckptignore` names (never rescued), empty
   directories, directory modes, ownership, extended attributes, timestamps.
 - **Interrupted.** A run killed before the rename leaves the target as it
@@ -1302,21 +1325,35 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   removes another run's staging for you. A run killed after the rename left
   the whole verified tree; the next one recognises it by its identity
   (device, inode and birth time) and the operation's nonce, and finishes git
-  and the record. A failure that is not a crash removes this run's own
+  and the record. A tree placed with no git is placed behind the same
+  `placing` sentinel: a container holding it, or holding a tree after the
+  record says placed, is described, never named for removal. A failure
+  that is not a crash removes this run's own
   container (through its handle, never across a mount) and puts the record
   back to `reclaimed` with the rescue stamped again. `ckpt ws list` shows
   `RESTORING`. `ws reclaim`, `ws adopt` of its target, `ws save`, `ws run` and
-  `ws release` refuse a restoring workspace; a stale run skips it. A
+  `ws release` refuse a restoring workspace; a stale run skips it. A git
+  step on the restore's own registration that fails part way keeps the
+  record `restoring` with its lock (`ws/restore-git-unfinished`), never
+  `ready` around a half-done git; the next run takes it up. A git that
+  died or could not run while the plan asks it something (is the commit
+  there, is the branch, which worktrees hold it) is never taken for an
+  answer: the restore refuses (`ws/restore-git-unanswered`) and changes
+  nothing. A
   `restoring` record is written as registry schema 2, which a ckpt that
   predates `ws restore` lists as damaged and does not touch.
-- **Letting go.** `ckpt ws restore <ws> --abandon` first removes the
-  operation's own lock from any registration it made (by admin directory;
-  one it cannot remove keeps the record `restoring`,
-  `ws/restore-git-unfinished`, with `rm -- <admin>/locked`), then puts a
-  `restoring` record
-  (one that stopped, or one whose operation an older ckpt dropped:
-  `ws/restore-record-damaged`) back to `reclaimed` and stamps its rescue
-  again. It deletes nothing and names any staging left. Refused
+- **Letting go.** `ckpt ws restore <ws> --abandon` decides from the same
+  state table as a rerun. Before anything was public it removes the
+  restore's private registration (and a published one still byte for
+  byte what it recorded, the target absent); after, it places a tree still
+  in the staging at a free target, removes only the restore's own lock
+  from any registration it made (by admin directory; one it cannot remove
+  keeps the record `restoring`, `ws/restore-git-unfinished`, with `rm --
+  <admin>/locked`) and its own marker, and describes the rest in words.
+  Then it puts a `restoring` record (one that stopped, or one whose
+  operation an older ckpt dropped: `ws/restore-record-damaged`) back to
+  `reclaimed` and stamps its rescue again. It deletes nothing that may have
+  been public and names any staging left. A restore with no git is refused
   (`ws/restore-placed`) while the tree an earlier run placed stands at the
   target: finish that with `--yes`.
 

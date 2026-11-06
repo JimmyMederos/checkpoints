@@ -96,13 +96,14 @@ use crate::observe::observe_files;
 use crate::reclaim::{public_record, Blocker};
 use crate::registry::{
     now_iso, read_marker_at, Record, Registry, RestoreInfo, MARKER_FILE, RESTORE_ABANDONED,
-    RESTORE_ATTACHING, RESTORE_DONE, RESTORE_INTENT, RESTORE_PLACED, RESTORE_STAGED, STATE_DAMAGED,
-    STATE_HELD, STATE_PRESERVED, STATE_QUARANTINED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
+    RESTORE_DONE, RESTORE_INTENT, RESTORE_PLACED, RESTORE_STAGED, STATE_DAMAGED, STATE_HELD,
+    STATE_PRESERVED, STATE_QUARANTINED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
     STATE_RESTORING,
 };
 use crate::saved;
 use git::{GitOutcome, GitPlan};
 
+mod attach;
 mod plan;
 mod run;
 
@@ -123,6 +124,10 @@ pub struct RestoreOptions {
     pub to: Option<PathBuf>,
     /// Give the workspace this name (when its old one is taken).
     pub name: Option<String>,
+    /// Restore the files without git, asking git nothing (the owner's
+    /// explicit choice when git cannot say whether the commit is there:
+    /// R3.3).
+    pub files_only: bool,
 }
 
 /// What is at the target now.
@@ -786,6 +791,7 @@ pub fn execute(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, 
             restored_at: None,
             git: None,
             note: None,
+            register: None,
         },
         registry,
         plan,
@@ -795,6 +801,10 @@ pub fn execute(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, 
     run.claim(placed)?;
     crash_point("ws-restore:intent-recorded-nothing-staged");
     pause_point("ws-restore:intent-recorded-before-staging");
+    // A linked worktree comes back through the atomic registration.
+    if let GitPlan::Attach(attach) = run.plan.git.clone() {
+        return run.attached(attach);
+    }
     if !placed {
         if let Err(err) = run.stage_and_place() {
             return Err(run.abandon(err));
@@ -852,6 +862,14 @@ fn let_go(
             }
         }
         if let Some(info) = record.restore.as_mut() {
+            // A kept container that may hold a tree that was public keeps
+            // that history in itself before the phase that said so is
+            // overwritten (finding 3).
+            if crate::register::evidence::may_have_been_public(&info.phase, false) {
+                for path in &info.staging {
+                    crate::register::engine::keep_public_mark(Path::new(path))?;
+                }
+            }
             info.phase = RESTORE_ABANDONED.to_string();
             info.staging
                 .retain(|p| std::fs::symlink_metadata(p).is_ok());
@@ -882,8 +900,16 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, Checkpoin
             record,
         ));
     }
+    let mut note = "abandoned with `ws restore --abandon`".to_string();
     if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {
-        if is_placed(Path::new(&op.target), &record.workspace_id, op) {
+        if op.register.is_some() {
+            // A registration this restore was publishing: the state table
+            // (design section 4, R3.1), never deleting a tree that may have
+            // been public.
+            for line in attach::abandon_attached(record, op)? {
+                note.push_str(&format!("; {line}"));
+            }
+        } else if is_placed(Path::new(&op.target), &record.workspace_id, op) {
             return Err(fail(
                 "ws/restore-placed",
                 format!(
@@ -893,54 +919,6 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, Checkpoin
                 ),
                 record,
             ));
-        }
-    }
-    // What the operation made in git is let go of first, the one way every
-    // release does (its own lock removed by admin directory, nothing else
-    // touched): no lock may outlive the record that names it (review round
-    // 9). One that cannot be removed keeps the record `restoring`.
-    let mut note = "abandoned with `ws restore --abandon`".to_string();
-    if let Some(op) = &record.restore {
-        let common = record
-            .reclaim
-            .as_ref()
-            .and_then(|i| i.git.as_ref())
-            .and_then(|g| g.common_dir.clone())
-            .map(PathBuf::from);
-        let target = PathBuf::from(&op.target);
-        if let (Some(common), Some(name)) = (common, target.file_name()) {
-            let scratch_tree = target
-                .with_file_name(format!(
-                    "{STAGING_PREFIX}{}-{}-git",
-                    record.workspace_id, op.op
-                ))
-                .join(name);
-            let reason = format!("ckpt {}", op.marker_nonce);
-            let (done, by_hand) = git::release_git(&git::Claim {
-                common: &common,
-                target: &target,
-                scratch_tree: Some(&scratch_tree),
-                reason: &reason,
-                head: "",
-                branch: None,
-            });
-            if !by_hand.is_empty() {
-                return Err(fail(
-                    "ws/restore-git-unfinished",
-                    format!(
-                        "ckpt could not remove its own lock from the worktree registration this \
-                         restore made, so the restore is kept `restoring` (nothing names a lock \
-                         otherwise): remove it by hand (`{}`), then run `ckpt ws restore {} \
-                         --abandon` again",
-                        by_hand.join("`; `"),
-                        record.name
-                    ),
-                    record,
-                ));
-            }
-            for line in done {
-                note.push_str(&format!("; {line}"));
-            }
         }
     }
     let_go(registry, &record.workspace_id, None, &note)?;

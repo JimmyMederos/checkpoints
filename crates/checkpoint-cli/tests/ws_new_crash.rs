@@ -106,60 +106,116 @@ fn ready_but_locked_is_cleared(w: &World) {
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
 
-/// (seam, the tree is there when it fires, it carries the marker)
+/// `--abandon` of a run whose tree is provably its own lets go of it
+/// (H158, H161: it is the way out whatever state the run stopped in):
+/// nothing is deleted, no ckpt lock is left, the record goes, the branch
+/// stays.
+fn abandon_lets_go(w: &World, seam: &str) {
+    let ws = w.ws("agent");
+    let before = ws.exists().then(|| snapshot(&ws));
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
+    assert!(creating(w).is_empty(), "{seam}: the record goes");
+    if let Some(before) = before {
+        assert_eq!(snapshot(&ws), before, "{seam}: every file kept");
+    }
+    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked ckpt "), "{seam}: {list}");
+}
+
+/// (seam, the tree is there when it fires, it carries the marker): the
+/// steps of the atomic registration (docs/HAZARDS.md H148, H155).
 const CASES: &[(&str, bool, bool)] = &[
     ("ws-new:intent-recorded", false, false),
-    ("ws-new:staged-unplaced", false, false),
-    // The sentinel is durable, the rename not made (as after a power loss
-    // that undid an unsynced one): the next run places it.
+    // P and S/tree built, both private.
+    ("ws-new:staged-private", false, false),
+    // Phase `branching`, `git update-ref` not run yet; then run.
+    ("ws-new:branching-recorded", false, false),
+    ("ws-new:branch-made", false, false),
+    // Phase `registering` with P's manifest and the id; P renamed to A.
+    ("ws-new:registering-recorded", false, false),
+    ("ws-new:published", false, false),
+    // The sentinel; phase `placing`: the rename not made.
+    ("ws-new:sentinel-written", false, false),
     ("ws-new:placing-recorded", false, false),
-    ("ws-new:placed-git-unattached", true, true),
-    // The slow path only (`git worktree add`): the worktree is made under
-    // this run's lock, the marker not yet written. The resume tells it by
-    // the lock (review round 5, finding 3).
-    ("ws-new:git-added-unmarked", true, false),
-    ("ws-new:attached-record-unfinished", true, true),
-    // The record is ready; ckpt's lock is still on (review round 8: it goes
-    // last). The next ckpt command that reads the record removes it.
+    // Renamed into place; phase `placed` not recorded, then recorded.
+    ("ws-new:renamed-unrecorded", true, true),
+    ("ws-new:placed-recorded", true, true),
+    // The sentinel and S removed; the record not yet ready.
+    ("ws-new:staging-cleared", true, true),
+    // The record is ready; ckpt's lock is still on (it goes last).
     ("ws-new:ready-lock-unremoved", true, true),
 ];
 
-/// The seams only the slow path (`git worktree add`) reaches.
-const SLOW_ONLY: &[&str] = &["ws-new:git-added-unmarked"];
+/// One world on the fast path, one on the slow (a CRLF conversion).
+fn world_on(seam: &str, slow: bool) -> World {
+    let w = World::new(&format!(
+        "crash-{}{}",
+        seam.trim_start_matches("ws-new:"),
+        if slow { "-slow" } else { "" }
+    ));
+    if slow {
+        write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
+        write(&w.proj(), "lines.txt", "a\nb\n");
+        w.git(&w.proj(), &["add", "-A"]);
+        w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
+    }
+    w
+}
 
 #[test]
 fn every_ws_new_seam_is_killed_and_recovered() {
     let mut executed: Vec<&str> = Vec::new();
     for (seam, placed, marked) in CASES {
-        eprintln!("== {seam}");
-        let w = World::new(&format!("crash-{}", seam.trim_start_matches("ws-new:")));
-        if SLOW_ONLY.contains(seam) {
-            write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
-            write(&w.proj(), "lines.txt", "a\nb\n");
-            w.git(&w.proj(), &["add", "-A"]);
-            w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
+        for slow in [false, true] {
+            eprintln!("== {seam} slow={slow}");
+            let w = world_on(seam, slow);
+            kill(&w, seam, &[]);
+            let ws = w.ws("agent");
+            if *seam == "ws-new:ready-lock-unremoved" {
+                ready_but_locked_is_cleared(&w);
+                continue;
+            }
+            assert_eq!(creating(&w).len(), 1, "{seam}: the record says creating");
+            assert_eq!(ws.exists(), *placed, "{seam}");
+            assert_eq!(
+                ws.join(".checkpoint-workspace").is_file(),
+                *marked,
+                "{seam}"
+            );
+            // The list shows it for what it is.
+            let out = w.ckpt(&["ws", "list"]);
+            assert!(out.stdout.contains("CREATING"), "{seam}: {}", out.stdout);
+            // Reclaim refuses it.
+            let out = w.ckpt(&["ws", "reclaim", "agent", "--yes"]);
+            assert_eq!(out.code, 1, "{seam}");
+            finish_and_check(&w, seam);
+            // And the same stop, abandoned: nothing of the run is left but a
+            // branch it made and, once it may have been public, its tree.
+            let w = world_on(seam, slow);
+            kill(&w, seam, &[]);
+            let ws = w.ws("agent");
+            let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+            assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
+            assert!(w.records().is_empty(), "{seam}");
+            let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+            assert!(!list.contains("locked ckpt "), "{seam}: {list}");
+            let staging = w.proj().join(".git/ckpt-staging");
+            assert!(
+                std::fs::read_dir(&staging).map_or(true, |mut d| d.next().is_none()),
+                "{seam}: the private registration is gone"
+            );
+            // Once the sentinel exists the tree may have been public: it is
+            // placed by the abandon if it was not yet (R3.1), never deleted.
+            let may_have_been_public =
+                *placed || matches!(*seam, "ws-new:sentinel-written" | "ws-new:placing-recorded");
+            assert_eq!(
+                ws.exists(),
+                may_have_been_public,
+                "{seam}: a tree that may have been public is kept, nothing else is made"
+            );
+            assert!(!ws.join(".checkpoint-workspace").exists(), "{seam}");
         }
-        kill(&w, seam, &[]);
-        let ws = w.ws("agent");
-        if *seam == "ws-new:ready-lock-unremoved" {
-            ready_but_locked_is_cleared(&w);
-            executed.push(seam);
-            continue;
-        }
-        assert_eq!(creating(&w).len(), 1, "{seam}: the record says creating");
-        assert_eq!(ws.exists(), *placed, "{seam}");
-        assert_eq!(
-            ws.join(".checkpoint-workspace").is_file(),
-            *marked,
-            "{seam}"
-        );
-        // The list shows it for what it is.
-        let out = w.ckpt(&["ws", "list"]);
-        assert!(out.stdout.contains("CREATING"), "{seam}: {}", out.stdout);
-        // Reclaim refuses it.
-        let out = w.ckpt(&["ws", "reclaim", "agent", "--yes"]);
-        assert_eq!(out.code, 1, "{seam}");
-        finish_and_check(&w, seam);
         executed.push(seam);
     }
     executed.sort_unstable();
@@ -170,7 +226,7 @@ fn every_ws_new_seam_is_killed_and_recovered() {
 
 #[test]
 fn an_unplaced_run_is_abandoned_without_a_trace() {
-    for seam in ["ws-new:intent-recorded", "ws-new:staged-unplaced"] {
+    for seam in ["ws-new:intent-recorded", "ws-new:staged-private"] {
         let w = World::new("abandon");
         kill(&w, seam, &[]);
         let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
@@ -197,16 +253,14 @@ fn an_unplaced_run_is_abandoned_without_a_trace() {
 fn abandon_after_placement_keeps_every_file() {
     let w = World::new("abandon-placed");
     let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
-    kill(&w, "ws-new:placed-git-unattached", &[]);
+    kill(&w, "ws-new:renamed-unrecorded", &[]);
     let ws = w.ws("agent");
     write(&ws, "NOTES.md", "the owner's work\n");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(
-        out.stdout.contains("is not a git worktree"),
-        "{}",
-        out.stdout
-    );
+    // It stays a git worktree (the registration this run published is
+    // kept, its lock removed), described in words.
+    assert!(out.stdout.contains("left it registered"), "{}", out.stdout);
     assert!(
         out.stdout.contains("removing it cannot be undone"),
         "{}",
@@ -236,46 +290,27 @@ fn abandon_after_placement_keeps_every_file() {
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(snapshot(&ws), expected, "every file is still there");
     assert_eq!(w.ws_root_names(), ["slot-01"], "nothing aside");
-    // The name is free again (the branch was never made).
-    let out = w.ckpt(&["ws", "new", "agent2", "--branch", "agent", "--no-sync"]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-
-    // Registered with git: kept, finished by --continue.
-    let w = World::new("abandon-attached");
-    kill(&w, "ws-new:attached-record-unfinished", &[]);
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    finish_and_check(&w, "after a refused abandon");
-}
-
-/// git refuses the branch after the tree was placed (made meanwhile at
-/// another commit): the run lets go of the tree, keeps every file (the
-/// owner's added since included), reports what is there with git's own
-/// words, and leaves the branch it did not make alone.
-#[test]
-fn a_branch_taken_after_the_tree_was_placed_keeps_the_files() {
-    let w = World::new("branch-race");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    w.git(&w.proj(), &["branch", "agent", "HEAD~1"]);
-    let ws = w.ws("agent");
-    write(&ws, "notes.txt", "agent work\n");
-    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-git-failed");
-    let said = format!("{}{}", out.stdout, out.stderr);
-    assert!(said.contains("is not a git worktree"), "{said}");
-    assert!(said.contains("already exists"), "{said}");
-    assert!(!said.contains("Preparing worktree"), "{said}");
-    assert!(w.records().is_empty());
-    assert_eq!(
-        std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
-        "agent work\n"
+    // The branch this run made is kept, and named.
+    assert!(
+        out.stdout.contains("was made by this run and is kept"),
+        "{}",
+        out.stdout
     );
-    assert!(ws.join("README.md").is_file(), "the commit's files stay");
-    assert!(!ws.join(".git").exists());
-    let one = w.git(&w.proj(), &["rev-parse", "HEAD~1"]);
-    assert_eq!(w.git(&w.proj(), &["rev-parse", "agent"]), one);
+    assert_eq!(
+        w.git(&w.proj(), &["rev-parse", "agent"]),
+        w.git(&w.proj(), &["rev-parse", "HEAD"])
+    );
+    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked ckpt "), "{list}");
+
+    // Registered with git, provably this run's: `--abandon` lets go of it
+    // (kept, registered, unlocked); `--continue` would have finished it.
+    let w = World::new("abandon-attached");
+    kill(&w, "ws-new:placed-recorded", &[]);
+    abandon_lets_go(&w, "attached");
+    let w = World::new("continue-attached");
+    kill(&w, "ws-new:placed-recorded", &[]);
+    finish_and_check(&w, "attached");
 }
 
 /// A second `--continue` or `--abandon` while one runs is refused, not
@@ -283,7 +318,7 @@ fn a_branch_taken_after_the_tree_was_placed_keeps_the_files() {
 #[test]
 fn a_resume_while_another_runs_is_busy() {
     let w = World::new("resume-busy");
-    kill(&w, "ws-new:staged-unplaced", &[]);
+    kill(&w, "ws-new:staged-private", &[]);
     let id = text(&creating(&w)[0], &["workspace_id"]).to_string();
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -305,10 +340,7 @@ fn a_resume_while_another_runs_is_busy() {
 /// The slow path (a conversion applies) has the same windows.
 #[test]
 fn the_git_path_recovers_too() {
-    for seam in [
-        "ws-new:intent-recorded",
-        "ws-new:attached-record-unfinished",
-    ] {
+    for seam in ["ws-new:intent-recorded", "ws-new:placed-recorded"] {
         let w = World::new("slowcrash");
         write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
         write(&w.proj(), "lines.txt", "a\nb\n");
@@ -318,55 +350,6 @@ fn the_git_path_recovers_too() {
         assert_eq!(creating(&w).len(), 1, "{seam}");
         finish_and_check(&w, seam);
     }
-}
-
-/// Review 2, finding 5: git registered the worktree (its `.git` is in the
-/// scratch) but did not answer in time: the record is kept, so the branch and registration are not stranded; with
-/// git answering again, `--continue` finishes.
-#[test]
-fn a_registration_left_in_the_scratch_keeps_the_record() {
-    let w = World::new("slow-git");
-    let bin = w.base.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let real = String::from_utf8(
-        std::process::Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let wrapper = bin.join("git");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\ncase \" $* \" in *\" worktree add \"*) {real} \"$@\"; s=$?; sleep 4; exit $s ;; \
-             *) exec {real} \"$@\" ;; esac\n",
-            real = real.trim()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &wrapper,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let out = w.ckpt_env(
-        &[("PATH", path), ("CKPT_GIT_TIMEOUT_SECS", "1".to_string())],
-        &["ws", "new", "agent", "--no-sync"],
-    );
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert!(
-        !out.stdout.contains("nothing of this run is left")
-            && !out.stderr.contains("nothing of this run is left"),
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(creating(&w).len(), 1, "the record names what is left");
-    assert!(w.ws("agent").join(".checkpoint-workspace").is_file());
-    finish_and_check(&w, "after git answered again");
 }
 
 /// A git that fails `worktree add` the way `wrapper` says (a shell snippet
@@ -387,7 +370,7 @@ fn with_wrapped_git(w: &World, wrapper: &str) -> Vec<(&'static str, String)> {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nreal={real}\ncase \" $* \" in *\" worktree add \"*) {wrapper} ;; \
+            "#!/bin/sh\nreal={real}\ncase \" $* \" in *\" update-ref \"*) {wrapper} ;; \
              *) exec \"$real\" \"$@\" ;; esac\n",
             real = real.trim()
         ),
@@ -440,73 +423,24 @@ fn a_tree_whose_placement_did_not_land_is_placed_not_deleted() {
     let w = World::new("placing-blocked");
     kill(&w, "ws-new:placing-recorded", &[]);
     let tree = staged(&w);
-    write(&w.ws("agent"), "other.txt", "someone else\n");
-    for flag in ["--continue", "--abandon"] {
-        let out = w.ckpt(&["ws", "new", "agent", flag]);
-        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
-        assert_eq!(out.code_word(), "ws/new-placing-blocked", "{flag}");
-        assert!(
-            tree.join("README.md").is_file(),
-            "{flag}: the staged tree stays"
-        );
-        assert!(w.ws("agent").join("other.txt").is_file());
-    }
-}
-
-/// Review 4, finding 1: the owner's `git init` in a placed tree is not
-/// git registering it: the tree is let go of (every file, their `.git`
-/// included, kept), not stuck as `creating`.
-#[test]
-fn an_owners_git_init_in_the_tree_does_not_strand_it() {
-    let w = World::new("foreign-git");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let ws = w.ws("agent");
-    w.git(&ws, &["init", "-q"]);
-    // Since round 8 a `.git` that is not the run's registration makes the
-    // tree not this run's: `--continue` names only `--abandon`.
+    let target = w.ws("agent");
+    write(&target, "other.txt", "someone else\n");
+    // `--continue` stops with both kept; `--abandon` lets go and keeps both
+    // (the staged tree may have been public: never deleted, R3.1).
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code, 1, "{said}");
-    assert!(
-        said.contains("--abandon") && !said.contains("reclaim"),
-        "{said}"
-    );
-    assert_eq!(creating(&w).len(), 1, "the record stays for --abandon");
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/new-placing-blocked");
+    assert!(tree.join("README.md").is_file(), "the staged tree stays");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_eq!(out.code, 0, "{said}");
     assert!(
-        said.contains("not a git worktree") && said.contains("a .git of its own"),
-        "{said}"
+        said.contains(tree.to_str().unwrap()),
+        "says where it is: {said}"
     );
-    assert!(!said.contains("git has registered it"), "{said}");
-    assert!(w.records().is_empty(), "unregistered");
-    assert!(ws.join(".git").is_dir() && ws.join("README.md").is_file());
-}
-
-/// Review 4, finding 2, as round 8 leaves it: a registered tree whose
-/// marker went (`git clean -fdx` after git attached it). ckpt's lock is on
-/// until the record is ready, so the registration is provably this run's:
-/// `--abandon` refuses (finish it), and `--continue` writes the marker again
-/// and finishes.
-#[test]
-fn a_registered_tree_without_its_marker_is_finished_by_its_lock() {
-    let w = World::new("cleaned");
-    kill(&w, "ws-new:attached-record-unfinished", &[]);
-    let ws = w.ws("agent");
-    w.git(&ws, &["clean", "-q", "-fdx"]);
-    assert!(!ws.join(".checkpoint-workspace").exists());
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code_word(), "ws/new-abandon-placed");
-    assert!(
-        format!("{}{}", out.stdout, out.stderr).contains("registered as a worktree"),
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(creating(&w).len(), 1);
-    finish_and_check(&w, "after git clean");
+    assert!(tree.join("README.md").is_file(), "the staged tree stays");
+    assert!(target.join("other.txt").is_file());
+    assert!(w.records().is_empty());
 }
 
 /// Review 4, finding 3: `--abandon` always says where a tree it keeps is,
@@ -514,7 +448,7 @@ fn a_registered_tree_without_its_marker_is_finished_by_its_lock() {
 #[test]
 fn abandon_names_a_kept_tree_without_its_marker() {
     let w = World::new("markerless");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
+    kill(&w, "ws-new:renamed-unrecorded", &[]);
     let ws = w.ws("agent");
     std::fs::remove_file(ws.join(".checkpoint-workspace")).unwrap();
     write(&ws, "mine.txt", "owner data\n");
@@ -534,85 +468,15 @@ fn abandon_names_a_kept_tree_without_its_marker() {
 #[test]
 fn a_transient_git_failure_keeps_the_record() {
     let w = World::new("transient");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let env = with_wrapped_git(
-        &w,
-        "echo 'fatal: Unable to create index.lock: File busy' >&2; exit 128",
-    );
+    kill(&w, "ws-new:staged-private", &[]);
+    // The branch's `git update-ref` fails (a ref store busy).
+    let env = with_wrapped_git(&w, "echo 'fatal: cannot lock ref: File busy' >&2; exit 128");
     let out = w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/new-git-failed");
     assert_eq!(creating(&w).len(), 1, "the record stays");
-    assert!(w.ws("agent").join(".checkpoint-workspace").is_file());
+    assert!(!w.ws("agent").exists(), "nothing was published");
     finish_and_check(&w, "after git answered again");
-}
-
-/// Review 4, finding 7: a branch an interrupted `git worktree add` made
-/// (before it registered anything) is named, and left alone.
-#[test]
-fn a_branch_left_by_an_interrupted_worktree_add_is_named() {
-    let w = World::new("branch-left");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let env = with_wrapped_git(
-        &w,
-        "\"$real\" branch agent HEAD; echo 'fatal: killed after the branch' >&2; exit 128",
-    );
-    let out = w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert!(
-        format!("{}{}", out.stdout, out.stderr).contains("The branch agent exists"),
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(
-        out.stdout.contains("The branch agent exists"),
-        "{}",
-        out.stdout
-    );
-    assert!(w
-        .git(&w.proj(), &["branch", "--list", "agent"])
-        .contains("agent"));
-}
-
-/// R4 (ws new): git refuses the branch because someone made `agent`
-/// meanwhile, with a commit of their own that no other ref holds. The
-/// refusal says the branch "exists (an interrupted `git worktree add` may
-/// have made it)" and that `git branch -D agent` removes it "if it is not
-/// wanted": `-D` deletes an unmerged branch, so following it leaves that
-/// commit on no ref.
-#[test]
-fn review_r4_ws_new_advises_branch_d_of_someone_elses_branch() {
-    let w = World::new("rv4-branch-d");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let proj = w.proj();
-    w.git(&proj, &["checkout", "-q", "-b", "agent"]);
-    write(&proj, "theirs.txt", "someone else's work\n");
-    w.git(&proj, &["add", "theirs.txt"]);
-    w.git(&proj, &["commit", "-q", "-m", "their work"]);
-    let theirs = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
-    w.git(&proj, &["checkout", "-q", "main"]);
-    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    eprintln!("continue: exit {}: {said}", out.code);
-    let Some(at) = said.find("branch -D") else {
-        return;
-    };
-    // Follow it as printed.
-    let common = proj.join(".git");
-    let line = &said[at..];
-    eprintln!("advice: {}", &line[..line.find('`').unwrap_or(line.len())]);
-    w.git(&common, &["branch", "-D", "agent"]);
-    let holders = w.git(
-        &proj,
-        &["for-each-ref", "--contains", &theirs, "--format=%(refname)"],
-    );
-    assert!(
-        !holders.trim().is_empty(),
-        "following the printed `branch -D` left their commit {theirs} on no ref"
-    );
 }
 
 /// R5 (W2): a slow-path run stopped before `git worktree add`; the owner
@@ -655,71 +519,114 @@ fn review_r5_slow_resume_adopts_a_hand_made_worktree_with_untracked_work() {
     );
 }
 
-/// R5 (W1): the branch an interrupted `worktree add` left, at the plan's
-/// commit, that the owner has since checked out in a worktree of their own.
-/// `ws new --abandon` offers `update-ref -d` for it (the tip is the plan's
-/// commit) without asking whether a worktree has it checked out; following
-/// it leaves that worktree on a branch that does not exist (git shows every
-/// file as a new staged file, `git log` fails).
+/// A branch of the planned name made meanwhile (before this run's
+/// create-only `git update-ref`): the run never takes it. `--continue`
+/// refuses, keeping everything; `--abandon` removes what this run made in
+/// private and leaves that branch alone.
 #[test]
-fn review_r5_ws_new_offers_update_ref_d_of_a_checked_out_branch() {
-    let w = World::new("rv5-upd-ref");
-    kill(&w, "ws-new:placed-git-unattached", &[]);
-    let env = with_wrapped_git(
-        &w,
-        "\"$real\" branch agent HEAD; echo 'fatal: killed after the branch' >&2; exit 128",
-    );
-    let out = w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
+fn a_branch_made_meanwhile_is_never_taken() {
+    let w = World::new("branch-race");
+    kill(&w, "ws-new:staged-private", &[]);
+    w.git(&w.proj(), &["branch", "agent", "HEAD~1"]);
+    let one = w.git(&w.proj(), &["rev-parse", "HEAD~1"]);
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    let theirs = w.base.join("theirs");
-    w.git(
-        &w.proj(),
-        &["worktree", "add", "-q", theirs.to_str().unwrap(), "agent"],
-    );
+    assert_eq!(out.code_word(), "ws/new-branch-exists");
+    assert_eq!(creating(&w).len(), 1, "the record stays");
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    eprintln!("exit {}: {said}", out.code);
-    let Some(at) = said.find("update-ref -d") else {
-        return;
-    };
-    let rest = &said[at + "update-ref -d ".len()..];
-    let args: Vec<&str> = rest.split('`').next().unwrap().split_whitespace().collect();
-    let refname = args[0].trim_matches('\'');
-    let old = args[1].trim_matches('\'');
-    w.git(&w.proj().join(".git"), &["update-ref", "-d", refname, old]);
-    let log = w.git_out(&theirs, &["rev-parse", "--verify", "HEAD"]);
-    assert_eq!(
-        log.code,
-        0,
-        "following the printed update-ref -d left {} on a branch that no longer exists",
-        theirs.display()
-    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(w.records().is_empty());
+    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
+    assert_eq!(w.git(&w.proj(), &["rev-parse", "agent"]), one);
 }
 
-/// Round 5, finding 3: an abandon of a slow-path run stopped right after
-/// `git worktree add` keeps the worktree (git's own, every file kept), lets
-/// go of the run's lock on it, and says so.
+/// The owner replaced the placed tree's `.git` with a repository of their
+/// own (`rm .git && git init`): not this run's (R2.2: the two-way link is
+/// broken). `--continue` names only `--abandon`; `--abandon` lets go: the
+/// owner's repository and every file are kept, ckpt's lock and marker go.
 #[test]
-fn review_r5_abandon_after_the_add_unlocks_and_keeps_the_worktree() {
-    let w = World::new("rv5-abandon-added");
+fn an_owners_git_init_in_the_tree_does_not_strand_it() {
+    let w = World::new("foreign-git");
+    kill(&w, "ws-new:placed-recorded", &[]);
+    let ws = w.ws("agent");
+    std::fs::remove_file(ws.join(".git")).unwrap();
+    w.git(&ws, &["init", "-q"]);
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 1, "{said}");
+    assert_eq!(out.code_word(), "ws/new-not-ours", "{said}");
+    assert!(
+        said.contains("--abandon") && !said.contains("reclaim"),
+        "{said}"
+    );
+    assert_eq!(creating(&w).len(), 1, "the record stays for --abandon");
+    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 0, "{said}");
+    assert!(w.records().is_empty(), "unregistered");
+    assert!(ws.join(".git").is_dir() && ws.join("README.md").is_file());
+    assert!(!ws.join(".checkpoint-workspace").exists());
+    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
+    assert!(!list.contains("locked ckpt "), "{list}");
+}
+
+/// The marker went from the placed tree (`git clean -fdx`) after git was
+/// attached: the design gives a tree without this run's marker no proof
+/// (H162's rule, now for `ws new` too), so `--continue` refuses and names
+/// `--abandon`, which lets go and keeps everything.
+#[test]
+fn a_registered_tree_without_its_marker_is_let_go_not_finished() {
+    let w = World::new("cleaned");
+    kill(&w, "ws-new:placed-recorded", &[]);
+    let ws = w.ws("agent");
+    w.git(&ws, &["clean", "-q", "-fdx"]);
+    assert!(!ws.join(".checkpoint-workspace").exists());
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    assert_eq!(
+        out.code_word(),
+        "ws/new-not-ours",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    abandon_lets_go(&w, "after git clean");
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}
+
+/// Stopped right after publication (A is visible to git, locked; the tree
+/// still private): `--abandon` takes the pristine registration back and
+/// removes everything private; the branch this run made is kept and named.
+#[test]
+fn abandon_after_publication_takes_back_the_pristine_registration() {
+    let w = World::new("abandon-published");
     write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
     write(&w.proj(), "lines.txt", "a\nb\n");
     w.git(&w.proj(), &["add", "-A"]);
     w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
-    kill(&w, "ws-new:git-added-unmarked", &[]);
-    let ws = w.ws("agent");
+    kill(&w, "ws-new:published", &[]);
+    let target = std::path::PathBuf::from(text(&creating(&w)[0], &["path"]));
+    assert!(
+        !target.exists(),
+        "nothing is at the target before it is whole"
+    );
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
     assert!(
         list.contains("locked ckpt "),
-        "made under the run's lock: {list}"
+        "published under the run's lock: {list}"
     );
-    let before = snapshot(&ws);
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_eq!(out.code, 0, "{said}");
-    assert!(said.contains("registered as a worktree"), "{said}");
-    assert_eq!(snapshot(&ws), before, "every file kept");
+    assert!(said.contains("was made by this run and is kept"), "{said}");
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
-    assert!(!list.contains("locked"), "{list}");
+    assert!(
+        !list.contains("locked")
+            && list.lines().filter(|l| l.starts_with("worktree ")).count() == 1,
+        "{list}"
+    );
     assert!(creating(&w).is_empty());
+    assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
+    assert!(w
+        .git(&w.proj(), &["branch", "--list", "agent"])
+        .contains("agent"));
 }

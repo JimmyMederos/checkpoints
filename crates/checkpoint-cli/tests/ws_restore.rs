@@ -1248,9 +1248,8 @@ fn a_linked_worktree_whose_branch_moved_comes_back_as_files_without_git_surgery(
     assert!(!git(&main, &["worktree", "list"]).contains("wt1"));
 }
 
-/// Review F3: a rerun after git was put back never redoes `read-tree` over
-/// what the owner staged since; and a `.git` the owner made in the tree
-/// after a crash is theirs: left alone, with no advice about it.
+/// Review F3: a rerun never redoes `read-tree` over what the owner staged;
+/// a `.git` they made after a crash is theirs: refused, kept by --abandon.
 #[test]
 fn a_rerun_never_rewrites_an_index_the_owner_used() {
     if !git_available() {
@@ -1261,7 +1260,7 @@ fn a_rerun_never_rewrites_an_index_the_owner_used() {
     let (_main, wt, _id) = linked(&sb);
     reclaim_yes(&sb, "wt1");
     let out = sb.ckpt_crash(
-        "ws-restore:git-attached-record-unfinished",
+        "ws-restore:placed-recorded",
         &["ws", "restore", "wt1", "--yes"],
     );
     assert_ne!(out.code, 0);
@@ -1278,20 +1277,20 @@ fn a_rerun_never_rewrites_an_index_the_owner_used() {
     let (_main, wt, _id) = linked(&sb);
     reclaim_yes(&sb, "wt1");
     let out = sb.ckpt_crash(
-        "ws-restore:placed-record-unfinished",
+        "ws-restore:renamed-unrecorded",
         &["ws", "restore", "wt1", "--yes"],
     );
     assert_ne!(out.code, 0);
+    std::fs::remove_file(wt.join(".git")).unwrap();
     git(&wt, &["init", "-q", "-b", "mine"]);
     git(&wt, &["add", "src/main.rs"]);
-    let out = restore(&sb, &["wt1", "--yes", "--json"]);
+    let out = restore(&sb, &["wt1", "--yes"]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 1, "{said}");
+    assert!(said.contains("ws/restore-not-ours"), "{said}");
+    assert!(said.contains("--abandon"), "{said}");
+    let out = restore(&sb, &["wt1", "--abandon"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    let doc = json(&out);
-    assert_eq!(text(&doc, &["git", "kind"]), "files_only");
-    assert!(get(&doc, &["git", "commands"])
-        .as_array()
-        .unwrap()
-        .is_empty());
     assert_eq!(
         git(&wt, &["diff", "--cached", "--name-only"]).trim(),
         "src/main.rs"
@@ -1300,6 +1299,7 @@ fn a_rerun_never_rewrites_an_index_the_owner_used() {
         git(&wt, &["symbolic-ref", "--short", "HEAD"]).trim(),
         "mine"
     );
+    assert!(!wt.join(".checkpoint-workspace").exists());
 }
 
 /// Review F4: putting git back runs no clean filter (nor hook) of the

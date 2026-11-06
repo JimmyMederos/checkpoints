@@ -147,6 +147,7 @@ fn record_round_trips_through_json() {
         restored_at: None,
         git: None,
         note: None,
+        register: None,
     });
     assert_eq!(Record::from_json(&restoring.to_json()).unwrap(), restoring);
     let mut broken_restore = restoring.to_json().into_object().unwrap();

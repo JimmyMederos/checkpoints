@@ -132,7 +132,11 @@ fn the_same_commit_rewrites_nothing() {
         .write(true)
         .open(&touched)
         .unwrap()
-        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        // An hour ahead: the stamp stays inside the racy margin (2 s before
+        // the proof walk starts) however long the run takes to get there.
+        // Five seconds was not enough under a loaded full suite: a slow
+        // holder scan put the walk past it and the stamp was rightly trusted.
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
         .unwrap();
     let doc = ok(
         &w,

@@ -1,7 +1,7 @@
 //! `ckpt ws restore`: the way back from `ckpt ws reclaim` (park, unpark).
 //!
 //! ```text
-//! ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--dry-run] [--yes]
+//! ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]
 //!                                [--store <dir>] [--json]
 //! ckpt ws restore <name|id|path> --abandon
 //! ```
@@ -67,6 +67,7 @@ pub(crate) fn cmd_ws_restore(
     let options = RestoreOptions {
         to: parsed.flag("to").map(PathBuf::from),
         name: parsed.flag("name").map(str::to_string),
+        files_only: parsed.flag_bool("files-only"),
     };
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);

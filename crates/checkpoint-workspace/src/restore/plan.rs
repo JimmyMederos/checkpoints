@@ -198,15 +198,38 @@ pub fn plan(
             }
         }
     }
-    let leftovers: Vec<String> = resume
+    // A container whose placement began (its sentinel is there), or one
+    // holding a tree after this operation recorded its placement (the placed
+    // tree moved back into it), may hold what was public (R3.1): described,
+    // never named for removal.
+    let placed_once = resume
+        .as_ref()
+        .is_some_and(|op| crate::register::evidence::may_have_been_public(&op.phase, false));
+    let mut leftovers: Vec<String> = Vec::new();
+    for path in resume
         .iter()
         .chain(record.restore.iter())
         .flat_map(|op| op.staging.iter())
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
-        .cloned()
-        .collect::<std::collections::BTreeSet<String>>()
-        .into_iter()
-        .collect();
+        .collect::<std::collections::BTreeSet<&String>>()
+    {
+        let here = Path::new(path);
+        let sentinel =
+            std::fs::symlink_metadata(here.join(crate::register::evidence::SENTINEL)).is_ok();
+        let tree = std::fs::symlink_metadata(here.join("tree")).is_ok();
+        if sentinel && !tree {
+            // The placement landed; the run that finishes clears it.
+            continue;
+        }
+        if tree && (sentinel || placed_once) {
+            notes.push(format!(
+                "{} may hold the tree this restore placed (or one that was public): ckpt does                  not remove it; look before you do",
+                here.join("tree").display()
+            ));
+        } else {
+            leftovers.push(path.clone());
+        }
+    }
 
     let name = match (&options.name, &resume) {
         (Some(name), _) => {
@@ -529,16 +552,43 @@ pub fn plan(
     }
 
     let recorded_git = record.reclaim.as_ref().and_then(|i| i.git.as_ref());
-    let attaching = resume
-        .as_ref()
-        .is_some_and(|op| placed && op.phase == RESTORE_ATTACHING);
+    // A restore that was publishing its registration is taken up as it
+    // stands (its own registration may hold the branch now): the checks
+    // of the plan would read it as "checked out elsewhere".
+    let attaching = resume.as_ref().is_some_and(|op| {
+        op.register.is_some()
+            && matches!(
+                op.phase.as_str(),
+                crate::registry::PHASE_REGISTERING
+                    | crate::registry::PHASE_PLACING
+                    | crate::registry::PHASE_PLACED
+            )
+    });
+    // `--files-only` is a promise not to ask git anything; an operation
+    // that already built a registration is let go of first, by the state
+    // table's own rules (finding 6).
+    if options.files_only && resume.as_ref().is_some_and(|op| op.register.is_some()) {
+        return Err(fail(
+            "ws/restore-files-only-in-flight",
+            format!(
+                "an earlier run of this restore was putting git back (it built a worktree \
+                 registration), so `--files-only` cannot take it up as it stands. Nothing was \
+                 changed: `ckpt ws restore {} --abandon` lets go of it (by the same rules as \
+                 always), then `ckpt ws restore {} --files-only --yes` restores the files without \
+                 git",
+                record.name, record.name
+            ),
+            &record,
+        ));
+    }
     let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
         Some(resumed) => resumed,
         None => git::plan(
             recorded_git,
             record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
             &target,
-        ),
+            options.files_only,
+        )?,
     };
     let op = match &resume {
         Some(op) => op.op.clone(),

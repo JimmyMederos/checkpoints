@@ -15,6 +15,7 @@ impl Scratch {
             .unwrap()
             .as_nanos();
         for _ in 0..16 {
+            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
             let path = std::env::temp_dir().join(format!(
                 "ckpt-source-scan-{}-{stamp}-{}",
                 std::process::id(),

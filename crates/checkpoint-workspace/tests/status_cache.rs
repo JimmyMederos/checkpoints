@@ -27,6 +27,7 @@ impl Fixture {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let base = std::env::temp_dir().join(format!(
             "ckpt-status-cache-{}-{tick}-{}",
             std::process::id(),

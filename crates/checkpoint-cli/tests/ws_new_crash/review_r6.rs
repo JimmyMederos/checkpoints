@@ -13,7 +13,7 @@ use super::*;
 #[test]
 fn review_r6_fast_resume_adopts_a_hand_made_worktree() {
     let w = World::new("rv6-fast-adopt");
-    kill(&w, "ws-new:staged-unplaced", &[]);
+    kill(&w, "ws-new:staged-private", &[]);
     let record = creating(&w).remove(0);
     let target = std::path::PathBuf::from(text(&record, &["path"]));
     assert!(!target.exists());
@@ -40,7 +40,7 @@ fn review_r6_fast_resume_adopts_a_hand_made_worktree() {
         out.code
     );
     assert_eq!(out.code, 1, "{said}");
-    assert_eq!(out.code_word(), "ws/new-target-exists", "{said}");
+    assert_eq!(out.code_word(), "ws/new-not-ours", "{said}");
     // Not this run's: only `--abandon` is named (round 8), no move-away.
     assert!(
         said.contains("--abandon") && !said.contains("worktree move"),
@@ -59,7 +59,7 @@ fn review_r6_fast_resume_adopts_a_hand_made_worktree() {
 #[test]
 fn review_r6_fast_abandon_advises_reclaiming_a_hand_made_worktree() {
     let w = World::new("rv6-fast-abandon");
-    kill(&w, "ws-new:staged-unplaced", &[]);
+    kill(&w, "ws-new:staged-private", &[]);
     let record = creating(&w).remove(0);
     let target = std::path::PathBuf::from(text(&record, &["path"]));
     w.git(
@@ -118,7 +118,7 @@ fn review_r6_fast_abandon_advises_reclaiming_a_hand_made_worktree() {
 #[test]
 fn review_r6_update_ref_d_offered_for_a_branch_checked_out_in_a_moved_worktree() {
     let w = World::new("rv6-upd-moved");
-    kill(&w, "ws-new:staged-unplaced", &[]);
+    kill(&w, "ws-new:staged-private", &[]);
     let theirs = w.base.join("theirs");
     w.git(
         &w.proj(),
@@ -144,17 +144,14 @@ fn review_r6_update_ref_d_offered_for_a_branch_checked_out_in_a_moved_worktree()
         "offered the deletion of a branch checked out in {}: {said}",
         theirs.display()
     );
-    assert!(
-        said.contains(&format!("is checked out in {}", theirs.display())),
-        "{said}"
-    );
+    // Since the atomic registration no branch advice is printed at all.
     std::fs::rename(&moved, &theirs).unwrap();
     let head = w.git_out(&theirs, &["rev-parse", "--verify", "HEAD"]);
     assert_eq!(head.code, 0, "{} is still on its branch", theirs.display());
 }
 
 /// R6: a fast run stopped after git attached the tree, before the record
-/// became ready (`ws-new:attached-record-unfinished`). The owner works in
+/// became ready (`ws-new:placed-recorded`). The owner works in
 /// the tree and commits (it is a normal worktree on branch `agent`). The
 /// round-5 post-repair check refused `--continue` forever, with a message
 /// that contradicted itself, and `--abandon` refused too ("finish it with
@@ -164,7 +161,7 @@ fn review_r6_update_ref_d_offered_for_a_branch_checked_out_in_a_moved_worktree()
 #[test]
 fn review_r6_fast_commit_after_attach_is_stuck_both_ways() {
     let w = World::new("rv6-stuck");
-    kill(&w, "ws-new:attached-record-unfinished", &[]);
+    kill(&w, "ws-new:placed-recorded", &[]);
     let ws = w.ws("agent");
     write(&ws, "work.txt", "committed work\n");
     w.git(&ws, &["add", "work.txt"]);
@@ -209,9 +206,10 @@ fn review_r6_fast_commit_after_attach_is_stuck_both_ways() {
     assert!(!list.contains("locked"), "{list}");
 }
 
-/// R6 (wording fix 5, `git worktree move`): a slow-path run stopped right
-/// after its `git worktree add` (the worktree still carries the run's
-/// lock); the owner commits in it, so the resume does not adopt it and
+/// R6 (wording fix 5, `git worktree move`): a slow-path run stopped once
+/// its tree was placed (since the hardening the add checks out in a private
+/// scratch, so this is the first point the owner can reach it; the worktree
+/// still carries the run's lock); the owner commits in it, so the resume does not adopt it and
 /// says to move it away with `git worktree move`. git refuses to move a
 /// locked worktree, so the printed advice failed. Now it unlocks first.
 #[test]
@@ -221,7 +219,7 @@ fn review_r6_worktree_move_advice_fails_on_the_runs_own_lock() {
     write(&w.proj(), "lines.txt", "a\nb\n");
     w.git(&w.proj(), &["add", "-A"]);
     w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
-    kill(&w, "ws-new:git-added-unmarked", &[]);
+    kill(&w, "ws-new:renamed-unrecorded", &[]);
     let ws = w.ws("agent");
     write(&ws, "work.txt", "committed work\n");
     w.git(&ws, &["add", "work.txt"]);
@@ -241,7 +239,7 @@ fn review_r6_worktree_move_advice_fails_on_the_runs_own_lock() {
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     eprintln!("exit {}: {said}", out.code);
-    assert_eq!(out.code_word(), "ws/new-target-exists", "{said}");
+    assert_eq!(out.code_word(), "ws/new-not-ours", "{said}");
     // Since round 8 no move-away advice is printed at all (no by-path
     // unlock either): the tree is not this run's (its HEAD moved), so only
     // `--abandon` is named, and it removes the run's lock, after which git
@@ -265,87 +263,4 @@ fn review_r6_worktree_move_advice_fails_on_the_runs_own_lock() {
     );
     assert_eq!(moved.code, 0, "{}{}", moved.stdout, moved.stderr);
     assert!(elsewhere.join("work.txt").exists());
-}
-
-/// Round 6, finding 1: the fast path's registration is made under the
-/// run's lock, which is what a resume takes it by. Stopped with the
-/// registration still in the scratch: `--abandon` refuses (it is this run's,
-/// `--continue` finishes it) and `--continue` finishes. Stopped with its
-/// `.git` moved into the tree and the marker gone: the lock proves the tree,
-/// the marker is written again and the run finishes.
-#[test]
-fn the_fast_paths_registration_is_taken_by_its_lock() {
-    let w = World::new("fast-lock");
-    kill(&w, "ws-restore:git-registered-unmoved", &[]);
-    let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
-    assert!(
-        list.contains("locked ckpt "),
-        "made under the run's lock: {list}"
-    );
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    assert_eq!(
-        out.code_word(),
-        "ws/new-abandon-placed",
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    finish_and_check(&w, "registered in the scratch");
-
-    let w = World::new("fast-lock-moved");
-    kill(&w, "ws-restore:git-registered-unmoved", &[]);
-    let ws = w.ws("agent");
-    let scratch = w
-        .ws_root_names()
-        .into_iter()
-        .find(|n| n.ends_with("-git"))
-        .expect("the git scratch");
-    let root = ws.parent().unwrap().to_path_buf();
-    std::fs::rename(root.join(&scratch).join("slot-01/.git"), ws.join(".git")).unwrap();
-    std::fs::remove_file(ws.join(".checkpoint-workspace")).unwrap();
-    finish_and_check(&w, "moved in, marker gone");
-}
-
-/// Round 6, finding 1: a registration in the scratch that does not carry the
-/// run's lock (an older git stopped between its add and its lock, or anybody
-/// else's) is never finished: `--continue` refuses and touches nothing, and
-/// `--abandon` lets go of the run, keeping the tree and the branch.
-#[test]
-fn a_registration_without_the_runs_lock_is_not_finished() {
-    let w = World::new("fast-unlocked");
-    kill(&w, "ws-restore:git-registered-unmoved", &[]);
-    let ws = w.ws("agent");
-    let scratch = w
-        .ws_root_names()
-        .into_iter()
-        .find(|n| n.ends_with("-git"))
-        .expect("the git scratch");
-    let registered = ws.parent().unwrap().join(&scratch).join("slot-01");
-    w.git(
-        &w.proj(),
-        &["worktree", "unlock", registered.to_str().unwrap()],
-    );
-    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code, 1, "{said}");
-    assert!(said.contains("nothing proves"), "{said}");
-    assert!(said.contains("--abandon"), "{said}");
-    assert!(registered.join(".git").is_file(), "git was left alone");
-    let before = snapshot(&ws);
-    let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
-    let said = format!("{}{}", out.stdout, out.stderr);
-    assert_eq!(out.code, 0, "{said}");
-    assert!(!said.contains("reclaim"), "{said}");
-    assert!(said.contains(&scratch), "names the registration: {said}");
-    assert!(w.records().is_empty());
-    let mut after = snapshot(&ws);
-    after.retain(|(p, _)| p != ".checkpoint-workspace");
-    let mut before = before;
-    before.retain(|(p, _)| p != ".checkpoint-workspace");
-    assert_eq!(after, before, "every file of the tree kept");
-    assert!(
-        w.git_out(&w.proj(), &["rev-parse", "--verify", "refs/heads/agent"])
-            .code
-            == 0
-    );
 }

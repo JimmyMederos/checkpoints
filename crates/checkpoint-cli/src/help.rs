@@ -635,17 +635,16 @@ identity must agree for a registered tree. Writes nothing to the tree.",
             "ckpt ws new <name> --continue | --abandon",
         ],
         about: "\
-Makes a new linked git worktree of the project's repository and registers
-it, in one step. The commit (--rev, default HEAD) is written from the store
-(imported once per tree) beside the target, placed with one rename, and
-registered with git with an index built from what was written, so `git
-status` is clean at once. When a checkout could write anything but the
-committed bytes (filters, LFS, CRLF, encodings, symlinks off, sparse) git
-does the checkout instead, and the output says why. A new branch (--branch,
-default the name) is made at the commit; --detach makes none. The tree goes
-to --path, else the lowest free slot <project>.ws/slot-NN (the name lives in
-the registry: `ckpt ws path <name>`). No filter or hook runs on the fast
-path. --continue finishes a run that stopped, --abandon undoes one.
+Makes a new linked git worktree of the project's repository. The commit
+(--rev, default HEAD) is written from the store (imported once per tree)
+beside the target with an index built from it, registered with git, then
+placed with one rename: `git status` is clean at once. When a checkout could
+write anything but the committed bytes (filters, LFS, CRLF, encodings,
+symlinks off, sparse) git does the checkout instead, and says why. A new
+branch (--branch, default the name) is made at the commit; --detach makes
+none. The tree goes to --path, else the lowest free slot <project>.ws/slot-NN
+(`ckpt ws path <name>` finds it). No filter or hook runs on the fast path.
+--continue finishes a stopped run, --abandon undoes it.
 --recycle takes over a RELEASED, unused workspace's tree in place (the one
 whose commit differs least), keeping what .ckptignore names (target/) warm:
 everything else in it is saved and proven, then removed, and tracked files
@@ -877,23 +876,24 @@ cannot-tell unless --sudo-scan reads them through sudo -n.",
         group: Group::Workspaces,
         summary: "bring a reclaimed workspace back from its rescue",
         usage: &[
-            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--dry-run] [--yes]",
+            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]",
             "ckpt ws restore <name|id|path> --abandon",
         ],
         about: "\
-Brings a reclaimed (or purged) workspace back: the way back from
-`ckpt ws reclaim`. Every object of its verified rescue is read back first;
-the tree is built in a private .ckpt-restore-* directory beside the target,
-compared with the checkpoint exactly, made durable and renamed into place
-without replacing anything. The target (its old path, or --to) must not
-exist or be an empty directory. A linked git worktree is registered again
-if its branch is still where it was and free; otherwise the files come
-back alone and the commands that re-attach them are printed. A standalone
-clone's .git was never rescued: the re-clone commands are printed. What
-.ckptignore named was never saved. A quarantined or held tree is not
+Brings a reclaimed (or purged) workspace back: the way back from `ckpt ws
+reclaim`. Its verified rescue is read back first; the tree is built in a
+private .ckpt-restore-* directory beside the target, compared with the
+checkpoint exactly, made durable and renamed into place without replacing
+anything. The target (its old path, or --to) must be absent or an empty
+directory. A linked git worktree is registered again if its branch is
+where it was and free; else the files come back alone and what git has is
+said in words. If git cannot say whether the commit is there it refuses:
+--files-only restores the files without git. A clone's .git and what
+.ckptignore named were never saved. A quarantined or held tree is not
 restored: --move-back returns it. Rerun to finish a restore that stopped.",
         flags: &[
             ("--to <dir>", "restore here instead of the old path"),
+            ("--files-only", "restore the files, asking git nothing"),
             (
                 "--name <name>",
                 "the name it comes back under (if its own is taken)",

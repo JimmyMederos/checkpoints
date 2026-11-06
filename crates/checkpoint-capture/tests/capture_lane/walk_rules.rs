@@ -119,6 +119,7 @@ fn special_files_are_named_in_skipped_and_notices() {
 /// target's bytes are NEVER read.
 #[test]
 fn escaping_symlink_is_recorded_not_followed() {
+    std::fs::create_dir_all(std::env::temp_dir()).unwrap();
     let outside =
         std::env::temp_dir().join(format!("ckpt-capture-outside-{}.bin", std::process::id()));
     std::fs::write(&outside, b"OUTSIDE-SENTINEL-BYTES").unwrap();

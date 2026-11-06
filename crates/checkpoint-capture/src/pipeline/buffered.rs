@@ -245,6 +245,7 @@ mod tests {
             use std::sync::atomic::{AtomicU64, Ordering};
             const BYTES: u64 = 4096;
             const BUDGET: u64 = BYTES * 2;
+            std::fs::create_dir_all(std::env::temp_dir()).unwrap();
             let path =
                 std::env::temp_dir().join(format!("ckpt-grown-buffers-{}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
@@ -469,6 +470,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
         const BUDGET: u64 = 128 * MIB;
         const CAP: u64 = crate::stable_read::MAX_CAPTURE_FILE_BYTES;
+        std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let path = std::env::temp_dir().join(format!("ckpt-mixed-buffers-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         struct Cleanup(std::path::PathBuf);
