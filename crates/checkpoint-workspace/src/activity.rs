@@ -228,6 +228,7 @@ use checkpoint_holder_scan::{map_path, under};
 
 #[cfg(target_os = "linux")]
 fn scan_processes(tree: &Path, activity: &mut Activity) {
+    use checkpoint_holder_scan::Judgement;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let Some(me) = current_uid() else {
@@ -239,6 +240,7 @@ fn scan_processes(tree: &Path, activity: &mut Activity) {
     activity.process_scan = true;
     let tree_bytes = tree.as_os_str().as_bytes();
     let own_pid = std::process::id();
+    let mut candidates = Vec::new();
     for entry in procs.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -260,15 +262,20 @@ fn scan_processes(tree: &Path, activity: &mut Activity) {
             activity.other_account_processes += 1;
             continue;
         }
-        match holds(&dir, tree_bytes) {
-            Probe::Gone => {}
-            Probe::Unreadable => activity.unreadable_processes.push((pid, command_of(&dir))),
-            Probe::Clear => {}
-            Probe::Holds(how, path) => activity.holders.push(Holder {
+        candidates.push((pid, dir));
+    }
+    let proc_dirs: Vec<PathBuf> = candidates.iter().map(|(_, dir)| dir.clone()).collect();
+    let answers = checkpoint_holder_scan::judge_processes(&proc_dirs, tree_bytes);
+    for ((pid, dir), answer) in candidates.into_iter().zip(answers) {
+        match answer {
+            Judgement::Gone => {}
+            Judgement::Unreadable => activity.unreadable_processes.push((pid, command_of(&dir))),
+            Judgement::Clear => {}
+            Judgement::Holds { how, path } => activity.holders.push(Holder {
                 pid,
                 command: command_of(&dir),
                 how,
-                path,
+                path: String::from_utf8_lossy(&path).into_owned(),
             }),
         }
     }
@@ -490,31 +497,6 @@ fn apply_scan_output(tree: &Path, stdout: &[u8], activity: &mut Activity) {
 #[cfg(not(target_os = "linux"))]
 pub fn rescan_with_sudo(_tree: &Path, _activity: &mut Activity) -> Result<(), String> {
     Err("process inspection is only available on Linux".to_string())
-}
-
-#[cfg(target_os = "linux")]
-enum Probe {
-    /// The process exited while it was being looked at.
-    Gone,
-    Unreadable,
-    Clear,
-    Holds(&'static str, String),
-}
-
-/// Does the process at `/proc/<pid>` hold the tree? The first hold found
-/// answers. Every live thread is asked, by the same rule the privileged
-/// helper uses ([`checkpoint_holder_scan::judge_process`]).
-#[cfg(target_os = "linux")]
-fn holds(dir: &Path, tree: &[u8]) -> Probe {
-    use checkpoint_holder_scan::Judgement;
-    match checkpoint_holder_scan::judge_process(dir, tree) {
-        Judgement::Gone => Probe::Gone,
-        Judgement::Unreadable => Probe::Unreadable,
-        Judgement::Clear => Probe::Clear,
-        Judgement::Holds { how, path } => {
-            Probe::Holds(how, String::from_utf8_lossy(&path).into_owned())
-        }
-    }
 }
 
 #[cfg(test)]

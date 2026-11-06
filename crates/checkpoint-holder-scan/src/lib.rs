@@ -55,6 +55,11 @@
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+mod batch;
+#[cfg(target_os = "linux")]
+pub use batch::judge_processes;
+
 /// The most pids one run accepts; a scan names the user's uninspectable
 /// processes, a handful in practice.
 pub const MAX_PIDS: usize = 4096;

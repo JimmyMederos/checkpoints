@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
-use checkpoint_holder_scan::{judge_process, Judgement};
+use checkpoint_holder_scan::{judge_process, judge_processes, Judgement};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -129,7 +129,11 @@ fn a_thread_with_its_own_descriptor_table_is_read_too() {
         std::fs::read_link(format!("/proc/{pid}/fd/3")).unwrap(),
         Path::new("/dev/null")
     );
-    let judged = judge_process(&PathBuf::from(format!("/proc/{pid}")), tree_bytes);
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let judged = judge_process(&proc_dir, tree_bytes);
+    assert!(judge_processes(&vec![proc_dir; 8], tree_bytes)
+        .iter()
+        .all(|answer| answer == &judged));
     let _ = child.kill();
     let _ = child.wait();
     match judged {
