@@ -145,6 +145,8 @@ class Controller:
         self.birth_is_thread = {}
         self.unfinished = {}
         self.deferred = collections.defaultdict(list)
+        self.replaying_pre_cut = False
+        self.orphan_tails = {}
         self.ordinals = collections.Counter()
         self.mutations = collections.Counter()
         self.pending_stop = {}
@@ -152,6 +154,75 @@ class Controller:
         self.prefixes = collections.defaultdict(list)
         self.killed = None
         self.last_event = None
+
+    @staticmethod
+    def dead(fd):
+        with selectors.DefaultSelector() as watcher:
+            watcher.register(fd, selectors.EVENT_READ)
+            return bool(watcher.select(timeout=0))
+
+    def resume_orphan_tail(self, pid, body):
+        """Drain an owned, single-threaded orphan only after the proven cut.
+
+        A creator can exit during vfork, leaving no numeric clone return.
+        This grants SIGCONT authority, never a guessed lineage or a hit.
+        """
+        if (not self.killed or self.target["mode"] != "caller"
+                or not body.startswith("--- stopped by SIGSTOP ---")
+                or self.replaying_pre_cut
+                or any(pre_cut for _line, pre_cut in self.deferred.get(pid, []))):
+            return False
+        selected_leader = self.leaders[self.killed["pid"]]
+        if not self.group_death_acknowledged(selected_leader):
+            return False
+        info = proc_info(pid)
+        if (info["tgid"] != pid or pid == selected_leader
+                or info["session"] != self.process.pid or info["tracer"] != self.process.pid):
+            raise Failure(f"refusing unowned orphan stop {pid}")
+        fd = self.owned_pidfd(pid)
+        try:
+            after = proc_info(pid)
+            if (after["start"] != info["start"] or after["tgid"] != pid
+                    or after["session"] != self.process.pid or after["tracer"] != self.process.pid):
+                raise Failure(f"orphan identity changed before resume: {pid}")
+            # Do not weaken the existing all-siblings stop barrier. Git's
+            # orphaned exec is single-threaded; other shapes still refuse.
+            if {int(p.name) for p in Path(f"/proc/{pid}/task").iterdir()} != {pid}:
+                raise Failure(f"unresolved orphan stop has unacknowledged siblings: {pid}")
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+        except BaseException:
+            os.close(fd)
+            raise
+        old = self.orphan_tails.get(pid)
+        if old is not None:
+            os.close(old["fd"])
+        self.orphan_tails[pid] = {"fd": fd, "start": info["start"]}
+        return True
+
+    def replay_deferred(self, pid):
+        for line, pre_cut in self.deferred.pop(pid, []):
+            earlier = self.replaying_pre_cut
+            self.replaying_pre_cut = earlier or pre_cut
+            try:
+                self.consume(line)
+            finally:
+                self.replaying_pre_cut = earlier
+
+    def check_pending(self):
+        unresolved = [pid for pid, events in self.deferred.items()
+                      if any(pre_cut for _line, pre_cut in events)
+                      or pid not in self.orphan_tails
+                      or not self.dead(self.orphan_tails[pid]["fd"])]
+        if unresolved:
+            raise Failure("trace ended with unresolved process births: " + str(sorted(unresolved)))
+        for leader in list(self.group_stops):
+            if not self.group_death_acknowledged(leader):
+                raise Failure(f"trace ended with an unacknowledged stop: {leader}")
+            self.retire_dead_stop(leader)
+        for pid in self.pending_stop:
+            leader = self.leaders[pid]
+            if not self.group_death_acknowledged(leader):
+                raise Failure(f"trace ended with a pending syscall stop: {pid}")
 
     def owned_pidfd(self, leader):
         before = proc_info(leader)
@@ -279,13 +350,14 @@ class Controller:
         try:
             self.identify(pid)
         except PendingBirth:
-            self.deferred[pid].append(line)
+            if self.resume_orphan_tail(pid, body):
+                return
+            self.deferred[pid].append((line, self.killed is None or self.replaying_pre_cut))
             return
         # A formerly ambiguous birth may become identifiable before its
         # parent's clone-return line is decoded. Replay that tracee's older
         # entries before decoding its current resumed syscall.
-        for deferred in self.deferred.pop(pid, []):
-            self.consume(deferred)
+        self.replay_deferred(pid)
         if body.startswith("--- stopped by SIGSTOP ---"):
             self.stopped(pid)
             return
@@ -333,8 +405,7 @@ class Controller:
             self.pending_birth.pop(pid, None)
             self.birth_is_thread.pop(pid, None)
             if child:
-                for deferred in self.deferred.pop(int(child[1]), []):
-                    self.consume(deferred)
+                self.replay_deferred(int(child[1]))
         if name not in CANDIDATES:
             return
         self.ordinals[pid, name] += 1
@@ -440,13 +511,13 @@ class Controller:
         self.prefixes[key].append({k: position[k] for k in
                                    ("syscall", "ordinal", "mutation", "fingerprint")})
         self.positions.append(position)
-        if self.target and self.killed is None and self.history:
+        if self.target and (self.killed is None or self.replaying_pre_cut) and self.history:
             expected = self.history.get((key, position["mutation"]))
             if expected is None or any(position[k] != expected[k] for k in
                                        ("syscall", "ordinal", "mutation", "fingerprint")):
                 raise Failure("non-deterministic syscall prefix: expected "
                               + json.dumps(expected) + ", observed " + json.dumps(position))
-        if self.target and self.killed is None and key == self.target["process"]:
+        if self.target and (self.killed is None or self.replaying_pre_cut) and key == self.target["process"]:
             index = position["mutation"] - 1
             expected_prefix = self.target["prefix"]
             if index < len(expected_prefix) and self.prefixes[key][index] != expected_prefix[index]:
@@ -458,6 +529,8 @@ class Controller:
     def close(self):
         for fd in self.descriptors.values():
             os.close(fd)
+        for tail in self.orphan_tails.values():
+            os.close(tail["fd"])
 
     def wait_deaths(self, timeout=10):
         """Wait for actual process death, including separate-PGID Git.
@@ -473,6 +546,8 @@ class Controller:
         try:
             for fd in self.descriptors.values():
                 selector.register(fd, selectors.EVENT_READ)
+            for tail in self.orphan_tails.values():
+                selector.register(tail["fd"], selectors.EVENT_READ)
             while True:
                 while selector.get_map():
                     if time.monotonic() >= deadline:
@@ -566,9 +641,7 @@ def run(args):
             code = process.wait(timeout=2)
             phase = "wait owned process death"
             controller.wait_deaths()
-            if controller.deferred and not controller.killed:
-                raise Failure("trace ended with unresolved process births: "
-                              + str(sorted(controller.deferred)))
+            controller.check_pending()
             if not controller.positions:
                 detail = (directory / "stderr").read_text(errors="replace")
                 if any(word in detail for word in ("Operation not permitted", "Permission denied", "ptrace")):
@@ -577,6 +650,8 @@ def run(args):
             if target and controller.killed is None:
                 raise Failure("target counted position was never reached: " + json.dumps(target))
             return {"positions": controller.positions, "killed": controller.killed,
+                    "orphan_tails_resumed": [{"pid": pid, "start": tail["start"]}
+                                             for pid, tail in controller.orphan_tails.items()],
                     "affinity": [cpu],
                     "code": code, "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "stdout": (directory / "stdout").read_text(errors="replace"),

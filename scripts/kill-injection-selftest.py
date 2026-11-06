@@ -197,6 +197,12 @@ def main(directory):
     evidence = [when_semantics(directory)]
     late_stop_regression()
     evidence.append("late stop/exit acknowledgements require original pidfd death proof; missed/failed kills remain failures")
+    orphan_spec = importlib.util.spec_from_file_location(
+        "orphan_selftest", HERE / "kill-injection-orphan-selftest.py")
+    orphan = importlib.util.module_from_spec(orphan_spec)
+    orphan_spec.loader.exec_module(orphan)
+    orphan.run(HERE / "kill-injection-driver.py", directory / "orphan-tail")
+    evidence.append("three forced parent-exits-during-vfork orphan stops resumed only after proven caller death; ownership and pre-cut negative controls passed")
     counted, _world = invoke(directory, "count")
     positions = counted["positions"]
     assert all(p["cpu"] == counted["affinity"][0] for p in positions)
