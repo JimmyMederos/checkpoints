@@ -539,6 +539,7 @@ mod tests {
         let p = planned(&reg, Some("feature"));
         let admin = PathBuf::from("/c/worktrees/w");
         let mut ev = evidence(crate::registry::PHASE_PLACED, true, Answer::Yes(()));
+        ev.private = false;
         ev.staging = false;
         ev.staged_tree = false;
         ev.target = Target::Ours;
@@ -565,7 +566,7 @@ mod tests {
         assert_eq!(out.stop, None);
         assert_eq!(out.unpublish, None, "A is never taken back");
         assert_eq!(out.release, vec![admin]);
-        assert!(!out.remove_staging && !out.place_staged);
+        assert!(!out.remove_private && !out.remove_staging && !out.place_staged);
         assert!(
             out.describe.iter().any(|d| d.contains("could not read")),
             "{:?}",

@@ -914,8 +914,10 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   behind an `onbranch:` include the new branch would turn on counts too:
   `ws/new-conditional-config`, since it can apply differently to the
   registration ckpt prepares and to the one it publishes); and sparse
-  checkout or a partial clone (`ws/new-unsupported-repository`) are
-  refused before anything is written. Booleans are read as git reads them
+  checkout, a partial clone, a promisor remote or a partial clone filter,
+  in effect now or set anywhere in that closure
+  (`ws/new-unsupported-repository`), are refused before anything is
+  written. Booleans are read as git reads them
   (`yes`, `1`, `on`). A git that does not answer refuses
   `ws/new-git-unanswered`.
 - **How (the fast path).** The commit's tree is a checkpoint in the store:
@@ -988,8 +990,12 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `ws/new-interrupted`. One `--continue` or `--abandon` runs at a time (a
   second, or one while the first run still works, refuses `ws/new-busy`).
   Both decide from the record and what is there, in one place, and never
-  take a git that does not answer for an answer (`ws/new-git-unanswered`,
-  everything kept). Until the sentinel is written the tree was never
+  take a git that does not answer for an answer. `--continue` stops on any
+  question git did not answer, before it changes anything
+  (`ws/new-git-unanswered`, everything kept); `--abandon` needs fewer
+  answers, since one missing only makes it keep more (a registration it
+  cannot read stays registered), and it stops when it cannot tell which
+  locks are the run's. Until the sentinel is written the tree was never
   public: P and S are the run's own, `--continue` builds again what is missing and
   goes on, `--abandon` removes them, and a registration the run published
   is taken back only while it is still byte for byte what the run
@@ -1300,7 +1306,7 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   `ws/restore-git-unanswered` and names `--files-only`: with it, git is
   not asked and the files come back alone (`files_only`). A repository
   `ws new` does not register (reftable, a `gitdir:` conditional include,
-  sparse checkout, a partial clone) refuses `ws/restore-ref-storage`,
+  sparse checkout, a partial clone, a promisor remote) refuses `ws/restore-ref-storage`,
   `ws/restore-conditional-config` or `ws/restore-unsupported-repository`;
   `--files-only` restores its files. `--files-only` on a restore an earlier
   run left part way through putting git back (it had built a
