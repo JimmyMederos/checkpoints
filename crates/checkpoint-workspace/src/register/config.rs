@@ -13,8 +13,9 @@
 //! `gitdir:` condition anywhere in it refuses. Equivalence of P and A is
 //! never computed; a configuration whose closure cannot be read is Unknown.
 //!
-//! **Layouts.** Sparse checkout and partial clones are refused (R2.5: a
-//! hand-made registration's checkout and index would not be git's).
+//! **Layouts.** Sparse checkout, partial clones and promisor remotes are
+//! refused (R2.5: a hand-made registration's checkout and index would not
+//! be git's), when in effect now or set anywhere in the include closure.
 
 use std::path::{Path, PathBuf};
 
@@ -53,19 +54,37 @@ fn resolve(value: &str, from: Option<&Path>) -> Result<PathBuf, String> {
     }
 }
 
-/// The first `gitdir:` condition in the include closure of the
-/// configuration in effect at `root`, followed whatever each include's
-/// condition says now. Yes: the key and the file that holds it.
-pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
-    // The base files (system, global, the repository's, the worktree's),
-    // their own keys only.
+/// An include row adds the file it names to `queue`.
+fn follow(
+    queue: &mut Vec<(PathBuf, usize)>,
+    file: Option<&Path>,
+    key: &str,
+    value: &Option<String>,
+    depth: usize,
+) -> Result<(), String> {
+    if let (true, Some(value)) = (is_include(key), value) {
+        queue.push((resolve(value, file)?, depth));
+    }
+    Ok(())
+}
+
+/// One configuration row: the file that holds it (when git names one),
+/// the key (lowercased section and name, as git prints it) and the value.
+type Row = (Option<PathBuf>, String, Option<String>);
+
+/// Every row of every file in the include closure of the configuration in
+/// effect at `root`: the base files (system, global, the repository's, the
+/// worktree's), then every include, followed whatever its condition says
+/// now (finding 4). Unknown when any file of it cannot be read.
+fn closure(root: &Path) -> Answer<Vec<Row>> {
     let base = match gitio::config_list(root, &["--show-origin", "--no-includes"]) {
         Answer::Yes(rows) => rows,
         Answer::No => Vec::new(),
         Answer::Unknown(why) => return Answer::Unknown(why),
     };
+    let mut all: Vec<Row> = Vec::new();
     let mut queue: Vec<(PathBuf, usize)> = Vec::new();
-    for (origin, key, value) in &base {
+    for (origin, key, value) in base {
         // Git names the repository's own files relative to where it ran.
         let file = origin.strip_prefix("file:").map(|f| {
             let f = PathBuf::from(f);
@@ -75,20 +94,10 @@ pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
                 f
             }
         });
-        if is_gitdir_condition(key) {
-            return Answer::Yes(format!(
-                "{key}, in {}",
-                file.as_deref()
-                    .map_or(origin.clone(), |f| f.display().to_string())
-            ));
+        if let Err(why) = follow(&mut queue, file.as_deref(), &key, &value, 1) {
+            return Answer::Unknown(why);
         }
-        if is_include(key) {
-            let Some(value) = value else { continue };
-            match resolve(value, file.as_deref()) {
-                Ok(path) => queue.push((path, 1)),
-                Err(why) => return Answer::Unknown(why),
-            }
-        }
+        all.push((file, key, value));
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     while let Some((file, depth)) = queue.pop() {
@@ -98,7 +107,9 @@ pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
                 file.display()
             ));
         }
-        // Git follows a symlinked include and skips a missing one.
+        // Git follows a symlinked include and skips a missing one. The
+        // real path only tells files apart; a relative include inside the
+        // file resolves from the path as named, as git resolves it.
         let real = match std::fs::canonicalize(&file) {
             Ok(real) => real,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -119,25 +130,72 @@ pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
             Answer::No => Vec::new(),
             Answer::Unknown(why) => return Answer::Unknown(why),
         };
-        for (_, key, value) in &rows {
-            if is_gitdir_condition(key) {
-                return Answer::Yes(format!("{key}, in {}", real.display()));
+        for (_, key, value) in rows {
+            if let Err(why) = follow(&mut queue, Some(&file), &key, &value, depth + 1) {
+                return Answer::Unknown(why);
             }
-            if is_include(key) {
-                let Some(value) = value else { continue };
-                match resolve(value, Some(&real)) {
-                    Ok(next) => queue.push((next, depth + 1)),
-                    Err(why) => return Answer::Unknown(why),
-                }
-            }
+            all.push((Some(file.clone()), key, value));
         }
     }
-    Answer::No
+    Answer::Yes(all)
 }
 
-/// A layout the registration ckpt makes cannot serve: sparse checkout in
-/// the invoking worktree (`core.sparseCheckout`), or a partial clone
-/// (`extensions.partialClone`). Yes: what it is, in words.
+fn place(file: &Option<PathBuf>) -> String {
+    file.as_deref()
+        .map_or("the command line or environment".to_string(), |f| {
+            f.display().to_string()
+        })
+}
+
+/// The first `gitdir:` condition in the include closure, matched now or
+/// not. Yes: the key and the file that holds it.
+pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
+    match closure(root) {
+        Answer::Yes(rows) => rows
+            .iter()
+            .find(|(_, key, _)| is_gitdir_condition(key))
+            .map_or(Answer::No, |(file, key, _)| {
+                Answer::Yes(format!("{key}, in {}", place(file)))
+            }),
+        Answer::No => Answer::No,
+        Answer::Unknown(why) => Answer::Unknown(why),
+    }
+}
+
+/// Git's false spellings; anything else set (a value-less key included)
+/// may be true somewhere, and counts.
+fn may_be_true(value: &Option<String>) -> bool {
+    !matches!(
+        value.as_deref().map(str::to_ascii_lowercase).as_deref(),
+        Some("false" | "no" | "off" | "0" | "")
+    )
+}
+
+/// A key that makes a layout the registration cannot serve, wherever in
+/// the closure it is set (an include that is inactive now can be active
+/// for the planned branch: `onbranch:`).
+fn layout_key(key: &str, value: &Option<String>) -> Option<&'static str> {
+    if key == "core.sparsecheckout" && may_be_true(value) {
+        return Some("sparse checkout (core.sparseCheckout)");
+    }
+    if key == "extensions.partialclone" {
+        return Some("a partial clone (extensions.partialClone)");
+    }
+    if key.starts_with("remote.") {
+        if key.ends_with(".promisor") && may_be_true(value) {
+            return Some("a promisor remote (remote.<name>.promisor)");
+        }
+        if key.ends_with(".partialclonefilter") {
+            return Some("a partial clone filter (remote.<name>.partialCloneFilter)");
+        }
+    }
+    None
+}
+
+/// A layout the registration ckpt makes cannot serve: sparse checkout, a
+/// partial clone or a promisor remote, in effect now (`root`'s typed
+/// answers) or set anywhere in the include closure, whatever the include's
+/// condition. Yes: what it is, in words.
 pub(crate) fn unsupported_layout(root: &Path, common: &Path) -> Answer<String> {
     match gitio::config_bool(root, "core.sparsecheckout") {
         Answer::Yes(()) => {
@@ -147,9 +205,21 @@ pub(crate) fn unsupported_layout(root: &Path, common: &Path) -> Answer<String> {
         Answer::Unknown(why) => return Answer::Unknown(why),
     }
     match gitio::config_get(common, "extensions.partialclone") {
-        Answer::Yes(remote) => Answer::Yes(format!(
-            "it is a partial clone (extensions.partialClone = {remote})"
-        )),
+        Answer::Yes(remote) => {
+            return Answer::Yes(format!(
+                "it is a partial clone (extensions.partialClone = {remote})"
+            ))
+        }
+        Answer::No => {}
+        Answer::Unknown(why) => return Answer::Unknown(why),
+    }
+    match closure(root) {
+        Answer::Yes(rows) => rows
+            .iter()
+            .find_map(|(file, key, value)| {
+                layout_key(key, value).map(|what| format!("{what} is set in {}", place(file)))
+            })
+            .map_or(Answer::No, Answer::Yes),
         Answer::No => Answer::No,
         Answer::Unknown(why) => Answer::Unknown(why),
     }
@@ -245,6 +315,86 @@ mod tests {
         git(&base, &["config", "core.sparseCheckout", "false"]);
         git(&base, &["config", "extensions.partialClone", "origin"]);
         assert!(matches!(unsupported_layout(&base, &common), Answer::Yes(_)));
+        let _ = std::fs::remove_dir_all(base);
+    }
+    /// A relative include inside a symlinked include file resolves from the
+    /// symlink's directory, as git resolves it (re-review follow-up): the
+    /// `gitdir:` condition there counts; the decoy beside the target, which
+    /// git never reads, does not.
+    #[test]
+    fn a_symlinked_include_resolves_its_nested_include_where_git_does() {
+        let base = repo("symlink");
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("real.inc"),
+            "[include]\n\tpath = nested.inc\n",
+        )
+        .unwrap();
+        std::fs::write(elsewhere.join("nested.inc"), "[core]\n\tautocrlf = true\n").unwrap();
+        std::fs::write(
+            base.join(".git/nested.inc"),
+            "[includeIf \"gitdir:/nowhere/\"]\n\tpath = /nowhere.inc\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../elsewhere/real.inc", base.join(".git/link.inc")).unwrap();
+        git(&base, &["config", "include.path", "link.inc"]);
+        assert!(matches!(gitdir_include(&base), Answer::Yes(k) if k.contains("gitdir:")));
+        // Swapped: the condition only beside the target, where git never looks.
+        std::fs::write(base.join(".git/nested.inc"), "[core]\n\tautocrlf = true\n").unwrap();
+        std::fs::write(
+            elsewhere.join("nested.inc"),
+            "[includeIf \"gitdir:/nowhere/\"]\n\tpath = /nowhere.inc\n",
+        )
+        .unwrap();
+        assert_eq!(gitdir_include(&base), Answer::No);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Sparse checkout or a promisor remote set behind an include that is
+    /// inactive now (`onbranch:` the planned branch) counts: it can be in
+    /// effect for the registration (re-review follow-ups).
+    #[test]
+    fn a_layout_behind_an_inactive_include_counts() {
+        for (body, what) in [
+            ("[core]\n\tsparseCheckout = yes\n", "sparse"),
+            ("[core]\n\tsparseCheckout\n", "sparse"),
+            ("[remote \"origin\"]\n\tpromisor = true\n", "promisor"),
+            (
+                "[remote \"origin\"]\n\tpartialCloneFilter = blob:none\n",
+                "filter",
+            ),
+        ] {
+            let base = repo("layout-inc");
+            let common = base.join(".git");
+            std::fs::write(common.join("branch.inc"), body).unwrap();
+            git(
+                &base,
+                &["config", "includeIf.onbranch:agent.path", "branch.inc"],
+            );
+            assert!(
+                matches!(unsupported_layout(&base, &common), Answer::Yes(w) if w.contains(what)),
+                "{body:?}: {:?}",
+                unsupported_layout(&base, &common)
+            );
+            std::fs::write(
+                common.join("branch.inc"),
+                "[core]\n\tsparseCheckout = off\n",
+            )
+            .unwrap();
+            assert_eq!(unsupported_layout(&base, &common), Answer::No, "{body:?}");
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    #[test]
+    fn a_promisor_remote_in_effect_is_named() {
+        let base = repo("promisor");
+        let common = base.join(".git");
+        git(&base, &["config", "remote.origin.promisor", "true"]);
+        assert!(
+            matches!(unsupported_layout(&base, &common), Answer::Yes(w) if w.contains("promisor"))
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 }

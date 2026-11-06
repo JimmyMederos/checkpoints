@@ -834,7 +834,8 @@ pub(crate) fn refuse_unregistrable(
                     "ws/new-unsupported-repository"
                 },
                 format!(
-                    "{what}: a registration ckpt makes by hand would not check out or index                      what git does there, so ckpt does not make one. Nothing was written{}",
+                    "{what}: a registration ckpt makes by hand would not check out or index \
+                     what git does there, so ckpt does not make one. Nothing was written{}",
                     if restore {
                         "; `--files-only` restores the files without git"
                     } else {

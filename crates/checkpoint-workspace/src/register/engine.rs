@@ -338,8 +338,13 @@ pub(crate) fn keep_public_mark(staging: &Path) -> Result<(), CheckpointError> {
     if container.metadata("tree")?.is_none() || container.metadata(SENTINEL)?.is_some() {
         return Ok(());
     }
-    container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
-    Ok(())
+    // No-replace: an entry that appeared at the name since the look is kept
+    // (whatever it is, it marks the container: the scans test the name).
+    match container.durable_write_noreplace(SENTINEL, b"placing\n", None, PublishOptions::DURABLE) {
+        Ok(_) => Ok(()),
+        Err(e) if e.code == "EEXIST" => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// After placement: the sentinel goes, then S (empty but for it).

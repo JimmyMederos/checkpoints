@@ -138,13 +138,10 @@ fn linked(answer: Option<&Answer<bool>>, what: String) -> Result<(), Next> {
     }
 }
 
-/// Restart (nothing may have been public): never over an Unknown fact, and
-/// a published registration is taken back only while it is pristine
-/// (R2.1); one changed since is not this run's to rebuild over.
+/// Restart (nothing may have been public; `next` has already stopped on
+/// any Unknown): a published registration is taken back only while it is
+/// pristine (R2.1); one changed since is not this run's to rebuild over.
 fn restart(ev: &Evidence, found: &[PathBuf]) -> Next {
-    if let Some(why) = any_unknown(ev) {
-        return Next::Stop(Stop::Unanswered(why));
-    }
     if let Some(admin) = found.first() {
         if ev.pristine != Some(Answer::Yes(true)) {
             return Next::NotOurs(format!(
@@ -160,12 +157,15 @@ fn restart(ev: &Evidence, found: &[PathBuf]) -> Next {
 /// `--continue`. Every transition to ready goes through `Finish`, and only
 /// this returns it: after a placement (or an adoption) the caller asks
 /// again, and must get `Finish` (finding 1 of the implementation review).
+///
+/// Every answer of `--continue` changes something (a branch made, a
+/// registration published, adopted or taken back, a tree placed or made
+/// ready), so git must have answered every question first, the planned
+/// commit's readability included (design section 4: Unknown stops, with
+/// everything kept; finding 1 of the implementation re-review).
 pub(crate) fn next(ev: &Evidence, p: &Planned<'_>) -> Next {
-    if let Some(why) = &ev.io {
-        return Next::Stop(Stop::Unanswered(why.clone()));
-    }
-    if let Some(stop) = unanswered(&ev.admins) {
-        return Next::Stop(stop);
+    if let Some(why) = any_unknown(ev) {
+        return Next::Stop(Stop::Unanswered(why));
     }
     let found = match &ev.admins {
         Answer::Yes(found) => found.clone(),
@@ -427,5 +427,105 @@ mod admin {
             }
         }
         crate::register::admin::pristine(admin, &p.register.manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::register::admin::HeadSpec;
+    use crate::registry::RegisterInfo;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn register() -> RegisterInfo {
+        RegisterInfo {
+            private: "/c/ckpt-staging/.ckpt-wsnew-w-op".to_string(),
+            wid: "w".to_string(),
+            manifest: Vec::new(),
+        }
+    }
+
+    fn planned<'a>(register: &'a RegisterInfo, branch: Option<&'a str>) -> Planned<'a> {
+        Planned {
+            common: Path::new("/c"),
+            target: Path::new("/t/w"),
+            staging: Path::new("/t/.ckpt-staging-w"),
+            lock: "ckpt nonce",
+            commit: COMMIT,
+            head: match branch {
+                Some(b) => HeadSpec::Branch(b.to_string()),
+                None => HeadSpec::Detached(COMMIT.to_string()),
+            },
+            branch,
+            new_branch: branch.is_some(),
+            register,
+        }
+    }
+
+    /// P and S whole, nothing published, nothing placed.
+    fn evidence(phase: &str, branch: bool, commit: Answer<()>) -> Evidence {
+        Evidence {
+            phase: phase.to_string(),
+            private: true,
+            staging: true,
+            sentinel: false,
+            staged_tree: true,
+            target: Target::Absent,
+            branch: branch.then_some(Answer::No),
+            branch_lock: branch.then_some(Answer::No),
+            admins: Answer::Yes(Vec::new()),
+            head: None,
+            pristine: None,
+            link: None,
+            in_use: branch.then_some(Answer::Yes(None)),
+            staged_link: None,
+            names_target: None,
+            commit,
+            io: None,
+        }
+    }
+
+    fn unknown() -> Answer<()> {
+        Answer::Unknown("git could not read the object store".to_string())
+    }
+
+    fn stops(next: &Next) -> bool {
+        matches!(next, Next::Stop(Stop::Unanswered(why)) if why.contains("object store"))
+    }
+
+    /// Finding 1 of the implementation re-review: a continuation that makes
+    /// the branch or publishes the registration stops first when git did
+    /// not say whether the planned commit is readable.
+    #[test]
+    fn branching_and_registering_stop_on_an_unanswered_commit_query() {
+        let reg = register();
+        let named = planned(&reg, Some("feature"));
+        let detached = planned(&reg, None);
+        let cases = [
+            (PHASE_BRANCHING, &named, true, Next::Branch),
+            (PHASE_BRANCHING, &detached, false, Next::Publish),
+            (PHASE_REGISTERING, &detached, false, Next::Publish),
+        ];
+        for (phase, p, branch, healthy) in cases {
+            let ev = evidence(phase, branch, unknown());
+            let got = next(&ev, p);
+            assert!(stops(&got), "{phase} (branch {branch}): {got:?}");
+            let ev = evidence(phase, branch, Answer::Yes(()));
+            assert_eq!(next(&ev, p), healthy, "{phase} (branch {branch})");
+        }
+    }
+
+    /// The same for the registering phase with the branch made: the branch
+    /// is at the planned commit, but the commit's readability is unanswered.
+    #[test]
+    fn registering_with_its_branch_stops_on_an_unanswered_commit_query() {
+        let reg = register();
+        let p = planned(&reg, Some("feature"));
+        let mut ev = evidence(PHASE_REGISTERING, true, unknown());
+        ev.branch = Some(Answer::Yes(COMMIT.to_string()));
+        assert!(stops(&next(&ev, &p)), "{:?}", next(&ev, &p));
+        ev.commit = Answer::Yes(());
+        assert_eq!(next(&ev, &p), Next::Publish);
     }
 }
