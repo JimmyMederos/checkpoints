@@ -14,6 +14,28 @@ fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
     }
     let (w, c1, c2) = world("main");
     let ws = agent_day(&w, "agent-1", &c1);
+    // Generated local build routing is owner configuration, not output.
+    // Even when ignored by Git it must be rescued, then cleared.
+    let exclude = w.git(&ws, &["rev-parse", "--git-path", "info/exclude"]);
+    let exclude = std::path::PathBuf::from(exclude.trim());
+    let exclude = if exclude.is_absolute() {
+        exclude
+    } else {
+        ws.join(exclude)
+    };
+    use std::io::Write as _;
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(exclude)
+            .unwrap(),
+        "/.cargo/config.toml"
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join(".cargo")).unwrap();
+    let generated = "[build]\ntarget-dir = \"../slot-build-output\"\n";
+    fs::write(ws.join(".cargo/config.toml"), generated).unwrap();
     let built = identity(&ws.join("target/debug/app"));
     let module = identity(&ws.join("node_modules/left-pad/index.js"));
     let unchanged = identity(&ws.join("keep/k05.txt"));
@@ -49,7 +71,13 @@ fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
     assert_ne!(now.0, changed.0);
     assert!((now.1, now.2) > (changed.1, changed.2));
     // The previous agent's files are gone from the tree.
-    for gone in [".env", "settings.local", ".claude", "notes"] {
+    for gone in [
+        ".env",
+        "settings.local",
+        ".claude",
+        "notes",
+        ".cargo/config.toml",
+    ] {
         assert!(!ws.join(gone).exists(), "{gone} is still there");
     }
     // The branch and the records.
@@ -101,6 +129,10 @@ fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
         "the project, edited and not committed\n"
     );
     assert!(fs::read_to_string(back.join("settings.local")).is_ok());
+    assert_eq!(
+        fs::read_to_string(back.join(".cargo/config.toml")).unwrap(),
+        generated
+    );
     assert!(
         !back.join("target").exists(),
         "build output is never rescued"
@@ -240,5 +272,64 @@ fn nothing_to_recycle_makes_a_fresh_workspace() {
     assert_eq!(
         text(&doc, &["workspace", "path"]),
         w.slot("slot-02").to_str().unwrap()
+    );
+}
+
+/// An ignored old configuration cannot shadow the target commit's tracked
+/// configuration, and the old owner's custom settings remain in the rescue.
+#[test]
+fn tracked_target_cargo_configuration_replaces_rescued_local_configuration() {
+    if !sudo_ok("tracked_target_cargo_configuration_replaces_rescued_local_configuration") {
+        return;
+    }
+    let (w, c1, _) = world("cargo-config");
+    use std::io::Write as _;
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(w.proj().join(".git/info/exclude"))
+            .unwrap(),
+        "/.cargo/config.toml"
+    )
+    .unwrap();
+    let target = "[build]\njobs = 2\n";
+    write(&w.proj(), ".cargo/config.toml", target);
+    w.git(&w.proj(), &["add", "-f", ".cargo/config.toml"]);
+    w.git(
+        &w.proj(),
+        &["commit", "-q", "-m", "tracked cargo configuration"],
+    );
+    let commit = head(&w, "HEAD");
+    let ws = agent_day(&w, "before", &c1);
+    let local = "[build]\ntarget-dir = \"../old-output\"\n[alias]\nquick = \"check\"\n";
+    write(&ws, ".cargo/config.toml", local);
+    ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "after",
+            "--recycle-from",
+            "before",
+            "--sudo-scan",
+            "--rev",
+            &commit,
+        ],
+    );
+    assert_exact(&w, &ws, &commit);
+    assert_eq!(
+        fs::read_to_string(ws.join(".cargo/config.toml")).unwrap(),
+        target
+    );
+    let old = record_by_name(&w, "before");
+    let id = text(&old, &["workspace_id"]);
+    let back = w.base.join("configuration-rescue");
+    ok(
+        &w,
+        &["ws", "restore", id, "--to", back.to_str().unwrap(), "--yes"],
+    );
+    assert_eq!(
+        fs::read_to_string(back.join(".cargo/config.toml")).unwrap(),
+        local
     );
 }

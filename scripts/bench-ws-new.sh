@@ -21,165 +21,174 @@
 #                    and only the changed ones are imported; git status
 #
 # ckpt variants run twice: synced (the default) and --no-sync. git does not
-# fsync a checkout by default (core.fsync), so the --no-sync rows are the
-# like-for-like comparison and the synced rows are what a crash-safe tree
-# costs. Everything runs under `nice`, with the page cache warm and `sync`
+# fsync a checkout by default (core.fsync). --no-sync omits ckpt's tree
+# barrier but still durably journals metadata, so it is not durability-equivalent
+# to git. Synced rows include ckpt's tree durability cost. Everything runs under `nice`, with the page cache warm and `sync`
 # before each timed command. HOME points into the scratch directory for both
 # tools, so neither reads your global git configuration.
 #
-# With BENCH_STRACE=1 it also prints `strace -f -c` syscall counts of one
+# With BENCH_STRACE=1 it also retains `strace -f -c` syscall counts of one
 # warm --no-sync `ckpt ws new` and of one `git worktree add`.
 #
+# Requires Linux, Bash 4.4+, Git, Python 3 and GNU coreutils (plus strace
+# only when BENCH_STRACE=1).
 # Environment: BENCH_DIR (where the scratch goes; default $TMPDIR or /tmp:
 # use the filesystem you care about), CKPT_PROFILE (default release).
+# BENCH_BIN selects an existing binary and skips building. All samples, command
+# logs, metadata and fixtures are retained at the printed scratch path, including
+# failures. BENCH_OLD_REV selects the incremental baseline. Odd measured rounds
+# reverse variant order. Each ckpt case gets an independently reset store and an
+# explicit untimed seed (none for cold), so order cannot change import warmth.
 set -euo pipefail
+shopt -s inherit_errexit
 
 src_repo=${1:?usage: scripts/bench-ws-new.sh <git repo> [runs] [rev]}
 runs=${2:-7}
 rev=${3:-HEAD}
+[[ $runs =~ ^[1-9][0-9]*$ ]] || { echo "runs must be positive" >&2; exit 1; }
 repo=$(cd "$(dirname "$0")/.." && pwd)
 profile=${CKPT_PROFILE:-release}
-cargo build --quiet --profile "$profile" -p checkpoint-cli --manifest-path "$repo/Cargo.toml"
-bin="${CARGO_TARGET_DIR:-$repo/target}/$profile/ckpt"
-
+if [[ -n ${BENCH_BIN:-} ]]; then
+  bin=$(realpath "$BENCH_BIN")
+else
+  cargo build --quiet --profile "$profile" -p checkpoint-cli --manifest-path "$repo/Cargo.toml"
+  bin=$(realpath "${CARGO_TARGET_DIR:-$repo/target}/$profile/ckpt")
+fi
+[[ -x $bin ]] || { echo "not executable: $bin" >&2; exit 1; }
 scratch=$(mktemp -d "${BENCH_DIR:-${TMPDIR:-/tmp}}/ckpt-bench-wsnew.XXXXXX")
-cleanup() {
-  git -C "$scratch/src" worktree prune >/dev/null 2>&1 || true
-  rm -rf "$scratch"
-}
-trap cleanup EXIT
+echo "retained benchmark directory: $scratch"
+trap 'code=$?; if ((code)); then printf "exit %s\n" "$code" >"$scratch/FAILED"; fi' EXIT
+mkdir -p "$scratch/logs" "$scratch/home"
 export HOME="$scratch/home"
-mkdir -p "$HOME"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 export GIT_AUTHOR_NAME=bench GIT_AUTHOR_EMAIL=bench@example.com
 export GIT_COMMITTER_NAME=bench GIT_COMMITTER_EMAIL=bench@example.com
-
-git clone -q --no-local --no-checkout "$src_repo" "$scratch/src"
-git -C "$scratch/src" checkout -q --detach "$rev"
-commit=$(git -C "$scratch/src" rev-parse HEAD)
-old_rev=$(git -C "$scratch/src" rev-parse "${BENCH_OLD_REV:-$commit~20}")
-changed=$(git -C "$scratch/src" diff --name-only "$old_rev" "$commit" | wc -l | tr -d ' ')
-files=$(git -C "$scratch/src" ls-files | wc -l | tr -d ' ')
-kib=$(du -sk --exclude=.git "$scratch/src" | cut -f1)
-printf '/.checkpoints/\n/.ckptignore\n' >>"$scratch/src/.git/info/exclude"
-
-fresh_store() {
-  rm -rf "$scratch/src/.checkpoints"
-  (cd "$scratch/src" && "$bin" init --project bench >/dev/null)
+serial=0
+# Timing brackets the child and output collection; command/status log bookkeeping
+# is outside the interval. date supplies wall time, not a monotonic clock.
+# Call directly, never through command substitution, conditionals or pipelines:
+# Bash otherwise suppresses errexit inside functions. Every child gets a log.
+run() {
+  serial=$((serial + 1))
+  log="$scratch/logs/$serial"
+  printf '%q ' "$@" >"$log.command"
+  printf '\n' >>"$log.command"
+  local code=0 start end
+  start=$(date +%s%N)
+  "$@" >"$log.stdout" 2>"$log.stderr" || code=$?
+  end=$(date +%s%N)
+  elapsed=$(((end - start) / 1000000))
+  printf '%s\n' "$code" >"$log.status"
+  if ((code)); then
+    echo "bench: command failed ($code), see $log.*" >&2
+    exit "$code"
+  fi
 }
-fresh_store
-
-now_ns() { date +%s%N; }
-# Run "$@" (after a sync); print elapsed milliseconds.
 timed() {
-  local log="$scratch/last.log" start end
-  sync
-  start=$(now_ns)
-  if ! nice "$@" >"$log" 2>&1; then
-    echo "bench: failed: $*" >&2
-    tail -20 "$log" >&2
-    return 1
-  fi
-  end=$(now_ns)
-  echo $(((end - start) / 1000000))
+  run sync
+  run nice "$@"
 }
-# The first `git status` in a new tree; fails the run if it is not clean.
-status_ms() {
-  local dir=$1 start end out
-  start=$(now_ns)
-  out=$(nice git -C "$dir" status --porcelain)
-  end=$(now_ns)
-  if [[ -n $out ]]; then
-    echo "bench: $dir is not clean after the checkout:" >&2
-    echo "$out" | head >&2
-    return 1
-  fi
-  echo $(((end - start) / 1000000))
-}
+sha256sum "$bin" >"$scratch/binary.sha256"
+sha256sum "$repo/scripts/bench-ws-new.sh" >"$scratch/driver.sha256"
+{
+  printf 'binary=%s\nprofile_label=%s\nsource=%s\nruns=%s\n' "$bin" "$profile" "$src_repo" "$runs"
+  printf 'build provenance is operator supplied; profile label does not verify prebuilt profile\n'
+  printf 'protocol=warm page cache; sync before make; first status; alternating variant order\n'
+  printf 'binary_label=%s\n' "${BENCH_LABEL:-unspecified}"
+  stat -c 'binary_bytes=%s' "$bin"
+  git -C "$repo" rev-parse HEAD
+  git -C "$repo" status --porcelain
+  date -u
+  uname -a
+  git --version
+  df -PT "$scratch"
+  findmnt -T "$scratch" -o TARGET,SOURCE,FSTYPE,OPTIONS
+} >"$scratch/metadata.txt"
+run git clone -q --no-local --no-checkout "$src_repo" "$scratch/src"
+src="$scratch/src"
+run git -C "$src" checkout -q --detach "$rev"
+commit=$(git -C "$src" rev-parse HEAD)
+old_rev=$(git -C "$src" rev-parse "${BENCH_OLD_REV:-$commit~20}")
+printf 'commit=%s\nold_commit=%s\n' "$commit" "$old_rev" >>"$scratch/metadata.txt"
+printf '/.checkpoints/\n/.ckptignore\n' >>"$src/.git/info/exclude"
+cd "$src"
+printf 'round\tposition\tvariant\tmake_ms\tstatus_ms\tready_ms\tmake_log\tstatus_log\tload_before\tload_after\n' >"$scratch/samples.tsv"
 
-n=0
-run_variant() {
-  local variant=$1 make status
-  n=$((n + 1))
-  local name="b$n" out="$scratch/src.ws/b$n"
-  case $variant in
-  git)
-    mkdir -p "$scratch/src.ws"
-    make=$(timed git -C "$scratch/src" worktree add -q -b "$name" "$out" "$commit")
-    ;;
-  ckpt-cold* | ckpt-warm* | ckpt-incremental*)
-    local sync=()
-    if [[ $variant == *-no-sync ]]; then sync=(--no-sync); fi
-    if [[ $variant == ckpt-cold* ]]; then fresh_store; fi
-    if [[ $variant == ckpt-incremental* ]]; then
-      # Untimed: a store that holds only the older commit's tree.
-      fresh_store
-      (cd "$scratch/src" && "$bin" ws new "old$n" --rev "$old_rev" --detach --no-sync >/dev/null)
-      discard_all
-    fi
-    make=$(cd "$scratch/src" && timed "$bin" ws new "$name" --rev "$commit" "${sync[@]}")
-    if ! grep -q "from the store" "$scratch/last.log"; then
-      echo "bench: ws new did not take the fast path:" >&2
-      cat "$scratch/last.log" >&2
-      return 1
-    fi
-    ;;
-  esac
-  status=$(status_ms "$out")
-  echo "$make $status"
-}
-
-discard_all() {
+# Remove only this benchmark's private generated trees and registry, never input.
+discard() {
   rm -rf "$scratch/src.ws"
-  git -C "$scratch/src" worktree prune
-  { git -C "$scratch/src" for-each-ref --format='%(refname:short)' refs/heads/ |
-    grep -E '^b[0-9]+$' || true; } | xargs -r git -C "$scratch/src" branch -q -D
-  rm -f "$scratch/src/.checkpoints/workspaces/"ws-*.json
+  run git worktree prune
+  run git for-each-ref --format='%(refname:short)' refs/heads/
+  local branches
+  branches=$(cat "$log.stdout")
+  local branch
+  while IFS= read -r branch; do
+    if [[ $branch =~ ^b[0-9]+$ ]]; then run git branch -q -D "$branch"; fi
+  done <<<"$branches"
+  rm -f "$src/.checkpoints/workspaces/"ws-*.json
 }
-
-variants=(git ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm
-  ckpt-incremental)
-declare -A made status ready
-for round in $(seq 0 "$runs"); do
-  for variant in "${variants[@]}"; do
-    read -r m s < <(run_variant "$variant")
-    # Round 0 is the warm-up.
-    if ((round > 0)); then
-      made[$variant]+="$m"$'\n'
-      status[$variant]+="$s"$'\n'
-      ready[$variant]+="$((m + s))"$'\n'
+variants=(git ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm ckpt-incremental)
+n=0
+for ((round=0; round<=runs; round++)); do
+  for ((position=0; position<${#variants[@]}; position++)); do
+    index=$position
+    if ((round % 2)); then index=$((${#variants[@]} - 1 - position)); fi
+    variant=${variants[$index]}
+    n=$((n + 1)); name="b$n"; out="$scratch/src.ws/$name"
+    mkdir -p "$scratch/src.ws"
+    flags=()
+    if [[ $variant == *-no-sync ]]; then flags=(--no-sync); fi
+    if [[ $variant != git ]]; then
+      rm -rf "$src/.checkpoints"
+      run "$bin" init --project bench
+      if [[ $variant == ckpt-warm* || $variant == ckpt-incremental* ]]; then
+        seed=$commit
+        if [[ $variant == ckpt-incremental* ]]; then seed=$old_rev; fi
+        run "$bin" ws new "seed$n" --path "$scratch/src.ws/seed$n" --rev "$seed" --detach --no-sync
+        discard
+        mkdir -p "$scratch/src.ws"
+      fi
     fi
-    discard_all
+    load_before=$(cut -d' ' -f1-3 /proc/loadavg)
+    if [[ $variant == git ]]; then
+      timed git worktree add -q -b "$name" "$out" "$commit"
+    else
+      timed "$bin" ws new "$name" --path "$out" --rev "$commit" "${flags[@]}"
+      if ! grep -q 'from the store' "$log.stdout" "$log.stderr"; then
+        echo "bench: fast path missing, see $log.*" >&2; exit 1
+      fi
+    fi
+    make=$elapsed; make_log=$log
+    run nice git -C "$out" status --porcelain
+    status=$elapsed; status_log=$log
+    [[ ! -s $log.stdout ]] || { echo "bench: dirty tree, see $log.stdout" >&2; exit 1; }
+    run git -C "$out" rev-parse HEAD
+    [[ $(cat "$log.stdout") == "$commit" ]] || { echo "bench: wrong HEAD" >&2; exit 1; }
+    load_after=$(cut -d' ' -f1-3 /proc/loadavg)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$position" "$variant" "$make" "$status" "$((make + status))" "$make_log" "$status_log" "$load_before" "$load_after" >>"$scratch/samples.tsv"
+    discard
   done
 done
-
-median() { sort -n | awk 'NF {a[++n]=$1} END {print a[int((n+1)/2)]}'; }
-minimum() { sort -n | awk 'NF {print; exit}'; }
-
-echo "tree: $src_repo at ${commit:0:12}: $files files, $((kib / 1024)) MiB; incremental from ${old_rev:0:12} ($changed paths differ)"
-echo "load average at the end: $(cut -d' ' -f1-3 /proc/loadavg)"
-echo "scratch: $scratch ($(df -P "$scratch" | awk 'NR==2 {print $1}')), $runs runs after one warm-up, ckpt $profile"
-printf '%-20s %12s %12s %12s %12s\n' variant make_median status_med ready_median ready_min
-for variant in "${variants[@]}"; do
-  printf '%-20s %12s %12s %12s %12s\n' "$variant" \
-    "$(printf '%s' "${made[$variant]}" | median)" \
-    "$(printf '%s' "${status[$variant]}" | median)" \
-    "$(printf '%s' "${ready[$variant]}" | median)" \
-    "$(printf '%s' "${ready[$variant]}" | minimum)"
-done
-
-if [[ ${BENCH_STRACE:-0} == 1 ]] && command -v strace >/dev/null; then
+sha256sum -c "$scratch/binary.sha256"
+python3 - "$scratch/samples.tsv" <<'SUMMARY' >"$scratch/summary.txt"
+import csv, statistics, sys
+rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
+print("variant make_median status_median ready_median ready_min (ms; excludes round 0)")
+for variant in dict.fromkeys(r["variant"] for r in rows):
+    samples = [r for r in rows if r["variant"] == variant and int(r["round"]) > 0]
+    values = [statistics.median(int(r[k]) for r in samples) for k in ("make_ms", "status_ms", "ready_ms")]
+    print(variant, *values, min(int(r["ready_ms"]) for r in samples))
+SUMMARY
+cat "$scratch/summary.txt"
+# Optional syscall evidence is separate from measured samples.
+if [[ ${BENCH_STRACE:-0} == 1 ]]; then
   mkdir -p "$scratch/src.ws"
-  (cd "$scratch/src" && "$bin" ws new warmup --rev "$commit" --no-sync >/dev/null)
-  sync
-  (cd "$scratch/src" && strace -f -c -o "$scratch/strace-ckpt.txt" "$bin" ws new traced --rev "$commit" --no-sync >/dev/null)
-  sync
-  strace -f -c -o "$scratch/strace-git.txt" git -C "$scratch/src" worktree add -q -b gtraced "$scratch/src.ws/gtraced" "$commit"
-  echo
-  echo "strace -f -c, ckpt ws new (warm, --no-sync), top 12 and total:"
-  sed -n '3,14p' "$scratch/strace-ckpt.txt"
-  tail -1 "$scratch/strace-ckpt.txt"
-  echo
-  echo "strace -f -c, git worktree add, top 12 and total:"
-  sed -n '3,14p' "$scratch/strace-git.txt"
-  tail -1 "$scratch/strace-git.txt"
+  run "$bin" ws new trace-seed --path "$scratch/src.ws/trace-seed" --rev "$commit" --no-sync
+  run sync
+  run strace -f -c -o "$scratch/strace-ckpt.txt" "$bin" ws new traced --path "$scratch/src.ws/traced" --rev "$commit" --no-sync
+  run sync
+  run strace -f -c -o "$scratch/strace-git.txt" git worktree add -q -b gtraced "$scratch/src.ws/gtraced" "$commit"
 fi
+printf 'complete\n' >"$scratch/SUCCESS"
+echo "samples and provenance retained: $scratch"

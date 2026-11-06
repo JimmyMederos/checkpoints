@@ -1140,6 +1140,24 @@ path, or a slot folder of `<project>.ws`).
   programs keep by the folder's path (Claude Code's
   `~/.claude/projects/<path>`, editors' workspace storage, direnv) is outside
   the workspace and the store: it is listed (`tool_state`), never cleared.
+- **Generated build configuration.** An ignored local `.cargo/config.toml`
+  is rescued and cleared like other local settings. Keeping the slot path
+  preserves path-keyed build output, but does not preserve the configuration
+  that selects it. After recycling, run your trusted workspace setup command
+  to regenerate local configuration before building. That command should
+  refuse to overwrite customized or tracked configuration: the target
+  commit's tracked files must stay exact. Do not add all of `.cargo/` to
+  `.ckptignore` to keep configuration across owners; it may contain identity,
+  credentials or settings that belong to the previous workspace.
+  `scripts/bench-ws-recycle.sh` accepts `BENCH_SETUP` for this step and includes
+  its elapsed time in the sum of workspace, setup and build timings. `BENCH_BIN` selects
+  a prebuilt executable, `BENCH_ORDER` controls arm order, and `BENCH_RECEIPT`
+  writes timing rows to a new JSONL file. In fleet mode each arm receives a
+  separate compiler cache seeded from the same previous build. Fleet mode
+  requires sccache with private Unix socket support and ignores inherited
+  `SCCACHE_*` settings. `BENCH_LOG_DIR` names a new directory for retained logs;
+  when omitted, logs go beside the receipt or into a separate temporary folder.
+  Setup receives the same `CARGO_TARGET_DIR` as the corresponding build.
 - **The way back.** `ckpt ws restore <old id> --to <dir> --yes` brings the
   previous agent's files back elsewhere, on its own branch when that is
   still at the commit it was on (the old record's path is the new

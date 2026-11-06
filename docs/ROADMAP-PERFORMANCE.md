@@ -1,6 +1,8 @@
 # Performance roadmap: an opportunistic workspace engine
 
-Status: plan. Nothing here beyond the "Where we are" section is implemented.
+Status: `materialize`, `ws new`, and recycling are implemented. The slot pool
+and the experiments below remain proposals. Performance figures are historical
+observations, not guarantees for the current revision.
 
 ## The principle
 
@@ -42,11 +44,15 @@ The safety invariants do not change whichever method produces a workspace:
   staging and writes the git index directly. It pins file mtimes so the first
   `git status` doesn't re-read every file, and falls back to plain git
   whenever bytes could differ. On a busy ext4 root disk, with a 6,400-file
-  Rust repository, the time until the first `git status` is clean was:
+  Rust repository, an earlier experiment measured time until the first
+  `git status` was clean:
   - `git worktree add`: about 960 ms;
   - `ws new` with the commit already imported: about 680 ms;
   - `ws new` importing only a recent commit's changes: about 1.0 s;
   - `ws new` importing the commit from scratch: about 1.4 s.
+  These figures predate atomic registration and must not be used as the
+  current baseline. Registration and durable journal updates add costs that
+  need to be included in end-to-end measurements.
 - **`ws reclaim` / `ws restore`** save, prove and remove idle workspaces, and
   bring them back exactly.
 - **Shelved:** the branch `feat/lazy-import-durability` defers the store's
@@ -59,6 +65,27 @@ build**. In one measurement, a Rust workspace built in 4m10s from fresh and
 in 2m45s when an existing tree's build output was reused in place, even with
 a shared compiler cache. That is roughly 85 seconds per agent. Faster
 checkouts save well under a second.
+
+## Measuring the current implementation
+
+These Linux scripts require Bash 4.4+, Git, Python 3 and GNU coreutils.
+Use `scripts/bench-ws-new.sh` for creation plus the first successful, clean Git
+status, and `scripts/bench-ws-recycle.sh` for creation/recycling plus setup and
+an actual build. Both accept `BENCH_BIN` for an exact prebuilt executable. Put
+`BENCH_DIR` on the filesystem being evaluated; a RAM-backed temporary directory
+does not measure real disk synchronization cost.
+
+The creation benchmark retains samples, command failures, executable hashes and
+filesystem information. Recycling can retain JSONL receipts and logs through
+`BENCH_RECEIPT`; include any trusted configuration regeneration in `BENCH_SETUP`.
+Its fleet mode gives fresh and recycled builds separate copies of the same
+previous-build compiler cache. Report synced and `--no-sync` results separately,
+and measure simultaneous requests before generalizing serial gains to a fleet.
+A lower synchronization count does not establish crash or power-loss safety.
+
+Establish a current baseline and a repeatable build-readiness benefit before
+adding the pre-warmed pool. Recycle's rescue, proof and holder scans are part of
+its cost; retained build output must save more time than that preparation takes.
 
 ## Ways to produce a workspace, cheapest first
 
