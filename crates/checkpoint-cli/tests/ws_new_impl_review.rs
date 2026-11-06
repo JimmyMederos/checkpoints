@@ -230,3 +230,132 @@ fn a_kept_public_tree_in_staging_is_never_offered_for_removal() {
     );
     assert!(staging.join("tree/owner.txt").is_file());
 }
+
+/// How the commit goes unanswered on `--continue`.
+#[derive(Clone, Copy, Debug)]
+enum Unanswered {
+    /// The loose object unreadable: the resume's own in-process read of the
+    /// commit's tree refuses first (`ws/new-resume-unreadable`).
+    Unreadable,
+    /// git's `cat-file --batch-check` runs for real, then is killed before
+    /// it answers: the in-process read succeeds, and the decision's own
+    /// commit question is the one left unanswered (`ws/new-git-unanswered`).
+    Killed,
+}
+
+/// The third implementation check's gap 2, end to end: a run stopped
+/// before it published (at branching, the branch not made; and with the
+/// branch made, not yet published) whose planned commit goes unanswered
+/// stops on `--continue` before it makes the branch, publishes a
+/// registration or places a tree, with the record unchanged; once git
+/// answers it finishes.
+#[test]
+fn a_run_before_publication_whose_commit_is_unanswered_publishes_nothing() {
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout == b"0\n")
+    {
+        return; // root reads anything
+    }
+    for seam in ["ws-new:branching-recorded", "ws-new:branch-made"] {
+        for how in [Unanswered::Unreadable, Unanswered::Killed] {
+            let w = World::new("commit-unanswered-early");
+            write(&w.proj(), "fresh.txt", "a loose commit\n");
+            w.git(&w.proj(), &["add", "-A"]);
+            w.git(&w.proj(), &["commit", "-q", "-m", "fresh"]);
+            kill(&w, seam, &[]);
+            let before = creating(&w);
+            let branch = w.git(&w.proj(), &["branch", "--list", "agent"]);
+            let admins = || {
+                fs::read_dir(w.proj().join(".git/worktrees"))
+                    .map(|d| d.flatten().count())
+                    .unwrap_or(0)
+            };
+            let admins_before = admins();
+            let out = match how {
+                Unanswered::Unreadable => {
+                    let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+                    let object = w
+                        .proj()
+                        .join(".git/objects")
+                        .join(&commit[..2])
+                        .join(&commit[2..]);
+                    assert!(object.is_file(), "{seam}: a loose commit object");
+                    fs::set_permissions(&object, fs::Permissions::from_mode(0o000)).unwrap();
+                    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+                    fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
+                    assert_eq!(
+                        out.code_word(),
+                        "ws/new-resume-unreadable",
+                        "{seam}: {}",
+                        said(&out)
+                    );
+                    out
+                }
+                Unanswered::Killed => {
+                    let (path, log) = killed_git(&w, "cat-file --batch-check=%(objecttype)");
+                    let out = w.ckpt_env(&[("PATH", path)], &["ws", "new", "agent", "--continue"]);
+                    assert!(
+                        fs::read_to_string(&log).is_ok_and(|t| !t.is_empty()),
+                        "{seam}: the real query ran"
+                    );
+                    assert_eq!(
+                        out.code_word(),
+                        "ws/new-git-unanswered",
+                        "{seam}: {}",
+                        said(&out)
+                    );
+                    out
+                }
+            };
+            let at = format!("{seam}, {how:?}");
+            assert_eq!(out.code, 1, "{at}: {}", said(&out));
+            assert_eq!(creating(&w), before, "{at}: the record is unchanged");
+            assert_eq!(
+                w.git(&w.proj(), &["branch", "--list", "agent"]),
+                branch,
+                "{at}: the branch is as it was"
+            );
+            assert_eq!(admins(), admins_before, "{at}: nothing published");
+            let target = text(&before, &["path"]).to_string();
+            assert!(
+                fs::symlink_metadata(&target).is_err(),
+                "{at}: nothing placed"
+            );
+            let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+            assert_eq!(out.code, 0, "{at}: {}", said(&out));
+        }
+    }
+}
+
+/// A `git` first on PATH that runs the real command whose arguments
+/// contain `args`, logging its output, then is killed before it answers;
+/// every other command is the real git. Returns PATH and the log.
+fn killed_git(w: &World, args: &str) -> (String, PathBuf) {
+    let bin = w.proj().parent().unwrap().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let real = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let log = bin.join("answered.log");
+    let script = bin.join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" {args} \"*) \"{real}\" \"$@\" >> \"{log}\" 2>&1; \
+             kill -9 $$ ;; *) exec \"{real}\" \"$@\" ;; esac\n",
+            real = real.trim(),
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    (path, log)
+}

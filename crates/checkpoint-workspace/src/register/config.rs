@@ -99,7 +99,11 @@ fn closure(root: &Path) -> Answer<Vec<Row>> {
         }
         all.push((file, key, value));
     }
-    let mut seen: Vec<PathBuf> = Vec::new();
+    // A file is read once per directory its relative includes resolve
+    // from: the same file reached through two symlinks in different
+    // directories can name a different `nested.inc` from each (finding 1
+    // of the third implementation check).
+    let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
     while let Some((file, depth)) = queue.pop() {
         if depth > DEPTH {
             return Answer::Unknown(format!(
@@ -107,23 +111,38 @@ fn closure(root: &Path) -> Answer<Vec<Row>> {
                 file.display()
             ));
         }
-        // Git follows a symlinked include and skips a missing one. The
-        // real path only tells files apart; a relative include inside the
-        // file resolves from the path as named, as git resolves it.
-        let real = match std::fs::canonicalize(&file) {
-            Ok(real) => real,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
+        // Git follows a symlinked include and skips a missing one. A
+        // relative include inside the file resolves from the directory of
+        // the path as named (git joins the strings; the kernel resolves the
+        // join from that directory itself, so its real path identifies it).
+        let canonical = |path: &Path| match std::fs::canonicalize(path) {
+            Ok(real) => Ok(Some(real)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "the included configuration {} cannot be looked at ({e})",
+                file.display()
+            )),
+        };
+        let real = match canonical(&file) {
+            Ok(Some(real)) => real,
+            Ok(None) => continue,
+            Err(why) => return Answer::Unknown(why),
+        };
+        let context = match file.parent().map(canonical) {
+            Some(Ok(Some(dir))) => dir,
+            Some(Err(why)) => return Answer::Unknown(why),
+            _ => {
                 return Answer::Unknown(format!(
-                    "the included configuration {} cannot be looked at ({e})",
+                    "the directory of the included configuration {} cannot be looked at",
                     file.display()
                 ))
             }
         };
-        if seen.contains(&real) {
+        let key = (real.clone(), context);
+        if seen.contains(&key) {
             continue;
         }
-        seen.push(real.clone());
+        seen.push(key);
         let path = real.to_string_lossy().into_owned();
         let rows = match gitio::config_list(root, &["--file", &path, "--no-includes"]) {
             Answer::Yes(rows) => rows,
@@ -396,5 +415,63 @@ mod tests {
             matches!(unsupported_layout(&base, &common), Answer::Yes(w) if w.contains("promisor"))
         );
         let _ = std::fs::remove_dir_all(base);
+    }
+    /// Finding 1 of the third implementation check: one file reached
+    /// through two symlinks in different directories, whose relative
+    /// include names a different file from each. The declaration behind
+    /// the inactive route counts, whichever route the walk takes first.
+    #[test]
+    fn one_file_through_two_aliases_is_read_from_each_directory() {
+        let gitdir = "[includeIf \"gitdir:/nowhere/\"]\n\tpath = /nowhere.inc\n";
+        let promisor = "[remote \"origin\"]\n\tpromisor = true\n";
+        for (hidden, what) in [(gitdir, "gitdir"), (promisor, "promisor")] {
+            for inactive_first in [true, false] {
+                let base = repo("aliases");
+                let common = base.join(".git");
+                for dir in ["a", "b", "shared"] {
+                    std::fs::create_dir(base.join(dir)).unwrap();
+                }
+                std::fs::write(
+                    base.join("shared/outer.inc"),
+                    "[include]\n\tpath = nested.inc\n",
+                )
+                .unwrap();
+                for dir in ["a", "b"] {
+                    std::os::unix::fs::symlink(
+                        "../shared/outer.inc",
+                        base.join(dir).join("outer.inc"),
+                    )
+                    .unwrap();
+                }
+                std::fs::write(base.join("b/nested.inc"), "[core]\n\tautocrlf = true\n").unwrap();
+                std::fs::write(base.join("a/nested.inc"), hidden).unwrap();
+                let a = base.join("a/outer.inc").display().to_string();
+                let b = base.join("b/outer.inc").display().to_string();
+                let inactive = [
+                    "config",
+                    "--add",
+                    "includeIf.onbranch:agent.path",
+                    a.as_str(),
+                ];
+                let active = ["config", "--add", "include.path", b.as_str()];
+                if inactive_first {
+                    git(&base, &inactive);
+                    git(&base, &active);
+                } else {
+                    git(&base, &active);
+                    git(&base, &inactive);
+                }
+                let found = if what == "gitdir" {
+                    gitdir_include(&base)
+                } else {
+                    unsupported_layout(&base, &common)
+                };
+                assert!(
+                    matches!(&found, Answer::Yes(w) if w.contains(what)),
+                    "{what}, inactive first {inactive_first}: {found:?}"
+                );
+                let _ = std::fs::remove_dir_all(base);
+            }
+        }
     }
 }

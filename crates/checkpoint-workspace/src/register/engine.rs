@@ -340,10 +340,27 @@ pub(crate) fn keep_public_mark(staging: &Path) -> Result<(), CheckpointError> {
     }
     // No-replace: an entry that appeared at the name since the look is kept
     // (whatever it is, it marks the container: the scans test the name).
-    match container.durable_write_noreplace(SENTINEL, b"placing\n", None, PublishOptions::DURABLE) {
-        Ok(_) => Ok(()),
-        Err(e) if e.code == "EEXIST" => Ok(()),
-        Err(e) => Err(e),
+    let written =
+        container.durable_write_noreplace(SENTINEL, b"placing\n", None, PublishOptions::DURABLE);
+    sentinel_settled(written.map(drop), || {
+        container.metadata(SENTINEL).map(|m| m.is_some())
+    })
+}
+
+/// The write's outcome, settled: EEXIST is success only when the sentinel
+/// is there now. The write can fail EEXIST before publishing (its own
+/// staging name taken), with nothing at the name (finding 2 of the third
+/// implementation check): then the original error stands.
+fn sentinel_settled(
+    written: Result<(), CheckpointError>,
+    present: impl FnOnce() -> Result<bool, CheckpointError>,
+) -> Result<(), CheckpointError> {
+    match written {
+        Err(e) if e.code == "EEXIST" => match present()? {
+            true => Ok(()),
+            false => Err(e),
+        },
+        other => other,
     }
 }
 
@@ -403,4 +420,37 @@ pub(crate) fn unlock(common: &Path, lock: &str) -> Vec<String> {
         }
     }
     left
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn error(errno: i32) -> CheckpointError {
+        CheckpointError::io(
+            std::io::Error::from_raw_os_error(errno),
+            "stage placing",
+            JsonObject::new(),
+        )
+    }
+
+    /// Finding 2 of the third implementation check: EEXIST from the write
+    /// counts only when the sentinel is there now.
+    #[test]
+    fn an_eexist_is_success_only_with_the_sentinel_there() {
+        let eexist = || error(17);
+        assert_eq!(eexist().code, "EEXIST");
+        // Its own staging name taken, nothing at the sentinel's name.
+        let absent = sentinel_settled(Err(eexist()), || Ok(false));
+        assert_eq!(absent.unwrap_err().code, "EEXIST");
+        // Something at the name: it marks the container.
+        assert!(sentinel_settled(Err(eexist()), || Ok(true)).is_ok());
+        // The look fails: that error, not success.
+        let look = sentinel_settled(Err(eexist()), || Err(error(13)));
+        assert_eq!(look.unwrap_err().code, "EACCES");
+        // Any other failure stands, and is not looked past.
+        let other = sentinel_settled(Err(error(28)), || panic!("not asked"));
+        assert_eq!(other.unwrap_err().code, "ENOSPC");
+        assert!(sentinel_settled(Ok(()), || panic!("not asked")).is_ok());
+    }
 }

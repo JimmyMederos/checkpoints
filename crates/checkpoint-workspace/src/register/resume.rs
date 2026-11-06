@@ -528,4 +528,48 @@ mod tests {
         ev.commit = Answer::Yes(());
         assert_eq!(next(&ev, &p), Next::Publish);
     }
+    /// The third implementation check's liveness pair: a tree that may have
+    /// been public, every link proven, but A's bytes unreadable (pristine
+    /// Unknown). `--continue` stops (every Unknown does); `--abandon` still
+    /// lets go: it removes only its own lock from A, keeps A and the tree,
+    /// and says the answer was missing.
+    #[test]
+    fn a_public_run_with_pristine_unknown_stops_and_abandon_releases_only_its_lock() {
+        let reg = register();
+        let p = planned(&reg, Some("feature"));
+        let admin = PathBuf::from("/c/worktrees/w");
+        let mut ev = evidence(crate::registry::PHASE_PLACED, true, Answer::Yes(()));
+        ev.staging = false;
+        ev.staged_tree = false;
+        ev.target = Target::Ours;
+        ev.branch = Some(Answer::Yes(COMMIT.to_string()));
+        ev.admins = Answer::Yes(vec![admin.clone()]);
+        ev.head = Some(Answer::Yes(crate::register::gitio::Head::Branch(
+            "refs/heads/feature".to_string(),
+        )));
+        ev.link = Some(Answer::Yes(true));
+        ev.names_target = Some(Answer::Yes(true));
+        ev.pristine = Some(Answer::Yes(false));
+        assert_eq!(
+            next(&ev, &p),
+            Next::Finish(admin.clone()),
+            "the healthy control"
+        );
+        ev.pristine = Some(Answer::Unknown("A's index cannot be read".to_string()));
+        assert!(
+            matches!(next(&ev, &p), Next::Stop(Stop::Unanswered(ref why)) if why.contains("index")),
+            "{:?}",
+            next(&ev, &p)
+        );
+        let out = abandon(&ev, &p);
+        assert_eq!(out.stop, None);
+        assert_eq!(out.unpublish, None, "A is never taken back");
+        assert_eq!(out.release, vec![admin]);
+        assert!(!out.remove_staging && !out.place_staged);
+        assert!(
+            out.describe.iter().any(|d| d.contains("could not read")),
+            "{:?}",
+            out.describe
+        );
+    }
 }
