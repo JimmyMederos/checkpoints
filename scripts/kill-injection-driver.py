@@ -38,6 +38,7 @@ SPAWNS = {"clone", "clone3", "fork", "vfork"}
 LINE = re.compile(r"^(\d+)\s+(.*)$")
 CALL = re.compile(r"^(\w+)\(")
 RESUME = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
+TERMINAL = re.compile(r"^\+\+\+ (?:exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+$")
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 WRITABLE = re.compile(r"\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|TMPFILE)\b")
 
@@ -144,6 +145,9 @@ class Controller:
         self.pending_birth = {}
         self.birth_is_thread = {}
         self.unfinished = {}
+        self.exiting_groups = set()
+        self.pending_exit_unknown = {}
+        self.exit_unknown_tails = []
         self.deferred = collections.defaultdict(list)
         self.replaying_pre_cut = False
         self.orphan_tails = {}
@@ -209,6 +213,9 @@ class Controller:
                 self.replaying_pre_cut = earlier
 
     def check_pending(self):
+        if self.pending_exit_unknown:
+            raise Failure("trace ended with unresolved exit-only anonymous tails: "
+                          + str(sorted(self.pending_exit_unknown)))
         unresolved = [pid for pid, events in self.deferred.items()
                       if any(pre_cut for _line, pre_cut in events)
                       or pid not in self.orphan_tails
@@ -340,6 +347,22 @@ class Controller:
         if not matched:
             raise Failure(f"unparseable strace line: {line}")
         pid, body = int(matched[1]), matched[2]
+        # Known tracees may have earlier deferred entries whose exit-tail
+        # obligations must be established before this event, even a terminal.
+        if pid in self.identities:
+            self.replay_deferred(pid)
+        if any(tail["tid"] == pid for tail in self.exit_unknown_tails):
+            raise Failure(f"event after exit-only anonymous tail terminated: {line}")
+        # strace can render a dying sibling as exactly this anonymous entry
+        # after exit_group has begun. This exception grants no syscall or
+        # mutation position: only a post-cut caller tail, with known group
+        # teardown and the SAME TID's next event an explicit terminal line.
+        # Neither `= ?`, a sibling's exit, nor a dead group substitutes for it.
+        if pid in self.pending_exit_unknown:
+            if not TERMINAL.fullmatch(body):
+                raise Failure(f"exit-only anonymous tail followed by nonterminal event: {line}")
+            tail = self.pending_exit_unknown.pop(pid)
+            self.exit_unknown_tails.append({**tail, "terminal": line})
         if body.startswith("+++"):
             leader = self.leaders.get(pid)
             if leader in self.group_stops:
@@ -358,6 +381,18 @@ class Controller:
         # parent's clone-return line is decoded. Replay that tracee's older
         # entries before decoding its current resumed syscall.
         self.replay_deferred(pid)
+        if any(tail["tid"] == pid for tail in self.exit_unknown_tails):
+            raise Failure(f"event after exit-only anonymous tail terminated: {line}")
+        if pid in self.pending_exit_unknown:
+            raise Failure(f"exit-only anonymous tail followed by nonterminal event: {line}")
+        if body == "???( <unfinished ...>":
+            leader = self.leaders[pid]
+            if (not self.killed or self.target["mode"] != "caller"
+                    or self.replaying_pre_cut or leader not in self.exiting_groups
+                    or pid in self.unfinished):
+                raise Failure(f"anonymous syscall outside proven caller exit tail: {line}")
+            self.pending_exit_unknown[pid] = {"tid": pid, "group": leader, "entry": line}
+            return
         if body.startswith("--- stopped by SIGSTOP ---"):
             self.stopped(pid)
             return
@@ -373,6 +408,13 @@ class Controller:
         if not call:
             raise Failure(f"unrecognized syscall line: {line}")
         name = call[1]
+        if name == "exit_group":
+            # A seccomp refusal can make even exit_group return. Such a
+            # result is not teardown evidence, including a resumed return.
+            if not (body.endswith("<unfinished ...>")
+                    or re.search(r"\)\s+=\s+\?$", body)):
+                raise Failure(f"exit_group returned without terminating: {line}")
+            self.exiting_groups.add(self.leaders[pid])
         if name in {"io_uring_setup", "io_uring_enter", "io_submit", "mount", "mount_setattr",
                     "move_mount", "umount2", "pivot_root", "fsconfig", "fsmount", "quotactl"}:
             raise Failure(f"unsupported mutation mechanism observed: {body}")
@@ -650,6 +692,7 @@ def run(args):
             if target and controller.killed is None:
                 raise Failure("target counted position was never reached: " + json.dumps(target))
             return {"positions": controller.positions, "killed": controller.killed,
+                    "exit_unknown_tails": controller.exit_unknown_tails,
                     "orphan_tails_resumed": [{"pid": pid, "start": tail["start"]}
                                              for pid, tail in controller.orphan_tails.items()],
                     "affinity": [cpu],

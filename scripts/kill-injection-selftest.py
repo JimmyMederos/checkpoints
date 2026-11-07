@@ -194,7 +194,13 @@ def late_stop_regression():
 
 def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    evidence = [when_semantics(directory)]
+    exit_spec = importlib.util.spec_from_file_location(
+        "exit_selftest", HERE / "kill-injection-exit-test.py")
+    exit_test = importlib.util.module_from_spec(exit_spec)
+    exit_spec.loader.exec_module(exit_test)
+    exit_test.run()
+    evidence = ["terminal anonymous trace tails require same-thread exit; incomplete traces and later activity refuse"]
+    evidence.append(when_semantics(directory))
     late_stop_regression()
     evidence.append("late stop/exit acknowledgements require original pidfd death proof; missed/failed kills remain failures")
     orphan_spec = importlib.util.spec_from_file_location(
