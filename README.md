@@ -174,6 +174,12 @@ exposed (H76/H101, accepted here as H108). See the
 [agent-box safety model](docs/HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model)
 and [`docs/CLI.md`](docs/CLI.md#stale-workspaces-ws-release-and-ws-reclaim---stale).
 
+For creating a workspace and reusing its build output after release, follow the
+[experimental Linux recycle workflow](docs/LINUX-RECYCLE-WORKFLOW.md):
+`ws new`, build, `ws release`, then `ws new --recycle-from`. It includes
+configuration regeneration, checks at the next commit, and recovery of the
+previous owner's files.
+
 `ckpt --help` lists every verb. Exit codes, the `--json` output and the refusal
 envelope are specified in [`docs/CLI.md`](docs/CLI.md). Keep a store on a local
 filesystem: its lock is an OS file lock that network filesystems do not honour.

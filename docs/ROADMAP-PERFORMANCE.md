@@ -225,13 +225,19 @@ which is the whole benefit.
   changes. Creation is instant, but only processes inside the namespace (for
   example under `ws run`) see the workspace, which limits outside tooling.
 
-## Suggested order
+## Next milestone
 
-1. **Windows `ws` support.** Many agent fleets run on Windows, and it gates
-   any integration.
-2. **Recycling into neutral slots**, with the requirements above.
-3. **Pre-warmed slot pool.**
-4. **Cheap, out-of-the-box git wins:** experiments 2, 3 and 8.
-5. **Write-path speedups:** experiments 5 and 6, then 9 and 10.
-6. **`ckpt accelerate`, and revisiting the shelved import-durability branch**
-   with clean numbers.
+Recycling into neutral slots is implemented. The near-term focus is a documented
+[Linux recycle workflow](LINUX-RECYCLE-WORKFLOW.md) qualified on real projects'
+changed commits: create, configure, build, release, recycle, configure and build again.
+Verify recovery of the previous owner's files separately. Compare total
+readiness against a fresh workspace with equivalent compiler-cache state,
+including setup, rescue and holder-scan costs.
+
+Use that result to establish a useful documented workflow and decide the first
+release's platform scope. Windows `ws` support remains unimplemented and is
+required for Windows integration; it does not block this Linux qualification.
+
+The slot pool, further creation/durability optimization, the experiments above
+and `ckpt accelerate` remain deferred. A measured workload must justify the
+next change; their listing here is not a commitment to implement them in order.
