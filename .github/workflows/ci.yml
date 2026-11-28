@@ -119,6 +119,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             strace btrfs-progs dosfstools e2fsprogs
           sudo -n true
+      - name: Test scratch on tmpfs, as on the machines that qualified the suite
+        # Tests put their scratch in /tmp/ckpt-tests (.cargo/config.toml).
+        # mapped_capture keeps a page of a mapped file dirty for seconds; on
+        # a disk-backed /tmp, other tests' syncs write it back first.
+        run: |
+          sudo mkdir -p /tmp/ckpt-tests
+          sudo mount -t tmpfs -o size=10G,mode=1777 tmpfs /tmp/ckpt-tests
+          df -h /tmp/ckpt-tests
       - name: A user systemd for the ws run tests
         run: |
           sudo loginctl enable-linger "$USER"
@@ -234,8 +242,10 @@ jobs:
   # targets that do not need the filesystem backend. The backend there is
   # fail-closed (every operation refuses with `fs/platform-unavailable`; see
   # README "Status" and docs/FS-THREAT-MODEL.md section 5 P3), so most tests
-  # cannot pass on macOS yet. Widen this list when macOS support lands; do not
-  # add `cfg(target_os)` gates to tests that should one day run there.
+  # cannot pass on macOS yet. checkpoint-fs's rooted replace and legacy-removal
+  # unit tests open a rooted directory, so they are skipped here. Widen this
+  # list when macOS support lands; do not add `cfg(target_os)` gates to tests
+  # that should one day run there.
   test-macos:
     name: test (macos, build + backend-independent tests)
     runs-on: macos-latest
@@ -256,5 +266,7 @@ jobs:
           cargo test --locked --no-fail-fast -p checkpoint-format || status=1
           cargo test --locked --no-fail-fast --lib \
             -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
-            -p checkpoint-capture || status=1
+            -p checkpoint-capture \
+            -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
+            || status=1
           exit $status
