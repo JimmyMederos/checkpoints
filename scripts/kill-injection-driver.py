@@ -38,6 +38,7 @@ SPAWNS = {"clone", "clone3", "fork", "vfork"}
 LINE = re.compile(r"^(\d+)\s+(.*)$")
 CALL = re.compile(r"^(\w+)\(")
 RESUME = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
+ANON_RESUMED = re.compile(r"^<\.\.\. \?\?\? resumed>\)\s+=\s+\?$")
 TERMINAL = re.compile(r"^\+\+\+ (?:exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+$")
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
 WRITABLE = re.compile(r"\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|TMPFILE)\b")
@@ -359,6 +360,14 @@ class Controller:
         # teardown and the SAME TID's next event an explicit terminal line.
         # Neither `= ?`, a sibling's exit, nor a dead group substitutes for it.
         if pid in self.pending_exit_unknown:
+            tail = self.pending_exit_unknown[pid]
+            if ANON_RESUMED.fullmatch(body) and "resumed" not in tail:
+                # strace may first close the anonymous entry with a result
+                # that never arrived (`= ?`: the thread died inside the
+                # call). Once only; it completes nothing, and the terminal
+                # line is still required (hosted CI run 46112558936).
+                tail["resumed"] = line
+                return
             if not TERMINAL.fullmatch(body):
                 raise Failure(f"exit-only anonymous tail followed by nonterminal event: {line}")
             tail = self.pending_exit_unknown.pop(pid)

@@ -73,7 +73,8 @@ class ExitTraceTest(unittest.TestCase):
         for body in ('write(1, "hidden", 6) = 6',
                      'openat(AT_FDCWD, "hidden", O_WRONLY|O_CREAT, 0600) = 4',
                      'fsync(4) = 0', 'getpid() = 1527981',
-                     '<... ??? resumed>) = ?', '<... write resumed>) = 6',
+                     '<... ??? resumed>) = 0', '<... ??? resumed>) = -1 EIO',
+                     '<... ??? resumed> = ?', '<... write resumed>) = 6',
                      '???() = ?', '???( <unfinished ...>',
                      '--- SIGCHLD {si_signo=SIGCHLD} ---',
                      '+++ detached +++', '+++ exited with 1 +++ trailing'):
@@ -82,6 +83,40 @@ class ExitTraceTest(unittest.TestCase):
                 feed(c)
                 with self.assertRaises(driver.Failure):
                     c.consume(f"{WAITER} {body}")
+
+    def test_unreturned_anonymous_resume_then_terminal_completes(self):
+        # Shape from hosted CI run 46112558936 (strace pads the result).
+        c = controller()
+        hit = c.killed.copy()
+        feed(c)
+        c.consume(f"{WAITER} <... ??? resumed>)                = ?")
+        c.consume(f"{WAITER} +++ exited with 1 +++")
+        c.check_pending()
+        self.assertEqual(c.killed, hit)
+        self.assertEqual(c.positions, [])
+        self.assertEqual(len(c.exit_unknown_tails), 1)
+        self.assertIn("resumed", c.exit_unknown_tails[0])
+
+    def test_unreturned_anonymous_resume_is_not_a_completion(self):
+        c = controller()
+        feed(c)
+        c.consume(f"{WAITER} <... ??? resumed>) = ?")
+        with self.assertRaises(driver.Failure):
+            c.check_pending()
+        for body in ('<... ??? resumed>) = ?', 'write(1, "hidden", 6) = 6',
+                     '???( <unfinished ...>', '--- SIGCHLD {si_signo=SIGCHLD} ---'):
+            with self.subTest(body=body):
+                c = controller()
+                feed(c)
+                c.consume(f"{WAITER} <... ??? resumed>) = ?")
+                with self.assertRaises(driver.Failure):
+                    c.consume(f"{WAITER} {body}")
+
+    def test_anonymous_resume_without_an_anonymous_entry_fails(self):
+        c = controller()
+        c.consume(f"{ROOT} exit_group(1 <unfinished ...>")
+        with self.assertRaises(driver.Failure):
+            c.consume(f"{WAITER} <... ??? resumed>) = ?")
 
     def test_terminal_cannot_hide_a_later_same_thread_call(self):
         c = controller()
