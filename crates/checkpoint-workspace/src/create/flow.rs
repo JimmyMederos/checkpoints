@@ -234,8 +234,11 @@ fn restart(
 }
 
 /// Step 1 (design section 3, R2.5): P, with the invoking worktree's
-/// `config.worktree` when `extensions.worktreeConfig` is on.
-fn build_private(run: &Run<'_>) -> Result<(), CheckpointError> {
+/// `config.worktree` when `extensions.worktreeConfig` is on, and `index`
+/// (the fast path's prepared index) as `P/index`; without one, `git
+/// read-tree` of the commit fills it (the slow path's checkout then
+/// rewrites it).
+fn build_private(run: &Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointError> {
     let info = run.register_info();
     use crate::register::gitio::{config_bool, Answer};
     // Typed boolean (finding 5): `yes`, `1`, `on` are on; unanswered stops.
@@ -268,6 +271,7 @@ fn build_private(run: &Run<'_>) -> Result<(), CheckpointError> {
         commit: &run.plan.commit,
         lock: &run.lock(),
         worktree_config,
+        index,
     })
     .map_err(|why| {
         fail(
@@ -279,8 +283,9 @@ fn build_private(run: &Run<'_>) -> Result<(), CheckpointError> {
     })
 }
 
-/// Step 2's end: the gitfile naming the chosen id, the marker excluded from
-/// git, then the marker (all while the tree is private).
+/// Step 2's end, both paths: the gitfile naming the chosen id, the marker
+/// excluded from git, then the marker, durably (all while the tree is
+/// private). The only write of the marker into a new tree (H159).
 fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
     let tree = run.staging_path().join("tree");
     let info = run.register_info();
@@ -330,12 +335,10 @@ pub(super) fn run_new(
         // Steps 1 and 2, all private.
         if fast {
             let done = build_fast(run, resumed, source)?;
-            build_private(run)?;
-            admin::install_index(Path::new(&run.register_info().private), &done.index)
-                .map_err(|why| fail("ws/new-register-failed", why))?;
+            build_private(run, Some(&done.index))?;
             built = Some(done);
         } else {
-            build_private(run)?;
+            build_private(run, None)?;
             build_slow(run)?;
         }
         prepare_tree(run)?;
