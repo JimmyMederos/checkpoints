@@ -7,6 +7,7 @@
 //! that forbid inspection). Starting a scope is the CLI's (`systemd-run`).
 
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use checkpoint_format::CheckpointError;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
@@ -110,6 +111,23 @@ pub fn systemd_run_verbatim_args() -> Result<Vec<&'static str>, String> {
             Vec::new()
         },
     )
+}
+
+/// The scope's state once its command has exited. An active scope with no
+/// process left is one systemd is still collecting (H117). Give systemd a
+/// moment to finish, so a session that ended is recorded as ended rather than
+/// left for a later stale reclaim. A scope that still holds processes is
+/// never waited on.
+pub fn settled_scope_state(unit: &str) -> ScopeState {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match scope_state(unit) {
+            ScopeState::Running { processes: 0 } if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            state => return state,
+        }
+    }
 }
 
 /// Ask systemd about `unit`. Only "not found" and "inactive or failed with

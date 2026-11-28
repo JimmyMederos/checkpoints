@@ -603,7 +603,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     // exit status: a shell whose last command was not found exits 127 too.
     // The wrapper refuses what it can tell would not run (not found, not an
     // executable file, a missing interpreter) before writing the marker.
-    let scope_after = session::scope_state(&unit);
+    let scope_after = session::settled_scope_state(&unit);
     let not_started = scope_after == ScopeState::Ended && !began;
     let status = match status {
         Ok(status) if !not_started => status,
