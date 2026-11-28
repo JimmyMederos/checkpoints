@@ -1,5 +1,10 @@
 # Checkpoints
 
+> **Pre-release.** The on-disk format, the command line and the documented
+> guarantees may still change. Linux is the supported platform; Windows
+> supports the core save and recovery commands; macOS builds but refuses
+> every filesystem operation until its backend lands.
+
 Content-addressed save points for a whole project directory. Immutable records,
 movable heads, and a safety case for every command that deletes anything.
 
@@ -255,7 +260,9 @@ be moved forward with `ckpt upgrade`).
 | `checkpoint-integrity` | verify, prove, sealed ENV envelopes |
 | `checkpoint-store` | the single write authority: save, heads, journal, lock, GC, upgrade |
 | `checkpoint-diff` | checkpoint and tree diffs |
-| `checkpoint-workspace` | content classes, git facts, `ws status`, the registry, `ws save`, `ws reclaim`, sessions and the stale reclaim |
+| `checkpoint-workspace` | content classes, git facts, `ws status`, the registry, `ws new` and recycling, `ws save`, `ws reclaim`, `ws restore`, sessions and the stale reclaim |
+| `checkpoint-gitread` | in-process Git object, ref and tree reader used by `ws new` and recycling |
+| `checkpoint-holder-scan` | the process scan behind `--sudo-scan`, and the narrow `ckpt-holder-scan` helper |
 | `checkpoint-verbs` | load, take, rescue composition |
 | `checkpoint-cli` | the `ckpt` binary |
 | `checkpoint-salvage` | independent store scan and reconstruction |

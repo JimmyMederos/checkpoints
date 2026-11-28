@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(parse_caller(Some("1000"), Some("1000")).unwrap(), CALLER);
         assert!(parse_caller(None, Some("1000")).is_err());
         assert!(parse_caller(Some("1000"), None).is_err());
-        assert!(parse_caller(Some("jimmy"), Some("1000")).is_err());
+        assert!(parse_caller(Some("alice"), Some("1000")).is_err());
         assert!(parse_caller(Some("0"), Some("0")).is_err());
     }
 

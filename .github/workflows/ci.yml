@@ -5,12 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      run_macos:
-        description: 'Run paid hosted macOS checks (explicit opt-in)'
-        type: boolean
-        required: false
-        default: false
 
 # Least privilege: no job writes to the repository or to anything else.
 permissions:
@@ -24,26 +18,19 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Line tables keep file:line in test backtraces at a fraction of full debug
+  # info's size; a hosted runner's disk does not hold the full-debug target.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
 
-# Runners: Linux and Windows jobs run on the maintainer's own machines
-# (self-hosted runners labelled `ckpt-linux` and `ckpt-windows`), which cost
-# no Actions minutes and keep a warm `target/`. macOS has no self-hosted
-# runner. Its paid hosted jobs are deferred and run only on a manual dispatch
-# with run_macos explicitly selected. Pushes and pull requests (including
-# ready-for-review PRs) never request those runners. Linux and Windows checks
-# remain mandatory on every normal run.
-#
-# Self-hosted runners must never run code from a fork: the Linux runner has
-# passwordless sudo for the real-mount tests. Every self-hosted job therefore
-# runs only for pushes, manual dispatches and pull requests whose head branch
-# is in this repository (the `if:` on each such job); a
-# fork's pull request skips them, and a maintainer pushes its branch here to
-# test it. Before the repository is made public, also set Settings > Actions >
-# "Fork pull request workflows" to require approval for all outside
-# collaborators. Once public, GitHub-hosted runners are free and are the
-# simpler choice for the non-privileged jobs.
+# Runners: every job runs on a GitHub-hosted runner, a fresh virtual machine
+# per job, so pull requests from forks run the same checks as everything
+# else. The Linux test job uses the runner's passwordless sudo for the
+# real-mount tests; that is safe only because the machine is thrown away
+# afterwards. Never point a job at a self-hosted runner in this public
+# repository: a fork's pull request could run arbitrary code on it.
 
 # The toolchain is pinned by rust-toolchain.toml (with clippy and rustfmt), so
 # CI and a developer machine run the same compiler and the same lints. Every
@@ -53,8 +40,7 @@ env:
 jobs:
   fmt:
     name: fmt
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, ckpt-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,29 +51,12 @@ jobs:
 
   clippy:
     name: clippy (${{ matrix.os }})
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            runner: [self-hosted, ckpt-linux]
-          - os: windows-latest
-            runner: [self-hosted, ckpt-windows]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-  clippy-macos:
-    name: clippy (macos-latest)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
-    runs-on: macos-latest
-    timeout-minutes: 45
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,8 +71,7 @@ jobs:
   # by the compiler; this check keeps the document and the attributes in step.
   unsafe-policy:
     name: unsafe-code policy
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, ckpt-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,8 +83,7 @@ jobs:
   # listed in scripts/file-size-allowlist.txt and may only shrink.
   file-size:
     name: file-size ratchet
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, ckpt-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,27 +92,46 @@ jobs:
       - run: scripts/check-file-size.sh
 
   # Linux is the supported platform and runs the whole suite, including the
-  # privileged tests that make real mounts (docs/HAZARDS.md H1, H28). Those
-  # tests detect `sudo -n true` and otherwise print a SKIPPED line and pass,
-  # so the last step fails the job if any test skipped.
+  # privileged tests that make real mounts (docs/HAZARDS.md H1, H28), the
+  # strace kill-injection campaign and the `ws run` tests, which need a user
+  # systemd. Those tests detect what they need and otherwise print a SKIPPED
+  # line and pass, so the last step fails the job if any test skipped.
   test-linux:
     name: test (ubuntu, real mounts)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, ckpt-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
-      - name: Tools the privileged tests use (btrfs subvolume test)
+      - name: Free disk space for the test target
         run: |
-          # A self-hosted machine already has them; never install packages there.
-          command -v mkfs.btrfs >/dev/null || {
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends btrfs-progs
-          }
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h .
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: test
+      - name: Tools the privileged and kill-injection tests use
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            strace btrfs-progs dosfstools e2fsprogs
           sudo -n true
+      - name: A user systemd for the ws run tests
+        run: |
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for _ in $(seq 50); do
+            [ -S "/run/user/$uid/bus" ] && break
+            sleep 0.2
+          done
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR=/run/user/$uid \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \
+            systemd-run --user --wait --quiet true
       - name: cargo test --workspace
         shell: bash
         env:
@@ -184,7 +170,7 @@ jobs:
       - name: Fail if any test skipped
         shell: bash
         run: |
-          if grep -n "SKIPPED (" test.log; then
+          if grep -nE "SKIPPED[ (]" test.log; then
             echo "::error::a test printed SKIPPED; the privileged tests must run in CI"
             exit 1
           fi
@@ -202,15 +188,13 @@ jobs:
   # restore-files, gc, verify and prove, and this job is required: every test
   # in the workspace must pass. The workspace verbs are not supported there;
   # `ckpt ws ...` refuses (cli/unsupported-on-windows) and the tests that drive
-  # those verbs are not built on Windows. The runner's account must be able to
-  # create symbolic links (on a self-hosted machine: Developer Mode on), so
-  # the tests that plant one run here. What is still open on
+  # those verbs are not built on Windows. The tests that plant a symbolic link
+  # need an account that may create one; the hosted runner's account may. What is still open on
   # Windows is listed in docs/HAZARDS.md ("Windows"); the failing-test summary
   # below stays so a red run names its tests.
   test-windows:
     name: test (windows, store and save)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, ckpt-windows]
+    runs-on: windows-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -221,6 +205,9 @@ jobs:
         shell: pwsh
         run: '"C:\Program Files\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8'
       - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: test
       - name: cargo test --workspace
         shell: bash
         run: |
@@ -251,7 +238,6 @@ jobs:
   # add `cfg(target_os)` gates to tests that should one day run there.
   test-macos:
     name: test (macos, build + backend-independent tests)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

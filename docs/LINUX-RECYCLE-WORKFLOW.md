@@ -10,6 +10,13 @@ The useful measure is time until the next build and its checks finish,
 including workspace preparation and configuration. A faster checkout alone
 does not establish a useful improvement.
 
+Recycling is not, so far, a speed advantage over reusing a plain Git worktree
+at the same path (`git checkout` plus `git clean` keeping the build output):
+in our measurements that baseline kept the same build output and was as fast
+or faster. What recycling adds is safety: the previous owner's files are
+saved, verified and restorable, and a tree that a running process still uses
+is refused.
+
 ## Prepare the project
 
 Build `ckpt` using the [installation instructions](../README.md#install).

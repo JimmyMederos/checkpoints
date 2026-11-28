@@ -859,8 +859,9 @@ ckpt ws path <name|id> [--json]
 ```
 
 `ws new` makes a new linked git worktree of the project's repository and
-registers it as a workspace, in one step, faster than `git worktree add`
-(`scripts/bench-ws-new.sh` measures both on any repository). Run it in a
+registers it as a workspace, in one step. It is not yet faster than
+`git worktree add` in its default durable mode; `scripts/bench-ws-new.sh`
+measures both on any repository. Run it in a
 project whose store is `<project>/.checkpoints` and whose directory is a git
 work tree (the main checkout or a linked worktree); elsewhere it refuses
 `ws/new-no-project`. Like `materialize` it creates and never writes into,
