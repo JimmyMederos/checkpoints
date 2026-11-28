@@ -132,10 +132,12 @@ fn staging_refuses_a_symlink_at_the_exact_name_and_never_writes_the_target() {
         "bytes were written THROUGH the planted link"
     );
     // And nothing new appeared beside the sentinel in the outside dir.
-    let outside_entries: Vec<String> = std::fs::read_dir(outside.path())
+    // Directory order is the filesystem's own, so compare sorted names.
+    let mut outside_entries: Vec<String> = std::fs::read_dir(outside.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
+    outside_entries.sort();
     assert_eq!(
         outside_entries,
         vec!["escape-target".to_string(), "sentinel".to_string()]
