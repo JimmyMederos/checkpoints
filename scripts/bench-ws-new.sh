@@ -19,6 +19,13 @@
 #                    an import of an older commit only (BENCH_OLD_REV, default
 #                    <rev>~20): the fleet case, where most blobs are stored
 #                    and only the changed ones are imported; git status
+#   cp-a             cp -a of the commit's files, extracted once (untimed);
+#                    no status (a copy has no git metadata): a one-thread
+#                    copy reference for this filesystem, not a lower bound
+#
+# ckpt runs with --json; each run's `elapsed_ms` steps go to stages.tsv and
+# their medians to summary.txt. metadata.txt records kernel, CPU, memory,
+# filesystem, git and cp versions, and uptime and page cache at start and end.
 #
 # ckpt variants run twice: synced (the default) and --no-sync. git does not
 # fsync a checkout by default (core.fsync). --no-sync omits ckpt's tree
@@ -28,7 +35,7 @@
 # tools, so neither reads your global git configuration.
 #
 # With BENCH_STRACE=1 it also retains `strace -f -c` syscall counts of one
-# warm --no-sync `ckpt ws new` and of one `git worktree add`.
+# warm `ckpt ws new` --no-sync and one synced, and of one `git worktree add`.
 #
 # Requires Linux, Bash 4.4+, Git, Python 3 and GNU coreutils (plus strace
 # only when BENCH_STRACE=1).
@@ -102,8 +109,13 @@ sha256sum "$repo/scripts/bench-ws-new.sh" >"$scratch/driver.sha256"
   date -u
   uname -a
   git --version
+  cp --version | head -n 1
+  printf 'cpus=%s\n' "$(nproc)"
+  grep -m 1 '^model name' /proc/cpuinfo || echo 'model name: unknown'
+  grep -E '^(MemTotal|SwapTotal|Cached):' /proc/meminfo
   df -PT "$scratch"
   findmnt -T "$scratch" -o TARGET,SOURCE,FSTYPE,OPTIONS
+  printf 'uptime_start=%s\n' "$(uptime)"
 } >"$scratch/metadata.txt"
 run git clone -q --no-local --no-checkout "$src_repo" "$scratch/src"
 src="$scratch/src"
@@ -113,7 +125,15 @@ old_rev=$(git -C "$src" rev-parse "${BENCH_OLD_REV:-$commit~20}")
 printf 'commit=%s\nold_commit=%s\n' "$commit" "$old_rev" >>"$scratch/metadata.txt"
 printf '/.checkpoints/\n/.ckptignore\n' >>"$src/.git/info/exclude"
 cd "$src"
+# cp-a reference: the commit's files, extracted once (untimed, not registered
+# with git), copied by `cp -a` each round.
+mkdir "$scratch/ref"
+run git archive -o "$scratch/ref.tar" "$commit"
+run tar -xf "$scratch/ref.tar" -C "$scratch/ref"
+rm -f "$scratch/ref.tar"
+printf 'ref_entries=%s\n' "$(find "$scratch/ref" ! -type d | wc -l)" >>"$scratch/metadata.txt"
 printf 'round\tposition\tvariant\tmake_ms\tstatus_ms\tready_ms\tmake_log\tstatus_log\tload_before\tload_after\n' >"$scratch/samples.tsv"
+printf 'round\tvariant\tstage\tms\n' >"$scratch/stages.tsv"
 
 # Remove only this benchmark's private generated trees and registry, never input.
 discard() {
@@ -128,7 +148,7 @@ discard() {
   done <<<"$branches"
   rm -f "$src/.checkpoints/workspaces/"ws-*.json
 }
-variants=(git ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm ckpt-incremental)
+variants=(git cp-a ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm ckpt-incremental)
 n=0
 for ((round=0; round<=runs; round++)); do
   for ((position=0; position<${#variants[@]}; position++)); do
@@ -139,7 +159,7 @@ for ((round=0; round<=runs; round++)); do
     mkdir -p "$scratch/src.ws"
     flags=()
     if [[ $variant == *-no-sync ]]; then flags=(--no-sync); fi
-    if [[ $variant != git ]]; then
+    if [[ $variant == ckpt-* ]]; then
       rm -rf "$src/.checkpoints"
       run "$bin" init --project bench
       if [[ $variant == ckpt-warm* || $variant == ckpt-incremental* ]]; then
@@ -153,13 +173,32 @@ for ((round=0; round<=runs; round++)); do
     load_before=$(cut -d' ' -f1-3 /proc/loadavg)
     if [[ $variant == git ]]; then
       timed git worktree add -q -b "$name" "$out" "$commit"
+    elif [[ $variant == cp-a ]]; then
+      timed cp -a "$scratch/ref" "$out"
     else
-      timed "$bin" ws new "$name" --path "$out" --rev "$commit" "${flags[@]}"
-      if ! grep -q 'from the store' "$log.stdout" "$log.stderr"; then
+      timed "$bin" ws new "$name" --path "$out" --rev "$commit" "${flags[@]}" --json
+      if ! grep -qx '  "method": "fast",' "$log.stdout"; then
         echo "bench: fast path missing, see $log.*" >&2; exit 1
       fi
+      imported=true
+      if [[ $variant == ckpt-warm* ]]; then imported=false; fi
+      grep -qx "  \"imported\": $imported," "$log.stdout" || { echo "bench: wrong import, see $log.stdout" >&2; exit 1; }
     fi
     make=$elapsed; make_log=$log
+    if [[ $variant == cp-a ]]; then
+      # No git metadata in a copy: status is not applicable, ready is the copy.
+      load_after=$(cut -d' ' -f1-3 /proc/loadavg)
+      printf '%s\t%s\t%s\t%s\t-\t%s\t%s\t-\t%s\t%s\n' "$round" "$position" "$variant" "$make" "$make" "$make_log" "$load_before" "$load_after" >>"$scratch/samples.tsv"
+      discard
+      continue
+    fi
+    if [[ $variant == ckpt-* ]]; then
+      python3 - "$log.stdout" "$round" "$variant" >>"$scratch/stages.tsv" <<'STAGES'
+import json, sys
+for stage, ms in json.load(open(sys.argv[1]))["elapsed_ms"].items():
+    print(sys.argv[2], sys.argv[3], stage, ms, sep="\t")
+STAGES
+    fi
     run nice git -C "$out" status --porcelain
     status=$elapsed; status_log=$log
     [[ ! -s $log.stdout ]] || { echo "bench: dirty tree, see $log.stdout" >&2; exit 1; }
@@ -171,14 +210,21 @@ for ((round=0; round<=runs; round++)); do
   done
 done
 sha256sum -c "$scratch/binary.sha256"
-python3 - "$scratch/samples.tsv" <<'SUMMARY' >"$scratch/summary.txt"
+python3 - "$scratch/samples.tsv" "$scratch/stages.tsv" <<'SUMMARY' >"$scratch/summary.txt"
 import csv, statistics, sys
 rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
-print("variant make_median status_median ready_median ready_min (ms; excludes round 0)")
+print("variant make_median status_median ready_median ready_min ready_max (ms; excludes round 0; cp-a has no status)")
 for variant in dict.fromkeys(r["variant"] for r in rows):
     samples = [r for r in rows if r["variant"] == variant and int(r["round"]) > 0]
-    values = [statistics.median(int(r[k]) for r in samples) for k in ("make_ms", "status_ms", "ready_ms")]
-    print(variant, *values, min(int(r["ready_ms"]) for r in samples))
+    values = [statistics.median(int(r[k]) for r in samples) if samples[0][k] != "-" else "-"
+              for k in ("make_ms", "status_ms", "ready_ms")]
+    ready = [int(r["ready_ms"]) for r in samples]
+    print(variant, *values, min(ready), max(ready))
+stages = [r for r in csv.DictReader(open(sys.argv[2]), delimiter="\t") if int(r["round"]) > 0]
+print("\nvariant stage median_ms (ckpt's own elapsed_ms; dotted steps nest, steps may overlap)")
+for variant in dict.fromkeys(r["variant"] for r in stages):
+    for stage in dict.fromkeys(r["stage"] for r in stages if r["variant"] == variant):
+        print(variant, stage, statistics.median(int(r["ms"]) for r in stages if r["variant"] == variant and r["stage"] == stage))
 SUMMARY
 cat "$scratch/summary.txt"
 # Optional syscall evidence is separate from measured samples.
@@ -188,7 +234,10 @@ if [[ ${BENCH_STRACE:-0} == 1 ]]; then
   run sync
   run strace -f -c -o "$scratch/strace-ckpt.txt" "$bin" ws new traced --path "$scratch/src.ws/traced" --rev "$commit" --no-sync
   run sync
+  run strace -f -c -o "$scratch/strace-ckpt-synced.txt" "$bin" ws new traced-synced --path "$scratch/src.ws/traced-synced" --rev "$commit"
+  run sync
   run strace -f -c -o "$scratch/strace-git.txt" git worktree add -q -b gtraced "$scratch/src.ws/gtraced" "$commit"
 fi
+{ printf 'uptime_end=%s\n' "$(uptime)"; grep '^Cached:' /proc/meminfo; } >>"$scratch/metadata.txt"
 printf 'complete\n' >"$scratch/SUCCESS"
 echo "samples and provenance retained: $scratch"
