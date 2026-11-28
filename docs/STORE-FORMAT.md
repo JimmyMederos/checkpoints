@@ -944,7 +944,11 @@ link) and `binding` is the SHA-256 of one line per row `<git mode octal>
 <git blob id> <sha256 | "link"> <size> <path>` (gitlinks `160000 - - 0
 <path>`). A reader uses an entry only when the binding recomputed from the
 tree as it reads it now matches and the checkpoint's record exists; anything
-else is a miss (the tree is imported again).
+else is a miss (the tree is imported again). `ws new` trusts a matching
+entry's pairing of content address and git blob id (the import computed
+both from the same bytes) and does not hash the files it writes as git
+blobs again; the binding is unkeyed, so it detects damage and staleness,
+not a deliberate rewrite by a writer of the store (HAZARDS H146).
 
 Workspace rescue heads are collected by age (30 days from reclaim by default,
 configurable in `store.json`); a live workspace's head is never closed. Tests:

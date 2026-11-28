@@ -177,7 +177,15 @@ impl Run<'_> {
             mtime: None,
             ..FreshOptions::default()
         };
-        let checked = crate::create::GitChecked::new(&reader.blobs, &sub_tree, &sub)?;
+        // The checkout manifest is the checkpoint's own, read from the
+        // store, not a cache entry bound to this tree: every blob is hashed
+        // as a git blob too (H146, H152).
+        let checked = crate::create::GitChecked::new(
+            &reader.blobs,
+            &sub_tree,
+            &sub,
+            crate::create::BlobCheck::Rehash,
+        )?;
         let written = write_fresh_tree(&mut fresh, &rplan, &checked, &options, false)?;
         if let Some((path, _)) = written.inert.first() {
             return Err(fail(

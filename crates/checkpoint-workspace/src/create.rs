@@ -105,7 +105,7 @@ mod target;
 
 pub(crate) use execute::checkpoint_for;
 pub use execute::execute;
-pub(crate) use fast::GitChecked;
+pub(crate) use fast::{BlobCheck, GitChecked};
 pub use plan::plan;
 pub(crate) use plan::{
     checkout_transforms, manifest_for_checkout, plan_source, refuse_unregistrable, AttrCheck,

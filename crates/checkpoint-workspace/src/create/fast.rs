@@ -394,10 +394,13 @@ pub(super) fn stage(
     };
     let sync_each = durable && !checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE;
     laps.lap("write.plan");
-    // Every blob is checked against the git object id the index will name
-    // for its path as it is written: the index is true by construction,
-    // whatever the cache or the checkpoint says (HAZARDS H146).
-    let checked = GitChecked::new(&reader.blobs, tree, &checkout)?;
+    // Every blob is bound to the git object id the index will name for its
+    // path as it is written: the index is true by construction (HAZARDS
+    // H146). `manifest` is either this run's import or a cache entry
+    // `import::lookup` bound to this tree; both pair each content address
+    // with the git id of the very bytes import hashed both ways, so the
+    // store's SHA-256 check of each blob read is the one hash per file.
+    let checked = GitChecked::new(&reader.blobs, tree, &checkout, BlobCheck::ImportBound)?;
     // Each regular file's stat comes back from the descriptor it was written
     // through, after its last change (mode, pinned mtime): the index is
     // built from it with no second look by path.
@@ -498,12 +501,32 @@ pub(super) fn stage(
     ))
 }
 
-/// The store's blobs, each also hashed as a git blob and compared with the
-/// id the commit's tree has at the paths that name it.
+/// How each blob read for a tree is tied to the git id the index names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlobCheck {
+    /// The manifest's content addresses come from this run's import, or
+    /// from a cache entry [`import::lookup`] accepted for this tree: import
+    /// read every blob through gitread (SHA-1DC against its id) and took
+    /// the SHA-256 of the same bytes, and the entry's binding digest ties
+    /// each address to the path, mode and git id the tree has now. The
+    /// store re-hashes every blob it serves against its SHA-256 address, so
+    /// the bytes are the ones import paired with that git id: no second
+    /// hash. Trusts that the store was not rewritten consistently by
+    /// someone able to write it (HAZARDS H146).
+    ImportBound,
+    /// The manifest is not bound to the tree by import (recycle reads the
+    /// checkpoint's own manifest from the store): every blob is also hashed
+    /// as a git blob and compared with the id the tree names.
+    Rehash,
+}
+
+/// The store's blobs, each tied to the id the commit's tree has at the
+/// paths that name it ([`BlobCheck`]).
 pub(crate) struct GitChecked<'a> {
     inner: &'a checkpoint_cas::BlobReader,
     /// Content address -> git blob id.
     expect: std::collections::HashMap<String, Oid>,
+    check: BlobCheck,
 }
 
 pub(super) fn content_mismatch(why: String) -> CheckpointError {
@@ -524,6 +547,7 @@ impl<'a> GitChecked<'a> {
         inner: &'a checkpoint_cas::BlobReader,
         tree: &GitTree,
         manifest: &TreeManifest,
+        check: BlobCheck,
     ) -> Result<GitChecked<'a>, CheckpointError> {
         let rows: std::collections::HashMap<&str, &import::Row> =
             tree.rows.iter().map(|r| (r.path.as_str(), r)).collect();
@@ -566,7 +590,11 @@ impl<'a> GitChecked<'a> {
                 }
             }
         }
-        Ok(GitChecked { inner, expect })
+        Ok(GitChecked {
+            inner,
+            expect,
+            check,
+        })
     }
 }
 
@@ -581,6 +609,11 @@ impl checkpoint_reconcile::VerifiedBlobs for GitChecked<'_> {
             .expect
             .get(hash.as_str())
             .ok_or_else(|| content_mismatch(format!("{} is not expected", hash.as_str())))?;
+        if self.check == BlobCheck::ImportBound {
+            // `read_verified` above re-hashed the bytes against `hash`, the
+            // address import paired with `want` (see `BlobCheck`).
+            return Ok(bytes);
+        }
         let got = checkpoint_gitread::hash_object("blob", &bytes)
             .map_err(|e| content_mismatch(e.to_string()))?;
         if &got != want {

@@ -954,11 +954,17 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   reader cannot read (a SHA-256 one, say), and a tree it cannot import.
   `text`, `text=auto`, `eol=lf`, `binary` and every attribute git does not use
   for conversion keep the fast path. The output (`method`,
-  `fallback_reason`) says which ran and why. On the fast path every blob is
-  also hashed as a git blob as it is written and compared with the id the
-  commit names for its path, so the index is true by construction; a stored
-  copy that disagrees refuses `ws/new-content-mismatch` before anything is
-  placed and is forgotten (the next run imports afresh).
+  `fallback_reason`) says which ran and why. On the fast path the index is
+  true by construction, with one hash per file: the import hashes every
+  blob both ways (its git id, its SHA-256 content address) and its cache
+  entry binds each pair to the commit's tree; a run that reuses the entry
+  checks it against the tree as read now (a damaged or stale one is a miss:
+  the tree is imported again) and writes each file from bytes the store
+  re-hashed against their SHA-256 address. A stored copy that names one
+  content address for two git blobs refuses `ws/new-content-mismatch` before
+  anything is placed and is forgotten (the next run imports afresh). The
+  cache guards against damage and staleness, not against someone who can
+  write the store (docs/HAZARDS.md H146).
 - **Registered, then placed.** ckpt never runs `git worktree add` or `git
   worktree repair`. Everything is built privately first: the registration
   in P, `<common>/ckpt-staging/.ckpt-wsnew-<ws>-<op>/` (`commondir`, `gitdir` naming

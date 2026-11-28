@@ -27,14 +27,34 @@
 //! tree as gitread reads it NOW matches and the checkpoint's record still
 //! exists (its manifest is not read); anything else (a missing or damaged
 //! file, a collected checkpoint, a digest that does not match) is a miss and
-//! the tree is imported again. The digest is not a secret: anyone who can
-//! write the store can rewrite the entry and its digest together, so it
-//! guards against staleness and damage, not forgery. What makes the
-//! workspace true is that `ws new` hashes every blob it writes as a git
-//! blob and compares it with the id the tree names for that path (HAZARDS
-//! H145, H146). The `cache/` member is
-//! derived and non-authoritative (STORE-FORMAT §2): deleting it costs one
-//! import.
+//! the tree is imported again.
+//!
+//! # The trust boundary (HAZARDS H146)
+//!
+//! The pairing of a content address with a git blob id is verified once,
+//! here: the import hashes the same bytes both ways (gitread checks them
+//! against the blob id with SHA-1DC as it inflates them; the SHA-256 is
+//! taken of that buffer), and the binding digest records each pair with
+//! the row's path, mode and size. Recomputing the digest from the tree as
+//! gitread reads it now is the same check as storing the git id beside
+//! each address and comparing it with the id the tree names at that path
+//! (the cache contributes only fixed-format fields: 64 hex digits and a
+//! decimal size), and it also catches a damaged or truncated file, an entry
+//! filed under the wrong tree, and rows out of order. `ws new` then trusts
+//! an accepted entry: each blob it writes is checked once, by the store's
+//! own re-hash against its SHA-256 address, and not hashed again as a git
+//! blob (`BlobCheck::ImportBound` in `create::fast`). Recycle reads the
+//! checkpoint's own manifest, not an entry, and keeps hashing every blob as
+//! a git blob too.
+//!
+//! The digest is not a secret: anyone who can write the store can rewrite
+//! an entry and its digest together (or the objects, or the import's code),
+//! so this guards against damage, staleness and bugs, not against someone
+//! who can write `.checkpoints`. A hit whose blob is missing or corrupt in
+//! the store still refuses (`cas/corrupt-object`, `cas/missing-object`);
+//! `ckpt verify` and the other store commands keep their full checks.
+//! The `cache/` member is derived and non-authoritative (STORE-FORMAT §2):
+//! deleting it costs one import.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -218,6 +238,9 @@ fn cache_rel(tree: &Oid) -> String {
 /// blob ids come from the tree itself, and the binding digest over both
 /// (computed by the import from the bytes it read) must match. A link's
 /// target is read from the repository again (its id is checked there).
+/// `ws new` writes from the manifest returned here without hashing its
+/// blobs as git blobs again (see the module docs): this check is what
+/// binds each content address to the git id the index will name.
 pub fn lookup(store: &Path, repo: &GitRepo, tree: &GitTree) -> Option<(String, TreeManifest)> {
     let authority = PlatformRootedDir::open(store).ok()?;
     let bytes = authority
