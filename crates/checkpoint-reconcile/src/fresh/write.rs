@@ -35,6 +35,43 @@ where
     D: DirHandle + Sync,
     S: VerifiedBlobs + Sync + ?Sized,
 {
+    write_tree(tree, plan, blobs, options, sync_each, false).map(|(report, _)| report)
+}
+
+/// Each regular file [`write_fresh_tree_stat`] wrote: its path and the
+/// `fstat` of the descriptor it was written through, after its last change
+/// ([`FreshDir::write_file_at_stat`]). In no particular order.
+pub type WrittenStats = Vec<(String, std::fs::Metadata)>;
+
+/// [`write_fresh_tree`], also returning the stat of every regular file it
+/// wrote, taken on the file's own descriptor (links have none: whoever
+/// needs theirs `lstat`s them).
+pub fn write_fresh_tree_stat<D, S>(
+    tree: &mut FreshTree<D>,
+    plan: &ReconcilePlan,
+    blobs: &S,
+    options: &FreshOptions,
+    sync_each: bool,
+) -> Result<(FreshReport, WrittenStats), CheckpointError>
+where
+    D: DirHandle + Sync,
+    S: VerifiedBlobs + Sync + ?Sized,
+{
+    write_tree(tree, plan, blobs, options, sync_each, true)
+}
+
+fn write_tree<D, S>(
+    tree: &mut FreshTree<D>,
+    plan: &ReconcilePlan,
+    blobs: &S,
+    options: &FreshOptions,
+    sync_each: bool,
+    stat: bool,
+) -> Result<(FreshReport, WrittenStats), CheckpointError>
+where
+    D: DirHandle + Sync,
+    S: VerifiedBlobs + Sync + ?Sized,
+{
     // Every directory a creation needs, ancestors included, sorted so a
     // parent precedes its children ("a" < "a/b"). Manifests record no
     // directories, so an empty one is not part of any checkpoint.
@@ -88,9 +125,11 @@ where
     let stop = AtomicBool::new(false);
     let failure: Mutex<Option<(usize, CheckpointError)>> = Mutex::new(None);
     let totals = Mutex::new(FreshReport::default());
+    let stats: Mutex<WrittenStats> = Mutex::new(Vec::new());
 
     let worker = || {
         let mut mine = FreshReport::default();
+        let mut my_stats: WrittenStats = Vec::new();
         'claims: loop {
             let claim = next.fetch_add(1, Ordering::Relaxed);
             let Some((dir_rel, indices)) = units.get(claim) else {
@@ -117,10 +156,21 @@ where
                 if stop.load(Ordering::Relaxed) {
                     break 'claims;
                 }
-                match write_one(&dir, &effects[index], blobs, options, &gate, sync_each) {
-                    Ok(Written::File(bytes)) => {
+                match write_one(
+                    &dir,
+                    &effects[index],
+                    blobs,
+                    options,
+                    &gate,
+                    sync_each,
+                    stat,
+                ) {
+                    Ok(Written::File(bytes, meta)) => {
                         mine.files += 1;
                         mine.bytes += bytes;
+                        if let Some(meta) = meta {
+                            my_stats.push((effects[index].path().to_string(), meta));
+                        }
                     }
                     Ok(Written::Link) => mine.links += 1,
                     Err(err) => {
@@ -137,6 +187,13 @@ where
         all.files += mine.files;
         all.links += mine.links;
         all.bytes += mine.bytes;
+        drop(all);
+        if !my_stats.is_empty() {
+            stats
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .append(&mut my_stats);
+        }
     };
     if threads <= 1 {
         worker();
@@ -160,11 +217,15 @@ where
             _ => None,
         })
         .collect();
-    Ok(report)
+    Ok((
+        report,
+        stats.into_inner().unwrap_or_else(|p| p.into_inner()),
+    ))
 }
 
 enum Written {
-    File(u64),
+    /// Bytes written, and the file's stat when it was asked for.
+    File(u64, Option<std::fs::Metadata>),
     Link,
 }
 
@@ -177,6 +238,7 @@ fn write_one<D, S>(
     options: &FreshOptions,
     gate: &InFlight,
     sync_each: bool,
+    stat: bool,
 ) -> Result<Written, CheckpointError>
 where
     D: DirHandle,
@@ -224,8 +286,13 @@ where
                 return Err(size_mismatch(&hash, expected, bytes.len() as u64));
             }
             let mode = mode.filter(|_| options.mode_observable);
-            dir.write_file_at(path, &bytes, mode, sync_each, options.mtime)?;
-            Ok(Written::File(bytes.len() as u64))
+            let meta = if stat {
+                Some(dir.write_file_at_stat(path, &bytes, mode, sync_each, options.mtime)?)
+            } else {
+                dir.write_file_at(path, &bytes, mode, sync_each, options.mtime)?;
+                None
+            };
+            Ok(Written::File(bytes.len() as u64, meta))
         }
         other => Err(error::refusal(
             "materialize/unexpected-effect",

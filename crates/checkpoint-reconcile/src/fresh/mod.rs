@@ -78,7 +78,7 @@
 mod stage;
 mod write;
 pub use stage::{materialize_new_tree, stage_new_tree, StagedTree};
-pub use write::write_fresh_tree;
+pub use write::{write_fresh_tree, write_fresh_tree_stat, WrittenStats};
 
 use crate::engine::{default_write_threads, BlobSource, DEFAULT_MAX_BLOB_BYTES};
 use crate::manifest::{TreeManifest, TreeObservation};
