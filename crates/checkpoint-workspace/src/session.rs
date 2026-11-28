@@ -135,6 +135,34 @@ pub fn settled_scope_state(unit: &str) -> ScopeState {
 /// state, and an active scope (empty or not) are not. A systemctl that does
 /// not answer in time is stopped, and that is cannot-tell too.
 pub fn scope_state(unit: &str) -> ScopeState {
+    ask_again_while_gone(SCOPE_ASKS, |gone| ask_scope(unit, gone))
+}
+
+/// How many times systemd is asked about a scope whose control group was
+/// gone by the time it was read.
+const SCOPE_ASKS: u32 = 3;
+
+/// Ask again while the control group systemd named was gone when its
+/// `cgroup.procs` came to be read. Only systemd removes a scope's group, so
+/// the scope changed between the answer and the read (its last process left
+/// and systemd collected it); that answer is stale and systemd's next one
+/// counts. Gone alone never reads as ended: a group missing at every ask
+/// (the cgroup tree mounted elsewhere) stays cannot-tell (H117).
+fn ask_again_while_gone(asks: u32, mut ask: impl FnMut(&mut bool) -> ScopeState) -> ScopeState {
+    let mut asked = 0;
+    loop {
+        let mut gone = false;
+        let state = ask(&mut gone);
+        asked += 1;
+        if !gone || asked >= asks {
+            return state;
+        }
+    }
+}
+
+/// One ask of [`scope_state`]; `gone` is set when the control group systemd
+/// named did not exist when it was read.
+fn ask_scope(unit: &str, gone: &mut bool) -> ScopeState {
     let out = match systemctl(&[
         "--user",
         "show",
@@ -155,7 +183,10 @@ pub fn scope_state(unit: &str) -> ScopeState {
     judge(&String::from_utf8_lossy(&out.stdout), |group| {
         std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.procs"))
             .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count() as u64)
-            .map_err(|err| err.to_string())
+            .map_err(|err| {
+                *gone = err.kind() == std::io::ErrorKind::NotFound;
+                err.to_string()
+            })
     })
 }
 
@@ -171,7 +202,7 @@ fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
 
 /// The decision, apart from where its inputs come from (`show` output and a
 /// way to count a control group's processes).
-fn judge(show: &str, count: impl Fn(&str) -> Result<u64, String>) -> ScopeState {
+fn judge(show: &str, count: impl FnOnce(&str) -> Result<u64, String>) -> ScopeState {
     let field = |key: &str| {
         show.lines()
             .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
@@ -263,6 +294,40 @@ mod tests {
             judge(&show("loaded", "active", "/a.scope"), unreadable),
             ScopeState::CannotTell(_)
         ));
+    }
+
+    #[test]
+    fn a_group_gone_when_read_is_asked_again_and_never_ended_alone() {
+        let gone = || ScopeState::CannotTell("the scope's processes could not be read".into());
+        // Gone once (the scope was collected after systemd answered), then
+        // systemd says it ended: ended.
+        let mut asked = 0;
+        let state = ask_again_while_gone(3, |g| {
+            asked += 1;
+            *g = asked == 1;
+            if asked == 1 {
+                gone()
+            } else {
+                ScopeState::Ended
+            }
+        });
+        assert_eq!((state, asked), (ScopeState::Ended, 2));
+        // Gone at every ask: cannot tell, after a bounded number of asks.
+        let mut asked = 0;
+        let state = ask_again_while_gone(3, |g| {
+            asked += 1;
+            *g = true;
+            gone()
+        });
+        assert!(matches!(state, ScopeState::CannotTell(_)), "{state:?}");
+        assert_eq!(asked, 3);
+        // Any other answer is taken as it is, first time.
+        let mut asked = 0;
+        let state = ask_again_while_gone(3, |_| {
+            asked += 1;
+            ScopeState::Running { processes: 2 }
+        });
+        assert_eq!((state, asked), (ScopeState::Running { processes: 2 }, 1));
     }
 
     #[test]
