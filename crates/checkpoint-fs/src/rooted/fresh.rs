@@ -496,6 +496,37 @@ impl<D: DirHandle> FreshDir<'_, D> {
         sync: bool,
         mtime: Option<std::time::SystemTime>,
     ) -> Result<(), CheckpointError> {
+        self.write_file_open(rel, bytes, mode, sync, mtime)
+            .map(drop)
+    }
+
+    /// [`Self::write_file_at`], returning the file's metadata from an
+    /// `fstat` of the descriptor its bytes were written through, taken after
+    /// every change this makes to it (mode, bytes, mtime, sync): the stat of
+    /// exactly the inode that holds these bytes, as it is left, whatever the
+    /// name `rel` holds by the time anyone looks. `ws new` builds the git
+    /// index from it (HAZARDS H146).
+    pub fn write_file_at_stat(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        sync: bool,
+        mtime: Option<std::time::SystemTime>,
+    ) -> Result<std::fs::Metadata, CheckpointError> {
+        let file = self.write_file_open(rel, bytes, mode, sync, mtime)?;
+        file.metadata().map_err(|e| io_err(e, "stat file", rel))
+    }
+
+    /// The work of [`Self::write_file_at`], handing back the still-open file.
+    fn write_file_open(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        sync: bool,
+        mtime: Option<std::time::SystemTime>,
+    ) -> Result<std::fs::File, CheckpointError> {
         let os = OsStr::new(self.name_in(rel)?);
         let dir = self.handle.get();
         let mut file = match mode {
@@ -519,7 +550,7 @@ impl<D: DirHandle> FreshDir<'_, D> {
             file.sync_all().map_err(|e| io_err(e, "sync file", rel))?;
         }
         let _ = self.tree;
-        Ok(())
+        Ok(file)
     }
 
     /// Create the symlink `rel` (an entry of this directory) → `target`. The
@@ -563,6 +594,57 @@ mod fresh_tests {
         assert!(base.join("t/a/b").is_dir(), "mkdirat ran");
         tree.discard(Vec::<&str>::new()).unwrap();
         assert_eq!(std::fs::read_dir(base.join("t")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The stat `write_file_at_stat` hands back is taken after the file's
+    /// last change: what `lstat` of the placed name says (the git index
+    /// claims it, HAZARDS H146), the mode and pinned mtime included.
+    #[test]
+    fn the_stat_of_a_written_file_is_what_lstat_sees_after() {
+        use std::os::unix::fs::MetadataExt;
+        let base =
+            std::env::temp_dir().join(format!("ckpt-fresh-stat-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = crate::StdRootedDir::open(&base).unwrap();
+        let mut tree = root.create_fresh_tree("t").unwrap();
+        tree.create_dirs(["d"]).unwrap();
+        let pinned = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 999_999_999);
+        let dir = tree.open_dir("d").unwrap();
+        let got = dir
+            .write_file_at_stat("d/x", b"hello", Some(0o755), false, Some(pinned))
+            .unwrap();
+        drop(dir);
+        let after = std::fs::symlink_metadata(base.join("t/d/x")).unwrap();
+        assert!(got.file_type().is_file());
+        assert_eq!(got.mode() & 0o777, 0o755);
+        assert_eq!(got.len(), 5);
+        assert_eq!(
+            (got.mtime(), got.mtime_nsec()),
+            (1_700_000_000, 999_999_999)
+        );
+        for (what, a, b) in [
+            ("ino", got.ino(), after.ino()),
+            ("dev", got.dev(), after.dev()),
+            ("mode", u64::from(got.mode()), u64::from(after.mode())),
+            ("size", got.size(), after.size()),
+            ("mtime", got.mtime() as u64, after.mtime() as u64),
+            (
+                "mtime_nsec",
+                got.mtime_nsec() as u64,
+                after.mtime_nsec() as u64,
+            ),
+            ("ctime", got.ctime() as u64, after.ctime() as u64),
+            (
+                "ctime_nsec",
+                got.ctime_nsec() as u64,
+                after.ctime_nsec() as u64,
+            ),
+        ] {
+            assert_eq!(a, b, "{what}");
+        }
+        drop(tree);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

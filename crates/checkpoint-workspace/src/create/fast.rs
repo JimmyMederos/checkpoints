@@ -7,11 +7,15 @@ use super::*;
 pub(super) type StatRow = (Vec<u8>, u32, [u8; 20], Option<u64>);
 
 /// Stat of every entry of `rows` under `root`, in parallel, each checked
-/// against what was written.
+/// against what was written. A regular file's stat is the one `written`
+/// carries (the `fstat` of the descriptor it was written through, after its
+/// last change) when there is one; anything else (a link, a gitlink's
+/// directory) is `lstat`ed by path.
 #[cfg(unix)]
 pub(super) fn stat_rows(
     root: &Path,
     rows: &[StatRow],
+    written: &std::collections::HashMap<&str, &std::fs::Metadata>,
     threads: usize,
 ) -> Result<Vec<index::IndexEntry>, CheckpointError> {
     use std::os::unix::ffi::OsStrExt;
@@ -24,16 +28,29 @@ pub(super) fn stat_rows(
                 s.spawn(move || {
                     let mut out = Vec::with_capacity(part.len());
                     for (path, mode, oid, size) in part {
-                        let full = root.join(std::ffi::OsStr::from_bytes(path));
-                        let meta = std::fs::symlink_metadata(&full).map_err(|e| {
-                            fail(
-                                "ws/new-index",
-                                format!(
-                                    "{} could not be read back for the index: {e}",
-                                    String::from_utf8_lossy(path)
-                                ),
-                            )
-                        })?;
+                        let carried = match *mode {
+                            MODE_LINK | MODE_GITLINK => None,
+                            _ => std::str::from_utf8(path)
+                                .ok()
+                                .and_then(|p| written.get(p).copied()),
+                        };
+                        let looked;
+                        let meta = match carried {
+                            Some(meta) => meta,
+                            None => {
+                                let full = root.join(std::ffi::OsStr::from_bytes(path));
+                                looked = std::fs::symlink_metadata(&full).map_err(|e| {
+                                    fail(
+                                        "ws/new-index",
+                                        format!(
+                                            "{} could not be read back for the index: {e}",
+                                            String::from_utf8_lossy(path)
+                                        ),
+                                    )
+                                })?;
+                                &looked
+                            }
+                        };
                         // What is there must be what was just written: the
                         // index is about to say so.
                         let kind_ok = match *mode {
@@ -59,7 +76,7 @@ pub(super) fn stat_rows(
                             path: path.clone(),
                             mode: *mode,
                             oid: *oid,
-                            stat: index::EntryStat::of(&meta),
+                            stat: index::EntryStat::of(meta),
                         });
                     }
                     Ok(out)
@@ -85,6 +102,7 @@ pub(super) fn stat_rows(
 pub(super) fn stat_rows(
     _root: &Path,
     _rows: &[StatRow],
+    _written: &std::collections::HashMap<&str, &std::fs::Metadata>,
     _threads: usize,
 ) -> Result<Vec<index::IndexEntry>, CheckpointError> {
     Err(fail("ws/new-index", "the index is built on Unix only"))
@@ -380,7 +398,11 @@ pub(super) fn stage(
     // for its path as it is written: the index is true by construction,
     // whatever the cache or the checkpoint says (HAZARDS H146).
     let checked = GitChecked::new(&reader.blobs, tree, &checkout)?;
-    let written = write_fresh_tree(&mut fresh, &rplan, &checked, &options, sync_each)?;
+    // Each regular file's stat comes back from the descriptor it was written
+    // through, after its last change (mode, pinned mtime): the index is
+    // built from it with no second look by path.
+    let (written, stats) =
+        write_fresh_tree_stat(&mut fresh, &rplan, &checked, &options, sync_each)?;
     laps.lap("write.files");
     if let Some((path, _)) = written.inert.first() {
         return Err(fail(
@@ -411,7 +433,13 @@ pub(super) fn stage(
     let root = fresh.finish();
     // The marker is not written here: `prepare_tree` writes it, durably,
     // on both paths, after it is excluded from git (H159).
-    // The index, from the stat of each entry in the private container.
+    // The index, from the stat of each entry in the private container: a
+    // file's from its own descriptor, taken as it was written; a link's and
+    // a gitlink directory's by `lstat`.
+    let stats: std::collections::HashMap<&str, &std::fs::Metadata> = stats
+        .iter()
+        .map(|(path, meta)| (path.as_str(), meta))
+        .collect();
     let sizes: std::collections::HashMap<&str, u64> = checkout
         .entries()
         .iter()
@@ -438,7 +466,12 @@ pub(super) fn stage(
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let tree_path = parent_path.join(&sname).join("tree");
-    let entries = stat_rows(&tree_path, &rows, run.plan.request.threads.clamp(1, 8))?;
+    let entries = stat_rows(
+        &tree_path,
+        &rows,
+        &stats,
+        run.plan.request.threads.clamp(1, 8),
+    )?;
     let index_bytes = index::encode(&entries)?;
     laps.lap("write.index");
     let mut synced = false;
