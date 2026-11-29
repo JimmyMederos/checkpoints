@@ -124,6 +124,22 @@ fn openat2_unsupported() -> io::Error {
 #[doc(hidden)]
 pub static FORCE_COMPONENT_WALK: AtomicBool = AtomicBool::new(false);
 
+/// The buffers [`DirHandle::entries_whole`] tries, smallest first: 32 KiB
+/// (glibc's readdir buffer) holds some 600 short names, 1 MiB some 20 000.
+const WHOLE_LISTING_BUFFERS: [usize; 3] = [32 << 10, 256 << 10, 1 << 20];
+
+fn entry_kind(file_type: FileType) -> EntryKind {
+    match file_type {
+        FileType::RegularFile => EntryKind::File,
+        FileType::Directory => EntryKind::Dir,
+        FileType::Symlink => EntryKind::Symlink,
+        FileType::Unknown => EntryKind::Unknown,
+        FileType::Fifo | FileType::Socket | FileType::BlockDevice | FileType::CharacterDevice => {
+            EntryKind::Other
+        }
+    }
+}
+
 /// A directory handle pinned by an open descriptor.
 pub struct StdDir {
     file: File,
@@ -167,25 +183,49 @@ impl StdDir {
             if name == b"." || name == b".." {
                 continue;
             }
-            let kind = match entry.file_type() {
-                FileType::RegularFile => EntryKind::File,
-                FileType::Directory => EntryKind::Dir,
-                FileType::Symlink => EntryKind::Symlink,
-                FileType::Unknown => EntryKind::Unknown,
-                FileType::Fifo
-                | FileType::Socket
-                | FileType::BlockDevice
-                | FileType::CharacterDevice => EntryKind::Other,
-            };
             let info = DirEntryInfo {
                 name: OsString::from_vec(name.to_vec()),
-                kind,
+                kind: entry_kind(entry.file_type()),
             };
             if !each(info)? {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// One attempt at [`DirHandle::entries_whole`] with a `size`-byte
+    /// buffer: `Ok(None)` when the listing took more than one `getdents`.
+    fn entries_in_one_call(&self, size: usize) -> io::Result<Option<Vec<DirEntryInfo>>> {
+        // A fresh description: its own offset, at the start.
+        let fd = rustix::fs::openat(
+            &self.file,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); size];
+        let mut dir = rustix::fs::RawDir::new(&fd, &mut buf);
+        let mut out = Vec::new();
+        while let Some(entry) = dir.next() {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                out.push(DirEntryInfo {
+                    name: OsString::from_vec(name.to_vec()),
+                    kind: entry_kind(entry.file_type()),
+                });
+            }
+            // The first call's entries are all taken: the listing is whole
+            // only if the next call finds the end of the directory.
+            if dir.is_buffer_empty() {
+                return match dir.next() {
+                    None => Ok(Some(out)),
+                    Some(next) => next.map(|_| None).map_err(io::Error::from),
+                };
+            }
+        }
+        Ok(Some(out))
     }
 
     fn open_child(&self, name: &OsStr, extra: OFlags) -> io::Result<File> {
@@ -419,6 +459,15 @@ impl DirHandle for StdDir {
             Ok(true)
         })?;
         Ok(out)
+    }
+
+    /// Each buffer of [`WHOLE_LISTING_BUFFERS`] in turn until one call
+    /// holds the whole directory. Any error gives `None` ([`Self::entries`]
+    /// reports it).
+    fn entries_whole(&self) -> Option<Vec<DirEntryInfo>> {
+        WHOLE_LISTING_BUFFERS
+            .iter()
+            .find_map(|&size| self.entries_in_one_call(size).ok().flatten())
     }
 
     /// The genuinely incremental enumeration:

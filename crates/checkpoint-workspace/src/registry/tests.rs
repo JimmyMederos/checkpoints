@@ -788,3 +788,27 @@ fn a_listing_taken_while_records_are_rewritten_holds_each_record_once() {
         &bad[..bad.len().min(5)]
     );
 }
+
+/// A reclaim writes its intent under the store lock after judging, again
+/// under that lock, that no workspace lives inside its tree. A `ws new` whose
+/// intent comes after that must not build inside the tree being reclaimed.
+#[test]
+fn a_new_workspace_is_refused_inside_a_tree_being_reclaimed() {
+    let sb = Sandbox::new("new-in-reclaiming");
+    let reg = sb.registry();
+    let outer = adopt(&reg, &sb.tree("outer")).record;
+    let mut creating = outer.clone();
+    creating.workspace_id = "ws-00000000000000aa".into();
+    creating.name = "inner".into();
+    creating.path = format!("{}/inner", outer.path);
+    creating.state = STATE_CREATING.into();
+    let mut reclaiming = outer.clone();
+    reclaiming.state = STATE_RECLAIMING.into();
+    reg.write_locked(&reclaiming).unwrap();
+    let err = reg.begin_create(&creating).unwrap_err();
+    assert_eq!(err.code, "ws/new-path-claimed", "{}", err.message);
+    assert!(reg.resolve("inner").is_err(), "nothing was written");
+    // Not being reclaimed, a workspace inside another is allowed.
+    reg.write_locked(&outer).unwrap();
+    reg.begin_create(&creating).unwrap();
+}

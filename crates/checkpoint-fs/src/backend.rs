@@ -481,6 +481,18 @@ pub trait DirHandle: Sized {
     /// Enumerate this directory's entries.
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>>;
 
+    /// [`Self::entries`] as one snapshot: read in a single `getdents` call,
+    /// which holds the directory's lock, so no rename, create or unlink in
+    /// it lands inside the listing. A listing read in several calls is not
+    /// one: on tmpfs a name renamed over while it is read can come back
+    /// twice or not at all. `None` when no snapshot was taken (a backend
+    /// without one, a directory past the largest buffer, the read failing,
+    /// or the directory changing between the call and the end-of-directory
+    /// check); [`Self::entries`] is then the answer.
+    fn entries_whole(&self) -> Option<Vec<DirEntryInfo>> {
+        None
+    }
+
     /// Enumerate this directory's entries under a cardinality limit,
     /// INCREMENTALLY: the read stops the moment a `(limit + 1)`-th entry
     /// shows up, returning the distinct over-limit error

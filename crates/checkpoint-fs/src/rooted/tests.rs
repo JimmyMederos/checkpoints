@@ -632,3 +632,40 @@ fn no_replace_symlink_preserves_every_occupied_destination() {
         Path::new("../opaque-target")
     );
 }
+
+/// `read_dir_whole` takes the listing in one `getdents` call, growing the
+/// buffer when the first does not reach the end, and lists what `read_dir`
+/// lists: a small directory, one past the first 32 KiB buffer, and one past
+/// the largest buffer (no snapshot, `read_dir`'s listing).
+#[test]
+fn a_whole_listing_is_one_call_and_lists_what_read_dir_lists() {
+    let base = TempDir::new("whole");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let sorted = |entries: Vec<crate::DirEntryInfo>| {
+        let mut names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+        names.sort();
+        names
+    };
+    // 200-byte names: 224 bytes a dirent, so 300 pass 32 KiB and 5000
+    // pass 1 MiB.
+    for (dir, count, whole) in [
+        ("small", 3, true),
+        ("wide", 300, true),
+        ("huge", 5000, false),
+    ] {
+        std::fs::create_dir(base.path().join(dir)).unwrap();
+        for index in 0..count {
+            let name = format!("{index:0>200}");
+            std::fs::write(base.path().join(dir).join(name), b"x").unwrap();
+        }
+        let (entries, got_whole) = root.read_dir_whole(dir).unwrap().unwrap();
+        assert_eq!(got_whole, whole, "{dir}");
+        assert_eq!(entries.len(), count, "{dir}");
+        assert_eq!(
+            sorted(entries),
+            sorted(root.read_dir(dir).unwrap().unwrap()),
+            "{dir}"
+        );
+    }
+    assert!(root.read_dir_whole("absent").unwrap().is_none());
+}

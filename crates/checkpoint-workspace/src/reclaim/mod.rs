@@ -189,6 +189,59 @@ fn paths_overlap_inside(tree: &Path, other: &str) -> bool {
     other != tree && other.starts_with(tree)
 }
 
+/// `ws/contains-workspace` when another live record (a `creating` one
+/// included: `ws new` may be building its tree there) has its path inside
+/// `tree`, the tree of `record`.
+fn contains_workspace(
+    listing: &crate::registry::Listing,
+    record: &Record,
+    tree: &Path,
+) -> Option<Blocker> {
+    let inner: Vec<&str> = listing
+        .records
+        .iter()
+        .filter(|r| {
+            r.workspace_id != record.workspace_id
+                && !crate::registry::is_history(&r.state)
+                && paths_overlap_inside(tree, &r.path)
+        })
+        .map(|r| r.name.as_str())
+        .collect();
+    (!inner.is_empty()).then(|| {
+        Blocker::verdict(
+            "ws/contains-workspace",
+            format!(
+                "registered workspace(s) live inside this tree: {}. Reclaim them first",
+                inner.join(", ")
+            ),
+        )
+    })
+}
+
+impl Registry {
+    /// [`Registry::update`] for the reclaim's intent: the plan's
+    /// `ws/contains-workspace` look was taken without the lock, so a
+    /// workspace registered inside the tree since (or missed by that read)
+    /// refuses here, from the listing under the lock, and nothing is
+    /// written.
+    pub(crate) fn update_unnested<T>(
+        &self,
+        workspace_id: &str,
+        mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
+        self.update_seeing("ws-reclaim", workspace_id, |r, listing| {
+            if let Some(blocker) = contains_workspace(listing, r, Path::new(&r.path)) {
+                return Err(refusal(
+                    blocker.code,
+                    format!("{}; nothing was written", blocker.message),
+                    JsonObject::new(),
+                ));
+            }
+            f(r)
+        })
+    }
+}
+
 /// An interrupted restore (`restore/restore-intent.json` in `store`) whose
 /// directory is this workspace or lies inside it. Reclaiming deletes that
 /// directory, after which `--continue` and `--abort` have nothing to act on and
@@ -527,27 +580,9 @@ pub fn plan(
             ),
         ));
     }
-    // Another registered workspace living inside this one.
-    let inner: Vec<String> = registry
-        .list()?
-        .records
-        .into_iter()
-        .filter(|r| {
-            r.workspace_id != record.workspace_id
-                && !crate::registry::is_history(&r.state)
-                && paths_overlap_inside(&tree, &r.path)
-        })
-        .map(|r| r.name)
-        .collect();
-    if !inner.is_empty() {
-        blockers.push(Blocker::verdict(
-            "ws/contains-workspace",
-            format!(
-                "registered workspace(s) live inside this tree: {}. Reclaim them first",
-                inner.join(", ")
-            ),
-        ));
-    }
+    // Another registered workspace living inside this one. Judged again
+    // under the store lock as the intent is written (`update_unnested`).
+    blockers.extend(contains_workspace(&registry.list()?, &record, &tree));
     // A mount point anywhere in the tree (ignored directories included:
     // they are deleted too) is somebody else's data. Nothing is written
     // before this is known. The status already said the tree cannot be read

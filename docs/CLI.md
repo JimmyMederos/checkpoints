@@ -905,7 +905,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   paths, relative `gitdir`s included), its parent must
   exist and be a directory other users cannot rename entries in
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
-  it may not be inside the store (`ws/new-target-in-store`). The name follows
+  it may not be inside the store (`ws/new-target-in-store`) nor inside a
+  workspace being reclaimed (`ws/new-path-claimed`). The name follows
   `ws adopt`'s rules and must be free (`ws/name-taken`).
 - **Repositories it does not register.** A repository whose refs are kept
   in another backend than files (`extensions.refStorage`, reftable:
