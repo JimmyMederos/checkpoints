@@ -22,8 +22,12 @@ tree included; warm: the tree already imported) then the same `git status`,
 each synced and `--no-sync`, under `nice`, with HOME in the scratch directory
 for both tools. It fails a run whose tree is not clean or that did not take
 the fast path, and reports make, status and ready medians and the ready
-minimum; `BENCH_STRACE=1` adds `strace -f -c` counts of one warm `ws new`
-and one `git worktree add`.
+minimum and maximum. A `cp -a` arm copies an extracted tree of the same commit
+(no status): a one-thread copy reference for the filesystem, not a lower bound. ckpt runs with `--json`, so each
+run's `elapsed_ms` steps are kept in `stages.tsv` and summarized by median.
+`BENCH_STRACE=1` adds `strace -f -c` counts of one warm `ws new` (`--no-sync`
+and synced) and one `git worktree add`. Results from one machine are in
+[bench/](bench/).
 
 `scripts/bench-ws-recycle.sh <git repo> <old rev> <new rev>` measures the
 time to a BUILT workspace: a fresh `ws new` of `<new rev>` plus a build,
