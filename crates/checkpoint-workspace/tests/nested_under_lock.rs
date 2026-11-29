@@ -12,6 +12,7 @@ use checkpoint_store::save::{
 use checkpoint_store::Publisher;
 use checkpoint_workspace::reclaim::{self, Plan, ReclaimOptions};
 use checkpoint_workspace::registry::{AdoptRequest, Record, Registry, STATE_READY};
+#[cfg(unix)]
 use checkpoint_workspace::restore::{self, RestoreOptions};
 
 fn now() -> u64 {
@@ -117,6 +118,10 @@ fn a_workspace_registered_inside_the_tree_after_the_plan_stops_the_reclaim() {
     assert!(tree.join("src/a.rs").exists() && tree.join("inner/b.rs").exists());
 }
 
+// Unix only: `ws` verbs are not supported on Windows yet, and restore's own
+// placement check refuses there first (a `\\?\` verbatim path is taken for
+// a replaced directory), before the re-check this test is about.
+#[cfg(unix)]
 #[test]
 fn a_workspace_registered_around_the_target_after_the_plan_stops_the_restore() {
     let (fx, record) = fixture("restore");
