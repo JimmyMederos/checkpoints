@@ -37,7 +37,9 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
         )
     })?;
     parent.chmod_dir(&sname, 0o700)?;
-    container.create_child_root_exclusive("tree")?;
+    // Held from before git writes anything, so the barrier below reports a
+    // writeback error met by git's checkout too (as H132's review found).
+    let tree = container.create_child_root_exclusive("tree")?;
     let private = PathBuf::from(&run.register_info().private);
     crate::register::admin::checkout(
         &run.plan.common_dir,
@@ -56,7 +58,22 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
                 run.record.name
             ),
         )
-    })
+    })?;
+    // `--sync`: one barrier before anything is published from the tree, as
+    // on the fast path. Without it the record says the tree was never
+    // synced, and a resume in another boot builds it again (H168).
+    if run.plan.request.durability == Durability::Durable {
+        tree.sync_filesystem().map_err(|err| {
+            fail(
+                "ws/new-not-durable",
+                format!(
+                    "the new tree could not be made durable ({}); it was not placed",
+                    err.message
+                ),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// The record becomes `ready`.

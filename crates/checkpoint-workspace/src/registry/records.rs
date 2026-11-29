@@ -384,6 +384,12 @@ impl CreateInfo {
         if let Some(register) = &self.register {
             o.set("register", register.to_json());
         }
+        if let Some(synced) = self.tree_synced {
+            o.set("tree_synced", JsonValue::Bool(synced));
+        }
+        if let Some(boot) = &self.boot_id {
+            o.set("boot_id", JsonValue::from(boot.as_str()));
+        }
         JsonValue::Object(o)
     }
 
@@ -414,6 +420,11 @@ impl CreateInfo {
             started_at: req("started_at")?,
             finished_at: maybe("finished_at"),
             register: RegisterInfo::read(o.get("register"))?,
+            tree_synced: match o.get("tree_synced") {
+                Some(JsonValue::Bool(synced)) => Some(*synced),
+                _ => None,
+            },
+            boot_id: maybe("boot_id"),
         })
     }
 }

@@ -191,7 +191,7 @@ pub(crate) fn next(ev: &Evidence, p: &Planned<'_>) -> Next {
         return match ev.phase.as_str() {
             CREATE_INTENT | RESTORE_STAGED => restart(ev, &found),
             PHASE_BRANCHING => {
-                if !ev.private || !ev.staged_tree {
+                if !ev.private || !ev.staged_tree || ev.staged_torn {
                     return restart(ev, &found);
                 }
                 match ev.branch.as_ref() {
@@ -216,7 +216,7 @@ pub(crate) fn next(ev: &Evidence, p: &Planned<'_>) -> Next {
                     // A published registration found by its lock is taken
                     // up only as published: it names the target, its HEAD
                     // is the planned one, the commit is readable.
-                    Some(admin) if ev.staged_tree => {
+                    Some(admin) if ev.staged_tree && !ev.staged_torn => {
                         let checks = linked(
                             ev.names_target.as_ref(),
                             format!(
@@ -233,7 +233,7 @@ pub(crate) fn next(ev: &Evidence, p: &Planned<'_>) -> Next {
                         }
                     }
                     Some(_) => restart(ev, &found),
-                    None if ev.private && ev.staged_tree => Next::Publish,
+                    None if ev.private && ev.staged_tree && !ev.staged_torn => Next::Publish,
                     None => restart(ev, &found),
                 }
             }
@@ -471,6 +471,7 @@ mod tests {
             staging: true,
             sentinel: false,
             staged_tree: true,
+            staged_torn: false,
             target: Target::Absent,
             branch: branch.then_some(Answer::No),
             branch_lock: branch.then_some(Answer::No),
@@ -528,6 +529,49 @@ mod tests {
         ev.commit = Answer::Yes(());
         assert_eq!(next(&ev, &p), Next::Publish);
     }
+    /// H168: a staged tree written without a barrier in an earlier boot is
+    /// never taken up while nothing was public: every phase that would
+    /// publish or place it builds it again instead (a pristine published
+    /// registration is taken back first; a used one is not this run's).
+    /// Once it may have been public it is placed, never rebuilt.
+    #[test]
+    fn a_staged_tree_from_another_boot_is_built_again_before_it_is_public() {
+        let reg = register();
+        let named = planned(&reg, Some("feature"));
+        let detached = planned(&reg, None);
+        for (phase, p, branch) in [
+            (PHASE_BRANCHING, &named, true),
+            (PHASE_BRANCHING, &detached, false),
+            (PHASE_REGISTERING, &detached, false),
+        ] {
+            let mut ev = evidence(phase, branch, Answer::Yes(()));
+            assert_ne!(next(&ev, p), Next::Restart, "{phase}: the control");
+            ev.staged_torn = true;
+            assert_eq!(next(&ev, p), Next::Restart, "{phase} (branch {branch})");
+        }
+        let admin = PathBuf::from("/c/worktrees/w");
+        let head = crate::register::gitio::Head::Detached(COMMIT.to_string());
+        let mut ev = evidence(PHASE_REGISTERING, false, Answer::Yes(()));
+        ev.admins = Answer::Yes(vec![admin.clone()]);
+        ev.names_target = Some(Answer::Yes(true));
+        ev.head = Some(Answer::Yes(head.clone()));
+        ev.pristine = Some(Answer::Yes(true));
+        assert_eq!(next(&ev, &detached), Next::Adopt(admin.clone()), "control");
+        ev.staged_torn = true;
+        assert_eq!(next(&ev, &detached), Next::Restart);
+        ev.pristine = Some(Answer::Yes(false));
+        assert!(matches!(next(&ev, &detached), Next::NotOurs(_)));
+        let mut ev = evidence(crate::registry::PHASE_PLACING, false, Answer::Yes(()));
+        ev.sentinel = true;
+        ev.staged_torn = true;
+        ev.admins = Answer::Yes(vec![admin.clone()]);
+        ev.head = Some(Answer::Yes(head));
+        ev.staged_link = Some(Answer::Yes(true));
+        ev.names_target = Some(Answer::Yes(true));
+        ev.pristine = Some(Answer::Yes(true));
+        assert_eq!(next(&ev, &detached), Next::Place(admin));
+    }
+
     /// The third implementation check's liveness pair: a tree that may have
     /// been public, every link proven, but A's bytes unreadable (pristine
     /// Unknown). `--continue` stops (every Unknown does); `--abandon` still

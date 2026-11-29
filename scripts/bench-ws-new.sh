@@ -27,9 +27,10 @@
 # their medians to summary.txt. metadata.txt records kernel, CPU, memory,
 # filesystem, git and cp versions, and uptime and page cache at start and end.
 #
-# ckpt variants run twice: synced (the default) and --no-sync. git does not
-# fsync a checkout by default (core.fsync). --no-sync omits ckpt's tree
-# barrier but still durably journals metadata, so it is not durability-equivalent
+# ckpt variants run twice: synced and not. git does not fsync a checkout by
+# default (core.fsync). Synced is `--sync` (since 2026-11-28; before it, the
+# default); the other passes --no-sync (since then the default, and still
+# accepted). Without the tree barrier ckpt still durably journals metadata, so it is not durability-equivalent
 # to git. Synced rows include ckpt's tree durability cost. Everything runs under `nice`, with the page cache warm and `sync`
 # before each timed command. HOME points into the scratch directory for both
 # tools, so neither reads your global git configuration.
@@ -62,6 +63,10 @@ else
   bin=$(realpath "${CARGO_TARGET_DIR:-$repo/target}/$profile/ckpt")
 fi
 [[ -x $bin ]] || { echo "not executable: $bin" >&2; exit 1; }
+# Since 2026-11-28 `ws new` syncs a new tree only with --sync; a binary from
+# before has no such flag and syncs by default.
+synced_flags=()
+if "$bin" help ws new 2>/dev/null | grep -q -- '--sync '; then synced_flags=(--sync); fi
 scratch=$(mktemp -d "${BENCH_DIR:-${TMPDIR:-/tmp}}/ckpt-bench-wsnew.XXXXXX")
 echo "retained benchmark directory: $scratch"
 trap 'code=$?; if ((code)); then printf "exit %s\n" "$code" >"$scratch/FAILED"; fi' EXIT
@@ -157,7 +162,7 @@ for ((round=0; round<=runs; round++)); do
     variant=${variants[$index]}
     n=$((n + 1)); name="b$n"; out="$scratch/src.ws/$name"
     mkdir -p "$scratch/src.ws"
-    flags=()
+    flags=("${synced_flags[@]}")
     if [[ $variant == *-no-sync ]]; then flags=(--no-sync); fi
     if [[ $variant == ckpt-* ]]; then
       rm -rf "$src/.checkpoints"

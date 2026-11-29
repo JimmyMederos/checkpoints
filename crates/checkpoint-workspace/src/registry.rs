@@ -344,6 +344,57 @@ pub struct CreateInfo {
     pub finished_at: Option<String>,
     /// The registration this operation is publishing.
     pub register: Option<RegisterInfo>,
+    /// Whether the tree is synced with one filesystem barrier before
+    /// anything is published from it (`ws new --sync`). `Some(false)`: it
+    /// never is (the default since 2026-11-28: a new tree holds nothing git
+    /// does not). `None`: a record from before this field, or a recycle's
+    /// (whose own `no_sync` says how it placed its files): not second-guessed.
+    pub tree_synced: Option<bool>,
+    /// The boot (Linux `boot_id`) the staged tree was last written in. With
+    /// `tree_synced: Some(false)`, a different boot now means a power loss
+    /// may have torn the tree ([`CreateInfo::tree_possibly_torn`]).
+    pub boot_id: Option<String>,
+}
+
+impl CreateInfo {
+    /// The tree this operation wrote was never synced and the machine has
+    /// restarted since it was written (or either boot cannot be read): a
+    /// power loss in between may have left files of it empty or torn while
+    /// their names, and the stat data the index holds, survived. Nothing may
+    /// take such a tree for the commit's checkout: `ws new --continue` builds
+    /// a staged one again while it was never public (HAZARDS H168).
+    pub fn tree_possibly_torn(&self) -> bool {
+        if self.tree_synced != Some(false) {
+            return false;
+        }
+        match (&self.boot_id, current_boot_id()) {
+            (Some(then), Some(now)) => *then != now,
+            _ => true,
+        }
+    }
+}
+
+/// This boot's id (Linux `/proc/sys/kernel/random/boot_id`), or `None`.
+/// With crash seams armed (`CHECKPOINT_ALLOW_CRASH_POINTS=1`, tests only),
+/// `CHECKPOINT_TEST_BOOT_ID` stands in for it, so a test can show a run
+/// what a restart looks like.
+pub fn current_boot_id() -> Option<String> {
+    if std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1") {
+        if let Ok(fake) = std::env::var("CHECKPOINT_TEST_BOOT_ID") {
+            return Some(fake);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// The atomic registration an operation is making (H155): where its private
