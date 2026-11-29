@@ -126,7 +126,11 @@ pub static FORCE_COMPONENT_WALK: AtomicBool = AtomicBool::new(false);
 
 /// The buffers [`DirHandle::entries_whole`] tries, smallest first: 32 KiB
 /// (glibc's readdir buffer) holds some 600 short names, 1 MiB some 20 000.
-const WHOLE_LISTING_BUFFERS: [usize; 3] = [32 << 10, 256 << 10, 1 << 20];
+/// Each size twice: a call also ends early, with room left, when a signal
+/// is pending (`filldir64` stops after the first entry; a `git` child's
+/// SIGCHLD, a tracer's stop), and the next attempt is then usually whole.
+const WHOLE_LISTING_BUFFERS: [usize; 6] =
+    [32 << 10, 32 << 10, 256 << 10, 256 << 10, 1 << 20, 1 << 20];
 
 fn entry_kind(file_type: FileType) -> EntryKind {
     match file_type {
@@ -195,17 +199,15 @@ impl StdDir {
     }
 
     /// One attempt at [`DirHandle::entries_whole`] with a `size`-byte
-    /// buffer: `Ok(None)` when the listing took more than one `getdents`.
-    fn entries_in_one_call(&self, size: usize) -> io::Result<Option<Vec<DirEntryInfo>>> {
-        // A fresh description: its own offset, at the start.
-        let fd = rustix::fs::openat(
-            &self.file,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
+    /// buffer, reading `fd` from its start: `Ok(None)` when the listing took
+    /// more than one `getdents`.
+    fn entries_in_one_call(
+        fd: &impl std::os::fd::AsFd,
+        size: usize,
+    ) -> io::Result<Option<Vec<DirEntryInfo>>> {
+        rustix::fs::seek(fd, rustix::fs::SeekFrom::Start(0))?;
         let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); size];
-        let mut dir = rustix::fs::RawDir::new(&fd, &mut buf);
+        let mut dir = rustix::fs::RawDir::new(fd, &mut buf);
         let mut out = Vec::new();
         while let Some(entry) = dir.next() {
             let entry = entry?;
@@ -462,12 +464,28 @@ impl DirHandle for StdDir {
     }
 
     /// Each buffer of [`WHOLE_LISTING_BUFFERS`] in turn until one call
-    /// holds the whole directory. Any error gives `None` ([`Self::entries`]
+    /// holds the whole directory, every attempt through ONE description
+    /// rewound to the start (the same descriptors, opens and seeks
+    /// whichever attempt succeeds). Any error gives `None` ([`Self::entries`]
     /// reports it).
     fn entries_whole(&self) -> Option<Vec<DirEntryInfo>> {
+        // The `listed` rule of `for_each_entry`: the first listing of a
+        // handle reads through a `dup` of its own description; a later one
+        // opens a fresh description, so no two listings share an offset.
+        let fd: std::os::fd::OwnedFd = if self.listed.swap(true, Ordering::Relaxed) {
+            rustix::fs::openat(
+                &self.file,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?
+        } else {
+            self.file.try_clone().ok()?.into()
+        };
         WHOLE_LISTING_BUFFERS
             .iter()
-            .find_map(|&size| self.entries_in_one_call(size).ok().flatten())
+            .find_map(|&size| Self::entries_in_one_call(&fd, size).ok().flatten())
     }
 
     /// The genuinely incremental enumeration:
