@@ -147,7 +147,8 @@ class BoundaryTests(Harness, unittest.TestCase):
         pid_file = self.root / "child.pid"
         self.binary.write_text(
             "#!/usr/bin/python3\nimport os,time\n"
-            f"open({str(pid_file)!r},'w').write(str(os.getpid()))\n"
+            f"open({str(pid_file) + '.tmp'!r},'w').write(str(os.getpid()))\n"
+            f"os.replace({str(pid_file) + '.tmp'!r},{str(pid_file)!r})\n"
             "time.sleep(20)\n"
         )
         self.start(self.binary, self.binary, self.root)
@@ -170,7 +171,8 @@ class BoundaryTests(Harness, unittest.TestCase):
         pid_file = self.root / "signal-child.pid"
         self.binary.write_text(
             "#!/usr/bin/python3\nimport os,time\n"
-            f"open({str(pid_file)!r},'w').write(str(os.getpid()))\n"
+            f"open({str(pid_file) + '.tmp'!r},'w').write(str(os.getpid()))\n"
+            f"os.replace({str(pid_file) + '.tmp'!r},{str(pid_file)!r})\n"
             "time.sleep(20)\n"
         )
         process = subprocess.Popen([sys.executable, str(Path(server.__file__)),
