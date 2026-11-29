@@ -754,18 +754,26 @@ impl Registry {
             ));
         }
 
-        // A path whose workspace is being reclaimed is not ours to adopt:
-        // its tree is (or is about to be) in the trash area.
+        // A path whose workspace is being reclaimed, or one inside it, is
+        // not ours to adopt: its tree is (or is about to be) in the trash
+        // area. (A reclaim that judged the tree before this record existed
+        // refuses as its intent is written, under this same lock.)
         if let Some(busy) = listing
             .records
             .iter()
-            .find(|r| r.path == tree_text && r.state == STATE_RECLAIMING)
+            .find(|r| r.state == STATE_RECLAIMING && Path::new(tree_text).starts_with(&r.path))
         {
+            let inside = if busy.path == tree_text {
+                String::new()
+            } else {
+                format!(" (inside {})", busy.path)
+            };
             return Err(refusal(
                 "ws/reclaiming",
                 format!(
-                    "{} is being reclaimed ({}); finish it with `ckpt ws reclaim {} --yes`",
-                    tree_text, busy.workspace_id, busy.name
+                    "{tree_text}{inside} is being reclaimed ({}); finish it with `ckpt ws \
+                     reclaim {} --yes`",
+                    busy.workspace_id, busy.name
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));

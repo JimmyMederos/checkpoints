@@ -812,3 +812,27 @@ fn a_new_workspace_is_refused_inside_a_tree_being_reclaimed() {
     reg.write_locked(&outer).unwrap();
     reg.begin_create(&creating).unwrap();
 }
+
+/// As for `ws new`: a tree inside one being reclaimed is not adopted.
+#[test]
+fn a_tree_inside_one_being_reclaimed_is_not_adopted() {
+    let sb = Sandbox::new("adopt-in-reclaiming");
+    let reg = sb.registry();
+    let outer = adopt(&reg, &sb.tree("outer")).record;
+    let inner = sb.tree("outer/inner");
+    let mut reclaiming = outer.clone();
+    reclaiming.state = STATE_RECLAIMING.into();
+    reg.write_locked(&reclaiming).unwrap();
+    let request = || AdoptRequest {
+        tree: &inner,
+        name: None,
+        project_id: Some("demo"),
+    };
+    let err = reg.adopt(request()).unwrap_err();
+    assert_eq!(err.code, "ws/reclaiming", "{}", err.message);
+    assert_eq!(reg.list().unwrap().records.len(), 1, "nothing was written");
+    assert!(!inner.join(MARKER_FILE).exists(), "no marker was written");
+    // Not being reclaimed, a workspace inside another is allowed.
+    reg.write_locked(&outer).unwrap();
+    reg.adopt(request()).unwrap();
+}

@@ -199,7 +199,8 @@ and `ckpt show`.
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
   retention are unaffected.
 - **`ws adopt <path>`** requires the path (`cli/usage`, exit 2, when it is
-  missing) and refuses the project directory itself, `ws/adopt-project-root`.
+  missing) and refuses the project directory itself, `ws/adopt-project-root`,
+  and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
