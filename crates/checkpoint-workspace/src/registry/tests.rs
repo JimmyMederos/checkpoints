@@ -279,6 +279,40 @@ fn update_applies_to_the_record_as_it_is_now_and_a_refusal_writes_nothing() {
     );
 }
 
+/// A `ws new` run writes its `creating` record without the store lock, so
+/// another command's `update` must never write it back: a no-op is not
+/// written (it could put back an older phase), a change is refused.
+#[test]
+fn another_command_never_writes_a_ws_new_creating_record() {
+    let sb = Sandbox::new("own-creating");
+    let reg = sb.registry();
+    let mut creating = adopt(&reg, &sb.tree("gamma")).record;
+    creating.state = STATE_CREATING.into();
+    let authority = PlatformRootedDir::open(reg.store()).unwrap();
+    reg.write_record(&authority, &creating).unwrap();
+    let id = creating.workspace_id.clone();
+    // The run moves on behind a stale reader's back; the stale no-op
+    // `update` must not roll it back.
+    let mut moved = creating.clone();
+    moved.last_seen_at = "2099-01-01T00:00:00Z".into();
+    let (seen, ()) = reg
+        .update("ws run", &id, |_| {
+            reg.write_record(&authority, &moved).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, creating, "f saw the record as it was read");
+    assert_eq!(reg.resolve(&id).unwrap(), moved, "nothing was written back");
+    let refused = reg
+        .update("ws release", &id, |r| {
+            r.released_at = Some("now".into());
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(refused.code, "ws/creating");
+    assert_eq!(reg.resolve(&id).unwrap(), moved);
+}
+
 #[test]
 fn a_reclaimed_workspaces_path_can_be_adopted_afresh_but_a_reclaiming_one_cannot() {
     let sandbox = Sandbox::new("adopt-reclaimed");
