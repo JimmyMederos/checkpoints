@@ -26,14 +26,30 @@ impl Registry {
             return Ok(listing);
         }
         let authority = PlatformRootedDir::open(&self.store)?;
-        let Some(entries) = authority.read_dir(REGISTRY_DIR)? else {
-            return Ok(listing);
-        };
-        let mut names: Vec<String> = entries
-            .iter()
-            .filter_map(|e| e.name.to_str().map(str::to_owned))
-            .collect();
-        names.sort();
+        // A directory read in several `getdents` calls is not a snapshot: a
+        // record replaced by rename while it is read (every update is one)
+        // can come back twice, or not at all (tmpfs moves the replacing
+        // name). Record files are only created and removed under the store
+        // lock, so read the names again until two reads agree and take every
+        // name any read saw, once. A name gone since reads as absent below.
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let mut previous: Option<BTreeSet<String>> = None;
+        for _ in 0..LIST_READS {
+            let Some(entries) = authority.read_dir(REGISTRY_DIR)? else {
+                break;
+            };
+            let read: BTreeSet<String> = entries
+                .iter()
+                .filter_map(|e| e.name.to_str())
+                .filter(|name| is_record_file(name).is_some())
+                .map(str::to_owned)
+                .collect();
+            names.extend(read.iter().cloned());
+            if previous.as_ref() == Some(&read) {
+                break;
+            }
+            previous = Some(read);
+        }
         for name in names {
             let Some(stem) = is_record_file(&name) else {
                 continue;

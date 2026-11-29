@@ -726,3 +726,65 @@ fn abandoning_a_session_keeps_what_was_said_during_it() {
     assert_eq!(now.session, None);
     assert!(now.released_at.is_some());
 }
+
+/// `list` takes no lock, and a directory read in several `getdents` calls is
+/// not a snapshot: on tmpfs (the suite's scratch) a record replaced by rename
+/// while it is being listed can come back twice, or not at all. Every
+/// listing must still hold each record exactly once: twice, and `resolve`
+/// refuses a lone name as `ws/ambiguous`; missing, and a check that looks for
+/// another workspace does not see it.
+#[test]
+fn a_listing_taken_while_records_are_rewritten_holds_each_record_once() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicBool;
+
+    const RECORDS: usize = 16;
+    let sb = Sandbox::new("list-race");
+    let reg = sb.registry();
+    let records: Vec<Record> = (0..RECORDS)
+        .map(|i| adopt(&reg, &sb.tree(&format!("d{i}/repo"))).record)
+        .collect();
+    let want: BTreeSet<String> = records.iter().map(|r| r.workspace_id.clone()).collect();
+    let stop = AtomicBool::new(false);
+    // The writers take turns, as record writes do under the store lock.
+    let lock = std::sync::Mutex::new(());
+    let bad = std::thread::scope(|scope| {
+        for chunk in records.chunks(RECORDS / 4) {
+            let (reg, stop, lock) = (&reg, &stop, &lock);
+            scope.spawn(move || {
+                let authority = PlatformRootedDir::open(reg.store()).unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    for record in chunk {
+                        let _held = lock.lock().unwrap();
+                        reg.write_record(&authority, record).unwrap();
+                    }
+                }
+            });
+        }
+        let mut bad = Vec::new();
+        for _ in 0..3000 {
+            let ids: Vec<String> = reg
+                .list()
+                .unwrap()
+                .records
+                .into_iter()
+                .map(|r| r.workspace_id)
+                .collect();
+            let distinct: BTreeSet<String> = ids.iter().cloned().collect();
+            if ids.len() != distinct.len() {
+                bad.push(format!("{} listed, {} distinct", ids.len(), distinct.len()));
+            }
+            if distinct != want {
+                bad.push(format!("{} of {RECORDS} records seen", distinct.len()));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        bad
+    });
+    assert!(
+        bad.is_empty(),
+        "{} bad listings: {:?}",
+        bad.len(),
+        &bad[..bad.len().min(5)]
+    );
+}
