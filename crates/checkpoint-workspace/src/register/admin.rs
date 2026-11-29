@@ -53,6 +53,10 @@ pub(crate) struct Build<'a> {
     /// The invoking worktree's `config.worktree`, copied when
     /// `extensions.worktreeConfig` is on (R2.5).
     pub worktree_config: Option<PathBuf>,
+    /// A prepared index (the fast path's, built from the stat of every file
+    /// it wrote), written as `P/index`; `None`: `git read-tree` of `commit`
+    /// builds it.
+    pub index: Option<&'a [u8]>,
 }
 
 fn fail(what: &str, path: &Path, e: impl std::fmt::Display) -> String {
@@ -93,8 +97,11 @@ pub(crate) fn remove_private(private: &Path) -> Result<(), String> {
 
 /// Step 1: P from nothing (an earlier attempt's P is removed first): its
 /// `commondir`, `gitdir`, HEAD, `locked` (`ckpt N`), the filtered
-/// `config.worktree`, and an index of `commit` built by `git read-tree`
-/// into `P/index` (`GIT_INDEX_FILE`), which needs no branch.
+/// `config.worktree`, and `P/index`: the prepared index when there is one
+/// (created exclusively in the P just made, and synced like every other
+/// file of P), else an index of `commit` built by `git read-tree`
+/// (`GIT_INDEX_FILE`), which needs no branch. Either way the index is in P
+/// before P is synced, and P is complete when this returns.
 pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     remove_private(b.private)?;
     let staging = b.private.parent().expect("P has a parent");
@@ -113,12 +120,17 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     if let Some(source) = &b.worktree_config {
         copy_worktree_config(source, &b.private.join("config.worktree"))?;
     }
-    gitio::write(
-        b.common,
-        &[],
-        Some(&b.private.join("index")),
-        &["read-tree", b.commit],
-    )?;
+    match b.index {
+        Some(bytes) => write_file(&b.private.join("index"), bytes)?,
+        None => {
+            gitio::write(
+                b.common,
+                &[],
+                Some(&b.private.join("index")),
+                &["read-tree", b.commit],
+            )?;
+        }
+    }
     sync_dir(b.private);
     sync_dir(staging);
     Ok(())
@@ -153,18 +165,6 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
-}
-
-/// Replace `P/index` with prepared bytes (the fast path's index, built from
-/// the stat of every file it wrote).
-pub(crate) fn install_index(private: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = private.join("index.ckpt-new");
-    let _ = std::fs::remove_file(&temp);
-    write_file(&temp, bytes)?;
-    std::fs::rename(&temp, private.join("index"))
-        .map_err(|e| fail("installing", &private.join("index"), e))?;
-    sync_dir(private);
     Ok(())
 }
 
@@ -610,6 +610,7 @@ mod tests {
             commit: &r.head,
             lock,
             worktree_config: None,
+            index: None,
         })
         .unwrap();
         let staging = r.base.join(".ckpt-s");
@@ -728,6 +729,7 @@ mod tests {
             commit: &r.head,
             lock: "ckpt n3",
             worktree_config: None,
+            index: None,
         })
         .unwrap();
         let recorded = manifest(&private).unwrap();
@@ -741,6 +743,52 @@ mod tests {
         std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
         assert!(unpublish(&r.common, &admin, &private, &recorded).unwrap());
         assert!(!admin.exists() && !private.exists());
+        let _ = std::fs::remove_dir_all(&r.base);
+    }
+
+    /// A prepared index is P's index exactly as given, with no `git
+    /// read-tree` run first or after; a P an interrupted attempt left (no
+    /// index, a stray file) is built again from nothing.
+    #[test]
+    fn a_prepared_index_is_written_as_is_into_a_p_built_from_nothing() {
+        let r = repo("prepared");
+        let target = r.base.join("ws");
+        let private = private_path(&r.common, "op4");
+        // What a kill part way through an earlier build leaves.
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("commondir"), "../..\n").unwrap();
+        std::fs::write(private.join("index.ckpt-new"), "torn").unwrap();
+        // An index git reads, and not the one `read-tree` of the commit
+        // makes: the empty index.
+        let empty = r.base.join("empty-index");
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&r.common)
+            .args(["read-tree", "--empty"])
+            .env("GIT_INDEX_FILE", &empty)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let prepared = std::fs::read(&empty).unwrap();
+        build_private(&Build {
+            common: &r.common,
+            private: &private,
+            target: &target,
+            head: HeadSpec::Detached(r.head.clone()),
+            commit: &r.head,
+            lock: "ckpt n4",
+            worktree_config: None,
+            index: Some(&prepared),
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(private.join("index")).unwrap(), prepared);
+        let names: Vec<String> = manifest(&private)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["HEAD", "commondir", "gitdir", "index", "locked"]);
         let _ = std::fs::remove_dir_all(&r.base);
     }
 }

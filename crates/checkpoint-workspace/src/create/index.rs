@@ -9,10 +9,12 @@
 //! every stat matching and has nothing to look at.
 //!
 //! The stat of each file is taken while the tree is still in its private
-//! staging container (mode 0700), after its last change (the mode is set and
-//! the mtime pinned before), so the entry describes the file exactly as
-//! placed. A later write to the file changes its ctime and mtime and git
-//! sees it (HAZARDS H146).
+//! staging container (mode 0700), with `fstat` on the very descriptor its
+//! bytes were written through, after its last change (the mode is set and
+//! the mtime pinned before), so the entry describes the inode that holds
+//! the hashed bytes exactly as placed (a link's is an `lstat`). A later
+//! write to the file changes its ctime and mtime and git sees it (HAZARDS
+//! H146).
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};

@@ -326,6 +326,7 @@ impl Run<'_> {
             commit: &attach.head,
             lock: &self.lock(),
             worktree_config,
+            index: None,
         })
         .map_err(|why| {
             refusal(

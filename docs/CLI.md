@@ -931,7 +931,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   700) with git's file modes under your umask, the empty directory git makes
   for each submodule (gitlink), and the workspace marker; registered and placed as
   below, with an index `ws new` writes itself from the blob ids and the
-  `lstat` of every file it just wrote. `git status` right after is clean and
+  stat of every file it just wrote (taken on the file's own descriptor once
+  it is written). `git status` right after is clean and
   reads no file. No filter or hook of the repository runs. Every file carries
   the last instant of the second before the write began as its modification
   time (so git's racy-clean rule never makes the first `git status` re-read
