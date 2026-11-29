@@ -104,8 +104,9 @@ pub(super) struct FastBuilt {
 /// Step 2 of the fast path (design section 3): the checkpoint (a fresh run
 /// found it in the cache or imported it; a resumed run looks again), the
 /// record written while the tree is staged (both durable before anything
-/// is published), the tree written into S/tree with its marker, and the
-/// index from the stat of every file, all private.
+/// is published), the tree written into S/tree, and the index from the
+/// stat of every file, all private (the marker is written after, by
+/// `prepare_tree`, on both paths).
 pub(super) fn build_fast(
     run: &mut Run<'_>,
     resumed: bool,
@@ -408,19 +409,8 @@ pub(super) fn stage(
         fresh.create_dirs(missing.iter().copied())?;
     }
     let root = fresh.finish();
-    let marker = run
-        .registry
-        .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
-    root.durable_write(
-        MARKER_FILE,
-        &marker,
-        if durable {
-            PublishOptions::DURABLE
-        } else {
-            PublishOptions::ATOMIC_ONLY
-        },
-    )?;
-    laps.lap("write.marker");
+    // The marker is not written here: `prepare_tree` writes it, durably,
+    // on both paths, after it is excluded from git (H159).
     // The index, from the stat of each entry in the private container.
     let sizes: std::collections::HashMap<&str, u64> = checkout
         .entries()

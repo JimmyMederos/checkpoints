@@ -28,9 +28,10 @@
 //! once per tree, [`import`]); it is written by the fresh-tree writer `ckpt
 //! materialize` uses into a private staging container beside the target
 //! (`<parent>/.ckpt-wsnew-<ws>-<op>/tree`, named in the record before it is
-//! made), with the empty directory of every gitlink and the workspace
-//! marker. Every file is then `lstat`ed, still inside the container, for the
-//! index ([`index`]). No repository filter or hook runs at any point. `git
+//! made), with the empty directory of every gitlink. Every file is then
+//! `lstat`ed, still inside the container, for the index ([`index`]), which
+//! becomes the private registration's own; the workspace marker is written
+//! after, as on the slow path. No repository filter or hook runs at any point. `git
 //! status` right after is clean and has nothing to re-read.
 //!
 //! **Slow path.** When a checkout could write anything but the raw blobs
