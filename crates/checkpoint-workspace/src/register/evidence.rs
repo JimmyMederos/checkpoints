@@ -45,6 +45,12 @@ pub(crate) struct Evidence {
     pub staging: bool,
     pub sentinel: bool,
     pub staged_tree: bool,
+    /// S/tree was written without a barrier in another boot than this one
+    /// (the record says so: [`crate::registry::CreateInfo::tree_possibly_torn`]),
+    /// so a power loss may have torn it: while nothing was public it is
+    /// built again, never taken up (H168). `gather` leaves it false; the
+    /// verb sets it from its record.
+    pub staged_torn: bool,
     pub target: Target,
     /// Where the branch is (`None`: no branch planned).
     pub branch: Option<Answer<String>>,
@@ -156,6 +162,7 @@ pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evid
         staging,
         sentinel,
         staged_tree,
+        staged_torn: false,
         target,
         branch,
         branch_lock,

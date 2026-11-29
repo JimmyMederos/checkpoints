@@ -37,6 +37,10 @@ impl Journal for Run<'_> {
         register: Option<RegisterInfo>,
     ) -> Result<(), CheckpointError> {
         let op = self.create().op.clone();
+        // The boot the staged tree was written in: a resume that built it
+        // again says so with its next phase (until then the record names the
+        // earlier boot, which can only make a later resume build it again).
+        let boot = self.create().boot_id.clone();
         let (updated, ()) = self
             .registry
             .update("ws-new", &self.record.workspace_id, |r| {
@@ -45,6 +49,7 @@ impl Journal for Run<'_> {
                 }
                 if let Some(c) = r.create.as_mut() {
                     c.phase = phase.to_string();
+                    c.boot_id = boot.clone();
                     if let Some(info) = &register {
                         c.register = Some(info.clone());
                     }
@@ -122,10 +127,11 @@ fn judge(run: &Run<'_>) -> (evidence::Evidence, RegisterInfo) {
         new_branch: run.plan.new_branch,
         register: &info,
     };
-    (
-        evidence::gather(&planned, &run.create().phase, run.target_state()),
-        info,
-    )
+    let mut ev = evidence::gather(&planned, &run.create().phase, run.target_state());
+    // H168: a staged tree that was never synced, from another boot, may be
+    // torn; the decider builds it again while nothing was public.
+    ev.staged_torn = run.create().tree_possibly_torn();
+    (ev, info)
 }
 
 fn planned<'a>(
@@ -342,6 +348,12 @@ pub(super) fn run_new(
             build_slow(run)?;
         }
         prepare_tree(run)?;
+        if resumed {
+            // Built in this boot: the next phase record says so (H168).
+            if let Some(c) = run.record.create.as_mut() {
+                c.boot_id = crate::registry::current_boot_id();
+            }
+        }
         crash_point("ws-new:staged-private");
         next = Next::Branch;
     }

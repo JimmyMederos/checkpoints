@@ -630,3 +630,121 @@ fn abandon_after_publication_takes_back_the_pristine_registration() {
         .git(&w.proj(), &["branch", "--list", "agent"])
         .contains("agent"));
 }
+
+/// H168: a run killed after it published its registration, before its
+/// tree may have been public, with a staged file then emptied (what a power
+/// loss can leave of a tree that was never synced). Resumed in the same
+/// boot the staged tree is taken up (nothing of it can have been lost
+/// there), and git shows the emptied file; resumed in another boot it is
+/// built again from the store: the exact checkout, clean.
+#[test]
+fn a_staged_tree_torn_in_another_boot_is_built_again() {
+    let limit = std::time::Duration::from_secs(120);
+    let boot = |id: &str| {
+        vec![
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1".to_string()),
+            ("CHECKPOINT_TEST_BOOT_ID", id.to_string()),
+        ]
+    };
+    for (later, rebuilt) in [("boot-A", false), ("boot-B", true)] {
+        let w = World::new(&format!("torn-{later}"));
+        let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+        let mut env = boot("boot-A");
+        env.push(("CHECKPOINT_CRASH_AT", "ws-new:published".to_string()));
+        let out = w.ckpt_within(&env, &["ws", "new", "agent"], limit);
+        assert!(
+            out.stdout.contains("CRASH-POINT ws-new:published"),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+        let record = &creating(&w)[0];
+        assert_eq!(text(record, &["create", "boot_id"]), "boot-A");
+        let target = std::path::PathBuf::from(text(record, &["path"]));
+        let staging = w
+            .ws_root_names()
+            .into_iter()
+            .find(|n| n.starts_with(".ckpt-wsnew-"))
+            .expect("the staging container");
+        let torn = target
+            .parent()
+            .unwrap()
+            .join(staging)
+            .join("tree/README.md");
+        std::fs::write(&torn, "").unwrap();
+        let out = w.ckpt_within(
+            &boot(later),
+            &["ws", "new", "agent", "--continue", "--json"],
+            limit,
+        );
+        assert_eq!(out.code, 0, "{later}: {}{}", out.stdout, out.stderr);
+        let doc = out.json();
+        assert_eq!(text(&doc, &["workspace", "state"]), "ready", "{later}");
+        let status = w.git(&target, &["status", "--porcelain"]);
+        if rebuilt {
+            assert_eq!(snapshot(&target), w.git_checkout_snapshot(&commit));
+            assert_eq!(status, "", "{later}");
+            assert_eq!(text(&doc, &["workspace", "create", "boot_id"]), later);
+        } else {
+            assert_eq!(std::fs::read(target.join("README.md")).unwrap(), b"");
+            assert!(status.contains("README.md"), "{later}: {status}");
+        }
+        assert!(creating(&w).is_empty(), "{later}");
+        assert_eq!(w.ws_root_names(), ["slot-01"], "{later}");
+    }
+}
+
+/// H168: a new tree gets the filesystem barrier only with `--sync`, and
+/// the record says which, with the boot it was written in (both paths).
+#[test]
+fn the_tree_is_synced_only_with_sync() {
+    use checkpoint_format::JsonValue;
+    let w = World::new("sync");
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string();
+    let out = w.ckpt(&["ws", "new", "both", "--sync", "--no-sync"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    let cases = [
+        ("plain", &[][..], false),
+        ("old-flag", &["--no-sync"][..], false),
+        ("synced", &["--sync"][..], true),
+        // The slow path (a CRLF conversion, committed below).
+        ("slow", &[][..], false),
+        ("slow-synced", &["--sync"][..], true),
+    ];
+    for (name, flags, synced) in cases {
+        if name == "slow" {
+            write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
+            write(&w.proj(), "lines.txt", "a\nb\n");
+            w.git(&w.proj(), &["add", "-A"]);
+            w.git(&w.proj(), &["commit", "-q", "-m", "crlf"]);
+        }
+        let mut args = vec![name];
+        args.extend_from_slice(flags);
+        let doc = w.new_ws(&args);
+        let slow = name.starts_with("slow");
+        assert_eq!(
+            support::get(&doc, &["method"]),
+            &JsonValue::from(if slow { "git" } else { "fast" })
+        );
+        if !slow {
+            assert_eq!(
+                support::get(&doc, &["synced"]),
+                &JsonValue::Bool(synced),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            support::get(&doc, &["workspace", "create", "tree_synced"]),
+            &JsonValue::Bool(synced),
+            "{name}"
+        );
+        assert_eq!(text(&doc, &["workspace", "create", "boot_id"]), boot);
+        let ws = w.ws(name);
+        let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
+        assert_eq!(snapshot(&ws), w.git_checkout_snapshot(&commit), "{name}");
+        assert_eq!(w.git(&ws, &["status", "--porcelain"]), "", "{name}");
+    }
+}

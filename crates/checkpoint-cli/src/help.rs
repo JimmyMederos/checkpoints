@@ -629,8 +629,8 @@ identity must agree for a registered tree. Writes nothing to the tree.",
         summary: "a new workspace: a git worktree from the store, faster than git",
         usage: &[
             "ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]",
-            "    [--path <dir>] [--no-sync] [--threads <n>] [--dry-run] [--store <dir>] [--json]",
-            "ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [...]",
+            "    [--path <dir>] [--sync] [--threads <n>] [--dry-run] [--store <dir>] [--json]",
+            "ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [--no-sync] [...]",
             "ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]",
             "ckpt ws new <name> --continue | --abandon",
         ],
@@ -645,6 +645,8 @@ branch (--branch, default the name) is made at the commit; --detach makes
 none. The tree goes to --path, else the lowest free slot <project>.ws/slot-NN
 (`ckpt ws path <name>` finds it). No filter or hook runs on the fast path.
 --continue finishes a stopped run, --abandon undoes it.
+A new tree is not synced to disk unless --sync (git has all of it); a run
+resumed after a restart builds it again.
 --recycle takes over a RELEASED, unused workspace's tree in place (the one
 whose commit differs least), keeping what .ckptignore names (target/) warm:
 everything else in it is saved and proven, then removed, and tracked files
@@ -661,10 +663,8 @@ brings the old files back. With nothing to recycle a fresh one is made.",
                 "--path <dir>",
                 "where the tree goes (default <project>.ws/<name>)",
             ),
-            (
-                "--no-sync",
-                "do not sync the tree to disk (a power loss can tear it)",
-            ),
+            ("--sync", "sync a new tree to disk before it is placed"),
+            ("--no-sync", "with --recycle: do not sync the files it places"),
             ("--threads <n>", "writer threads, 1 to 64"),
             ("--dry-run", "print what would be done and change nothing"),
             (
@@ -693,7 +693,7 @@ brings the old files back. With nothing to recycle a fresh one is made.",
         examples: &[
             "ckpt ws new agent-5 --recycle --sudo-scan",
             "ckpt ws new agent-3",
-            "ckpt ws new agent-4 --rev main --no-sync",
+            "ckpt ws new agent-4 --rev main --sync",
             "ckpt ws new review --rev v1.2 --detach",
         ],
     },

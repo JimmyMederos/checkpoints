@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ckpt ws new <name> [--rev <git-rev>] [--branch <b> | --detach] [--path <dir>]
-//!                    [--no-sync] [--dry-run] [--json] [--continue | --abandon]
+//!                    [--sync] [--dry-run] [--json] [--continue | --abandon]
 //! ```
 //!
 //! Run from a project whose store root (`<project>/.checkpoints`) sits in a

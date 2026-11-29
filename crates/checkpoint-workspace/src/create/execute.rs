@@ -29,6 +29,15 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
                     ),
                 )
             })?;
+        // A resume keeps the mode the run was recorded with, whatever its
+        // own flags: the record's `tree_synced` must stay true of every
+        // tree the run builds (a record from before the field keeps the
+        // flags').
+        match now.create.as_ref().and_then(|c| c.tree_synced) {
+            Some(true) => plan.request.durability = Durability::Durable,
+            Some(false) => plan.request.durability = Durability::Recreatable,
+            None => {}
+        }
         plan.resume = Some(now);
     }
     if plan.request.resume == Resume::Abandon {
@@ -226,6 +235,11 @@ pub(super) fn new_record(
             started_at: now,
             finished_at: None,
             register: Some(register),
+            // Both paths run one barrier over the staged tree only under
+            // `--sync` (the slow path's checkout is git's, which syncs
+            // nothing itself).
+            tree_synced: Some(plan.request.durability == Durability::Durable),
+            boot_id: crate::registry::current_boot_id(),
         }),
     })
 }

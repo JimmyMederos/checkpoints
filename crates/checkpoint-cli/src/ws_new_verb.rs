@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
-//!                    [--path <dir>] [--no-sync] [--threads <n>] [--dry-run]
+//!                    [--path <dir>] [--sync] [--threads <n>] [--dry-run]
 //!                    [--store <dir>] [--json]
 //! ckpt ws new <name> --recycle [<the flags above but --path>] [--sudo-scan] [--no-fallback]
 //! ckpt ws new <name> --recycle-from <workspace|slot> [...]
@@ -132,7 +132,28 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                 JsonObject::new(),
             ))
         })?;
-    let request = NewRequest {
+    if parsed.flag_bool("sync") && parsed.flag_bool("no-sync") {
+        return Err(usage(
+            "--sync and --no-sync contradict each other",
+            "--sync --no-sync".to_string(),
+        ));
+    }
+    // A recycle syncs the files it places unless --no-sync (it removes
+    // files, and a name it placed must have its bytes). A new tree holds
+    // nothing git does not: it gets one filesystem barrier only with --sync
+    // (the record keeps the boot, so a resume after a restart builds it
+    // again: H168). A resumed run keeps the mode it recorded.
+    let recycle_durability = if parsed.flag_bool("no-sync") {
+        Durability::Recreatable
+    } else {
+        Durability::Durable
+    };
+    let fresh_durability = if parsed.flag_bool("sync") {
+        Durability::Durable
+    } else {
+        Durability::Recreatable
+    };
+    let mut request = NewRequest {
         store: opened.root.clone(),
         project_root,
         project_id: opened.config.project_id().map(str::to_string),
@@ -141,11 +162,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         rev: parsed.flag("rev").map(str::to_string),
         branch,
         path: parsed.flag("path").map(PathBuf::from),
-        durability: if parsed.flag_bool("no-sync") {
-            Durability::Recreatable
-        } else {
-            Durability::Durable
-        },
+        durability: recycle_durability,
         threads,
         resume,
     };
@@ -218,6 +235,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             }
         }
     }
+    request.durability = fresh_durability;
     let retry_request = request.clone();
     let plan = create::plan(&registry, request)?;
     if parsed.flag_bool("dry-run") {
@@ -314,13 +332,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                     report.files,
                     report.links,
                     bytes(report.bytes as f64),
-                    if report.synced {
-                        ", synced"
-                    } else if report.resumed {
-                        ""
-                    } else {
-                        ", not synced (--no-sync)"
-                    }
+                    if report.synced { ", synced" } else { "" }
                 ),
                 Method::Git { reason } => {
                     format!("git worktree add (the slow path), because {reason}")

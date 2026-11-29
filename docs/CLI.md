@@ -850,18 +850,17 @@ rescue: there is nothing to rescue.
 
 ```
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
-                   [--path <dir>] [--no-sync] [--threads <n>] [--dry-run]
+                   [--path <dir>] [--sync] [--threads <n>] [--dry-run]
                    [--store <dir>] [--json]
-ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [the flags above but --path]
+ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [--no-sync] [the flags above but --path]
 ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]
 ckpt ws new <name> --continue | --abandon
 ckpt ws path <name|id> [--json]
 ```
 
 `ws new` makes a new linked git worktree of the project's repository and
-registers it as a workspace, in one step. It is not yet faster than
-`git worktree add` in its default durable mode; `scripts/bench-ws-new.sh`
-measures both on any repository. Run it in a
+registers it as a workspace, in one step. `scripts/bench-ws-new.sh`
+measures it against `git worktree add` on any repository. Run it in a
 project whose store is `<project>/.checkpoints` and whose directory is a git
 work tree (the main checkout or a linked worktree); elsewhere it refuses
 `ws/new-no-project`. Like `materialize` it creates and never writes into,
@@ -985,9 +984,23 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `ws reclaim` and `ws adopt` of its path refuse a `creating` workspace
   (`ws/creating`); `ws save`, `ws run` and `ws release` refuse it as not
   ready.
-- **Durability.** By default the tree is synced with one barrier before the
-  rename and the index is synced; `--no-sync` skips both, for a tree that
-  can be made again (registry and store writes stay durable).
+- **Durability.** Creating is lighter than deleting: a new tree holds
+  nothing git does not, so by default its files are not synced (git syncs
+  none in a checkout either). The one way to sync them all at once is a
+  filesystem-wide barrier (`syncfs`), which also waits for every other
+  program's unwritten data on the same disk: seconds on a busy shared disk,
+  once over ten minutes. `--sync` runs that barrier over the staged tree
+  before anything is published from it (both paths; `ws/new-not-durable`
+  when it fails). The record, the private registration, the `.git` file, the
+  marker, the `placing` sentinel and the parent directory after the rename
+  are made durable in every mode. The record keeps whether the tree was
+  synced (`create.tree_synced`) and the boot it was written in
+  (`create.boot_id`, Linux's `boot_id`): a run resumed in another boot, whose
+  tree was never synced and never public, builds the tree again instead of
+  taking up one a power loss may have torn (HAZARDS.md H168). A resume keeps
+  the mode its run recorded, whatever its own flags. `--no-sync` is
+  accepted and changes nothing for a new tree; with `--recycle` it keeps its
+  meaning (below).
 - **Interrupted.** A plain rerun of the same name refuses
   `ws/new-interrupted`. One `--continue` or `--abandon` runs at a time (a
   second, or one while the first run still works, refuses `ws/new-busy`).
