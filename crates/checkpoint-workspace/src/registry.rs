@@ -63,6 +63,7 @@
 //! { "schema": 1, "workspace_id": "...", "marker_nonce": "...", "store": "<store dir>" }
 //! ```
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
@@ -196,6 +197,10 @@ pub const RESTORE_ATTACHING: &str = "attaching";
 pub const RESTORE_DONE: &str = "done";
 /// Stopped before anything was placed; the record went back to `reclaimed`.
 pub const RESTORE_ABANDONED: &str = "abandoned";
+
+/// How many times [`Registry::list`] reads the registry directory, at most,
+/// waiting for two reads that agree.
+const LIST_READS: usize = 8;
 
 const RECORD_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-record",

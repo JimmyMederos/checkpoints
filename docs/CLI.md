@@ -199,7 +199,8 @@ and `ckpt show`.
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
   retention are unaffected.
 - **`ws adopt <path>`** requires the path (`cli/usage`, exit 2, when it is
-  missing) and refuses the project directory itself, `ws/adopt-project-root`.
+  missing) and refuses the project directory itself, `ws/adopt-project-root`,
+  and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
@@ -904,7 +905,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   paths, relative `gitdir`s included), its parent must
   exist and be a directory other users cannot rename entries in
   (`ws/new-no-parent`, `ws/new-parent-unsafe`, the `materialize` rule), and
-  it may not be inside the store (`ws/new-target-in-store`). The name follows
+  it may not be inside the store (`ws/new-target-in-store`) nor inside a
+  workspace being reclaimed (`ws/new-path-claimed`). The name follows
   `ws adopt`'s rules and must be free (`ws/name-taken`).
 - **Repositories it does not register.** A repository whose refs are kept
   in another backend than files (`extensions.refStorage`, reftable:

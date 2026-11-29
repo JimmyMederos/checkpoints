@@ -95,6 +95,23 @@ impl Run<'_> {
                     ));
                 }
             }
+            // The plan's look at nesting took no lock: judged again from the
+            // listing under it, before anything is written.
+            let at = Path::new(&target);
+            let fold = at
+                .parent()
+                .is_some_and(|p| checkpoint_fs::name_semantics_at(p).folds_boundaries());
+            let allowed = super::plan::original_outer(&record, at, resume.is_none());
+            let mut notes = Vec::new();
+            let nested =
+                super::plan::claim_blockers(&listing, &record, at, fold, allowed, &mut notes);
+            if let Some(blocker) = nested.into_iter().next() {
+                return Err(refusal(
+                    blocker.code,
+                    format!("{}; nothing was written", blocker.message),
+                    JsonObject::new(),
+                ));
+            }
             if let Some(earlier) = &resume {
                 op.staging = earlier.staging.clone();
                 op.started_at = earlier.started_at.clone();

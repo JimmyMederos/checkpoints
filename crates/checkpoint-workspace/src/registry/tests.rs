@@ -726,3 +726,113 @@ fn abandoning_a_session_keeps_what_was_said_during_it() {
     assert_eq!(now.session, None);
     assert!(now.released_at.is_some());
 }
+
+/// `list` takes no lock, and a directory read in several `getdents` calls is
+/// not a snapshot: on tmpfs (the suite's scratch) a record replaced by rename
+/// while it is being listed can come back twice, or not at all. Every
+/// listing must still hold each record exactly once: twice, and `resolve`
+/// refuses a lone name as `ws/ambiguous`; missing, and a check that looks for
+/// another workspace does not see it.
+#[test]
+fn a_listing_taken_while_records_are_rewritten_holds_each_record_once() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicBool;
+
+    const RECORDS: usize = 16;
+    let sb = Sandbox::new("list-race");
+    let reg = sb.registry();
+    let records: Vec<Record> = (0..RECORDS)
+        .map(|i| adopt(&reg, &sb.tree(&format!("d{i}/repo"))).record)
+        .collect();
+    let want: BTreeSet<String> = records.iter().map(|r| r.workspace_id.clone()).collect();
+    let stop = AtomicBool::new(false);
+    // The writers take turns, as record writes do under the store lock.
+    let lock = std::sync::Mutex::new(());
+    let bad = std::thread::scope(|scope| {
+        for chunk in records.chunks(RECORDS / 4) {
+            let (reg, stop, lock) = (&reg, &stop, &lock);
+            scope.spawn(move || {
+                let authority = PlatformRootedDir::open(reg.store()).unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    for record in chunk {
+                        let _held = lock.lock().unwrap();
+                        reg.write_record(&authority, record).unwrap();
+                    }
+                }
+            });
+        }
+        let mut bad = Vec::new();
+        for _ in 0..3000 {
+            let ids: Vec<String> = reg
+                .list()
+                .unwrap()
+                .records
+                .into_iter()
+                .map(|r| r.workspace_id)
+                .collect();
+            let distinct: BTreeSet<String> = ids.iter().cloned().collect();
+            if ids.len() != distinct.len() {
+                bad.push(format!("{} listed, {} distinct", ids.len(), distinct.len()));
+            }
+            if distinct != want {
+                bad.push(format!("{} of {RECORDS} records seen", distinct.len()));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        bad
+    });
+    assert!(
+        bad.is_empty(),
+        "{} bad listings: {:?}",
+        bad.len(),
+        &bad[..bad.len().min(5)]
+    );
+}
+
+/// A reclaim writes its intent under the store lock after judging, again
+/// under that lock, that no workspace lives inside its tree. A `ws new` whose
+/// intent comes after that must not build inside the tree being reclaimed.
+#[test]
+fn a_new_workspace_is_refused_inside_a_tree_being_reclaimed() {
+    let sb = Sandbox::new("new-in-reclaiming");
+    let reg = sb.registry();
+    let outer = adopt(&reg, &sb.tree("outer")).record;
+    let mut creating = outer.clone();
+    creating.workspace_id = "ws-00000000000000aa".into();
+    creating.name = "inner".into();
+    creating.path = format!("{}/inner", outer.path);
+    creating.state = STATE_CREATING.into();
+    let mut reclaiming = outer.clone();
+    reclaiming.state = STATE_RECLAIMING.into();
+    reg.write_locked(&reclaiming).unwrap();
+    let err = reg.begin_create(&creating).unwrap_err();
+    assert_eq!(err.code, "ws/new-path-claimed", "{}", err.message);
+    assert!(reg.resolve("inner").is_err(), "nothing was written");
+    // Not being reclaimed, a workspace inside another is allowed.
+    reg.write_locked(&outer).unwrap();
+    reg.begin_create(&creating).unwrap();
+}
+
+/// As for `ws new`: a tree inside one being reclaimed is not adopted.
+#[test]
+fn a_tree_inside_one_being_reclaimed_is_not_adopted() {
+    let sb = Sandbox::new("adopt-in-reclaiming");
+    let reg = sb.registry();
+    let outer = adopt(&reg, &sb.tree("outer")).record;
+    let inner = sb.tree("outer/inner");
+    let mut reclaiming = outer.clone();
+    reclaiming.state = STATE_RECLAIMING.into();
+    reg.write_locked(&reclaiming).unwrap();
+    let request = || AdoptRequest {
+        tree: &inner,
+        name: None,
+        project_id: Some("demo"),
+    };
+    let err = reg.adopt(request()).unwrap_err();
+    assert_eq!(err.code, "ws/reclaiming", "{}", err.message);
+    assert_eq!(reg.list().unwrap().records.len(), 1, "nothing was written");
+    assert!(!inner.join(MARKER_FILE).exists(), "no marker was written");
+    // Not being reclaimed, a workspace inside another is allowed.
+    reg.write_locked(&outer).unwrap();
+    reg.adopt(request()).unwrap();
+}

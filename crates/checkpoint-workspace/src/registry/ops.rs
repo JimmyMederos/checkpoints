@@ -26,14 +26,33 @@ impl Registry {
             return Ok(listing);
         }
         let authority = PlatformRootedDir::open(&self.store)?;
-        let Some(entries) = authority.read_dir(REGISTRY_DIR)? else {
-            return Ok(listing);
-        };
-        let mut names: Vec<String> = entries
-            .iter()
-            .filter_map(|e| e.name.to_str().map(str::to_owned))
-            .collect();
-        names.sort();
+        // A directory read in several `getdents` calls is not a snapshot: a
+        // record replaced by rename while it is read (every update is one,
+        // and `ws new` renames its own record without the store lock) can
+        // come back twice, or not at all (tmpfs moves the replacing name).
+        // Holding the store lock does not prevent that. A read in one call is
+        // a snapshot (Linux, where the directory fits the buffer). Otherwise:
+        // record files are only created and removed under the store lock, so
+        // read the names again until two reads agree and take every name any
+        // read saw, once. A name gone since reads as absent below.
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let mut previous: Option<BTreeSet<String>> = None;
+        for _ in 0..LIST_READS {
+            let Some((entries, whole)) = authority.read_dir_whole(REGISTRY_DIR)? else {
+                break;
+            };
+            let read: BTreeSet<String> = entries
+                .iter()
+                .filter_map(|e| e.name.to_str())
+                .filter(|name| is_record_file(name).is_some())
+                .map(str::to_owned)
+                .collect();
+            names.extend(read.iter().cloned());
+            if whole || previous.as_ref() == Some(&read) {
+                break;
+            }
+            previous = Some(read);
+        }
         for name in names {
             let Some(stem) = is_record_file(&name) else {
                 continue;
@@ -169,12 +188,24 @@ impl Registry {
         workspace_id: &str,
         mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
     ) -> Result<(Record, T), CheckpointError> {
+        self.update_seeing(command, workspace_id, |record, _| f(record))
+    }
+
+    /// [`Self::update`] whose `f` also sees the whole registry as listed
+    /// under the store lock, to refuse on what other records say now.
+    pub(crate) fn update_seeing<T>(
+        &self,
+        command: &str,
+        workspace_id: &str,
+        mut f: impl FnMut(&mut Record, &Listing) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
         self.locked(command, || {
             let listing = self.list()?;
             let mut record = listing
                 .records
-                .into_iter()
+                .iter()
                 .find(|r| r.workspace_id == workspace_id)
+                .cloned()
                 .ok_or_else(|| {
                     refusal(
                         "ws/no-such-workspace",
@@ -182,7 +213,7 @@ impl Registry {
                         detail([("workspace_id", JsonValue::from(workspace_id))]),
                     )
                 })?;
-            let value = f(&mut record)?;
+            let value = f(&mut record, &listing)?;
             let authority = PlatformRootedDir::open(&self.store)?;
             self.write_record(&authority, &record)?;
             Ok((record, value))
@@ -227,6 +258,22 @@ impl Registry {
                     format!(
                         "{} is already the path of workspace `{}` ({})",
                         record.path, other.name, other.state
+                    ),
+                    detail([("workspace_id", JsonValue::from(other.workspace_id.as_str()))]),
+                ));
+            }
+            // A tree being reclaimed is moved away and deleted: a workspace
+            // built inside it would go with it. (A reclaim that judged the
+            // tree before this record existed refuses as its intent is
+            // written, under this same lock.)
+            if let Some(other) = listing.records.iter().find(|r| {
+                r.state == STATE_RECLAIMING && Path::new(&record.path).starts_with(&r.path)
+            }) {
+                return Err(refusal(
+                    "ws/new-path-claimed",
+                    format!(
+                        "{} is inside workspace `{}`, which is being reclaimed",
+                        record.path, other.name
                     ),
                     detail([("workspace_id", JsonValue::from(other.workspace_id.as_str()))]),
                 ));
@@ -707,18 +754,26 @@ impl Registry {
             ));
         }
 
-        // A path whose workspace is being reclaimed is not ours to adopt:
-        // its tree is (or is about to be) in the trash area.
+        // A path whose workspace is being reclaimed, or one inside it, is
+        // not ours to adopt: its tree is (or is about to be) in the trash
+        // area. (A reclaim that judged the tree before this record existed
+        // refuses as its intent is written, under this same lock.)
         if let Some(busy) = listing
             .records
             .iter()
-            .find(|r| r.path == tree_text && r.state == STATE_RECLAIMING)
+            .find(|r| r.state == STATE_RECLAIMING && Path::new(tree_text).starts_with(&r.path))
         {
+            let inside = if busy.path == tree_text {
+                String::new()
+            } else {
+                format!(" (inside {})", busy.path)
+            };
             return Err(refusal(
                 "ws/reclaiming",
                 format!(
-                    "{} is being reclaimed ({}); finish it with `ckpt ws reclaim {} --yes`",
-                    tree_text, busy.workspace_id, busy.name
+                    "{tree_text}{inside} is being reclaimed ({}); finish it with `ckpt ws \
+                     reclaim {} --yes`",
+                    busy.workspace_id, busy.name
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));

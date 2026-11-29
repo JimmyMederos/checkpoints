@@ -468,50 +468,22 @@ pub fn plan(
         ));
     }
     let listing = registry.list()?;
+    // Judged again under the store lock when the restore claims the target
+    // (`Run::claim`): this read took no lock.
+    let allowed_outer = original_outer(&record, &target, asked.is_none() && resume.is_none());
+    blockers.extend(claim_blockers(
+        &listing,
+        &record,
+        &target,
+        fold,
+        allowed_outer,
+        &mut notes,
+    ));
     for other in listing
         .records
         .iter()
         .filter(|r| r.workspace_id != record.workspace_id && !crate::registry::is_history(&r.state))
     {
-        for (claimed, what) in claims_of(other) {
-            let (code, how) = if same_path(&claimed, &target, fold) {
-                ("ws/restore-path-claimed", "is")
-            } else if within(&target, &claimed, fold) {
-                // The one nesting allowed: back inside the workspace it lay in
-                // when it was reclaimed, at its own recorded path (review F6).
-                let original = asked.is_none()
-                    && resume.is_none()
-                    && target == Path::new(&record.path)
-                    && what == "the path"
-                    && info.and_then(|i| i.inside_workspace.as_deref())
-                        == Some(other.workspace_id.as_str());
-                if original {
-                    notes.push(format!(
-                        "it goes back inside workspace {} ({}), where it was when it was \
-                         reclaimed; that workspace's reclaim refuses while it is there",
-                        other.name, other.workspace_id
-                    ));
-                    continue;
-                }
-                ("ws/restore-inside-workspace", "lies inside")
-            } else if within(&claimed, &target, fold) {
-                ("ws/restore-contains-workspace", "would hold")
-            } else {
-                continue;
-            };
-            blockers.push(Blocker::verdict(
-                code,
-                format!(
-                    "{} {how} {what} of the {} workspace {} ({}): a workspace inside another \
-                     is saved by the outer one and blocks its reclaim, and a tree in a trash \
-                     area goes wherever that tree goes. Restore it somewhere else with --to",
-                    target.display(),
-                    other.state,
-                    other.name,
-                    other.workspace_id
-                ),
-            ));
-        }
         if other.name == name {
             blockers.push(Blocker::verdict(
                 "ws/restore-name-taken",
@@ -613,4 +585,71 @@ pub fn plan(
         notes,
         blockers,
     })
+}
+
+/// The one nesting allowed (review F6): a tree restored to its own recorded
+/// path, with no `--to` and no earlier run, may go back inside the workspace
+/// it lay in when it was reclaimed. That workspace's id, if so.
+pub(super) fn original_outer<'r>(
+    record: &'r Record,
+    target: &Path,
+    own_path: bool,
+) -> Option<&'r str> {
+    if !own_path || target != Path::new(&record.path) {
+        return None;
+    }
+    record.reclaim.as_ref()?.inside_workspace.as_deref()
+}
+
+/// What `target` would collide with among the places other live records
+/// hold ([`claims_of`]): one of them (`ws/restore-path-claimed`), inside one
+/// (`ws/restore-inside-workspace`; `allowed_outer`'s path only adds a note),
+/// or holding one (`ws/restore-contains-workspace`).
+pub(super) fn claim_blockers(
+    listing: &crate::registry::Listing,
+    record: &Record,
+    target: &Path,
+    fold: bool,
+    allowed_outer: Option<&str>,
+    notes: &mut Vec<String>,
+) -> Vec<Blocker> {
+    let mut blockers = Vec::new();
+    for other in listing
+        .records
+        .iter()
+        .filter(|r| r.workspace_id != record.workspace_id && !crate::registry::is_history(&r.state))
+    {
+        for (claimed, what) in claims_of(other) {
+            let (code, how) = if same_path(&claimed, target, fold) {
+                ("ws/restore-path-claimed", "is")
+            } else if within(target, &claimed, fold) {
+                if what == "the path" && allowed_outer == Some(other.workspace_id.as_str()) {
+                    notes.push(format!(
+                        "it goes back inside workspace {} ({}), where it was when it was \
+                         reclaimed; that workspace's reclaim refuses while it is there",
+                        other.name, other.workspace_id
+                    ));
+                    continue;
+                }
+                ("ws/restore-inside-workspace", "lies inside")
+            } else if within(&claimed, target, fold) {
+                ("ws/restore-contains-workspace", "would hold")
+            } else {
+                continue;
+            };
+            blockers.push(Blocker::verdict(
+                code,
+                format!(
+                    "{} {how} {what} of the {} workspace {} ({}): a workspace inside another \
+                     is saved by the outer one and blocks its reclaim, and a tree in a trash \
+                     area goes wherever that tree goes. Restore it somewhere else with --to",
+                    target.display(),
+                    other.state,
+                    other.name,
+                    other.workspace_id
+                ),
+            ));
+        }
+    }
+    blockers
 }

@@ -40,6 +40,27 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
+    /// [`Self::read_dir`] as one snapshot where the backend can take one
+    /// ([`DirHandle::entries_whole`]); the flag says whether it did. Without
+    /// one the listing is [`Self::read_dir`]'s, which a concurrent rename in
+    /// the directory can split. `Ok(None)` = absent.
+    pub fn read_dir_whole(
+        &self,
+        rel: &str,
+    ) -> Result<Option<(Vec<DirEntryInfo>, bool)>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let dir = match self.walk(&components, rel)? {
+            Some(dir) => dir,
+            None => return Ok(None),
+        };
+        if let Some(entries) = dir.entries_whole() {
+            return Ok(Some((entries, true)));
+        }
+        dir.entries()
+            .map(|entries| Some((entries, false)))
+            .map_err(|e| io_err(e, "read_dir", rel))
+    }
+
     /// Read the target of the symlink at `rel`, VERBATIM and never resolved
     /// (links are
     /// recorded AS LINKS; a target escaping the root is data, not a path

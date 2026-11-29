@@ -679,7 +679,7 @@ impl<'a> Run<'a> {
         let op = self.op.clone();
         let policy_hash = self.policy()?.hash.clone();
         self.registry
-            .update("ws-reclaim", &self.record.workspace_id, |r| {
+            .update_unnested(&self.record.workspace_id, |r| {
                 let mine =
                     r.state == STATE_RECLAIMING && r.reclaim.as_ref().is_some_and(|i| i.op == op);
                 if r.state != STATE_READY && !mine {
