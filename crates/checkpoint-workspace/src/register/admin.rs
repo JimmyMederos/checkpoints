@@ -131,8 +131,11 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
             )?;
         }
     }
+    // P's own entries are durable before it can be published. Its name in
+    // `ckpt-staging` need not be: P is private until [`publish`] renames it
+    // and syncs both directories, and a P a power loss took before that is
+    // built again (every phase before publication restarts without it).
     sync_dir(b.private);
-    sync_dir(staging);
     Ok(())
 }
 

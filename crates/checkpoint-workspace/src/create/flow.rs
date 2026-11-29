@@ -7,7 +7,7 @@ use crate::register::admin::{self, HeadSpec};
 use crate::register::engine::{self, Journal, Seams, Spec};
 use crate::register::evidence::{self, Planned, Target};
 use crate::register::resume::{self, Next, Stop};
-use crate::registry::RegisterInfo;
+use crate::registry::{RegisterInfo, PHASE_PLACING};
 
 /// The seams of `ws new` (docs/HAZARDS.md H148: every one is killed in a
 /// real process by `ws_new_crash.rs` and the matrix).
@@ -41,21 +41,31 @@ impl Journal for Run<'_> {
         // again says so with its next phase (until then the record names the
         // earlier boot, which can only make a later resume build it again).
         let boot = self.create().boot_id.clone();
-        let (updated, ()) = self
-            .registry
-            .update("ws-new", &self.record.workspace_id, |r| {
-                if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
-                    return Err(fail("ws/busy", "the ws new record changed under this run"));
-                }
-                if let Some(c) = r.create.as_mut() {
-                    c.phase = phase.to_string();
-                    c.boot_id = boot.clone();
-                    if let Some(info) = &register {
-                        c.register = Some(info.clone());
+        // The write-ahead rule (each phase's barrier, HAZARDS H148): a phase
+        // is durable before the effect outside the store it guards, which a
+        // crash could leave half-done for a resume to find: `branching`
+        // before `git update-ref` makes the branch, `registering` (with P's
+        // manifest and the id) before P is renamed into `worktrees/`, and
+        // `placed` before the `placing` sentinel, the other durable proof
+        // that the tree may have been public, is removed. `placing` guards
+        // nothing the sentinel, written durably just before it, does not
+        // already prove (R3.1 reads either), so it is not a barrier: lost,
+        // the run falls back to `registering` with the sentinel, and every
+        // decision is the same. The record is written under the run's own
+        // workspace lock, not the store lock (`update_own_creating`).
+        let barrier = phase != PHASE_PLACING;
+        let (updated, ()) =
+            self.registry
+                .update_own_creating(&self.record.workspace_id, &op, barrier, |r| {
+                    if let Some(c) = r.create.as_mut() {
+                        c.phase = phase.to_string();
+                        c.boot_id = boot.clone();
+                        if let Some(info) = &register {
+                            c.register = Some(info.clone());
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })?;
         self.record = updated;
         Ok(())
     }
@@ -289,14 +299,16 @@ fn build_private(run: &Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointEr
     })
 }
 
-/// Step 2's end, both paths: the gitfile naming the chosen id, the marker
-/// excluded from git, then the marker, durably (all while the tree is
-/// private). The only write of the marker into a new tree (H159).
+/// Step 2's end, both paths: the marker excluded from git, then the marker,
+/// durably (all while the tree is private). The only write of the marker
+/// into a new tree (H159). The tree's `.git` gitfile is written by step 5
+/// ([`engine::publish`], or [`engine::adopt`] on a resume), after the
+/// worktree id is recorded and before the registration is published: every
+/// way to the placement passes through one of them, so writing it here as
+/// well only cost a second durable write.
 fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
     let tree = run.staging_path().join("tree");
-    let info = run.register_info();
     let failed = |why: String| fail("ws/new-register-failed", why);
-    admin::write_gitfile(&tree, &run.plan.common_dir, &info.wid).map_err(failed)?;
     admin::exclude_marker(&run.plan.common_dir).map_err(failed)?;
     let marker = run
         .registry

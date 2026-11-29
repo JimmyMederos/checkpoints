@@ -76,30 +76,30 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
     Ok(())
 }
 
-/// The record becomes `ready`.
+/// The record becomes `ready`: a barrier, since ckpt's lock is removed from
+/// the registration after it (lost, with the lock gone, a resume could not
+/// find the registration as the run's). Under the run's own workspace lock,
+/// as every phase of the run (`Registry::update_own_creating`).
 pub(super) fn ready(run: &Run<'_>, checkpoint: Option<String>) -> Result<Record, CheckpointError> {
     let op = run.create().op.clone();
     let policy = crate::policy::effective_hash(&run.plan.target, &run.plan.request.store);
     let now = now_iso();
-    let (record, ()) = run
-        .registry
-        .update("ws-new", &run.record.workspace_id, |r| {
-            if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
-                return Err(fail("ws/busy", "the ws new record changed under this run"));
-            }
-            r.state = STATE_READY.to_string();
-            r.policy_hash = policy.clone();
-            r.last_seen_at = now.clone();
-            if checkpoint.is_some() {
-                r.base_checkpoint = checkpoint.clone();
-            }
-            if let Some(c) = r.create.as_mut() {
-                c.phase = CREATE_DONE.to_string();
-                c.finished_at = Some(now.clone());
-                c.staging = None;
-                c.git_temp = None;
-            }
-            Ok(())
-        })?;
+    let (record, ()) =
+        run.registry
+            .update_own_creating(&run.record.workspace_id, &op, true, |r| {
+                r.state = STATE_READY.to_string();
+                r.policy_hash = policy.clone();
+                r.last_seen_at = now.clone();
+                if checkpoint.is_some() {
+                    r.base_checkpoint = checkpoint.clone();
+                }
+                if let Some(c) = r.create.as_mut() {
+                    c.phase = CREATE_DONE.to_string();
+                    c.finished_at = Some(now.clone());
+                    c.staging = None;
+                    c.git_temp = None;
+                }
+                Ok(())
+            })?;
     Ok(record)
 }
