@@ -84,9 +84,9 @@ pub use execute::{
     RestoreContext, RestorePlan, RootOverrideEvidence,
 };
 pub use fresh::{
-    fresh_plan, materialize_new_tree, stage_new_tree, write_fresh_tree, Durability, FreshOptions,
-    FreshReport, Rehashing, StagedTree, VerifiedBlobs, DEFAULT_BYTES_IN_FLIGHT,
-    STAGING_PREFIX as FRESH_STAGING_PREFIX,
+    fresh_plan, materialize_new_tree, stage_new_tree, write_fresh_tree, write_fresh_tree_stat,
+    Durability, FreshOptions, FreshReport, Rehashing, StagedTree, VerifiedBlobs, WrittenStats,
+    DEFAULT_BYTES_IN_FLIGHT, STAGING_PREFIX as FRESH_STAGING_PREFIX,
 };
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,

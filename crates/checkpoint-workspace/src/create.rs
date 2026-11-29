@@ -28,11 +28,13 @@
 //! once per tree, [`import`]); it is written by the fresh-tree writer `ckpt
 //! materialize` uses into a private staging container beside the target
 //! (`<parent>/.ckpt-wsnew-<ws>-<op>/tree`, named in the record before it is
-//! made), with the empty directory of every gitlink. Every file is then
-//! `lstat`ed, still inside the container, for the index ([`index`]), which
-//! becomes the private registration's own; the workspace marker is written
-//! after, as on the slow path. No repository filter or hook runs at any point. `git
-//! status` right after is clean and has nothing to re-read.
+//! made), with the empty directory of every gitlink. Each file's stat,
+//! taken on the descriptor it was written through after its last change
+//! (each link's by `lstat`), still inside the container, goes into the
+//! index ([`index`]), which becomes the private registration's own; the
+//! workspace marker is written after, as on the slow path. No repository
+//! filter or hook runs at any point. `git status` right after is clean and
+//! has nothing to re-read.
 //!
 //! **Slow path.** When a checkout could write anything but the raw blobs
 //! ([`attrs`]: filters, LFS, `ident`, CRLF conversion, working-tree
@@ -80,7 +82,9 @@ use checkpoint_fs::{lexical_resolve, PlatformRootedDir, PublishOptions};
 use checkpoint_gitread::{GitRepo, Limits, Oid, Reason, MODE_GITLINK, MODE_LINK};
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
-use checkpoint_reconcile::{fresh_plan, write_fresh_tree, Durability, FreshOptions, TreeManifest};
+use checkpoint_reconcile::{
+    fresh_plan, write_fresh_tree_stat, Durability, FreshOptions, TreeManifest,
+};
 use checkpoint_store::seam::crash_point;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
