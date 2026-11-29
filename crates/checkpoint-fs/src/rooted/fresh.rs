@@ -112,9 +112,14 @@ impl<D> Held<'_, D> {
     }
 }
 
+// Per thread: the tests of this crate run in parallel threads of one process,
+// and a process-wide switch failed a sibling test's `create_dirs` with the
+// injected EMFILE.
 #[cfg(test)]
-pub(crate) static FAIL_OPEN_AFTER_MKDIR: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    pub(crate) static FAIL_OPEN_AFTER_MKDIR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 impl<D: DirHandle> RootedDir<D> {
     /// Create the directory `name` (one component) EXCLUSIVELY in this
@@ -240,7 +245,7 @@ impl<D: DirHandle> FreshTree<D> {
             // `discard`.
             self.dirs.insert(rel.clone(), Made::Unopened);
             #[cfg(test)]
-            if FAIL_OPEN_AFTER_MKDIR.load(std::sync::atomic::Ordering::SeqCst) {
+            if FAIL_OPEN_AFTER_MKDIR.with(std::cell::Cell::get) {
                 return Err(io_err(
                     io::Error::from_raw_os_error(24),
                     "open directory",
@@ -574,7 +579,6 @@ impl<D: DirHandle> FreshDir<'_, D> {
 #[cfg(all(test, target_os = "linux"))]
 mod fresh_tests {
     use super::FAIL_OPEN_AFTER_MKDIR;
-    use std::sync::atomic::Ordering;
 
     /// Review item 1 (side bug): a directory whose `mkdirat` succeeded and
     /// whose open then failed was not recorded, so `discard` could not empty
@@ -587,9 +591,9 @@ mod fresh_tests {
         let root = crate::StdRootedDir::open(&base).unwrap();
         let mut tree = root.create_fresh_tree("t").unwrap();
         tree.create_dirs(["a"]).unwrap();
-        FAIL_OPEN_AFTER_MKDIR.store(true, Ordering::SeqCst);
+        FAIL_OPEN_AFTER_MKDIR.with(|fail| fail.set(true));
         let failed = tree.create_dirs(["a/b", "c"]);
-        FAIL_OPEN_AFTER_MKDIR.store(false, Ordering::SeqCst);
+        FAIL_OPEN_AFTER_MKDIR.with(|fail| fail.set(false));
         assert!(failed.is_err());
         assert!(base.join("t/a/b").is_dir(), "mkdirat ran");
         tree.discard(Vec::<&str>::new()).unwrap();
