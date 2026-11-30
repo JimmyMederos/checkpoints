@@ -1,8 +1,12 @@
-//! `ckpt ws ...` refuses on Windows, early and without touching anything.
+//! `ckpt ws ...` verbs that delete or replace trees, and the `ws new` flags
+//! that recycle, resume, undo or `--sync`, refuse on Windows, early and
+//! without touching anything.
 //!
-//! Workspace verbs delete whole trees; their safeguards are proven on Linux
-//! only (see `src/platform_scope.rs` and docs/HAZARDS.md, Windows). These run
-//! the real binary and prove, for every subcommand, that:
+//! Those verbs' safeguards are proven on Linux only (see
+//! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). The create-only
+//! verbs (a plain `ws new`, `list`, `status`, `path`, `release`) are not
+//! refused. These run the real binary and prove, for every refused
+//! subcommand, that:
 //!
 //! - it exits 1 with the refusal code `cli/unsupported-on-windows`, in plain
 //!   text and as the `--json` envelope;
@@ -88,16 +92,31 @@ fn listing(dir: &Path) -> Vec<(String, u64)> {
 
 const WS_COMMANDS: &[&[&str]] = &[
     &["ws"],
-    &["ws", "status"],
-    &["ws", "status", "some-dir"],
     &["ws", "adopt", "some-dir"],
     &["ws", "adopt", "some-dir", "--name", "agent"],
-    &["ws", "list"],
+    &["ws", "new", "agent", "--recycle"],
+    &["ws", "new", "agent", "--recycle-from", "some-dir", "--json"],
+    &["ws", "new", "agent", "--sudo-scan"],
+    &["ws", "new", "agent", "--no-fallback"],
+    &["ws", "new", "agent", "--continue"],
+    &["ws", "new", "agent", "--abandon", "--json"],
+    &["ws", "new", "agent", "--sync"],
     &["ws", "save", "agent"],
+    &["ws", "run", "agent", "--", "cmd"],
     &["ws", "reclaim", "agent"],
     &["ws", "reclaim", "agent", "--yes"],
     &["ws", "reclaim", "some-dir", "--yes", "--json"],
+    &["ws", "reclaim", "--stale", "--yes"],
     &["ws", "restore", "agent"],
+];
+
+const CREATE_ONLY_COMMANDS: &[&[&str]] = &[
+    &["ws", "new", "agent", "--dry-run"],
+    &["ws", "list"],
+    &["ws", "status"],
+    &["ws", "status", "some-dir"],
+    &["ws", "path", "agent"],
+    &["ws", "release", "agent"],
 ];
 
 #[test]
@@ -182,7 +201,7 @@ fn the_refusal_does_not_depend_on_a_store_existing_or_on_flags() {
 #[test]
 fn a_usage_error_is_still_a_usage_error_and_help_still_works() {
     let scratch = Scratch::new("usage");
-    let unknown_flag = ckpt(&scratch.0, &["ws", "list", "--dryrun"]);
+    let unknown_flag = ckpt(&scratch.0, &["ws", "reclaim", "agent", "--dryrun"]);
     assert_eq!(unknown_flag.code, 2, "{}", unknown_flag.stderr);
 
     let help = ckpt(&scratch.0, &["ws", "--help"]);
@@ -202,4 +221,18 @@ fn the_supported_verbs_are_not_affected() {
     assert_eq!(save.code, 0, "{}{}", save.stdout, save.stderr);
     let log = ckpt(&project, &["log"]);
     assert_eq!(log.code, 0, "{}{}", log.stdout, log.stderr);
+}
+
+#[test]
+fn the_create_only_verbs_are_not_refused() {
+    let scratch = Scratch::new("create-only");
+    std::fs::create_dir_all(scratch.0.join("some-dir")).unwrap();
+    for args in CREATE_ONLY_COMMANDS {
+        let outcome = ckpt(&scratch.0, args);
+        assert!(
+            !outcome.stderr.contains("unsupported-on-windows"),
+            "{args:?}: {}",
+            outcome.stderr
+        );
+    }
 }

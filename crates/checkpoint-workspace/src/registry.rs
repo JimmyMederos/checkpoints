@@ -740,16 +740,15 @@ pub fn canonical_tree(path: &Path) -> Result<PathBuf, CheckpointError> {
 }
 
 /// Windows `canonicalize` returns `\\?\C:\...`; keep the plain form so paths
-/// compare and print like the ones users type.
+/// compare and print like the ones users type (and git can use them), where
+/// the plain form names the same file (`checkpoint_fs::ntfs::plain_from_verbatim`).
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     if cfg!(windows) {
-        if let Some(text) = path.to_str() {
-            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{rest}"));
-            }
-            if let Some(rest) = text.strip_prefix(r"\\?\") {
-                return PathBuf::from(rest);
-            }
+        if let Some(plain) = path
+            .to_str()
+            .and_then(checkpoint_fs::ntfs::plain_from_verbatim)
+        {
+            return PathBuf::from(plain);
         }
     }
     path

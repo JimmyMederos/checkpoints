@@ -9,8 +9,10 @@ index, hooks or local configuration.
 
 The workflow here is Linux `init` / project `save`, then workspace `adopt`,
 `status`, `save`, and independent recovery into fresh directories. Windows NTFS
-supports ordinary project save and restore commands, but every `ckpt ws ...`
-command refuses with `cli/unsupported-on-windows`. Windows also refuses trees
+supports ordinary project save and restore commands and the create-only
+workspace commands (`ws new` without `--recycle`, `--continue`, `--abandon`
+or `--sync`, `ws list`, `ws status`, `ws path`, `ws release`); every other `ckpt ws ...` command refuses with
+`cli/unsupported-on-windows`. Windows also refuses trees
 containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). macOS
 runtime support is deferred: the filesystem backend refuses operations with

@@ -95,7 +95,10 @@ pub(crate) fn remove_private(private: &Path) -> Result<(), String> {
     }
 }
 
-/// Step 1: P from nothing (an earlier attempt's P is removed first): its
+/// Step 1: P from nothing, created exclusively: anything already at P is
+/// refused, never removed (a fresh run's P has a name no one else uses;
+/// a rebuild removes an earlier attempt's P itself, through
+/// [`remove_private`], before calling this). Its
 /// `commondir`, `gitdir`, HEAD, `locked` (`ckpt N`), the filtered
 /// `config.worktree`, and `P/index`: the prepared index when there is one
 /// (created exclusively in the P just made, and synced like every other
@@ -103,14 +106,13 @@ pub(crate) fn remove_private(private: &Path) -> Result<(), String> {
 /// (`GIT_INDEX_FILE`), which needs no branch. Either way the index is in P
 /// before P is synced, and P is complete when this returns.
 pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
-    remove_private(b.private)?;
     let staging = b.private.parent().expect("P has a parent");
     std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
     std::fs::create_dir(b.private).map_err(|e| fail("creating", b.private, e))?;
     write_file(&b.private.join("commondir"), b"../..\n")?;
     write_file(
         &b.private.join("gitdir"),
-        format!("{}\n", b.target.join(".git").display()).as_bytes(),
+        format!("{}\n", git_path_text(&b.target.join(".git"))).as_bytes(),
     )?;
     write_file(&b.private.join("HEAD"), b.head.text().as_bytes())?;
     write_file(
@@ -232,6 +234,42 @@ pub(crate) fn free_id(common: &Path, base: &str) -> String {
         .expect("an id is free")
 }
 
+/// A path as git writes it into `gitdir` files: Git for Windows uses `/`
+/// (`E:/src/proj/.git`; `git worktree list` trims only a trailing `/.git`).
+/// The readers here compare `Path`s, which take either separator there.
+fn git_path_text(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// `path` relative to `common`, as the `/`-separated text a rooted directory
+/// takes (on Windows `Path` joins with `\\`, which it refuses). Only plain
+/// names: a `..` or a root inside is refused.
+fn rel_under(common: &Path, path: &Path) -> Result<String, String> {
+    let inside = path
+        .strip_prefix(common)
+        .map_err(|_| format!("{} is not inside {}", path.display(), common.display()))?;
+    let mut names = Vec::new();
+    for part in inside.components() {
+        match part {
+            std::path::Component::Normal(name) => names.push(name.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "{} is not a plain path inside {}",
+                    path.display(),
+                    common.display()
+                ))
+            }
+        }
+    }
+    Ok(names.join("/"))
+}
+
 /// Step 5: P renamed, no-replace, to `<common>/worktrees/<wid>`. `Ok(false)`:
 /// that id is taken (the caller chooses the next and tries again).
 pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, String> {
@@ -242,11 +280,7 @@ pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, 
         Err(e) => return Err(fail("creating", &worktrees, e)),
     }
     let root = checkpoint_fs::PlatformRootedDir::open(common).map_err(|e| e.message)?;
-    let from = private
-        .strip_prefix(common)
-        .map_err(|_| format!("{} is not inside {}", private.display(), common.display()))?
-        .to_string_lossy()
-        .into_owned();
+    let from = rel_under(common, private)?;
     match root.rename_noreplace(&from, &format!("worktrees/{wid}")) {
         Ok(()) => {
             sync_dir(&worktrees);
@@ -368,12 +402,7 @@ pub(crate) fn unpublish(
         Answer::Unknown(why) => return Err(why),
     }
     let root = checkpoint_fs::PlatformRootedDir::open(common).map_err(|e| e.message)?;
-    let rel = |p: &Path| -> Result<String, String> {
-        Ok(p.strip_prefix(common)
-            .map_err(|_| format!("{} is not inside {}", p.display(), common.display()))?
-            .to_string_lossy()
-            .into_owned())
-    };
+    let rel = |p: &Path| rel_under(common, p);
     remove_private(private)?;
     if let Some(staging) = private.parent() {
         std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
@@ -442,12 +471,19 @@ pub(crate) fn branch_in_use(
     Answer::Yes(None)
 }
 
+/// The temporary [`write_gitfile`] writes beside `.git` (a commit tracking
+/// it is refused while planning: `create::plan`).
+pub(crate) const GITFILE_TEMP: &str = ".git.ckpt-new";
+
 /// `S/tree/.git`: the gitfile naming `<common>/worktrees/<wid>`, written
 /// (or rewritten, R2.4) while the tree is still private.
 pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(), String> {
     let path = tree.join(".git");
-    let text = format!("gitdir: {}\n", common.join("worktrees").join(wid).display());
-    let temp = tree.join(".git.ckpt-new");
+    let text = format!(
+        "gitdir: {}\n",
+        git_path_text(&common.join("worktrees").join(wid))
+    );
+    let temp = tree.join(GITFILE_TEMP);
     let _ = std::fs::remove_file(&temp);
     write_file(&temp, text.as_bytes())?;
     std::fs::rename(&temp, &path).map_err(|e| fail("writing", &path, e))?;
@@ -774,17 +810,27 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let prepared = std::fs::read(&empty).unwrap();
-        build_private(&Build {
-            common: &r.common,
-            private: &private,
-            target: &target,
-            head: HeadSpec::Detached(r.head.clone()),
-            commit: &r.head,
-            lock: "ckpt n4",
-            worktree_config: None,
-            index: Some(&prepared),
-        })
-        .unwrap();
+        let build = || {
+            build_private(&Build {
+                common: &r.common,
+                private: &private,
+                target: &target,
+                head: HeadSpec::Detached(r.head.clone()),
+                commit: &r.head,
+                lock: "ckpt n4",
+                worktree_config: None,
+                index: Some(&prepared),
+            })
+        };
+        // Something already at P is refused, never removed: only a rebuild
+        // removes an earlier attempt's P, itself, first.
+        assert!(build().is_err());
+        assert_eq!(
+            std::fs::read(private.join("index.ckpt-new")).unwrap(),
+            b"torn"
+        );
+        remove_private(&private).unwrap();
+        build().unwrap();
         assert_eq!(std::fs::read(private.join("index")).unwrap(), prepared);
         let names: Vec<String> = manifest(&private)
             .unwrap()

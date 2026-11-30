@@ -116,11 +116,24 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     };
     let opened = resolve_store(parsed)?;
     // The project is the directory holding the store.
-    let project_root = opened
+    let project_dir = opened
         .root
         .parent()
-        .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"))
-        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"));
+    if let Some(dir) = project_dir {
+        if let Err(err) = checkpoint_fs::ntfs::canonicalize_plain(dir) {
+            if err.kind() == std::io::ErrorKind::InvalidInput {
+                return Err(refusal(
+                    "ws/new-no-project",
+                    format!("ws new cannot use the project at {}: {err}", dir.display()),
+                    JsonObject::new(),
+                )
+                .into());
+            }
+        }
+    }
+    let project_root = project_dir
+        .and_then(|p| checkpoint_fs::ntfs::canonicalize_plain(p).ok())
         .ok_or_else(|| {
             CliError::from(refusal(
                 "ws/new-no-project",

@@ -142,12 +142,15 @@ pub(crate) fn make_branch(
     ) {
         // What git said is reported; the record stays (a resume looks at
         // the branch again: made, absent, or held by a ref lock, H166).
+        let advice = if cfg!(windows) {
+            "Windows cannot resume or undo it yet (`--continue` and `--abandon` run on Linux \
+             only)"
+        } else {
+            "run the command again with `--continue`, or `--abandon`"
+        };
         return Err(fail(
             spec.verb.code("git-failed"),
-            format!(
-                "creating branch {branch} failed ({why}); everything this run made is kept: run \
-                 the command again with `--continue`, or `--abandon`"
-            ),
+            format!("creating branch {branch} failed ({why}); everything this run made is kept: {advice}"),
         ));
     }
     if let Some(seam) = spec.seams.branch_made {
