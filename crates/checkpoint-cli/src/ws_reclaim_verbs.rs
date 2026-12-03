@@ -830,6 +830,11 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 record.name
             ))
         }
+        checkpoint_workspace::registry::STATE_CREATING if cfg!(windows) => Some(format!(
+            "CREATING at {}: a `ws new` stopped part way; Windows cannot resume or undo it yet \
+             (`--continue` and `--abandon` are Linux only); the name {} stays taken",
+            record.path, record.name
+        )),
         checkpoint_workspace::registry::STATE_CREATING => Some(format!(
             "CREATING at {}: a `ws new` stopped part way; `ckpt ws new {} --continue` finishes \
              it, `--abandon` undoes it",

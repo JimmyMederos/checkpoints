@@ -172,7 +172,8 @@ fn include_is_worktree_neutral(original: &str, lower: &str, common_dir: &std::pa
         None if pattern.starts_with('/') => std::path::PathBuf::from(pattern),
         None => return false,
     };
-    let common = std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+    let common = checkpoint_fs::ntfs::canonicalize_plain(common_dir)
+        .unwrap_or_else(|_| common_dir.to_path_buf());
     let lower_common = common.to_string_lossy().to_ascii_lowercase();
     let lower_pattern = expanded.to_string_lossy().to_ascii_lowercase();
     !(expanded.starts_with(&common) || lower_pattern.starts_with(&lower_common))

@@ -115,6 +115,71 @@ pub fn unwritable_reason(component: &str) -> Option<&'static str> {
     None
 }
 
+/// The plain Win32 form of a verbatim path (`\\?\C:\x` is `C:\x`,
+/// `\\?\UNC\host\share\x` is `\\host\share\x`), or `None` when `text`
+/// is not verbatim or its plain form would name something else.
+///
+/// Windows `canonicalize` returns verbatim paths; git (and many tools) cannot
+/// use them (`Unable to create '\\?\...\index.lock': Invalid argument`).
+/// Win32 normalizes a plain path and not a verbatim one, so the plain form
+/// is kept verbatim when a component would normalize differently: a `.` or
+/// `..`, a name ending in a dot or a space, a reserved device name, a
+/// forbidden character. Roots other than a drive or UNC share (`\\?\Volume{..}`,
+/// `\\?\GLOBALROOT`) have no plain form.
+pub fn plain_from_verbatim(text: &str) -> Option<String> {
+    let (plain, rest) = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        // `\\host\share` at least: a host alone is no plain path to a file.
+        let mut parts = rest.split('\\');
+        let (Some(host), Some(share)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        if host.is_empty() || share.is_empty() {
+            return None;
+        }
+        (format!(r"\\{rest}"), rest)
+    } else {
+        let rest = text.strip_prefix(r"\\?\")?;
+        let bytes = rest.as_bytes();
+        let drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if !drive {
+            return None;
+        }
+        (rest.to_string(), &rest[3..])
+    };
+    let names_the_same = rest
+        .split('\\')
+        .filter(|c| !c.is_empty())
+        .all(|c| c != "." && c != ".." && unwritable_reason(c).is_none());
+    names_the_same.then_some(plain)
+}
+
+/// `std::fs::canonicalize` in the plain form. On Windows, where it returns
+/// a verbatim path, this is its plain equivalent ([`plain_from_verbatim`]),
+/// and an `InvalidInput` error when there is none: a caller never holds a
+/// verbatim path next to plain ones (`starts_with` and `==` would miss that
+/// they name one tree), and never hands git one. Elsewhere it is
+/// `std::fs::canonicalize`.
+pub fn canonicalize_plain(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    if cfg!(windows) {
+        return match real.to_str().and_then(plain_from_verbatim) {
+            Some(plain) => Ok(std::path::PathBuf::from(plain)),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} has no plain Windows path (a name ending in a dot or a space, a \
+                     device name, or a root that is not a drive or a share)",
+                    real.display()
+                ),
+            )),
+        };
+    }
+    Ok(real)
+}
+
 /// Every component of a `/`-separated manifest path, first offender wins.
 pub fn unwritable_path_reason(path: &str) -> Option<&'static str> {
     path.split('/').find_map(unwritable_reason)
@@ -408,5 +473,57 @@ mod tests {
     fn a_path_names_its_first_offending_component() {
         assert!(unwritable_path_reason("ok/dir/bad|name/file").is_some());
         assert_eq!(unwritable_path_reason("ok/dir/file"), None);
+    }
+
+    #[test]
+    fn a_verbatim_path_has_a_plain_form_only_when_it_names_the_same_file() {
+        let plain = |t: &str| plain_from_verbatim(t);
+        assert_eq!(plain(r"\\?\E:\temp\proj").as_deref(), Some(r"E:\temp\proj"));
+        assert_eq!(plain(r"\\?\C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(
+            plain(r"\\?\UNC\host\share\dir").as_deref(),
+            Some(r"\\host\share\dir")
+        );
+        // Not verbatim, or a root with no plain form.
+        assert_eq!(plain(r"C:\temp"), None);
+        assert_eq!(plain(r"\\host\share"), None);
+        assert_eq!(plain(r"\\?\Volume{0e1d}\dir"), None);
+        assert_eq!(plain(r"\\?\GLOBALROOT\Device\X"), None);
+        // Win32 would normalize these to another name.
+        for odd in [
+            r"\\?\C:\dir.\x",
+            r"\\?\C:\dir \x",
+            r"\\?\C:\a\..\b",
+            r"\\?\C:\a\.\b",
+            r"\\?\C:\nul\x",
+            r"\\?\C:\x\COM1.txt",
+            r"\\?\UNC\host\share\aux",
+            r"\\?\UNC\host",
+            r"\\?\UNC\host\",
+            r"\\?\UNC\\share",
+        ] {
+            assert_eq!(plain(odd), None, "{odd}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_with_no_plain_path_is_an_error_not_a_verbatim_path() {
+        let base = std::env::temp_dir().join(format!("ckpt-ntfs-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = canonicalize_plain(&base).unwrap();
+        assert!(
+            !base.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            base.display()
+        );
+        // Only a verbatim path can make a name ending in a dot.
+        let odd = std::path::PathBuf::from(format!(r"\\?\{}\odd.", base.display()));
+        std::fs::create_dir(&odd).unwrap();
+        let err = canonicalize_plain(&odd).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir(&odd).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -48,13 +48,23 @@ pub(super) fn plan_inner(
     match (&interrupted, request.resume) {
         (Some(record), Resume::No) => {
             let create = record.create.as_ref();
-            return Err(refusal(
-                "ws/new-interrupted",
+            let message = if cfg!(windows) {
+                format!(
+                    "an earlier `ws new {}` (into {}) did not finish. Windows cannot resume or \
+                     undo it yet (`--continue` and `--abandon` run on Linux only); use another \
+                     name",
+                    record.name, record.path
+                )
+            } else {
                 format!(
                     "an earlier `ws new {}` (into {}) did not finish. Run `ckpt ws new {} \
                      --continue` to finish it, or `ckpt ws new {} --abandon` to undo it",
                     record.name, record.path, record.name, record.name
-                ),
+                )
+            };
+            return Err(refusal(
+                "ws/new-interrupted",
+                message,
                 JsonObject::from([
                     (
                         "workspace_id",
@@ -262,7 +272,7 @@ pub(super) fn plan_inner(
             } else {
                 project.join(path)
             };
-            std::fs::canonicalize(&path).unwrap_or(path)
+            plain_or_refuse(path, "the repository's git directory")?
         }
         None => {
             let out = git_run(
@@ -279,7 +289,12 @@ pub(super) fn plan_inner(
                     ),
                 )
             })?;
-            PathBuf::from(git_text(out))
+            let path = PathBuf::from(git_text(out));
+            if cfg!(windows) {
+                plain_or_refuse(path, "the repository's git directory")?
+            } else {
+                path
+            }
         }
     };
     // 3b. What a hand-made registration cannot serve (R2.5): refs not in
@@ -293,6 +308,28 @@ pub(super) fn plan_inner(
     } else {
         (PathBuf::new(), false)
     };
+    // 4b. Names ckpt writes at the root of a new tree, tracked by the
+    // commit: refused before anything is recorded. Only for a new tree: a
+    // recycle (no target here) keeps its registration and writes no
+    // gitfile. A resume returns above, before this (it is Linux only, and
+    // unchanged).
+    if with_target {
+        let fold_root = if target.as_os_str().is_empty() {
+            project.to_path_buf()
+        } else {
+            target
+                .ancestors()
+                .skip(1)
+                .find(|a| a.is_dir())
+                .unwrap_or(project)
+                .to_path_buf()
+        };
+        refuse_tracked_reserved(
+            project,
+            &commit,
+            checkpoint_fs::name_semantics_at(&fold_root).case_insensitive,
+        )?;
+    }
     let mut steps = vec![("plan.git", started.elapsed().as_millis() as u64)];
     let step = Instant::now();
     // 5. Fast or slow.
@@ -414,7 +451,7 @@ pub(super) fn plan_target(
     } else {
         refuse_unsafe_parent(&parent)?;
     }
-    let store_real = std::fs::canonicalize(&request.store).unwrap_or(request.store.clone());
+    let store_real = plain_or_refuse(request.store.clone(), "the store")?;
     if target.starts_with(&store_real) {
         return Err(fail(
             "ws/new-target-in-store",
@@ -721,11 +758,20 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
     {
         return (owner.state == STATE_CREATING || owner.state == crate::registry::STATE_RESTORING)
             .then(|| {
-                format!(
-                    "{} belongs to the unfinished `{verb}` of {}: finish it, or `--abandon` it",
-                    path.display(),
-                    owner.name
-                )
+                if cfg!(windows) {
+                    format!(
+                        "{} belongs to the unfinished `{verb}` of {}, which Windows cannot \
+                         finish or undo yet",
+                        path.display(),
+                        owner.name
+                    )
+                } else {
+                    format!(
+                        "{} belongs to the unfinished `{verb}` of {}: finish it, or `--abandon` it",
+                        path.display(),
+                        owner.name
+                    )
+                }
             });
     }
     let q = |p: &Path| crate::restore::git::q(&p.to_string_lossy());
@@ -864,5 +910,75 @@ pub(crate) fn refuse_unregistrable(
             JsonObject::from([("include", JsonValue::from(key.as_str()))]),
         )),
         Answer::Unknown(why) => Err(unanswered(why)),
+    }
+}
+
+/// The names ckpt writes at the root of a new tree: the marker, and the
+/// gitfile's temporary (`register::admin::write_gitfile`). A commit that
+/// tracks one would have that file overwritten or removed, so `ws new`
+/// refuses it while planning, before anything is recorded or written.
+/// Compared exactly, or under the NTFS fold where the new tree's
+/// filesystem folds case (NTFS opens `.CHECKPOINT-WORKSPACE` for the
+/// marker; a case-sensitive Linux tree holds both).
+fn refuse_tracked_reserved(
+    project: &Path,
+    commit: &str,
+    case_insensitive: bool,
+) -> Result<(), CheckpointError> {
+    let reserved = [
+        crate::registry::MARKER_FILE,
+        crate::register::admin::GITFILE_TEMP,
+    ];
+    // `--full-tree`: the commit's root, whatever directory of the
+    // repository the project (and so git's working directory) is.
+    let out = git_run(
+        project,
+        &["ls-tree", "-z", "--name-only", "--full-tree", commit],
+    )
+    .map_err(|e| {
+        fail(
+            "ws/new-not-git",
+            format!(
+                "listing the root of commit {commit} failed ({})",
+                e.reason()
+            ),
+        )
+    })?;
+    for raw in out.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(raw);
+        let hit = reserved.iter().find(|r| {
+            if case_insensitive {
+                checkpoint_fs::ntfs::same_name_any_case(&name, r)
+            } else {
+                name == **r
+            }
+        });
+        if let Some(hit) = hit {
+            return Err(fail(
+                "ws/new-marker-tracked",
+                format!(
+                    "commit {} tracks {name}, a name ckpt writes at the root of every new \
+                     workspace ({hit}); registering a worktree of it would overwrite or remove \
+                     a tracked file; nothing was changed",
+                    short(commit)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `path` canonical, in the plain form ([`checkpoint_fs::ntfs::canonicalize_plain`]).
+/// A path with no plain Windows form is refused, so it is never compared
+/// with plain ones or handed to git; any other failure keeps `path` as
+/// given, as before.
+fn plain_or_refuse(path: PathBuf, what: &str) -> Result<PathBuf, CheckpointError> {
+    match checkpoint_fs::ntfs::canonicalize_plain(&path) {
+        Ok(real) => Ok(real),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Err(fail(
+            "ws/new-path-unsupported",
+            format!("ws new cannot use {what} at {}: {err}", path.display()),
+        )),
+        Err(_) => Ok(path),
     }
 }

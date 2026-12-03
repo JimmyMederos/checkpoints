@@ -36,7 +36,7 @@ repository. It does not back up `.git`.
 | Platform | State |
 |---|---|
 | Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Workspace creation, recycling, reclaim and restore are experimental. |
-| Windows | NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). `ckpt ws` is not supported yet. |
+| Windows | NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). Workspace creation (a plain `ws new`: no recycling, resume or `--sync`), `ws list`, `ws status`, `ws path` and `ws release` are experimental; the other `ckpt ws` commands refuse. |
 | macOS | Builds, but every filesystem operation refuses (`fs/platform-unavailable`) until its backend lands. |
 
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) has the details for each

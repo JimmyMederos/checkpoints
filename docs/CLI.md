@@ -39,8 +39,13 @@ Exit 4, store busy: `lock/timeout`.
 
 Every other refusal exits 1.
 
-On Windows every `ckpt ws ...` command refuses `cli/unsupported-on-windows`
-(exit 1) before it looks for a store, takes a lock or reads a tree, and a tree
+On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path` and
+`ws release` run; every other `ckpt ws ...` command, and `ws new` with
+`--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
+`cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
+lock or reads a tree. `ws new` there always checks out with git (the slower
+path), and a run that stops part way stays `creating` until it can be
+resumed on Windows. A tree
 that holds a symbolic link or junction is refused `fs/link-unsupported`
 (exit 1) by `save`, `diff`, `load`, `take` and `restore-files`, naming the
 path. See "Windows" in HAZARDS.md.

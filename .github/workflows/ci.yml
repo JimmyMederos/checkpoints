@@ -194,9 +194,10 @@ jobs:
 
   # Windows (NTFS) is supported for init, save, log, heads, diff, load, take,
   # restore-files, gc, verify and prove, and this job is required: every test
-  # in the workspace must pass. The workspace verbs are not supported there;
-  # `ckpt ws ...` refuses (cli/unsupported-on-windows) and the tests that drive
-  # those verbs are not built on Windows. The tests that plant a symbolic link
+  # in the workspace must pass. Of the workspace verbs only the create-only
+  # ones run there (a plain `ws new`, `list`, `status`, `path`, `release`);
+  # the rest refuse (cli/unsupported-on-windows). The tests that
+  # drive the workspace verbs are not built on Windows yet. The tests that plant a symbolic link
   # need an account that may create one; the hosted runner's account may. What is still open on
   # Windows is listed in docs/HAZARDS.md ("Windows"); the failing-test summary
   # below stays so a red run names its tests.

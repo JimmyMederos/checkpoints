@@ -27,7 +27,7 @@ pub fn default_target(
     listing: &crate::registry::Listing,
 ) -> Option<PathBuf> {
     let dir = workspaces_dir(project_root)?;
-    let real_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let real_dir = checkpoint_fs::ntfs::canonicalize_plain(&dir).unwrap_or_else(|_| dir.clone());
     let claimed = |path: &Path| {
         listing.records.iter().any(|r| {
             !crate::registry::is_history(&r.state)
@@ -124,19 +124,42 @@ pub(super) fn resolve_target(raw: &Path) -> Result<(PathBuf, bool), CheckpointEr
             format!("{} names no new directory", raw.display()),
         ));
     };
-    if name.to_str().is_none() {
+    let Some(name_text) = name.to_str() else {
         return Err(fail(
             "ws/new-target-invalid",
             format!("{} is not valid UTF-8", raw.display()),
         ));
+    };
+    // Win32 would make another name of it (`odd.` is created as `odd`).
+    if cfg!(windows) {
+        if let Some(why) = checkpoint_fs::ntfs::unwritable_reason(name_text) {
+            return Err(fail(
+                "ws/new-target-invalid",
+                format!("{} cannot be created on Windows: {why}", raw.display()),
+            ));
+        }
     }
-    match std::fs::canonicalize(parent) {
+    match checkpoint_fs::ntfs::canonicalize_plain(parent) {
         Ok(real) => Ok((real.join(name), false)),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Err(fail(
+            "ws/new-target-invalid",
+            format!(
+                "the new workspace cannot go under {}: {err}",
+                parent.display()
+            ),
+        )),
         Err(_) => {
             // The default `.ws` directory may not exist yet: its own parent
             // must.
-            let grand = parent.parent().and_then(|g| std::fs::canonicalize(g).ok());
-            match (grand, parent.file_name()) {
+            let grand = parent
+                .parent()
+                .and_then(|g| checkpoint_fs::ntfs::canonicalize_plain(g).ok());
+            let dir_ok = !cfg!(windows)
+                || parent
+                    .file_name()
+                    .and_then(|d| d.to_str())
+                    .is_some_and(|d| checkpoint_fs::ntfs::unwritable_reason(d).is_none());
+            match (grand.filter(|_| dir_ok), parent.file_name()) {
                 (Some(grand), Some(dir)) => Ok((grand.join(dir).join(name), true)),
                 _ => Err(fail(
                     "ws/new-no-parent",

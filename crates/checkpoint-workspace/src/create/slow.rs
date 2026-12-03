@@ -50,20 +50,30 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
     .map_err(|why| {
         fail(
             "ws/new-git-failed",
-            format!(
-                "git's checkout of {} into this run's private staging failed ({why}); nothing \
-                 was published. `ckpt ws new {} --continue` builds it again, `--abandon` \
-                 removes it",
-                short(&run.plan.commit),
-                run.record.name
-            ),
+            if cfg!(windows) {
+                format!(
+                    "git's checkout of {} into this run's private staging failed ({why}); \
+                     nothing was published. Windows cannot resume or undo it yet (`--continue` \
+                     and `--abandon` run on Linux only); the name {} stays taken",
+                    short(&run.plan.commit),
+                    run.record.name
+                )
+            } else {
+                format!(
+                    "git's checkout of {} into this run's private staging failed ({why}); \
+                     nothing was published. `ckpt ws new {} --continue` builds it again, \
+                     `--abandon` removes it",
+                    short(&run.plan.commit),
+                    run.record.name
+                )
+            },
         )
     })?;
     // `--sync`: one barrier before anything is published from the tree, as
     // on the fast path. Without it the record says the tree was never
     // synced, and a resume in another boot builds it again (H168).
     if run.plan.request.durability == Durability::Durable {
-        tree.sync_filesystem().map_err(|err| {
+        let synced = tree.sync_filesystem().map_err(|err| {
             fail(
                 "ws/new-not-durable",
                 format!(
@@ -72,6 +82,17 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
                 ),
             )
         })?;
+        // The record already says `tree_synced`; a platform with no
+        // barrier (`Ok(false)`) must not leave it saying so of a tree
+        // that was never synced.
+        if !synced {
+            return Err(fail(
+                "ws/new-not-durable",
+                "this platform has no filesystem barrier, so the new tree could not be made \
+                 durable (--sync); it was not placed"
+                    .to_string(),
+            ));
+        }
     }
     Ok(())
 }
