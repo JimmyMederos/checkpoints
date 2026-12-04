@@ -49,8 +49,8 @@ checkpoint-store lock_takeover 1 cases
 checkpoint-store crash_seams 11 cases
 checkpoint-store crash_seams_batch 9 cases
 checkpoint-store crash_seams_packs 9 cases
-checkpoint-cli macos_scope 7
-checkpoint-cli save_store_alias 1
+checkpoint-cli macos_scope 8
+checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1
 checkpoint-salvage macos_gate 1

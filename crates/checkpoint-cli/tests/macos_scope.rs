@@ -489,3 +489,67 @@ fn a_head_named_in_another_case_is_not_read_as_another_head() {
     }
     ok(&project, &["show", "main"]);
 }
+
+/// Names in a directory, sorted (a mounted volume's own entries included).
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A volume mounted inside the STORE (over `tmp/`, where blobs are staged,
+/// or `cache/`, where the stat cache is written) receives nothing: every
+/// store authority refuses to cross a mount on macOS. Staging refuses the
+/// save; the cache, being optional, is simply not written.
+#[test]
+fn a_volume_mounted_inside_the_store_is_never_written() {
+    if std::env::var_os("CKPT_TEST_HDIUTIL").is_none_or(|v| v != "1") {
+        println!(
+            "SKIPPED a_volume_mounted_inside_the_store_is_never_written: \
+             set CKPT_TEST_HDIUTIL=1 to let it attach a disk image"
+        );
+        return;
+    }
+    let scratch = Scratch::new("store-mount");
+    let project = saved_project(&scratch);
+    let image = scratch.0.join("trap");
+    let image_s = image.to_str().unwrap();
+    hdiutil(&[
+        "create", "-type", "SPARSE", "-size", "32m", "-fs", "APFS", "-volname", "ckpttrap", image_s,
+    ]);
+    let sparse = format!("{image_s}.sparseimage");
+    for (member, round) in [("tmp", "one"), ("cache", "two")] {
+        let dir = project.join(".checkpoints").join(member);
+        std::fs::create_dir_all(&dir).unwrap();
+        hdiutil(&[
+            "attach",
+            "-nobrowse",
+            "-mountpoint",
+            dir.to_str().unwrap(),
+            &sparse,
+        ]);
+        let attached = Attached(dir.clone());
+        let before = names_in(&dir);
+        std::fs::write(project.join("README.md"), format!("round {round}\n")).unwrap();
+        let outcome = ckpt(&project, &["save", "-m", round]);
+        assert_eq!(
+            names_in(&dir),
+            before,
+            "save wrote into a volume mounted over .checkpoints/{member}: {}{}",
+            outcome.stdout,
+            outcome.stderr
+        );
+        if member == "tmp" {
+            assert_ne!(outcome.code, 0, "{}", outcome.stdout);
+            assert!(
+                outcome.stderr.contains("mount-boundary") || outcome.stderr.contains("mount point"),
+                "{}",
+                outcome.stderr
+            );
+        }
+        drop(attached);
+    }
+}

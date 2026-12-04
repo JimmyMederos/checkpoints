@@ -187,9 +187,20 @@ read is reported and the kernel check still applies. Tests: `cli/tests/ws_reclai
 `a_mount_that_appears_before_restore_unlinks_is_never_followed`,
 `a_mount_that_appears_before_restore_replaces_a_file_is_never_followed`,
 `save_does_not_descend_into_a_mount_and_says_so`); `fs/src/rooted/tests.rs ::
-inner_bind_mount_is_refused_by_the_kernel`. Not claimed: detecting a bind alias
-of an individual descendant by identity alone, or any mount defence on Windows
-or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
+inner_bind_mount_is_refused_by_the_kernel`. On Linux, minting a mount needs
+privilege that A1-A10 do not grant the attacker. On macOS it does not: any user
+can attach a disk image or a FUSE volume over a directory they own, so there
+EVERY rooted authority (the project tree's and the store's alike) refuses to
+cross a mount in every open (`UNPRIVILEGED_MOUNTS`): a directory opened is
+compared with its parent by device and by the path its filesystem is mounted
+at (`fstatfs` `f_mntonname`). A volume mounted inside the project before a save
+is skipped and reported; one mounted after the listing, or inside the store,
+makes the save refuse `fs/mount-boundary` and is never read or written
+(`cli/tests/macos_scope.rs`). Not claimed: detecting a bind alias of an
+individual descendant by identity alone, any mount defence on Windows, an
+autofs trigger on macOS (the open itself mounts it), or a rename of a mount's
+path between the two `fstatfs` samples (it reads as a crossing: a refusal,
+never a crossing missed).
 
 ## 2. The containment law
 

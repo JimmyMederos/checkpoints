@@ -113,6 +113,46 @@ pub struct Notice {
     pub rows: Vec<(String, String)>,
 }
 
+/// Refuse a capture root that is the store (by identity: a link to it, a
+/// case variant of its name) or lies inside it (by canonical path: a link
+/// into it). Capturing either would publish the store's own files as
+/// project data.
+fn refuse_root_in_store(
+    root: &PlatformRootedDir,
+    root_path: &std::path::Path,
+    store_identity: checkpoint_fs::HandleIdentity,
+    store_path: &std::path::Path,
+) -> Result<(), CheckpointError> {
+    let inside = root.identity() == store_identity
+        || matches!(
+            (std::fs::canonicalize(root_path), std::fs::canonicalize(store_path)),
+            (Ok(root), Ok(store)) if root.starts_with(&store)
+        );
+    if !inside {
+        return Ok(());
+    }
+    Err(checkpoint_format::error::refusal(
+        "files/root-inside-store",
+        format!(
+            "the directory to save, {}, is the store {} or lies inside it; a save never \
+             records the store's own files. Nothing was saved. Save the project directory \
+             instead (--root <project>).",
+            root_path.display(),
+            store_path.display()
+        ),
+        checkpoint_format::JsonObject::from([
+            (
+                "root",
+                checkpoint_format::JsonValue::from(root_path.display().to_string()),
+            ),
+            (
+                "store",
+                checkpoint_format::JsonValue::from(store_path.display().to_string()),
+            ),
+        ]),
+    ))
+}
+
 /// THE SHARED FILES CAPTURE: the
 /// journey's files-lane capture lives here so that every consumer — the full
 /// [`save_journey`] AND a prebuilt-lanes caller feeding [`checkpoint`] —
@@ -124,18 +164,25 @@ fn capture_files_into_publisher(
     root_path: &std::path::Path,
     request: &CaptureRequest,
 ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
+    // Where anyone can mount over a directory (macOS), this authority
+    // refuses to cross a mount in every open, the content reads included
+    // (`checkpoint_fs::UNPRIVILEGED_MOUNTS`), so a mount that appears after
+    // the walk listed the tree is never read through.
     let mut root = PlatformRootedDir::open(root_path)?;
-    // Where anyone can mount over a directory (macOS), a mount that appears
-    // after the walk listed the tree must not be read through: every open
-    // of the capture, the content reads included, refuses to cross one.
-    if checkpoint_fs::UNPRIVILEGED_MOUNTS {
-        root.refuse_mount_crossing();
-    }
-    // The stat cache lives inside the store, keyed by the capture root.
-    let cache = checkpoint_capture::StatCacheOptions::new(checkpoint_capture::cache_file_for(
+    // The capture never reads the store, however the root or the store is
+    // spelled: a root that IS the store, or lies inside it, refuses; below
+    // the root, the store's identity is forbidden to every open (the walk
+    // skips it as the store; a content read through it refuses).
+    let store_identity = publisher.rooted().identity();
+    refuse_root_in_store(&root, root_path, store_identity, &publisher.paths().root)?;
+    root.forbid_identity(store_identity);
+    // The stat cache lives inside the store, keyed by the capture root, and
+    // is read and written through the store handle the publisher holds.
+    let cache = checkpoint_capture::StatCacheOptions::in_store(
+        std::sync::Arc::new(publisher.rooted().try_clone()?),
         &publisher.paths().root,
         &checkpoint_capture::payload::root_identity(root_path),
-    ));
+    );
     // Blobs are published as ONE batch: staged without per-object fsync,
     // then synced/renamed/dir-synced in parallel, all complete BEFORE
     // `with_batch` returns, i.e. before any manifest or record can name them.

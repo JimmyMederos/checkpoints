@@ -20,7 +20,9 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
-            no_cross_mounts: false,
+            // Where any user can mount over a directory (macOS), no rooted
+            // authority ever carries an operation across a mount.
+            no_cross_mounts: crate::UNPRIVILEGED_MOUNTS,
             acquired_from: Some(path.to_path_buf()),
         })
     }
@@ -134,10 +136,15 @@ impl<D: DirHandle> RootedDir<D> {
                 JsonObject::from([("path", JsonValue::from(name))]),
             ));
         }
-        let root = self
-            .root
-            .open_subdir(OsStr::new(&components[0]))
-            .map_err(|e| open_subdir_err(e, name))?;
+        let root = if self.no_cross_mounts {
+            self.root
+                .open_subdir_no_xdev(OsStr::new(&components[0]))
+                .map_err(|e| no_xdev_err(e, name))?
+        } else {
+            self.root
+                .open_subdir(OsStr::new(&components[0]))
+                .map_err(|e| open_subdir_err(e, name))?
+        };
         let identity = root
             .identity()
             .map_err(|e| io_err(e, "witness child root identity", name))?;
@@ -145,7 +152,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
-            no_cross_mounts: false,
+            no_cross_mounts: self.no_cross_mounts,
             acquired_from: None,
         })
     }
@@ -176,7 +183,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
-            no_cross_mounts: false,
+            no_cross_mounts: self.no_cross_mounts,
             acquired_from: None,
         })
     }

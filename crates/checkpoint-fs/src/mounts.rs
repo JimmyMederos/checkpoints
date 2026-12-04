@@ -15,10 +15,11 @@
 //! Only Linux has such a table. Elsewhere there is nothing to read and the
 //! answer is "none found" (Windows volume mount points and junctions are
 //! reparse points, which the Windows backend's no-reparse open refuses to
-//! enter and classifies as links). On macOS a walk that must not cross a
-//! mount compares each directory it opens with its parent, by device
-//! (`DirHandle::open_subdir_no_xdev`): macOS has no bind mounts, so every
-//! mount there is another device.
+//! enter and classifies as links). On macOS every rooted authority refuses
+//! to cross a mount (`crate::UNPRIVILEGED_MOUNTS`): each directory it opens
+//! is compared with its parent by device and by the path its filesystem is
+//! mounted at (`fstatfs` `f_mntonname`, `DirHandle::open_subdir_no_xdev`), so
+//! a nullfs or FUSE volume that shares a device number is caught too.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

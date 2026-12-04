@@ -493,6 +493,14 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         }
         let child = match self.root.walk_open_dir_no_xdev(dir, &rel[name_at..], rel) {
             Ok(Some(child)) => child,
+            // The authority forbids this identity: the caller's store (a save
+            // forbids it), met under another name. Never data.
+            Err(e) if e.code == "fs/forbidden-identity" => {
+                if self.observe.is_some() {
+                    self.out.protected.push(rel.to_string());
+                }
+                return Ok(());
+            }
             // The kernel refused to cross into a mount that the table did
             // not list (it appeared after the table was read).
             Err(e) if e.code == "fs/mount-boundary" => {

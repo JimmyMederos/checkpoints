@@ -63,13 +63,58 @@ pub struct StatCacheOptions {
     /// The racy margin; see the module docs. Production uses the default;
     /// tests shrink it to exercise the rule without sleeping seconds.
     pub racy_margin: Duration,
+    /// The store the cache lives in, as an authority the caller already
+    /// holds, and the cache file's name under it. When set, the table is
+    /// read and written through this handle and `path` is only a label:
+    /// nothing re-resolves the store's path.
+    store: Option<StoreCache>,
 }
+
+/// A held store authority and the cache file's store-relative name.
+#[derive(Clone)]
+struct StoreCache {
+    store: std::sync::Arc<checkpoint_fs::PlatformRootedDir>,
+    rel: String,
+}
+
+impl std::fmt::Debug for StoreCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreCache")
+            .field("rel", &self.rel)
+            .finish()
+    }
+}
+
+/// The read budget for one cache file.
+const CACHE_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
+    role: "stat-cache",
+    bytes: MAX_CACHE_BYTES,
+};
 
 impl StatCacheOptions {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         StatCacheOptions {
             path: path.into(),
             racy_margin: DEFAULT_RACY_MARGIN,
+            store: None,
+        }
+    }
+
+    /// The conventional cache for a capture root ([`cache_file_for`]),
+    /// read and written through `store`, an authority on the store the
+    /// caller already holds (`store_root` is its path, for the label).
+    pub fn in_store(
+        store: std::sync::Arc<checkpoint_fs::PlatformRootedDir>,
+        store_root: &Path,
+        root_identity: &str,
+    ) -> Self {
+        StatCacheOptions {
+            path: cache_file_for(store_root, root_identity),
+            racy_margin: DEFAULT_RACY_MARGIN,
+            store: Some(StoreCache {
+                store,
+                rel: format!("cache/stat-{root_identity}.bin"),
+            }),
         }
     }
 
@@ -119,7 +164,16 @@ impl StatCache {
     /// root — yields an empty cache.
     pub fn load(options: &StatCacheOptions, root_identity: &str) -> StatCache {
         let mut cache = StatCache::empty(options.racy_margin);
-        if let Some(entries) = read_entries(&options.path, root_identity) {
+        let entries = match &options.store {
+            Some(held) => held
+                .store
+                .read_file_bounded(&held.rel, CACHE_BUDGET)
+                .ok()
+                .flatten()
+                .and_then(|bytes| parse_entries(&bytes, root_identity)),
+            None => read_entries(&options.path, root_identity),
+        };
+        if let Some(entries) = entries {
             cache.entries = entries;
         }
         cache
@@ -192,6 +246,17 @@ impl StatCache {
     /// without following a link, and nothing is resolved by path below it.
     pub fn store(&self, options: &StatCacheOptions, root_identity: &str) -> std::io::Result<()> {
         let bytes = self.serialize(root_identity);
+        if let Some(held) = &options.store {
+            return held
+                .store
+                .durable_write(
+                    &held.rel,
+                    &bytes,
+                    checkpoint_fs::PublishOptions::ATOMIC_ONLY,
+                )
+                .map(|_| ())
+                .map_err(|e| std::io::Error::other(e.to_string()));
+        }
         let (base, rel) = rooted_location(&options.path)?;
         let root = checkpoint_fs::PlatformRootedDir::open(base)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -286,6 +351,12 @@ fn read_entries(path: &Path, root_identity: &str) -> Option<HashMap<String, Entr
         .take(MAX_CACHE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
+    parse_entries(&bytes, root_identity)
+}
+
+/// Decode a cache file's bytes; `None` for anything not a valid table for
+/// `root_identity` (the cache is only an optimisation).
+fn parse_entries(bytes: &[u8], root_identity: &str) -> Option<HashMap<String, Entry>> {
     if bytes.len() as u64 > MAX_CACHE_BYTES || bytes.len() < MAGIC.len() + 32 {
         return None;
     }
@@ -387,10 +458,17 @@ fn rooted_location(path: &Path) -> std::io::Result<(&Path, String)> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-    match dir.parent().filter(|b| !b.as_os_str().is_empty()) {
-        Some(base) => Ok((base, format!("{}/{name}", text(dir.file_name())?))),
-        None => Ok((dir, name)),
-    }
+    // A relative `cache/stat.bin` names `cache` under the working
+    // directory, which may not exist yet: `durable_write` creates it.
+    let Some(dir_name) = dir.file_name() else {
+        // `/stat.bin`: the root itself holds the file.
+        return Ok((dir, name));
+    };
+    let base = dir
+        .parent()
+        .filter(|b| !b.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok((base, format!("{}/{name}", text(Some(dir_name))?)))
 }
 
 #[cfg(test)]
@@ -404,7 +482,7 @@ mod tests {
         assert_eq!(base, Path::new("/s/store"));
         assert_eq!(rel, "cache/stat-x.bin");
         let (base, rel) = rooted_location(Path::new("cache/stat-x.bin")).unwrap();
-        assert_eq!(base, Path::new("cache"));
-        assert_eq!(rel, "stat-x.bin");
+        assert_eq!(base, Path::new("."));
+        assert_eq!(rel, "cache/stat-x.bin");
     }
 }

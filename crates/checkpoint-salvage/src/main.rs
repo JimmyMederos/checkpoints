@@ -129,6 +129,23 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    // macOS (stage 1a): reconstruction writes a tree, which waits on one
+    // APFS Unicode-normalization and case policy. Refused before the store
+    // is read at all; the assessment alone (no --dest) only reads, and runs.
+    if cfg!(target_os = "macos") && dest.is_some() {
+        print!(
+            "{}",
+            error_json(
+                "recover/unsupported-on-macos",
+                "reconstructing files with --dest is not supported on macOS yet (APFS \
+                 treats names that differ only in case or Unicode normalization as one). \
+                 Nothing was written; run without --dest for the assessment, and \
+                 reconstruct on Linux for now."
+            )
+        );
+        return ExitCode::from(1);
+    }
+
     // Operator budget policy: the environment supplies the base, each
     // `--budget` raises one named role on top. A malformed spec — env or
     // flag — is a loud typed refusal, never a silently ignored instruction.
@@ -180,22 +197,6 @@ fn main() -> ExitCode {
     let mut report = assess_with(&root, &store, &policy);
 
     if let Some(dest) = dest {
-        // macOS (stage 1a): reconstruction writes a tree, which waits on one
-        // APFS Unicode-normalization and case policy. The assessment above
-        // only reads, and runs.
-        if cfg!(target_os = "macos") {
-            print!(
-                "{}",
-                error_json(
-                    "recover/unsupported-on-macos",
-                    "reconstructing files with --dest is not supported on macOS yet (APFS \
-                     treats names that differ only in case or Unicode normalization as one). \
-                     Nothing was written; run without --dest for the assessment, and \
-                     reconstruct on Linux for now."
-                )
-            );
-            return ExitCode::from(1);
-        }
         if let Err(message) = assert_dest_is_not_source(&store, &dest) {
             print!("{}", error_json("recover/dest-inside-source", &message));
             return ExitCode::from(2);
