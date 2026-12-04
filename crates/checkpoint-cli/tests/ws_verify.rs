@@ -719,3 +719,51 @@ fn a_filter_added_while_the_files_are_read_records_nothing() {
     assert_eq!(text(&doc, &["action"]), "changed");
     assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
 }
+
+#[test]
+fn a_filter_swapped_for_another_while_the_files_are_read_records_nothing() {
+    // `two.txt` goes through a filter that passes its bytes through, so it
+    // matches; while the run waits after hashing, the rule names another
+    // filter that would store something else. Which paths are filtered is
+    // unchanged; what git would store is not, so nothing is recorded.
+    let w = World::new("verify-filter-swap");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    w.git(&ws, &["config", "filter.keep.clean", "cat"]);
+    filter_driver(&w, &ws, "rewrite");
+    let attributes = info_attributes(&w, &ws);
+    std::fs::write(&attributes, "two.txt filter=keep\n").unwrap();
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    let (code, doc) = verify_paused(&w, &["ws-verify:hashed-before-sync"], |_| {
+        std::fs::write(&attributes, "two.txt filter=rewrite\n").unwrap();
+    });
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn crlf_kept_in_the_index_under_text_auto_is_not_called_a_difference() {
+    // A blob staged with CRLF, then `text=auto` applies to it: git's own
+    // staging keeps the CRLF it finds in the index, so the checkout is
+    // intact, though `git hash-object --path` alone would normalize it.
+    let w = World::new("verify-auto-crlf");
+    let proj = w.proj();
+    support::write(&proj, "kept.txt", "one\r\ntwo\r\n");
+    support::write(
+        &proj,
+        ".gitattributes",
+        "* text=auto\n*.md text eol=lf\n*.bin binary\nkept.txt -text\n",
+    );
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "crlf"]);
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    std::fs::write(info_attributes(&w, &ws), "kept.txt text=auto\n").unwrap();
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&out.json(), &["action"]), "verified");
+}

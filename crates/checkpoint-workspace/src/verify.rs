@@ -16,9 +16,10 @@
 //! 2. Every other one is opened (never through a link in its last place)
 //!    and its bytes, read through that one handle, are hashed as git would
 //!    store them now and compared with its blob: the raw bytes in-process
-//!    when git's clean conversions cannot change them (no `filter`, `ident`
-//!    or `working-tree-encoding` attribute, and no CR for a line-ending rule
-//!    to remove), and otherwise the same bytes through
+//!    when git's clean conversions leave them as they are (no `filter`,
+//!    `ident` or `working-tree-encoding` attribute, and no CR for a
+//!    line-ending rule to remove or an `auto` rule, which keeps the CRs a
+//!    blob already holds, as git's own staging does), and otherwise the same bytes through
 //!    `git hash-object --stdin --path` (the repository's current filters and
 //!    line-ending rules applied). The handle's identity (the file id with
 //!    its size and times) is read before and after the bytes and must not
@@ -44,9 +45,10 @@
 //!
 //! What a recorded `tree_verified_at` says: every file git watched and
 //! called unmodified was read through one handle, the bytes read hashed to
-//! its index blob under git's clean conversions (which attributes apply is
-//! asked before the files are read and again at the last look, and must not
-//! change), and that same file was flushed after it was read. The flag is about the
+//! its index blob under git's clean conversions (the attributes and
+//! settings that decide them are read before the files and again at the
+//! last look, and must not change; a filter program's own behaviour is not
+//! looked at), and that same file was flushed after it was read. The flag is about the
 //! bytes `ws new` wrote; a write by anyone after a file was read is a later
 //! write, like an edit after the run, and its durability and whether git
 //! sees it are that writer's (git has the same exposure for every edit).
@@ -318,10 +320,10 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     let Some(dirs) = directories(root, &paths) else {
         return Ok(changed_outcome(outcome));
     };
-    let plain = without_conversion(root, record, &paths)?;
+    let rules = conversions(root, record, &paths)?;
 
     checkpoint_format::seam::pause_point("ws-verify:listed-before-hash");
-    let Some(hashed) = hash_files(root, record, &eligible, &plain)? else {
+    let Some(hashed) = hash_files(root, record, &eligible, &rules)? else {
         return Ok(changed_outcome(outcome));
     };
     outcome.checked = hashed.len() as u64;
@@ -378,9 +380,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             return Ok(changed_outcome(outcome));
         }
     }
-    if list_entries(root, record)?.1 != listing
-        || without_conversion(root, record, &paths)? != plain
-    {
+    if list_entries(root, record)?.1 != listing || conversions(root, record, &paths)? != rules {
         return Ok(changed_outcome(outcome));
     }
 
@@ -460,8 +460,7 @@ fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, Check
 /// from the handle whose identity is recorded (read before and after the bytes, and equal), so the file later
 /// synced and looked at is bound to the one hashed. The raw bytes are hashed
 /// in-process (SHA-1 repositories), and that answer stands only when git's
-/// clean conversions cannot change them (see [`without_conversion`]; no CR
-/// in them). Otherwise the same bytes are handed to
+/// clean conversions cannot change them (see [`conversions`]). Otherwise the same bytes are handed to
 /// `git hash-object --stdin --path=<file>`, which applies the repository's
 /// current conversions for that path. `None` overall: a file
 /// changed or went away while it was read.
@@ -470,7 +469,7 @@ fn hash_files(
     root: &Path,
     record: &Record,
     files: &[(String, String)],
-    plain: &BTreeSet<String>,
+    rules: &Conversions,
 ) -> Result<Option<Vec<(Checked, bool)>>, CheckpointError> {
     use std::io::{Read, Seek};
     const THREADS: usize = 8;
@@ -519,10 +518,15 @@ fn hash_files(
             return Ok(None);
         }
         let raw = hasher.finish().ok().map(|oid| oid.to_hex());
-        // git's clean conversions are the identity here: no filter, ident
-        // or working-tree-encoding attribute, and no CR for an end-of-line
-        // rule to remove (one only ever removes them).
-        if sha1 && !has_cr && plain.contains(rel) && raw.as_deref() == Some(blob) {
+        // git's clean conversions leave these bytes as they are: no filter,
+        // ident or working-tree-encoding, and either no CR for an
+        // end-of-line rule to remove or a rule that keeps the CRs a blob
+        // already holds (see [`conversions`]).
+        if sha1
+            && rules.plain.contains(rel)
+            && (!has_cr || rules.eol_kept.contains(rel))
+            && raw.as_deref() == Some(blob)
+        {
             return Ok(Some((before, true)));
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -596,33 +600,72 @@ fn hash_files(
     Ok(Some(hashed))
 }
 
-/// The paths among `paths` that no clean conversion other than an
-/// end-of-line rule can touch (one only removes CRs, so bytes without one
-/// pass unchanged): `git check-attr` says `filter` and
+/// What decides git's clean conversions for the checked paths, read in one
+/// go: which paths no conversion but an end-of-line rule can touch
+/// (`plain`), which of those have no end-of-line rule or an `auto` one
+/// (`eol_kept`), and the raw answers they were judged from (`fingerprint`:
+/// the `git check-attr` output and every `filter.*` and `core.*` setting
+/// conversions read), compared whole at the last look.
+#[derive(PartialEq, Eq)]
+struct Conversions {
+    plain: BTreeSet<String>,
+    eol_kept: BTreeSet<String>,
+    fingerprint: Vec<u8>,
+}
+
+/// [`Conversions`] for `paths`. A path is plain when `filter` and
 /// `working-tree-encoding` are unspecified or unset and `ident` is not set.
 /// `check-attr` prints the same for `-filter` and `filter=unset` (and for
 /// no filter and `filter=unspecified`), so when a filter driver with either
-/// name is configured no path is plain. A `working-tree-encoding` literally
-/// named `unset` or `unspecified` is not told apart; git cannot convert
-/// with such an encoding and refuses the file itself.
-fn without_conversion(
+/// name is configured no path is plain. (A `working-tree-encoding` literally
+/// named `unset` or `unspecified` is not told apart; git cannot convert with
+/// such an encoding and refuses the file itself.) An end-of-line rule is
+/// kept out of the way when `text` is unset or `auto`, or when neither
+/// `text` nor `eol` nor the old `crlf` is specified: git then never changes
+/// bytes whose index blob already holds a CR (it keeps CRLF it finds in the
+/// index), and bytes without one pass unchanged, so a raw match is git's.
+fn conversions(
     root: &Path,
     record: &Record,
     paths: &[&str],
-) -> Result<BTreeSet<String>, CheckpointError> {
+) -> Result<Conversions, CheckpointError> {
+    let ask = |input: Option<Vec<u8>>, args: &[&str], what: &str, ok: &[i32]| {
+        let out = git::run_raw(root, &[], &[], None, input, args)
+            .map_err(|e| git_failed(record, what, &e))?;
+        if !ok.contains(&out.code) {
+            return Err(git_failed(
+                record,
+                what,
+                &git::GitError::Failed { stderr: out.stderr },
+            ));
+        }
+        Ok(out.stdout)
+    };
+    let settings = ask(
+        None,
+        &[
+            "config",
+            "--get-regexp",
+            r"^(filter\.|core\.(autocrlf|eol|safecrlf|checkroundtripencoding))",
+        ],
+        "`git config`",
+        &[0, 1],
+    )?;
+    let mut fingerprint = settings.clone();
+    fingerprint.push(0);
     if paths.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Conversions {
+            plain: BTreeSet::new(),
+            eol_kept: BTreeSet::new(),
+            fingerprint,
+        });
     }
     let mut input = Vec::new();
     for path in paths {
         input.extend_from_slice(path.as_bytes());
         input.push(0);
     }
-    let out = git::run_raw(
-        root,
-        &[],
-        &[],
-        None,
+    let attrs = ask(
         Some(input),
         &[
             "check-attr",
@@ -631,58 +674,52 @@ fn without_conversion(
             "filter",
             "ident",
             "working-tree-encoding",
+            "text",
+            "eol",
+            "crlf",
         ],
-    )
-    .map_err(|e| git_failed(record, "`git check-attr`", &e))?;
-    if out.code != 0 {
-        return Err(git_failed(
-            record,
-            "`git check-attr`",
-            &git::GitError::Failed { stderr: out.stderr },
-        ));
-    }
-    let ambiguous_driver = git::run_raw(
-        root,
-        &[],
-        &[],
-        None,
-        None,
-        &["config", "--get-regexp", r"^filter\.(unset|unspecified)\."],
-    )
-    .map_err(|e| git_failed(record, "`git config`", &e))?;
-    match ambiguous_driver.code {
-        0 => return Ok(BTreeSet::new()),
-        1 => {}
-        _ => {
-            return Err(git_failed(
-                record,
-                "`git config`",
-                &git::GitError::Failed {
-                    stderr: ambiguous_driver.stderr,
-                },
-            ))
-        }
-    }
-    let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
-    let mut converted: BTreeSet<String> = BTreeSet::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+        "`git check-attr`",
+        &[0],
+    )?;
+    fingerprint.extend_from_slice(&attrs);
+    let ambiguous_driver = String::from_utf8_lossy(&settings)
+        .lines()
+        .any(|line| line.starts_with("filter.unset.") || line.starts_with("filter.unspecified."));
+    let fields: Vec<&[u8]> = attrs.split(|b| *b == 0).collect();
+    let mut values: BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> = BTreeMap::new();
     for [path, attr, value] in fields.as_chunks::<3>().0 {
-        let path = String::from_utf8_lossy(path).into_owned();
-        let inert = match *attr {
-            b"ident" => *value != b"set",
-            _ => *value == b"unspecified" || *value == b"unset",
-        };
-        if !inert {
-            converted.insert(path.clone());
-        }
-        seen.insert(path);
+        values
+            .entry(String::from_utf8_lossy(path).into_owned())
+            .or_default()
+            .insert(attr.to_vec(), value.to_vec());
     }
-    // A path git did not answer for is not known to be plain.
-    Ok(paths
-        .iter()
-        .filter(|path| seen.contains(**path) && !converted.contains(**path))
-        .map(|path| path.to_string())
-        .collect())
+    let mut plain = BTreeSet::new();
+    let mut eol_kept = BTreeSet::new();
+    for path in paths {
+        // A path git did not answer for is not known to be plain.
+        let Some(attr) = values.get(*path) else {
+            continue;
+        };
+        let value = |name: &str| attr.get(name.as_bytes()).map(Vec::as_slice);
+        let inert = |name: &str| matches!(value(name), Some(b"unspecified" | b"unset"));
+        let ident_inert = value("ident").is_some_and(|v| v != b"set");
+        if ambiguous_driver || !inert("filter") || !inert("working-tree-encoding") || !ident_inert {
+            continue;
+        }
+        plain.insert(path.to_string());
+        let unspecified = |name: &str| value(name) == Some(b"unspecified".as_slice());
+        if unspecified("crlf")
+            && (matches!(value("text"), Some(b"unset" | b"auto"))
+                || unspecified("text") && unspecified("eol"))
+        {
+            eol_kept.insert(path.to_string());
+        }
+    }
+    Ok(Conversions {
+        plain,
+        eol_kept,
+        fingerprint,
+    })
 }
 
 fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
