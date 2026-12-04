@@ -22,7 +22,7 @@
 //! `sync_dir` is a real POSIX fsync answering `Ok(true)` — win32's honest
 //! `Ok(false)` no-op lives in the Windows backend and is out of scope here.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 

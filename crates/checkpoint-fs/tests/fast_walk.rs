@@ -8,7 +8,7 @@
 //! Every test runs under BOTH walk modes (`FORCE_COMPONENT_WALK` off and on).
 //! The switch is process-global, so the tests serialize on one mutex.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 

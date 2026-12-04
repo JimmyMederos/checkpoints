@@ -271,3 +271,55 @@ jobs:
             -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
             || status=1
           exit $status
+
+  # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
+  # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel
+  # (macOS 15 is the supported floor). The backend is built and tested here
+  # but not yet selected for the store and CLI on macOS. Every binary in
+  # scripts/macos-staged-tests.txt must run all the tests it lists, on both
+  # volumes; a volume whose case or Unicode behaviour is not what it should
+  # be fails the job before any test runs.
+  test-macos-apfs:
+    name: test (${{ matrix.runner }}, descriptor backend on APFS)
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: apfs
+      - run: cargo build --locked -p checkpoint-fs --tests
+      - name: APFS volumes (case-insensitive, case-sensitive)
+        run: |
+          set -euo pipefail
+          # Short mount points: a Unix socket path must stay under 104 bytes.
+          for spec in "i:insensitive:APFS" "s:sensitive:Case-sensitive APFS"; do
+            short=${spec%%:*}; rest=${spec#*:}; rule=${rest%%:*}; fs=${rest#*:}
+            hdiutil create -type SPARSE -size 2g -fs "$fs" -volname "ckpt-$short" "$RUNNER_TEMP/ckpt-$short"
+            hdiutil attach -owners on -nobrowse -mountpoint "/Volumes/ckpt-$short" "$RUNNER_TEMP/ckpt-$short.sparseimage"
+            dir="/Volumes/ckpt-$short/t"
+            mkdir "$dir"
+            # The case rule, by a real lookup.
+            touch "$dir/Probe"
+            if [ -e "$dir/PROBE" ]; then got=insensitive; else got=sensitive; fi
+            rm "$dir/Probe"
+            if [ "$got" != "$rule" ]; then echo "::error::the $fs volume is case-$got"; exit 1; fi
+            # Both APFS variants compare names Unicode-normalized: NFC finds NFD.
+            nfc=$(printf 'caf\xc3\xa9'); nfd=$(printf 'cafe\xcc\x81')
+            touch "$dir/$nfc"
+            if [ ! -e "$dir/$nfd" ]; then echo "::error::the $fs volume is not normalization-insensitive"; exit 1; fi
+            rm "$dir/$nfc"
+            echo "volume /Volumes/ckpt-$short: $fs, case-$got"
+          done
+      - name: Staged suites on the case-insensitive volume
+        run: scripts/macos-staged-tests.sh /Volumes/ckpt-i/t insensitive
+      - name: Staged suites on the case-sensitive volume
+        if: ${{ !cancelled() }}
+        run: scripts/macos-staged-tests.sh /Volumes/ckpt-s/t sensitive

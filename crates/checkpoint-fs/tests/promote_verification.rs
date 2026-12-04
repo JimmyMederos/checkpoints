@@ -25,7 +25,7 @@
 //! directory passes every walk and can ONLY be caught by the identity
 //! comparison — precisely the guard under test.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 

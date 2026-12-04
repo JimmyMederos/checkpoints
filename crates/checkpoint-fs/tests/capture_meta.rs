@@ -8,7 +8,7 @@
 //! `open_regular_file` must type-check on both lstat AND the returned handle.
 //! Disposable temp roots only.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

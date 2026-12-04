@@ -75,8 +75,11 @@ pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
     }
 }
 
-/// The std-only `/proc/self/fd` backend — Linux, no unsafe, no libc.
-#[cfg(target_os = "linux")]
+/// The descriptor backend (rustix `*at` syscalls, no unsafe): Linux's
+/// production backend. On macOS it is built and its `fs` suites run, but it
+/// is not [`PlatformRootedDir`] yet (the store, verbs and CLI there stay
+/// fail-closed until it is selected with an explicit verb allowlist).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 
 /// The cap-std backend (a Linux-only comparison backend, not used in production).

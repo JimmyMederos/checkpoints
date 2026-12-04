@@ -1,5 +1,5 @@
 //! Deterministic destination claims at the last publication syscall.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
 use checkpoint_fs::backend::{self, DirEntryInfo, DirHandle, EntryMeta, HandleIdentity};
 use checkpoint_fs::{PublishOptions, RootedDir};

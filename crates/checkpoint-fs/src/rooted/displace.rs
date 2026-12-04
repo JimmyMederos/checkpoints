@@ -107,14 +107,21 @@ pub(crate) fn name_taken(e: &io::Error) -> bool {
 }
 
 /// The filesystem does not implement rename-without-replace.
+///
+/// Linux: EINVAL (flag unknown to the filesystem), ENOSYS, EOPNOTSUPP.
+/// Everywhere else: never. On macOS the backend is admitted on APFS, which
+/// implements `RENAME_EXCL`; a filesystem that does not is refused with the
+/// error itself rather than taking the in-place path.
 #[cfg(not(windows))]
 fn noreplace_unsupported(e: &io::Error) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        // EINVAL (flag unknown to the filesystem), ENOSYS, EOPNOTSUPP.
-        matches!(e.raw_os_error(), Some(22) | Some(38) | Some(95))
+        use rustix::io::Errno;
+        [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP]
+            .iter()
+            .any(|errno| e.raw_os_error() == Some(errno.raw_os_error()))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = e;
         false
@@ -551,10 +558,12 @@ mod tests {
     /// Only the errors a filesystem answers when it does not know the flag mean
     /// "use the older protocol"; a permission or a missing name must not.
     #[test]
+    #[cfg(target_os = "linux")]
     fn only_an_unknown_flag_means_the_filesystem_cannot_rename_without_replacing() {
-        for unsupported in [22, 38, 95] {
+        use rustix::io::Errno;
+        for unsupported in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
             assert!(noreplace_unsupported(&io::Error::from_raw_os_error(
-                unsupported
+                unsupported.raw_os_error()
             )));
         }
         for other in [1, 2, 13, 17, 18, 20, 21, 30] {
@@ -562,6 +571,25 @@ mod tests {
                 !noreplace_unsupported(&io::Error::from_raw_os_error(other)),
                 "errno {other}"
             );
+        }
+    }
+
+    /// macOS: no error selects the in-place path, not even the ones that
+    /// mean "not supported" (review of the macOS backend design, finding 6).
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn no_error_means_the_filesystem_cannot_rename_without_replacing() {
+        use rustix::io::Errno;
+        for errno in [
+            Errno::INVAL,
+            Errno::NOSYS,
+            Errno::NOTSUP,
+            Errno::OPNOTSUPP,
+            Errno::EXIST,
+        ] {
+            assert!(!noreplace_unsupported(&io::Error::from_raw_os_error(
+                errno.raw_os_error()
+            )));
         }
     }
 }
