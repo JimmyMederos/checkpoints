@@ -49,13 +49,13 @@ fn differs(doc: &checkpoint_format::JsonValue) -> Vec<String> {
         .collect()
 }
 
-/// The advice lines (`ln -- ... && rm -- ... && git ... checkout -- ...`)
-/// the text view printed.
+/// The advice lines (`mkdir -- ... && ln -- ... && rm -- ... && git ...
+/// checkout -- ...`) the text view printed.
 fn advice(stdout: &str) -> Vec<String> {
     let lines: Vec<String> = stdout
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("ln -- "))
+        .filter(|l| l.starts_with("mkdir -- "))
         .map(str::to_string)
         .collect();
     assert!(!lines.is_empty(), "no restore command in: {stdout}");
@@ -271,8 +271,11 @@ fn a_file_that_differs_unseen_is_named_and_its_bytes_are_kept() {
         })
         .collect();
     assert_eq!(aside.len(), 1, "the current bytes are kept aside");
-    assert_eq!(std::fs::read(aside[0].path()).unwrap(), vec![0u8; 12]);
-    std::fs::remove_file(aside[0].path()).unwrap();
+    assert_eq!(
+        std::fs::read(aside[0].path().join("README.md")).unwrap(),
+        vec![0u8; 12]
+    );
+    std::fs::remove_dir_all(aside[0].path()).unwrap();
     let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(text(&out.json(), &["action"]), "verified");
@@ -454,26 +457,91 @@ fn a_file_git_starts_watching_during_the_run_records_nothing() {
 
 #[test]
 fn the_advice_never_overwrites_a_name_that_is_taken() {
-    let w = World::new("verify-collide");
+    // A file or a directory at the name the bytes would be kept under: the
+    // advice stops before it removes anything (a directory there must not
+    // take the link inside it and let the rest run).
+    for occupant in ["file", "dir"] {
+        let w = World::new(&format!("verify-collide-{occupant}"));
+        new_in_boot_a(&w);
+        settle(&w);
+        let ws = w.ws("agent");
+        tear(&w, "README.md");
+        let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent"]);
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        let line = advice(&out.stdout).remove(0);
+        // The first quoted argument, `mkdir`'s, is the name the bytes go to.
+        let quoted: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
+        let taken = std::path::PathBuf::from(quoted[0]);
+        assert!(taken.starts_with(&ws), "{line}");
+        if occupant == "file" {
+            std::fs::write(&taken, "someone's file\n").unwrap();
+        } else {
+            std::fs::create_dir(&taken).unwrap();
+        }
+        assert!(!sh(&line), "the advice must stop on a taken name: {line}");
+        if occupant == "file" {
+            assert_eq!(std::fs::read_to_string(&taken).unwrap(), "someone's file\n");
+        } else {
+            assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 0, "{line}");
+        }
+        assert_eq!(
+            std::fs::read(ws.join("README.md")).unwrap(),
+            vec![0u8; 12],
+            "nothing removed"
+        );
+    }
+}
+
+#[test]
+fn bytes_hashed_through_a_swapped_directory_are_not_called_the_files() {
+    // src/main.rs differs unseen. While the run hashes, src is a link to a
+    // clean copy; it is put back before the sync. The bytes hashed were the
+    // copy's, so the run must not call the tree verified.
+    let w = World::new("verify-hash-swap");
     new_in_boot_a(&w);
     settle(&w);
     let ws = w.ws("agent");
-    tear(&w, "README.md");
-    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    let line = advice(&out.stdout).remove(0);
-    // The second quoted argument of `ln` is the name the bytes go to.
-    let quoted: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
-    let taken = std::path::PathBuf::from(quoted[1]);
-    assert!(taken.starts_with(&ws), "{line}");
-    std::fs::write(&taken, "someone's file\n").unwrap();
-    assert!(!sh(&line), "the advice must stop on a taken name: {line}");
-    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "someone's file\n");
-    assert_eq!(
-        std::fs::read(ws.join("README.md")).unwrap(),
-        vec![0u8; 12],
-        "nothing removed"
+    tear(&w, "src/main.rs");
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    let clean = w.base.join("clean-src");
+    std::fs::create_dir_all(clean.join("deep/a/b")).unwrap();
+    std::fs::copy(w.proj().join("src/main.rs"), clean.join("main.rs")).unwrap();
+    std::fs::copy(
+        w.proj().join("src/deep/a/b/c.txt"),
+        clean.join("deep/a/b/c.txt"),
+    )
+    .unwrap();
+    let src = ws.join("src");
+    let aside = ws.join("src.aside");
+    let (code, doc) = verify_paused(
+        &w,
+        &[
+            "ws-verify:listed-before-hash",
+            "ws-verify:hashed-before-sync",
+        ],
+        |point| {
+            if point == "ws-verify:listed-before-hash" {
+                std::fs::rename(&src, &aside).unwrap();
+                std::os::unix::fs::symlink(&clean, &src).unwrap();
+            } else {
+                std::fs::remove_file(&src).unwrap();
+                std::fs::rename(&aside, &src).unwrap();
+            }
+        },
     );
+    if std::fs::symlink_metadata(&src)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        std::fs::remove_file(&src).unwrap();
+        std::fs::rename(&aside, &src).unwrap();
+    }
+    assert_ne!(text(&doc, &["action"]), "verified", "{doc:?}");
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(differs(&out.json()), ["src/main.rs"]);
 }
 
 #[test]

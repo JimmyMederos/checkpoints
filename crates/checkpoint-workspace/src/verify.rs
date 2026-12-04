@@ -13,17 +13,22 @@
 //!    sees as changed (edits, or tears git sees anyway: `git status` shows
 //!    them). Files git was told not to watch (skip-worktree,
 //!    assume-unchanged) are left out: a local edit there is expected.
-//! 2. Every other one is hashed as git would store it now (`git hash-object`,
-//!    the repository's current filters and line-ending rules applied) and
-//!    compared with its blob. A mismatch that `git diff-files` still does
+//! 2. Every other one is opened (never through a link in its last place)
+//!    and its bytes, read through that one handle, are hashed as git would
+//!    store them now and compared with its blob: the raw bytes in-process,
+//!    and when those do not give the blob, the same bytes through
+//!    `git hash-object --stdin --path` (the repository's current filters and
+//!    line-ending rules applied). The handle's identity (the file id with
+//!    its size and times) is read before and after the bytes and must not
+//!    move. A mismatch that `git diff-files` still does
 //!    not see DIFFERS. That is what a tear looks like, but so does a write
 //!    git's stat check missed (same size, mtime put back, with
 //!    `core.trustctime` off) or a changed conversion rule, so nothing is
 //!    changed and the advice keeps the current bytes.
 //! 3. Otherwise each checked file's bytes are made durable (`fdatasync`;
 //!    `FlushFileBuffers` on Windows) and, on Unix, each directory holding
-//!    one, each through a handle that must be the file or directory hashed
-//!    (a path that leads elsewhere now, a directory swapped for a link, is a
+//!    one, each through a handle whose identity must be the one hashed (a
+//!    path that leads elsewhere now, a directory swapped for a link, is a
 //!    change). Then every checked file's and directory's identity and the
 //!    whole `git ls-files -s -v` listing are compared with what was hashed:
 //!    anything that moved means the bytes made durable may not be the ones
@@ -129,44 +134,69 @@ struct Entry {
     path: String,
 }
 
-/// A file checked: its path, the blob it must match, and what it was when
-/// it was hashed (so a change before the record is written is seen).
+/// A file checked: its path and the identity of the file whose bytes were
+/// hashed (so the file synced, and the one at the path at the last look,
+/// must be that same file, unchanged).
 struct Checked {
     path: String,
-    blob: String,
     identity: Identity,
 }
 
-/// What a write to a file changes: on Unix its ctime (which no user-space
-/// call sets back; two same-size writes inside one timestamp tick of a
-/// filesystem with coarse times are the gap), with inode, size and mtime;
-/// on Windows only its size and last-write time, which a program can set
-/// back. A directory's is its device and inode (Unix).
+/// What names one file and what a write to it changes, read from an open
+/// handle: its strong identity (device and inode on Unix; the volume and
+/// 128-bit file id on Windows) with its size and mtime, and on Unix its ctime
+/// (which no user-space call sets back). The gap is two same-size writes in
+/// one timestamp tick of a filesystem with coarse times (and on Windows,
+/// which has no ctime, a write that keeps the size and sets the last-write
+/// time back).
 #[derive(Debug, PartialEq, Eq)]
-struct Identity(Vec<i128>);
+struct Identity {
+    id: checkpoint_fs::FileId,
+    times: Vec<i128>,
+}
 
-fn dir_identity(meta: &std::fs::Metadata) -> Option<Identity> {
+fn handle_identity(file: &std::fs::File) -> std::io::Result<Identity> {
+    let meta = file.metadata()?;
+    let modified = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(-1, |d| d.as_nanos() as i128)
+    };
+    #[allow(unused_mut)]
+    let mut times = vec![i128::from(meta.len()), modified(meta.modified())];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        times.push(i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()));
+    }
+    Ok(Identity {
+        id: checkpoint_fs::file_id(file)?,
+        times,
+    })
+}
+
+/// A directory's identity: device and inode on Unix (where directories are
+/// synced); nothing on Windows, which has no directory fsync and whose file
+/// identities do not depend on the path.
+fn dir_identity(meta: &std::fs::Metadata) -> Option<Vec<i128>> {
     if !meta.is_dir() {
         return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(Identity(vec![
-            i128::from(meta.dev()),
-            i128::from(meta.ino()),
-        ]))
+        Some(vec![i128::from(meta.dev()), i128::from(meta.ino())])
     }
     #[cfg(not(unix))]
     {
-        Some(Identity(Vec::new()))
+        Some(Vec::new())
     }
 }
 
 /// Every directory holding one of `paths` (`""` is the root), with its
 /// identity now; `None` when one is not a directory (a link put in its
 /// place, say): the tree changed.
-fn directories(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Identity>> {
+fn directories(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Vec<i128>>> {
     let mut dirs: BTreeSet<&str> = BTreeSet::new();
     dirs.insert("");
     for path in paths {
@@ -184,29 +214,6 @@ fn directories(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Identity>
             Some((dir.to_string(), dir_identity(&meta)?))
         })
         .collect()
-}
-
-fn identity(meta: &std::fs::Metadata) -> Identity {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Identity(vec![
-            i128::from(meta.dev()),
-            i128::from(meta.ino()),
-            i128::from(meta.size()),
-            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-        ])
-    }
-    #[cfg(not(unix))]
-    {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(-1, |d| d.as_nanos() as i128);
-        Identity(vec![i128::from(meta.len()), modified])
-    }
 }
 
 /// Check the tree of `record` (see the module docs).
@@ -251,7 +258,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
 
     let (entries, listing) = list_entries(root, record)?;
     let changed = changed_paths(root, record)?;
-    let mut candidates: Vec<Checked> = Vec::new();
+    let mut eligible: Vec<(String, String)> = Vec::new();
     for entry in &entries {
         // Regular files only, merged: a link is its target text and a
         // gitlink a commit, neither of which a power loss tears unseen.
@@ -269,11 +276,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             continue;
         }
         match std::fs::symlink_metadata(root.join(&entry.path)) {
-            Ok(meta) if meta.is_file() => candidates.push(Checked {
-                path: entry.path.clone(),
-                blob: entry.blob.clone(),
-                identity: identity(&meta),
-            }),
+            Ok(meta) if meta.is_file() => eligible.push((entry.path.clone(), entry.blob.clone())),
             // git would list a watched file that is gone or of another kind
             // as changed: it changed after git looked.
             Ok(_) => return Ok(changed_outcome(outcome)),
@@ -294,14 +297,17 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         }
     }
 
-    let hashes = hash_files(root, record, &candidates)?;
-    outcome.checked = candidates.len() as u64;
-    let mismatched: Vec<String> = candidates
+    checkpoint_format::seam::pause_point("ws-verify:listed-before-hash");
+    let Some(hashed) = hash_files(root, record, &eligible)? else {
+        return Ok(changed_outcome(outcome));
+    };
+    outcome.checked = hashed.len() as u64;
+    let mismatched: Vec<String> = hashed
         .iter()
-        .zip(&hashes)
-        .filter(|(checked, hash)| checked.blob != **hash)
+        .filter(|(_, equal)| !equal)
         .map(|(checked, _)| checked.path.clone())
         .collect();
+    let candidates: Vec<Checked> = hashed.into_iter().map(|(checked, _)| checked).collect();
     if !mismatched.is_empty() {
         // A file edited while it was being hashed changes its stat, and git
         // sees it now: that is an edit, not a difference to report.
@@ -345,10 +351,10 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         return Ok(changed_outcome(outcome));
     }
     for checked in &candidates {
-        let now = std::fs::symlink_metadata(root.join(&checked.path))
+        let now = checkpoint_fs::open_regular_nofollow(&root.join(&checked.path), false)
             .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map(|meta| identity(&meta));
+            .flatten()
+            .and_then(|file| handle_identity(&file).ok());
         if now.as_ref() != Some(&checked.identity) {
             return Ok(changed_outcome(outcome));
         }
@@ -428,37 +434,85 @@ fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, Check
     Ok(git::parse_nul_paths(&out).into_iter().collect())
 }
 
-/// Whether `--stdin-paths` would read `path` back as itself: it takes one
-/// path per line, strips a CR before the newline, and unquotes a line that
-/// begins with `"` as a C string.
-fn stdin_path_safe(path: &str) -> bool {
-    !path.starts_with('"') && !path.contains(['\n', '\r'])
-}
-
-/// The blob id git would store for each file, in order. A path
-/// `--stdin-paths` would misread is hashed alone, as a literal argument.
+/// Hash every eligible file through one open handle, as a git blob, and
+/// say for each whether it equals its index blob. The bytes hashed are read
+/// from the handle whose identity is recorded (read before and after the bytes, and equal), so the file later
+/// synced and looked at is bound to the one hashed. The raw bytes are hashed
+/// in-process (SHA-1 repositories); only when they do not give the blob (a
+/// line-ending rule or filter applies, or the file differs) are the same
+/// bytes handed to `git hash-object --stdin --path=<file>`, which applies the
+/// repository's current conversions for that path. `None` overall: a file
+/// changed or went away while it was read.
+#[allow(clippy::type_complexity)]
 fn hash_files(
     root: &Path,
     record: &Record,
-    files: &[Checked],
-) -> Result<Vec<String>, CheckpointError> {
-    let mut ids: Vec<Option<String>> = vec![None; files.len()];
-    let batch: Vec<usize> = (0..files.len())
-        .filter(|&i| stdin_path_safe(&files[i].path))
-        .collect();
-    if !batch.is_empty() {
-        let mut input = Vec::new();
-        for &i in &batch {
-            input.extend_from_slice(files[i].path.as_bytes());
-            input.push(b'\n');
+    files: &[(String, String)],
+) -> Result<Option<Vec<(Checked, bool)>>, CheckpointError> {
+    use std::io::{Read, Seek};
+    const THREADS: usize = 8;
+    let sha1 = git::run(root, &["rev-parse", "--show-object-format"])
+        .map(|out| String::from_utf8_lossy(&out).trim() == "sha1")
+        .unwrap_or(false);
+    let unreadable = |rel: &str, why: String| {
+        fail(
+            "ws/verify-unreadable",
+            format!(
+                "{rel} in {} cannot be read ({why}); nothing was checked and the workspace stays \
+                 flagged",
+                record.path
+            ),
+            record,
+        )
+    };
+    // `Ok(None)`: the file changed or went away while it was read.
+    let hash_one = |rel: &str, blob: &str| -> Result<Option<(Identity, bool)>, CheckpointError> {
+        let mut file = match checkpoint_fs::open_regular_nofollow(&root.join(rel), false) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(unreadable(rel, err.to_string())),
+        };
+        let before = handle_identity(&file).map_err(|e| unreadable(rel, e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| unreadable(rel, e.to_string()))?;
+        let mut hasher = checkpoint_gitread::ObjectHasher::new("blob", meta.len());
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut read = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| unreadable(rel, e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            read += n as u64;
         }
+        let after = handle_identity(&file).map_err(|e| unreadable(rel, e.to_string()))?;
+        if read != meta.len() || after != before {
+            return Ok(None);
+        }
+        let raw = hasher.finish().ok().map(|oid| oid.to_hex());
+        if sha1 && raw.as_deref() == Some(blob) {
+            return Ok(Some((before, true)));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .map_err(|e| unreadable(rel, e.to_string()))?;
+        let again = handle_identity(&file).map_err(|e| unreadable(rel, e.to_string()))?;
+        if again != before || bytes.len() as u64 != meta.len() {
+            return Ok(None);
+        }
+        let path_arg = format!("--path={rel}");
         let out = git::run_raw(
             root,
             &[],
             &[],
             None,
-            Some(input),
-            &["hash-object", "--stdin-paths"],
+            Some(bytes),
+            &["hash-object", "--stdin", &path_arg],
         )
         .map_err(|e| git_failed(record, "`git hash-object`", &e))?;
         if out.code != 0 {
@@ -468,32 +522,50 @@ fn hash_files(
                 &git::GitError::Failed { stderr: out.stderr },
             ));
         }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.len() != batch.len() {
-            return Err(fail(
-                "ws/verify-git-failed",
-                format!(
-                    "`git hash-object` in {} answered {} ids for {} files; nothing was changed",
-                    record.path,
-                    lines.len(),
-                    batch.len()
-                ),
-                record,
-            ));
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(Some((before, oid == blob)))
+    };
+    let slots: Vec<std::sync::Mutex<Option<Result<Option<(Identity, bool)>, CheckpointError>>>> =
+        files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS.min(files.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some((rel, blob)) = files.get(i) else {
+                    break;
+                };
+                let result = hash_one(rel, blob);
+                let stop = !matches!(result, Ok(Some(_)));
+                *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+                if stop {
+                    break;
+                }
+            });
         }
-        for (&i, id) in batch.iter().zip(lines) {
-            ids[i] = Some(id.trim().to_string());
+    });
+    let mut hashed = Vec::with_capacity(files.len());
+    for ((path, _), slot) in files.iter().zip(slots) {
+        match slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some(Ok(Some((identity, equal)))) => hashed.push((
+                Checked {
+                    path: path.clone(),
+                    identity,
+                },
+                equal,
+            )),
+            Some(Ok(None)) => return Ok(None),
+            Some(Err(err)) => return Err(err),
+            // Not reached: a thread stopped early on another file.
+            None => {}
         }
     }
-    for (i, slot) in ids.iter_mut().enumerate() {
-        if slot.is_none() {
-            let out = git::run(root, &["hash-object", "--", &files[i].path])
-                .map_err(|e| git_failed(record, "`git hash-object`", &e))?;
-            *slot = Some(String::from_utf8_lossy(&out).trim().to_string());
-        }
+    if hashed.len() != files.len() {
+        // A thread stopped on a change or an error found above; any error
+        // was returned, so this was a change.
+        return Ok(None);
     }
-    Ok(ids.into_iter().map(Option::unwrap_or_default).collect())
+    Ok(Some(hashed))
 }
 
 fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
@@ -510,9 +582,9 @@ fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
 
 /// Make the bytes of every checked file durable, a few at a time, with
 /// writeback started for all of them first. Never a filesystem-wide sync.
-/// Plain opens, not the rooted no-follow walk (which refuses names git
-/// tracks fine on Linux, a `:` in a component), each bound to what was
-/// checked: the handle's own identity must be the checked file's, or the
+/// Plain opens that do not follow a link in the last component, not the
+/// rooted walk (which refuses names git tracks fine on Linux, a `:` in a
+/// component), each bound to what was checked: the handle's own identity must be the checked file's, or the
 /// path leads elsewhere now and `None` says the tree changed.
 fn sync_files(
     root: &Path,
@@ -523,15 +595,13 @@ fn sync_files(
     let open = |checked: &Checked| -> Result<Option<std::fs::File>, CheckpointError> {
         let rel = checked.path.as_str();
         // Windows flushes a file only through a handle that may write.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(cfg!(windows))
-            .open(root.join(rel))
-            .map_err(|e| not_durable(record, rel, e.to_string()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| not_durable(record, rel, e.to_string()))?;
-        Ok((identity(&meta) == checked.identity).then_some(file))
+        let Some(file) = checkpoint_fs::open_regular_nofollow(&root.join(rel), cfg!(windows))
+            .map_err(|e| not_durable(record, rel, e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let now = handle_identity(&file).map_err(|e| not_durable(record, rel, e.to_string()))?;
+        Ok((now == checked.identity).then_some(file))
     };
     for checked in files {
         match open(checked)? {
@@ -587,7 +657,7 @@ fn sync_files(
 fn sync_directories(
     root: &Path,
     record: &Record,
-    dirs: &BTreeMap<String, Identity>,
+    dirs: &BTreeMap<String, Vec<i128>>,
 ) -> Result<bool, CheckpointError> {
     if !cfg!(unix) {
         return Ok(true);

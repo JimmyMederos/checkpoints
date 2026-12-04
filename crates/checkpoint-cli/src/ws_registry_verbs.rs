@@ -679,16 +679,21 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
             );
             if cfg!(unix) {
                 lines.push(
-                    "To keep each one's current bytes and take git's back: a hard link keeps \
-                     them under a new name (it refuses one that exists), then the file is \
-                     unlinked, because git skips a file whose stat matches its index:"
+                    "To keep each one's current bytes and take git's back: a new directory \
+                     (mkdir refuses a name that exists) holds a hard link to them, then the \
+                     file is unlinked, because git skips a file whose stat matches its index. \
+                     Where hard links are refused, use `cp -p` in place of `ln`:"
                         .to_string(),
                 );
                 for file in &outcome.differs {
+                    let base = file.rsplit('/').next().unwrap_or(file);
+                    let kept = format!("{path}/{file}{aside}");
                     lines.push(format!(
-                        "  ln -- {} {} && rm -- {} && git -C {} --literal-pathspecs checkout -- {}",
+                        "  mkdir -- {} && ln -- {} {} && rm -- {} && git -C {} \
+                         --literal-pathspecs checkout -- {}",
+                        shell_quote(&kept),
                         shell_quote(&format!("{path}/{file}")),
-                        shell_quote(&format!("{path}/{file}{aside}")),
+                        shell_quote(&format!("{kept}/{base}")),
                         shell_quote(&format!("{path}/{file}")),
                         shell_quote(path),
                         shell_quote(file)
@@ -696,10 +701,10 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
                 }
             } else {
                 lines.push(format!(
-                    "To keep each one's current bytes and take git's back, copy it to \
-                     <file>{aside} (a name not taken), delete it, then run \
-                     `git --literal-pathspecs checkout -- <file>` in {path} (git skips a file \
-                     whose stat matches its index)."
+                    "To keep each one's current bytes and take git's back, make a new folder \
+                     <file>{aside} (a name not taken), copy the file into it, delete the file, \
+                     then run `git --literal-pathspecs checkout -- <file>` in {path} (git skips \
+                     a file whose stat matches its index)."
                 ));
             }
             lines.push(format!("then run `ckpt ws verify {name}` again"));

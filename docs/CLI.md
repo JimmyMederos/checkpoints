@@ -1097,26 +1097,34 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   (skip-worktree, assume-unchanged: `unwatched`; a local edit there is
   expected) and the ones `git diff-files` already sees as changed
   (`modified`, left to `git status`), and hashes every other one as git would
-  store it now (`git hash-object`, the repository's current filters and
-  line-ending rules applied). A name `--stdin-paths` would misread (a leading
-  `"`, a CR or a newline) is hashed alone, as a literal argument.
+  store it now. Each file is opened once, never through a link in its last
+  place, and the bytes hashed are read through that handle: the raw bytes are
+  hashed in-process, and when they do not give the blob (or the repository
+  is not SHA-1) the same bytes go through `git hash-object --stdin --path`,
+  so the repository's current filters and line-ending rules apply. The
+  handle's identity is read before and after the bytes and must not move,
+  and it is what the sync and the last look are bound to.
 - **Differs** (`action: "differs"`, exit 1): a file whose hash is not its
   blob and that git still does not see as changed. A power loss soon after
   `ws new` leaves exactly this, but so does a write git's stat check missed
   (same size, mtime put back, with `core.trustctime` off) or a filter or
   line-ending rule changed since the checkout, so nothing is changed and
   nothing is recorded. The advice keeps the current bytes: on Unix,
-  `ln -- '<tree>/<file>' '<tree>/<file>.ckpt-differs-<time>' && rm --
-  '<tree>/<file>' && git -C '<tree>' --literal-pathspecs checkout --
-  '<file>'` (a hard link keeps the bytes under a new name and refuses one
-  that is taken, so nothing more runs then; the file is unlinked because git
-  skips a file whose stat matches its index; literal pathspecs, so no name
-  is read as a pattern); on Windows the same in words.
+  `mkdir -- '<tree>/<file>.ckpt-differs-<time>' && ln -- '<tree>/<file>'
+  '<tree>/<file>.ckpt-differs-<time>/<name>' && rm -- '<tree>/<file>' &&
+  git -C '<tree>' --literal-pathspecs checkout -- '<file>'` (`mkdir` refuses
+  a name that is taken, by a file or a directory, so nothing more runs then;
+  a hard link keeps the bytes, `cp -p` where hard links are refused; the
+  file is unlinked because git skips a file whose stat matches its index;
+  literal pathspecs, so no name is read as a pattern); on Windows the same
+  in words.
 - **Changed** (`action: "changed"`, exit 3): files, directories or git's
   index changed while they were being checked: a mismatch git sees by the
-  time of a second look; a file whose handle, when it is synced, or whose
-  path, at the last look, is not the file hashed (its device, inode, size,
-  mtime or ctime on Unix; its size and last-write time on Windows); a
+  time of a second look; a file whose identity moved while it was read, or
+  whose handle, when it is synced or at the last look, is not the file
+  hashed (its device, inode, size, mtime or ctime on Unix; its volume,
+  128-bit file id, size and last-write time on Windows); a link put in a
+  file's place; a
   directory holding one whose handle or path is not the one it was; any
   change to `git ls-files -s -v` (a blob staged, a file made watched or
   unwatched). Nothing is recorded; a run on a quiet tree decides. The

@@ -41,8 +41,8 @@ pub mod process;
 pub mod rooted;
 
 pub use backend::{
-    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, NameSemantics, ReplaceProbe,
-    SharingConflict, SpecialKind, StatFacts,
+    file_id, open_regular_nofollow, DirEntryInfo, EntryKind, EntryMeta, FileId, HandleIdentity,
+    NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,
 };
 pub use budget::ByteBudget;
 pub use path::{
