@@ -176,7 +176,12 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
 /// The private checkout of the slow path (step 2): `GIT_DIR=P
 /// GIT_WORK_TREE=<tree> git read-tree -u --reset <commit>`. git applies the
 /// repository's conversions and filters; nobody sees the tree; P/index is
-/// written through `P/index.lock`, also private.
+/// written through `P/index.lock`, also private. Unless the repository sets
+/// `checkout.workers` itself, git writes the files with one worker per
+/// logical CPU (`checkout.workers=0`; git keeps checkouts under
+/// `checkout.thresholdForParallelism` files sequential): about 2.5 times
+/// faster than one worker for a few thousand files on Windows, where every
+/// file create is costly.
 pub(crate) fn checkout(
     common: &Path,
     private: &Path,
@@ -188,7 +193,29 @@ pub(crate) fn checkout(
         ("GIT_DIR", private.as_os_str()),
         ("GIT_WORK_TREE", tree.as_os_str()),
     ];
-    gitio::write(tree, &env, None, &["read-tree", "-u", "--reset", commit])?;
+    // `git config` exits 1 when the key is not set; anything else (set, or
+    // an error) leaves git's own setting alone.
+    let configured = crate::git::run_raw(
+        tree,
+        &[],
+        &env,
+        None,
+        None,
+        &["config", "--get", "checkout.workers"],
+    )
+    .map_or(true, |out| out.code != 1);
+    let workers: &[&str] = if configured {
+        &[]
+    } else {
+        &["checkout.workers=0"]
+    };
+    gitio::write_with(
+        tree,
+        workers,
+        &env,
+        None,
+        &["read-tree", "-u", "--reset", commit],
+    )?;
     Ok(())
 }
 
