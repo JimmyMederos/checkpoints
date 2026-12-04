@@ -385,15 +385,53 @@ pub fn open_regular_nofollow(path: &std::path::Path, write: bool) -> io::Result<
         Ok(file) => file,
         Err(err) => {
             // A link in the last place (ELOOP on Linux, EMLINK or EFTYPE
-            // elsewhere) or nothing there: answer, not error.
+            // elsewhere), nothing there, or a directory above it replaced
+            // by something else: answer, not error.
             return match std::fs::symlink_metadata(path) {
                 Ok(meta) if !meta.is_file() => Ok(None),
-                Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(gone)
+                    if matches!(
+                        gone.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
                 _ => Err(err),
             };
         }
     };
     Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Open the directory at `path` without following a link in its last
+/// component and without blocking on whatever is there (`O_DIRECTORY |
+/// O_NOFOLLOW | O_NONBLOCK`): a link or anything else that is not a
+/// directory (a fifo put in its place) is `Ok(None)`. Unix only.
+#[cfg(unix)]
+pub fn open_directory_nofollow(path: &std::path::Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags =
+        rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => Ok(file.metadata()?.is_dir().then_some(file)),
+        Err(err) => match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_dir() => Ok(None),
+            Err(gone)
+                if matches!(
+                    gone.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            _ => Err(err),
+        },
+    }
 }
 
 /// Do two open handles denote one file? Strong identity on both platforms

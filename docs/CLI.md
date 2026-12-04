@@ -1098,39 +1098,51 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   expected) and the ones `git diff-files` already sees as changed
   (`modified`, left to `git status`), and hashes every other one as git would
   store it now. Each file is opened once, never through a link in its last
-  place, and the bytes hashed are read through that handle: the raw bytes are
-  hashed in-process, and when they do not give the blob (or the repository
-  is not SHA-1) the same bytes go through `git hash-object --stdin --path`,
-  so the repository's current filters and line-ending rules apply. The
+  place, and the bytes hashed are read through that handle. They are hashed
+  in-process only when git's clean conversions cannot change them (SHA-1
+  repository; no `filter`, `ident` or `working-tree-encoding` attribute; no
+  CR for a line-ending rule to remove); otherwise the same bytes go through
+  `git hash-object --stdin --path`, so the repository's current filters and
+  line-ending rules apply. The
   handle's identity is read before and after the bytes and must not move,
   and it is what the sync and the last look are bound to.
 - **Differs** (`action: "differs"`, exit 1): a file whose hash is not its
-  blob and that git still does not see as changed. A power loss soon after
+  blob and that git still does not see as changed, with the index listing
+  as it was read (a moved index is `changed`). A power loss soon after
   `ws new` leaves exactly this, but so does a write git's stat check missed
   (same size, mtime put back, with `core.trustctime` off) or a filter or
   line-ending rule changed since the checkout, so nothing is changed and
   nothing is recorded. The advice keeps the current bytes: on Unix,
-  `mkdir -- '<tree>/<file>.ckpt-differs-<time>' && ln -- '<tree>/<file>'
-  '<tree>/<file>.ckpt-differs-<time>/<name>' && rm -- '<tree>/<file>' &&
-  git -C '<tree>' --literal-pathspecs checkout -- '<file>'` (`mkdir` refuses
-  a name that is taken, by a file or a directory, so nothing more runs then;
-  a hard link keeps the bytes, `cp -p` where hard links are refused; the
-  file is unlinked because git skips a file whose stat matches its index;
-  literal pathspecs, so no name is read as a pattern); on Windows the same
-  in words.
+  `mkdir -- '<tree>/<file>.ckpt-differs-<time>' && mv -- '<tree>/<file>'
+  '<tree>/<file>.ckpt-differs-<time>/<name>' && git -C '<tree>'
+  checkout-index -u -- '<file>'` (`mkdir` refuses a name that is taken, by a
+  file or a directory, so nothing more runs then; the rename moves whatever
+  is at the name at that moment, so nothing is unlinked unseen; the file is
+  moved away because git skips a file whose stat matches its index;
+  `checkout-index` takes the name literally and writes git's bytes only
+  where nothing is, so a file an editor puts back meanwhile is not
+  overwritten); on Windows the same in words.
 - **Changed** (`action: "changed"`, exit 3): files, directories or git's
   index changed while they were being checked: a mismatch git sees by the
   time of a second look; a file whose identity moved while it was read, or
   whose handle, when it is synced or at the last look, is not the file
   hashed (its device, inode, size, mtime or ctime on Unix; its volume,
   128-bit file id, size and last-write time on Windows); a link put in a
-  file's place; a
-  directory holding one whose handle or path is not the one it was; any
+  file's place; a directory holding one whose handle or path is not the one
+  it was (a link or a fifo put in its place is never followed or waited
+  on); any
   change to `git ls-files -s -v` (a blob staged, a file made watched or
-  unwatched). Nothing is recorded; a run on a quiet tree decides. The
-  identity is what a write changes; the gaps are two same-size writes in one
-  timestamp tick of a filesystem with coarse times, and on Windows a program
-  that sets the last-write time back.
+  unwatched). Nothing is recorded; a run on a quiet tree decides.
+- **What `verified` promises.** Every file git watched and called unmodified
+  was read through a handle that held git's bytes, and that same file was
+  flushed after it was read. The flag is about the bytes `ws new` wrote: a
+  write by anyone after a file was read is a later write, like an edit after
+  the run, and its durability and whether git sees it are that writer's
+  (git has the same exposure for every edit). The last look catches most
+  such writes and records nothing then, but it is not part of the promise:
+  a write after it, two same-size writes in one timestamp tick of a
+  filesystem with coarse times, or on Windows a same-size write that puts
+  the last-write time back, is not seen.
 - **Verified** (`action: "verified"`, exit 0). When every file checked holds
   git's bytes, each one's bytes are made durable (`fdatasync`, eight at a
   time, writeback started first; a write handle's `FlushFileBuffers` on

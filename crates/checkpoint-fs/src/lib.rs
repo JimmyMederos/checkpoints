@@ -40,6 +40,8 @@ pub mod path;
 pub mod process;
 pub mod rooted;
 
+#[cfg(unix)]
+pub use backend::open_directory_nofollow;
 pub use backend::{
     file_id, open_regular_nofollow, DirEntryInfo, EntryKind, EntryMeta, FileId, HandleIdentity,
     NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,

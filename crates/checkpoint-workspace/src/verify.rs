@@ -15,13 +15,15 @@
 //!    assume-unchanged) are left out: a local edit there is expected.
 //! 2. Every other one is opened (never through a link in its last place)
 //!    and its bytes, read through that one handle, are hashed as git would
-//!    store them now and compared with its blob: the raw bytes in-process,
-//!    and when those do not give the blob, the same bytes through
+//!    store them now and compared with its blob: the raw bytes in-process
+//!    when git's clean conversions cannot change them (no `filter`, `ident`
+//!    or `working-tree-encoding` attribute, and no CR for a line-ending rule
+//!    to remove), and otherwise the same bytes through
 //!    `git hash-object --stdin --path` (the repository's current filters and
 //!    line-ending rules applied). The handle's identity (the file id with
 //!    its size and times) is read before and after the bytes and must not
-//!    move. A mismatch that `git diff-files` still does
-//!    not see DIFFERS. That is what a tear looks like, but so does a write
+//!    move. A mismatch that `git diff-files` still does not see, against an
+//!    index listing that has not moved, DIFFERS. That is what a tear looks like, but so does a write
 //!    git's stat check missed (same size, mtime put back, with
 //!    `core.trustctime` off) or a changed conversion rule, so nothing is
 //!    changed and the advice keeps the current bytes.
@@ -39,6 +41,17 @@
 //! Before a restart the bytes read come from the page cache and are the
 //! ones `ws new` wrote; the sync in step 3 is what makes them safe. After a
 //! restart they come from the disk, and step 2 is what finds a tear.
+//!
+//! What a recorded `tree_verified_at` says: every file git watched and
+//! called unmodified was read through a handle that held git's bytes, and
+//! that same file was flushed after it was read. The flag is about the
+//! bytes `ws new` wrote; a write by anyone after a file was read is a later
+//! write, like an edit after the run, and its durability and whether git
+//! sees it are that writer's (git has the same exposure for every edit).
+//! The last look catches most such writes, and nothing is recorded then,
+//! but it is a courtesy, not part of the guarantee: a write after the last
+//! look, or one that keeps the identity (on Windows, same size and the
+//! last-write time put back), is not seen.
 //!
 //! Any tracked name that is not UTF-8, and any file that cannot be looked
 //! at, refuses: no eligible file is ever skipped while the tree is called
@@ -297,8 +310,16 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         }
     }
 
+    // The directories holding the files, before any is read: the sync and
+    // the last look must reach these same ones.
+    let paths: Vec<&str> = eligible.iter().map(|(path, _)| path.as_str()).collect();
+    let Some(dirs) = directories(root, &paths) else {
+        return Ok(changed_outcome(outcome));
+    };
+    let plain = without_conversion(root, record, &paths)?;
+
     checkpoint_format::seam::pause_point("ws-verify:listed-before-hash");
-    let Some(hashed) = hash_files(root, record, &eligible)? else {
+    let Some(hashed) = hash_files(root, record, &eligible, &plain)? else {
         return Ok(changed_outcome(outcome));
     };
     outcome.checked = hashed.len() as u64;
@@ -316,20 +337,15 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             .into_iter()
             .partition(|path| changed_now.contains(path));
         outcome.modified += edited.len() as u64;
-        if differs.is_empty() {
+        // Compared against an index that moved since (a blob staged): the
+        // comparison means nothing.
+        if differs.is_empty() || list_entries(root, record)?.1 != listing {
             return Ok(changed_outcome(outcome));
         }
         outcome.differs = differs;
         outcome.action = VerifyAction::Differs;
         return Ok(outcome);
     }
-
-    // The directories the checked files were in, as they were when hashed:
-    // the sync and the last look must reach the same ones.
-    let paths: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
-    let Some(dirs) = directories(root, &paths) else {
-        return Ok(changed_outcome(outcome));
-    };
 
     checkpoint_format::seam::pause_point("ws-verify:hashed-before-sync");
     // Each handle synced must be the file (and directory) checked: a path
@@ -338,6 +354,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         return Ok(changed_outcome(outcome));
     };
     outcome.synced = synced;
+    checkpoint_format::seam::pause_point("ws-verify:files-synced-before-dirs");
     if !sync_directories(root, record, &dirs)? {
         return Ok(changed_outcome(outcome));
     }
@@ -438,16 +455,18 @@ fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, Check
 /// say for each whether it equals its index blob. The bytes hashed are read
 /// from the handle whose identity is recorded (read before and after the bytes, and equal), so the file later
 /// synced and looked at is bound to the one hashed. The raw bytes are hashed
-/// in-process (SHA-1 repositories); only when they do not give the blob (a
-/// line-ending rule or filter applies, or the file differs) are the same
-/// bytes handed to `git hash-object --stdin --path=<file>`, which applies the
-/// repository's current conversions for that path. `None` overall: a file
+/// in-process (SHA-1 repositories), and that answer stands only when git's
+/// clean conversions cannot change them (see [`without_conversion`]; no CR
+/// in them). Otherwise the same bytes are handed to
+/// `git hash-object --stdin --path=<file>`, which applies the repository's
+/// current conversions for that path. `None` overall: a file
 /// changed or went away while it was read.
 #[allow(clippy::type_complexity)]
 fn hash_files(
     root: &Path,
     record: &Record,
     files: &[(String, String)],
+    plain: &BTreeSet<String>,
 ) -> Result<Option<Vec<(Checked, bool)>>, CheckpointError> {
     use std::io::{Read, Seek};
     const THREADS: usize = 8;
@@ -479,6 +498,7 @@ fn hash_files(
         let mut hasher = checkpoint_gitread::ObjectHasher::new("blob", meta.len());
         let mut buf = vec![0u8; 256 * 1024];
         let mut read = 0u64;
+        let mut has_cr = false;
         loop {
             let n = file
                 .read(&mut buf)
@@ -487,6 +507,7 @@ fn hash_files(
                 break;
             }
             hasher.update(&buf[..n]);
+            has_cr |= buf[..n].contains(&b'\r');
             read += n as u64;
         }
         let after = handle_identity(&file).map_err(|e| unreadable(rel, e.to_string()))?;
@@ -494,7 +515,10 @@ fn hash_files(
             return Ok(None);
         }
         let raw = hasher.finish().ok().map(|oid| oid.to_hex());
-        if sha1 && raw.as_deref() == Some(blob) {
+        // git's clean conversions are the identity here: no filter, ident
+        // or working-tree-encoding attribute, and no CR for an end-of-line
+        // rule to remove (one only ever removes them).
+        if sha1 && !has_cr && plain.contains(rel) && raw.as_deref() == Some(blob) {
             return Ok(Some((before, true)));
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -566,6 +590,64 @@ fn hash_files(
         return Ok(None);
     }
     Ok(Some(hashed))
+}
+
+/// The paths among `paths` that no clean conversion other than an
+/// end-of-line rule can touch: `git check-attr` says `filter`, `ident` and
+/// `working-tree-encoding` are unspecified or unset for them. (An
+/// end-of-line rule only removes CRs, so bytes without one pass unchanged.)
+fn without_conversion(
+    root: &Path,
+    record: &Record,
+    paths: &[&str],
+) -> Result<BTreeSet<String>, CheckpointError> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let out = git::run_raw(
+        root,
+        &[],
+        &[],
+        None,
+        Some(input),
+        &[
+            "check-attr",
+            "-z",
+            "--stdin",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+        ],
+    )
+    .map_err(|e| git_failed(record, "`git check-attr`", &e))?;
+    if out.code != 0 {
+        return Err(git_failed(
+            record,
+            "`git check-attr`",
+            &git::GitError::Failed { stderr: out.stderr },
+        ));
+    }
+    let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    let mut converted: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for triple in fields.as_chunks::<3>().0 {
+        let path = String::from_utf8_lossy(triple[0]).into_owned();
+        if !(triple[2] == b"unspecified" || triple[2] == b"unset") {
+            converted.insert(path.clone());
+        }
+        seen.insert(path);
+    }
+    // A path git did not answer for is not known to be plain.
+    Ok(paths
+        .iter()
+        .filter(|path| seen.contains(**path) && !converted.contains(**path))
+        .map(|path| path.to_string())
+        .collect())
 }
 
 fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
@@ -664,8 +746,13 @@ fn sync_directories(
     }
     for (dir, expected) in dirs {
         let shown = if dir.is_empty() { "." } else { dir.as_str() };
-        let handle = std::fs::File::open(root.join(dir))
-            .map_err(|e| not_durable(record, shown, e.to_string()))?;
+        #[cfg(unix)]
+        let opened = checkpoint_fs::open_directory_nofollow(&root.join(dir));
+        #[cfg(not(unix))]
+        let opened = std::fs::File::open(root.join(dir)).map(Some);
+        let Some(handle) = opened.map_err(|e| not_durable(record, shown, e.to_string()))? else {
+            return Ok(false);
+        };
         let meta = handle
             .metadata()
             .map_err(|e| not_durable(record, shown, e.to_string()))?;

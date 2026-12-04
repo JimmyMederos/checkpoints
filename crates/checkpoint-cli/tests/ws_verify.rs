@@ -49,8 +49,8 @@ fn differs(doc: &checkpoint_format::JsonValue) -> Vec<String> {
         .collect()
 }
 
-/// The advice lines (`mkdir -- ... && ln -- ... && rm -- ... && git ...
-/// checkout -- ...`) the text view printed.
+/// The advice lines (`mkdir -- ... && mv -- ... && git ... checkout-index
+/// -u -- ...`) the text view printed.
 fn advice(stdout: &str) -> Vec<String> {
     let lines: Vec<String> = stdout
         .lines()
@@ -513,6 +513,7 @@ fn bytes_hashed_through_a_swapped_directory_are_not_called_the_files() {
     .unwrap();
     let src = ws.join("src");
     let aside = ws.join("src.aside");
+    let mut restored = false;
     let (code, doc) = verify_paused(
         &w,
         &[
@@ -526,8 +527,14 @@ fn bytes_hashed_through_a_swapped_directory_are_not_called_the_files() {
             } else {
                 std::fs::remove_file(&src).unwrap();
                 std::fs::rename(&aside, &src).unwrap();
+                restored = true;
             }
         },
+    );
+    assert!(
+        restored,
+        "the run must reach the sync with src put back, or this tests only a visible link: \
+         {doc:?}"
     );
     if std::fs::symlink_metadata(&src)
         .map(|m| m.file_type().is_symlink())
@@ -560,4 +567,89 @@ fn an_edited_file_is_left_to_git_and_does_not_stop_the_verify() {
         "an agent's edit\n",
         "the edit is untouched"
     );
+}
+
+#[test]
+fn a_changed_end_of_line_rule_is_applied_not_bypassed() {
+    // A blob committed with CRLF (the file was `-text`); then the rule
+    // changes to `text` without the file or the index changing, so git's
+    // stat check still calls it clean. git would store the bytes as LF now,
+    // so they no longer give the blob: the raw bytes matching it must not
+    // be taken for a match.
+    let w = World::new("verify-eol");
+    let proj = w.proj();
+    support::write(&proj, "crlf.txt", "one\r\ntwo\r\n");
+    support::write(
+        &proj,
+        ".gitattributes",
+        "* text=auto\n*.md text eol=lf\n*.bin binary\ncrlf.txt -text\n",
+    );
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "crlf"]);
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    let attributes = w.git(&ws, &["rev-parse", "--git-path", "info/attributes"]);
+    let attributes = ws.join(attributes.trim());
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    std::fs::write(&attributes, "crlf.txt text\n").unwrap();
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(differs(&out.json()), ["crlf.txt"]);
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn a_blob_staged_while_a_difference_is_found_is_a_change_not_a_verdict() {
+    // README.md differs unseen; while the run waits before hashing, another
+    // file gets a new blob staged (its bytes untouched). The comparison was
+    // against an index that moved, so the run says changed, not differs.
+    let w = World::new("verify-staged");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    tear(&w, "README.md");
+    let staged = w.base.join("staged.txt");
+    std::fs::write(&staged, "staged\n").unwrap();
+    let (code, doc) = verify_paused(&w, &["ws-verify:listed-before-hash"], |_| {
+        let blob = w.git(&ws, &["hash-object", "-w", staged.to_str().unwrap()]);
+        w.git(
+            &ws,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("100644,{},two.txt", blob.trim()),
+            ],
+        );
+    });
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn a_fifo_in_place_of_a_directory_does_not_hang_the_run() {
+    // src is swapped for a fifo after the files are synced and before the
+    // directories are: the run must see it is not the directory, not wait
+    // for a writer.
+    let w = World::new("verify-fifo");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    let src = ws.join("src");
+    let aside = ws.join("src.aside");
+    let (code, doc) = verify_paused(&w, &["ws-verify:files-synced-before-dirs"], |_| {
+        std::fs::rename(&src, &aside).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success());
+    });
+    std::fs::remove_file(&src).unwrap();
+    std::fs::rename(&aside, &src).unwrap();
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
 }

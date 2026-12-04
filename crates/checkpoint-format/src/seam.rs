@@ -488,6 +488,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     // here proves the run records nothing for bytes it did not check (see
     // WS_VERIFY_PAUSE_POINTS).
     "ws-verify:hashed-before-sync",
+    // `ws verify`: every checked file is synced, no directory yet. A harness
+    // that puts a fifo in place of a directory here proves the directory
+    // sync does not block on it.
+    "ws-verify:files-synced-before-dirs",
     // `ws verify`: everything is synced, nothing recorded yet; the last look
     // at the files, directories and index comes next.
     "ws-verify:synced-before-recheck",
@@ -498,6 +502,7 @@ pub const PAUSE_POINTS: &[&str] = &[
 pub const WS_VERIFY_PAUSE_POINTS: &[&str] = &[
     "ws-verify:listed-before-hash",
     "ws-verify:hashed-before-sync",
+    "ws-verify:files-synced-before-dirs",
     "ws-verify:synced-before-recheck",
 ];
 

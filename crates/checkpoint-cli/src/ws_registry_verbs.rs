@@ -680,21 +680,19 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
             if cfg!(unix) {
                 lines.push(
                     "To keep each one's current bytes and take git's back: a new directory \
-                     (mkdir refuses a name that exists) holds a hard link to them, then the \
-                     file is unlinked, because git skips a file whose stat matches its index. \
-                     Where hard links are refused, use `cp -p` in place of `ln`:"
+                     (mkdir refuses a name that exists) takes the file by a rename, so whatever \
+                     is at the name then is kept, and `git checkout-index` writes git's bytes \
+                     only where nothing is (it never overwrites):"
                         .to_string(),
                 );
                 for file in &outcome.differs {
                     let base = file.rsplit('/').next().unwrap_or(file);
                     let kept = format!("{path}/{file}{aside}");
                     lines.push(format!(
-                        "  mkdir -- {} && ln -- {} {} && rm -- {} && git -C {} \
-                         --literal-pathspecs checkout -- {}",
+                        "  mkdir -- {} && mv -- {} {} && git -C {} checkout-index -u -- {}",
                         shell_quote(&kept),
                         shell_quote(&format!("{path}/{file}")),
                         shell_quote(&format!("{kept}/{base}")),
-                        shell_quote(&format!("{path}/{file}")),
                         shell_quote(path),
                         shell_quote(file)
                     ));
@@ -702,9 +700,9 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
             } else {
                 lines.push(format!(
                     "To keep each one's current bytes and take git's back, make a new folder \
-                     <file>{aside} (a name not taken), copy the file into it, delete the file, \
-                     then run `git --literal-pathspecs checkout -- <file>` in {path} (git skips \
-                     a file whose stat matches its index)."
+                     <file>{aside} (a name not taken), move the file into it, then run \
+                     `git checkout-index -u -- <file>` in {path} (it writes git's bytes only \
+                     where nothing is)."
                 ));
             }
             lines.push(format!("then run `ckpt ws verify {name}` again"));
