@@ -455,8 +455,9 @@ pub(crate) fn branch_in_use(
 ) -> Answer<Option<PathBuf>> {
     let want = Head::Branch(format!("refs/heads/{branch}"));
     // A bare repository's HEAD is no worktree's (typed boolean: `yes`, `1`
-    // are true; an unanswered query stops).
-    let bare = match gitio::config_bool(common, "core.bare") {
+    // are true; an unanswered query stops). Asked of git now, never from a
+    // cached listing: this guards the publication.
+    let bare = match gitio::config_bool_fresh(common, "core.bare") {
         Answer::Yes(()) => true,
         Answer::No => false,
         Answer::Unknown(why) => return Answer::Unknown(why),

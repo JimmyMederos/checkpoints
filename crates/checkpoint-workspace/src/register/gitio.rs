@@ -290,6 +290,14 @@ pub(crate) fn config_bool(root: &Path, key: &str) -> Answer<()> {
         Some(Answer::No) => return Answer::No,
         Some(Answer::Unknown(_)) | None => {}
     }
+    config_bool_fresh(root, key)
+}
+
+/// [`config_bool`] asked of git now, never from a [`ConfigScope`]'s
+/// listing: for a check whose answer must be current at the moment it
+/// guards (the branch-occupancy check just before a registration is
+/// published).
+pub(crate) fn config_bool_fresh(root: &Path, key: &str) -> Answer<()> {
     let out = match run(root, &[], None, &["config", "--type=bool", "--get", key]) {
         Ok(out) => out,
         Err(why) => return Answer::Unknown(why),
