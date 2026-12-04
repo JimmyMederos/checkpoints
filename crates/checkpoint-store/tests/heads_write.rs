@@ -146,11 +146,14 @@ fn double_create_refuses_head_exists_without_touching_bytes() {
 #[test]
 fn a_head_name_differing_only_in_case_never_reaches_another_head() {
     let store = Store::new("case-alias");
-    let folds = checkpoint_fs::name_semantics_at(&store.root.join("heads")).folds_boundaries();
     store.with_heads(|heads| {
         heads
             .create("main", ID_A, &CreateOptions::default())
             .unwrap();
+        // Asked once `main.json` is there, as the writer asks: an empty
+        // directory gives the case probe nothing to answer with, and a
+        // directory that cannot tell is treated as one that folds.
+        let folds = checkpoint_fs::name_semantics_at(&store.root.join("heads")).folds_boundaries();
         if folds {
             for result in [
                 heads.exists("MAIN").map(|_| ()),

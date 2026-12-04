@@ -124,7 +124,13 @@ fn capture_files_into_publisher(
     root_path: &std::path::Path,
     request: &CaptureRequest,
 ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
-    let root = PlatformRootedDir::open(root_path)?;
+    let mut root = PlatformRootedDir::open(root_path)?;
+    // Where anyone can mount over a directory (macOS), a mount that appears
+    // after the walk listed the tree must not be read through: every open
+    // of the capture, the content reads included, refuses to cross one.
+    if checkpoint_fs::UNPRIVILEGED_MOUNTS {
+        root.refuse_mount_crossing();
+    }
     // The stat cache lives inside the store, keyed by the capture root.
     let cache = checkpoint_capture::StatCacheOptions::new(checkpoint_capture::cache_file_for(
         &publisher.paths().root,

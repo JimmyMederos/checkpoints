@@ -120,7 +120,11 @@ fn init_save_and_every_reading_verb_run() {
     ok(&project, &["reachability"]);
     ok(&project, &["size-report"]);
     ok(&project, &["verify"]);
-    ok(&project, &["verify", "--quick", "--json"]);
+    // --quick reads no contents, so it answers cannot-tell (exit 3) by
+    // design, on every platform.
+    let quick = ckpt(&project, &["verify", "--quick", "--json"]);
+    assert_eq!(quick.code, 3, "{}", quick.stdout);
+    assert!(quick.stdout.contains("\"damaged\": 0"), "{}", quick.stdout);
 
     // The tree matches the tip; an edit shows up in diff.
     let clean = ok(&project, &["diff", "--detail", "files"]);
@@ -181,8 +185,9 @@ fn every_other_verb_refuses_before_touching_anything() {
             outcome.stderr
         );
 
-        let mut json_args = args.to_vec();
-        json_args.push("--json");
+        // `--json` right after the verb: after a `--` it would be a path.
+        let mut json_args = vec![args[0], "--json"];
+        json_args.extend_from_slice(&args[1..]);
         let json = ckpt(&project, &json_args);
         assert_eq!(json.code, 1, "{json_args:?}: {}", json.stderr);
         assert!(
@@ -310,4 +315,166 @@ fn a_volume_mounted_inside_the_project_is_not_saved_and_save_says_so() {
     );
     let diff = ok(&project, &["diff", "--detail", "files"]);
     assert!(!diff.stdout.contains("inner.txt"), "{}", diff.stdout);
+}
+
+/// A volume mounted over a listed directory AFTER the walk listed the tree
+/// and before the files are read (`save:walked-before-read`): the content
+/// read refuses to cross it, so its bytes never enter a checkpoint under the
+/// listed directory's names.
+#[test]
+fn a_volume_mounted_after_the_listing_is_never_read() {
+    if std::env::var_os("CKPT_TEST_HDIUTIL").is_none_or(|v| v != "1") {
+        println!(
+            "SKIPPED a_volume_mounted_after_the_listing_is_never_read: \
+             set CKPT_TEST_HDIUTIL=1 to let it attach a disk image"
+        );
+        return;
+    }
+    let scratch = Scratch::new("late-mount");
+    let project = scratch.0.join("project");
+    let sub = project.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("notes.txt"), b"the project's own notes\n").unwrap();
+    std::fs::write(project.join("README.md"), b"hello\n").unwrap();
+    ok(&project, &["init", "--project", "mac-late-mount"]);
+
+    // An image holding its own sub/notes.txt-shaped file.
+    let image = scratch.0.join("late");
+    let image_s = image.to_str().unwrap();
+    let staging = scratch.0.join("fill");
+    std::fs::create_dir_all(&staging).unwrap();
+    hdiutil(&[
+        "create", "-type", "SPARSE", "-size", "32m", "-fs", "APFS", "-volname", "ckptlate", image_s,
+    ]);
+    let sparse = format!("{image_s}.sparseimage");
+    hdiutil(&[
+        "attach",
+        "-nobrowse",
+        "-mountpoint",
+        staging.to_str().unwrap(),
+        &sparse,
+    ]);
+    std::fs::write(staging.join("notes.txt"), b"IMAGE BYTES\n").unwrap();
+    hdiutil(&["detach", staging.to_str().unwrap()]);
+
+    let signal = scratch.0.join("paused");
+    let release = scratch.0.join("go");
+    let child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .args(["save", "-m", "late mount"])
+        .current_dir(&project)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "save:walked-before-read")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ckpt save");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while !signal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "save never reached save:walked-before-read"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    hdiutil(&[
+        "attach",
+        "-nobrowse",
+        "-mountpoint",
+        sub.to_str().unwrap(),
+        &sparse,
+    ]);
+    let attached = Attached(sub.clone());
+    assert_eq!(
+        std::fs::read(sub.join("notes.txt")).unwrap(),
+        b"IMAGE BYTES\n",
+        "the image is not mounted over sub"
+    );
+    std::fs::write(&release, b"").unwrap();
+    let output = child.wait_with_output().expect("wait for ckpt save");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "the save read through a mount that appeared after the listing\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("mount-boundary") || stderr.contains("mount point"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Nothing was recorded: with the image gone, the project saves its own
+    // notes.
+    drop(attached);
+    let log = ckpt(&project, &["log"]);
+    assert!(!log.stdout.contains("late mount"), "{}", log.stdout);
+    ok(&project, &["save", "-m", "after"]);
+    let diff = ok(&project, &["diff", "--detail", "files"]);
+    assert!(!diff.stdout.contains("notes.txt"), "{}", diff.stdout);
+}
+
+/// On a volume that folds case, `--store .CHECKPOINTS` opens the store
+/// `.checkpoints`; the save must still leave the store out (it is excluded
+/// by identity, not only by its spelling).
+#[test]
+fn a_store_named_in_another_case_is_not_saved() {
+    let scratch = Scratch::new("store-case");
+    std::fs::write(scratch.0.join("Probe"), b"").unwrap();
+    let folds = scratch.0.join("PROBE").exists();
+    std::fs::remove_file(scratch.0.join("Probe")).unwrap();
+    if !folds {
+        // A case-sensitive volume: `.CHECKPOINTS` is another directory, so
+        // there is nothing to prove here (the other volume proves it).
+        return;
+    }
+    let project = saved_project(&scratch);
+    std::fs::write(project.join("README.md"), b"changed\n").unwrap();
+    ok(
+        &project,
+        &[
+            "save",
+            "--store",
+            ".CHECKPOINTS",
+            "--root",
+            ".",
+            "-m",
+            "aliased",
+        ],
+    );
+    // Had the store been captured, the checkpoint would hold .checkpoints/
+    // files that the tree observation (which leaves the store out) lacks.
+    let diff = ok(&project, &["diff", "--detail", "files"]);
+    assert!(!diff.stdout.contains(".checkpoints"), "{}", diff.stdout);
+    assert!(
+        !diff.stdout.to_lowercase().contains("store.json"),
+        "{}",
+        diff.stdout
+    );
+}
+
+/// Readers take a head by its exact spelling too: on a volume that folds
+/// case, `show MAIN` and `log MAIN` refuse `head/name-alias` instead of
+/// reporting head `main` under the name `MAIN`.
+#[test]
+fn a_head_named_in_another_case_is_not_read_as_another_head() {
+    let scratch = Scratch::new("head-case");
+    std::fs::write(scratch.0.join("Probe"), b"").unwrap();
+    let folds = scratch.0.join("PROBE").exists();
+    std::fs::remove_file(scratch.0.join("Probe")).unwrap();
+    let project = saved_project(&scratch);
+    for args in [&["show", "MAIN"][..], &["log", "MAIN"]] {
+        let outcome = ckpt(&project, args);
+        assert_ne!(outcome.code, 0, "{args:?}: {}", outcome.stdout);
+        if folds {
+            assert!(
+                outcome.stderr.contains("head/name-alias"),
+                "{args:?}: {}",
+                outcome.stderr
+            );
+        }
+    }
+    ok(&project, &["show", "main"]);
 }

@@ -149,6 +149,7 @@ fn history_protocol_code_vocabulary_is_exact() {
         "graph/no-clock",
         "head/bad-shape",
         "head/missing",
+        "head/name-alias",
         "history/no-clock",
         "journal/torn-interior",
         "json/invalid-utf8",

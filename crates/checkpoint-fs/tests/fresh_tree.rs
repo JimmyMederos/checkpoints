@@ -147,7 +147,14 @@ fn a_wide_tree_needs_no_descriptor_per_directory() {
     }
     tree.create_dirs(all.iter().map(String::as_str)).unwrap();
     assert_eq!(tree.directory_count(), 6001);
-    let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    // This process's open descriptors: /proc/self/fd on Linux, /dev/fd on
+    // macOS.
+    let fd_dir = if cfg!(target_os = "macos") {
+        "/dev/fd"
+    } else {
+        "/proc/self/fd"
+    };
+    let fds = || std::fs::read_dir(fd_dir).unwrap().count();
     let before = fds();
     for d in &dirs {
         let dir = tree.open_dir(d).unwrap();

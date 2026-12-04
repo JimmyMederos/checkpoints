@@ -535,8 +535,12 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   rather than here.
 - P3. **macOS** (experimental, APFS): the descriptor backend (`std_impl`,
   safe rustix `*at` calls) is selected, with Darwin branches: a walk that
-  must not cross a mount compares each opened directory's device with its
-  parent's (macOS has no bind mounts), there is no `syncfs`
+  must not cross a mount compares each opened directory with its parent by
+  device and by mount path (`fstatfs` `f_mntonname`), and because any user
+  can mount a disk image or FUSE volume there (`UNPRIVILEGED_MOUNTS`), a
+  save's capture refuses to cross a mount in every open, content reads
+  included (an autofs trigger still mounts on the open itself); there is no
+  `syncfs`
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
   no-replace rename never falls back. The CLI runs only `init`, `save` and
   the reading verbs there; everything else refuses `cli/unsupported-on-macos`
@@ -545,7 +549,9 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   case policy. Test: the CI job `test (<runner>, descriptor backend on
   APFS)` runs `scripts/macos-staged-tests.txt` on case-insensitive and
   case-sensitive APFS volumes, including `cli/tests/macos_scope.rs` (a disk
-  image mounted inside the project is not saved).
+  image mounted inside the project, before or during the save, is not
+  saved). `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
+  on macOS too (HAZARDS M5).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
   the engine's typed conditions, never raw `errno` or NTSTATUS. Test:
   `format/src/os_code.rs` (all).

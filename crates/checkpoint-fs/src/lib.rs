@@ -65,6 +65,16 @@ pub use rooted::{
 /// Windows) and every directory it wrote into.
 pub const FILESYSTEM_SYNC_AVAILABLE: bool = cfg!(target_os = "linux");
 
+/// Whether an unprivileged process can mount a filesystem over a directory
+/// it owns (macOS: `hdiutil attach -mountpoint`, any disk image or FUSE
+/// volume). Where it can, a mount may appear inside a tree between a walk's
+/// listing and its reads, so a capture refuses to cross a mount in EVERY
+/// open, not only in the walk ([`RootedDir::refuse_mount_crossing`]). On
+/// Linux minting a mount needs privilege the threat model does not grant
+/// (docs/FS-THREAT-MODEL.md), and Windows mount points are reparse points
+/// the backend never enters.
+pub const UNPRIVILEGED_MOUNTS: bool = cfg!(target_os = "macos");
+
 /// [`NameSemantics`] of the directory at `path`: this platform's, plus what
 /// the filesystem holding it says. A directory that cannot be opened is
 /// judged by the strictest rules (fail closed).

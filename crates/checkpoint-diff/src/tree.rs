@@ -469,11 +469,9 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
     // Hash every file in one pass on a bounded pool of threads. The store's
     // historical stat table never skips content reads: matching metadata
     // cannot establish that current bytes still match a saved digest.
+    // No stat cache: diff hashes every file anyway (the cache never skips a
+    // content read), and a diff writes nothing, the store's cache included.
     let root_id = root_identity(root_path);
-    let cache = checkpoint_capture::StatCacheOptions::new(checkpoint_capture::cache_file_for(
-        &store.paths.root,
-        &root_id,
-    ));
     let file_paths: Vec<String> = walked
         .entries
         .iter()
@@ -493,7 +491,7 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
         Some(&file_stamps),
         ByteBudget::FILES_CONTENT,
         &root_id,
-        Some(&cache),
+        None,
     )
     .into_iter();
     for entry in walked.entries {

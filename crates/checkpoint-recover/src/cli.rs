@@ -258,6 +258,19 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     };
 
     let out = args.out_raw().map(|out| resolve_path(cwd, out));
+    // macOS (stage 1a): writing a recovered tree into a directory waits on
+    // one APFS Unicode-normalization and case policy (two checkpoint paths
+    // that differ only in case or normalization are one name there).
+    // Listing, a dry run and --verify-only write nothing and run.
+    if cfg!(target_os = "macos") && out.is_some() && !args.verify_only() {
+        eprintln!(
+            "recover/unsupported-on-macos: writing recovered files with --out is not supported \
+             on macOS yet (APFS treats names that differ only in case or Unicode normalization \
+             as one). Nothing was written. Run without --out, or with --verify-only, to check \
+             the checkpoint; recover the files on Linux for now."
+        );
+        return 1;
+    }
     // Source/output relationship, usage class: the cheap
     // string-level refusal, computed over SPELLING-INDEPENDENT paths (F1)
     // so a symlink-aliased `--out` or `--store` cannot slip it. `out` may

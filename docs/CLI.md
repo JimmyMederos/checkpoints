@@ -49,8 +49,10 @@ resumed on Windows.
 
 On macOS only `init`, `save` and the commands that only read (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
-`reachability`) run; every other command refuses `cli/unsupported-on-macos`
-(exit 1) before it looks for a store, takes a lock or reads a tree.
+`reachability`) are executed; every other command refuses
+`cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
+or reads a tree (its `--help` still prints). `checkpoint-recover --out` and
+`checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
 
 On Windows a tree
 that holds a symbolic link or junction is refused `fs/link-unsupported`

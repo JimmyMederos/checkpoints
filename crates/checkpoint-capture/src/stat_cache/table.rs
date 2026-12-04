@@ -6,9 +6,7 @@ use std::time::Duration;
 
 use sha2::Digest;
 
-use super::stamp::{
-    now_ns, StatStamp, HAS_ALL, HAS_BIRTH, HAS_CTIME, HAS_DEVICE, HAS_INODE, HAS_MODE,
-};
+use super::stamp::{StatStamp, HAS_ALL, HAS_BIRTH, HAS_CTIME, HAS_DEVICE, HAS_INODE, HAS_MODE};
 
 /// The historical candidate filter's default timestamp margin (FAT: 2 s).
 /// A margin cannot make a metadata match prove content equality.
@@ -26,20 +24,6 @@ const VERSION: u32 = 1;
 /// Smallest possible serialized entry: path length + empty path + stamp +
 /// read_at + hash. Used to reject absurd counts before allocating.
 const MIN_ENTRY_BYTES: usize = 4 + 8 + 16 + 1 + 16 + 16 + 8 + 8 + 4 + 16 + 32;
-
-/// The name of one `store` temp file. The clock alone is not unique (two
-/// threads storing in the same tick of a coarse timer would share a name, and
-/// the loser of the create-new race would then delete the winner's in-flight
-/// file in its cleanup), so a process-wide counter is part of the name.
-fn temp_file_name(now_ns: i128) -> String {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    format!(
-        ".stat-{}-{}-{}.tmp",
-        std::process::id(),
-        now_ns.unsigned_abs(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -201,34 +185,19 @@ impl StatCache {
         true
     }
 
-    /// Persist atomically (temp file + rename). Best effort by contract:
-    /// callers ignore the error, the cache is only an optimisation.
+    /// Persist atomically (a staging file beside it, renamed over it).
+    /// Best effort by contract: callers ignore the error, the cache is only
+    /// an optimisation. The write goes through a rooted authority on the
+    /// cache file's grandparent (the store): `cache/` is created and walked
+    /// without following a link, and nothing is resolved by path below it.
     pub fn store(&self, options: &StatCacheOptions, root_identity: &str) -> std::io::Result<()> {
-        use std::io::Write;
         let bytes = self.serialize(root_identity);
-        let dir = options
-            .path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(std::io::Error::other("cache dir is not a directory")),
-            Err(_) => std::fs::create_dir_all(dir)?,
-        }
-        let tmp = dir.join(temp_file_name(now_ns()));
-        let result = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            file.write_all(&bytes)?;
-            drop(file);
-            std::fs::rename(&tmp, &options.path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        let (base, rel) = rooted_location(&options.path)?;
+        let root = checkpoint_fs::PlatformRootedDir::open(base)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        root.durable_write(&rel, &bytes, checkpoint_fs::PublishOptions::ATOMIC_ONLY)
+            .map(|_| ())
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     fn serialize(&self, root_identity: &str) -> Vec<u8> {
@@ -405,25 +374,37 @@ fn bytes_to_hex(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// Where [`StatCache::store`] writes `path`: a base directory to open and a
+/// relative name under it (`cache/stat-....bin` under the store).
+fn rooted_location(path: &Path) -> std::io::Result<(&Path, String)> {
+    let text = |name: Option<&std::ffi::OsStr>| -> std::io::Result<String> {
+        name.and_then(|n| n.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| std::io::Error::other("the cache path has no usable file name"))
+    };
+    let name = text(path.file_name())?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
+    match dir.parent().filter(|b| !b.as_os_str().is_empty()) {
+        Some(base) => Ok((base, format!("{}/{name}", text(dir.file_name())?))),
+        None => Ok((dir, name)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::temp_file_name;
-    use std::collections::HashSet;
+    use super::rooted_location;
+    use std::path::Path;
 
-    /// Repro: with the clock frozen at one reading (a coarse Windows timer),
-    /// concurrent callers still get distinct temp names.
     #[test]
-    fn store_temp_names_are_unique_within_one_clock_reading() {
-        let names: Vec<String> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| (0..500).map(|_| temp_file_name(42)).collect::<Vec<_>>()))
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|worker| worker.join().unwrap())
-                .collect()
-        });
-        let unique: HashSet<&String> = names.iter().collect();
-        assert_eq!(unique.len(), names.len());
+    fn the_cache_file_is_written_under_its_grandparent() {
+        let (base, rel) = rooted_location(Path::new("/s/store/cache/stat-x.bin")).unwrap();
+        assert_eq!(base, Path::new("/s/store"));
+        assert_eq!(rel, "cache/stat-x.bin");
+        let (base, rel) = rooted_location(Path::new("cache/stat-x.bin")).unwrap();
+        assert_eq!(base, Path::new("cache"));
+        assert_eq!(rel, "stat-x.bin");
     }
 }

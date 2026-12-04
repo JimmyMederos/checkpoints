@@ -394,14 +394,24 @@ impl DirHandle for StdDir {
     }
 
     /// Darwin has no `openat2`: open the one component no-follow, then
-    /// compare the device of the descriptor just opened with this
-    /// directory's. Every mounted filesystem has its own device there, so
-    /// another device is a mount (`EXDEV`, as `RESOLVE_NO_XDEV` reports it).
-    /// The answer is about the descriptor returned, not about the name.
+    /// compare the descriptor just opened with this directory, by device and
+    /// by the mount it is on (`fstatfs`'s `f_mntonname`, the path the kernel
+    /// mounted that filesystem at). Either differing is a mount (`EXDEV`, as
+    /// `RESOLVE_NO_XDEV` reports it). The mount path catches a mount that
+    /// shares a device number with its parent (a nullfs or a FUSE volume
+    /// configured with one), and the other volume of an APFS volume group
+    /// behind a firmlink. The answer is about the descriptor returned, not
+    /// about the name. An automount (autofs) is triggered by the open itself,
+    /// before this check can refuse it.
     #[cfg(target_os = "macos")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         let child = self.open_subdir(name)?;
         if child.identity()?.device != self.identity()?.device {
+            return Err(io::Error::from(Errno::XDEV));
+        }
+        let here = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;
+        let there = rustix::fs::fstatfs(&child.file).map_err(io::Error::from)?;
+        if here.f_mntonname != there.f_mntonname {
             return Err(io::Error::from(Errno::XDEV));
         }
         Ok(child)

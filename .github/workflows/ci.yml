@@ -239,14 +239,11 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # macOS compiles every target, but runs tests only for the crates and
-  # targets that do not need the filesystem backend. The backend there is
-  # fail-closed (every operation refuses with `fs/platform-unavailable`; see
-  # README "Status" and docs/FS-THREAT-MODEL.md section 5 P3), so most tests
-  # cannot pass on macOS yet. checkpoint-fs's rooted replace and legacy-removal
-  # unit tests open a rooted directory, so they are skipped here. Widen this
-  # list when macOS support lands; do not add `cfg(target_os)` gates to tests
-  # that should one day run there.
+  # macOS compiles every target and runs the tests that need no particular
+  # volume on the runner's own disk. The tests of the descriptor backend, the
+  # store and the macOS CLI scope run on purpose-made APFS volumes in the job
+  # below (test-macos-apfs); checkpoint-fs's rooted replace and legacy-removal
+  # unit tests run there, so they are skipped here.
   test-macos:
     name: test (macos, build + backend-independent tests)
     runs-on: macos-latest
