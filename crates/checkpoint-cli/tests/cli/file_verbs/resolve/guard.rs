@@ -481,3 +481,68 @@ fn a_restore_cannot_begin_while_a_pointer_only_load_moves_the_head() {
         Some((1, "restore/another-restore-running".to_string()))
     );
 }
+
+// ---------------------------------------------------------------------------
+// R19: the guard and the record are reached through held handles
+// ---------------------------------------------------------------------------
+
+/// `<store>/restore` is a symbolic link into another directory: `save` refuses
+/// (the restore guard cannot be taken through it) and creates nothing behind
+/// the link, the tree is not saved, and the target directory stays untouched.
+#[cfg(unix)]
+#[test]
+fn a_save_refuses_a_linked_restore_directory_and_creates_nothing_behind_it() {
+    let temp = project("r19-linked-control");
+    let control = temp.0.join(".checkpoints/restore");
+    std::fs::remove_dir_all(&control).unwrap();
+    let elsewhere = temp.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("keep.txt"), b"precious").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &control).unwrap();
+    edit_all(&temp);
+    let out = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(code_of(&out), "restore/guard-unusable", "{}", out.stderr);
+    let names: Vec<_> = std::fs::read_dir(&elsewhere)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("keep.txt")]);
+    assert_eq!(
+        std::fs::read(elsewhere.join("keep.txt")).unwrap(),
+        b"precious"
+    );
+    assert!(std::fs::symlink_metadata(&control)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// The record a save checks is read through the `restore/` it took the guard
+/// in. Paused with the guard held and the record not yet read, `restore/` is
+/// moved away and a new one, holding a torn record, put at its path: the save
+/// reads the record beside its lock (there is none) and saves; a read by path
+/// would have found the torn record somewhere the lock is not.
+#[cfg(unix)]
+#[test]
+fn a_save_reads_the_record_beside_the_guard_it_holds() {
+    let temp = project("r19-record-beside");
+    edit_all(&temp);
+    let control = temp.0.join(".checkpoints/restore");
+    let moved = temp.0.join(".checkpoints/restore-moved");
+    let out = run_paused(
+        &temp.0,
+        "restore:guard-held-before-record-read",
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+        || {
+            std::fs::rename(&control, &moved).unwrap();
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("restore-intent.json"), b"{ torn").unwrap();
+        },
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!moved.join("restore-intent.json").exists());
+}

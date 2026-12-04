@@ -555,6 +555,11 @@ pub fn record_intent(
 
 /// Inspect the control directory's intent state. ENOENT reads as none; a
 /// torn or malformed record reads UNREADABLE, never as "nothing happening".
+///
+/// This opens `control_dir` BY PATH. A caller that holds the restore guard
+/// reads through the guard's own held directory instead
+/// ([`inspect_intent_at`]), so that the lock and the record it stands for
+/// are always in one directory, whatever is renamed over the path between.
 pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreInspection> {
     // An absent control directory is a real None, not an error.
     if !control_dir.exists() {
@@ -562,7 +567,16 @@ pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreI
     }
     let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    match rooted.read_file_bounded(
+    inspect_intent_at(&rooted)
+}
+
+/// [`inspect_intent`] through an already held control directory: the record
+/// is read relative to `control` (no-follow at the name), never by a path
+/// that could now lead somewhere else.
+pub fn inspect_intent_at(
+    control: &checkpoint_fs::PlatformRootedDir,
+) -> std::io::Result<RestoreInspection> {
+    match control.read_file_bounded(
         RESTORE_INTENT_FILE,
         checkpoint_fs::budget::ByteBudget::RESTORE_INTENT,
     ) {

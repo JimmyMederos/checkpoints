@@ -23,6 +23,17 @@
 //! restore). A dry run or a look takes it shared for an instant: two of them
 //! never refuse each other.
 //!
+//! THE GUARD IS REACHED THROUGH HELD HANDLES, never through an ambient path
+//! (docs/HAZARDS.md R19). The store root is opened once; `restore/` is
+//! created through it and opened as a child of it without following a link (a
+//! symbolic link at `<store>/restore` is refused and nothing is created behind
+//! it); `restore.guard` is opened relative to that held `restore/`; and the
+//! check that the locked file is still the guard is made through the same
+//! handles. The holder keeps the `restore/` handle, and a command that reads
+//! the restore record while it holds the guard reads it through that handle
+//! ([`SharedRestoreGuard::inspect_intent`]), so the lock and the record are
+//! always in one directory, whatever is renamed over the path between.
+//!
 //! Lock order: the guard is taken first and the store lock (`with_lock`, inside
 //! the rescue and the pointer move) after it, never the other way round.
 
@@ -31,14 +42,32 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::lockfile::{open_lock_file, LockFileOpen};
+use checkpoint_fs::{EntryKind, LockOpen, PlatformRootedDir};
+use checkpoint_reconcile::{inspect_intent_at, RestoreInspection};
 
+/// The store's restore control directory, which holds the guard and the record.
+const CONTROL_DIR: &str = "restore";
 const GUARD_FILE: &str = "restore.guard";
+
+/// The held `<store>/restore/` directory: the guard was locked in it, and the
+/// record is read through it.
+struct Control {
+    dir: PlatformRootedDir,
+}
+
+impl std::fmt::Debug for Control {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Control")
+            .field("identity", &self.dir.identity())
+            .finish()
+    }
+}
 
 /// Held for as long as a restore (or `--continue` / `--abort`) is working.
 #[derive(Debug)]
 pub struct RestoreGuard {
     _file: File,
+    _control: Control,
 }
 
 /// Held for as long as a command that saves a tree or moves a head is working:
@@ -47,10 +76,19 @@ pub struct RestoreGuard {
 #[derive(Debug)]
 pub struct SharedRestoreGuard {
     _file: File,
+    control: Control,
+}
+
+impl SharedRestoreGuard {
+    /// Read the restore record through the `restore/` directory this guard was
+    /// taken in (never by path): what it says is what the held lock stands for.
+    pub fn inspect_intent(&self) -> std::io::Result<RestoreInspection> {
+        inspect_intent_at(&self.control.dir)
+    }
 }
 
 fn guard_path(store_root: &Path) -> PathBuf {
-    store_root.join("restore").join(GUARD_FILE)
+    store_root.join(CONTROL_DIR).join(GUARD_FILE)
 }
 
 fn running(path: &Path) -> CheckpointError {
@@ -77,7 +115,23 @@ enum Hold {
     Shared,
 }
 
-/// Open the guard file for `hold`, creating it if it was never created.
+/// The store root, held, and `restore/` inside it, created if it is missing
+/// and opened as a child of the held root WITHOUT FOLLOWING A LINK: a symbolic
+/// link (or a file, or anything else) at `<store>/restore` is refused
+/// `restore/guard-unusable`, and nothing is created behind it.
+fn control_dir(store_root: &Path) -> Result<(PlatformRootedDir, Control), CheckpointError> {
+    let path = guard_path(store_root);
+    let root = PlatformRootedDir::open(store_root).map_err(|e| unusable(&path, &e))?;
+    root.ensure_dir_all(CONTROL_DIR)
+        .map_err(|e| unusable(&path, &e))?;
+    let dir = root
+        .open_child_root(CONTROL_DIR)
+        .map_err(|e| unusable(&path, &e))?;
+    Ok((root, Control { dir }))
+}
+
+/// Open the guard file in `control` for `hold`, creating it if it was never
+/// created.
 ///
 /// The open mode is the weakest one that works, so that a guard file the user
 /// cannot write does not wedge every command:
@@ -90,87 +144,96 @@ enum Hold {
 ///   Windows).
 ///
 /// Only creation needs write access to the directory.
-/// The guard file is opened by `checkpoint_fs::lockfile::open_lock_file`: the
-/// final name is NEVER FOLLOWED and creation is exclusive (PR #4 review 3,
-/// item 6). A `restore.guard` that is a symbolic link would otherwise be
-/// opened through (a link to a file the user owns would be locked and, for a
-/// write open, written to) and a dangling link would have its target CREATED
-/// by the open that creates the guard. A link, a device (`/dev/null`), a FIFO
-/// or a directory at that name is refused (`restore/guard-unusable`) and
-/// nothing behind it is touched.
-fn open_existing(path: &Path, hold: Hold) -> std::io::Result<File> {
-    match hold {
-        Hold::Shared => open_lock_file(path, LockFileOpen::Read),
-        Hold::Exclusive => match open_lock_file(path, LockFileOpen::ReadWrite) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                open_lock_file(path, LockFileOpen::Read)
-            }
-            other => other,
-        },
+/// The guard file is opened relative to the held `restore/`
+/// (`RootedDir::open_lock_file`): the final name is NEVER FOLLOWED and
+/// creation is exclusive (PR #4 review 3, item 6). A `restore.guard` that is
+/// a symbolic link would otherwise be opened through (a link to a file the
+/// user owns would be locked and, for a write open, written to) and a
+/// dangling link would have its target CREATED by the open that creates the
+/// guard. A link, a device (`/dev/null`), a FIFO or a directory at that name
+/// is refused (`restore/guard-unusable`) and nothing behind it is touched.
+fn open_in(
+    control: &Control,
+    path: &Path,
+    hold: Hold,
+    before_create: &mut dyn FnMut(),
+) -> Result<File, CheckpointError> {
+    let how = match hold {
+        Hold::Shared => LockOpen::Read,
+        Hold::Exclusive => LockOpen::ReadWriteOrRead,
+    };
+    let open = || {
+        control
+            .dir
+            .open_lock_file(GUARD_FILE, how)
+            .map_err(|e| unusable(path, &e))
+    };
+    if let Some(file) = open()? {
+        return Ok(file);
     }
+    before_create();
+    // Losing the creation race to another command is fine: whatever is at the
+    // name is opened and type-checked next.
+    control
+        .dir
+        .create_lock_file(GUARD_FILE)
+        .map_err(|e| unusable(path, &e))?;
+    open()?.ok_or_else(|| unusable(path, &"it vanished as it was created"))
 }
 
-fn open(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointError> {
-    open_with(store_root, hold, &mut || {})
-}
-
-/// [`open`], calling `before_create` between finding no guard and creating
-/// one (a test plants a link there: the window another command could use).
+/// [`open_in`] from the store root, calling `before_create` between finding no
+/// guard and creating one (a test plants a link there: the window another
+/// command could use).
+#[cfg(test)]
 fn open_with(
     store_root: &Path,
     hold: Hold,
     before_create: &mut dyn FnMut(),
-) -> Result<(File, PathBuf), CheckpointError> {
-    let path = guard_path(store_root);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| unusable(&path, &e))?;
-    }
-    let file = match open_existing(&path, hold) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            before_create();
-            match open_lock_file(&path, LockFileOpen::Create) {
-                Ok(file) => file,
-                // Created by another command between the two opens.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    open_existing(&path, hold).map_err(|e| unusable(&path, &e))?
-                }
-                Err(e) => return Err(unusable(&path, &e)),
-            }
-        }
-        Err(e) => return Err(unusable(&path, &e)),
-    };
-    Ok((file, path))
+) -> Result<(File, Control), CheckpointError> {
+    let (_, control) = control_dir(store_root)?;
+    let file = open_in(&control, &guard_path(store_root), hold, before_create)?;
+    Ok((file, control))
 }
 
-/// Is `file`, which is locked, still the file at `path`? A guard that was
+/// Is `file`, which is locked, still THE guard? It must still be the file at
+/// `restore.guard` in the held `restore/` (looked at through that handle,
+/// not followed), and that `restore/` must still be the one at
+/// `<store>/restore` in the held store root. A guard (or a `restore/`)
 /// deleted or replaced while it was being locked excludes nobody: the next
-/// holder opens the new file and locks that. A link now at the path is not
-/// the file (it is not followed to find out).
-fn still_the_file_at(file: &File, path: &Path) -> bool {
-    match open_lock_file(path, LockFileOpen::Read) {
-        Ok(at_path) => checkpoint_fs::backend::same_file(file, &at_path).unwrap_or(false),
+/// holder opens the new one and locks that.
+fn still_the_guard(root: &PlatformRootedDir, control: &Control, file: &File) -> bool {
+    let at_name = match control.dir.open_lock_file(GUARD_FILE, LockOpen::Read) {
+        Ok(Some(at_name)) => at_name,
+        _ => return false,
+    };
+    if !checkpoint_fs::backend::same_file(file, &at_name).unwrap_or(false) {
+        return false;
+    }
+    match root.open_child_root(CONTROL_DIR) {
+        Ok(now) => now.identity() == control.dir.identity(),
         Err(_) => false,
     }
 }
 
 /// Open the guard and take `hold` of it without waiting, reopening and
-/// locking again if the file at the path changed while it was locked.
-fn take(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointError> {
+/// locking again if the file (or its directory) changed while it was locked.
+fn take(store_root: &Path, hold: Hold) -> Result<(File, Control), CheckpointError> {
     take_with(store_root, hold, &mut || {})
 }
 
 /// [`take`], calling `after_lock` between the lock and the check that the
-/// locked file is still the file at the path (a test deletes the guard there).
+/// locked file is still the guard (a test deletes the guard there).
 fn take_with(
     store_root: &Path,
     hold: Hold,
     after_lock: &mut dyn FnMut(),
-) -> Result<(File, PathBuf), CheckpointError> {
+) -> Result<(File, Control), CheckpointError> {
+    let path = guard_path(store_root);
     // A guard deleted and recreated over and over while this runs is somebody
     // working against us; say so rather than loop.
     for _ in 0..8 {
-        let (file, path) = open(store_root, hold)?;
+        let (root, control) = control_dir(store_root)?;
+        let file = open_in(&control, &path, hold, &mut || {})?;
         let locked = match hold {
             Hold::Exclusive => file.try_lock(),
             Hold::Shared => file.try_lock_shared(),
@@ -181,18 +244,17 @@ fn take_with(
             Err(TryLockError::Error(error)) => return Err(unusable(&path, &error)),
         }
         after_lock();
-        if still_the_file_at(&file, &path) {
-            return Ok((file, path));
+        if still_the_guard(&root, &control, &file) {
+            return Ok((file, control));
         }
     }
-    let path = guard_path(store_root);
     Err(unusable(
         &path,
-        &std::io::Error::other("the file kept being replaced while it was locked"),
+        &"the file kept being replaced while it was locked",
     ))
 }
 
-fn unusable(path: &Path, error: &std::io::Error) -> CheckpointError {
+fn unusable(path: &Path, error: &dyn std::fmt::Display) -> CheckpointError {
     let remedy = format!(
         "make {} readable and writable by this user (Linux: `chmod u+rw`; Windows: `attrib -R`), or, \
          if no ckpt command is running, move it aside (rename it; it is recreated empty on the \
@@ -217,8 +279,11 @@ fn unusable(path: &Path, error: &std::io::Error) -> CheckpointError {
 impl RestoreGuard {
     /// Take the guard, or refuse `restore/another-restore-running`.
     pub fn acquire(store_root: &Path) -> Result<Self, CheckpointError> {
-        let (file, _) = take(store_root, Hold::Exclusive)?;
-        Ok(Self { _file: file })
+        let (file, control) = take(store_root, Hold::Exclusive)?;
+        Ok(Self {
+            _file: file,
+            _control: control,
+        })
     }
 
     /// Take the guard SHARED for the whole of a save or head operation, or
@@ -226,8 +291,11 @@ impl RestoreGuard {
     /// the guard file: without it a restore that begins afterwards would have
     /// nothing to exclude this operation with.
     pub fn acquire_shared(store_root: &Path) -> Result<SharedRestoreGuard, CheckpointError> {
-        let (file, _) = take(store_root, Hold::Shared)?;
-        Ok(SharedRestoreGuard { _file: file })
+        let (file, control) = take(store_root, Hold::Shared)?;
+        Ok(SharedRestoreGuard {
+            _file: file,
+            control,
+        })
     }
 
     /// Ask whether a restore is running, without holding anything afterwards:
@@ -236,18 +304,32 @@ impl RestoreGuard {
     pub fn probe(store_root: &Path) -> Result<(), CheckpointError> {
         let path = guard_path(store_root);
         // A guard file that was never created was never taken: nothing is
-        // running, and a look must not leave a file behind. It only reads.
-        // Looked at WITHOUT following: a link (even a dangling one) or anything
-        // but a regular file at that name is refused, as `take` would.
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                return Err(unusable(
-                    &path,
-                    &std::io::Error::other("it is a link or not a regular file"),
-                ))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // running, and a look must not leave a file (or `restore/`) behind. It
+        // only reads, through the held store root and WITHOUT FOLLOWING: a link
+        // (even a dangling one) or anything but a directory at `restore`, or
+        // anything but a regular file at `restore.guard`, is refused, as
+        // `take` would.
+        let root = PlatformRootedDir::open(store_root).map_err(|e| unusable(&path, &e))?;
+        let refused = |what: &str, kind: EntryKind, wanted: &str| {
+            unusable(
+                &path,
+                &format!(
+                    "{what} is a {}, not a {wanted}; it is not followed",
+                    kind.describe()
+                ),
+            )
+        };
+        match root.metadata(CONTROL_DIR) {
+            Ok(None) => return Ok(()),
+            Ok(Some(meta)) if meta.kind == EntryKind::Dir => {}
+            Ok(Some(meta)) => return Err(refused(CONTROL_DIR, meta.kind, "directory")),
+            Err(e) => return Err(unusable(&path, &e)),
+        }
+        let rel = format!("{CONTROL_DIR}/{GUARD_FILE}");
+        match root.metadata(&rel) {
+            Ok(None) => return Ok(()),
+            Ok(Some(meta)) if meta.kind == EntryKind::File => {}
+            Ok(Some(meta)) => return Err(refused(GUARD_FILE, meta.kind, "regular file")),
             Err(e) => return Err(unusable(&path, &e)),
         }
         take(store_root, Hold::Shared).map(drop)
@@ -594,5 +676,109 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "restore/guard-unusable", "{}", error.message);
         assert!(!target.exists(), "the link target must not be created");
+    }
+
+    /// R19. `<store>/restore` is a symbolic link to another directory (a
+    /// project directory, say): nothing takes or looks at the guard through
+    /// it, and nothing is created behind it, even when that directory already
+    /// holds a `restore.guard` of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_restore_directory_is_refused_and_nothing_is_created_behind_it() {
+        for planted_guard in [false, true] {
+            let root = store("linked-control");
+            let elsewhere = store("linked-control-target");
+            if planted_guard {
+                std::fs::write(elsewhere.join(GUARD_FILE), b"").unwrap();
+            }
+            std::os::unix::fs::symlink(&elsewhere, root.join(CONTROL_DIR)).unwrap();
+            assert_refused_as_a_guard(&root);
+            let names: Vec<_> = std::fs::read_dir(&elsewhere)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            let expected: Vec<std::ffi::OsString> = if planted_guard {
+                vec![GUARD_FILE.into()]
+            } else {
+                vec![]
+            };
+            assert_eq!(names, expected, "nothing created behind the link");
+        }
+    }
+
+    /// A dangling link at `<store>/restore`: its target is never created.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_as_the_restore_directory_is_refused_and_its_target_is_never_created() {
+        let root = store("dangling-control");
+        let target = root.join("created-by-the-guard");
+        std::os::unix::fs::symlink(&target, root.join(CONTROL_DIR)).unwrap();
+        assert_refused_as_a_guard(&root);
+        assert!(!target.exists(), "the link's target must not be created");
+    }
+
+    /// `restore/` itself is moved away and a new one put in its place while the
+    /// guard is being locked: the lock is on a file nobody else will open, so
+    /// it is taken again, in the directory that is at `<store>/restore` now.
+    // Unix: renaming a directory with handles open in it is what is tested.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_directory_replaced_while_the_guard_was_being_locked_is_locked_again() {
+        let root = store("control-replaced");
+        drop(RestoreGuard::acquire_shared(&root).unwrap());
+        let control = root.join(CONTROL_DIR);
+        let moved = root.join("restore-moved");
+        let mut times = 0;
+        let (file, held) = take_with(&root, Hold::Exclusive, &mut || {
+            times += 1;
+            if times == 1 {
+                std::fs::rename(&control, &moved).unwrap();
+                std::fs::create_dir(&control).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(times, 2, "locked again after restore/ was replaced");
+        let now = PlatformRootedDir::open(&control).unwrap();
+        assert_eq!(held.dir.identity(), now.identity());
+        assert!(
+            checkpoint_fs::backend::same_file(&file, &File::open(guard_path(&root)).unwrap())
+                .unwrap()
+        );
+        assert_eq!(
+            RestoreGuard::acquire_shared(&root).unwrap_err().code,
+            "restore/another-restore-running"
+        );
+    }
+
+    /// R19. The record is read through the `restore/` the guard was taken in.
+    /// Whatever is renamed over `<store>/restore` after the guard is held, the
+    /// record read is the one beside the held lock, never one somewhere else.
+    // Unix: renaming a directory with handles open in it is what is tested.
+    #[cfg(unix)]
+    #[test]
+    fn the_record_is_read_from_the_directory_the_guard_was_taken_in() {
+        let root = store("record-beside-guard");
+        let hold = RestoreGuard::acquire_shared(&root).unwrap();
+        let control = root.join(CONTROL_DIR);
+        let moved = root.join("restore-moved");
+        std::fs::rename(&control, &moved).unwrap();
+        std::fs::create_dir(&control).unwrap();
+        // A record (a torn one) appears at the PATH: not beside the held lock.
+        std::fs::write(
+            control.join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE),
+            b"{ torn",
+        )
+        .unwrap();
+        assert_eq!(hold.inspect_intent().unwrap(), RestoreInspection::None);
+        // And one beside the held lock is seen, wherever that directory went.
+        std::fs::write(
+            moved.join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE),
+            b"{ torn",
+        )
+        .unwrap();
+        assert!(matches!(
+            hold.inspect_intent().unwrap(),
+            RestoreInspection::Unreadable { .. }
+        ));
     }
 }

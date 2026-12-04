@@ -7,9 +7,9 @@ mod observation;
 
 pub use husks::{apply_emptied_report, derive_emptied_directories, EmptiedReport};
 pub use intent::{
-    inspect_intent, interrupted_restore_advice, record_intent, release_record_by_hand,
-    unreadable_intent_advice, AnnouncedTotals, BlockedAdvice, Lineage, RescueNote,
-    RestoreInspection, RestoreIntent, RestorePhase, RestoreTarget, RECORD_TYPE,
+    inspect_intent, inspect_intent_at, interrupted_restore_advice, record_intent,
+    release_record_by_hand, unreadable_intent_advice, AnnouncedTotals, BlockedAdvice, Lineage,
+    RescueNote, RestoreInspection, RestoreIntent, RestorePhase, RestoreTarget, RECORD_TYPE,
     RESTORE_INTENT_FILE, VERB_LOAD, VERB_RESTORE_FILES, VERB_TAKE,
 };
 pub use measurement::{measure_content, MeasurementFailure};

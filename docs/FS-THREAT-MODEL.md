@@ -411,6 +411,19 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   exited. A `lock.guard` that is a symlink or directory refuses
   `lock/guard-unusable` with the way out. Tests: `store/tests/lock_guard.rs`
   (all four).
+- THE RESTORE GUARD IS REACHED THROUGH HELD HANDLES, like `lock.guard`. The
+  store root is opened once, `restore/` is created through it and held as a
+  child authority (no-follow on every component: a symbolic link at
+  `<store>/restore` is refused `restore/guard-unusable` and nothing is created
+  behind it), and `restore.guard` is opened and created relative to that held
+  directory (`RootedDir::open_lock_file` / `create_lock_file`: the final name
+  never followed, regular files only). The check that the locked file is still
+  the guard goes through the same handles, and a command that holds the guard
+  reads `restore-intent.json` through the held `restore/`, so the lock and the
+  record are in one directory. Tests: `verbs/src/restore_guard.rs` (Unix link
+  and swap cases), `cli/tests/cli/file_verbs/resolve/guard.rs ::
+  a_save_refuses_a_linked_restore_directory_and_creates_nothing_behind_it`,
+  `a_save_reads_the_record_beside_the_guard_it_holds` (HAZARDS R19).
 - PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per save
   (up to a pack's 256 MiB only once the store holds more than 64 packs), so a
   backlog is worked off over later saves and a merge cannot hold the lock past

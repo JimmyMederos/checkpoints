@@ -30,7 +30,9 @@ use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
 
-use crate::interrupted::{bind_root, refuse_if_restore_record_open, RestoreRun};
+use crate::interrupted::{
+    bind_root, refuse_if_held_record_open, refuse_if_restore_record_open, RestoreRun,
+};
 use crate::plan::{
     build_restore_plan, captured_paths, floors_inside_root, open_authority, state_floor_rows,
     PlannedRestore,
@@ -421,8 +423,12 @@ where
         // The head move is held against a restore that would start under it
         // (shared guard, to the end of this block: HAZARDS R8). A dry run took
         // no hold and left no guard file; the record is read again under it.
-        let _pointer_hold = RestoreGuard::acquire_shared(&store_root)?;
-        refuse_if_restore_record_open(&store_root, "restore/incomplete-restore-present")?;
+        let pointer_hold = RestoreGuard::acquire_shared(&store_root)?;
+        refuse_if_held_record_open(
+            &pointer_hold,
+            &store_root,
+            "restore/incomplete-restore-present",
+        )?;
         let moved = load_head(
             publisher,
             now,

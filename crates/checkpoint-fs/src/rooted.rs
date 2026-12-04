@@ -661,6 +661,7 @@ mod displace;
 mod fresh;
 mod identity;
 mod legacy_tests;
+mod lock;
 mod publication;
 mod read;
 mod replace_tests;
@@ -669,3 +670,4 @@ mod tests;
 mod tree;
 
 pub use fresh::{FreshDir, FreshTree};
+pub use lock::LockOpen;
