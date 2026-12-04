@@ -177,7 +177,7 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
 /// GIT_WORK_TREE=<tree> git read-tree -u --reset <commit>`. git applies the
 /// repository's conversions and filters; nobody sees the tree; P/index is
 /// written through `P/index.lock`, also private. Unless the repository sets
-/// `checkout.workers` itself (asked where the checkout runs), git writes the files with one worker per
+/// `checkout.workers` itself, git writes the files with one worker per
 /// logical CPU (`checkout.workers=0`; git keeps checkouts under
 /// `checkout.thresholdForParallelism` files sequential): about 2.5 times
 /// faster than one worker for a few thousand files on Windows, where every
@@ -188,15 +188,13 @@ pub(crate) fn checkout(
     tree: &Path,
     commit: &str,
 ) -> Result<(), String> {
+    let _ = common;
     let env: [(&str, &OsStr); 2] = [
         ("GIT_DIR", private.as_os_str()),
         ("GIT_WORK_TREE", tree.as_os_str()),
     ];
-    let _ = common;
-    // Asked where the checkout runs (P, with its copy of the invoking
-    // worktree's `config.worktree` and its own HEAD for `onbranch:`
-    // includes): `git config` exits 1 when the key is not set there;
-    // anything else (set, or an error) leaves git's own setting alone.
+    // `git config` exits 1 when the key is not set; anything else (set, or
+    // an error) leaves git's own setting alone.
     let configured = crate::git::run_raw(
         tree,
         &[],
@@ -455,9 +453,8 @@ pub(crate) fn branch_in_use(
 ) -> Answer<Option<PathBuf>> {
     let want = Head::Branch(format!("refs/heads/{branch}"));
     // A bare repository's HEAD is no worktree's (typed boolean: `yes`, `1`
-    // are true; an unanswered query stops). Asked of git now, never from a
-    // cached listing: this guards the publication.
-    let bare = match gitio::config_bool_fresh(common, "core.bare") {
+    // are true; an unanswered query stops).
+    let bare = match gitio::config_bool(common, "core.bare") {
         Answer::Yes(()) => true,
         Answer::No => false,
         Answer::Unknown(why) => return Answer::Unknown(why),

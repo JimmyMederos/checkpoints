@@ -5,8 +5,6 @@ use super::*;
 
 /// Plan `ws new` (reads only; writes nothing).
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
-    // One reading of each directory's configuration for the whole plan.
-    let _config = crate::register::gitio::ConfigScope::enter();
     plan_inner(registry, request, true)
 }
 
