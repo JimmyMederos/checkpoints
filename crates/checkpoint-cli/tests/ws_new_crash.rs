@@ -1,7 +1,7 @@
 //! Real-process kill proofs for `ckpt ws new` (docs/HAZARDS.md H148).
 //!
 //! Every seam in `checkpoint_format::seam::WS_NEW_CRASH_POINTS` is armed in
-//! a child `ckpt`, which aborts there. The parent checks what a cold reader
+//! a child `ckpt`, which is killed there. The parent checks what a cold reader
 //! finds: the target is absent, or holds the whole tree with its marker; the
 //! record says `creating`; a plain rerun refuses and names the way out. Then
 //! `--continue` finishes it (the exact tree, git attached, `git status`

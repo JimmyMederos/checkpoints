@@ -2,7 +2,7 @@
 //!
 //! Every crash seam in `checkpoint_format::seam::UPGRADE_CRASH_POINTS` (and
 //! the three pack-write windows the repack also crosses) is armed in a child
-//! `ckpt` that aborts at that exact boundary. At every one of them the store
+//! `ckpt` that is killed at that exact boundary. At every one of them the store
 //! must be valid: `verify` says INTACT (every object read back and
 //! re-hashed), `prove` restores the head hash for hash, and no object has been
 //! lost. Then the same command run again must finish the job, and the finished

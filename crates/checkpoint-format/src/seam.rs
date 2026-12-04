@@ -3,11 +3,13 @@
 //! The env protocol:
 //! arming requires BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1` and
 //! `CHECKPOINT_CRASH_AT=<name>`; an unknown name is a hard error. The seam
-//! prints a synchronous announce marker on stdout, then aborts without
-//! running destructors.
+//! prints a synchronous announce marker on stdout, then dies without
+//! running destructors: by `abort()`, or by the death a binary installs with
+//! [`set_crash_death`].
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 /// Exhaustive production list; extend only with the capability that fires it.
 /// The one exhaustive production register: the verb-owned names
@@ -320,6 +322,23 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
 ];
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
+
+static CRASH_DEATH: OnceLock<fn() -> !> = OnceLock::new();
+
+/// Make an armed crash point die by `death` instead of `abort()`.
+///
+/// `abort()` raises SIGABRT, and SIGABRT dumps core. Where the kernel pipes
+/// core dumps to a crash reporter (apport, systemd-coredump), every crash
+/// point then starts a helper that runs as root for a second or more. The
+/// workspace verbs' holder scan cannot inspect that helper, so a scan made
+/// meanwhile by the recovery a crash test is checking (or by any other test)
+/// answers "cannot tell" instead of the answer under test. A binary whose
+/// crash tests scan for holders installs a death that dumps nothing, such as
+/// SIGKILL: just as abrupt, no unwinding and no destructors. The first call
+/// wins; later calls are ignored.
+pub fn set_crash_death(death: fn() -> !) {
+    let _ = CRASH_DEATH.set(death);
+}
 
 /// The test-only PAUSE seam: an interleaving that matters gets a
 /// NAME and is waited on, exactly as a crash that matters is killed at:
@@ -654,5 +673,8 @@ fn crash_at_registered_point(name: &str) {
     let _ = writeln!(out, "CRASH-POINT {name}");
     let _ = out.flush();
     ARMING_CHECKED.store(true, Ordering::SeqCst);
+    if let Some(death) = CRASH_DEATH.get() {
+        death();
+    }
     std::process::abort();
 }

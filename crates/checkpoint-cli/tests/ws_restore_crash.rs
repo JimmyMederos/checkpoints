@@ -2,7 +2,7 @@
 //!
 //! Every crash seam in `checkpoint_format::seam::WS_RESTORE_CRASH_POINTS` is
 //! armed in a child `ckpt` (`CHECKPOINT_ALLOW_CRASH_POINTS=1` plus
-//! `CHECKPOINT_CRASH_AT=<seam>`), which aborts at that exact boundary. The
+//! `CHECKPOINT_CRASH_AT=<seam>`), which is killed at that exact boundary. The
 //! parent then checks what a cold reader finds: the target holds nothing,
 //! or the whole verified tree, never part of one; the record says
 //! `restoring`; the rescue head is unstamped (GC cannot age it out while the
@@ -104,7 +104,7 @@ fn git_world(tag: &str) -> World {
 /// Kill a restore at `seam`, check the cold state, recover, check the end.
 fn kill_and_recover(w: &World, seam: &str, placed: bool) {
     let out = w.sb.ckpt_crash(seam, &["ws", "restore", w.name, "--yes"]);
-    assert_ne!(out.code, 0, "{seam}: the process should have aborted");
+    assert_ne!(out.code, 0, "{seam}: the process should have been killed");
     assert!(
         out.stdout.contains(&format!("CRASH-POINT {seam}")),
         "{seam}: {}{}",

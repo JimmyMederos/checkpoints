@@ -2,7 +2,7 @@
 //! H151).
 //!
 //! Every seam in `checkpoint_format::seam::WS_RECYCLE_CRASH_POINTS` is armed
-//! in a child `ckpt`, which aborts there. A cold reader then finds the old
+//! in a child `ckpt`, which is killed there. A cold reader then finds the old
 //! workspace `recycling` (or, at the last seam, `recycled`) and the new one
 //! `creating`; before the clearing the tree is exactly as the agent left it.
 //! `--continue` finishes it into the exact new tree (git's checkout of the
