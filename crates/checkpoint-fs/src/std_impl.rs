@@ -368,12 +368,16 @@ impl DirHandle for StdDir {
     }
 
     fn open_parent(&self) -> io::Result<Self> {
-        // On Linux a path-only handle: enough for `fstat` and a further
-        // `..`, and it needs no read permission on the ancestor (a project
-        // under a 0711 directory). Darwin has no O_PATH, so it reads.
+        // A handle for `fstat` and a further `..` only, which needs search
+        // permission on the ancestor but not read permission (a project under
+        // a 0711 directory): Linux `O_PATH`, Darwin `O_SEARCH`.
         #[cfg(target_os = "linux")]
         let extra = OFlags::DIRECTORY | OFlags::PATH;
-        #[cfg(not(target_os = "linux"))]
+        // `O_SEARCH` is `O_EXEC | O_DIRECTORY`; rustix does not name `O_EXEC`
+        // on Darwin, whose <sys/fcntl.h> defines it as 0x40000000.
+        #[cfg(target_os = "macos")]
+        let extra = OFlags::DIRECTORY | OFlags::from_bits_retain(0x4000_0000);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let extra = OFlags::DIRECTORY;
         let file = self.open_child(OsStr::new(".."), extra)?;
         Ok(StdDir::new(file))

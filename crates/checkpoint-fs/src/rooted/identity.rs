@@ -38,34 +38,65 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// The identities of this root's ancestors, nearest first, up to the
     /// filesystem root, found by opening `..` from the held handle each time
-    /// (the kernel resolves it from the directory itself, so no rename of
-    /// any name on the way changes the answer). `Ok(None)` where the backend
-    /// cannot open a parent by handle.
+    /// (the kernel resolves it from the directory itself, not from any name).
+    /// `Ok(None)` where the backend cannot open a parent by handle.
     pub fn ancestor_identities(&self) -> Result<Option<Vec<HandleIdentity>>, CheckpointError> {
         let mut out = Vec::new();
+        let walked = self.walk_ancestors(|identity| {
+            out.push(identity);
+            false
+        })?;
+        Ok(walked.map(|_| out))
+    }
+
+    /// Whether `target` is one of this root's ancestors ([`Self::ancestor_identities`]),
+    /// stopping as soon as it is found. `Ok(None)` where the backend cannot
+    /// open a parent by handle.
+    pub fn has_ancestor(&self, target: HandleIdentity) -> Result<Option<bool>, CheckpointError> {
+        self.walk_ancestors(|identity| identity == target)
+    }
+
+    /// Visit each ancestor's identity, nearest first, until `stop` answers
+    /// true (`Some(true)`) or the filesystem root is passed (`Some(false)`).
+    ///
+    /// The walk ends only at the directory `/` names for this process (the
+    /// filesystem root, or a chroot's): `..` of a directory that is the root
+    /// of a bind mount of its own parent answers that same directory, and
+    /// such a fixed point is stepped over, not taken for the end. An ancestry
+    /// that does not reach the root within a generous bound refuses.
+    fn walk_ancestors(
+        &self,
+        mut stop: impl FnMut(HandleIdentity) -> bool,
+    ) -> Result<Option<bool>, CheckpointError> {
         let mut current = match self.root.open_parent() {
             Ok(parent) => parent,
             Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(None),
             Err(e) => return Err(io_err(e, "open the root's parent", "..")),
         };
+        let top = D::open_root(Path::new("/"))
+            .and_then(|root| root.identity())
+            .map_err(|e| io_err(e, "witness the filesystem root", "/"))?;
         let mut below = self.identity;
         // Far past any real depth; a loop guard, not a limit anyone meets.
         for _ in 0..4096 {
             let identity = current
                 .identity()
                 .map_err(|e| io_err(e, "witness an ancestor's identity", ".."))?;
-            if identity == below {
-                // `..` of the filesystem root is the root itself.
-                return Ok(Some(out));
+            if identity != below {
+                if stop(identity) {
+                    return Ok(Some(true));
+                }
+                below = identity;
+            } else if identity == top {
+                // `..` of the root is the root itself.
+                return Ok(Some(false));
             }
-            out.push(identity);
-            below = identity;
             current = current
                 .open_parent()
                 .map_err(|e| io_err(e, "open an ancestor's parent", ".."))?;
         }
         Err(io_err(
-            io::Error::other("the ancestry did not end at a filesystem root"),
+            io::Error::other("the ancestry did not end at the filesystem root"),
             "walk the root's ancestry",
             "..",
         ))
@@ -198,11 +229,15 @@ impl<D: DirHandle> RootedDir<D> {
     /// ACQUIRING a root along a path the caller named (`init` walking from
     /// `/` to a project under `/Users`, across the System-to-Data firmlink,
     /// or to one on a volume under `/Volumes`). The name is still opened
-    /// no-follow and the child's identity witnessed; the returned authority
-    /// keeps this one's mount policy for everything beneath it.
+    /// no-follow, and the directory opened must be the one the caller
+    /// inspected (`seen`, the device and inode its `metadata` reported), so a
+    /// volume mounted there after the inspection refuses `fs/mount-boundary`.
+    /// The returned authority keeps this one's mount policy for everything
+    /// beneath it.
     pub fn open_child_root_across_mounts(
         &self,
         name: &str,
+        seen: HandleIdentity,
     ) -> Result<RootedDir<D>, CheckpointError> {
         let components = validate_rel_path(name)?;
         if components.len() != 1 {
@@ -219,6 +254,11 @@ impl<D: DirHandle> RootedDir<D> {
         let identity = root
             .identity()
             .map_err(|e| io_err(e, "witness child root identity", name))?;
+        if identity != seen {
+            // Not the directory the caller inspected: something was mounted
+            // (or swapped) there in between. Nothing in it is touched.
+            return Err(crate::error::mount_boundary(name));
+        }
         Ok(RootedDir {
             root,
             identity,

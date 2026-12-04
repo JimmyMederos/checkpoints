@@ -200,7 +200,8 @@ makes the save refuse `fs/mount-boundary` and is never read or written
 skips the stat cache. The rule governs what lies beneath an authority, not the
 path to it: `init`, walking the store path it was given from `/`, enters each
 existing directory whatever it is mounted on (the `/Users` firmlink, a volume
-under `/Volumes`), and refuses a mount only at a directory it created itself.
+under `/Volumes`) as long as it is still the directory it inspected, and
+refuses a mount at a directory it created itself.
 Not claimed: detecting a bind alias of an
 individual descendant by identity alone, any mount defence on Windows, an
 autofs trigger on macOS (the open itself mounts it), or a rename of a mount's

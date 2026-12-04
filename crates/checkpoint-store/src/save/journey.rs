@@ -124,14 +124,16 @@ fn refuse_root_in_store(
     store_path: &std::path::Path,
 ) -> Result<(), CheckpointError> {
     // Ancestry is read from the held root handle (`..` opened by the kernel
-    // from the directory itself), so it describes the very directory the
-    // capture walks, whatever happens to any path meanwhile. Where the
-    // backend cannot open a parent by handle (Windows), the held root pins
-    // its path against rename (W11), so the canonical paths describe it.
-    // Any failure to establish the relationship refuses the save.
+    // from the directory itself), so it describes the directory the capture
+    // walks, not whatever a path names now. Where the backend cannot open a
+    // parent by handle (Windows), the canonical paths are compared. Either
+    // answers for the topology as it stands; a program renaming directories
+    // with deliberate timing during the save is outside the filesystem model
+    // (FS-THREAT-MODEL §1, H169). Any failure to establish the relationship
+    // refuses the save.
     let inside = root.identity() == store_identity
-        || match root.ancestor_identities()? {
-            Some(ancestors) => ancestors.contains(&store_identity),
+        || match root.has_ancestor(store_identity)? {
+            Some(inside) => inside,
             None => {
                 let canonical = |path: &std::path::Path| {
                     std::fs::canonicalize(path).map_err(|e| {
