@@ -198,6 +198,22 @@ fn unchanged_tree_is_reread_and_submitted_without_rewriting_the_cache() {
     assert_eq!(second, reference(&root));
 }
 
+/// A cache named by a path whose directories do not exist yet creates them,
+/// as it always did.
+#[test]
+fn a_path_named_cache_creates_its_missing_directories() {
+    let base = TempDir::new("fresh-dirs");
+    let root = base.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    tree(&root, 3);
+    let opts = StatCacheOptions::new(base.path().join("new/store/cache/stat.bin"))
+        .with_racy_margin(MARGIN);
+    settle();
+    let mut sink = CountingSink::default();
+    capture(&root, &mut sink, Some(&opts));
+    assert!(opts.path.exists(), "the cache was not written");
+}
+
 #[test]
 fn a_cached_hash_is_useless_without_its_blob() {
     let base = TempDir::new("noblob");

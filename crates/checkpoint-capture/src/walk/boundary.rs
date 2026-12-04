@@ -16,6 +16,13 @@ pub struct Boundary {
     /// Declared state-lane floors living inside the root. DECLARED, never
     /// discovered; boundary name `"state-lane-floor"`.
     pub floor_paths: Vec<PathBuf>,
+    /// The store directory's identity (device and inode), when the store
+    /// could be opened. The walk skips any directory with this identity
+    /// whatever it is called: a store named in another case on a volume that
+    /// folds case (`.CHECKPOINTS` opening `.checkpoints`), or through a
+    /// link or a bind mount, is still the store, while the path comparison
+    /// above sees another name.
+    pub store_identity: Option<checkpoint_fs::HandleIdentity>,
 }
 
 impl Boundary {
@@ -24,11 +31,19 @@ impl Boundary {
             root: lexical_resolve(&root.into()),
             store_root: None,
             floor_paths: Vec::new(),
+            store_identity: None,
         }
     }
 
+    /// The store at `store_root`: excluded by its lexical path and, when the
+    /// directory can be opened now, by its identity
+    /// ([`Boundary::store_identity`]). This one opens the store directory.
     pub fn with_store_root(mut self, store_root: impl Into<PathBuf>) -> Self {
-        self.store_root = Some(lexical_resolve(&store_root.into()));
+        let store_root = store_root.into();
+        self.store_identity = checkpoint_fs::PlatformRootedDir::open(&store_root)
+            .ok()
+            .map(|store| store.identity());
+        self.store_root = Some(lexical_resolve(&store_root));
         self
     }
 

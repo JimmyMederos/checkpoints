@@ -239,14 +239,11 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # macOS compiles every target, but runs tests only for the crates and
-  # targets that do not need the filesystem backend. The backend there is
-  # fail-closed (every operation refuses with `fs/platform-unavailable`; see
-  # README "Status" and docs/FS-THREAT-MODEL.md section 5 P3), so most tests
-  # cannot pass on macOS yet. checkpoint-fs's rooted replace and legacy-removal
-  # unit tests open a rooted directory, so they are skipped here. Widen this
-  # list when macOS support lands; do not add `cfg(target_os)` gates to tests
-  # that should one day run there.
+  # macOS compiles every target and runs the tests that need no particular
+  # volume on the runner's own disk. The tests of the descriptor backend, the
+  # store and the macOS CLI scope run on purpose-made APFS volumes in the job
+  # below (test-macos-apfs); checkpoint-fs's rooted replace and legacy-removal
+  # unit tests run there, so they are skipped here.
   test-macos:
     name: test (macos, build + backend-independent tests)
     runs-on: macos-latest
@@ -274,8 +271,8 @@ jobs:
 
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
   # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel
-  # (macOS 15 is the supported floor). The backend is built and tested here
-  # but not yet selected for the store and CLI on macOS. Every binary in
+  # (macOS 15 is the supported floor), with the store and the CLI verbs
+  # macOS runs (init, save and the reading verbs). Every binary in
   # scripts/macos-staged-tests.txt must run all the tests it lists, on both
   # volumes; a volume whose case or Unicode behaviour is not what it should
   # be fails the job before any test runs.
@@ -295,7 +292,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: apfs
-      - run: cargo build --locked -p checkpoint-fs --tests
+      - run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-cli --tests
       - name: APFS volumes (case-insensitive, case-sensitive)
         run: |
           set -euo pipefail

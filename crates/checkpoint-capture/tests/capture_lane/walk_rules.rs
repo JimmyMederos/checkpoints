@@ -331,9 +331,16 @@ fn a_non_utf8_name_is_named_escaped_and_can_be_ignored() {
     let base = TempDir::new("non-utf8");
     std::fs::create_dir(base.path().join("logs")).unwrap();
     let name = std::ffi::OsStr::from_bytes(b"caf\xe9.log");
-    if std::fs::write(base.path().join("logs").join(name), b"x").is_err() {
-        return; // a filesystem that insists on UTF-8 names cannot hold the fixture
+    let written = std::fs::write(base.path().join("logs").join(name), b"x");
+    if cfg!(target_os = "macos") {
+        // APFS stores names as UTF-8 and refuses any other (EILSEQ), so no
+        // such entry can ever be in a tree there: assert exactly that.
+        let err = written.expect_err("APFS took a non-UTF-8 name");
+        const DARWIN_EILSEQ: i32 = 92;
+        assert_eq!(err.raw_os_error(), Some(DARWIN_EILSEQ), "{err}");
+        return;
     }
+    written.expect("the temporary directory refused a non-UTF-8 name");
     std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
 
     let err = capture_with_ignore(base.path(), "").unwrap_err();

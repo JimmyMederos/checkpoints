@@ -517,6 +517,50 @@ pub trait DirHandle: Sized {
         ))
     }
 
+    /// Open this directory's parent (`..` resolved by the kernel from the
+    /// held handle, never from a name), for walking a held directory's
+    /// ancestry. The handle may be path-only (Linux `O_PATH`): use it for
+    /// [`DirHandle::identity`] and a further `open_parent`, nothing else.
+    /// `Unsupported` where the platform has no such open (Windows, whose
+    /// callers compare [`Self::held_path`] instead).
+    fn open_parent(&self) -> io::Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this backend cannot open a directory's parent by handle",
+        ))
+    }
+
+    /// The directory `/` names for this process (the filesystem root, or a
+    /// chroot's), opened like [`Self::open_parent`]: for its identity and
+    /// [`Self::mount_tag`] only, so it needs no read permission where the
+    /// platform has a search-only open.
+    fn open_filesystem_root() -> io::Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::open_root(Path::new("/"))
+    }
+
+    /// Which mount this handle's directory is reached through, as the kernel
+    /// tells it apart (Linux `statx` mount id, Darwin `fstatfs`
+    /// `f_mntonname`): two bind mounts of one directory have one identity
+    /// and different tags. `None` where the platform does not say (Linux
+    /// with neither `STATX_MNT_ID` nor `/proc/self/fdinfo`, Windows); the
+    /// ancestry walk then refuses rather than rely on identity alone.
+    fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// The directory's current absolute path, read from the handle itself
+    /// (Windows `GetFinalPathNameByHandleW`), for platforms with no
+    /// [`Self::open_parent`]. `None` where the backend does not provide it.
+    fn held_path(&self) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// Whether the direct child `name` (not followed) is the root of a mount,
     /// as the kernel reports it (`statx` `STATX_ATTR_MOUNT_ROOT`). `None`
     /// where the platform or the running kernel does not say (the attribute
@@ -795,9 +839,10 @@ pub mod cap_impl;
 #[path = "windows_impl.rs"]
 pub mod windows_impl;
 
-/// The platform-availability fallback:
-/// compiles everywhere else (macOS today) and refuses every operation at
-/// runtime — a certified backend needs evidence, never an assumption.
+/// The platform-availability fallback: selected on unix other than Linux
+/// and macOS (compiled on macOS too, so CI builds it) and refuses every
+/// operation at runtime — a certified backend needs evidence, never an
+/// assumption.
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unavailable_impl.rs"]
 pub mod unavailable_impl;

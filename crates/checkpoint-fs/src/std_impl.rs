@@ -208,6 +208,55 @@ pub struct StdDir {
     listed: AtomicBool,
 }
 
+/// The mount id from a `statx` answer (`Ok(None)`: the kernel left
+/// `STATX_MNT_ID` out of the mask), else from fdinfo: when the mask lacks
+/// it or `statx` is unavailable (`ENOSYS`, or `EPERM` from a sandbox
+/// filter). Any other `statx` error is the answer.
+#[cfg(target_os = "linux")]
+fn mount_id_from(
+    statx: Result<Option<u64>, Errno>,
+    fdinfo: impl FnOnce() -> Option<u64>,
+) -> io::Result<Option<u64>> {
+    match statx {
+        Ok(Some(id)) => Ok(Some(id)),
+        Ok(None) | Err(Errno::NOSYS | Errno::PERM) => Ok(fdinfo()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The mount id of `file` from `/proc/self/fdinfo/<fd>` (Linux 3.15; the
+/// same id as `STATX_MNT_ID`), `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+fn fdinfo_mount_id(file: &File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    fdinfo_mnt_id(&text)
+}
+
+/// The `mnt_id:` field of a `/proc/<pid>/fdinfo/<fd>` text.
+#[cfg(target_os = "linux")]
+fn fdinfo_mnt_id(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Flags for a directory handle used only for `fstat`, `fstatfs` and a
+/// further `..`: it needs search permission on the directory but not read
+/// permission (a project under a 0711 directory). Linux `O_PATH`, Darwin
+/// `O_SEARCH`.
+fn search_only() -> OFlags {
+    #[cfg(target_os = "linux")]
+    let extra = OFlags::PATH;
+    // `O_SEARCH` is `O_EXEC | O_DIRECTORY`; rustix does not name `O_EXEC` on
+    // Darwin, whose <sys/fcntl.h> defines it as 0x40000000.
+    #[cfg(target_os = "macos")]
+    let extra = OFlags::from_bits_retain(0x4000_0000);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let extra = OFlags::empty();
+    OFlags::DIRECTORY | extra
+}
+
 impl StdDir {
     fn new(file: File) -> Self {
         StdDir {
@@ -367,6 +416,52 @@ impl DirHandle for StdDir {
         Ok(StdDir::new(file))
     }
 
+    fn open_parent(&self) -> io::Result<Self> {
+        let file = self.open_child(OsStr::new(".."), search_only())?;
+        Ok(StdDir::new(file))
+    }
+
+    fn open_filesystem_root() -> io::Result<Self> {
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            "/",
+            OFlags::RDONLY | OFlags::CLOEXEC | search_only(),
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(StdDir::new(File::from(fd)))
+    }
+
+    /// The mount id: `statx` `STATX_MNT_ID` (Linux 5.8), else the `mnt_id:`
+    /// line of `/proc/self/fdinfo/<fd>` (Linux 3.15), which is the same id.
+    #[cfg(target_os = "linux")]
+    fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
+        let statx = if STATX_UNAVAILABLE.load(Ordering::Relaxed) {
+            Err(Errno::NOSYS)
+        } else {
+            rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map(|stx| {
+                (stx.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stx.stx_mnt_id)
+            })
+        };
+        if matches!(statx, Err(Errno::NOSYS | Errno::PERM)) {
+            STATX_UNAVAILABLE.store(true, Ordering::Relaxed);
+        }
+        let id = mount_id_from(statx, || fdinfo_mount_id(&self.file))?;
+        Ok(id.map(|id| id.to_le_bytes().to_vec()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
+        let stat = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;
+        let name: Vec<u8> = stat
+            .f_mntonname
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        Ok(Some(name))
+    }
+
     #[cfg(target_os = "linux")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
@@ -394,14 +489,24 @@ impl DirHandle for StdDir {
     }
 
     /// Darwin has no `openat2`: open the one component no-follow, then
-    /// compare the device of the descriptor just opened with this
-    /// directory's. Every mounted filesystem has its own device there, so
-    /// another device is a mount (`EXDEV`, as `RESOLVE_NO_XDEV` reports it).
-    /// The answer is about the descriptor returned, not about the name.
+    /// compare the descriptor just opened with this directory, by device and
+    /// by the mount it is on (`fstatfs`'s `f_mntonname`, the path the kernel
+    /// mounted that filesystem at). Either differing is a mount (`EXDEV`, as
+    /// `RESOLVE_NO_XDEV` reports it). The mount path catches a mount that
+    /// shares a device number with its parent (a nullfs or a FUSE volume
+    /// configured with one), and the other volume of an APFS volume group
+    /// behind a firmlink. The answer is about the descriptor returned, not
+    /// about the name. An automount (autofs) is triggered by the open itself,
+    /// before this check can refuse it.
     #[cfg(target_os = "macos")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         let child = self.open_subdir(name)?;
         if child.identity()?.device != self.identity()?.device {
+            return Err(io::Error::from(Errno::XDEV));
+        }
+        let here = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;
+        let there = rustix::fs::fstatfs(&child.file).map_err(io::Error::from)?;
+        if here.f_mntonname != there.f_mntonname {
             return Err(io::Error::from(Errno::XDEV));
         }
         Ok(child)
@@ -773,6 +878,46 @@ impl DirHandle for StdDir {
 #[cfg(all(test, target_os = "linux"))]
 mod case_probe_tests {
     use super::*;
+
+    #[test]
+    fn the_fdinfo_mount_id_is_read_and_agrees_with_statx() {
+        assert_eq!(
+            fdinfo_mnt_id("pos:\t0\nflags:\t02100000\nmnt_id:\t31\nino:\t2\n"),
+            Some(31)
+        );
+        assert_eq!(fdinfo_mnt_id("pos:\t0\nflags:\t0\n"), None);
+        // On a search-only (`O_PATH`) handle, as the ancestry walk holds
+        // them, fdinfo answers on its own and names the same id as statx.
+        let held = StdDir::open_root(&std::env::temp_dir()).unwrap();
+        let parent = held.open_parent().unwrap();
+        let from_fdinfo = fdinfo_mount_id(&parent.file).expect("fdinfo names a mount");
+        if let Ok(stx) =
+            rustix::fs::statx(&parent.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        {
+            if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 {
+                assert_eq!(stx.stx_mnt_id, from_fdinfo);
+            }
+        }
+        assert_eq!(
+            parent.mount_tag().unwrap(),
+            Some(from_fdinfo.to_le_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn the_mount_id_falls_back_to_fdinfo_only_when_statx_cannot_say() {
+        let fdinfo = || Some(7);
+        assert_eq!(mount_id_from(Ok(Some(3)), fdinfo).unwrap(), Some(3));
+        // The mask left STATX_MNT_ID out (a kernel before 5.8).
+        assert_eq!(mount_id_from(Ok(None), fdinfo).unwrap(), Some(7));
+        // statx missing, or refused by a sandbox filter.
+        assert_eq!(mount_id_from(Err(Errno::NOSYS), fdinfo).unwrap(), Some(7));
+        assert_eq!(mount_id_from(Err(Errno::PERM), fdinfo).unwrap(), Some(7));
+        // fdinfo unreadable too: no tag (the walk then refuses).
+        assert_eq!(mount_id_from(Ok(None), || None).unwrap(), None);
+        // Any other error is the answer, not a reason to guess.
+        assert!(mount_id_from(Err(Errno::BADF), fdinfo).is_err());
+    }
 
     fn dir(tag: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("ckpt-probe-{tag}-{}", std::process::id()));

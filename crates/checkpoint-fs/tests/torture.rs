@@ -446,6 +446,7 @@ fn enumeration_under_concurrent_mutation_is_safe() {
 
     let stop = AtomicBool::new(false);
     let iterations = AtomicU64::new(0);
+    let vanished = AtomicU64::new(0);
 
     std::thread::scope(|scope| {
         // Drop-guarded so a panicking reader cannot orphan the attacker.
@@ -453,7 +454,9 @@ fn enumeration_under_concurrent_mutation_is_safe() {
         scope.spawn(|| {
             let mut i = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                let p = busy.join(format!("f{}", i % 64));
+                // Each name is written, then removed on the next turn, so
+                // listed entries really do vanish under the reader.
+                let p = busy.join(format!("f{}", (i / 2) % 64));
                 if i.is_multiple_of(2) {
                     let _ = std::fs::write(&p, INSIDE);
                 } else {
@@ -463,9 +466,20 @@ fn enumeration_under_concurrent_mutation_is_safe() {
             }
         });
 
-        fn enum_loop<D: DirHandle>(root: &RootedDir<D>, iterations: &AtomicU64) {
-            let deadline = Instant::now() + Duration::from_millis(600);
-            while Instant::now() < deadline {
+        fn enum_loop<D: DirHandle>(
+            root: &RootedDir<D>,
+            iterations: &AtomicU64,
+            vanished: &AtomicU64,
+        ) {
+            // At least 600 ms and at least 11 rounds per backend: a slow
+            // runner (Intel macOS on a sparse disk image) takes longer for
+            // its rounds instead of failing thin; 30 s bounds a hang.
+            let start = Instant::now();
+            let mut rounds = 0u64;
+            while (start.elapsed() < Duration::from_millis(600) || rounds <= 10)
+                && start.elapsed() < Duration::from_secs(30)
+            {
+                rounds += 1;
                 let entries = root
                     .read_dir("busy")
                     .expect("enumeration itself must not fail")
@@ -473,23 +487,40 @@ fn enumeration_under_concurrent_mutation_is_safe() {
                 for entry in entries {
                     let name = entry.name.into_string().expect("test names are UTF-8");
                     // Vanished entries are absent, never damage (R3).
-                    let _ = root
+                    let seen = root
                         .metadata(&format!("busy/{name}"))
                         .expect("vanished entry must answer absent, not error");
+                    if seen.is_none() {
+                        vanished.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 iterations.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        enum_loop(&StdRootedDir::open(&root_path).unwrap(), &iterations);
+        enum_loop(
+            &StdRootedDir::open(&root_path).unwrap(),
+            &iterations,
+            &vanished,
+        );
         #[cfg(target_os = "linux")]
-        enum_loop(&CapRootedDir::open(&root_path).unwrap(), &iterations);
+        enum_loop(
+            &CapRootedDir::open(&root_path).unwrap(),
+            &iterations,
+            &vanished,
+        );
         stop.store(true, Ordering::Relaxed);
     });
 
     assert!(
         iterations.load(Ordering::Relaxed) > 10,
         "enum harness too thin"
+    );
+    // The race was really run: some listed entry was gone by the time it
+    // was looked at, and answered absent.
+    assert!(
+        vanished.load(Ordering::Relaxed) > 0,
+        "no entry vanished under the reader"
     );
     eprintln!(
         "enumeration_under_concurrent_mutation_is_safe: {} iterations",

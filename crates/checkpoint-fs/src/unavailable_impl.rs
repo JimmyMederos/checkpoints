@@ -2,14 +2,14 @@
 //! operation at runtime.
 //!
 //! Why this exists: the shipped containment backends are `std_impl`
-//! (Linux /proc/self/fd openat) and `windows_impl` (Win32 handles). There is
-//! no certified macOS backend yet — it needs macOS EVIDENCE before
+//! (descriptor `*at` calls, Linux and macOS) and `windows_impl` (Win32
+//! handles). A platform without a certified backend needs EVIDENCE before
 //! cutover, and a silently-weakened backend would be worse than none. This
-//! module gives macOS (and any future platform without a certified backend)
-//! a compile-complete type so the whole workspace builds for the platform
-//! compile subgates, while every runtime operation fails closed with an
+//! module gives such a platform a compile-complete type so the whole
+//! workspace builds, while every runtime operation fails closed with an
 //! error the rooted layer spells `fs/platform-unavailable` — loud, typed,
-//! and never pretending.
+//! and never pretending. It is still compiled on macOS (not selected there)
+//! so CI keeps building it.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -27,7 +27,7 @@ fn unavailable(operation: &'static str) -> io::Error {
 pub struct UnavailableDir;
 
 /// Where this backend is selected (documentation constant).
-pub const SELECTED_ON: &str = "non-linux non-windows unix (macOS) until a supported backend lands";
+pub const SELECTED_ON: &str = "unix other than Linux and macOS, until a supported backend lands";
 
 impl DirHandle for UnavailableDir {
     fn open_root(_path: &Path) -> io::Result<Self> {

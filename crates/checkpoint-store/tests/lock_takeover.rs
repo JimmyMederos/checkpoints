@@ -158,11 +158,19 @@ mod imp {
         pid
     }
 
+    /// The hostname the lock code stamps: the kernel's on Linux, `uname`'s
+    /// node name elsewhere.
+    #[cfg(target_os = "linux")]
     fn hostname() -> String {
         std::fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap()
             .trim()
             .to_string()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn hostname() -> String {
+        checkpoint_fs::process::host_node_name().expect("uname gives a node name")
     }
 
     fn takeover_never_makes_two_holders() -> Result<(), String> {
@@ -265,7 +273,7 @@ mod imp {
     }
 }
 
-/// The proof needs flock and /proc; on other platforms this binary is empty.
+/// The proof needs flock (Unix); on other platforms this binary is empty.
 fn main() {
     #[cfg(unix)]
     imp::main();

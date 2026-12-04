@@ -74,13 +74,17 @@ fn frozen_module_surface_still_compiles() {
         let _ = std::mem::size_of::<checkpoint_fs::backend::std_impl::StdDir>();
         let _ = std::mem::size_of::<checkpoint_fs::backend::cap_impl::CapDir>();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::mem::size_of::<checkpoint_fs::backend::std_impl::StdDir>();
+    }
     #[cfg(windows)]
     {
         let _ = std::mem::size_of::<checkpoint_fs::backend::windows_impl::WinDir>();
         let _ = checkpoint_fs::backend::windows_impl::ERROR_CANT_RESOLVE_FILENAME;
         let _ = checkpoint_fs::backend::windows_impl::ERROR_DIRECTORY;
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = checkpoint_fs::backend::unavailable_impl::UnavailableDir;
         let _ = checkpoint_fs::backend::unavailable_impl::SELECTED_ON;

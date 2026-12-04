@@ -1,7 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use checkpoint_format::CheckpointError;
-use checkpoint_fs::{EntryKind, PlatformRootedDir};
+use checkpoint_fs::{EntryKind, EntryMeta, HandleIdentity, PlatformRootedDir};
 
 #[cfg(unix)]
 use super::errors::parent_swapped;
@@ -125,9 +125,9 @@ pub(super) fn acquire_store_root(
 
     // Validate/resolve the final component WITHOUT following symlinks (C3):
     // lstat through the pinned handle answers what the NAME currently is.
-    match parent.metadata(name)? {
+    let seen = match parent.metadata(name)? {
         Some(meta) => match meta.kind {
-            EntryKind::Dir => {}
+            EntryKind::Dir => Some(meta),
             // Dangling or not — a symlinked store root is refused, never
             // followed: an attacker controlling the parent must not be able
             // to redirect the store onto a directory of their choosing.
@@ -140,14 +140,51 @@ pub(super) fn acquire_store_root(
                 ))
             }
         },
-        None => parent.ensure_dir_all(name)?,
-    }
+        None => {
+            parent.ensure_dir_all(name)?;
+            None
+        }
+    };
 
     // Open the created/existing store root as a rooted authority THROUGH the
     // parent handle: no-follow on the name (a symlink swapped into the race
     // window fails typed `fs/type-mismatch`, never followed), identity
-    // witnessed exactly like any authority acquisition (R2).
-    parent.open_child_root(name)
+    // witnessed exactly like any authority acquisition (R2). See `enter`
+    // for the mount rule.
+    enter(&parent, name, seen.as_ref())
+}
+
+/// Open `name` beneath `parent` as a child root. Where any user can mount
+/// over a directory (macOS), every authority refuses to cross a mount, but
+/// the path the caller named may run across one (the firmlink into /Users,
+/// a volume under /Volumes, a store on its own volume): a directory that
+/// already existed is entered whatever it is mounted on, provided it is
+/// still the directory `metadata` saw (a volume mounted there since refuses
+/// `fs/mount-boundary`). A directory this run created must not turn out to
+/// be a mount. Elsewhere this is a plain child-root open.
+fn enter(
+    parent: &PlatformRootedDir,
+    name: &str,
+    seen: Option<&EntryMeta>,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    if !checkpoint_fs::UNPRIVILEGED_MOUNTS {
+        return parent.open_child_root(name);
+    }
+    let Some(meta) = seen else {
+        return parent.open_child_root(name);
+    };
+    let identity = meta.facts.and_then(|facts| {
+        Some(HandleIdentity {
+            device: facts.device?,
+            inode: facts.inode?,
+        })
+    });
+    match identity {
+        Some(identity) => parent.open_child_root_across_mounts(name, identity),
+        // Without the inspected identity there is nothing to hold the open
+        // to: keep the mount refusal.
+        None => parent.open_child_root(name),
+    }
 }
 
 /// Acquire authority over the store-root PARENT without any AMBIENT MUTATION
@@ -207,9 +244,9 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
     };
     let mut authority = PlatformRootedDir::open(&anchor_path)?;
     for component in &components {
-        match authority.metadata(component)? {
+        let seen = match authority.metadata(component)? {
             Some(meta) => match meta.kind {
-                EntryKind::Dir => {}
+                EntryKind::Dir => Some(meta),
                 EntryKind::Symlink => return Err(store_parent_symlink(parent_path)),
                 other => {
                     return Err(checkpoint_fs::error::type_mismatch(
@@ -224,9 +261,10 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
                 // ambient recursive ensure. The reopen inside type-checks
                 // whatever won a creation race.
                 authority.ensure_dir_all(component)?;
+                None
             }
-        }
-        authority = authority.open_child_root(component)?;
+        };
+        authority = enter(&authority, component, seen.as_ref())?;
     }
     Ok(authority)
 }

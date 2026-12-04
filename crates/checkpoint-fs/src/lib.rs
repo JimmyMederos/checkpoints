@@ -65,6 +65,18 @@ pub use rooted::{
 /// Windows) and every directory it wrote into.
 pub const FILESYSTEM_SYNC_AVAILABLE: bool = cfg!(target_os = "linux");
 
+/// Whether an unprivileged process can mount a filesystem over a directory
+/// it owns (macOS: `hdiutil attach -mountpoint`, any disk image or FUSE
+/// volume). Where it can, a mount may appear inside a tree (or a store)
+/// between a walk's listing and its reads or writes, so EVERY rooted
+/// authority there refuses to cross a mount in every open
+/// ([`RootedDir::refuse_mount_crossing`] is on from [`RootedDir::open`], and
+/// child roots inherit it). On
+/// Linux minting a mount needs privilege the threat model does not grant
+/// (docs/FS-THREAT-MODEL.md), and Windows mount points are reparse points
+/// the backend never enters.
+pub const UNPRIVILEGED_MOUNTS: bool = cfg!(target_os = "macos");
+
 /// [`NameSemantics`] of the directory at `path`: this platform's, plus what
 /// the filesystem holding it says. A directory that cannot be opened is
 /// judged by the strictest rules (fail closed).
@@ -75,10 +87,9 @@ pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
     }
 }
 
-/// The descriptor backend (rustix `*at` syscalls, no unsafe): Linux's
-/// production backend. On macOS it is built and its `fs` suites run, but it
-/// is not [`PlatformRootedDir`] yet (the store, verbs and CLI there stay
-/// fail-closed until it is selected with an explicit verb allowlist).
+/// The descriptor backend (rustix `*at` syscalls, no unsafe): the
+/// production backend on Linux and macOS. On macOS the CLI runs only the
+/// verbs its safety case covers so far (`checkpoint-cli`'s `platform_scope`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 
@@ -99,25 +110,25 @@ pub type WinRootedDir = RootedDir<backend::windows_impl::WinDir>;
 /// compiles on all three OS targets while runtime authority stays platform-
 /// honest.
 ///
-/// - linux: the std `/proc/self/fd` openat backend ([`StdRootedDir`])
+/// - linux and macOS: the descriptor (`openat`) backend ([`StdRootedDir`])
 /// - windows: the Win32 no-reparse handle backend (`WinRootedDir`)
-/// - other unix (macOS): the fail-closed fallback — compiles everywhere,
+/// - any other unix: the fail-closed fallback — compiles everywhere,
 ///   refuses every operation at runtime with `fs/platform-unavailable`
 ///   until a certified backend lands (which needs evidence, never an assumption).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type PlatformRootedDir = StdRootedDir;
 #[cfg(windows)]
 pub type PlatformRootedDir = WinRootedDir;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub type PlatformRootedDir = RootedDir<backend::unavailable_impl::UnavailableDir>;
 
 /// The selected inner `DirHandle` backend type (for generic authorities
 /// parameterized on the backend itself rather than the rooted wrapper).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type PlatformDir = backend::std_impl::StdDir;
 #[cfg(windows)]
 pub type PlatformDir = backend::windows_impl::WinDir;
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub type PlatformDir = backend::unavailable_impl::UnavailableDir;
 
 /// Ask the kernel to start writing `file`'s dirty pages back now, without

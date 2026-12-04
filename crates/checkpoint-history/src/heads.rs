@@ -90,6 +90,41 @@ impl HeadStoreReader {
         Ok(member_rel(&self.prefix, &head_filename(name)?))
     }
 
+    /// A head is the file spelled EXACTLY by its name, as the writer has it
+    /// (`checkpoint-store`'s `HeadStore::refuse_alias`, docs/HAZARDS.md W8,
+    /// M3): where the heads directory may fold case, `heads/MAIN.json`
+    /// opens `heads/main.json`, and a reader would then report head `main`
+    /// as `MAIN`. A file found by its name counts only if that spelling is
+    /// among the directory's entries; otherwise `head/name-alias`.
+    fn refuse_alias(&self, name: &str, rel: &str) -> Result<(), Error> {
+        if !self.fs.dir_folds(&self.prefix) {
+            return Ok(());
+        }
+        let file = rel
+            .strip_prefix(&self.prefix)
+            .map(|rest| rest.trim_start_matches('/'))
+            .unwrap_or(rel);
+        let spelled_exactly = self
+            .fs
+            .read_dir(&self.prefix)?
+            .is_some_and(|entries| entries.iter().any(|entry| entry.name == file));
+        if spelled_exactly {
+            return Ok(());
+        }
+        Err(refusal(
+            "head/name-alias",
+            format!(
+                "head {name} would be the file of another head whose name differs only in \
+                 case: this filesystem treats the two names as one. Choose a name that \
+                 differs in more than case."
+            ),
+            JsonObject::from([
+                ("name", JsonValue::from(name)),
+                ("file", JsonValue::from(file)),
+            ]),
+        ))
+    }
+
     /// `exists`: ENOENT is the one recognized absence; the name-gate refusal
     /// and every other I/O error propagate (this answer is a write
     /// permission in the full engine — it must not guess). A read
@@ -100,7 +135,10 @@ impl HeadStoreReader {
         match self.fs.metadata(&rel)? {
             None => Ok(false),
             Some(meta) => match meta.kind {
-                EntryKind::File => Ok(true),
+                EntryKind::File => {
+                    self.refuse_alias(name, &rel)?;
+                    Ok(true)
+                }
                 EntryKind::Dir => Err(eisdir().into()),
                 other => {
                     Err(
@@ -118,7 +156,10 @@ impl HeadStoreReader {
     pub fn read(&self, name: &str) -> Result<JsonValue, Error> {
         let rel = self.rel_for(name)?;
         let bytes = match self.fs.read_file(&rel, ByteBudget::HEAD)? {
-            Some(bytes) => bytes,
+            Some(bytes) => {
+                self.refuse_alias(name, &rel)?;
+                bytes
+            }
             None => {
                 return Err(refusal(
                     "head/missing",

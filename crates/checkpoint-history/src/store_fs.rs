@@ -130,6 +130,17 @@ impl StoreFs {
         }
     }
 
+    /// May two names that differ only in case open one entry in the
+    /// directory `rel` (case-insensitive APFS, NTFS, ...)? A store that
+    /// could not be opened answers yes (fail closed; its reads fail anyway).
+    pub fn dir_folds(&self, rel: &str) -> bool {
+        match &self.rooted {
+            Some(rooted) if rel.is_empty() => rooted.name_semantics().folds_boundaries(),
+            Some(rooted) => rooted.dir_name_semantics(rel).folds_boundaries(),
+            None => true,
+        }
+    }
+
     /// `readdir(rel)`: `Ok(None)` = absent (C8).
     pub fn read_dir(&self, rel: &str) -> Result<Option<Vec<DirEntryInfo>>, CheckpointError> {
         match (&self.rooted, &self.open_error) {

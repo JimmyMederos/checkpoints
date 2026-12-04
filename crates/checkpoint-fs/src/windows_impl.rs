@@ -96,9 +96,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
-    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
@@ -540,32 +540,9 @@ fn nt_open_unchecked(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// The CURRENT absolute path of the pinned directory, derived from the
-/// handle at call time (never a cached string), for the two operations
-/// with no handle-relative public API (I1). Flags 0 =
-/// FILE_NAME_NORMALIZED | VOLUME_NAME_DOS → `\\?\C:\...`.
-fn handle_path(file: &File) -> io::Result<PathBuf> {
-    let mut buf = vec![0u16; 512];
-    loop {
-        // Safety: `buf` is a live, correctly sized wide buffer; the return
-        // is the written/required length per the API contract.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle() as HANDLE,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                0,
-            )
-        };
-        if n == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if (n as usize) < buf.len() {
-            return Ok(PathBuf::from(OsString::from_wide(&buf[..n as usize])));
-        }
-        buf.resize(n as usize + 1, 0);
-    }
-}
+#[path = "windows_impl/handle_path.rs"]
+mod handle_path;
+use handle_path::{handle_path, handle_path_as, VOLUME_NAME_GUID};
 
 /// One validated component appended to the handle-derived parent path (I1).
 fn child_path(dir: &WinDir, name: &OsStr) -> io::Result<OsString> {
@@ -1088,6 +1065,10 @@ impl DirHandle for WinDir {
         // no directory fsync exists; the file-level fsync + atomic rename
         // still hold and PublishOutcome.dir_synced reports false honestly.
         Ok(false)
+    }
+
+    fn held_path(&self) -> io::Result<Option<PathBuf>> {
+        handle_path_as(&self.file, VOLUME_NAME_GUID).map(Some)
     }
 
     fn identity(&self) -> io::Result<HandleIdentity> {
