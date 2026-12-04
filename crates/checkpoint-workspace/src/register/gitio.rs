@@ -351,8 +351,20 @@ pub(crate) fn write(
     index: Option<&Path>,
     args: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let out = run_raw(root, &["core.hooksPath=/dev/null"], env, index, None, args)
-        .map_err(|e| why(&e))?;
+    write_with(root, &[], env, index, args)
+}
+
+/// [`write`] with more `-c` settings (after `core.hooksPath=/dev/null`).
+pub(crate) fn write_with(
+    root: &Path,
+    config: &[&str],
+    env: &[(&str, &OsStr)],
+    index: Option<&Path>,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    let mut settings = vec!["core.hooksPath=/dev/null"];
+    settings.extend_from_slice(config);
+    let out = run_raw(root, &settings, env, index, None, args).map_err(|e| why(&e))?;
     if out.code == 0 {
         Ok(out.stdout)
     } else {
