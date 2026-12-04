@@ -120,13 +120,15 @@ pub struct Notice {
 fn refuse_root_in_store(
     root: &PlatformRootedDir,
     root_path: &std::path::Path,
-    store_identity: checkpoint_fs::HandleIdentity,
+    store: &PlatformRootedDir,
     store_path: &std::path::Path,
 ) -> Result<(), CheckpointError> {
+    let store_identity = store.identity();
     // Ancestry is read from the held root handle (`..` opened by the kernel
     // from the directory itself), so it describes the directory the capture
     // walks, not whatever a path names now. Where the backend cannot open a
-    // parent by handle (Windows), the canonical paths are compared. Either
+    // parent by handle (Windows), the paths the two held handles report are
+    // compared (by volume GUID, so a volume without a drive letter works). Either
     // answers for the topology as it stands; a program renaming directories
     // with deliberate timing during the save is outside the filesystem model
     // (FS-THREAT-MODEL §1, H169). Any failure to establish the relationship
@@ -134,14 +136,17 @@ fn refuse_root_in_store(
     let inside = root.identity() == store_identity
         || match root.has_ancestor(store_identity)? {
             Some(inside) => inside,
-            None => {
-                let canonical = |path: &std::path::Path| {
-                    std::fs::canonicalize(path).map_err(|e| {
-                        checkpoint_fs::error::io(e, "resolve", &path.display().to_string())
-                    })
-                };
-                canonical(root_path)?.starts_with(canonical(store_path)?)
-            }
+            None => match (root.held_path()?, store.held_path()?) {
+                (Some(root), Some(store)) => root.starts_with(store),
+                _ => {
+                    let canonical = |path: &std::path::Path| {
+                        std::fs::canonicalize(path).map_err(|e| {
+                            checkpoint_fs::error::io(e, "resolve", &path.display().to_string())
+                        })
+                    };
+                    canonical(root_path)?.starts_with(canonical(store_path)?)
+                }
+            },
         };
     if !inside {
         return Ok(());
@@ -189,7 +194,12 @@ fn capture_files_into_publisher(
     // the root, the store's identity is forbidden to every open (the walk
     // skips it as the store; a content read through it refuses).
     let store_identity = publisher.rooted().identity();
-    refuse_root_in_store(&root, root_path, store_identity, &publisher.paths().root)?;
+    refuse_root_in_store(
+        &root,
+        root_path,
+        publisher.rooted(),
+        &publisher.paths().root,
+    )?;
     root.forbid_identity(store_identity);
     // The stat cache lives inside the store, keyed by the capture root, and
     // is read and written through the store handle the publisher holds.

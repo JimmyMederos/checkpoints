@@ -57,9 +57,8 @@ fn the_ancestry_follows_the_held_directory_not_its_old_path() {
     assert_eq!(ancestors[0], store_identity);
 }
 
-/// An ancestor the user may enter but not list (mode 0711): its identity is
-/// still read, on Linux without read permission at all.
-#[cfg(target_os = "linux")]
+/// An ancestor the user may enter but not list (mode 0111): its identity is
+/// still read, through a search-only open (Linux `O_PATH`, Darwin `O_SEARCH`).
 #[test]
 fn an_ancestor_that_cannot_be_listed_is_still_named() {
     use std::os::unix::fs::PermissionsExt;

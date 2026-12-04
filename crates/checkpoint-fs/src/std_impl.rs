@@ -208,6 +208,22 @@ pub struct StdDir {
     listed: AtomicBool,
 }
 
+/// Flags for a directory handle used only for `fstat`, `fstatfs` and a
+/// further `..`: it needs search permission on the directory but not read
+/// permission (a project under a 0711 directory). Linux `O_PATH`, Darwin
+/// `O_SEARCH`.
+fn search_only() -> OFlags {
+    #[cfg(target_os = "linux")]
+    let extra = OFlags::PATH;
+    // `O_SEARCH` is `O_EXEC | O_DIRECTORY`; rustix does not name `O_EXEC` on
+    // Darwin, whose <sys/fcntl.h> defines it as 0x40000000.
+    #[cfg(target_os = "macos")]
+    let extra = OFlags::from_bits_retain(0x4000_0000);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let extra = OFlags::empty();
+    OFlags::DIRECTORY | extra
+}
+
 impl StdDir {
     fn new(file: File) -> Self {
         StdDir {
@@ -368,19 +384,39 @@ impl DirHandle for StdDir {
     }
 
     fn open_parent(&self) -> io::Result<Self> {
-        // A handle for `fstat` and a further `..` only, which needs search
-        // permission on the ancestor but not read permission (a project under
-        // a 0711 directory): Linux `O_PATH`, Darwin `O_SEARCH`.
-        #[cfg(target_os = "linux")]
-        let extra = OFlags::DIRECTORY | OFlags::PATH;
-        // `O_SEARCH` is `O_EXEC | O_DIRECTORY`; rustix does not name `O_EXEC`
-        // on Darwin, whose <sys/fcntl.h> defines it as 0x40000000.
-        #[cfg(target_os = "macos")]
-        let extra = OFlags::DIRECTORY | OFlags::from_bits_retain(0x4000_0000);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let extra = OFlags::DIRECTORY;
-        let file = self.open_child(OsStr::new(".."), extra)?;
+        let file = self.open_child(OsStr::new(".."), search_only())?;
         Ok(StdDir::new(file))
+    }
+
+    fn open_filesystem_root() -> io::Result<Self> {
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            "/",
+            OFlags::RDONLY | OFlags::CLOEXEC | search_only(),
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(StdDir::new(File::from(fd)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
+        let stx = rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .map_err(io::Error::from)?;
+        Ok((stx.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+            .then(|| stx.stx_mnt_id.to_le_bytes().to_vec()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
+        let stat = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;
+        let name: Vec<u8> = stat
+            .f_mntonname
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        Ok(Some(name))
     }
 
     #[cfg(target_os = "linux")]

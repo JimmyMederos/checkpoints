@@ -533,6 +533,33 @@ pub trait DirHandle: Sized {
         ))
     }
 
+    /// The directory `/` names for this process (the filesystem root, or a
+    /// chroot's), opened like [`Self::open_parent`]: for its identity and
+    /// [`Self::mount_tag`] only, so it needs no read permission where the
+    /// platform has a search-only open.
+    fn open_filesystem_root() -> io::Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::open_root(Path::new("/"))
+    }
+
+    /// Which mount this handle's directory is reached through, as the kernel
+    /// tells it apart (Linux `statx` mount id, Darwin `fstatfs`
+    /// `f_mntonname`): two bind mounts of one directory have one identity
+    /// and different tags. `None` where the platform does not say (a Linux
+    /// kernel before 5.8, Windows); then identity alone has to serve.
+    fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// The directory's current absolute path, read from the handle itself
+    /// (Windows `GetFinalPathNameByHandleW`), for platforms with no
+    /// [`Self::open_parent`]. `None` where the backend does not provide it.
+    fn held_path(&self) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
     /// Whether the direct child `name` (not followed) is the root of a mount,
     /// as the kernel reports it (`statx` `STATX_ATTR_MOUNT_ROOT`). `None`
     /// where the platform or the running kernel does not say (the attribute

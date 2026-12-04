@@ -60,10 +60,13 @@ impl<D: DirHandle> RootedDir<D> {
     /// true (`Some(true)`) or the filesystem root is passed (`Some(false)`).
     ///
     /// The walk ends only at the directory `/` names for this process (the
-    /// filesystem root, or a chroot's): `..` of a directory that is the root
-    /// of a bind mount of its own parent answers that same directory, and
-    /// such a fixed point is stepped over, not taken for the end. An ancestry
-    /// that does not reach the root within a generous bound refuses.
+    /// filesystem root, or a chroot's), recognised by its identity AND the
+    /// mount it is reached through ([`DirHandle::mount_tag`]): a bind mount
+    /// of `/`, or of any directory onto its own child, repeats an identity
+    /// in another mount, and `..` of its root answers a directory with the
+    /// same identity. Such a point is stepped over, not taken for the end.
+    /// An ancestry that does not reach the root within a generous bound
+    /// refuses.
     fn walk_ancestors(
         &self,
         mut stop: impl FnMut(HandleIdentity) -> bool,
@@ -73,22 +76,29 @@ impl<D: DirHandle> RootedDir<D> {
             Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(None),
             Err(e) => return Err(io_err(e, "open the root's parent", "..")),
         };
-        let top = D::open_root(Path::new("/"))
-            .and_then(|root| root.identity())
-            .map_err(|e| io_err(e, "witness the filesystem root", "/"))?;
+        let witness = |dir: &D| -> Result<(HandleIdentity, Option<Vec<u8>>), CheckpointError> {
+            let identity = dir
+                .identity()
+                .map_err(|e| io_err(e, "witness an ancestor's identity", ".."))?;
+            let tag = dir
+                .mount_tag()
+                .map_err(|e| io_err(e, "witness an ancestor's mount", ".."))?;
+            Ok((identity, tag))
+        };
+        let top = D::open_filesystem_root()
+            .map_err(|e| io_err(e, "open the filesystem root", "/"))
+            .and_then(|root| witness(&root))?;
         let mut below = self.identity;
         // Far past any real depth; a loop guard, not a limit anyone meets.
         for _ in 0..4096 {
-            let identity = current
-                .identity()
-                .map_err(|e| io_err(e, "witness an ancestor's identity", ".."))?;
-            if identity != below {
-                if stop(identity) {
+            let here = witness(&current)?;
+            if here.0 != below {
+                if stop(here.0) {
                     return Ok(Some(true));
                 }
-                below = identity;
-            } else if identity == top {
-                // `..` of the root is the root itself.
+                below = here.0;
+            }
+            if here == top {
                 return Ok(Some(false));
             }
             current = current
@@ -100,6 +110,14 @@ impl<D: DirHandle> RootedDir<D> {
             "walk the root's ancestry",
             "..",
         ))
+    }
+
+    /// The root's current absolute path as its handle reports it, where the
+    /// backend has no parent-by-handle open (Windows). `Ok(None)` elsewhere.
+    pub fn held_path(&self) -> Result<Option<std::path::PathBuf>, CheckpointError> {
+        self.root
+            .held_path()
+            .map_err(|e| io_err(e, "read the root's path from its handle", "<root>"))
     }
 
     /// The identity witnessed at open time (R2).

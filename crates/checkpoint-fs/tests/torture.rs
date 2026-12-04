@@ -453,7 +453,9 @@ fn enumeration_under_concurrent_mutation_is_safe() {
         scope.spawn(|| {
             let mut i = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                let p = busy.join(format!("f{}", i % 64));
+                // Each name is written, then removed on the next turn, so
+                // listed entries really do vanish under the reader.
+                let p = busy.join(format!("f{}", (i / 2) % 64));
                 if i.is_multiple_of(2) {
                     let _ = std::fs::write(&p, INSIDE);
                 } else {

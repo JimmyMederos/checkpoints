@@ -485,6 +485,16 @@ fn inner_bind_mount_is_refused_by_the_kernel() {
         Some(&StdRootedDir::open(Path::new("/")).unwrap().identity())
     );
     assert_eq!(alias.has_ancestor(above).unwrap(), Some(true));
+    // `/` itself is bound at `rootalias` and again at `rootalias/tmp`: from
+    // the inner one, `/`'s identity comes up twice before the real root, in
+    // other mounts. The walk tells them apart by mount and goes on.
+    let twice = StdRootedDir::open(&Path::new(&out).join("rootalias/tmp")).unwrap();
+    assert_eq!(
+        twice.identity(),
+        StdRootedDir::open(Path::new("/")).unwrap().identity(),
+        "the double root alias is there"
+    );
+    assert_eq!(twice.has_ancestor(outside.identity()).unwrap(), Some(true));
 }
 
 #[test]
@@ -503,16 +513,20 @@ fn a_real_same_device_bind_mount_is_found_by_every_layer_but_the_device() {
     let out = base.path().join("outside");
     let at = base.path().join("tree/mnt");
     std::fs::create_dir_all(out.join("alias")).unwrap();
+    std::fs::create_dir_all(out.join("rootalias")).unwrap();
     std::fs::create_dir_all(&at).unwrap();
     std::fs::write(out.join("precious"), b"not ours").unwrap();
     let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
     let exe = std::env::current_exe().unwrap();
     let script = format!(
-        "mount --bind '{}' '{}' && mount --bind '{}' '{}/alias' && exec sudo -n -u '{}' \
-         env CKPT_FS_MNT_AT='{}' CKPT_FS_MNT_OUT='{}' '{}' --exact \
+        "mount --bind '{}' '{}' && mount --bind '{}' '{}/alias' && \
+         mount --bind / '{}/rootalias' && mount --bind / '{}/rootalias/tmp' && \
+         exec sudo -n -u '{}' env CKPT_FS_MNT_AT='{}' CKPT_FS_MNT_OUT='{}' '{}' --exact \
          rooted::tests::inner_bind_mount_is_refused_by_the_kernel --nocapture",
         out.display(),
         at.display(),
+        out.display(),
+        out.display(),
         out.display(),
         out.display(),
         user.trim(),
