@@ -139,3 +139,33 @@ fn an_ordinary_linux_directory_has_posix_names() {
         std::env::temp_dir().display()
     );
 }
+
+/// macOS, the descriptor backend: an APFS directory reports the volume's
+/// case rule, found by asking the directory. CI runs this on a
+/// case-insensitive and a case-sensitive APFS volume and says which through
+/// `CKPT_TEST_APFS_CASE`; without it, either rule is accepted, never the
+/// strictest fallback (which would mean the volume was not recognized).
+#[cfg(target_os = "macos")]
+#[test]
+fn an_apfs_directory_reports_its_case_rule() {
+    use checkpoint_fs::StdRootedDir;
+    let dir = std::env::temp_dir().join(format!("ckpt-apfs-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Readme.txt"), b"x").unwrap();
+    let semantics = StdRootedDir::open(&dir).unwrap().name_semantics();
+    let _ = std::fs::remove_dir_all(&dir);
+    let insensitive = NameSemantics {
+        case_insensitive: true,
+        ..NameSemantics::default()
+    };
+    match std::env::var("CKPT_TEST_APFS_CASE").as_deref() {
+        Ok("sensitive") => assert_eq!(semantics, NameSemantics::default()),
+        Ok("insensitive") => assert_eq!(semantics, insensitive),
+        Ok(other) => panic!("CKPT_TEST_APFS_CASE={other:?}: expected sensitive or insensitive"),
+        Err(_) => assert!(
+            semantics == NameSemantics::default() || semantics == insensitive,
+            "{semantics:?}"
+        ),
+    }
+}

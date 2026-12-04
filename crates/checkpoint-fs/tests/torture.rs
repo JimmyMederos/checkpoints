@@ -9,7 +9,7 @@
 //! trees, A3/A10 races, A5 link escapes, A6 case/Unicode, A7 names/lengths,
 //! A9 resource exhaustion; C1–C8 containment law; R1–R5 handle semantics.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use checkpoint_fs::backend::DirHandle;
-use checkpoint_fs::{ByteBudget, CapRootedDir, EntryKind, PublishOptions, RootedDir, StdRootedDir};
+#[cfg(target_os = "linux")]
+use checkpoint_fs::CapRootedDir;
+use checkpoint_fs::{ByteBudget, EntryKind, PublishOptions, RootedDir, StdRootedDir};
 use support::TempDir;
 
 const SENTINEL: &[u8] = b"OUTSIDE-ROOT-SENTINEL-BYTES";
@@ -45,8 +47,12 @@ macro_rules! for_both_backends {
         let $rooted = StdRootedDir::open(&root_path).expect("std backend opens root");
         $body
         drop($rooted);
-        let $rooted = CapRootedDir::open(&root_path).expect("cap backend opens root");
-        $body
+        // cap-std is the Linux comparison backend.
+        #[cfg(target_os = "linux")]
+        {
+            let $rooted = CapRootedDir::open(&root_path).expect("cap backend opens root");
+            $body
+        }
     }};
 }
 
@@ -254,6 +260,7 @@ fn toctou_intermediate_swap_never_escapes() {
             &reads,
             &inside_hits,
         );
+        #[cfg(target_os = "linux")]
         race_reads(
             &CapRootedDir::open(&root_path).unwrap(),
             &reads,
@@ -316,6 +323,7 @@ fn toctou_final_component_swap_never_escapes() {
         }
 
         race_reads(&StdRootedDir::open(&root_path).unwrap(), &reads);
+        #[cfg(target_os = "linux")]
         race_reads(&CapRootedDir::open(&root_path).unwrap(), &reads);
         stop.store(true, Ordering::Relaxed);
     });
@@ -395,6 +403,7 @@ fn publication_race_never_writes_through_link_or_tears() {
             &publishes,
             &publish_errors,
         );
+        #[cfg(target_os = "linux")]
         publish_loop(
             &CapRootedDir::open(&root_path).unwrap(),
             &stop,
@@ -472,6 +481,7 @@ fn enumeration_under_concurrent_mutation_is_safe() {
         }
 
         enum_loop(&StdRootedDir::open(&root_path).unwrap(), &iterations);
+        #[cfg(target_os = "linux")]
         enum_loop(&CapRootedDir::open(&root_path).unwrap(), &iterations);
         stop.store(true, Ordering::Relaxed);
     });

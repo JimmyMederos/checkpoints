@@ -1,0 +1,15 @@
+# Native macOS suites for the descriptor backend (scripts/macos-staged-tests.sh).
+# One line per test binary: <package> <test target> <minimum test count>.
+# Every test a binary lists must run and pass on every APFS volume, and it
+# must list at least the minimum: a suite that silently shrinks (a new
+# cfg gate, a renamed file) fails here instead of passing with less.
+checkpoint-fs torture 1
+checkpoint-fs no_replace_races 1
+checkpoint-fs promote_hardening 1
+checkpoint-fs promote_sync_failure 1
+checkpoint-fs promote_verification 1
+checkpoint-fs staging_exclusivity 1
+checkpoint-fs capture_meta 1
+checkpoint-fs fast_walk 1
+checkpoint-fs link_mode 1
+checkpoint-fs name_semantics 1

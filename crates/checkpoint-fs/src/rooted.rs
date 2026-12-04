@@ -128,10 +128,6 @@ impl RemovalWitness {
 /// makes regardless of file size or budget (R4/B5).
 const STREAM_CHUNK: usize = 64 * 1024;
 
-/// Linux `ELOOP`: a terminal symlink met under `O_NOFOLLOW`.
-#[cfg(target_os = "linux")]
-const ELOOP: i32 = 40;
-
 /// The mode mask applied to every chmod through this crate: `0o7777`.
 /// Masking happens HERE,
 /// inside the fs layer, so no caller can set bits outside the checkpoint
@@ -589,20 +585,22 @@ fn posix_slashed(p: &Path) -> String {
 
 /// A no-follow refusal from the platform: the terminal component turned out
 /// to be a symlink/reparse point under a no-follow open (C3). ELOOP on
-/// Linux; on Windows the backend maps the reparse-point NTSTATUS codes to a
-/// single DOS code (`windows_impl::ERROR_CANT_RESOLVE_FILENAME`).
-#[cfg(target_os = "linux")]
+/// Linux and macOS (each with its own number); on Windows the backend maps
+/// the reparse-point NTSTATUS codes to a single DOS code
+/// (`windows_impl::ERROR_CANT_RESOLVE_FILENAME`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn nofollow_refused(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(ELOOP)
+    e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
 }
 
-/// `EXDEV` from `openat2(RESOLVE_NO_XDEV)`: the name is a mount point.
+/// `EXDEV` from a no-cross-mount open (`openat2(RESOLVE_NO_XDEV)` on Linux,
+/// the held child's device on macOS): the name is a mount point.
 fn crossed_mount(e: &io::Error) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        e.raw_os_error() == Some(18)
+        e.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = e;
         false
@@ -630,7 +628,7 @@ fn nofollow_refused(e: &io::Error) -> bool {
 
 /// The fail-closed fallback shape of [`nofollow_refused`]: no certified
 /// backend exists on this platform, so no refusal code can ever arise.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn nofollow_refused(_e: &io::Error) -> bool {
     false
 }
@@ -640,13 +638,13 @@ fn nofollow_refused(_e: &io::Error) -> bool {
 /// are typed, never raw errnos to the caller (P4, C3). The Windows backend
 /// maps its wrong-container-type statuses to `ERROR_DIRECTORY` (267).
 fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
-    #[cfg(target_os = "linux")]
-    const WRONG_CONTAINER: i32 = 20; // ENOTDIR
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const WRONG_CONTAINER: i32 = rustix::io::Errno::NOTDIR.raw_os_error();
     #[cfg(windows)]
     const WRONG_CONTAINER: i32 = crate::backend::windows_impl::ERROR_DIRECTORY;
     // Fail-closed fallback platform: no backend, so this code can never be
     // produced; a sentinel that no raw OS error carries.
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     const WRONG_CONTAINER: i32 = i32::MIN;
     if nofollow_refused(&e) {
         return type_mismatch(rel, "directory", "symlink component");

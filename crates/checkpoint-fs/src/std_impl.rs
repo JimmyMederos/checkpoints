@@ -1,5 +1,5 @@
-//! std-flavored containment backend for Linux: every operation is a
-//! descriptor-relative `*at` syscall (via `rustix`, no libc, no unsafe).
+//! std-flavored containment backend for Linux and macOS: every operation is
+//! a descriptor-relative `*at` syscall (via `rustix`, no unsafe).
 //!
 //! Why this works and where it is honest:
 //!
@@ -26,6 +26,24 @@
 //! values come from rustix's own audited tables. Directory enumeration is
 //! `getdents` on a fresh `openat(dirfd, ".")` of the held handle (rustix's
 //! `Dir`), never a path string.
+//!
+//! macOS (Darwin) differs where Linux has a syscall Darwin lacks:
+//!
+//! - no `openat2`: [`DirHandle::open_path`] is always the component loop,
+//!   and [`DirHandle::open_subdir_no_xdev`] opens the one component
+//!   no-follow and then compares the device of the HELD child descriptor
+//!   with this directory's: another device is a mount (`EXDEV`). The
+//!   comparison is about the descriptor that is kept, so a mount placed
+//!   over the name afterwards cannot redirect what the caller holds.
+//! - no `statx`: metadata is `fstatat(AT_SYMLINK_NOFOLLOW)`, whose Darwin
+//!   `stat` carries the birth time.
+//! - no `syncfs` (the trait default, `Ok(false)`: writers sync per file) and
+//!   no whole-listing `getdents` buffers (`entries_whole` is the default
+//!   `None`).
+//! - name semantics: APFS and HFS+ exist case-sensitive and case-insensitive;
+//!   the directory is asked (`case_probe`), and an inconclusive answer
+//!   folds the boundaries. Any other filesystem type is judged by the
+//!   strictest rules.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -35,7 +53,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+#[cfg(target_os = "linux")]
+use rustix::fs::{ResolveFlags, StatxAttributes, StatxFlags};
 use rustix::io::Errno;
 
 use super::{
@@ -44,6 +64,7 @@ use super::{
 
 /// Latched once `statx` is refused (ENOSYS, or EPERM from an old seccomp
 /// filter): every later metadata read uses `fstatat`.
+#[cfg(target_os = "linux")]
 static STATX_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 fn kind_and_special(mode: u32) -> (EntryKind, Option<SpecialKind>) {
@@ -66,6 +87,7 @@ fn ns(sec: i64, nsec: u32) -> i128 {
 // Mode bits are masked with MODE_MASK here in the fs layer (`mode & 0o7777`); a write strips
 // setuid/setgid but lstat of an untouched tree can still observe them, so
 // the mask is applied at observation.
+#[cfg(target_os = "linux")]
 fn meta_of_statx(stx: &rustix::fs::Statx) -> EntryMeta {
     let st_mode = u32::from(stx.stx_mode);
     let (kind, special) = kind_and_special(st_mode);
@@ -86,6 +108,7 @@ fn meta_of_statx(stx: &rustix::fs::Statx) -> EntryMeta {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
     #[allow(clippy::unnecessary_cast)] // st_mode is u16 on some Linux targets
     let st_mode = st.st_mode as u32;
@@ -100,6 +123,32 @@ fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
     }
 }
 
+/// Darwin's `stat` carries the birth time, so one `fstatat` gives the whole
+/// stamp the stat cache compares.
+#[cfg(target_os = "macos")]
+fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
+    let st_mode = u32::from(st.st_mode);
+    let (kind, special) = kind_and_special(st_mode);
+    // A time that does not fit is left out rather than wrapped.
+    let time = |sec: i64, nsec: i64| u32::try_from(nsec).ok().map(|nsec| ns(sec, nsec));
+    EntryMeta {
+        kind,
+        len: st.st_size as u64,
+        mode: Some(st_mode & crate::rooted::MODE_MASK),
+        special,
+        facts: time(st.st_mtime, st.st_mtime_nsec).map(|mtime_ns| StatFacts {
+            mtime_ns,
+            ctime_ns: time(st.st_ctime, st.st_ctime_nsec),
+            birth_ns: time(st.st_birthtime, st.st_birthtime_nsec),
+            inode: Some(st.st_ino),
+            // `as`: the same conversion std's `MetadataExt::dev` makes, so
+            // the two compare.
+            device: Some(st.st_dev as u64),
+            st_mode: Some(st_mode),
+        }),
+    }
+}
+
 /// Test-only witness for the incrementality claim of
 /// [`StdDir::entries_limited`]: counts dirents actually consumed from the
 /// `read_dir` iterator, so a unit test can prove the walk STOPPED at the
@@ -110,8 +159,10 @@ pub static ENTRIES_LIMITED_READ: std::sync::atomic::AtomicU64 =
 
 /// Latched once the kernel (or a seccomp filter) refuses `openat2`: every
 /// later multi-component open takes the component loop directly.
+#[cfg(target_os = "linux")]
 static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "linux")]
 fn openat2_unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -129,6 +180,7 @@ pub static FORCE_COMPONENT_WALK: AtomicBool = AtomicBool::new(false);
 /// Each size twice: a call also ends early, with room left, when a signal
 /// is pending (`filldir64` stops after the first entry; a `git` child's
 /// SIGCHLD, a tracer's stop), and the next attempt is then usually whole.
+#[cfg(target_os = "linux")]
 const WHOLE_LISTING_BUFFERS: [usize; 6] =
     [32 << 10, 32 << 10, 256 << 10, 256 << 10, 1 << 20, 1 << 20];
 
@@ -201,6 +253,7 @@ impl StdDir {
     /// One attempt at [`DirHandle::entries_whole`] with a `size`-byte
     /// buffer, reading `fd` from its start: `Ok(None)` when the listing took
     /// more than one `getdents`.
+    #[cfg(target_os = "linux")]
     fn entries_in_one_call(
         fd: &impl std::os::fd::AsFd,
         size: usize,
@@ -314,6 +367,7 @@ impl DirHandle for StdDir {
         Ok(StdDir::new(file))
     }
 
+    #[cfg(target_os = "linux")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
             return Err(openat2_unsupported());
@@ -339,6 +393,21 @@ impl DirHandle for StdDir {
         }
     }
 
+    /// Darwin has no `openat2`: open the one component no-follow, then
+    /// compare the device of the descriptor just opened with this
+    /// directory's. Every mounted filesystem has its own device there, so
+    /// another device is a mount (`EXDEV`, as `RESOLVE_NO_XDEV` reports it).
+    /// The answer is about the descriptor returned, not about the name.
+    #[cfg(target_os = "macos")]
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        let child = self.open_subdir(name)?;
+        if child.identity()?.device != self.identity()?.device {
+            return Err(io::Error::from(Errno::XDEV));
+        }
+        Ok(child)
+    }
+
+    #[cfg(target_os = "linux")]
     fn child_is_mount_root(&self, name: &OsStr) -> io::Result<Option<bool>> {
         // `statx` on the name itself: for a mount point it describes the
         // ROOT of the mounted filesystem, which is the one carrying the
@@ -366,11 +435,22 @@ impl DirHandle for StdDir {
         }
     }
 
+    /// Darwin: the device of the entry itself against this directory's.
+    /// Another device: a mount root. The same: not known (`None`), never
+    /// "no".
+    #[cfg(target_os = "macos")]
+    fn child_is_mount_root(&self, name: &OsStr) -> io::Result<Option<bool>> {
+        let st = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)?;
+        Ok((st.st_dev as u64 != self.identity()?.device).then_some(true))
+    }
+
     fn open_path(&self, components: &[&str]) -> io::Result<Self> {
         // One component is already one syscall: no clone-then-descend.
         if let [only] = components {
             return self.open_subdir(OsStr::new(only));
         }
+        #[cfg(target_os = "linux")]
         if components.len() > 1
             && !OPENAT2_UNAVAILABLE.load(Ordering::Relaxed)
             && !FORCE_COMPONENT_WALK.load(Ordering::Relaxed)
@@ -426,7 +506,9 @@ impl DirHandle for StdDir {
         // ONE syscall relative to this directory's descriptor, terminal
         // symlink not followed. `statx` carries the birth time the stat
         // cache compares as well as type, size and mode, so a caller that
-        // wants a stamp never stats a second time.
+        // wants a stamp never stats a second time (Darwin's `fstatat` does
+        // too).
+        #[cfg(target_os = "linux")]
         if !STATX_UNAVAILABLE.load(Ordering::Relaxed) {
             match rustix::fs::statx(
                 &self.file,
@@ -468,6 +550,7 @@ impl DirHandle for StdDir {
     /// rewound to the start (the same descriptors, opens and seeks
     /// whichever attempt succeeds). Any error gives `None` ([`Self::entries`]
     /// reports it).
+    #[cfg(target_os = "linux")]
     fn entries_whole(&self) -> Option<Vec<DirEntryInfo>> {
         // The `listed` rule of `for_each_entry`: the first listing of a
         // handle reads through a `dup` of its own description; a later one
@@ -517,8 +600,12 @@ impl DirHandle for StdDir {
     }
 
     fn create_dir_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<()> {
-        rustix::fs::mkdirat(&self.file, name, Mode::from_raw_mode(mode & 0o7777))
-            .map_err(io::Error::from)
+        rustix::fs::mkdirat(
+            &self.file,
+            name,
+            Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode),
+        )
+        .map_err(io::Error::from)
     }
 
     fn create_staging(&self, name: &OsStr) -> io::Result<File> {
@@ -538,7 +625,7 @@ impl DirHandle for StdDir {
             &self.file,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(mode & 0o7777),
+            Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode),
         )
         .map_err(io::Error::from)?;
         Ok(File::from(fd))
@@ -590,6 +677,7 @@ impl DirHandle for StdDir {
         Ok(true)
     }
 
+    #[cfg(target_os = "linux")]
     fn sync_filesystem(&self) -> io::Result<bool> {
         // syncfs(2) on the held descriptor: the filesystem this handle is on,
         // never one named by a path. Since Linux 5.8 it also reports a
@@ -598,6 +686,37 @@ impl DirHandle for StdDir {
         Ok(true)
     }
 
+    #[cfg(target_os = "macos")]
+    fn name_semantics(&self) -> crate::backend::NameSemantics {
+        use crate::backend::NameSemantics;
+        let Ok(stat) = rustix::fs::fstatfs(&self.file) else {
+            return NameSemantics::STRICTEST;
+        };
+        let type_name: Vec<u8> = stat
+            .f_fstypename
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        // APFS and HFS+ come case-sensitive and case-insensitive, both
+        // compare names Unicode-normalized; anything else is not judged.
+        if !matches!(type_name.as_slice(), b"apfs" | b"hfs") {
+            return NameSemantics::STRICTEST;
+        }
+        match self.case_probe() {
+            Some(false) => NameSemantics::default(),
+            Some(true) => NameSemantics {
+                case_insensitive: true,
+                ..NameSemantics::default()
+            },
+            None => NameSemantics {
+                may_fold_case: true,
+                ..NameSemantics::default()
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn name_semantics(&self) -> crate::backend::NameSemantics {
         use crate::backend::NameSemantics;
         // A filesystem that cannot be asked is not assumed to be POSIX.
@@ -651,7 +770,7 @@ impl DirHandle for StdDir {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod case_probe_tests {
     use super::*;
 

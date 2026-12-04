@@ -18,7 +18,7 @@
 //! observers (`on_boundary` / none needed here beyond boundaries); there
 //! are no sleeps anywhere.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 

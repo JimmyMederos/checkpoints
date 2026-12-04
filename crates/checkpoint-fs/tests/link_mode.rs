@@ -18,7 +18,7 @@
 //! Fixtures are tempdirs; the "outside" tree lives beside the root inside
 //! the same tempdir and carries sentinel modes/bytes.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
@@ -27,7 +27,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use checkpoint_fs::{CapRootedDir, EntryKind, StdRootedDir, SymlinkOutcome, MODE_MASK};
+#[cfg(target_os = "linux")]
+use checkpoint_fs::CapRootedDir;
+use checkpoint_fs::{EntryKind, StdRootedDir, SymlinkOutcome, MODE_MASK};
+
+/// The backends a race runs against: cap-std is the Linux comparison
+/// backend, so macOS runs the descriptor backend alone.
+#[cfg(target_os = "linux")]
+const CAP_TOO: &[bool] = &[false, true];
+#[cfg(not(target_os = "linux"))]
+const CAP_TOO: &[bool] = &[false];
 use support::TempDir;
 
 /// Run `$body` twice, once per backend, with `$rooted` over a FRESH root
@@ -42,6 +51,7 @@ macro_rules! for_both_backends {
             let $rooted = StdRootedDir::open(&$root).expect("std backend opens root");
             $body
         }
+        #[cfg(target_os = "linux")]
         {
             let $root = $tmp.path().join("root-cap");
             std::fs::create_dir_all(&$root).unwrap();
@@ -184,7 +194,7 @@ fn symlink_replacement_race_never_follows_and_never_panics() {
     let outside = tmp.path().join("outside");
     std::fs::write(&outside, b"sentinel").unwrap();
 
-    for cap in [false, true] {
+    for &cap in CAP_TOO {
         let root_path = tmp.path().join(if cap { "root-cap" } else { "root-std" });
         std::fs::create_dir_all(&root_path).unwrap();
         let stop = AtomicBool::new(false);
@@ -232,7 +242,10 @@ fn symlink_replacement_race_never_follows_and_never_panics() {
             while Instant::now() < deadline || (creates + replaces == 0 && Instant::now() < give_up)
             {
                 if cap {
+                    #[cfg(target_os = "linux")]
                     let rooted = CapRootedDir::open(&root_path).unwrap();
+                    #[cfg(not(target_os = "linux"))]
+                    let rooted = StdRootedDir::open(&root_path).unwrap();
                     judge(
                         rooted.create_symlink("victim", "planned-target"),
                         &mut creates,
@@ -330,7 +343,7 @@ fn chmod_swap_race_never_chmods_the_outside_target() {
     std::fs::write(&outside, b"sentinel").unwrap();
     std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    for cap in [false, true] {
+    for &cap in CAP_TOO {
         let root_path = tmp.path().join(if cap { "root-cap" } else { "root-std" });
         std::fs::create_dir_all(&root_path).unwrap();
         let victim = root_path.join("victim");
@@ -355,7 +368,10 @@ fn chmod_swap_race_never_chmods_the_outside_target() {
             let mut applied = 0u64;
             while Instant::now() < deadline || (applied == 0 && Instant::now() < give_up) {
                 if cap {
+                    #[cfg(target_os = "linux")]
                     let rooted = CapRootedDir::open(&root_path).unwrap();
+                    #[cfg(not(target_os = "linux"))]
+                    let rooted = StdRootedDir::open(&root_path).unwrap();
                     match rooted.chmod("victim", 0o777) {
                         Ok(Some(())) => applied += 1,
                         Ok(None) => {} // vanished mid-race: absent is an answer

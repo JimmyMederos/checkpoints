@@ -18,7 +18,7 @@
 //! case (a) silently truncates and case (b) writes through the link; both
 //! tests turn RED.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
