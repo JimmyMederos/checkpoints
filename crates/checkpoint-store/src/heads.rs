@@ -156,6 +156,41 @@ impl<'a> HeadStore<'a> {
         Ok(format!("heads/{}", head_filename(name)?))
     }
 
+    /// A head is the file spelled EXACTLY by its name. Where `heads/` may
+    /// fold case (case-insensitive APFS, NTFS), opening `heads/MAIN.json`
+    /// finds `heads/main.json`: a read would hand head `main` to a caller
+    /// that asked for `MAIN`, and a write would replace it. So when the
+    /// directory may fold, a file found by its name counts only if that
+    /// exact spelling is among the directory's entries; otherwise this
+    /// refuses `head/name-alias`. The head's contents are not compared with
+    /// its filename (STORE-FORMAT V10: that mismatch is never refused), and a
+    /// directory that cannot fold is not listed at all.
+    fn refuse_alias(&self, name: &str, rel: &str) -> Result<(), CheckpointError> {
+        let rooted = self.publisher.rooted();
+        if !rooted.dir_name_semantics("heads").folds_boundaries() {
+            return Ok(());
+        }
+        let file = rel.strip_prefix("heads/").unwrap_or(rel);
+        let spelled_exactly = rooted
+            .read_dir("heads")?
+            .is_some_and(|entries| entries.iter().any(|entry| entry.name == file));
+        if spelled_exactly {
+            return Ok(());
+        }
+        Err(refusal(
+            "head/name-alias",
+            format!(
+                "head {name} would be the file of another head whose name differs only in \
+                 case: this filesystem treats the two names as one. Choose a name that \
+                 differs in more than case."
+            ),
+            JsonObject::from([
+                ("name", JsonValue::from(name)),
+                ("file", JsonValue::from(file)),
+            ]),
+        ))
+    }
+
     /// Probe a head by READ (never lstat — see the module doc): ENOENT is
     /// the ONE recognized absence, every other error propagates untouched
     pub fn exists(&self, name: &str) -> Result<bool, CheckpointError> {
@@ -166,7 +201,10 @@ impl<'a> HeadStore<'a> {
             .read_file_bounded(&rel, HEAD_BUDGET)?
         {
             None => Ok(false),
-            Some(_) => Ok(true),
+            Some(_) => {
+                self.refuse_alias(name, &rel)?;
+                Ok(true)
+            }
         }
     }
 
@@ -180,7 +218,10 @@ impl<'a> HeadStore<'a> {
             .rooted()
             .read_file_bounded(&rel, HEAD_BUDGET)?
         {
-            Some(bytes) => bytes,
+            Some(bytes) => {
+                self.refuse_alias(name, &rel)?;
+                bytes
+            }
             None => {
                 return Err(refusal(
                     "head/missing",

@@ -139,6 +139,49 @@ fn double_create_refuses_head_exists_without_touching_bytes() {
         .contains(ID_A));
 }
 
+/// A head is the file spelled exactly by its name. Where `heads/` folds
+/// case (case-insensitive APFS, NTFS), `MAIN` would open `main`'s file: every
+/// read and write of `MAIN` refuses `head/name-alias` and `main` is left as
+/// it was. Where names are exact (Linux ext4/tmpfs), `MAIN` is its own head.
+#[test]
+fn a_head_name_differing_only_in_case_never_reaches_another_head() {
+    let store = Store::new("case-alias");
+    let folds = checkpoint_fs::name_semantics_at(&store.root.join("heads")).folds_boundaries();
+    store.with_heads(|heads| {
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        if folds {
+            for result in [
+                heads.exists("MAIN").map(|_| ()),
+                heads
+                    .create("MAIN", ID_B, &CreateOptions::default())
+                    .map(|_| ()),
+                heads
+                    .move_head("MAIN", ID_B, &MoveOptions::default())
+                    .map(|_| ()),
+                heads.set_current("MAIN").map(|_| ()),
+                heads.delete("MAIN").map(|_| ()),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, "head/name-alias", "{err}");
+                assert_eq!(err.detail.get("name"), Some(&JsonValue::from("MAIN")));
+            }
+            // The exact spelling still works.
+            assert!(heads.exists("main").unwrap());
+        } else {
+            assert!(!heads.exists("MAIN").unwrap());
+            heads
+                .create("MAIN", ID_B, &CreateOptions::default())
+                .unwrap();
+            assert!(heads.exists("MAIN").unwrap());
+        }
+    });
+    assert!(String::from_utf8(store.heads_bytes("main"))
+        .unwrap()
+        .contains(ID_A));
+}
+
 #[test]
 fn create_carries_promoted_and_forked_from() {
     let store = Store::new("forked-roundtrip");

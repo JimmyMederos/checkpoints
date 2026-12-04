@@ -175,6 +175,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "head/delete-promoted",
         "head/exists",
         "head/missing",
+        "head/name-alias",
         "head/name-exhausted",
         "head/rewound-save-overwrites",
         "head/workspace-mismatch",

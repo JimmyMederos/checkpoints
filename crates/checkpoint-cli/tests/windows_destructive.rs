@@ -498,7 +498,8 @@ fn gc_unlinks_an_object_that_a_reader_has_open() {
 
 /// Hazard W8. `heads/feature.json` and `heads/Feature.json` are one file on
 /// NTFS, so a second head that differs only in case must be refused at
-/// creation, not silently overwrite the first.
+/// creation, not silently overwrite the first. A head is the file spelled
+/// exactly by its name, so `Feature` is refused as an alias of `feature`.
 #[test]
 fn a_head_whose_name_differs_only_in_case_is_refused_not_overwritten() {
     let scratch = Scratch::new("head-case");
@@ -506,7 +507,19 @@ fn a_head_whose_name_differs_only_in_case_is_refused_not_overwritten() {
     must_succeed(ckpt(&project, &["fork", "main", "feature", "--yes"]));
     let outcome = ckpt(&project, &["fork", "main", "Feature", "--yes"]);
     assert_eq!(outcome.code, 1, "{}", outcome.text());
-    assert!(outcome.stderr.contains("head/exists"), "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("head/name-alias"),
+        "{}",
+        outcome.text()
+    );
+    // Nor does any other verb reach `feature` through the other spelling.
+    let outcome = ckpt(&project, &["delete", "Feature"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("head/name-alias"),
+        "{}",
+        outcome.text()
+    );
     let heads = must_succeed(ckpt(&project, &["heads"]));
     assert_eq!(
         heads.stdout.matches("eature").count(),
