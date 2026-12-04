@@ -1104,7 +1104,8 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   another; no `filter`, `ident` or `working-tree-encoding` attribute; no CR
   for a line-ending rule to remove, or git's resolved action is binary,
   `auto` or none, under which its own staging keeps the CRs a blob already
-  holds; where `check-attr` prints `text` or `crlf` as `set` or `unset`,
+  holds (with a `filter` set as well, such a file goes to `hash-object`,
+  which normalizes it and reports a false difference); where `check-attr` prints `text` or `crlf` as `set` or `unset`,
   which a value spelled so also prints, the action is asked of
   `git ls-files --eol`); otherwise the same bytes go through
   `git hash-object --stdin --path`, so the repository's current filters and
