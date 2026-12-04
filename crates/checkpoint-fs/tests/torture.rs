@@ -464,8 +464,15 @@ fn enumeration_under_concurrent_mutation_is_safe() {
         });
 
         fn enum_loop<D: DirHandle>(root: &RootedDir<D>, iterations: &AtomicU64) {
-            let deadline = Instant::now() + Duration::from_millis(600);
-            while Instant::now() < deadline {
+            // At least 600 ms and at least 11 rounds per backend: a slow
+            // runner (Intel macOS on a sparse disk image) takes longer for
+            // its rounds instead of failing thin; 30 s bounds a hang.
+            let start = Instant::now();
+            let mut rounds = 0u64;
+            while (start.elapsed() < Duration::from_millis(600) || rounds <= 10)
+                && start.elapsed() < Duration::from_secs(30)
+            {
+                rounds += 1;
                 let entries = root
                     .read_dir("busy")
                     .expect("enumeration itself must not fail")
