@@ -258,6 +258,11 @@ impl StatCache {
                 .map_err(|e| std::io::Error::other(e.to_string()));
         }
         let (base, rel) = rooted_location(&options.path)?;
+        // As before the held-store form existed: a path-named cache creates
+        // the directories above its own (a fresh `new/store/cache/stat.bin`).
+        if std::fs::symlink_metadata(base).is_err() {
+            std::fs::create_dir_all(base)?;
+        }
         let root = checkpoint_fs::PlatformRootedDir::open(base)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         root.durable_write(&rel, &bytes, checkpoint_fs::PublishOptions::ATOMIC_ONLY)

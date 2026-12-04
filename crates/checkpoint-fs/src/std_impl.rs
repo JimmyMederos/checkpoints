@@ -208,6 +208,31 @@ pub struct StdDir {
     listed: AtomicBool,
 }
 
+/// The mount id from a `statx` answer (`Ok(None)`: the kernel left
+/// `STATX_MNT_ID` out of the mask), else from fdinfo: when the mask lacks
+/// it or `statx` is unavailable (`ENOSYS`, or `EPERM` from a sandbox
+/// filter). Any other `statx` error is the answer.
+#[cfg(target_os = "linux")]
+fn mount_id_from(
+    statx: Result<Option<u64>, Errno>,
+    fdinfo: impl FnOnce() -> Option<u64>,
+) -> io::Result<Option<u64>> {
+    match statx {
+        Ok(Some(id)) => Ok(Some(id)),
+        Ok(None) | Err(Errno::NOSYS | Errno::PERM) => Ok(fdinfo()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The mount id of `file` from `/proc/self/fdinfo/<fd>` (Linux 3.15; the
+/// same id as `STATX_MNT_ID`), `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+fn fdinfo_mount_id(file: &File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    fdinfo_mnt_id(&text)
+}
+
 /// The `mnt_id:` field of a `/proc/<pid>/fdinfo/<fd>` text.
 #[cfg(target_os = "linux")]
 fn fdinfo_mnt_id(text: &str) -> Option<u64> {
@@ -411,22 +436,18 @@ impl DirHandle for StdDir {
     /// line of `/proc/self/fdinfo/<fd>` (Linux 3.15), which is the same id.
     #[cfg(target_os = "linux")]
     fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
-        if !STATX_UNAVAILABLE.load(Ordering::Relaxed) {
-            match rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
-                Ok(stx) if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 => {
-                    return Ok(Some(stx.stx_mnt_id.to_le_bytes().to_vec()));
-                }
-                Ok(_) => {}
-                Err(Errno::NOSYS | Errno::PERM) => STATX_UNAVAILABLE.store(true, Ordering::Relaxed),
-                Err(e) => return Err(e.into()),
-            }
+        let statx = if STATX_UNAVAILABLE.load(Ordering::Relaxed) {
+            Err(Errno::NOSYS)
+        } else {
+            rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map(|stx| {
+                (stx.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stx.stx_mnt_id)
+            })
+        };
+        if matches!(statx, Err(Errno::NOSYS | Errno::PERM)) {
+            STATX_UNAVAILABLE.store(true, Ordering::Relaxed);
         }
-        use std::os::fd::AsRawFd;
-        let fdinfo = format!("/proc/self/fdinfo/{}", self.file.as_raw_fd());
-        Ok(std::fs::read_to_string(fdinfo)
-            .ok()
-            .and_then(|text| fdinfo_mnt_id(&text))
-            .map(|id| id.to_le_bytes().to_vec()))
+        let id = mount_id_from(statx, || fdinfo_mount_id(&self.file))?;
+        Ok(id.map(|id| id.to_le_bytes().to_vec()))
     }
 
     #[cfg(target_os = "macos")]
@@ -865,22 +886,37 @@ mod case_probe_tests {
             Some(31)
         );
         assert_eq!(fdinfo_mnt_id("pos:\t0\nflags:\t0\n"), None);
-        // The two sources name the same id, so tags from either compare.
+        // On a search-only (`O_PATH`) handle, as the ancestry walk holds
+        // them, fdinfo answers on its own and names the same id as statx.
         let held = StdDir::open_root(&std::env::temp_dir()).unwrap();
-        use std::os::fd::AsRawFd;
-        let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.file.as_raw_fd()))
-            .unwrap();
-        let from_fdinfo = fdinfo_mnt_id(&text).unwrap();
-        if let Ok(stx) = rustix::fs::statx(&held.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        let parent = held.open_parent().unwrap();
+        let from_fdinfo = fdinfo_mount_id(&parent.file).expect("fdinfo names a mount");
+        if let Ok(stx) =
+            rustix::fs::statx(&parent.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
         {
             if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 {
                 assert_eq!(stx.stx_mnt_id, from_fdinfo);
             }
         }
         assert_eq!(
-            held.mount_tag().unwrap(),
+            parent.mount_tag().unwrap(),
             Some(from_fdinfo.to_le_bytes().to_vec())
         );
+    }
+
+    #[test]
+    fn the_mount_id_falls_back_to_fdinfo_only_when_statx_cannot_say() {
+        let fdinfo = || Some(7);
+        assert_eq!(mount_id_from(Ok(Some(3)), fdinfo).unwrap(), Some(3));
+        // The mask left STATX_MNT_ID out (a kernel before 5.8).
+        assert_eq!(mount_id_from(Ok(None), fdinfo).unwrap(), Some(7));
+        // statx missing, or refused by a sandbox filter.
+        assert_eq!(mount_id_from(Err(Errno::NOSYS), fdinfo).unwrap(), Some(7));
+        assert_eq!(mount_id_from(Err(Errno::PERM), fdinfo).unwrap(), Some(7));
+        // fdinfo unreadable too: no tag (the walk then refuses).
+        assert_eq!(mount_id_from(Ok(None), || None).unwrap(), None);
+        // Any other error is the answer, not a reason to guess.
+        assert!(mount_id_from(Err(Errno::BADF), fdinfo).is_err());
     }
 
     fn dir(tag: &str) -> std::path::PathBuf {

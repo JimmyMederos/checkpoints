@@ -521,8 +521,8 @@ pub trait DirHandle: Sized {
     /// held handle, never from a name), for walking a held directory's
     /// ancestry. The handle may be path-only (Linux `O_PATH`): use it for
     /// [`DirHandle::identity`] and a further `open_parent`, nothing else.
-    /// `Unsupported` where the platform has no such open (Windows, where a
-    /// held directory's path cannot be renamed anyway).
+    /// `Unsupported` where the platform has no such open (Windows, whose
+    /// callers compare [`Self::held_path`] instead).
     fn open_parent(&self) -> io::Result<Self>
     where
         Self: Sized,
@@ -547,8 +547,9 @@ pub trait DirHandle: Sized {
     /// Which mount this handle's directory is reached through, as the kernel
     /// tells it apart (Linux `statx` mount id, Darwin `fstatfs`
     /// `f_mntonname`): two bind mounts of one directory have one identity
-    /// and different tags. `None` where the platform does not say (a Linux
-    /// kernel before 5.8, Windows); then identity alone has to serve.
+    /// and different tags. `None` where the platform does not say (Linux
+    /// with neither `STATX_MNT_ID` nor `/proc/self/fdinfo`, Windows); the
+    /// ancestry walk then refuses rather than rely on identity alone.
     fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
