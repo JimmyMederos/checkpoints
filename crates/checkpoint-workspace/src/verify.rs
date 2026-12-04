@@ -21,12 +21,14 @@
 //!    `core.trustctime` off) or a changed conversion rule, so nothing is
 //!    changed and the advice keeps the current bytes.
 //! 3. Otherwise each checked file's bytes are made durable (`fdatasync`;
-//!    `FlushFileBuffers` on Windows) and, where the platform can, each
-//!    directory holding one. Then every checked file's identity (inode,
-//!    size, times) and the index's blob for it are compared with what was
-//!    hashed: anything that moved means the bytes made durable may not be
-//!    the ones checked, and nothing is recorded. Only then does the record
-//!    keep `create.tree_verified_at`, which clears the flag
+//!    `FlushFileBuffers` on Windows) and, on Unix, each directory holding
+//!    one, each through a handle that must be the file or directory hashed
+//!    (a path that leads elsewhere now, a directory swapped for a link, is a
+//!    change). Then every checked file's and directory's identity and the
+//!    whole `git ls-files -s -v` listing are compared with what was hashed:
+//!    anything that moved means the bytes made durable may not be the ones
+//!    checked, and nothing is recorded. Only then does the record keep
+//!    `create.tree_verified_at`, which clears the flag
 //!    ([`crate::registry::Record::torn_risk`]).
 //!
 //! Before a restart the bytes read come from the page cache and are the
@@ -34,7 +36,8 @@
 //! restart they come from the disk, and step 2 is what finds a tear.
 //!
 //! Any tracked name that is not UTF-8, and any file that cannot be looked
-//! at, refuses: no file is ever skipped while the tree is called verified.
+//! at, refuses: no eligible file is ever skipped while the tree is called
+//! verified.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -134,11 +137,54 @@ struct Checked {
     identity: Identity,
 }
 
-/// What a write to a file always changes: on Unix its ctime (which no
-/// user-space call can set back), with inode, size and mtime; on Windows
-/// its size and last-write time.
+/// What a write to a file changes: on Unix its ctime (which no user-space
+/// call sets back; two same-size writes inside one timestamp tick of a
+/// filesystem with coarse times are the gap), with inode, size and mtime;
+/// on Windows only its size and last-write time, which a program can set
+/// back. A directory's is its device and inode (Unix).
 #[derive(Debug, PartialEq, Eq)]
 struct Identity(Vec<i128>);
+
+fn dir_identity(meta: &std::fs::Metadata) -> Option<Identity> {
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(Identity(vec![
+            i128::from(meta.dev()),
+            i128::from(meta.ino()),
+        ]))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(Identity(Vec::new()))
+    }
+}
+
+/// Every directory holding one of `paths` (`""` is the root), with its
+/// identity now; `None` when one is not a directory (a link put in its
+/// place, say): the tree changed.
+fn directories(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Identity>> {
+    let mut dirs: BTreeSet<&str> = BTreeSet::new();
+    dirs.insert("");
+    for path in paths {
+        let mut rest = *path;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            if !dirs.insert(parent) {
+                break;
+            }
+            rest = parent;
+        }
+    }
+    dirs.into_iter()
+        .map(|dir| {
+            let meta = std::fs::symlink_metadata(root.join(dir)).ok()?;
+            Some((dir.to_string(), dir_identity(&meta)?))
+        })
+        .collect()
+}
 
 fn identity(meta: &std::fs::Metadata) -> Identity {
     #[cfg(unix)]
@@ -203,7 +249,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     }
     let root = Path::new(&record.path);
 
-    let entries = list_entries(root, record)?;
+    let (entries, listing) = list_entries(root, record)?;
     let changed = changed_paths(root, record)?;
     let mut candidates: Vec<Checked> = Vec::new();
     for entry in &entries {
@@ -272,14 +318,32 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         return Ok(outcome);
     }
 
-    checkpoint_format::seam::pause_point("ws-verify:hashed-before-sync");
+    // The directories the checked files were in, as they were when hashed:
+    // the sync and the last look must reach the same ones.
     let paths: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
-    outcome.synced = sync_files(root, record, &paths)?;
-    sync_directories(root, record, &paths)?;
+    let Some(dirs) = directories(root, &paths) else {
+        return Ok(changed_outcome(outcome));
+    };
+
+    checkpoint_format::seam::pause_point("ws-verify:hashed-before-sync");
+    // Each handle synced must be the file (and directory) checked: a path
+    // that leads elsewhere now (a directory swapped for a link) is a change.
+    let Some(synced) = sync_files(root, record, &candidates)? else {
+        return Ok(changed_outcome(outcome));
+    };
+    outcome.synced = synced;
+    if !sync_directories(root, record, &dirs)? {
+        return Ok(changed_outcome(outcome));
+    }
+    checkpoint_format::seam::pause_point("ws-verify:synced-before-recheck");
 
     // What was made durable must be what was hashed, against the index that
-    // was read: a file written or replaced since, or a blob staged since,
-    // and nothing is recorded.
+    // was read: a file written or replaced since, a directory swapped, an
+    // index entry staged, added or made watched or unwatched since, and
+    // nothing is recorded.
+    if directories(root, &paths).as_ref() != Some(&dirs) {
+        return Ok(changed_outcome(outcome));
+    }
     for checked in &candidates {
         let now = std::fs::symlink_metadata(root.join(&checked.path))
             .ok()
@@ -289,16 +353,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             return Ok(changed_outcome(outcome));
         }
     }
-    let index_now: BTreeMap<String, (String, String)> = list_entries(root, record)?
-        .into_iter()
-        .filter(|e| e.stage == "0")
-        .map(|e| (e.path, (e.mode, e.blob)))
-        .collect();
-    if candidates.iter().any(|checked| {
-        index_now
-            .get(&checked.path)
-            .is_none_or(|(_, blob)| *blob != checked.blob)
-    }) {
+    if list_entries(root, record)?.1 != listing {
         return Ok(changed_outcome(outcome));
     }
 
@@ -330,9 +385,10 @@ fn changed_outcome(mut outcome: VerifyOutcome) -> VerifyOutcome {
     outcome
 }
 
-/// Every entry of `git ls-files -z -s -v`: `<tag> <mode> <blob> <stage>\t<path>`.
-/// A name that is not UTF-8 refuses: it is never skipped.
-fn list_entries(root: &Path, record: &Record) -> Result<Vec<Entry>, CheckpointError> {
+/// Every entry of `git ls-files -z -s -v`: `<tag> <mode> <blob> <stage>\t<path>`,
+/// and the listing as git printed it (compared whole at the end). A name
+/// that is not UTF-8 refuses: it is never skipped.
+fn list_entries(root: &Path, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), CheckpointError> {
     let listed = git::run(root, &["ls-files", "-z", "-s", "-v"])
         .map_err(|e| git_failed(record, "`git ls-files`", &e))?;
     let mut entries = Vec::new();
@@ -362,7 +418,7 @@ fn list_entries(root: &Path, record: &Record) -> Result<Vec<Entry>, CheckpointEr
         };
         entries.push(entry);
     }
-    Ok(entries)
+    Ok((entries, listed))
 }
 
 /// The tracked paths whose stat git sees as changed from the index.
@@ -452,39 +508,60 @@ fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
     )
 }
 
-/// Make the bytes of every file at `paths` durable, a few at a time, with
+/// Make the bytes of every checked file durable, a few at a time, with
 /// writeback started for all of them first. Never a filesystem-wide sync.
-/// Plain opens, not the rooted no-follow walk: this only flushes, and the
-/// walk refuses names git tracks fine on Linux (a `:` in a component). What
-/// was flushed is bound to what was checked afterwards, by identity.
-fn sync_files(root: &Path, record: &Record, paths: &[&str]) -> Result<u64, CheckpointError> {
+/// Plain opens, not the rooted no-follow walk (which refuses names git
+/// tracks fine on Linux, a `:` in a component), each bound to what was
+/// checked: the handle's own identity must be the checked file's, or the
+/// path leads elsewhere now and `None` says the tree changed.
+fn sync_files(
+    root: &Path,
+    record: &Record,
+    files: &[Checked],
+) -> Result<Option<u64>, CheckpointError> {
     const THREADS: usize = 8;
-    let open = |rel: &str| -> Result<std::fs::File, CheckpointError> {
+    let open = |checked: &Checked| -> Result<Option<std::fs::File>, CheckpointError> {
+        let rel = checked.path.as_str();
         // Windows flushes a file only through a handle that may write.
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .write(cfg!(windows))
             .open(root.join(rel))
-            .map_err(|e| not_durable(record, rel, e.to_string()))
+            .map_err(|e| not_durable(record, rel, e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| not_durable(record, rel, e.to_string()))?;
+        Ok((identity(&meta) == checked.identity).then_some(file))
     };
-    for rel in paths {
-        checkpoint_fs::start_writeback(&open(rel)?);
+    for checked in files {
+        match open(checked)? {
+            Some(file) => checkpoint_fs::start_writeback(&file),
+            None => return Ok(None),
+        }
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed: std::sync::Mutex<Option<CheckpointError>> = std::sync::Mutex::new(None);
+    let moved = std::sync::atomic::AtomicBool::new(false);
     let synced = std::sync::atomic::AtomicU64::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..THREADS.min(paths.len()) {
+        for _ in 0..THREADS.min(files.len()) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let Some(rel) = paths.get(i) else { break };
-                let done = open(rel).and_then(|file| {
-                    file.sync_data()
-                        .map_err(|e| not_durable(record, rel, e.to_string()))
+                let Some(checked) = files.get(i) else { break };
+                let done = open(checked).and_then(|file| match file {
+                    Some(file) => file
+                        .sync_data()
+                        .map(|()| true)
+                        .map_err(|e| not_durable(record, &checked.path, e.to_string())),
+                    None => Ok(false),
                 });
                 match done {
-                    Ok(()) => {
+                    Ok(true) => {
                         synced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(false) => {
+                        moved.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
                     }
                     Err(err) => {
                         let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
@@ -498,31 +575,36 @@ fn sync_files(root: &Path, record: &Record, paths: &[&str]) -> Result<u64, Check
     if let Some(err) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(err);
     }
-    Ok(synced.into_inner())
+    if moved.into_inner() {
+        return Ok(None);
+    }
+    Ok(Some(synced.into_inner()))
 }
 
-/// fsync every directory holding one of `paths`, and the root. Unix only:
+/// fsync every directory in `dirs` through a handle that must be the
+/// directory recorded (`false`: one is not, the tree changed). Unix only:
 /// Windows has no directory fsync.
-fn sync_directories(root: &Path, record: &Record, paths: &[&str]) -> Result<(), CheckpointError> {
+fn sync_directories(
+    root: &Path,
+    record: &Record,
+    dirs: &BTreeMap<String, Identity>,
+) -> Result<bool, CheckpointError> {
     if !cfg!(unix) {
-        return Ok(());
+        return Ok(true);
     }
-    let mut dirs: BTreeSet<&str> = BTreeSet::new();
-    dirs.insert("");
-    for path in paths {
-        let mut rest = *path;
-        while let Some((parent, _)) = rest.rsplit_once('/') {
-            if !dirs.insert(parent) {
-                break;
-            }
-            rest = parent;
+    for (dir, expected) in dirs {
+        let shown = if dir.is_empty() { "." } else { dir.as_str() };
+        let handle = std::fs::File::open(root.join(dir))
+            .map_err(|e| not_durable(record, shown, e.to_string()))?;
+        let meta = handle
+            .metadata()
+            .map_err(|e| not_durable(record, shown, e.to_string()))?;
+        if dir_identity(&meta).as_ref() != Some(expected) {
+            return Ok(false);
         }
-    }
-    for dir in dirs {
-        let shown = if dir.is_empty() { "." } else { dir };
-        std::fs::File::open(root.join(dir))
-            .and_then(|handle| handle.sync_all())
+        handle
+            .sync_all()
             .map_err(|e| not_durable(record, shown, e.to_string()))?;
     }
-    Ok(())
+    Ok(true)
 }

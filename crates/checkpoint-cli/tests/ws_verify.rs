@@ -49,22 +49,90 @@ fn differs(doc: &checkpoint_format::JsonValue) -> Vec<String> {
         .collect()
 }
 
-/// Run every advice line (`mv -- ... && git ... checkout -- ...`) the text
-/// view printed.
-fn run_advice(stdout: &str) {
-    let lines: Vec<&str> = stdout
+/// The advice lines (`ln -- ... && rm -- ... && git ... checkout -- ...`)
+/// the text view printed.
+fn advice(stdout: &str) -> Vec<String> {
+    let lines: Vec<String> = stdout
         .lines()
-        .filter(|l| l.trim_start().starts_with("mv -- "))
+        .map(str::trim)
+        .filter(|l| l.starts_with("ln -- "))
+        .map(str::to_string)
         .collect();
     assert!(!lines.is_empty(), "no restore command in: {stdout}");
-    for line in lines {
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(line.trim())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{line}");
+    lines
+}
+
+fn sh(line: &str) -> bool {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(line)
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Run every advice line the text view printed; each must succeed.
+fn run_advice(stdout: &str) {
+    for line in advice(stdout) {
+        assert!(sh(&line), "{line}");
     }
+}
+
+/// `ws verify --json` in boot-B with the given pause points armed (list
+/// mode when more than one); `at(point)` runs while it waits at each.
+fn verify_paused(
+    w: &World,
+    points: &[&str],
+    mut at: impl FnMut(&str),
+) -> (Option<i32>, checkpoint_format::JsonValue) {
+    let signal = w.base.join("pause.signal");
+    let release = w.base.join("pause.release");
+    let mut command = w.ckpt_command(&["ws", "verify", "agent", "--json"]);
+    for (k, v) in boot("boot-B") {
+        command.env(k, v);
+    }
+    command
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", points.join(","))
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let suffix = |point: &str| {
+        if points.len() > 1 {
+            format!(".{point}")
+        } else {
+            String::new()
+        }
+    };
+    // A run may end before a later point (it saw the change already): the
+    // remaining points are not waited for.
+    'points: for point in points {
+        let engaged = std::path::PathBuf::from(format!("{}{}", signal.display(), suffix(point)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !engaged.exists() {
+            if child.try_wait().unwrap().is_some() {
+                break 'points;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pause at {point} was never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        at(point);
+        std::fs::write(format!("{}{}", release.display(), suffix(point)), "").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let doc = checkpoint_format::parse_json_bytes(stdout.as_bytes()).unwrap_or_else(|_| {
+        panic!(
+            "not a document: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code(), doc)
 }
 
 fn new_in_boot_a(w: &World) {
@@ -188,11 +256,6 @@ fn a_file_that_differs_unseen_is_named_and_its_bytes_are_kept() {
 
     let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent"]);
     assert_eq!(out.code, 1);
-    assert!(
-        !out.stdout.contains("rm "),
-        "never advises deleting: {}",
-        out.stdout
-    );
     run_advice(&out.stdout);
     assert_eq!(
         std::fs::read_to_string(ws.join("README.md")).unwrap(),
@@ -285,44 +348,132 @@ fn a_file_rewritten_between_the_check_and_the_sync_records_nothing() {
     let w = World::new("verify-swap");
     new_in_boot_a(&w);
     settle(&w);
-    let signal = w.base.join("pause.signal");
-    let release = w.base.join("pause.release");
-    let mut command = w.ckpt_command(&["ws", "verify", "agent", "--json"]);
-    for (k, v) in boot("boot-B") {
-        command.env(k, v);
-    }
-    command
-        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", "ws-verify:hashed-before-sync")
-        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
-        .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = command.spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !signal.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the pause was never reached"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
     // Same size, mtime put back: git still calls it unmodified, but its
     // ctime moved, so the bytes made durable are not the ones checked.
-    settle(&w);
-    tear(&w, "README.md");
-    std::fs::write(&release, "").unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let doc = checkpoint_format::parse_json_bytes(stdout.as_bytes()).unwrap();
+    let (code, doc) = verify_paused(&w, &["ws-verify:hashed-before-sync"], |_| {
+        tear(&w, "README.md")
+    });
+    assert_eq!(code, Some(3), "{doc:?}");
     assert_eq!(text(&doc, &["action"]), "changed");
     assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn a_directory_swapped_for_a_link_and_back_records_nothing() {
+    // The sync would reach another directory's file through the link, and
+    // the original, put back before the last look, has its old identity:
+    // only binding each synced handle to the file checked sees it.
+    let w = World::new("verify-dir-swap");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    let elsewhere = w.base.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("deep/a/b")).unwrap();
+    std::fs::write(elsewhere.join("deep/a/b/c.txt"), "deep\n").unwrap();
+    std::fs::write(elsewhere.join("main.rs"), "x\n").unwrap();
+    let src = ws.join("src");
+    let aside = ws.join("src.aside");
+    let (code, doc) = verify_paused(
+        &w,
+        &[
+            "ws-verify:hashed-before-sync",
+            "ws-verify:synced-before-recheck",
+        ],
+        |point| {
+            if point == "ws-verify:hashed-before-sync" {
+                std::fs::rename(&src, &aside).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &src).unwrap();
+            } else {
+                std::fs::remove_file(&src).unwrap();
+                std::fs::rename(&aside, &src).unwrap();
+            }
+        },
+    );
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn a_file_swapped_for_a_link_and_back_records_nothing() {
+    // Its directory never changes; only the file is a link to another one
+    // while the sync runs, and is put back before the last look.
+    let w = World::new("verify-file-swap");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    let other = w.base.join("other-readme");
+    std::fs::write(&other, "the project\n").unwrap();
+    let file = ws.join("README.md");
+    let aside = w.base.join("README.md.aside");
+    let (code, doc) = verify_paused(
+        &w,
+        &[
+            "ws-verify:hashed-before-sync",
+            "ws-verify:synced-before-recheck",
+        ],
+        |point| {
+            if point == "ws-verify:hashed-before-sync" {
+                std::fs::rename(&file, &aside).unwrap();
+                std::os::unix::fs::symlink(&other, &file).unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::rename(&aside, &file).unwrap();
+            }
+        },
+    );
+    if std::fs::symlink_metadata(&file)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+    }
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn a_file_git_starts_watching_during_the_run_records_nothing() {
+    // An assume-unchanged file whose bytes differ is left out; made watched
+    // while the run waits, it must be checked, so the run records nothing.
+    let w = World::new("verify-rewatch");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    w.git(&ws, &["update-index", "--assume-unchanged", "README.md"]);
+    tear(&w, "README.md");
+    let (code, doc) = verify_paused(&w, &["ws-verify:hashed-before-sync"], |_| {
+        w.git(&ws, &["update-index", "--no-assume-unchanged", "README.md"]);
+    });
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn the_advice_never_overwrites_a_name_that_is_taken() {
+    let w = World::new("verify-collide");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    tear(&w, "README.md");
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let line = advice(&out.stdout).remove(0);
+    // The second quoted argument of `ln` is the name the bytes go to.
+    let quoted: Vec<&str> = line.split('\'').skip(1).step_by(2).collect();
+    let taken = std::path::PathBuf::from(quoted[1]);
+    assert!(taken.starts_with(&ws), "{line}");
+    std::fs::write(&taken, "someone's file\n").unwrap();
+    assert!(!sh(&line), "the advice must stop on a taken name: {line}");
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "someone's file\n");
+    assert_eq!(
+        std::fs::read(ws.join("README.md")).unwrap(),
+        vec![0u8; 12],
+        "nothing removed"
+    );
 }
 
 #[test]

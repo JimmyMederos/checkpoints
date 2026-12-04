@@ -679,24 +679,27 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
             );
             if cfg!(unix) {
                 lines.push(
-                    "To keep each one's current bytes and take git's back (git skips a file \
-                     whose stat matches its index, so the file is moved aside first):"
+                    "To keep each one's current bytes and take git's back: a hard link keeps \
+                     them under a new name (it refuses one that exists), then the file is \
+                     unlinked, because git skips a file whose stat matches its index:"
                         .to_string(),
                 );
                 for file in &outcome.differs {
                     lines.push(format!(
-                        "  mv -- {} {} && git -C {} --literal-pathspecs checkout -- {}",
+                        "  ln -- {} {} && rm -- {} && git -C {} --literal-pathspecs checkout -- {}",
                         shell_quote(&format!("{path}/{file}")),
                         shell_quote(&format!("{path}/{file}{aside}")),
+                        shell_quote(&format!("{path}/{file}")),
                         shell_quote(path),
                         shell_quote(file)
                     ));
                 }
             } else {
                 lines.push(format!(
-                    "To keep each one's current bytes and take git's back, rename it aside (to \
-                     <file>{aside}), then run `git --literal-pathspecs checkout -- <file>` in \
-                     {path} (git skips a file whose stat matches its index)."
+                    "To keep each one's current bytes and take git's back, copy it to \
+                     <file>{aside} (a name not taken), delete it, then run \
+                     `git --literal-pathspecs checkout -- <file>` in {path} (git skips a file \
+                     whose stat matches its index)."
                 ));
             }
             lines.push(format!("then run `ckpt ws verify {name}` again"));

@@ -483,11 +483,17 @@ pub const PAUSE_POINTS: &[&str] = &[
     // here proves the run records nothing for bytes it did not check (see
     // WS_VERIFY_PAUSE_POINTS).
     "ws-verify:hashed-before-sync",
+    // `ws verify`: everything is synced, nothing recorded yet; the last look
+    // at the files, directories and index comes next.
+    "ws-verify:synced-before-recheck",
 ];
 
 /// The `ws verify` slice of [`PAUSE_POINTS`], proven through the compiled
 /// CLI in `crates/checkpoint-cli/tests/ws_verify.rs`.
-pub const WS_VERIFY_PAUSE_POINTS: &[&str] = &["ws-verify:hashed-before-sync"];
+pub const WS_VERIFY_PAUSE_POINTS: &[&str] = &[
+    "ws-verify:hashed-before-sync",
+    "ws-verify:synced-before-recheck",
+];
 
 /// The fresh-tree (`ckpt materialize`) slice of [`PAUSE_POINTS`], proven
 /// through the compiled CLI in `crates/checkpoint-cli/tests/materialize.rs`.

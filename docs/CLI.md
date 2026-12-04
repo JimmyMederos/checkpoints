@@ -1106,16 +1106,23 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   (same size, mtime put back, with `core.trustctime` off) or a filter or
   line-ending rule changed since the checkout, so nothing is changed and
   nothing is recorded. The advice keeps the current bytes: on Unix,
-  `mv -- '<tree>/<file>' '<tree>/<file>.ckpt-differs-<time>' && git -C
-  '<tree>' --literal-pathspecs checkout -- '<file>'` (moved aside first,
-  because git skips a file whose stat matches its index; literal pathspecs,
-  so no name is read as a pattern); on Windows the same in words.
-- **Changed** (`action: "changed"`, exit 3): files, or git's index, changed
-  while they were being checked (a mismatch git sees by the time of a second
-  look; a file that is gone, or that is not the one hashed when the run
-  comes to record: its inode, size, mtime or ctime on Unix, its size and
-  last-write time on Windows; a blob staged since). Nothing is recorded; a
-  run on a quiet tree decides.
+  `ln -- '<tree>/<file>' '<tree>/<file>.ckpt-differs-<time>' && rm --
+  '<tree>/<file>' && git -C '<tree>' --literal-pathspecs checkout --
+  '<file>'` (a hard link keeps the bytes under a new name and refuses one
+  that is taken, so nothing more runs then; the file is unlinked because git
+  skips a file whose stat matches its index; literal pathspecs, so no name
+  is read as a pattern); on Windows the same in words.
+- **Changed** (`action: "changed"`, exit 3): files, directories or git's
+  index changed while they were being checked: a mismatch git sees by the
+  time of a second look; a file whose handle, when it is synced, or whose
+  path, at the last look, is not the file hashed (its device, inode, size,
+  mtime or ctime on Unix; its size and last-write time on Windows); a
+  directory holding one whose handle or path is not the one it was; any
+  change to `git ls-files -s -v` (a blob staged, a file made watched or
+  unwatched). Nothing is recorded; a run on a quiet tree decides. The
+  identity is what a write changes; the gaps are two same-size writes in one
+  timestamp tick of a filesystem with coarse times, and on Windows a program
+  that sets the last-write time back.
 - **Verified** (`action: "verified"`, exit 0). When every file checked holds
   git's bytes, each one's bytes are made durable (`fdatasync`, eight at a
   time, writeback started first; a write handle's `FlushFileBuffers` on
@@ -1131,8 +1138,9 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   (the tree or its marker is not there), `ws/verify-unreadable` (a tracked
   file cannot be looked at), `ws/verify-unsupported-name` (a tracked name that
   is not UTF-8), `ws/verify-git-failed` (a file git cannot read included),
-  `ws/verify-changed` (the record changed meanwhile). No file is ever skipped
-  while the tree is called verified.
+  `ws/verify-changed` (the record changed meanwhile). No eligible file (a
+  tracked, merged, regular file git watches and calls unmodified) is ever
+  skipped while the tree is called verified.
 
 `--json`: `{ "schema": 1, "action", "workspace": <record>, "checked",
 "modified", "unwatched", "synced", "differs": [ "<path>" ] }`.
