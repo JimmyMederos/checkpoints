@@ -1100,11 +1100,13 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   store it now. Each file is opened once, never through a link in its last
   place, and the bytes hashed are read through that handle. They are hashed
   in-process only when git's clean conversions cannot change them (SHA-1
-  repository; no `filter`, `ident` or `working-tree-encoding` attribute,
-  and no filter driver named `unset` or `unspecified`, which `git check-attr`
-  cannot tell from no filter; no CR for a line-ending rule to remove, or an
-  `auto` rule, under which git's own staging keeps the CRs a blob already
-  holds); otherwise the same bytes go through
+  repository, or the raw bytes through `git hash-object --no-filters` in
+  another; no `filter`, `ident` or `working-tree-encoding` attribute; no CR
+  for a line-ending rule to remove, or git's resolved action is binary,
+  `auto` or none, under which its own staging keeps the CRs a blob already
+  holds; where `check-attr` prints `text` or `crlf` as `set` or `unset`,
+  which a value spelled so also prints, the action is asked of
+  `git ls-files --eol`); otherwise the same bytes go through
   `git hash-object --stdin --path`, so the repository's current filters and
   line-ending rules apply. The
   handle's identity is read before and after the bytes and must not move,
@@ -1138,9 +1140,9 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   unwatched). Nothing is recorded; a run on a quiet tree decides.
 - **What `verified` promises.** Every file git watched and called unmodified
   was read through one handle, the bytes read hashed to its index blob
-  under git's clean conversions (the attributes and `filter.*`/`core.*`
-  settings deciding them are read before the files and again at the last
-  look, and must not change; what a filter program itself does is not
+  under git's clean conversions (the attributes, resolved end-of-line
+  actions and `filter.*`/`core.*` settings deciding them are read before the
+  files and again at the last look, and must not change; what a filter program itself does is not
   looked at),
   and that same file was flushed after it was read. The flag is about the bytes `ws new` wrote: a
   write by anyone after a file was read is a later write, like an edit after
@@ -1165,6 +1167,8 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   (the tree or its marker is not there), `ws/verify-unreadable` (a tracked
   file cannot be looked at), `ws/verify-unsupported-name` (a tracked name that
   is not UTF-8), `ws/verify-git-failed` (a file git cannot read included),
+  `ws/verify-ambiguous-filter` (a filter driver named `set`, `unset` or
+  `unspecified`, which `git check-attr` cannot tell from those states),
   `ws/verify-changed` (the record changed meanwhile). No eligible file (a
   tracked, merged, regular file git watches and calls unmodified) is ever
   skipped while the tree is called verified.

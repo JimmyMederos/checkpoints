@@ -685,20 +685,29 @@ fn info_attributes(w: &World, ws: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn a_filter_named_unset_is_not_taken_for_no_filter() {
-    // `filter=unset` reads like `-filter` in `git check-attr`, but a driver
-    // named `unset` filters: git would store `two.txt` as another blob now.
-    let w = World::new("verify-filter-unset");
-    new_in_boot_a(&w);
-    settle(&w);
-    let ws = w.ws("agent");
-    filter_driver(&w, &ws, "unset");
-    std::fs::write(info_attributes(&w, &ws), "two.txt filter=unset\n").unwrap();
-    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
-    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert_eq!(differs(&out.json()), ["two.txt"]);
-    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+fn a_filter_named_like_an_attribute_state_refuses() {
+    // `filter=unset` reads like `-filter` in `git check-attr` (and
+    // `filter=set`, `filter=unspecified` like their states), but a driver of
+    // that name filters: which conversion applies cannot be told, so the run
+    // refuses and records nothing.
+    for name in ["unset", "set", "unspecified"] {
+        let w = World::new(&format!("verify-filter-{name}"));
+        new_in_boot_a(&w);
+        settle(&w);
+        let ws = w.ws("agent");
+        filter_driver(&w, &ws, name);
+        std::fs::write(info_attributes(&w, &ws), format!("two.txt filter={name}\n")).unwrap();
+        assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+        let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert!(
+            format!("{}{}", out.stdout, out.stderr).contains("ws/verify-ambiguous-filter"),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+    }
 }
 
 #[test]
@@ -766,4 +775,65 @@ fn crlf_kept_in_the_index_under_text_auto_is_not_called_a_difference() {
     let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(text(&out.json(), &["action"]), "verified");
+}
+
+#[test]
+fn text_spelled_unset_with_an_eol_rule_is_not_taken_for_binary() {
+    // `check-attr` prints `unset` for `-text` and for `text=unset`; the
+    // second leaves the action to `eol=lf`, which normalizes. A CRLF blob
+    // under that rule is no longer what git would store.
+    let w = World::new("verify-text-unset");
+    let proj = w.proj();
+    support::write(&proj, "crlf.txt", "one\r\ntwo\r\n");
+    support::write(
+        &proj,
+        ".gitattributes",
+        "* text=auto\n*.md text eol=lf\n*.bin binary\ncrlf.txt -text\n",
+    );
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "crlf"]);
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    std::fs::write(info_attributes(&w, &ws), "crlf.txt text=unset eol=lf\n").unwrap();
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(differs(&out.json()), ["crlf.txt"]);
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+
+    // `-text eol=lf` is binary: the same bytes are git's.
+    std::fs::write(info_attributes(&w, &ws), "crlf.txt -text eol=lf\n").unwrap();
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&out.json(), &["action"]), "verified");
+}
+
+#[test]
+fn binary_respelled_as_text_unset_while_the_files_are_read_records_nothing() {
+    // `-text eol=lf` (binary: the CRLF bytes are git's) becomes
+    // `text=unset eol=lf` (normalized) after the hash. `check-attr` prints
+    // the same for both; git's resolved action differs, so nothing is
+    // recorded.
+    let w = World::new("verify-text-respelled");
+    let proj = w.proj();
+    support::write(&proj, "crlf.txt", "one\r\ntwo\r\n");
+    support::write(
+        &proj,
+        ".gitattributes",
+        "* text=auto\n*.md text eol=lf\n*.bin binary\ncrlf.txt -text\n",
+    );
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "crlf"]);
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    let attributes = info_attributes(&w, &ws);
+    std::fs::write(&attributes, "crlf.txt -text eol=lf\n").unwrap();
+    let (code, doc) = verify_paused(&w, &["ws-verify:hashed-before-sync"], |_| {
+        std::fs::write(&attributes, "crlf.txt text=unset eol=lf\n").unwrap();
+    });
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
 }
