@@ -59,7 +59,8 @@ if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
 fi
 sha=$(git rev-parse HEAD)
 out="target/local-ci/$sha"
-rm -rf "$out"
+# Not emptied first: a run of one part (--skip-...) keeps the logs of the
+# others. Each run writes its own summary.md.
 mkdir -p "$out"
 results=()
 
@@ -176,15 +177,15 @@ Set-Location \$dir
 git -c safe.directory=* fetch -q origin '$sha' 2>&1 | Out-Null
 if (\$LASTEXITCODE -ne 0) { git -c safe.directory=* fetch -q origin '+refs/pull/*/head:refs/remotes/origin/pr/*' }
 git -c safe.directory=* checkout -q --detach '$sha'
-if (\$LASTEXITCODE -ne 0) { 'checkout failed' | Out-File local-ci-clippy.log; 'checkout failed' | Out-File local-ci-test.log; exit 0 }
-cargo clippy --locked --workspace --all-targets -- -D warnings *> local-ci-clippy.log
-"EXIT \$LASTEXITCODE" | Out-File -Append local-ci-clippy.log
-cargo test --locked --workspace --no-fail-fast *> local-ci-test.log
-"EXIT \$LASTEXITCODE" | Out-File -Append local-ci-test.log
+if (\$LASTEXITCODE -ne 0) { 'checkout failed' | Out-File local-ci-$sha-clippy.log; 'checkout failed' | Out-File local-ci-$sha-test.log; exit 0 }
+cargo clippy --locked --workspace --all-targets -- -D warnings *> local-ci-$sha-clippy.log
+"EXIT \$LASTEXITCODE" | Out-File -Append local-ci-$sha-clippy.log
+cargo test --locked --workspace --no-fail-fast *> local-ci-$sha-test.log
+"EXIT \$LASTEXITCODE" | Out-File -Append local-ci-$sha-test.log
 PS
-    ssh -o BatchMode=yes "$dest" "powershell -NoProfile -Command \"Get-Content (Join-Path \$HOME '$dir\\local-ci-clippy.log')\"" \
+    ssh -o BatchMode=yes "$dest" "powershell -NoProfile -Command \"Get-Content (Join-Path \$HOME '$dir\\local-ci-$sha-clippy.log')\"" \
         | tr -d '\r' >"$out/windows-clippy.log"
-    ssh -o BatchMode=yes "$dest" "powershell -NoProfile -Command \"Get-Content (Join-Path \$HOME '$dir\\local-ci-test.log')\"" \
+    ssh -o BatchMode=yes "$dest" "powershell -NoProfile -Command \"Get-Content (Join-Path \$HOME '$dir\\local-ci-$sha-test.log')\"" \
         | tr -d '\r' >"$out/windows-test.log"
 }
 
@@ -238,12 +239,13 @@ fi
         echo
         sed 's/^/- `/; s/$/`/' "$out/known-failures.txt"
     fi
-    if [ "$linux" = 1 ] && [ "$(head -c 1 /proc/sys/kernel/core_pattern 2>/dev/null)" = "|" ]; then
+    if [ "$linux" = 1 ] && [ -s "$out/failed.txt" ] \
+        && [ "$(head -c 1 /proc/sys/kernel/core_pattern 2>/dev/null)" = "|" ]; then
         echo
         echo "This machine pipes core dumps to a helper (\`$(cut -d' ' -f1 /proc/sys/kernel/core_pattern)\`)."
-        echo "The suite aborts \`ckpt\` at its crash points, and each abort briefly starts that helper as root."
-        echo "A holder scan running at that moment cannot inspect it and answers \`ws/cannot-tell\`, so tests that"
-        echo "use the holder scan (recycle, stale reclaim, restore of a purged tree) can fail here and not on a hosted runner."
+        echo "A test process that aborts starts that helper as root, and a holder scan running at that moment"
+        echo "cannot inspect it and answers \`ws/cannot-tell\`. \`ckpt\`'s crash points die by SIGKILL for this"
+        echo "reason; if a holder-scan test failed here with \`ws/cannot-tell\`, look for another abort."
     fi
     if [ "$macos" = 1 ]; then
         echo
