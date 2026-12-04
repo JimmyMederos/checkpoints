@@ -1093,33 +1093,49 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   cannot be told (no boot id: Windows, macOS, a record without one). Otherwise
   `torn_risk` is `null`. It never changes a verdict or an exit code.
 - **The check.** `ws verify` lists the tracked regular files with
-  `git ls-files -s`, leaves the ones `git diff-files` already sees as changed
-  to `git status` (`modified`), and hashes every other one as git would store
-  it (`git hash-object --stdin-paths`, the repository's filters applied).
-  A file whose hash is not its blob, and that git still does not see as
-  changed, is torn.
-- **Torn files** are named and nothing is changed (`action: "torn"`, exit 1).
-  Their stat data is still `ws new`'s own, so no one has written them; git
-  skips a file whose stat matches its index, so the advice deletes each one
-  first and then checks it out: `rm -- '<tree>/<file>' && git -C '<tree>'
-  checkout -- '<file>'`. A file changed while it was being hashed is an edit
-  (git sees it then), not a tear; nothing is recorded and the run says to try
-  again when the tree is quiet.
-- **Verified.** When every file git calls unmodified holds git's bytes, each
-  one's bytes are made durable (`fdatasync`, eight at a time, writeback
-  started first; a write handle's `FlushFileBuffers` on Windows) and every
-  directory holding one is fsynced where the platform can; never a
-  filesystem-wide sync. Then the record keeps `create.tree_verified_at` and the
-  flag is gone for good (`action: "verified"`, exit 0). A file that cannot be
-  made durable refuses `ws/verify-not-durable` and records nothing.
+  `git ls-files -s -v`. It leaves out the ones git was told not to watch
+  (skip-worktree, assume-unchanged: `unwatched`; a local edit there is
+  expected) and the ones `git diff-files` already sees as changed
+  (`modified`, left to `git status`), and hashes every other one as git would
+  store it now (`git hash-object`, the repository's current filters and
+  line-ending rules applied). A name `--stdin-paths` would misread (a leading
+  `"`, a CR or a newline) is hashed alone, as a literal argument.
+- **Differs** (`action: "differs"`, exit 1): a file whose hash is not its
+  blob and that git still does not see as changed. A power loss soon after
+  `ws new` leaves exactly this, but so does a write git's stat check missed
+  (same size, mtime put back, with `core.trustctime` off) or a filter or
+  line-ending rule changed since the checkout, so nothing is changed and
+  nothing is recorded. The advice keeps the current bytes: on Unix,
+  `mv -- '<tree>/<file>' '<tree>/<file>.ckpt-differs-<time>' && git -C
+  '<tree>' --literal-pathspecs checkout -- '<file>'` (moved aside first,
+  because git skips a file whose stat matches its index; literal pathspecs,
+  so no name is read as a pattern); on Windows the same in words.
+- **Changed** (`action: "changed"`, exit 3): files, or git's index, changed
+  while they were being checked (a mismatch git sees by the time of a second
+  look; a file that is gone, or that is not the one hashed when the run
+  comes to record: its inode, size, mtime or ctime on Unix, its size and
+  last-write time on Windows; a blob staged since). Nothing is recorded; a
+  run on a quiet tree decides.
+- **Verified** (`action: "verified"`, exit 0). When every file checked holds
+  git's bytes, each one's bytes are made durable (`fdatasync`, eight at a
+  time, writeback started first; a write handle's `FlushFileBuffers` on
+  Windows) and, on Unix, every directory holding one is fsynced (Windows has
+  no directory fsync); never a filesystem-wide sync. Then the files and the
+  index are compared with what was hashed once more, and only then does the
+  record keep `create.tree_verified_at`: the flag is gone for good. A file
+  that cannot be made durable refuses `ws/verify-not-durable` and records
+  nothing.
 - **Nothing to do** (`action: "nothing_to_do"`, exit 0) for a tree synced when
   it was made (`--sync`), verified before, or not made by `ws new`.
-- Refusals: `ws/not-ready`, `ws/verify-not-here` (the tree or its marker is
-  not there), `ws/verify-git-failed`, `ws/verify-changed` (the record changed
-  meanwhile).
+- Refusals (exit 1, nothing recorded): `ws/not-ready`, `ws/verify-not-here`
+  (the tree or its marker is not there), `ws/verify-unreadable` (a tracked
+  file cannot be looked at), `ws/verify-unsupported-name` (a tracked name that
+  is not UTF-8), `ws/verify-git-failed` (a file git cannot read included),
+  `ws/verify-changed` (the record changed meanwhile). No file is ever skipped
+  while the tree is called verified.
 
 `--json`: `{ "schema": 1, "action", "workspace": <record>, "checked",
-"modified", "synced", "torn": [ "<path>" ] }`.
+"modified", "unwatched", "synced", "differs": [ "<path>" ] }`.
 
 ## Recycling a released workspace: `ws new --recycle`
 

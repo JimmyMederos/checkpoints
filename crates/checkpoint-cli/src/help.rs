@@ -805,15 +805,15 @@ Changes the registry record only, never the tree.",
         usage: &["ckpt ws verify <name|id|path> [--store <dir>] [--json]"],
         about: "\
 `ws new` does not sync a new tree by default, so a power loss soon after
-can leave a file empty or torn while git still calls it unmodified (git
-compares stat data, not bytes). `ws list` and `ws status` flag such a
-workspace once the machine has restarted, or always where a restart cannot
-be told. This hashes every file git calls unmodified and compares it with
-git's index. When all match, their bytes are made durable and the flag is
-cleared; files that do not match are named, with how to restore each, and
-nothing is changed. Files git already sees as modified are left alone.",
+can leave a file torn while git still calls it unmodified (git compares
+stat data, not bytes). `ws list` and `ws status` flag such a workspace once
+the machine has restarted, or always where that cannot be told. This hashes
+every file git calls unmodified and watches, and compares it with the
+index. All equal: their bytes are made durable and the flag is cleared. A
+file that differs (torn, or written unseen by git) is named, nothing is
+changed, and the advice keeps its bytes aside before restoring git's.",
         flags: &[],
-        exit: "0 when verified or there was nothing to do, 1 when torn files were found.",
+        exit: "0 verified or nothing to do; 1 files differ; 3 files changed while being checked.",
         examples: &["ckpt ws verify agent-2"],
     },
     Verb {

@@ -586,14 +586,17 @@ pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
 /// make them durable (HAZARDS H168 (c); see `checkpoint_workspace::verify`).
 ///
 /// ```text
-/// { "schema": 1, "action": "verified" | "torn" | "nothing_to_do",
+/// { "schema": 1, "action": "verified" | "differs" | "changed" | "nothing_to_do",
 ///   "workspace": <registry record without marker_nonce>,
-///   "checked": n, "modified": n, "synced": n, "torn": [ "<path>" ] }
+///   "checked": n, "modified": n, "unwatched": n, "synced": n,
+///   "differs": [ "<path>" ] }
 /// ```
 ///
-/// Exit 0 when verified or there was nothing to do, 1 when files are torn
-/// (nothing is changed then) or on a refusal.
+/// Exit 0 when verified or there was nothing to do, 1 when files differ
+/// (nothing is changed then) or on a refusal, 3 when files changed while
+/// they were being checked (nothing recorded).
 pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    use checkpoint_workspace::verify::VerifyAction;
     let selector = match parsed.positional.len() {
         2 => parsed.positional[1].as_str(),
         n if n < 2 => {
@@ -613,28 +616,26 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
     let outcome = checkpoint_workspace::verify::verify_tree(&registry, &record)?;
-    let action = if outcome.nothing_to_do {
-        "nothing_to_do"
-    } else if outcome.verified {
-        "verified"
-    } else {
-        "torn"
-    };
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA));
-    doc.set("action", JsonValue::from(action));
+    doc.set("action", JsonValue::from(outcome.action.word()));
     doc.set(
         "workspace",
         JsonValue::Object(public_record(&outcome.record)),
     );
-    doc.set("checked", JsonValue::Int(outcome.checked as i64));
-    doc.set("modified", JsonValue::Int(outcome.modified as i64));
-    doc.set("synced", JsonValue::Int(outcome.synced as i64));
+    for (key, value) in [
+        ("checked", outcome.checked),
+        ("modified", outcome.modified),
+        ("unwatched", outcome.unwatched),
+        ("synced", outcome.synced),
+    ] {
+        doc.set(key, JsonValue::Int(value as i64));
+    }
     doc.set(
-        "torn",
+        "differs",
         JsonValue::Array(
             outcome
-                .torn
+                .differs
                 .iter()
                 .map(|p| JsonValue::from(p.as_str()))
                 .collect(),
@@ -643,44 +644,70 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     let name = &outcome.record.name;
     let path = &outcome.record.path;
     let mut lines = Vec::new();
-    match action {
-        "nothing_to_do" => lines.push(format!(
-            "{name}: nothing to verify (its tree was synced when it was made, was verified              before, or was not made by `ws new`)"
+    match outcome.action {
+        VerifyAction::NothingToDo => lines.push(format!(
+            "{name}: nothing to verify (its tree was synced when it was made, was verified \
+             before, or was not made by `ws new`)"
         )),
-        "verified" => lines.push(format!(
-            "verified {name} ({path}): {} file(s) git calls unmodified hold git's bytes and are              on disk; {} modified file(s) are left to `git status`. It is no longer flagged as              possibly torn",
-            outcome.checked, outcome.modified
+        VerifyAction::Verified => lines.push(format!(
+            "verified {name} ({path}): {} tracked regular file(s) git calls unmodified hold \
+             git's bytes and are on disk; {} modified and {} not watched by git \
+             (skip-worktree, assume-unchanged) were left alone. It is no longer flagged as \
+             possibly torn",
+            outcome.checked, outcome.modified, outcome.unwatched
         )),
-        _ if outcome.torn.is_empty() => lines.push(format!(
-            "{name}: files changed while they were being checked, so nothing was recorded; run              `ckpt ws verify {name}` again when the tree is quiet"
+        VerifyAction::Changed => lines.push(format!(
+            "{name}: files or git's index changed while they were being checked, so nothing \
+             was recorded; run `ckpt ws verify {name}` again when the tree is quiet"
         )),
-        _ => {
+        VerifyAction::Differs => {
             lines.push(format!(
-                "{name} ({path}): {} file(s) git calls unmodified do not hold git's bytes, most                  likely torn by a power loss soon after `ws new`. Nothing was changed:",
-                outcome.torn.len()
+                "{name} ({path}): {} file(s) git calls unmodified do not match its index (under \
+                 the current filters and line-ending rules). A power loss soon after `ws new` \
+                 leaves this, but so does a write git's stat check missed, so nothing was \
+                 changed:",
+                outcome.differs.len()
             ));
-            for torn in &outcome.torn {
-                lines.push(format!("  {torn}"));
+            for file in &outcome.differs {
+                lines.push(format!("  {file}"));
             }
-            lines.push(
-                "Their stat data is still `ws new`'s own, so no one has written them since. git \
-                 skips a file whose stat matches its index, so delete each one first, then \
-                 restore it from the index:"
-                    .to_string(),
+            let aside = format!(
+                ".ckpt-differs-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
             );
-            for torn in &outcome.torn {
+            if cfg!(unix) {
+                lines.push(
+                    "To keep each one's current bytes and take git's back (git skips a file \
+                     whose stat matches its index, so the file is moved aside first):"
+                        .to_string(),
+                );
+                for file in &outcome.differs {
+                    lines.push(format!(
+                        "  mv -- {} {} && git -C {} --literal-pathspecs checkout -- {}",
+                        shell_quote(&format!("{path}/{file}")),
+                        shell_quote(&format!("{path}/{file}{aside}")),
+                        shell_quote(path),
+                        shell_quote(file)
+                    ));
+                }
+            } else {
                 lines.push(format!(
-                    "  rm -- {} && git -C {} checkout -- {}",
-                    shell_quote(&format!("{path}/{torn}")),
-                    shell_quote(path),
-                    shell_quote(torn)
+                    "To keep each one's current bytes and take git's back, rename it aside (to \
+                     <file>{aside}), then run `git --literal-pathspecs checkout -- <file>` in \
+                     {path} (git skips a file whose stat matches its index)."
                 ));
             }
             lines.push(format!("then run `ckpt ws verify {name}` again"));
         }
     }
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
-    Ok(if action == "torn" { 1 } else { 0 })
+    Ok(match outcome.action {
+        VerifyAction::NothingToDo | VerifyAction::Verified => 0,
+        VerifyAction::Differs => 1,
+        VerifyAction::Changed => 3,
+    })
 }
 
 /// `text` quoted for a POSIX shell (single quotes; a single quote inside is

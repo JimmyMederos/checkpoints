@@ -478,7 +478,16 @@ pub const PAUSE_POINTS: &[&str] = &[
     // replaces anything and the tree is never placed where the path no
     // longer leads (see FRESH_TREE_PAUSE_POINTS).
     "fresh-tree:staged-before-place",
+    // `ws verify`: every file is hashed and found equal to git's index, and
+    // nothing has been synced or recorded. A harness that rewrites a file
+    // here proves the run records nothing for bytes it did not check (see
+    // WS_VERIFY_PAUSE_POINTS).
+    "ws-verify:hashed-before-sync",
 ];
+
+/// The `ws verify` slice of [`PAUSE_POINTS`], proven through the compiled
+/// CLI in `crates/checkpoint-cli/tests/ws_verify.rs`.
+pub const WS_VERIFY_PAUSE_POINTS: &[&str] = &["ws-verify:hashed-before-sync"];
 
 /// The fresh-tree (`ckpt materialize`) slice of [`PAUSE_POINTS`], proven
 /// through the compiled CLI in `crates/checkpoint-cli/tests/materialize.rs`.

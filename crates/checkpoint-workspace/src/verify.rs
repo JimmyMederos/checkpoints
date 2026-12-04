@@ -6,55 +6,89 @@
 //! index holds survive, and then git calls the file unmodified: its stat
 //! check never reads the bytes. git has no command that compares a worktree
 //! with its index by content, so this one does, for exactly the files git
-//! calls unmodified:
+//! calls unmodified and watches:
 //!
-//! 1. `git ls-files -s` names every tracked regular file and its blob;
-//!    `git diff-files` names the ones git already sees as changed (those are
-//!    edits, or tears git sees anyway: `git status` shows them).
-//! 2. Every other one is hashed as git would store it (`git hash-object
-//!    --stdin-paths`, the repository's filters applied) and compared with
-//!    its blob. A mismatch that `git diff-files` still does not see is a
-//!    torn file. Nothing is changed then: the files are named, with how to
-//!    restore each from the index.
+//! 1. `git ls-files -s -v` names every tracked regular file, its blob and
+//!    whether git watches it; `git diff-files` names the ones git already
+//!    sees as changed (edits, or tears git sees anyway: `git status` shows
+//!    them). Files git was told not to watch (skip-worktree,
+//!    assume-unchanged) are left out: a local edit there is expected.
+//! 2. Every other one is hashed as git would store it now (`git hash-object`,
+//!    the repository's current filters and line-ending rules applied) and
+//!    compared with its blob. A mismatch that `git diff-files` still does
+//!    not see DIFFERS. That is what a tear looks like, but so does a write
+//!    git's stat check missed (same size, mtime put back, with
+//!    `core.trustctime` off) or a changed conversion rule, so nothing is
+//!    changed and the advice keeps the current bytes.
 //! 3. Otherwise each checked file's bytes are made durable (`fdatasync`;
 //!    `FlushFileBuffers` on Windows) and, where the platform can, each
-//!    directory holding one, so no later power loss can tear what was just
-//!    checked; then the record keeps `create.tree_verified_at` and the
-//!    workspace is no longer flagged ([`crate::registry::Record::torn_risk`]).
+//!    directory holding one. Then every checked file's identity (inode,
+//!    size, times) and the index's blob for it are compared with what was
+//!    hashed: anything that moved means the bytes made durable may not be
+//!    the ones checked, and nothing is recorded. Only then does the record
+//!    keep `create.tree_verified_at`, which clears the flag
+//!    ([`crate::registry::Record::torn_risk`]).
 //!
 //! Before a restart the bytes read come from the page cache and are the
 //! ones `ws new` wrote; the sync in step 3 is what makes them safe. After a
 //! restart they come from the disk, and step 2 is what finds a tear.
+//!
+//! Any tracked name that is not UTF-8, and any file that cannot be looked
+//! at, refuses: no file is ever skipped while the tree is called verified.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::PlatformRootedDir;
 
 use crate::git;
 use crate::registry::{liveness, now_iso, MarkerState, PathState, Record, Registry, STATE_READY};
 
+/// What one `ws verify` run came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyAction {
+    /// The tree was synced when it was made, was verified before, or was not
+    /// made by `ws new`.
+    NothingToDo,
+    /// Every file checked holds git's bytes and is durable; recorded.
+    Verified,
+    /// Files git calls unmodified do not match its index. Nothing changed.
+    Differs,
+    /// Files or the index changed while they were being checked: nothing
+    /// was recorded; a run on a quiet tree decides.
+    Changed,
+}
+
+impl VerifyAction {
+    pub fn word(self) -> &'static str {
+        match self {
+            VerifyAction::NothingToDo => "nothing_to_do",
+            VerifyAction::Verified => "verified",
+            VerifyAction::Differs => "differs",
+            VerifyAction::Changed => "changed",
+        }
+    }
+}
+
 /// What `ws verify` found and did.
 #[derive(Debug)]
 pub struct VerifyOutcome {
+    pub action: VerifyAction,
     /// The record after the run: `create.tree_verified_at` set when
-    /// [`VerifyOutcome::verified`].
+    /// verified.
     pub record: Record,
-    /// Nothing needed checking: the tree was synced when it was made, was
-    /// verified before, or was not made by `ws new`.
-    pub nothing_to_do: bool,
-    /// Every file git calls unmodified holds git's bytes and is durable.
-    pub verified: bool,
     /// Files hashed and compared with their blob.
     pub checked: u64,
     /// Tracked files git already sees as changed: left to `git status`.
     pub modified: u64,
+    /// Tracked files git was told not to watch (skip-worktree,
+    /// assume-unchanged): not checked.
+    pub unwatched: u64,
     /// Files whose bytes were made durable.
     pub synced: u64,
-    /// Files git calls unmodified that do not hold git's bytes.
-    pub torn: Vec<String>,
+    /// Files git calls unmodified whose bytes do not match its index.
+    pub differs: Vec<String>,
 }
 
 fn fail(code: &'static str, message: String, record: &Record) -> CheckpointError {
@@ -83,6 +117,52 @@ fn git_failed(record: &Record, what: &str, err: &git::GitError) -> CheckpointErr
     )
 }
 
+/// One tracked entry of `git ls-files -s -v`.
+struct Entry {
+    tag: String,
+    mode: String,
+    blob: String,
+    stage: String,
+    path: String,
+}
+
+/// A file checked: its path, the blob it must match, and what it was when
+/// it was hashed (so a change before the record is written is seen).
+struct Checked {
+    path: String,
+    blob: String,
+    identity: Identity,
+}
+
+/// What a write to a file always changes: on Unix its ctime (which no
+/// user-space call can set back), with inode, size and mtime; on Windows
+/// its size and last-write time.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity(Vec<i128>);
+
+fn identity(meta: &std::fs::Metadata) -> Identity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Identity(vec![
+            i128::from(meta.dev()),
+            i128::from(meta.ino()),
+            i128::from(meta.size()),
+            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        ])
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(-1, |d| d.as_nanos() as i128);
+        Identity(vec![i128::from(meta.len()), modified])
+    }
+}
+
 /// Check the tree of `record` (see the module docs).
 pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome, CheckpointError> {
     if record.state != STATE_READY {
@@ -99,13 +179,13 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         create.tree_synced == Some(false) && create.tree_verified_at.is_none()
     });
     let mut outcome = VerifyOutcome {
+        action: VerifyAction::NothingToDo,
         record: record.clone(),
-        nothing_to_do: !needs,
-        verified: false,
         checked: 0,
         modified: 0,
+        unwatched: 0,
         synced: 0,
-        torn: Vec::new(),
+        differs: Vec::new(),
     };
     if !needs {
         return Ok(outcome);
@@ -123,30 +203,49 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     }
     let root = Path::new(&record.path);
 
-    let listed = git::run(root, &["ls-files", "-z", "-s"])
-        .map_err(|e| git_failed(record, "`git ls-files`", &e))?;
+    let entries = list_entries(root, record)?;
     let changed = changed_paths(root, record)?;
-    let tree = PlatformRootedDir::open(root)?;
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let Some((mode, blob, stage, path)) = parse_stage_entry(entry) else {
-            continue;
-        };
+    let mut candidates: Vec<Checked> = Vec::new();
+    for entry in &entries {
         // Regular files only, merged: a link is its target text and a
         // gitlink a commit, neither of which a power loss tears unseen.
-        if stage != "0" || !(mode == "100644" || mode == "100755") {
+        if entry.stage != "0" || !(entry.mode == "100644" || entry.mode == "100755") {
             continue;
         }
-        if changed.contains(&path) {
+        // `S`: skip-worktree; a lowercase tag: assume-unchanged. git was told
+        // not to look at these, so a local edit there is expected.
+        if entry.tag == "S" || entry.tag.chars().all(|c| c.is_ascii_lowercase()) {
+            outcome.unwatched += 1;
+            continue;
+        }
+        if changed.contains(&entry.path) {
             outcome.modified += 1;
             continue;
         }
-        // A path git calls unmodified that is not a file here is skipped
-        // (sparse checkout, skip-worktree): git's own view of it decides.
-        if !matches!(std::fs::symlink_metadata(root.join(&path)), Ok(m) if m.is_file()) {
-            continue;
+        match std::fs::symlink_metadata(root.join(&entry.path)) {
+            Ok(meta) if meta.is_file() => candidates.push(Checked {
+                path: entry.path.clone(),
+                blob: entry.blob.clone(),
+                identity: identity(&meta),
+            }),
+            // git would list a watched file that is gone or of another kind
+            // as changed: it changed after git looked.
+            Ok(_) => return Ok(changed_outcome(outcome)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(changed_outcome(outcome));
+            }
+            Err(err) => {
+                return Err(fail(
+                    "ws/verify-unreadable",
+                    format!(
+                        "{} in {} cannot be looked at ({err}); nothing was checked and the \
+                         workspace stays flagged",
+                        entry.path, record.path
+                    ),
+                    record,
+                ));
+            }
         }
-        candidates.push((path, blob));
     }
 
     let hashes = hash_files(root, record, &candidates)?;
@@ -154,26 +253,54 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     let mismatched: Vec<String> = candidates
         .iter()
         .zip(&hashes)
-        .filter(|((_, blob), hash)| blob != *hash)
-        .map(|((path, _), _)| path.clone())
+        .filter(|(checked, hash)| checked.blob != **hash)
+        .map(|(checked, _)| checked.path.clone())
         .collect();
     if !mismatched.is_empty() {
         // A file edited while it was being hashed changes its stat, and git
-        // sees it now: that is an edit, not a tear.
+        // sees it now: that is an edit, not a difference to report.
         let changed_now = changed_paths(root, record)?;
-        let (edited, torn): (Vec<String>, Vec<String>) = mismatched
+        let (edited, differs): (Vec<String>, Vec<String>) = mismatched
             .into_iter()
             .partition(|path| changed_now.contains(path));
         outcome.modified += edited.len() as u64;
-        outcome.torn = torn;
-        // Torn files, or files edited meanwhile: either way not every file
-        // was checked equal to git's, so nothing is synced or recorded.
+        if differs.is_empty() {
+            return Ok(changed_outcome(outcome));
+        }
+        outcome.differs = differs;
+        outcome.action = VerifyAction::Differs;
         return Ok(outcome);
     }
 
-    let paths: Vec<&str> = candidates.iter().map(|(path, _)| path.as_str()).collect();
-    outcome.synced = sync_files(&tree, root, record, &paths)?;
-    sync_directories(&tree, record, &paths)?;
+    checkpoint_format::seam::pause_point("ws-verify:hashed-before-sync");
+    let paths: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
+    outcome.synced = sync_files(root, record, &paths)?;
+    sync_directories(root, record, &paths)?;
+
+    // What was made durable must be what was hashed, against the index that
+    // was read: a file written or replaced since, or a blob staged since,
+    // and nothing is recorded.
+    for checked in &candidates {
+        let now = std::fs::symlink_metadata(root.join(&checked.path))
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|meta| identity(&meta));
+        if now.as_ref() != Some(&checked.identity) {
+            return Ok(changed_outcome(outcome));
+        }
+    }
+    let index_now: BTreeMap<String, (String, String)> = list_entries(root, record)?
+        .into_iter()
+        .filter(|e| e.stage == "0")
+        .map(|e| (e.path, (e.mode, e.blob)))
+        .collect();
+    if candidates.iter().any(|checked| {
+        index_now
+            .get(&checked.path)
+            .is_none_or(|(_, blob)| *blob != checked.blob)
+    }) {
+        return Ok(changed_outcome(outcome));
+    }
 
     let (updated, ()) = registry.update("ws verify", &record.workspace_id, |current| {
         if current.state != STATE_READY || current.marker_nonce != record.marker_nonce {
@@ -193,19 +320,49 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         Ok(())
     })?;
     outcome.record = updated;
-    outcome.verified = true;
+    outcome.action = VerifyAction::Verified;
     Ok(outcome)
 }
 
-/// `<mode> <blob> <stage>\t<path>` from `git ls-files -s -z`.
-fn parse_stage_entry(entry: &[u8]) -> Option<(String, String, String, String)> {
-    let text = std::str::from_utf8(entry).ok()?;
-    let (meta, path) = text.split_once('\t')?;
-    let mut fields = meta.split(' ');
-    let mode = fields.next()?.to_string();
-    let blob = fields.next()?.to_string();
-    let stage = fields.next()?.to_string();
-    Some((mode, blob, stage, path.to_string()))
+fn changed_outcome(mut outcome: VerifyOutcome) -> VerifyOutcome {
+    outcome.action = VerifyAction::Changed;
+    outcome.synced = 0;
+    outcome
+}
+
+/// Every entry of `git ls-files -z -s -v`: `<tag> <mode> <blob> <stage>\t<path>`.
+/// A name that is not UTF-8 refuses: it is never skipped.
+fn list_entries(root: &Path, record: &Record) -> Result<Vec<Entry>, CheckpointError> {
+    let listed = git::run(root, &["ls-files", "-z", "-s", "-v"])
+        .map_err(|e| git_failed(record, "`git ls-files`", &e))?;
+    let mut entries = Vec::new();
+    for raw in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let parsed = std::str::from_utf8(raw).ok().and_then(|text| {
+            let (meta, path) = text.split_once('\t')?;
+            let mut fields = meta.split(' ');
+            Some(Entry {
+                tag: fields.next()?.to_string(),
+                mode: fields.next()?.to_string(),
+                blob: fields.next()?.to_string(),
+                stage: fields.next()?.to_string(),
+                path: path.to_string(),
+            })
+        });
+        let Some(entry) = parsed else {
+            return Err(fail(
+                "ws/verify-unsupported-name",
+                format!(
+                    "{} tracks a file whose name is not UTF-8 ({}); `ws verify` cannot check it, \
+                     so nothing was checked and the workspace stays flagged",
+                    record.path,
+                    String::from_utf8_lossy(raw)
+                ),
+                record,
+            ));
+        };
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 /// The tracked paths whose stat git sees as changed from the index.
@@ -215,21 +372,28 @@ fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, Check
     Ok(git::parse_nul_paths(&out).into_iter().collect())
 }
 
-/// The blob id git would store for each path, in order. `--stdin-paths`
-/// takes one path per line, so a path holding a newline is hashed alone.
+/// Whether `--stdin-paths` would read `path` back as itself: it takes one
+/// path per line, strips a CR before the newline, and unquotes a line that
+/// begins with `"` as a C string.
+fn stdin_path_safe(path: &str) -> bool {
+    !path.starts_with('"') && !path.contains(['\n', '\r'])
+}
+
+/// The blob id git would store for each file, in order. A path
+/// `--stdin-paths` would misread is hashed alone, as a literal argument.
 fn hash_files(
     root: &Path,
     record: &Record,
-    files: &[(String, String)],
+    files: &[Checked],
 ) -> Result<Vec<String>, CheckpointError> {
     let mut ids: Vec<Option<String>> = vec![None; files.len()];
     let batch: Vec<usize> = (0..files.len())
-        .filter(|&i| !files[i].0.contains('\n'))
+        .filter(|&i| stdin_path_safe(&files[i].path))
         .collect();
     if !batch.is_empty() {
         let mut input = Vec::new();
         for &i in &batch {
-            input.extend_from_slice(files[i].0.as_bytes());
+            input.extend_from_slice(files[i].path.as_bytes());
             input.push(b'\n');
         }
         let out = git::run_raw(
@@ -268,7 +432,7 @@ fn hash_files(
     }
     for (i, slot) in ids.iter_mut().enumerate() {
         if slot.is_none() {
-            let out = git::run(root, &["hash-object", "--", &files[i].0])
+            let out = git::run(root, &["hash-object", "--", &files[i].path])
                 .map_err(|e| git_failed(record, "`git hash-object`", &e))?;
             *slot = Some(String::from_utf8_lossy(&out).trim().to_string());
         }
@@ -290,26 +454,18 @@ fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
 
 /// Make the bytes of every file at `paths` durable, a few at a time, with
 /// writeback started for all of them first. Never a filesystem-wide sync.
-fn sync_files(
-    tree: &PlatformRootedDir,
-    root: &Path,
-    record: &Record,
-    paths: &[&str],
-) -> Result<u64, CheckpointError> {
+/// Plain opens, not the rooted no-follow walk: this only flushes, and the
+/// walk refuses names git tracks fine on Linux (a `:` in a component). What
+/// was flushed is bound to what was checked afterwards, by identity.
+fn sync_files(root: &Path, record: &Record, paths: &[&str]) -> Result<u64, CheckpointError> {
     const THREADS: usize = 8;
-    // Windows flushes a file only through a handle that may write.
     let open = |rel: &str| -> Result<std::fs::File, CheckpointError> {
-        if cfg!(windows) {
-            let _ = tree;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(root.join(rel))
-                .map_err(|e| not_durable(record, rel, e.to_string()))
-        } else {
-            tree.open_regular_file(rel)
-                .map_err(|e| not_durable(record, rel, e.message))?
-                .ok_or_else(|| not_durable(record, rel, "it is not there".to_string()))
-        }
+        // Windows flushes a file only through a handle that may write.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(root.join(rel))
+            .map_err(|e| not_durable(record, rel, e.to_string()))
     };
     for rel in paths {
         checkpoint_fs::start_writeback(&open(rel)?);
@@ -345,13 +501,12 @@ fn sync_files(
     Ok(synced.into_inner())
 }
 
-/// fsync every directory holding one of `paths`, and the root, where the
-/// platform can (directory fsync is a no-op on Windows).
-fn sync_directories(
-    tree: &PlatformRootedDir,
-    record: &Record,
-    paths: &[&str],
-) -> Result<(), CheckpointError> {
+/// fsync every directory holding one of `paths`, and the root. Unix only:
+/// Windows has no directory fsync.
+fn sync_directories(root: &Path, record: &Record, paths: &[&str]) -> Result<(), CheckpointError> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
     let mut dirs: BTreeSet<&str> = BTreeSet::new();
     dirs.insert("");
     for path in paths {
@@ -364,8 +519,10 @@ fn sync_directories(
         }
     }
     for dir in dirs {
-        tree.sync_directory(dir)
-            .map_err(|e| not_durable(record, if dir.is_empty() { "." } else { dir }, e.message))?;
+        let shown = if dir.is_empty() { "." } else { dir };
+        std::fs::File::open(root.join(dir))
+            .and_then(|handle| handle.sync_all())
+            .map_err(|e| not_durable(record, shown, e.to_string()))?;
     }
     Ok(())
 }
