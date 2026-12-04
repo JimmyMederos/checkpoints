@@ -373,9 +373,10 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
     only when we are in the host's initial namespace;
   - a live pid whose start time differs from the recorded one (a reused pid).
   A pid from another namespace (containers sharing a store over a bind mount), a
-  hidden or missing `/proc`, and a probe that failed are never stale. The macOS
-  start time is `ps -o lstart=` (C locale, one-second resolution, any other
-  shape is "unknown"); the Windows one is `GetProcessTimes`. The liveness
+  hidden or missing `/proc`, and a probe that failed are never stale. macOS records
+  no start time: its probe is `kill(pid, 0)` (only ESRCH proves absence, EPERM
+  is alive), so a live pid is always the owner and a reused pid keeps the lock
+  until it exits; the Windows start time is `GetProcessTimes`. The liveness
   OUTCOMES are format-locked; the probe mechanics per platform are an
   implementation detail. Tests: `store/tests/lock_identity.rs` (all nine,
   including `a_pid_from_another_pid_namespace_is_never_judged_dead`,

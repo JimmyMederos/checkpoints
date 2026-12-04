@@ -87,9 +87,11 @@
 //! - **hostname**: linux reads `/proc/sys/kernel/hostname` (fallback
 //!   `/etc/hostname`); Windows reads `COMPUTERNAME` (documented honesty
 //!   gap: an environment variable, not a syscall — std offers no stable
-//!   gethostname); any failure is the typed refusal `lock/host-unavailable`
-//!   rather than a guessed identity. Non-linux-unix (macOS today) refuses
-//!   typed, matching the platform's fail-closed fs posture.
+//!   gethostname); other unix (macOS) asks the kernel, `uname(2)` through
+//!   `checkpoint_fs::process::host_node_name` (a macOS node name can change
+//!   with the network: the old stamp then reads as another host's, which is
+//!   refused, never stolen); any failure is the typed refusal
+//!   `lock/host-unavailable` rather than a guessed identity.
 //! - **pid liveness** (`process_alive`, the unix `kill(pid,0)`-class):
 //!   - *linux*: `/proc/<pid>` existence via std — Linux-honest. Divergence
 //!     from `kill(pid,0)`: EPERM cannot be distinguished (a hidepid=2
@@ -100,7 +102,10 @@
 //!     `GetExitCodeProcess`, `GetProcessTimes`; the one unsafe module lives in
 //!     checkpoint-fs); a probe FAILURE is classified ALIVE (fail-safe:
 //!     refuse, never steal).
-//!   - *other unix*: `ps -p <pid>` with the same fail-safe classification.
+//!   - *other unix*: `kill(pid, 0)` without a signal
+//!     (`checkpoint_fs::process::pid_probe`): only ESRCH is absent, EPERM is
+//!     alive, any other answer is a failed probe (alive). No start time is
+//!     recorded, so a reused pid holds the lock until it exits.
 //! - **dir fsync**: POSIX-real on unix; Windows skips it (there is no
 //!   directory fsync — the same honest `Ok(false)` the fs backend pins).
 //!
@@ -132,12 +137,12 @@ mod custody;
 mod owner;
 mod wait;
 use custody::take_guard;
+#[cfg(test)]
+use owner::parse_stamp;
 pub use owner::LockStamp;
 use owner::{host_name, owner_provably_dead, stamp_payload, stamp_value, OwnerStamp};
 #[cfg(all(test, target_os = "linux"))]
 use owner::{owner_provably_dead_in, Procfs};
-#[cfg(test)]
-use owner::{parse_stamp, valid_lstart};
 pub use wait::{lock_wait, set_lock_wait, LockWaitGuard};
 
 /// How long an UNREADABLE lock must sit untouched before it can be reclaimed
