@@ -434,7 +434,11 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `inspect_intent_no_follow`), and the executor's admission decides. A record
   that is there but cannot be read as one (torn, not UTF-8, invalid) is never
   taken for "no restore": the guarded verbs and `--continue` / `--abort`
-  refuse it, and so does `ws reclaim` (ordinary and `--stale`), `ws/cannot-tell`. Limits: the identity check is
+  refuse it, and so does `ws reclaim` (ordinary and `--stale`), `ws/cannot-tell`.
+  A reclaim reads the record through the hold again before every delete (a
+  purge, a resumed reclaim, a fresh one), at the path the tree stands at then:
+  a tree in the trash area is checked at its trash path, where a restore into
+  it recorded it (HAZARDS R20). Limits: the identity check is
   made once, after the lock, so a `restore/` renamed or replaced after it splits
   exclusion. Tests: `verbs/src/restore_guard.rs` (link, swap, probe and Windows
   junction cases), `cli/tests/cli/file_verbs/resolve/guard.rs ::
@@ -447,7 +451,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   ws_reclaim_refuses_when_the_restore_record_cannot_be_inspected`,
   `ws_reclaim_refuses_a_torn_restore_record`,
   `ws_reclaim_reads_the_held_restore_directory_after_a_swap`,
-  `reconcile/src/execute/preview_tests.rs` (HAZARDS R19).
+  `cli/tests/ws_reclaim_trash_restore.rs`,
+  `reconcile/src/execute/preview_tests.rs` (HAZARDS R19, R20).
 - PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per save
   (up to a pack's 256 MiB only once the store holds more than 64 packs), so a
   backlog is worked off over later saves and a merge cannot hold the lock past

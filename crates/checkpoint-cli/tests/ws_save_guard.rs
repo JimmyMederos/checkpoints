@@ -154,7 +154,7 @@ fn ws_reclaim_refuses_when_the_restore_record_cannot_be_inspected() {
     let (code, said) = reclaim_paused_before_rename(&sb, || {
         std::fs::create_dir_all(sb.store().join("restore/restore-intent.json")).unwrap();
     });
-    assert_ne!(code, Some(0), "{said}");
+    assert_eq!(code, Some(3), "{said}");
     assert!(said.contains("ws/cannot-tell"), "{said}");
     assert!(said.contains("cannot be inspected"), "{said}");
     tree_not_moved(&sb, &tree);
@@ -197,7 +197,7 @@ fn ws_reclaim_refuses_a_torn_restore_record() {
     let (code, said) = reclaim_paused_before_rename(&sb, || {
         std::fs::write(&record, b"{\"record_type\": \"restore-in").unwrap();
     });
-    assert_ne!(code, Some(0), "{said}");
+    assert_eq!(code, Some(3), "{said}");
     assert!(said.contains("ws/cannot-tell"), "{said}");
     assert!(
         said.contains("cannot be read as a restore record"),
@@ -228,7 +228,7 @@ fn ws_reclaim_reads_the_held_restore_directory_after_a_swap() {
         .unwrap();
         std::fs::create_dir(&control).unwrap();
     });
-    assert_ne!(code, Some(0), "{said}");
+    assert_eq!(code, Some(3), "{said}");
     assert!(said.contains("ws/cannot-tell"), "{said}");
     assert!(
         said.contains("cannot be read as a restore record"),

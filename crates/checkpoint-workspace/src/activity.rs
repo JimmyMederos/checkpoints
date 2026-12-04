@@ -499,6 +499,64 @@ pub fn rescan_with_sudo(_tree: &Path, _activity: &mut Activity) -> Result<(), St
     Err("process inspection is only available on Linux".to_string())
 }
 
+/// Anything that says the tree at `path` is in use: a process of the user
+/// holding it, an entry another account owns, or a process of the user that
+/// could not be inspected. `None` when nothing does. The tree's change time
+/// is not looked at (a move into the trash changes it). What a stale
+/// reclaim's quarantine and purge ask before they act.
+pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'static str)> {
+    let mut seen = observe(path);
+    if sudo_scan {
+        if let Err(why) = rescan_with_sudo(path, &mut seen) {
+            return Some((format!("--sudo-scan failed: {why}"), "ws/cannot-tell"));
+        }
+    }
+    if let Some(holder) = seen.holders.first() {
+        return Some((
+            format!(
+                "{} (pid {}) is using it ({} {})",
+                if holder.command.is_empty() {
+                    "a process"
+                } else {
+                    &holder.command
+                },
+                holder.pid,
+                holder.how,
+                holder.path
+            ),
+            "ws/stale-in-use",
+        ));
+    }
+    if seen.foreign_owned > 0 {
+        return Some((
+            format!(
+                "{} entries in it are owned by another account",
+                seen.foreign_owned
+            ),
+            "ws/stale-in-use",
+        ));
+    }
+    if !seen.process_scan || !seen.unreadable_processes.is_empty() || seen.unreadable > 0 {
+        let names: Vec<String> = seen
+            .unreadable_processes
+            .iter()
+            .take(6)
+            .map(|(pid, command)| format!("{command} {pid}"))
+            .collect();
+        return Some((
+            format!(
+                "whether anything is using it cannot be told ({} uninspectable processes: {}; {} \
+                 unreadable entries); --sudo-scan reads the processes",
+                seen.unreadable_processes.len(),
+                names.join(", "),
+                seen.unreadable
+            ),
+            "ws/cannot-tell",
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

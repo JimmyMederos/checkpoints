@@ -277,8 +277,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let grace = age_flag("grace", DEFAULT_GRACE)?;
     let released_only = parsed.flag_bool("released-only");
     let sudo_scan = parsed.flag_bool("sudo-scan");
-    // Only finish quarantines that exist (what a timer runs): no new tree
-    // is taken.
+    // Only finish quarantines that exist (a timer's run): no new tree is taken.
     let purge_only = parsed.flag_bool("purge-only");
     let opened = resolve_store(parsed)?;
     // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
@@ -429,7 +428,8 @@ pub(crate) fn cmd_ws_reclaim_stale(
                     "ws/cannot-tell" => "cannot_tell",
                     _ => "refused",
                 };
-                any_unknown |= result == "cannot_tell";
+                // An interrupted restore in the tree needs a person: never exit 0 (R20).
+                any_unknown |= result == "cannot_tell" || err.code == "ws/restore-interrupted-here";
                 row.set("result", JsonValue::from(result));
                 row.set("code", JsonValue::from(err.code));
                 row.set("message", JsonValue::from(err.message.as_str()));

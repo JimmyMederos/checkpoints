@@ -626,6 +626,14 @@ pub fn inspect_intent_no_follow(
             control_dir.display()
         )));
     };
+    // A one-component path (`restore`) has an EMPTY parent, which names no
+    // directory (`"".exists()` is false): it is the current directory, and
+    // a record there must not read as none (PR #26 review 3, item 2).
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
     if !parent.exists() {
         return Ok(RestoreInspection::None);
     }

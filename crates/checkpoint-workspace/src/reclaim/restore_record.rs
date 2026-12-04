@@ -137,6 +137,23 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
     ))
 }
 
+/// [`interrupted_restore_blocker`] for a reclaim about to delete `tree` (or
+/// move it, before the rename): `Err(refuse(blocker))` when the record names
+/// `tree` or a directory inside it, or cannot be read. Every delete calls it
+/// with the path the tree stands at NOW: a tree in the trash area is checked
+/// at its trash path, which is where a restore into it (`--root` at the
+/// quarantined tree) recorded it (docs/HAZARDS.md R20).
+pub(crate) fn refuse_restore_in(
+    registry: &Registry,
+    tree: &Path,
+    refuse: impl FnOnce(Blocker) -> checkpoint_format::CheckpointError,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    match interrupted_restore_blocker(registry, tree) {
+        Some(blocker) => Err(refuse(blocker)),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

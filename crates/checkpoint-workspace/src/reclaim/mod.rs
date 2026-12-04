@@ -74,8 +74,8 @@ use crate::saved::Saved;
 use crate::status::{workspace_status_against, WorkspaceStatus};
 
 mod render;
-pub(crate) use restore_record::interrupted_restore_blocker;
 pub use restore_record::RestoreRecordReader;
+pub(crate) use restore_record::{interrupted_restore_blocker, refuse_restore_in};
 
 pub use render::public_record;
 

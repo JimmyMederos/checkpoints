@@ -541,12 +541,10 @@ impl<'a> Run<'a> {
         // into this tree may have been interrupted since the plan was made
         // (the rescue above can take long).
         pause_point("ws-reclaim:intent-recorded-before-rename");
-        if let Some(blocker) =
-            super::interrupted_restore_blocker(self.registry, Path::new(&record.path))
-        {
+        super::refuse_restore_in(self.registry, Path::new(&record.path), |b| {
             let _ = self.rollback_intent();
-            return Err(refusal(blocker.code, blocker.message, JsonObject::new()));
-        }
+            refusal(b.code, b.message, JsonObject::new())
+        })?;
         // A stale reclaim locks a linked worktree's registration BEFORE the
         // move, so git never sees it prunable while it waits (H114).
         if self.stale.is_some() {
@@ -945,6 +943,11 @@ impl<'a> Run<'a> {
         }
         crash_point("ws-reclaim:deleting-recorded-nothing-deleted");
         pause_point("ws-reclaim:deleting-recorded-before-delete");
+        // An interrupted restore into the tree where it NOW stands (`--root`
+        // at its trash path) stops every delete: purge, resume, fresh (R20).
+        super::refuse_restore_in(self.registry, &trash.path, |b| {
+            stopped(&self.record, b.message, b.code)
+        })?;
 
         // THE LAST LOOK, immediately before the first unlink (everything
         // above, the walk, the hashing, the rescue, the stamp, the record,
@@ -1907,7 +1910,7 @@ impl<'a> Run<'a> {
         // Step 3: look again, now that no new process can open the tree by
         // its old path. (Its change time is not looked at: the move itself
         // changed it.)
-        if let Some((why, code)) = activity_blocker(&trash.path, stale.sudo_scan) {
+        if let Some((why, code)) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
             return Err(self.undo_rename_as(&trash, &why, code));
         }
         // Step 4: free only what `.ckptignore` designates disposable.
@@ -2099,63 +2102,6 @@ pub(crate) fn quarantine_pending(record: &Record) -> CheckpointError {
     )
 }
 
-/// Anything that says the tree at `path` is in use: a process of the user
-/// holding it, an entry another account owns, or a process of the user that
-/// could not be inspected. `None` when nothing does. The tree's change time
-/// is not looked at (a move into the trash changes it).
-fn activity_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'static str)> {
-    let mut seen = crate::activity::observe(path);
-    if sudo_scan {
-        if let Err(why) = crate::activity::rescan_with_sudo(path, &mut seen) {
-            return Some((format!("--sudo-scan failed: {why}"), "ws/cannot-tell"));
-        }
-    }
-    if let Some(holder) = seen.holders.first() {
-        return Some((
-            format!(
-                "{} (pid {}) is using it ({} {})",
-                if holder.command.is_empty() {
-                    "a process"
-                } else {
-                    &holder.command
-                },
-                holder.pid,
-                holder.how,
-                holder.path
-            ),
-            "ws/stale-in-use",
-        ));
-    }
-    if seen.foreign_owned > 0 {
-        return Some((
-            format!(
-                "{} entries in it are owned by another account",
-                seen.foreign_owned
-            ),
-            "ws/stale-in-use",
-        ));
-    }
-    if !seen.process_scan || !seen.unreadable_processes.is_empty() || seen.unreadable > 0 {
-        let names: Vec<String> = seen
-            .unreadable_processes
-            .iter()
-            .take(6)
-            .map(|(pid, command)| format!("{command} {pid}"))
-            .collect();
-        return Some((
-            format!(
-                "whether anything is using it cannot be told ({} uninspectable processes: {}; {} \
-                 unreadable entries); --sudo-scan reads the processes",
-                seen.unreadable_processes.len(),
-                names.join(", "),
-                seen.unreadable
-            ),
-            "ws/cannot-tell",
-        ));
-    }
-    None
-}
-
 /// Run a stale reclaim: quarantine a fresh candidate, or finish the
 /// quarantine of one a crashed run began. Never deletes project data.
 pub fn quarantine(
@@ -2264,7 +2210,14 @@ pub fn purge(
         )));
     }
     run.identity = Some(in_trash.identity());
-    if let Some((why, code)) = activity_blocker(&trash.path, stale.sudo_scan) {
+    super::refuse_restore_in(registry, &trash.path, |b| {
+        refusal(
+            b.code,
+            format!("{} It stays quarantined.", b.message),
+            JsonObject::new(),
+        )
+    })?;
+    if let Some((why, code)) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
         if code == "ws/cannot-tell" {
             return Err(refusal(
                 code,

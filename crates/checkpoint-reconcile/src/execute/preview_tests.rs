@@ -102,3 +102,72 @@ fn a_preview_does_not_follow_a_link_at_the_control_directory() {
         refused.message
     );
 }
+
+/// Serializes the tests that change the PROCESS working directory (it is
+/// process-global; every other test here uses absolute paths).
+static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Moves into a directory and back again on drop.
+struct ChDir(PathBuf);
+impl ChDir {
+    fn new(path: &Path) -> Self {
+        let old = std::env::current_dir().unwrap();
+        std::env::set_current_dir(path).unwrap();
+        ChDir(old)
+    }
+}
+impl Drop for ChDir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// PR #26 review 3, item 2: a direct caller passing a one-component
+/// `control_dir` (`restore`) got a preview that skipped an existing record or
+/// link, because the parent of such a path is empty and `"".exists()` is
+/// false. The empty parent is the current directory.
+#[test]
+fn a_one_component_control_dir_is_looked_up_in_the_current_directory() {
+    let _cwd = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = std::env::temp_dir().join(format!("ckpt-preview-relative-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let _scratch = Scratch(base.clone());
+    let tree = base.join("tree");
+    let store = base.join("store");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(store.join("restore")).unwrap();
+    std::fs::write(tree.join("a.txt"), b"old\n").unwrap();
+    let relative = Path::new("restore");
+    let _in_store = ChDir::new(&store);
+
+    // An empty `restore/`: nothing is happening, the preview runs.
+    preview(&tree, relative).expect("an empty control directory is no record");
+    // A record there (torn): the preview refuses it, as the real run would.
+    let record = store
+        .join("restore")
+        .join(crate::describe::RESTORE_INTENT_FILE);
+    std::fs::write(&record, b"{\"record_type\": \"restore-in").unwrap();
+    assert!(matches!(
+        crate::describe::inspect_intent_no_follow(relative).unwrap(),
+        crate::RestoreInspection::Unreadable { .. }
+    ));
+    let refused = preview(&tree, relative).expect_err("a record in ./restore is seen");
+    assert!(
+        refused.code.starts_with("restore/"),
+        "{}: {}",
+        refused.code,
+        refused.message
+    );
+    // A link at `./restore`: refused, never followed.
+    std::fs::remove_file(&record).unwrap();
+    std::fs::remove_dir(store.join("restore")).unwrap();
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, store.join("restore")).unwrap();
+    let refused = preview(&tree, relative).expect_err("a link at ./restore is not followed");
+    assert_eq!(
+        refused.code, "restore/intent-inspect-failed",
+        "{}",
+        refused.message
+    );
+}

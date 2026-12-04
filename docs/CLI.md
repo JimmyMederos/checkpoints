@@ -411,7 +411,11 @@ person decides. These are the two answers. ckpt never runs either by itself.
 - `ckpt ws reclaim` (Linux) refuses a workspace that an interrupted restore was
   into, or that contains the directory it was into: `ws/restore-interrupted-here`
   (the dry run too), naming the record and the commands above. Reclaiming would
-  delete the directory the record points at and strand it.
+  delete the directory the record points at and strand it. A tree already in
+  the trash area (quarantined, or a reclaim that stopped after its move) is
+  looked at again before it is deleted, at its trash path: a restore pointed
+  there with `--root` stops the purge or the resumed reclaim the same way, and
+  a record that cannot be read stops it as `ws/cannot-tell`.
 - A restore that is running holds the store's restore guard
   (`restore/restore.guard`, an OS lock released when the process ends);
   another restore, a resolution or `save` meanwhile is refused
@@ -748,7 +752,9 @@ freed, and becomes `quarantined` until `reclaim.due_at` (`--grace`, default
 not the one quarantined, or any difference between its files' content and
 the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); an
 activity look that cannot be completed leaves it quarantined (`ws/cannot-tell`),
-and anything that stops it later holds it; a
+and so does an interrupted restore into the quarantined tree
+(`ws/restore-interrupted-here`, or `ws/cannot-tell` for a record that cannot
+be read; the run exits 3); anything that stops it later holds it; a
 tree that matches is deleted as an ordinary reclaim finishes. The document
 adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
 run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
