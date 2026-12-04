@@ -65,8 +65,9 @@ impl<D: DirHandle> RootedDir<D> {
     /// of `/`, or of any directory onto its own child, repeats an identity
     /// in another mount, and `..` of its root answers a directory with the
     /// same identity. Such a point is stepped over, not taken for the end.
-    /// An ancestry that does not reach the root within a generous bound
-    /// refuses.
+    /// Where the backend gives no mount tag for `/`, the end cannot be told
+    /// from such an alias, and the walk refuses. So does an ancestry that
+    /// does not reach the root within a generous bound.
     fn walk_ancestors(
         &self,
         mut stop: impl FnMut(HandleIdentity) -> bool,
@@ -88,6 +89,20 @@ impl<D: DirHandle> RootedDir<D> {
         let top = D::open_filesystem_root()
             .map_err(|e| io_err(e, "open the filesystem root", "/"))
             .and_then(|root| witness(&root))?;
+        if top.1.is_none() {
+            // Without a mount witness the real root and a bind mount of it
+            // look alike, and the walk could end early: refuse instead.
+            return Err(io_err(
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this system does not say which mount a directory is on (Linux needs \
+                     statx STATX_MNT_ID or /proc/self/fdinfo), so the directory's ancestry \
+                     cannot be told",
+                ),
+                "walk the root's ancestry",
+                "..",
+            ));
+        }
         let mut below = self.identity;
         // Far past any real depth; a loop guard, not a limit anyone meets.
         for _ in 0..4096 {

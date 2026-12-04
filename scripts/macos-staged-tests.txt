@@ -23,7 +23,7 @@ checkpoint-fs witness_observed 1
 checkpoint-fs publication_identity 1
 checkpoint-fs public_contract 5
 checkpoint-fs fresh_tree 7
-checkpoint-fs ancestry 4
+checkpoint-fs ancestry 5
 checkpoint-capture lib 30
 checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10

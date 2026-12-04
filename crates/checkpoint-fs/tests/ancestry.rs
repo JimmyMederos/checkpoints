@@ -94,3 +94,80 @@ fn entering_across_mounts_refuses_a_directory_swapped_in_after_inspection() {
         .expect("a different directory refuses");
     assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
 }
+
+/// A backend that opens parents but cannot say which mount a directory is
+/// on: the real root and a bind mount of it would look alike, so the walk
+/// refuses rather than guess where the ancestry ends.
+#[test]
+fn without_a_mount_witness_the_ancestry_refuses() {
+    use checkpoint_fs::backend::{self, DirEntryInfo, DirHandle, EntryMeta};
+    use checkpoint_fs::RootedDir;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    struct Untagged(backend::std_impl::StdDir);
+    impl DirHandle for Untagged {
+        fn open_root(path: &Path) -> io::Result<Self> {
+            backend::std_impl::StdDir::open_root(path).map(Untagged)
+        }
+        fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir(name).map(Untagged)
+        }
+        fn open_file(&self, name: &OsStr) -> io::Result<File> {
+            self.0.open_file(name)
+        }
+        fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+            self.0.symlink_metadata(name)
+        }
+        fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+            self.0.read_link(name)
+        }
+        fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
+            self.0.entries()
+        }
+        fn create_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.create_dir(name)
+        }
+        fn create_staging(&self, name: &OsStr) -> io::Result<File> {
+            self.0.create_staging(name)
+        }
+        fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+            self.0.rename(from, &dest_dir.0, to)
+        }
+        fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_file(name)
+        }
+        fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_dir(name)
+        }
+        fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+            self.0.create_symlink(target, name)
+        }
+        fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+            self.0.chmod(name, mode)
+        }
+        fn sync_dir(&self) -> io::Result<bool> {
+            self.0.sync_dir()
+        }
+        fn identity(&self) -> io::Result<checkpoint_fs::HandleIdentity> {
+            self.0.identity()
+        }
+        fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir_no_xdev(name).map(Untagged)
+        }
+        fn open_parent(&self) -> io::Result<Self> {
+            self.0.open_parent().map(Untagged)
+        }
+        fn open_filesystem_root() -> io::Result<Self> {
+            backend::std_impl::StdDir::open_filesystem_root().map(Untagged)
+        }
+        // mount_tag: the default, None.
+    }
+
+    let base = TempDir::new("ancestry-untagged");
+    let held = RootedDir::<Untagged>::open(base.path()).unwrap();
+    assert!(held.ancestor_identities().is_err());
+    assert!(held.has_ancestor(identity(base.path())).is_err());
+}

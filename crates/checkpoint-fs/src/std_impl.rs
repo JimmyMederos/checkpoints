@@ -208,6 +208,14 @@ pub struct StdDir {
     listed: AtomicBool,
 }
 
+/// The `mnt_id:` field of a `/proc/<pid>/fdinfo/<fd>` text.
+#[cfg(target_os = "linux")]
+fn fdinfo_mnt_id(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
 /// Flags for a directory handle used only for `fstat`, `fstatfs` and a
 /// further `..`: it needs search permission on the directory but not read
 /// permission (a project under a 0711 directory). Linux `O_PATH`, Darwin
@@ -399,12 +407,26 @@ impl DirHandle for StdDir {
         Ok(StdDir::new(File::from(fd)))
     }
 
+    /// The mount id: `statx` `STATX_MNT_ID` (Linux 5.8), else the `mnt_id:`
+    /// line of `/proc/self/fdinfo/<fd>` (Linux 3.15), which is the same id.
     #[cfg(target_os = "linux")]
     fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
-        let stx = rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
-            .map_err(io::Error::from)?;
-        Ok((stx.stx_mask & StatxFlags::MNT_ID.bits() != 0)
-            .then(|| stx.stx_mnt_id.to_le_bytes().to_vec()))
+        if !STATX_UNAVAILABLE.load(Ordering::Relaxed) {
+            match rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+                Ok(stx) if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 => {
+                    return Ok(Some(stx.stx_mnt_id.to_le_bytes().to_vec()));
+                }
+                Ok(_) => {}
+                Err(Errno::NOSYS | Errno::PERM) => STATX_UNAVAILABLE.store(true, Ordering::Relaxed),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        use std::os::fd::AsRawFd;
+        let fdinfo = format!("/proc/self/fdinfo/{}", self.file.as_raw_fd());
+        Ok(std::fs::read_to_string(fdinfo)
+            .ok()
+            .and_then(|text| fdinfo_mnt_id(&text))
+            .map(|id| id.to_le_bytes().to_vec()))
     }
 
     #[cfg(target_os = "macos")]
@@ -835,6 +857,31 @@ impl DirHandle for StdDir {
 #[cfg(all(test, target_os = "linux"))]
 mod case_probe_tests {
     use super::*;
+
+    #[test]
+    fn the_fdinfo_mount_id_is_read_and_agrees_with_statx() {
+        assert_eq!(
+            fdinfo_mnt_id("pos:\t0\nflags:\t02100000\nmnt_id:\t31\nino:\t2\n"),
+            Some(31)
+        );
+        assert_eq!(fdinfo_mnt_id("pos:\t0\nflags:\t0\n"), None);
+        // The two sources name the same id, so tags from either compare.
+        let held = StdDir::open_root(&std::env::temp_dir()).unwrap();
+        use std::os::fd::AsRawFd;
+        let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.file.as_raw_fd()))
+            .unwrap();
+        let from_fdinfo = fdinfo_mnt_id(&text).unwrap();
+        if let Ok(stx) = rustix::fs::statx(&held.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        {
+            if stx.stx_mask & StatxFlags::MNT_ID.bits() != 0 {
+                assert_eq!(stx.stx_mnt_id, from_fdinfo);
+            }
+        }
+        assert_eq!(
+            held.mount_tag().unwrap(),
+            Some(from_fdinfo.to_le_bytes().to_vec())
+        );
+    }
 
     fn dir(tag: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("ckpt-probe-{tag}-{}", std::process::id()));
