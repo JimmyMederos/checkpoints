@@ -1100,8 +1100,9 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   store it now. Each file is opened once, never through a link in its last
   place, and the bytes hashed are read through that handle. They are hashed
   in-process only when git's clean conversions cannot change them (SHA-1
-  repository; no `filter`, `ident` or `working-tree-encoding` attribute; no
-  CR for a line-ending rule to remove); otherwise the same bytes go through
+  repository; no `filter`, `ident` or `working-tree-encoding` attribute,
+  and no filter driver named `unset` or `unspecified`, which `git check-attr`
+  cannot tell from no filter; no CR for a line-ending rule to remove); otherwise the same bytes go through
   `git hash-object --stdin --path`, so the repository's current filters and
   line-ending rules apply. The
   handle's identity is read before and after the bytes and must not move,
@@ -1134,8 +1135,10 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   change to `git ls-files -s -v` (a blob staged, a file made watched or
   unwatched). Nothing is recorded; a run on a quiet tree decides.
 - **What `verified` promises.** Every file git watched and called unmodified
-  was read through a handle that held git's bytes, and that same file was
-  flushed after it was read. The flag is about the bytes `ws new` wrote: a
+  was read through one handle, the bytes read hashed to its index blob
+  under git's clean conversions (the attributes deciding which apply are
+  read before the files and again at the last look, and must not change),
+  and that same file was flushed after it was read. The flag is about the bytes `ws new` wrote: a
   write by anyone after a file was read is a later write, like an edit after
   the run, and its durability and whether git sees it are that writer's
   (git has the same exposure for every edit). The last look catches most

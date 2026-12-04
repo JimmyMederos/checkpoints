@@ -43,8 +43,10 @@
 //! restart they come from the disk, and step 2 is what finds a tear.
 //!
 //! What a recorded `tree_verified_at` says: every file git watched and
-//! called unmodified was read through a handle that held git's bytes, and
-//! that same file was flushed after it was read. The flag is about the
+//! called unmodified was read through one handle, the bytes read hashed to
+//! its index blob under git's clean conversions (which attributes apply is
+//! asked before the files are read and again at the last look, and must not
+//! change), and that same file was flushed after it was read. The flag is about the
 //! bytes `ws new` wrote; a write by anyone after a file was read is a later
 //! write, like an edit after the run, and its durability and whether git
 //! sees it are that writer's (git has the same exposure for every edit).
@@ -376,7 +378,9 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             return Ok(changed_outcome(outcome));
         }
     }
-    if list_entries(root, record)?.1 != listing {
+    if list_entries(root, record)?.1 != listing
+        || without_conversion(root, record, &paths)? != plain
+    {
         return Ok(changed_outcome(outcome));
     }
 
@@ -593,9 +597,14 @@ fn hash_files(
 }
 
 /// The paths among `paths` that no clean conversion other than an
-/// end-of-line rule can touch: `git check-attr` says `filter`, `ident` and
-/// `working-tree-encoding` are unspecified or unset for them. (An
-/// end-of-line rule only removes CRs, so bytes without one pass unchanged.)
+/// end-of-line rule can touch (one only removes CRs, so bytes without one
+/// pass unchanged): `git check-attr` says `filter` and
+/// `working-tree-encoding` are unspecified or unset and `ident` is not set.
+/// `check-attr` prints the same for `-filter` and `filter=unset` (and for
+/// no filter and `filter=unspecified`), so when a filter driver with either
+/// name is configured no path is plain. A `working-tree-encoding` literally
+/// named `unset` or `unspecified` is not told apart; git cannot convert
+/// with such an encoding and refuses the file itself.
 fn without_conversion(
     root: &Path,
     record: &Record,
@@ -632,12 +641,38 @@ fn without_conversion(
             &git::GitError::Failed { stderr: out.stderr },
         ));
     }
+    let ambiguous_driver = git::run_raw(
+        root,
+        &[],
+        &[],
+        None,
+        None,
+        &["config", "--get-regexp", r"^filter\.(unset|unspecified)\."],
+    )
+    .map_err(|e| git_failed(record, "`git config`", &e))?;
+    match ambiguous_driver.code {
+        0 => return Ok(BTreeSet::new()),
+        1 => {}
+        _ => {
+            return Err(git_failed(
+                record,
+                "`git config`",
+                &git::GitError::Failed {
+                    stderr: ambiguous_driver.stderr,
+                },
+            ))
+        }
+    }
     let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
     let mut converted: BTreeSet<String> = BTreeSet::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for triple in fields.as_chunks::<3>().0 {
-        let path = String::from_utf8_lossy(triple[0]).into_owned();
-        if !(triple[2] == b"unspecified" || triple[2] == b"unset") {
+    for [path, attr, value] in fields.as_chunks::<3>().0 {
+        let path = String::from_utf8_lossy(path).into_owned();
+        let inert = match *attr {
+            b"ident" => *value != b"set",
+            _ => *value == b"unspecified" || *value == b"unset",
+        };
+        if !inert {
             converted.insert(path.clone());
         }
         seen.insert(path);

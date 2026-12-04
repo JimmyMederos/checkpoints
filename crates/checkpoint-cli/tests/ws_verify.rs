@@ -124,6 +124,16 @@ fn verify_paused(
         at(point);
         std::fs::write(format!("{}{}", release.display(), suffix(point)), "").unwrap();
     }
+    // Bounded: a run that blocks (a regression) fails the test, not hangs it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ws verify did not finish within 60 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let doc = checkpoint_format::parse_json_bytes(stdout.as_bytes()).unwrap_or_else(|_| {
@@ -649,6 +659,62 @@ fn a_fifo_in_place_of_a_directory_does_not_hang_the_run() {
     });
     std::fs::remove_file(&src).unwrap();
     std::fs::rename(&aside, &src).unwrap();
+    assert_eq!(code, Some(3), "{doc:?}");
+    assert_eq!(text(&doc, &["action"]), "changed");
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+/// Configure, in the workspace's repository, a clean filter `name` that
+/// turns every byte stream into `filtered\n`.
+fn filter_driver(w: &World, ws: &std::path::Path, name: &str) {
+    w.git(
+        ws,
+        &[
+            "config",
+            &format!("filter.{name}.clean"),
+            "sh -c 'cat >/dev/null; echo filtered'",
+        ],
+    );
+}
+
+fn info_attributes(w: &World, ws: &std::path::Path) -> std::path::PathBuf {
+    let path = w.git(ws, &["rev-parse", "--git-path", "info/attributes"]);
+    let path = ws.join(path.trim());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn a_filter_named_unset_is_not_taken_for_no_filter() {
+    // `filter=unset` reads like `-filter` in `git check-attr`, but a driver
+    // named `unset` filters: git would store `two.txt` as another blob now.
+    let w = World::new("verify-filter-unset");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    filter_driver(&w, &ws, "unset");
+    std::fs::write(info_attributes(&w, &ws), "two.txt filter=unset\n").unwrap();
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(differs(&out.json()), ["two.txt"]);
+    assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
+}
+
+#[test]
+fn a_filter_added_while_the_files_are_read_records_nothing() {
+    // The attributes were read before the files; a filter rule added before
+    // the bytes are hashed changes what git would store, so the run must
+    // not record the earlier answer.
+    let w = World::new("verify-filter-late");
+    new_in_boot_a(&w);
+    settle(&w);
+    let ws = w.ws("agent");
+    filter_driver(&w, &ws, "late");
+    let attributes = info_attributes(&w, &ws);
+    let (code, doc) = verify_paused(&w, &["ws-verify:listed-before-hash"], |_| {
+        std::fs::write(&attributes, "two.txt filter=late\n").unwrap();
+    });
     assert_eq!(code, Some(3), "{doc:?}");
     assert_eq!(text(&doc, &["action"]), "changed");
     assert_eq!(risk(&w, "boot-B"), "restarted", "nothing recorded");
