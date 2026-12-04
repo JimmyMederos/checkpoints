@@ -513,7 +513,7 @@ fn a_head_whose_name_differs_only_in_case_is_refused_not_overwritten() {
         outcome.text()
     );
     // Nor does any other verb reach `feature` through the other spelling.
-    let outcome = ckpt(&project, &["delete", "Feature", "--yes"]);
+    let outcome = ckpt(&project, &["delete", "Feature"]);
     assert_eq!(outcome.code, 1, "{}", outcome.text());
     assert!(
         outcome.stderr.contains("head/name-alias"),
