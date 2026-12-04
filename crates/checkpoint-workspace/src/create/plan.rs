@@ -237,6 +237,13 @@ pub(super) fn plan_inner(
             found
         }
     };
+    // Off Linux the fast path is not built: decided now, so the attribute
+    // question, the cache lookup and the checkout-transform check (four git
+    // processes, each tens of milliseconds to start on Windows) are not
+    // asked for an answer that cannot be used.
+    if !cfg!(target_os = "linux") {
+        fallback.get_or_insert_with(|| "the fast path is built for Linux only".to_string());
+    }
     // The attribute question goes to git on its own thread now (it costs
     // tens of milliseconds) and is answered after the tree walk and the
     // cache lookup.
@@ -519,9 +526,6 @@ pub(super) fn finish_plan(
         fallback = checkout_transforms(project, &common_dir, t, attr_check.take());
     }
     steps.push(("plan.attributes", step.elapsed().as_millis() as u64));
-    if fallback.is_none() && !cfg!(target_os = "linux") {
-        fallback = Some("the fast path is built for Linux only".to_string());
-    }
     let method = match fallback {
         None => Method::Fast,
         Some(reason) => Method::Git { reason },
