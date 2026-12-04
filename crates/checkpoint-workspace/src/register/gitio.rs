@@ -237,6 +237,17 @@ pub(crate) fn read_head(path: &Path) -> Answer<Head> {
 /// One git config value of the repository at `root` (`git config --get`).
 /// No: unset (git's exit 1, nothing on stderr).
 pub(crate) fn config_get(root: &Path, key: &str) -> Answer<String> {
+    if let Some(rows) = scoped_listing(root, key) {
+        return match rows {
+            Answer::Yes(rows) => match last_value(&rows, key) {
+                // Trimmed as the answer read from git's output is.
+                Some(value) => Answer::Yes(value.as_deref().unwrap_or("").trim().to_string()),
+                None => Answer::No,
+            },
+            Answer::No => Answer::No,
+            Answer::Unknown(why) => Answer::Unknown(why),
+        };
+    }
     let out = match run(root, &[], None, &["config", "--get", key]) {
         Ok(out) => out,
         Err(why) => return Answer::Unknown(why),
@@ -260,6 +271,23 @@ pub(crate) fn config_get(root: &Path, key: &str) -> Answer<String> {
 /// empty stderr). Unknown: anything else, an invalid boolean included (git
 /// exits 128 naming it).
 pub(crate) fn config_bool(root: &Path, key: &str) -> Answer<()> {
+    if let Some(rows) = scoped_listing(root, key) {
+        return match rows {
+            Answer::Yes(rows) => match last_value(&rows, key) {
+                None => Answer::No,
+                Some(value) => match parse_bool(value.as_deref()) {
+                    Some(true) => Answer::Yes(()),
+                    Some(false) => Answer::No,
+                    None => Answer::Unknown(format!(
+                        "{key} is not a boolean git accepts ({:?})",
+                        value.as_deref().unwrap_or("")
+                    )),
+                },
+            },
+            Answer::No => Answer::No,
+            Answer::Unknown(why) => Answer::Unknown(why),
+        };
+    }
     let out = match run(root, &[], None, &["config", "--type=bool", "--get", key]) {
         Ok(out) => out,
         Err(why) => return Answer::Unknown(why),
@@ -283,6 +311,120 @@ pub(crate) fn config_list(
     root: &Path,
     args: &[&str],
 ) -> Answer<Vec<(String, String, Option<String>)>> {
+    let key = (root.to_path_buf(), args.join("\0"));
+    if let Some(cached) = scope_get(&key) {
+        return cached;
+    }
+    let answer = config_list_uncached(root, args);
+    scope_put(key, &answer);
+    answer
+}
+
+/// A configuration listing: (origin, key, value) rows.
+type Listing = Vec<(String, String, Option<String>)>;
+
+/// The listings read while a [`ConfigScope`] is open on this thread, by
+/// directory and arguments; `None` when none is (every query asks git).
+/// Per thread: a scope never answers for code on another thread (another
+/// run, or a test that changes its repository's configuration).
+type ScopeCache = Option<(
+    usize,
+    std::collections::HashMap<(PathBuf, String), Answer<Listing>>,
+)>;
+thread_local! {
+    static SCOPE: std::cell::RefCell<ScopeCache> = const { std::cell::RefCell::new(None) };
+}
+
+/// While one is held, the configuration of each directory is read once
+/// (`git config -l -z`, includes followed, as `--get` follows them) and
+/// [`config_get`], [`config_bool`] and [`config_list`] answer from that
+/// listing: one consistent reading per run instead of one git process per
+/// key (each costs tens of milliseconds to start on Windows). Scopes nest;
+/// the cache is dropped when the last one is. Queries on other threads ask
+/// git. ckpt writes no configuration of the repository it reads while one
+/// is open.
+pub(crate) struct ConfigScope(());
+
+impl ConfigScope {
+    pub(crate) fn enter() -> ConfigScope {
+        SCOPE.with_borrow_mut(|scope| match scope.as_mut() {
+            Some((depth, _)) => *depth += 1,
+            None => *scope = Some((1, std::collections::HashMap::new())),
+        });
+        ConfigScope(())
+    }
+}
+
+impl Drop for ConfigScope {
+    fn drop(&mut self) {
+        SCOPE.with_borrow_mut(|scope| {
+            if let Some((depth, _)) = scope.as_mut() {
+                *depth -= 1;
+                if *depth == 0 {
+                    *scope = None;
+                }
+            }
+        });
+    }
+}
+
+fn scope_get(key: &(PathBuf, String)) -> Option<Answer<Listing>> {
+    SCOPE.with_borrow(|scope| {
+        scope
+            .as_ref()
+            .and_then(|(_, cache)| cache.get(key).cloned())
+    })
+}
+
+fn scope_put(key: (PathBuf, String), answer: &Answer<Listing>) {
+    SCOPE.with_borrow_mut(|scope| {
+        if let Some((_, cache)) = scope.as_mut() {
+            cache.insert(key, answer.clone());
+        }
+    });
+}
+
+/// The listing of `root` to answer `key` from, when a scope is open and the
+/// key is `section.name` (a subsection's case matters, and is left to git).
+fn scoped_listing(root: &Path, key: &str) -> Option<Answer<Listing>> {
+    if key.matches('.').count() != 1 {
+        return None;
+    }
+    let open = SCOPE.with_borrow(Option::is_some);
+    open.then(|| config_list(root, &[]))
+}
+
+/// The value `git config --get` prints: the last one set (keys compared as
+/// git compares `section.name`, ignoring case).
+fn last_value<'a>(rows: &'a Listing, key: &str) -> Option<&'a Option<String>> {
+    rows.iter()
+        .rev()
+        .find(|(_, k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, _, v)| v)
+}
+
+/// A boolean as git reads one (`git_config_bool`): a valueless key is true;
+/// an empty value false; `true`/`yes`/`on` and `false`/`no`/`off` in any
+/// case; otherwise an integer (an optional sign, a `k`, `m` or `g` unit),
+/// true when not zero. `None`: git would refuse it.
+fn parse_bool(value: Option<&str>) -> Option<bool> {
+    let Some(value) = value else {
+        return Some(true);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "" | "false" | "no" | "off" => return Some(false),
+        "true" | "yes" | "on" => return Some(true),
+        _ => {}
+    }
+    let text = value.trim_start();
+    let digits = match text.char_indices().last() {
+        Some((i, c)) if matches!(c.to_ascii_lowercase(), 'k' | 'm' | 'g') => &text[..i],
+        _ => text,
+    };
+    digits.parse::<i64>().ok().map(|n| n != 0)
+}
+
+fn config_list_uncached(root: &Path, args: &[&str]) -> Answer<Listing> {
     let mut all = vec!["config"];
     all.extend_from_slice(args);
     all.extend(["-l", "-z"]);
@@ -529,6 +671,83 @@ mod tests {
             config_bool(&base, "core.sparsecheckout"),
             Answer::Unknown(_)
         ));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_scope_answers_from_one_listing_as_git_does() {
+        let (base, _) = repo("scope");
+        let set = |key: &str, value: &str| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&base)
+                .args(["config", key, value])
+                .status()
+                .unwrap()
+                .success())
+        };
+        // Every value, asked of git and of a scope's listing: the same.
+        for value in [
+            "yes", "1", "TRUE", "off", "", "0", "-3", "2k", "maybe", "1x", " 7",
+        ] {
+            set("core.sparseCheckout", value);
+            let direct = config_bool(&base, "core.sparsecheckout");
+            let scoped = {
+                let _scope = ConfigScope::enter();
+                config_bool(&base, "core.sparsecheckout")
+            };
+            assert_eq!(
+                std::mem::discriminant(&direct),
+                std::mem::discriminant(&scoped),
+                "{value:?}: git {direct:?}, scope {scoped:?}"
+            );
+            let direct = config_get(&base, "core.sparsecheckout");
+            let scoped = {
+                let _scope = ConfigScope::enter();
+                config_get(&base, "core.sparsecheckout")
+            };
+            assert_eq!(direct, scoped, "{value:?}");
+        }
+        // A valueless key and a repeated key.
+        std::fs::write(
+            base.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tsparseCheckout\n[extensions]\n\tpartialClone = a\n\tpartialClone = b\n",
+        )
+        .unwrap();
+        for key in [
+            "core.sparsecheckout",
+            "extensions.partialclone",
+            "core.nosuchkey",
+        ] {
+            let direct = (config_bool(&base, key), config_get(&base, key));
+            let scoped = {
+                let _scope = ConfigScope::enter();
+                (config_bool(&base, key), config_get(&base, key))
+            };
+            assert_eq!(
+                std::mem::discriminant(&direct.0),
+                std::mem::discriminant(&scoped.0),
+                "{key}"
+            );
+            assert_eq!(direct.1, scoped.1, "{key}");
+        }
+        // The scope reads once: a change made inside it is not seen until
+        // it closes.
+        let _scope = ConfigScope::enter();
+        let before = config_get(&base, "extensions.partialclone");
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(["config", "--replace-all", "extensions.partialClone", "c"])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(config_get(&base, "extensions.partialclone"), before);
+        drop(_scope);
+        assert_eq!(
+            config_get(&base, "extensions.partialclone"),
+            Answer::Yes("c".to_string())
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 }

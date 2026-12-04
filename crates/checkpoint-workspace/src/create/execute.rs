@@ -5,6 +5,9 @@ use super::*;
 /// Run a planned `ws new`. See the module docs.
 pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, CheckpointError> {
     let started = Instant::now();
+    // One reading of each directory's configuration for the whole run (ckpt
+    // writes none of the repository's configuration while it runs).
+    let _config = crate::register::gitio::ConfigScope::enter();
     // One run per interrupted workspace: the lock first, then the record
     // as it is now (another run may have finished or abandoned it).
     let mut _held = None;
