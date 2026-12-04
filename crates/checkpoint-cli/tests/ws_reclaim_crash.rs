@@ -2,7 +2,7 @@
 //!
 //! Every crash seam in `checkpoint_format::seam::WS_CRASH_POINTS` is armed in
 //! a child `ckpt` process (the production protocol: `CHECKPOINT_ALLOW_CRASH_POINTS=1`
-//! plus `CHECKPOINT_CRASH_AT=<seam>`), which aborts at that exact boundary.
+//! plus `CHECKPOINT_CRASH_AT=<seam>`), which is killed at that exact boundary.
 //! The parent then inspects what a cold reader would find and proves the
 //! law the reclaim protocol promises: the tree is either still in place, or
 //! it is in the trash area and the registry record says `reclaiming` with
@@ -175,7 +175,7 @@ fn crash(w: &World, seam: &str, args: &[&str]) -> Out {
         out.stdout,
         out.stderr
     );
-    assert_ne!(out.code, 0, "{seam}: an aborted child cannot exit 0");
+    assert_ne!(out.code, 0, "{seam}: a killed child cannot exit 0");
     out
 }
 

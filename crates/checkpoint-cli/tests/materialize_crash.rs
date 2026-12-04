@@ -2,7 +2,7 @@
 //!
 //! Every crash seam in `checkpoint_format::seam::FRESH_TREE_CRASH_POINTS` is
 //! armed in a child `ckpt` (`CHECKPOINT_ALLOW_CRASH_POINTS=1` plus
-//! `CHECKPOINT_CRASH_AT=<seam>`), which aborts at that exact boundary. Then
+//! `CHECKPOINT_CRASH_AT=<seam>`), which is killed at that exact boundary. Then
 //! a cold look: before the rename the target does not exist and the only
 //! thing left is one `.ckpt-materialize-*` staging directory, which a new
 //! run ignores and which can simply be removed; after it the whole tree is at

@@ -136,7 +136,7 @@ impl Sandbox {
         }
     }
 
-    /// Run with a crash seam armed; the process aborts at the seam.
+    /// Run with a crash seam armed; the process is killed at the seam.
     pub fn ckpt_crash(&self, seam: &str, args: &[&str]) -> Out {
         let output = self
             .command(args)

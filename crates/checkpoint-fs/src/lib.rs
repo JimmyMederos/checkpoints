@@ -37,6 +37,7 @@ pub mod lockfile;
 pub mod mounts;
 pub mod ntfs;
 pub mod path;
+pub mod process;
 pub mod rooted;
 
 pub use backend::{
