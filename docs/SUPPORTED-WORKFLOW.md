@@ -14,9 +14,9 @@ workspace commands (`ws new` without `--recycle`, `--continue`, `--abandon`
 or `--sync`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`); every other `ckpt ws ...` command refuses with
 `cli/unsupported-on-windows`. Windows also refuses trees
 containing symbolic links or junctions; see its other limits in
-[HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). macOS
-runtime support is deferred: the filesystem backend refuses operations with
-`fs/platform-unavailable`.
+[HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
+(APFS, experimental) `init`, `save` and the reading commands run; every other
+command refuses with `cli/unsupported-on-macos`, so restore on Linux for now.
 
 ## Limits
 

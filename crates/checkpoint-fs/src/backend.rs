@@ -795,9 +795,10 @@ pub mod cap_impl;
 #[path = "windows_impl.rs"]
 pub mod windows_impl;
 
-/// The platform-availability fallback:
-/// compiles everywhere else (macOS today) and refuses every operation at
-/// runtime — a certified backend needs evidence, never an assumption.
+/// The platform-availability fallback: selected on unix other than Linux
+/// and macOS (compiled on macOS too, so CI builds it) and refuses every
+/// operation at runtime — a certified backend needs evidence, never an
+/// assumption.
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unavailable_impl.rs"]
 pub mod unavailable_impl;

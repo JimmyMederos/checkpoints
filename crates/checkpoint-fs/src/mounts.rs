@@ -15,7 +15,10 @@
 //! Only Linux has such a table. Elsewhere there is nothing to read and the
 //! answer is "none found" (Windows volume mount points and junctions are
 //! reparse points, which the Windows backend's no-reparse open refuses to
-//! enter and classifies as links; macOS has no certified backend at all).
+//! enter and classifies as links). On macOS a walk that must not cross a
+//! mount compares each directory it opens with its parent, by device
+//! (`DirHandle::open_subdir_no_xdev`): macOS has no bind mounts, so every
+//! mount there is another device.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -167,7 +170,8 @@ pub fn can_refuse_to_cross_mounts() -> bool {
     true
 }
 
-/// No certified backend here: nothing deletes on this platform.
+/// Not claimed here: on macOS nothing that deletes a tree runs yet (the CLI
+/// refuses those verbs), and other platforms have no certified backend.
 #[cfg(not(any(target_os = "linux", windows)))]
 pub fn can_refuse_to_cross_mounts() -> bool {
     false

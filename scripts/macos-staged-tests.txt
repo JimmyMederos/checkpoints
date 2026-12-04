@@ -13,3 +13,41 @@ checkpoint-fs capture_meta 8
 checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 10
 checkpoint-fs name_semantics 6
+checkpoint-fs lib 1
+checkpoint-fs listing_twice 1
+checkpoint-fs guarded_removal 1
+checkpoint-fs removal_witness 1
+checkpoint-fs witness_observed 1
+checkpoint-fs publication_identity 1
+checkpoint-fs public_contract 1
+checkpoint-fs fresh_tree 1
+checkpoint-capture lib 1
+checkpoint-capture capture_lane 1
+checkpoint-capture observe_walk 1
+checkpoint-capture stat_cache 1
+checkpoint-capture state_lane 1
+checkpoint-capture size_report 1
+checkpoint-cas lib 1
+checkpoint-cas blob_reader 1
+checkpoint-cas packs 1
+checkpoint-store lib 1
+checkpoint-store lock 1
+checkpoint-store lock_guard 1
+checkpoint-store read_back 1
+checkpoint-store save_journey 1
+checkpoint-store heads_write 1
+checkpoint-store journal_write 1
+checkpoint-store batched_publish 1
+checkpoint-store packed_publish 1
+checkpoint-store dedup_receipt_guards 1
+checkpoint-store idempotency_above_cap 1
+checkpoint-store broker_pin_admission 1
+checkpoint-store public_contract 1
+checkpoint-store verify_packs 1
+checkpoint-store cas_repair 1
+checkpoint-store entropy_seam 1
+checkpoint-store lock_takeover 1 cases
+checkpoint-store crash_seams 1 cases
+checkpoint-store crash_seams_batch 1 cases
+checkpoint-store crash_seams_packs 1 cases
+checkpoint-cli macos_scope 4

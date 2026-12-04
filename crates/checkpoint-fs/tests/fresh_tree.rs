@@ -2,7 +2,7 @@
 //! Nothing that is already at a name is opened, truncated, written through
 //! or followed; directories are held, not re-walked; a planted link
 //! refuses; `discard` removes only what the build made.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
@@ -71,7 +71,12 @@ fn files_dirs_and_links_are_created_at_their_names_with_their_modes() {
     assert!(tree
         .write_file("outside-made/x", b"x", None, false)
         .is_err());
-    assert!(tree.sync_filesystem().unwrap());
+    // One barrier for the filesystem where the platform has one (Linux's
+    // syncfs); macOS answers `false` and relies on the directory syncs.
+    assert_eq!(
+        tree.sync_filesystem().unwrap(),
+        checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE
+    );
     assert!(tree.sync_directories().unwrap());
 }
 

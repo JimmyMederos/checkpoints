@@ -533,13 +533,19 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   (Windows-only), `verbs/tests/g4_conf_windows.rs`; the
   expected-failing set on a given Windows image is recorded in the CI results
   rather than here.
-- P3. **macOS** (not supported): the workspace compiles, but the filesystem
-  backend is a fail-closed stub that refuses every operation at runtime with
-  `fs/platform-unavailable`. A silently weakened backend would be worse than
-  none; a macOS backend needs macOS evidence first. Test: **[no test]** that
-  runs on macOS; the cross-target `cargo clippy --target aarch64-apple-darwin`
-  and the CI macOS job check that it compiles and that platform-independent
-  tests pass.
+- P3. **macOS** (experimental, APFS): the descriptor backend (`std_impl`,
+  safe rustix `*at` calls) is selected, with Darwin branches: a walk that
+  must not cross a mount compares each opened directory's device with its
+  parent's (macOS has no bind mounts), there is no `syncfs`
+  (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
+  no-replace rename never falls back. The CLI runs only `init`, `save` and
+  the reading verbs there; everything else refuses `cli/unsupported-on-macos`
+  from the command line alone (`checkpoint-cli/src/platform_scope.rs`).
+  Restoring into a directory waits on one APFS Unicode-normalization and
+  case policy. Test: the CI job `test (<runner>, descriptor backend on
+  APFS)` runs `scripts/macos-staged-tests.txt` on case-insensitive and
+  case-sensitive APFS volumes, including `cli/tests/macos_scope.rs` (a disk
+  image mounted inside the project is not saved).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
   the engine's typed conditions, never raw `errno` or NTSTATUS. Test:
   `format/src/os_code.rs` (all).
