@@ -534,6 +534,27 @@ pub fn record_intent(
             checkpoint_format::JsonObject::new(),
         )
     })?;
+    record_intent_at(&rooted, intent)
+}
+
+/// [`record_intent`] through an already held control directory: the record
+/// is published relative to `control` (staged and renamed inside it), never
+/// through a path that could now lead somewhere else. The restore executor
+/// writes every phase of its record this way, through the `restore/` its
+/// caller's exclusive guard was taken in (docs/HAZARDS.md R19).
+pub fn record_intent_at(
+    control: &checkpoint_fs::PlatformRootedDir,
+    intent: &RestoreIntent,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    use checkpoint_format::error::refusal as fmt_refusal;
+    if let Err(why) = intent.validate() {
+        return Err(fmt_refusal(
+            "restore/intent-inconsistent",
+            format!("refusing to record inconsistent restore intent: {why}"),
+            checkpoint_format::JsonObject::new(),
+        ));
+    }
+    let rooted = control;
     let rendered = intent.to_json()?;
     let text = format!("{}\n", render_two_space(&rendered, 0));
     use checkpoint_fs::PublishOptions;
@@ -570,16 +591,38 @@ pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreI
     inspect_intent_at(&rooted)
 }
 
+/// [`inspect_intent`] for the store at `store_root`, looked up WITHOUT
+/// FOLLOWING ANYTHING below it: the store root is opened, and
+/// `restore/restore-intent.json` is read relative to it, no-follow on every
+/// component (`RootedDir::read_file_bounded`). A symbolic link (or anything
+/// but a directory) at `restore`, or anything but a regular file at the
+/// record's name, is an error, never a record read from somewhere else. An
+/// absent store, `restore/` or record is [`RestoreInspection::None`]. For a
+/// caller that holds no guard; a guard holder reads through the guard's own
+/// directory ([`inspect_intent_at`]).
+pub fn inspect_intent_in_store(store_root: &std::path::Path) -> std::io::Result<RestoreInspection> {
+    if !store_root.exists() {
+        return Ok(RestoreInspection::None);
+    }
+    let store = checkpoint_fs::PlatformRootedDir::open(store_root)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    read_record(&store, &format!("restore/{RESTORE_INTENT_FILE}"))
+}
+
 /// [`inspect_intent`] through an already held control directory: the record
 /// is read relative to `control` (no-follow at the name), never by a path
 /// that could now lead somewhere else.
 pub fn inspect_intent_at(
     control: &checkpoint_fs::PlatformRootedDir,
 ) -> std::io::Result<RestoreInspection> {
-    match control.read_file_bounded(
-        RESTORE_INTENT_FILE,
-        checkpoint_fs::budget::ByteBudget::RESTORE_INTENT,
-    ) {
+    read_record(control, RESTORE_INTENT_FILE)
+}
+
+fn read_record(
+    dir: &checkpoint_fs::PlatformRootedDir,
+    rel: &str,
+) -> std::io::Result<RestoreInspection> {
+    match dir.read_file_bounded(rel, checkpoint_fs::budget::ByteBudget::RESTORE_INTENT) {
         Ok(None) => Ok(RestoreInspection::None),
         Ok(Some(bytes)) => {
             // STRICT DECODING: from_utf8_lossy turns corrupt

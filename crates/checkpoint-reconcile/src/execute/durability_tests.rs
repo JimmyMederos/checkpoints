@@ -78,6 +78,7 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
     };
     let args = ExecuteArgs {
         control_dir: control.clone(),
+        control: None,
         dry_run: false,
     };
     let run = |ctx: &RestoreContext| {

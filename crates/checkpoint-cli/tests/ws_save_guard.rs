@@ -92,3 +92,54 @@ fn ws_save_of_another_workspace_runs_beside_an_interrupted_restore() {
         over.stderr
     );
 }
+
+/// HAZARDS R19 (PR #26 review 1, item 2): `ws reclaim --yes` reads the restore
+/// record through the shared restore guard it holds, when it plans and in its
+/// last look before the rename, and a record it cannot inspect refuses the
+/// reclaim (it used to read as "no restore", and the tree was moved). Paused
+/// before the rename, the record's name in the held `restore/` is made a
+/// directory: the reclaim stops, with the tree where it was.
+#[test]
+fn ws_reclaim_refuses_when_the_restore_record_cannot_be_inspected() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let sb = Sandbox::new("reclaim-record-uninspectable");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let child = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "reclaim", "alpha", "--yes", "--json"])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env(
+            "CHECKPOINT_PAUSE_AT",
+            "ws-reclaim:intent-recorded-before-rename",
+        )
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ckpt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "the pause seam never engaged");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::create_dir_all(sb.store().join("restore/restore-intent.json")).unwrap();
+    std::fs::write(&release, b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(output.status.code(), Some(0), "{said}");
+    assert!(said.contains("ws/cannot-tell"), "{said}");
+    assert!(said.contains("cannot be inspected"), "{said}");
+    assert!(tree.join("src/lib.rs").exists(), "the tree was not moved");
+    let trash = sb.ws_dir().join(".ckpt-trash");
+    let moved = std::fs::read_dir(&trash).map_or(0, |entries| entries.count());
+    assert_eq!(moved, 0, "nothing was moved into the trash area");
+}

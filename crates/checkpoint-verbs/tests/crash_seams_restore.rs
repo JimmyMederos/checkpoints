@@ -660,9 +660,10 @@ type CrashCase = (&'static str, fn() -> Result<(), String>);
 
 // ---- crash-child entry points ----------------------------------------------
 
-fn build_args(control: &Path) -> ExecuteArgs {
+fn build_args(control: &Path) -> ExecuteArgs<'static> {
     ExecuteArgs {
         control_dir: control.to_path_buf(),
+        control: None,
         dry_run: false,
     }
 }

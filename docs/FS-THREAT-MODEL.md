@@ -414,16 +414,31 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 - THE RESTORE GUARD IS REACHED THROUGH HELD HANDLES, like `lock.guard`. The
   store root is opened once, `restore/` is created through it and held as a
   child authority (no-follow on every component: a symbolic link at
-  `<store>/restore` is refused `restore/guard-unusable` and nothing is created
-  behind it), and `restore.guard` is opened and created relative to that held
-  directory (`RootedDir::open_lock_file` / `create_lock_file`: the final name
-  never followed, regular files only). The check that the locked file is still
-  the guard goes through the same handles, and a command that holds the guard
-  reads `restore-intent.json` through the held `restore/`, so the lock and the
-  record are in one directory. Tests: `verbs/src/restore_guard.rs` (Unix link
-  and swap cases), `cli/tests/cli/file_verbs/resolve/guard.rs ::
+  `<store>/restore` is refused `restore/guard-unusable`, naming that entry, and
+  nothing is created behind it), and `restore.guard` is opened and created
+  relative to that held directory (`RootedDir::open_lock_file` /
+  `create_lock_file`: the final name never followed, regular files only). A
+  shared hold and a probe open `restore/` read/traverse-only and the probe never
+  creates. After the lock, `<store>/restore` is opened again and must be the
+  held directory (strong identity), then the guard in it must be the locked
+  file. WHAT IS READ AND WRITTEN THROUGH THE HELD `restore/`: the record read
+  by a command that holds the shared guard (the save and head guards, a
+  pointer-only `load`'s head move, `ws reclaim --yes`), and every read and
+  write of the record by the restore executor, which is handed the exclusive
+  guard's directory. NOT THROUGH IT: `--continue` / `--abort` read the record
+  before any guard (`open_restore`), and dry runs, previews and probe-then-check
+  reads look without holding anything; those are unguarded observations, made
+  by a no-follow lookup from the store root (the previews by path, after the
+  probe), and the executor's admission decides. Limits: the identity check is
+  made once, after the lock, so a `restore/` renamed or replaced after it splits
+  exclusion. Tests: `verbs/src/restore_guard.rs` (link, swap, probe and Windows
+  junction cases), `cli/tests/cli/file_verbs/resolve/guard.rs ::
   a_save_refuses_a_linked_restore_directory_and_creates_nothing_behind_it`,
-  `a_save_reads_the_record_beside_the_guard_it_holds` (HAZARDS R19).
+  `a_save_reads_the_record_beside_the_guard_it_holds`,
+  `a_restore_writes_its_record_only_into_the_directory_its_guard_holds`,
+  `continue_and_abort_do_not_read_a_record_through_a_linked_restore_directory`,
+  `cli/tests/ws_save_guard.rs ::
+  ws_reclaim_refuses_when_the_restore_record_cannot_be_inspected` (HAZARDS R19).
 - PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per save
   (up to a pack's 256 MiB only once the store holds more than 64 packs), so a
   backlog is worked off over later saves and a merge cannot hold the lock past

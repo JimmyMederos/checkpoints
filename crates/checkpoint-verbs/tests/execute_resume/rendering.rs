@@ -38,6 +38,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
         &plan,
         &ExecuteArgs {
             control_dir: control.clone(),
+            control: None,
             dry_run: true,
         },
         None,
@@ -576,6 +577,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
         &plan,
         &ExecuteArgs {
             control_dir: control.clone(),
+            control: None,
             dry_run: false,
         },
         Some(&token),

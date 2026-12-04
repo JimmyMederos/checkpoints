@@ -221,6 +221,7 @@ pub fn restore_files(
         &planned.plan,
         &ExecuteArgs {
             control_dir: control_dir.clone(),
+            control: None,
             dry_run: true,
         },
         None,
@@ -254,7 +255,7 @@ pub fn restore_files(
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
-    let _guard = RestoreGuard::acquire(&store_root)?;
+    let guard = RestoreGuard::acquire(&store_root)?;
     let token = confirm_plan(
         &authority,
         &planned.plan,
@@ -273,6 +274,9 @@ pub fn restore_files(
         &planned.plan,
         &ExecuteArgs {
             control_dir,
+            // The executor reads and writes the record only through the
+            // `restore/` the guard was taken in (HAZARDS R19).
+            control: Some(guard.control()),
             dry_run: false,
         },
         Some(&token),

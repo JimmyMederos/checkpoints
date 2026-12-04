@@ -67,9 +67,10 @@ impl RescueSink for FakeRescue {
     }
 }
 
-fn args(control: &Path) -> ExecuteArgs {
+fn args(control: &Path) -> ExecuteArgs<'static> {
     ExecuteArgs {
         control_dir: control.to_path_buf(),
+        control: None,
         dry_run: false,
     }
 }

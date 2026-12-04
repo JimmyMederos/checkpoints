@@ -217,6 +217,33 @@ fn saved_lines(outcome: &SaveOutcome) -> Vec<String> {
 // ws reclaim
 // ---------------------------------------------------------------------
 
+/// The registry a `ws reclaim` (and `ws reclaim --stale`) works with.
+///
+/// THE RESTORE GUARD, SHARED, FOR THE WHOLE RUN (HAZARDS R13 residual): a
+/// restore that begins in a workspace after the reclaim's last look at the
+/// restore record cannot start while a run that may move a tree (`acting`)
+/// holds it, so the tree is not moved out from under a restore that is
+/// writing into it. That run reads the restore record THROUGH the hold
+/// (HAZARDS R19), when it plans and in its last look before the rename: the
+/// record judged is the one in the `restore/` the lock stands in, and one that
+/// cannot be read refuses the reclaim. A look (`--dry-run`, or a run that will
+/// not delete) only asks whether a restore is running and leaves nothing
+/// behind.
+pub(crate) fn reclaim_registry(
+    store_root: &std::path::Path,
+    acting: bool,
+) -> Result<Registry, CliError> {
+    use checkpoint_verbs::restore_guard::RestoreGuard;
+    let registry = Registry::open(store_root);
+    if !acting {
+        RestoreGuard::probe(store_root)?;
+        return Ok(registry);
+    }
+    let hold = std::sync::Arc::new(RestoreGuard::acquire_shared(store_root)?);
+    let read = reclaim::RestoreRecordReader::new(move || hold.inspect_intent());
+    Ok(registry.with_restore_record(read))
+}
+
 pub(crate) fn cmd_ws_reclaim(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
@@ -237,19 +264,7 @@ pub(crate) fn cmd_ws_reclaim(
         ));
     }
     let opened = resolve_store(parsed)?;
-    // THE RESTORE GUARD, SHARED, FOR THE WHOLE RUN (HAZARDS R13 residual): a
-    // restore that begins in this workspace after the reclaim's last look at
-    // the restore record cannot start while the reclaim holds it, so the tree
-    // is not moved out from under a restore that is writing into it. A look
-    // (`--dry-run`, or a run that will not delete) only asks whether a
-    // restore is running and leaves nothing behind.
-    let _restore_hold = if yes && !dry_run {
-        Some(checkpoint_verbs::restore_guard::RestoreGuard::acquire_shared(&opened.root)?)
-    } else {
-        checkpoint_verbs::restore_guard::RestoreGuard::probe(&opened.root)?;
-        None
-    };
-    let registry = Registry::open(&opened.root);
+    let registry = reclaim_registry(&opened.root, yes && !dry_run)?;
     let record = registry.resolve(selector)?;
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let options = ReclaimOptions {

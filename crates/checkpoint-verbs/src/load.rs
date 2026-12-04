@@ -497,6 +497,7 @@ where
     };
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
+        control: None,
         dry_run: true,
     };
     let preview = execute_restore_with(
@@ -573,7 +574,7 @@ where
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
-    let _guard = RestoreGuard::acquire(&store_root)?;
+    let guard = RestoreGuard::acquire(&store_root)?;
     let token = confirm_plan(
         &authority,
         plan,
@@ -589,6 +590,9 @@ where
     };
     let real_args = ExecuteArgs {
         control_dir: store_root.join("restore"),
+        // The executor reads and writes the record only through the
+        // `restore/` the guard was taken in (HAZARDS R19).
+        control: Some(guard.control()),
         dry_run: false,
     };
     let executed = execute_restore_with(

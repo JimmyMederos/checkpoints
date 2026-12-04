@@ -19,8 +19,8 @@ use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_reconcile::{
-    inspect_intent, interrupted_restore_advice, release_record_by_hand, unreadable_intent_advice,
-    Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
+    inspect_intent_in_store, interrupted_restore_advice, release_record_by_hand,
+    unreadable_intent_advice, Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
 };
 use checkpoint_store::Publisher;
 
@@ -104,11 +104,14 @@ fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// Read the record BY PATH, for a caller that holds no guard (it has probed
-/// the guard, or only reads to report). A caller that holds the guard reads
-/// through it instead ([`inspect_held`]).
+/// Read the record for a caller that holds no guard (`open_restore`, before
+/// any guard is taken; a caller that has just probed the guard; or one that
+/// only reads to report): an unguarded observation, looked up from the store
+/// root WITHOUT FOLLOWING anything (`inspect_intent_in_store`), so a link at
+/// `<store>/restore` is an error, never a record read from where it points.
+/// A caller that holds the guard reads through it instead ([`inspect_held`]).
 fn inspect(store_root: &Path) -> Result<RestoreInspection, CheckpointError> {
-    inspect_failed(inspect_intent(&control_dir(store_root)))
+    inspect_failed(inspect_intent_in_store(store_root))
 }
 
 /// Read the record through the `restore/` directory `hold` was taken in, so

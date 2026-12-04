@@ -282,14 +282,9 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let purge_only = parsed.flag_bool("purge-only");
     let opened = resolve_store(parsed)?;
     // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
-    // this run may be moving it (docs/HAZARDS.md R13).
-    let _restore_hold = if yes {
-        Some(checkpoint_verbs::restore_guard::RestoreGuard::acquire_shared(&opened.root)?)
-    } else {
-        checkpoint_verbs::restore_guard::RestoreGuard::probe(&opened.root)?;
-        None
-    };
-    let registry = Registry::open(&opened.root);
+    // this run may be moving it, and the record is read through the hold
+    // (docs/HAZARDS.md R13, R19).
+    let registry = crate::ws_reclaim_verbs::reclaim_registry(&opened.root, yes)?;
     // One acting run per store at a time (a timer overlapping a person).
     let _run_lock = if yes {
         Some(registry.stale_run_lock()?)

@@ -7,6 +7,7 @@ impl Registry {
     pub fn open(store: impl Into<PathBuf>) -> Registry {
         Registry {
             store: store.into(),
+            restore_record: None,
         }
     }
 

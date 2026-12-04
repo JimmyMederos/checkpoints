@@ -542,7 +542,7 @@ impl<'a> Run<'a> {
         // (the rescue above can take long).
         pause_point("ws-reclaim:intent-recorded-before-rename");
         if let Some(blocker) =
-            super::interrupted_restore_blocker(&self.store, Path::new(&record.path))
+            super::interrupted_restore_blocker(self.registry, Path::new(&record.path))
         {
             let _ = self.rollback_intent();
             return Err(refusal(blocker.code, blocker.message, JsonObject::new()));

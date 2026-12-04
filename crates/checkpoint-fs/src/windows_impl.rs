@@ -602,10 +602,8 @@ fn kind_of_attributes(attributes: u32) -> EntryKind {
 impl DirHandle for WinDir {
     fn open_root(path: &Path) -> io::Result<Self> {
         // Authority acquisition: the one ambient-path resolution in the
-        // crate. Follows a symlinked root path like an ordinary path
-        // resolution + open would (no OPEN_REPARSE_POINT here);
+        // crate; a symlinked root path is followed (no OPEN_REPARSE_POINT).
         // FILE_FLAG_BACKUP_SEMANTICS is what permits opening a directory.
-        //
         // Through `std` rather than a raw `CreateFileW`: std prefixes a path
         // longer than MAX_PATH with `\?\`, so a project whose own path is
         // over 260 characters opens; the raw call refused it as "not found".
@@ -620,25 +618,22 @@ impl DirHandle for WinDir {
         Ok(WinDir { file })
     }
 
-    /// Refusing to cross a mount is what every Windows open here already
-    /// does: a volume mount point and a junction are reparse points, and
-    /// `OBJ_DONT_REPARSE` refuses any reparse point at the named component
-    /// (reported as the no-follow refusal, never a descent). So the
-    /// no-cross-mount open IS the no-follow open; there is no weaker one to
-    /// fall back to. (Linux needs `openat2` for the same guarantee because a
-    /// bind mount is not a link.)
+    /// Every open here already refuses a mount: a volume mount point and a
+    /// junction are reparse points, which `OBJ_DONT_REPARSE` refuses at the
+    /// named component. So the no-cross-mount open IS the no-follow open.
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         self.open_subdir(name)
     }
 
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
-        let file = nt_open(
-            self.raw(),
-            name,
-            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_FILE,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE,
-        )?;
+        let access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_FILE;
+        let file = nt_open(self.raw(), name, access, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+        Ok(WinDir { file })
+    }
+
+    fn open_subdir_read(&self, name: &OsStr) -> io::Result<Self> {
+        let access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+        let file = nt_open(self.raw(), name, access, FILE_OPEN, FILE_DIRECTORY_FILE)?;
         Ok(WinDir { file })
     }
 
@@ -1069,6 +1064,10 @@ impl DirHandle for WinDir {
 
     fn held_path(&self) -> io::Result<Option<PathBuf>> {
         handle_path_as(&self.file, VOLUME_NAME_GUID).map(Some)
+    }
+
+    fn file_id(&self) -> io::Result<crate::backend::FileId> {
+        publication_identity(&self.file).map(crate::backend::FileId)
     }
 
     fn identity(&self) -> io::Result<HandleIdentity> {

@@ -1,0 +1,167 @@
+//! What a reclaim reads of the store's restore record, and the blocker it
+//! raises for an interrupted restore inside the tree it would delete.
+//!
+//! A destructive `ws reclaim` holds the restore guard shared for its whole run
+//! and reads the record THROUGH THAT GUARD ([`Registry::with_restore_record`]),
+//! both when it plans and in its last look before the rename, so the record it
+//! judges is the one in the `restore/` directory its lock stands in
+//! (docs/HAZARDS.md R19). Given no reader (a look, a stale reclaim, a recycle)
+//! the record is looked up from the store root without following anything
+//! (`inspect_intent_in_store`). Either way a record that cannot be read is
+//! never taken for "no restore": it blocks the reclaim as cannot-tell.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use checkpoint_reconcile::RestoreInspection;
+
+use super::Blocker;
+use crate::registry::Registry;
+
+/// Reads the store's restore record for a reclaim: in the CLI, through the
+/// shared restore guard the command holds.
+#[derive(Clone)]
+pub struct RestoreRecordReader(Arc<dyn Fn() -> std::io::Result<RestoreInspection> + Send + Sync>);
+
+impl RestoreRecordReader {
+    pub fn new(
+        read: impl Fn() -> std::io::Result<RestoreInspection> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(read))
+    }
+}
+
+impl std::fmt::Debug for RestoreRecordReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestoreRecordReader")
+    }
+}
+
+impl Registry {
+    /// This registry, reading the store's restore record with `reader` (the
+    /// guard the caller holds) for every reclaim check, never by path.
+    pub fn with_restore_record(mut self, reader: RestoreRecordReader) -> Registry {
+        self.restore_record = Some(reader);
+        self
+    }
+
+    fn read_restore_record(&self) -> std::io::Result<RestoreInspection> {
+        match &self.restore_record {
+            Some(reader) => (reader.0)(),
+            None => checkpoint_reconcile::inspect_intent_in_store(self.store()),
+        }
+    }
+}
+
+/// An interrupted restore (`restore/restore-intent.json` in the store) whose
+/// directory is this workspace or lies inside it. Reclaiming deletes that
+/// directory, after which `--continue` and `--abort` have nothing to act on and
+/// the record blocks `ckpt save` and every restore for good, so the reclaim
+/// refuses until the restore is finished, undone, or the record is moved aside
+/// by hand. A record that cannot be inspected refuses too (cannot tell): it
+/// may be exactly that restore. Reads the record; changes nothing.
+pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> Option<Blocker> {
+    use checkpoint_reconcile::{interrupted_restore_advice, release_record_by_hand};
+    let control_dir = registry.store().join("restore");
+    let prior = match registry.read_restore_record() {
+        Ok(RestoreInspection::Incomplete(prior)) => prior,
+        Ok(_) => return None,
+        Err(error) => {
+            return Some(Blocker::cannot_tell(
+                "ws/cannot-tell",
+                format!(
+                    "the store's restore record ({}) cannot be inspected ({error}), so ckpt \
+                     cannot tell whether a restore into this workspace was interrupted; \
+                     nothing was changed. Make it readable (or, if it is not a directory with \
+                     a regular file in it, move `{}` aside) and run this again",
+                    control_dir
+                        .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE)
+                        .display(),
+                    control_dir.display(),
+                ),
+            ))
+        }
+    };
+    let recorded = prior.root.strip_prefix(r"\\?\").unwrap_or(&prior.root);
+    let root = PathBuf::from(recorded);
+    let real_tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.to_path_buf());
+    let real_tree = PathBuf::from(
+        real_tree
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| real_tree.to_string_lossy().into_owned()),
+    );
+    if !(root == real_tree
+        || root.starts_with(&real_tree)
+        || root == tree
+        || root.starts_with(tree))
+    {
+        return None;
+    }
+    let advice = interrupted_restore_advice(&prior, &control_dir);
+    let way = match &prior.lineage {
+        Some(lineage) => format!(
+            "Finish or undo it first: `ckpt {verb} --continue` or `ckpt {verb} --abort` (add \
+             --dry-run to look). If you mean to let go of it instead, {}",
+            release_record_by_hand(&prior, &control_dir),
+            verb = lineage.target.verb
+        ),
+        None => advice.recover.clone(),
+    };
+    Some(Blocker::verdict(
+        "ws/restore-interrupted-here",
+        format!(
+            "a restore into {} (inside this workspace) was interrupted and its record is in the \
+             store at {}. Reclaiming the workspace deletes that directory, after which \
+             `--continue` and `--abort` could not act on it and the record would block `ckpt \
+             save` and every restore from this store. {way}",
+            root.display(),
+            control_dir
+                .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE)
+                .display(),
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reclaim reads the record through the reader it was given, and an
+    /// inspection that fails is never taken for "no restore".
+    #[test]
+    fn the_given_reader_is_used_and_a_failed_inspection_blocks() {
+        let store = std::env::temp_dir().join(format!(
+            "ckpt-reclaim-record-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&store).unwrap();
+        let tree = store.join("tree");
+        // Nothing at the path: by path, nothing blocks.
+        assert!(interrupted_restore_blocker(&Registry::open(&store), &tree).is_none());
+        let failing = Registry::open(&store).with_restore_record(RestoreRecordReader::new(|| {
+            Err(std::io::Error::other("the held directory cannot be read"))
+        }));
+        let blocker = interrupted_restore_blocker(&failing, &tree).expect("a failure blocks");
+        assert!(blocker.cannot_tell, "{blocker:?}");
+        assert!(
+            blocker.message.contains("cannot be read"),
+            "{}",
+            blocker.message
+        );
+        // A link at `restore` is an inspection failure by path too, never a
+        // record read from where it points.
+        #[cfg(unix)]
+        {
+            let elsewhere = store.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, store.join("restore")).unwrap();
+            let blocker = interrupted_restore_blocker(&Registry::open(&store), &tree)
+                .expect("a linked restore directory blocks");
+            assert!(blocker.cannot_tell, "{blocker:?}");
+        }
+        let _ = std::fs::remove_dir_all(&store);
+    }
+}
