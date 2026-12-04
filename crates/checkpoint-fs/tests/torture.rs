@@ -183,6 +183,7 @@ fn hostile_path_shapes_are_refused_before_any_syscall() {
 /// A wrong constant is SILENT containment loss (a draft had O_LARGEFILE
 /// where O_NOFOLLOW belonged, and the escape tests caught it). Pin the
 /// values against the kernel UAPI header textually as a second layer.
+#[cfg(target_os = "linux")]
 #[test]
 fn open_flag_constants_match_kernel_uapi() {
     // FAIL HARD when the precondition is absent: the header ships with
@@ -551,6 +552,7 @@ fn special_files_presented_as_regular_are_typed_refusals() {
 
 // ------------------------------------------------ A6: case/Unicode pairs
 
+#[cfg(target_os = "linux")]
 #[test]
 fn case_and_unicode_colliding_names_are_exactly_addressed() {
     let tmp = TempDir::new("names");
@@ -589,6 +591,57 @@ fn case_and_unicode_colliding_names_are_exactly_addressed() {
         let mut expect: Vec<String> = pairs.iter().map(|(n, _)| n.to_string()).collect();
         expect.sort();
         assert_eq!(listed, expect, "all four colliding names enumerate");
+    });
+}
+
+/// macOS, APFS: NFC and NFD spellings are ONE name on both variants, and
+/// names differing only in case are one name on a case-insensitive volume.
+/// The rooted reads must agree with the volume: each spelling reads the file
+/// the volume maps it to, and the listing shows each file once, under the
+/// spelling it was created with (APFS preserves it). Which case rule this
+/// volume has is asked of the volume itself, by a real lookup.
+#[cfg(target_os = "macos")]
+#[test]
+fn case_and_unicode_colliding_names_follow_the_volume() {
+    let tmp = TempDir::new("names");
+    for_both_backends!(tmp, |rooted, base| {
+        let pairs_dir = base.join("root").join("pairs");
+        std::fs::create_dir_all(&pairs_dir).unwrap();
+        std::fs::write(pairs_dir.join("README"), b"upper").unwrap();
+        let insensitive = pairs_dir.join("readme").exists();
+        std::fs::write(pairs_dir.join("readme"), b"lower").unwrap();
+        std::fs::write(pairs_dir.join("caf\u{e9}"), b"nfc").unwrap(); // NFC
+        std::fs::write(pairs_dir.join("cafe\u{301}"), b"nfd").unwrap(); // NFD, the same name
+        let readme_upper: &[u8] = if insensitive { b"lower" } else { b"upper" };
+        for (name, bytes) in [
+            ("README", readme_upper),
+            ("readme", b"lower"),
+            ("caf\u{e9}", b"nfd"),
+            ("cafe\u{301}", b"nfd"),
+        ] {
+            let got = rooted
+                .read_file_bounded(&format!("pairs/{name}"), ByteBudget::RECORD)
+                .unwrap()
+                .expect("present");
+            assert_eq!(
+                got, bytes,
+                "name {name:?} reads the file the volume maps it to"
+            );
+        }
+        let mut listed: Vec<String> = rooted
+            .read_dir("pairs")
+            .unwrap()
+            .expect("pairs present")
+            .into_iter()
+            .map(|e| e.name.into_string().unwrap())
+            .collect();
+        listed.sort();
+        let mut expect = vec!["README".to_string(), "caf\u{e9}".to_string()];
+        if !insensitive {
+            expect.push("readme".to_string());
+        }
+        expect.sort();
+        assert_eq!(listed, expect, "each file once, as it was created");
     });
 }
 
