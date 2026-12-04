@@ -177,7 +177,7 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
 /// GIT_WORK_TREE=<tree> git read-tree -u --reset <commit>`. git applies the
 /// repository's conversions and filters; nobody sees the tree; P/index is
 /// written through `P/index.lock`, also private. Unless the repository sets
-/// `checkout.workers` itself (asked of the common directory), git writes the files with one worker per
+/// `checkout.workers` itself (asked where the checkout runs), git writes the files with one worker per
 /// logical CPU (`checkout.workers=0`; git keeps checkouts under
 /// `checkout.thresholdForParallelism` files sequential): about 2.5 times
 /// faster than one worker for a few thousand files on Windows, where every
@@ -192,14 +192,20 @@ pub(crate) fn checkout(
         ("GIT_DIR", private.as_os_str()),
         ("GIT_WORK_TREE", tree.as_os_str()),
     ];
-    // The repository's setting, read where its other settings are (the
-    // common directory; a `config.worktree` of the invoking worktree is not
-    // consulted for this preference). Set, or not answered: git's own
-    // setting stands.
-    let configured = !matches!(
-        gitio::config_get(common, "checkout.workers"),
-        gitio::Answer::No
-    );
+    let _ = common;
+    // Asked where the checkout runs (P, with its copy of the invoking
+    // worktree's `config.worktree` and its own HEAD for `onbranch:`
+    // includes): `git config` exits 1 when the key is not set there;
+    // anything else (set, or an error) leaves git's own setting alone.
+    let configured = crate::git::run_raw(
+        tree,
+        &[],
+        &env,
+        None,
+        None,
+        &["config", "--get", "checkout.workers"],
+    )
+    .map_or(true, |out| out.code != 1);
     let workers: &[&str] = if configured {
         &[]
     } else {

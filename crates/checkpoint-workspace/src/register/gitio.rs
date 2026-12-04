@@ -237,16 +237,18 @@ pub(crate) fn read_head(path: &Path) -> Answer<Head> {
 /// One git config value of the repository at `root` (`git config --get`).
 /// No: unset (git's exit 1, nothing on stderr).
 pub(crate) fn config_get(root: &Path, key: &str) -> Answer<String> {
-    if let Some(rows) = scoped_listing(root, key) {
-        return match rows {
-            Answer::Yes(rows) => match last_value(&rows, key) {
+    // From the scope's listing when it was read; a listing that could not
+    // be (an unrelated value that is not UTF-8, say) leaves this key to git.
+    match scoped_listing(root, key) {
+        Some(Answer::Yes(rows)) => {
+            return match values(&rows, key).last() {
                 // Trimmed as the answer read from git's output is.
-                Some(value) => Answer::Yes(value.as_deref().unwrap_or("").trim().to_string()),
+                Some(value) => Answer::Yes(value.unwrap_or("").trim().to_string()),
                 None => Answer::No,
-            },
-            Answer::No => Answer::No,
-            Answer::Unknown(why) => Answer::Unknown(why),
-        };
+            };
+        }
+        Some(Answer::No) => return Answer::No,
+        Some(Answer::Unknown(_)) | None => {}
     }
     let out = match run(root, &[], None, &["config", "--get", key]) {
         Ok(out) => out,
@@ -271,22 +273,22 @@ pub(crate) fn config_get(root: &Path, key: &str) -> Answer<String> {
 /// empty stderr). Unknown: anything else, an invalid boolean included (git
 /// exits 128 naming it).
 pub(crate) fn config_bool(root: &Path, key: &str) -> Answer<()> {
-    if let Some(rows) = scoped_listing(root, key) {
-        return match rows {
-            Answer::Yes(rows) => match last_value(&rows, key) {
-                None => Answer::No,
-                Some(value) => match parse_bool(value.as_deref()) {
-                    Some(true) => Answer::Yes(()),
-                    Some(false) => Answer::No,
-                    None => Answer::Unknown(format!(
-                        "{key} is not a boolean git accepts ({:?})",
-                        value.as_deref().unwrap_or("")
-                    )),
-                },
-            },
-            Answer::No => Answer::No,
-            Answer::Unknown(why) => Answer::Unknown(why),
-        };
+    // From the scope's listing only when every value set is a plain
+    // spelling (git checks each one, and its integer rules are its own);
+    // anything else, or a listing that could not be read, is asked of git.
+    match scoped_listing(root, key) {
+        Some(Answer::Yes(rows)) => {
+            let set = values(&rows, key);
+            let plain: Option<Vec<bool>> = set.iter().map(|v| plain_bool(*v)).collect();
+            match plain.as_deref() {
+                Some([]) => return Answer::No,
+                Some([.., true]) => return Answer::Yes(()),
+                Some([.., false]) => return Answer::No,
+                None => {}
+            }
+        }
+        Some(Answer::No) => return Answer::No,
+        Some(Answer::Unknown(_)) | None => {}
     }
     let out = match run(root, &[], None, &["config", "--type=bool", "--get", key]) {
         Ok(out) => out,
@@ -394,34 +396,29 @@ fn scoped_listing(root: &Path, key: &str) -> Option<Answer<Listing>> {
     open.then(|| config_list(root, &[]))
 }
 
-/// The value `git config --get` prints: the last one set (keys compared as
-/// git compares `section.name`, ignoring case).
-fn last_value<'a>(rows: &'a Listing, key: &str) -> Option<&'a Option<String>> {
+/// Every value set for `key`, in git's order (the last is the one
+/// `git config --get` prints; keys compared as git compares `section.name`,
+/// ignoring case). `None`: a key set with no value.
+fn values<'a>(rows: &'a Listing, key: &str) -> Vec<Option<&'a str>> {
     rows.iter()
-        .rev()
-        .find(|(_, k, _)| k.eq_ignore_ascii_case(key))
-        .map(|(_, _, v)| v)
+        .filter(|(_, k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, _, v)| v.as_deref())
+        .collect()
 }
 
-/// A boolean as git reads one (`git_config_bool`): a valueless key is true;
-/// an empty value false; `true`/`yes`/`on` and `false`/`no`/`off` in any
-/// case; otherwise an integer (an optional sign, a `k`, `m` or `g` unit),
-/// true when not zero. `None`: git would refuse it.
-fn parse_bool(value: Option<&str>) -> Option<bool> {
+/// A boolean spelled so plainly that git reads it the same way whatever
+/// its version: a valueless key, an empty value, `true`/`yes`/`on`/`1` or
+/// `false`/`no`/`off`/`0` in any case. `None`: anything else (another
+/// integer, a unit, spaces): git decides.
+fn plain_bool(value: Option<&str>) -> Option<bool> {
     let Some(value) = value else {
         return Some(true);
     };
     match value.to_ascii_lowercase().as_str() {
-        "" | "false" | "no" | "off" => return Some(false),
-        "true" | "yes" | "on" => return Some(true),
-        _ => {}
+        "" | "false" | "no" | "off" | "0" => Some(false),
+        "true" | "yes" | "on" | "1" => Some(true),
+        _ => None,
     }
-    let text = value.trim_start();
-    let digits = match text.char_indices().last() {
-        Some((i, c)) if matches!(c.to_ascii_lowercase(), 'k' | 'm' | 'g') => &text[..i],
-        _ => text,
-    };
-    digits.parse::<i64>().ok().map(|n| n != 0)
 }
 
 fn config_list_uncached(root: &Path, args: &[&str]) -> Answer<Listing> {
@@ -688,7 +685,22 @@ mod tests {
         };
         // Every value, asked of git and of a scope's listing: the same.
         for value in [
-            "yes", "1", "TRUE", "off", "", "0", "-3", "2k", "maybe", "1x", " 7",
+            "yes",
+            "1",
+            "TRUE",
+            "off",
+            "",
+            "0",
+            "-3",
+            "2k",
+            "2g",
+            "maybe",
+            "1x",
+            " 7",
+            "0x1",
+            "08",
+            "2147483648",
+            "\u{a0}1",
         ] {
             set("core.sparseCheckout", value);
             let direct = config_bool(&base, "core.sparsecheckout");
@@ -708,12 +720,21 @@ mod tests {
             };
             assert_eq!(direct, scoped, "{value:?}");
         }
-        // A valueless key and a repeated key.
+        // A valueless key, a repeated key, and a key whose first value git
+        // refuses although its last is plain (git checks every value; a key
+        // git does not read at startup, so the rest of git still runs).
         std::fs::write(
             base.join(".git/config"),
-            "[core]\n\trepositoryformatversion = 0\n\tsparseCheckout\n[extensions]\n\tpartialClone = a\n\tpartialClone = b\n",
+            "[core]\n\trepositoryformatversion = 0\n\tsparseCheckout\n[extensions]\n\tpartialClone = a\n\tpartialClone = b\n[ckpttest]\n\tflag = bogus\n\tflag = false\n",
         )
         .unwrap();
+        let direct = config_bool(&base, "ckpttest.flag");
+        let scoped = {
+            let _scope = ConfigScope::enter();
+            config_bool(&base, "ckpttest.flag")
+        };
+        assert!(matches!(direct, Answer::Unknown(_)), "{direct:?}");
+        assert!(matches!(scoped, Answer::Unknown(_)), "{scoped:?}");
         for key in [
             "core.sparsecheckout",
             "extensions.partialclone",
