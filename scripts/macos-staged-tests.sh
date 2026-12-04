@@ -19,13 +19,14 @@
 # it proves fails here instead of passing with less. TMPDIR points
 # into the volume, so the tests' temporary trees are on it,
 # CKPT_TEST_APFS_CASE tells the name-semantics test which case rule to
-# expect, and CKPT_TEST_HDIUTIL lets the CLI suite attach a disk image.
+# expect, CKPT_TEST_HDIUTIL lets the CLI suite attach a disk image, and
+# CKPT_TEST_WRITE_HOME lets it use a scratch directory in $HOME.
 set -euo pipefail
 
 tmp=${1:?usage: macos-staged-tests.sh <volume tmp dir> <sensitive|insensitive>}
 case_rule=${2:?usage: macos-staged-tests.sh <volume tmp dir> <sensitive|insensitive>}
 list="$(dirname "$0")/macos-staged-tests.txt"
-export TMPDIR="$tmp" CKPT_TEST_APFS_CASE="$case_rule" CKPT_TEST_HDIUTIL=1
+export TMPDIR="$tmp" CKPT_TEST_APFS_CASE="$case_rule" CKPT_TEST_HDIUTIL=1 CKPT_TEST_WRITE_HOME=1
 
 status=0
 while read -r package target count kind; do

@@ -23,6 +23,7 @@ checkpoint-fs witness_observed 1
 checkpoint-fs publication_identity 1
 checkpoint-fs public_contract 5
 checkpoint-fs fresh_tree 7
+checkpoint-fs ancestry 2
 checkpoint-capture lib 30
 checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10
@@ -49,7 +50,7 @@ checkpoint-store lock_takeover 1 cases
 checkpoint-store crash_seams 11 cases
 checkpoint-store crash_seams_batch 9 cases
 checkpoint-store crash_seams_packs 9 cases
-checkpoint-cli macos_scope 8
+checkpoint-cli macos_scope 9
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1

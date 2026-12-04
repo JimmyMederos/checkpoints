@@ -367,6 +367,18 @@ impl DirHandle for StdDir {
         Ok(StdDir::new(file))
     }
 
+    fn open_parent(&self) -> io::Result<Self> {
+        // On Linux a path-only handle: enough for `fstat` and a further
+        // `..`, and it needs no read permission on the ancestor (a project
+        // under a 0711 directory). Darwin has no O_PATH, so it reads.
+        #[cfg(target_os = "linux")]
+        let extra = OFlags::DIRECTORY | OFlags::PATH;
+        #[cfg(not(target_os = "linux"))]
+        let extra = OFlags::DIRECTORY;
+        let file = self.open_child(OsStr::new(".."), extra)?;
+        Ok(StdDir::new(file))
+    }
+
     #[cfg(target_os = "linux")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {

@@ -517,6 +517,22 @@ pub trait DirHandle: Sized {
         ))
     }
 
+    /// Open this directory's parent (`..` resolved by the kernel from the
+    /// held handle, never from a name), for walking a held directory's
+    /// ancestry. The handle may be path-only (Linux `O_PATH`): use it for
+    /// [`DirHandle::identity`] and a further `open_parent`, nothing else.
+    /// `Unsupported` where the platform has no such open (Windows, where a
+    /// held directory's path cannot be renamed anyway).
+    fn open_parent(&self) -> io::Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this backend cannot open a directory's parent by handle",
+        ))
+    }
+
     /// Whether the direct child `name` (not followed) is the root of a mount,
     /// as the kernel reports it (`statx` `STATX_ATTR_MOUNT_ROOT`). `None`
     /// where the platform or the running kernel does not say (the attribute

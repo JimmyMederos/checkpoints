@@ -46,6 +46,11 @@ impl DirHandle for FailSyncDir {
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
         self.0.open_subdir(name).map(FailSyncDir)
     }
+    // On macOS every authority refuses to cross a mount, so its opens come
+    // here (UNPRIVILEGED_MOUNTS).
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        self.0.open_subdir_no_xdev(name).map(FailSyncDir)
+    }
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
         self.0.open_file(name)
     }

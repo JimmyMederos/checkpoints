@@ -125,9 +125,9 @@ pub(super) fn acquire_store_root(
 
     // Validate/resolve the final component WITHOUT following symlinks (C3):
     // lstat through the pinned handle answers what the NAME currently is.
-    match parent.metadata(name)? {
+    let existed = match parent.metadata(name)? {
         Some(meta) => match meta.kind {
-            EntryKind::Dir => {}
+            EntryKind::Dir => true,
             // Dangling or not — a symlinked store root is refused, never
             // followed: an attacker controlling the parent must not be able
             // to redirect the store onto a directory of their choosing.
@@ -140,14 +140,24 @@ pub(super) fn acquire_store_root(
                 ))
             }
         },
-        None => parent.ensure_dir_all(name)?,
-    }
+        None => {
+            parent.ensure_dir_all(name)?;
+            false
+        }
+    };
 
     // Open the created/existing store root as a rooted authority THROUGH the
     // parent handle: no-follow on the name (a symlink swapped into the race
     // window fails typed `fs/type-mismatch`, never followed), identity
-    // witnessed exactly like any authority acquisition (R2).
-    parent.open_child_root(name)
+    // witnessed exactly like any authority acquisition (R2). An existing
+    // store directory the caller named may be a mount of its own (a store on
+    // its own volume); one this run created is refused if a mount appears
+    // there. Beneath it the authority keeps the platform's mount policy.
+    if existed {
+        parent.open_child_root_across_mounts(name)
+    } else {
+        parent.open_child_root(name)
+    }
 }
 
 /// Acquire authority over the store-root PARENT without any AMBIENT MUTATION
@@ -207,9 +217,9 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
     };
     let mut authority = PlatformRootedDir::open(&anchor_path)?;
     for component in &components {
-        match authority.metadata(component)? {
+        let existed = match authority.metadata(component)? {
             Some(meta) => match meta.kind {
-                EntryKind::Dir => {}
+                EntryKind::Dir => true,
                 EntryKind::Symlink => return Err(store_parent_symlink(parent_path)),
                 other => {
                     return Err(checkpoint_fs::error::type_mismatch(
@@ -224,9 +234,18 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
                 // ambient recursive ensure. The reopen inside type-checks
                 // whatever won a creation race.
                 authority.ensure_dir_all(component)?;
+                false
             }
-        }
-        authority = authority.open_child_root(component)?;
+        };
+        // The path the caller named may run across mounts (on macOS, the
+        // firmlink into /Users, a volume under /Volumes): an existing
+        // component is entered whatever it is mounted on. A component this
+        // run created must not turn out to be a mount.
+        authority = if existed {
+            authority.open_child_root_across_mounts(component)?
+        } else {
+            authority.open_child_root(component)?
+        };
     }
     Ok(authority)
 }

@@ -27,6 +27,9 @@ impl DirHandle for RaceDir {
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
         self.0.open_subdir(name).map(RaceDir)
     }
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        self.0.open_subdir_no_xdev(name).map(RaceDir)
+    }
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
         self.0.open_file(name)
     }

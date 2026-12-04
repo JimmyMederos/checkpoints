@@ -542,6 +542,9 @@ fn a_volume_mounted_inside_the_store_is_never_written() {
             outcome.stdout,
             outcome.stderr
         );
+        // Staging needs `tmp/`, so a volume over it refuses the save. The
+        // stat cache is optional: a volume over `cache/` only means this
+        // save neither reads nor writes it, and the save still publishes.
         if member == "tmp" {
             assert_ne!(outcome.code, 0, "{}", outcome.stdout);
             assert!(
@@ -549,7 +552,52 @@ fn a_volume_mounted_inside_the_store_is_never_written() {
                 "{}",
                 outcome.stderr
             );
+        } else {
+            assert_eq!(outcome.code, 0, "{}{}", outcome.stdout, outcome.stderr);
+            let log = ckpt(&project, &["log"]);
+            assert!(log.stdout.contains(round), "{}", log.stdout);
         }
         drop(attached);
     }
+}
+
+/// A store under the account's home: on macOS `/Users` is a firmlink from
+/// the sealed system volume into the data volume, so the path init walks
+/// from `/` crosses a mount on its way. Init enters the directories the path
+/// names whatever they are mounted on (only a directory it creates itself
+/// must not be a mount), and save then works there. With
+/// `CKPT_TEST_WRITE_HOME=1` it uses a scratch directory in `$HOME` (removed
+/// afterwards); without it the test says SKIPPED.
+#[test]
+fn a_project_under_the_home_firmlink_initialises_and_saves() {
+    if std::env::var_os("CKPT_TEST_WRITE_HOME").is_none_or(|v| v != "1") {
+        println!(
+            "SKIPPED a_project_under_the_home_firmlink_initialises_and_saves: \
+             set CKPT_TEST_WRITE_HOME=1 to let it write a scratch directory in $HOME"
+        );
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let scratch = Scratch(home.join(format!(".ckpt-mac-test-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&scratch.0);
+    let project = scratch.0.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("README.md"), b"hello\n").unwrap();
+    ok(&project, &["init", "--project", "home"]);
+    ok(&project, &["save", "-m", "in home"]);
+    let log = ok(&project, &["log"]);
+    assert!(log.stdout.contains("in home"), "{}", log.stdout);
+    // A store named by an absolute path in a directory init has to create.
+    let elsewhere = scratch.0.join("new").join("deeper").join(".checkpoints");
+    ok(
+        &project,
+        &[
+            "init",
+            "--project",
+            "home",
+            "--store",
+            elsewhere.to_str().unwrap(),
+        ],
+    );
+    assert!(elsewhere.is_dir());
 }

@@ -123,11 +123,24 @@ fn refuse_root_in_store(
     store_identity: checkpoint_fs::HandleIdentity,
     store_path: &std::path::Path,
 ) -> Result<(), CheckpointError> {
+    // Ancestry is read from the held root handle (`..` opened by the kernel
+    // from the directory itself), so it describes the very directory the
+    // capture walks, whatever happens to any path meanwhile. Where the
+    // backend cannot open a parent by handle (Windows), the held root pins
+    // its path against rename (W11), so the canonical paths describe it.
+    // Any failure to establish the relationship refuses the save.
     let inside = root.identity() == store_identity
-        || matches!(
-            (std::fs::canonicalize(root_path), std::fs::canonicalize(store_path)),
-            (Ok(root), Ok(store)) if root.starts_with(&store)
-        );
+        || match root.ancestor_identities()? {
+            Some(ancestors) => ancestors.contains(&store_identity),
+            None => {
+                let canonical = |path: &std::path::Path| {
+                    std::fs::canonicalize(path).map_err(|e| {
+                        checkpoint_fs::error::io(e, "resolve", &path.display().to_string())
+                    })
+                };
+                canonical(root_path)?.starts_with(canonical(store_path)?)
+            }
+        };
     if !inside {
         return Ok(());
     }
