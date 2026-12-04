@@ -799,6 +799,24 @@ Changes the registry record only, never the tree.",
         examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
     },
     Verb {
+        name: "ws verify",
+        group: Group::Workspaces,
+        summary: "check a workspace `ws new` made without a sync",
+        usage: &["ckpt ws verify <name|id|path> [--store <dir>] [--json]"],
+        about: "\
+`ws new` does not sync a new tree by default, so a power loss soon after
+can leave a file empty or torn while git still calls it unmodified (git
+compares stat data, not bytes). `ws list` and `ws status` flag such a
+workspace once the machine has restarted, or always where a restart cannot
+be told. This hashes every file git calls unmodified and compares it with
+git's index. When all match, their bytes are made durable and the flag is
+cleared; files that do not match are named, with how to restore each, and
+nothing is changed. Files git already sees as modified are left alone.",
+        flags: &[],
+        exit: "0 when verified or there was nothing to do, 1 when torn files were found.",
+        examples: &["ckpt ws verify agent-2"],
+    },
+    Verb {
         name: "ws reclaim",
         group: Group::Workspaces,
         summary: "delete a workspace's tree (experimental; see known limits)",
@@ -1057,36 +1075,6 @@ marker names. `ckpt help ws <subcommand>` describes each one.",
     out
 }
 
-const OPTIONS_PAGE: &str = "\
-ckpt options accepted by every command that opens a store
-
-  --store <dir>         the store. Default: the nearest .checkpoints found by
-                        walking up from here, stopping at a filesystem
-                        boundary and above your home directory.
-  --json                print exactly one JSON document on stdout, for every
-                        outcome, success or refusal (see docs/CLI.md).
-  --lock-timeout <secs> how long a command that writes waits for another
-                        writer to finish (default 30; 0 = do not wait; also
-                        CKPT_LOCK_TIMEOUT, the flag wins).
-  --project <id>        refuse unless the store belongs to this project.
-  --key-file <path>     key for sealed environment values (or the variable
-                        CHECKPOINT_ENV_KEY). One rule for both: exactly 32
-                        bytes are the key as they are; otherwise the text,
-                        trimmed of surrounding whitespace, is decoded when
-                        it is strict base64 (standard alphabet, = padding,
-                        nothing else) of exactly 32 bytes; anything else is
-                        a passphrase, stretched with scrypt against the
-                        store's own salt. A store sealed under an older
-                        reading of the same key still opens, with a warning
-                        (CHECKPOINT_NO_LEGACY_KEYS=1 turns that off; see
-                        docs/CLI.md).
-  --help                print help for the command instead of running it.
-
-Exit codes: 0 ok, 1 refused (nothing was changed), 2 usage error, 3 cannot
-tell (verify, prove, ws status: something could not be read), 4 store busy
-(another writer held the lock for the whole --lock-timeout; nothing was
-changed, run it again).";
-
 /// The flags `command` (`save`, `ws list`, ...) takes: its own and the common
 /// ones. `None` for a name with no page.
 pub fn flags_of(command: &str) -> Option<Vec<String>> {
@@ -1302,6 +1290,9 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
         }
     }
 }
+
+mod options;
+use options::OPTIONS_PAGE;
 
 #[cfg(test)]
 mod tests;

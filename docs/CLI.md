@@ -39,8 +39,8 @@ Exit 4, store busy: `lock/timeout`.
 
 Every other refusal exits 1.
 
-On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path` and
-`ws release` run; every other `ckpt ws ...` command, and `ws new` with
+On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
+`ws release` and `ws verify` run; every other `ckpt ws ...` command, and `ws new` with
 `--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
 lock or reads a tree. `ws new` there always checks out with git (the slower
@@ -102,7 +102,7 @@ working directory to the nearest directory that holds a `.checkpoints`.
   working directory: text output ends with `store: <path>` and `--json` documents
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
-  `ws adopt`, `ws save`, `ws release` and `ws reclaim`.
+  `ws adopt`, `ws save`, `ws release`, `ws verify` and `ws reclaim`.
 - **Inside a workspace tree, `ckpt ws ...` uses the store its marker names.**
   When the walk passes a `.checkpoint-workspace` marker before it reaches a
   store (a sibling git worktree has no `.checkpoints` above it at all), the
@@ -1004,7 +1004,10 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   synced (`create.tree_synced`) and the boot it was written in
   (`create.boot_id`, Linux's `boot_id`): a run resumed in another boot, whose
   tree was never synced and never public, builds the tree again instead of
-  taking up one a power loss may have torn (HAZARDS.md H168). A resume keeps
+  taking up one a power loss may have torn (HAZARDS.md H168). A ready
+  workspace whose tree was never synced is flagged by `ws list` and
+  `ws status` once the machine has restarted (or always, where a restart
+  cannot be told) until `ckpt ws verify` checks it (below). A resume keeps
   the mode its run recorded, whatever its own flags. `--no-sync` is
   accepted and changes nothing for a new tree; with `--recycle` it keeps its
   meaning (below).
@@ -1071,6 +1074,52 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   object of steps, `total` included) and `notes`. `--dry-run` prints the
   plan (`target`, `rev`, `commit`, `branch`, `method`, `cached_checkpoint`)
   and writes nothing.
+
+## Possibly torn workspaces: `ws verify`
+
+```
+ckpt ws verify <name|id|path> [--store <dir>] [--json]
+```
+
+`ws new` does not sync a new tree by default. A power loss in the seconds
+after it can leave a file of the tree empty or torn while its name, and the
+stat data git's index holds, survive; git then calls the file unmodified,
+because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
+
+- **The flag.** `ws list` and `ws status` mark a ready workspace
+  `torn_risk: "restarted"` (`POSSIBLY TORN` in text) when `ws new` wrote its
+  tree without a sync, nothing verified it since, and the machine has
+  restarted since (Linux `boot_id`), or `"restart_unknown"` where a restart
+  cannot be told (no boot id: Windows, macOS, a record without one). Otherwise
+  `torn_risk` is `null`. It never changes a verdict or an exit code.
+- **The check.** `ws verify` lists the tracked regular files with
+  `git ls-files -s`, leaves the ones `git diff-files` already sees as changed
+  to `git status` (`modified`), and hashes every other one as git would store
+  it (`git hash-object --stdin-paths`, the repository's filters applied).
+  A file whose hash is not its blob, and that git still does not see as
+  changed, is torn.
+- **Torn files** are named and nothing is changed (`action: "torn"`, exit 1).
+  Their stat data is still `ws new`'s own, so no one has written them; git
+  skips a file whose stat matches its index, so the advice deletes each one
+  first and then checks it out: `rm -- '<tree>/<file>' && git -C '<tree>'
+  checkout -- '<file>'`. A file changed while it was being hashed is an edit
+  (git sees it then), not a tear; nothing is recorded and the run says to try
+  again when the tree is quiet.
+- **Verified.** When every file git calls unmodified holds git's bytes, each
+  one's bytes are made durable (`fdatasync`, eight at a time, writeback
+  started first; a write handle's `FlushFileBuffers` on Windows) and every
+  directory holding one is fsynced where the platform can; never a
+  filesystem-wide sync. Then the record keeps `create.tree_verified_at` and the
+  flag is gone for good (`action: "verified"`, exit 0). A file that cannot be
+  made durable refuses `ws/verify-not-durable` and records nothing.
+- **Nothing to do** (`action: "nothing_to_do"`, exit 0) for a tree synced when
+  it was made (`--sync`), verified before, or not made by `ws new`.
+- Refusals: `ws/not-ready`, `ws/verify-not-here` (the tree or its marker is
+  not there), `ws/verify-git-failed`, `ws/verify-changed` (the record changed
+  meanwhile).
+
+`--json`: `{ "schema": 1, "action", "workspace": <record>, "checked",
+"modified", "synced", "torn": [ "<path>" ] }`.
 
 ## Recycling a released workspace: `ws new --recycle`
 

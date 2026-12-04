@@ -240,6 +240,7 @@ pub(super) fn new_record(
             // nothing itself).
             tree_synced: Some(plan.request.durability == Durability::Durable),
             boot_id: crate::registry::current_boot_id(),
+            tree_verified_at: None,
         }),
     })
 }

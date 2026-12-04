@@ -52,6 +52,7 @@ pub mod session;
 pub mod starter;
 pub mod status;
 mod status_identity;
+pub mod verify;
 
 pub use classify::{
     classify, CannotTell, Class, Classification, IgnoredRoot, PathVerdict, Policy, Totals,

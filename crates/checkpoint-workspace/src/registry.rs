@@ -360,6 +360,67 @@ pub struct CreateInfo {
     /// `tree_synced: Some(false)`, a different boot now means a power loss
     /// may have torn the tree ([`CreateInfo::tree_possibly_torn`]).
     pub boot_id: Option<String>,
+    /// When `ckpt ws verify` found every file git calls unmodified to hold
+    /// git's bytes and made them durable, so a power loss since `ws new` can
+    /// no longer have torn one unseen ([`Record::torn_risk`]). `None` until
+    /// then. A binary that predates the field drops it when it rewrites the
+    /// record, which only brings the flag back.
+    pub tree_verified_at: Option<String>,
+}
+
+/// Why `ws list` and `ws status` flag a ready workspace as possibly torn
+/// (HAZARDS H168 (c)): `ws new` did not sync its tree, nothing verified it
+/// since, and a power loss may have come in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TornRisk {
+    /// The machine has restarted since the tree was written.
+    Restarted,
+    /// Whether it restarted cannot be told: this platform has no boot id,
+    /// or the record holds none.
+    RestartUnknown,
+}
+
+impl TornRisk {
+    /// The word `--json` documents carry.
+    pub fn word(self) -> &'static str {
+        match self {
+            TornRisk::Restarted => "restarted",
+            TornRisk::RestartUnknown => "restart_unknown",
+        }
+    }
+
+    /// One line for the text views; `selector` names the workspace.
+    pub fn line(self, selector: &str) -> String {
+        let why = match self {
+            TornRisk::Restarted => "the machine has restarted since",
+            TornRisk::RestartUnknown => "whether the machine restarted since cannot be told here",
+        };
+        format!(
+            "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file a power loss              tore can look unmodified to git. `ckpt ws verify {selector}` checks every file"
+        )
+    }
+}
+
+impl Record {
+    /// Whether this ready workspace may hold a file torn by a power loss
+    /// that git calls unmodified (HAZARDS H168 (c)): `ws new` wrote its tree
+    /// without a sync, `ckpt ws verify` has not checked it since, and the
+    /// boot it was written in is not this one (or either cannot be read).
+    /// The same boot means no power loss came in between; `None` then.
+    pub fn torn_risk(&self) -> Option<TornRisk> {
+        if self.state != STATE_READY {
+            return None;
+        }
+        let create = self.create.as_ref()?;
+        if create.tree_synced != Some(false) || create.tree_verified_at.is_some() {
+            return None;
+        }
+        match (&create.boot_id, current_boot_id()) {
+            (Some(then), Some(now)) if *then == now => None,
+            (Some(_), Some(_)) => Some(TornRisk::Restarted),
+            _ => Some(TornRisk::RestartUnknown),
+        }
+    }
 }
 
 impl CreateInfo {
