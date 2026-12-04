@@ -428,8 +428,13 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   guard's directory. NOT THROUGH IT: `--continue` / `--abort` read the record
   before any guard (`open_restore`), and dry runs, previews and probe-then-check
   reads look without holding anything; those are unguarded observations, made
-  by a no-follow lookup from the store root (the previews by path, after the
-  probe), and the executor's admission decides. Limits: the identity check is
+  by a no-follow lookup from the store root (`restore/` opened as a child of
+  the store root, no-follow, with the rights to list, traverse and read only:
+  `inspect_intent_in_store`, and for the previews, the executor's dry run,
+  `inspect_intent_no_follow`), and the executor's admission decides. A record
+  that is there but cannot be read as one (torn, not UTF-8, invalid) is never
+  taken for "no restore": the guarded verbs and `--continue` / `--abort`
+  refuse it, and so does `ws reclaim` (ordinary and `--stale`), `ws/cannot-tell`. Limits: the identity check is
   made once, after the lock, so a `restore/` renamed or replaced after it splits
   exclusion. Tests: `verbs/src/restore_guard.rs` (link, swap, probe and Windows
   junction cases), `cli/tests/cli/file_verbs/resolve/guard.rs ::
@@ -437,8 +442,12 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `a_save_reads_the_record_beside_the_guard_it_holds`,
   `a_restore_writes_its_record_only_into_the_directory_its_guard_holds`,
   `continue_and_abort_do_not_read_a_record_through_a_linked_restore_directory`,
+  `a_restore_admits_on_the_record_in_the_directory_its_guard_holds`,
   `cli/tests/ws_save_guard.rs ::
-  ws_reclaim_refuses_when_the_restore_record_cannot_be_inspected` (HAZARDS R19).
+  ws_reclaim_refuses_when_the_restore_record_cannot_be_inspected`,
+  `ws_reclaim_refuses_a_torn_restore_record`,
+  `ws_reclaim_reads_the_held_restore_directory_after_a_swap`,
+  `reconcile/src/execute/preview_tests.rs` (HAZARDS R19).
 - PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per save
   (up to a pack's 256 MiB only once the store holds more than 64 packs), so a
   backlog is worked off over later saves and a merge cannot hold the lock past

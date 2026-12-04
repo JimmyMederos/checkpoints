@@ -192,17 +192,29 @@ mod tests {
             0,
         )
         .unwrap();
-        for name in ["link", "dangling", "null", "subdir", "fifo"] {
-            for how in [
-                LockOpen::Read,
-                LockOpen::ReadWrite,
-                LockOpen::ReadWriteOrRead,
-            ] {
-                let error = root.open_lock_file(name, how).unwrap_err();
-                assert_eq!(error.code, "fs/type-mismatch", "{name} {how:?}");
+        // On a thread, under a deadline: a lost `O_NONBLOCK` makes the FIFO
+        // open block, and that fails here promptly instead of hanging the
+        // suite (as `restore_guard`'s FIFO test does).
+        let (done, finished) = std::sync::mpsc::channel();
+        let at = dir.clone();
+        std::thread::spawn(move || {
+            let root = PlatformRootedDir::open(&at).unwrap();
+            for name in ["link", "dangling", "null", "subdir", "fifo"] {
+                for how in [
+                    LockOpen::Read,
+                    LockOpen::ReadWrite,
+                    LockOpen::ReadWriteOrRead,
+                ] {
+                    let error = root.open_lock_file(name, how).unwrap_err();
+                    assert_eq!(error.code, "fs/type-mismatch", "{name} {how:?}");
+                }
+                assert!(!root.create_lock_file(name).unwrap(), "{name}");
             }
-            assert!(!root.create_lock_file(name).unwrap(), "{name}");
-        }
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("each name is refused without blocking (a FIFO open must not wait)");
         assert!(!elsewhere.join("dangling").exists());
         assert_eq!(std::fs::read(elsewhere.join("g")).unwrap(), b"precious");
         let _ = std::fs::remove_dir_all(&dir);

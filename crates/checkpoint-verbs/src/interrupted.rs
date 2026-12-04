@@ -287,8 +287,9 @@ fn saves_beside(prior: &RestoreIntent, tree: &Path, head: &str) -> bool {
 }
 
 /// The record half of [`refuse_while_restore_open`], for a caller that has just
-/// probed the restore guard itself (it holds no guard, so the record is read
-/// by path). A caller that HOLDS the shared guard uses
+/// probed the restore guard itself (it holds no guard, so the record is looked
+/// up from the store root without following anything, [`inspect`]). A caller
+/// that HOLDS the shared guard uses
 /// [`refuse_if_held_record_open`].
 pub fn refuse_if_restore_record_open(
     store_root: &Path,

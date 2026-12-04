@@ -456,6 +456,11 @@ pub const PAUSE_POINTS: &[&str] = &[
     // record read next cannot be one that appears between the two steps
     // (docs/HAZARDS.md R8).
     "restore:guard-held-before-record-read",
+    // restore: the exclusive restore guard is held and the executor has not
+    // yet read the record for admission. A harness that swaps `restore/`
+    // here proves admission reads the record through the held directory,
+    // not by path (docs/HAZARDS.md R19).
+    "restore:guard-held-before-admission",
     // restore: the rescue is made and the intent is not yet recorded. A
     // harness that opens a file here proves the second preflight refuses
     // with nothing changed and no interrupted restore on record.
@@ -516,6 +521,7 @@ pub const RESTORE_PAUSE_POINTS: &[&str] = &[
     "restore:resolved-before-unlink",
     "restore:verified-before-removal",
     "restore:guard-held-before-record-read",
+    "restore:guard-held-before-admission",
     "restore:rescued-before-intent",
     "restore:written-before-verify",
 ];

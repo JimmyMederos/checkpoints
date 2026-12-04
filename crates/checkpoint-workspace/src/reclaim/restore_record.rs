@@ -5,9 +5,10 @@
 //! and reads the record THROUGH THAT GUARD ([`Registry::with_restore_record`]),
 //! both when it plans and in its last look before the rename, so the record it
 //! judges is the one in the `restore/` directory its lock stands in
-//! (docs/HAZARDS.md R19). Given no reader (a look, a stale reclaim, a recycle)
+//! (docs/HAZARDS.md R19). Given no reader (a look, a stale report, a recycle)
 //! the record is looked up from the store root without following anything
-//! (`inspect_intent_in_store`). Either way a record that cannot be read is
+//! (`inspect_intent_in_store`). Either way a record that cannot be inspected,
+//! or is there but cannot be read as a record (torn, not UTF-8, invalid), is
 //! never taken for "no restore": it blocks the reclaim as cannot-tell.
 
 use std::path::{Path, PathBuf};
@@ -63,9 +64,25 @@ impl Registry {
 pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> Option<Blocker> {
     use checkpoint_reconcile::{interrupted_restore_advice, release_record_by_hand};
     let control_dir = registry.store().join("restore");
+    let record_file = control_dir.join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE);
     let prior = match registry.read_restore_record() {
         Ok(RestoreInspection::Incomplete(prior)) => prior,
-        Ok(_) => return None,
+        Ok(RestoreInspection::None | RestoreInspection::Complete(_)) => return None,
+        // A torn, non-UTF-8 or invalid record is not "no restore": it may be
+        // the record of a restore into this very tree, cut off mid-write.
+        // `--continue` and `--abort` refuse it; so does the reclaim.
+        Ok(RestoreInspection::Unreadable { reason }) => {
+            return Some(Blocker::cannot_tell(
+                "ws/cannot-tell",
+                format!(
+                    "the store's restore record ({}) cannot be read as a restore record \
+                     ({reason}), so ckpt cannot tell whether a restore into this workspace was \
+                     interrupted; nothing was changed. Resolve it {}; then run this again",
+                    record_file.display(),
+                    checkpoint_reconcile::unreadable_intent_advice(&reason, &control_dir).recover,
+                ),
+            ))
+        }
         Err(error) => {
             return Some(Blocker::cannot_tell(
                 "ws/cannot-tell",
@@ -74,9 +91,7 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
                      cannot tell whether a restore into this workspace was interrupted; \
                      nothing was changed. Make it readable (or, if it is not a directory with \
                      a regular file in it, move `{}` aside) and run this again",
-                    control_dir
-                        .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE)
-                        .display(),
+                    record_file.display(),
                     control_dir.display(),
                 ),
             ))
@@ -117,9 +132,7 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
              `--continue` and `--abort` could not act on it and the record would block `ckpt \
              save` and every restore from this store. {way}",
             root.display(),
-            control_dir
-                .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE)
-                .display(),
+            record_file.display(),
         ),
     ))
 }
@@ -162,6 +175,59 @@ mod tests {
                 .expect("a linked restore directory blocks");
             assert!(blocker.cannot_tell, "{blocker:?}");
         }
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// PR #26 review 2, item 1: a record that is there but cannot be read as
+    /// a restore record (torn JSON, bytes that are not UTF-8, a field that is
+    /// not valid) is not "no restore". It may be the record of a restore into
+    /// this very tree, cut off mid-write; `--continue` and `--abort` refuse it,
+    /// and so does every reclaim, through a held reader or from the store root.
+    #[test]
+    fn an_unreadable_record_blocks_as_cannot_tell() {
+        let store = std::env::temp_dir().join(format!(
+            "ckpt-reclaim-torn-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(store.join("restore")).unwrap();
+        let tree = store.join("tree");
+        let record = store
+            .join("restore")
+            .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE);
+        let bodies: [&[u8]; 3] = [
+            b"{\"phase\": \"writ",
+            b"{\"phase\": \"\xff\xfe\"}",
+            b"{\"phase\": \"writing\"}",
+        ];
+        for body in bodies {
+            std::fs::write(&record, body).unwrap();
+            assert!(matches!(
+                checkpoint_reconcile::inspect_intent_in_store(&store).unwrap(),
+                RestoreInspection::Unreadable { .. }
+            ));
+            // From the store root (a look, a stale report).
+            let blocker = interrupted_restore_blocker(&Registry::open(&store), &tree)
+                .expect("an unreadable record blocks");
+            assert!(blocker.cannot_tell, "{blocker:?}");
+            assert_eq!(blocker.code, "ws/cannot-tell");
+            assert!(
+                blocker
+                    .message
+                    .contains("cannot be read as a restore record"),
+                "{}",
+                blocker.message
+            );
+        }
+        // Through a held reader (an acting reclaim, ordinary or stale).
+        let held = Registry::open(&store).with_restore_record(RestoreRecordReader::new(|| {
+            Ok(RestoreInspection::Unreadable {
+                reason: "malformed JSON".into(),
+            })
+        }));
+        let blocker = interrupted_restore_blocker(&held, &tree).expect("it blocks held too");
+        assert!(blocker.cannot_tell, "{blocker:?}");
         let _ = std::fs::remove_dir_all(&store);
     }
 }

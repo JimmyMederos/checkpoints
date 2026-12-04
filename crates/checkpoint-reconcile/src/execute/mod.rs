@@ -27,6 +27,8 @@ pub use husk_finalize::tree_durability_barriers;
 
 #[cfg(test)]
 mod durability_tests;
+#[cfg(all(test, unix))]
+mod preview_tests;
 pub use rescue_check::hash_open_file;
 
 use std::path::PathBuf;
@@ -41,7 +43,7 @@ use crate::announce::{
 };
 use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent, inspect_intent_at, record_intent_at, RestoreIntent, RestoreTarget,
+    inspect_intent_at, inspect_intent_no_follow, record_intent_at, RestoreIntent, RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -276,9 +278,12 @@ pub struct ExecuteArgs<'a> {
     /// barrier-pending record and `complete`) through this handle and never
     /// opens `control_dir`: a `restore/` renamed or replaced by a link while
     /// the restore runs cannot move the record out of the directory the lock
-    /// stands in. Every verb passes it; `None` (tests that hold no guard)
-    /// opens `control_dir` once, at the start of the destructive run, and
-    /// uses that one handle throughout.
+    /// stands in. Every destructive run of a verb passes it. `None`: a dry
+    /// run (the verbs' previews, which hold no guard) looks the record up
+    /// with `control_dir`'s last component opened no-follow, read rights
+    /// only (`inspect_intent_no_follow`), so a link there is refused; a
+    /// destructive run without one (tests that hold no guard) opens
+    /// `control_dir` once, at the start, and uses that one handle throughout.
     pub control: Option<&'a checkpoint_fs::PlatformRootedDir>,
     /// There is no `resume`: an interrupted record is superseded by a fresh
     /// run with its own rescue (`RestoreContext::supersede`), never resumed
@@ -437,9 +442,13 @@ pub fn execute_restore_with<S: RescueSink>(
         // A rehearsal must not promise what the real run will refuse: an
         // interrupted earlier restore blocks both, and the dry run says so
         // (with the same steps) instead of printing a plan nobody can run.
+        // Given no held `restore/` (the verbs' previews hold no guard), the
+        // record is looked up WITHOUT FOLLOWING `control_dir`'s last
+        // component: a link put at `<store>/restore` after the guard probe is
+        // refused, never followed to a record somewhere else (R19).
         let existing = match args.control {
             Some(control) => inspect_intent_at(control),
-            None => inspect_intent(&args.control_dir),
+            None => inspect_intent_no_follow(&args.control_dir),
         }
         .map_err(|e| {
             refusal(
@@ -466,6 +475,7 @@ pub fn execute_restore_with<S: RescueSink>(
             &opened
         }
     };
+    checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
     let existing = inspect_intent_at(control).map_err(|e| {
         refusal(
             "restore/intent-inspect-failed",

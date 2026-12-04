@@ -592,21 +592,59 @@ pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreI
 }
 
 /// [`inspect_intent`] for the store at `store_root`, looked up WITHOUT
-/// FOLLOWING ANYTHING below it: the store root is opened, and
-/// `restore/restore-intent.json` is read relative to it, no-follow on every
-/// component (`RootedDir::read_file_bounded`). A symbolic link (or anything
-/// but a directory) at `restore`, or anything but a regular file at the
-/// record's name, is an error, never a record read from somewhere else. An
-/// absent store, `restore/` or record is [`RestoreInspection::None`]. For a
-/// caller that holds no guard; a guard holder reads through the guard's own
-/// directory ([`inspect_intent_at`]).
+/// FOLLOWING ANYTHING below it: [`inspect_intent_no_follow`] of
+/// `<store_root>/restore`. A symbolic link (or anything but a directory) at
+/// `restore`, or anything but a regular file at the record's name, is an
+/// error, never a record read from somewhere else. An absent store,
+/// `restore/` or record is [`RestoreInspection::None`]. For a caller that
+/// holds no guard; a guard holder reads through the guard's own directory
+/// ([`inspect_intent_at`]).
 pub fn inspect_intent_in_store(store_root: &std::path::Path) -> std::io::Result<RestoreInspection> {
-    if !store_root.exists() {
+    inspect_intent_no_follow(&store_root.join("restore"))
+}
+
+/// [`inspect_intent`] for the control directory `control_dir`, with its last
+/// component looked up WITHOUT FOLLOWING: its parent is opened (the
+/// authority, by path), the control directory is opened as a child of that
+/// handle, no-follow, asking only for the rights to list, traverse and read
+/// (`open_child_root_read`: on Windows never the right to add a file, so a
+/// `restore/` whose ACL denies creation can still be read), and the record
+/// is read relative to that handle. A link, a file or anything else at the
+/// control directory's name is an error; an absent parent, control
+/// directory or record is [`RestoreInspection::None`]. The restore previews
+/// read the record this way (docs/HAZARDS.md R19).
+pub fn inspect_intent_no_follow(
+    control_dir: &std::path::Path,
+) -> std::io::Result<RestoreInspection> {
+    let other = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+    let (Some(parent), Some(name)) = (
+        control_dir.parent(),
+        control_dir.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Err(std::io::Error::other(format!(
+            "{} does not name a directory inside another",
+            control_dir.display()
+        )));
+    };
+    if !parent.exists() {
         return Ok(RestoreInspection::None);
     }
-    let store = checkpoint_fs::PlatformRootedDir::open(store_root)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    read_record(&store, &format!("restore/{RESTORE_INTENT_FILE}"))
+    let parent_dir = checkpoint_fs::PlatformRootedDir::open(parent).map_err(|e| other(&e))?;
+    match parent_dir.metadata(name).map_err(|e| other(&e))? {
+        None => return Ok(RestoreInspection::None),
+        Some(meta) if meta.kind == checkpoint_fs::EntryKind::Dir => {}
+        Some(meta) => {
+            return Err(std::io::Error::other(format!(
+                "{} is a {}, not a directory; it is not followed",
+                control_dir.display(),
+                meta.kind.describe()
+            )))
+        }
+    }
+    let control = parent_dir
+        .open_child_root_read(name)
+        .map_err(|e| other(&e))?;
+    read_record(&control, RESTORE_INTENT_FILE)
 }
 
 /// [`inspect_intent`] through an already held control directory: the record
