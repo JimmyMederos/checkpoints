@@ -649,8 +649,9 @@ pub fn pause_point(name: &str) {
     }
 }
 
-/// Fire point `name`: abort the process at this exact boundary when armed.
-/// In production (not armed) this is a no-op.
+/// Fire point `name`: end the process at this exact boundary when armed, by
+/// `abort()` or by the death installed with [`set_crash_death`]. In
+/// production (not armed) this is a no-op.
 pub fn crash_point(name: &str) {
     if !CRASH_POINTS.contains(&name) {
         panic!("unknown crash point: {name}");

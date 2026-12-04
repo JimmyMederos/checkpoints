@@ -407,8 +407,10 @@ delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
 **`rustix`** is direct only in `checkpoint-fs` (it was already in the lockfile
 transitively). Features `fs` and `process`: `process` is for the effective user id
 that the CLI uses to find the account's home directory in the passwd database
-(store discovery must not trust `$HOME` alone; see `docs/CLI.md`). It adds no
-new package. `checkpoint-fs` stays unsafe-free on Unix.
+(store discovery must not trust `$HOME` alone; see `docs/CLI.md`), and for the
+SIGKILL that `ckpt` sends itself at an armed test crash point
+(`checkpoint_fs::process::die_without_core`, so no core dump starts a crash
+reporter). It adds no new package. `checkpoint-fs` stays unsafe-free on Unix.
 
 **`cap-std`** was evaluated as the Linux containment backend and rejected for
 production. It is a sound containment engine, but it adds four transitive crates
