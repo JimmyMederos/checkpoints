@@ -478,6 +478,32 @@ pub const PAUSE_POINTS: &[&str] = &[
     // replaces anything and the tree is never placed where the path no
     // longer leads (see FRESH_TREE_PAUSE_POINTS).
     "fresh-tree:staged-before-place",
+    // `ws verify`: the index is listed and every eligible file was seen as a
+    // regular file; nothing is hashed yet. A harness that swaps a directory
+    // for a link to a clean copy here, and back before the sync, proves the
+    // bytes hashed are bound to the file synced.
+    "ws-verify:listed-before-hash",
+    // `ws verify`: every file is hashed and found equal to git's index, and
+    // nothing has been synced or recorded. A harness that rewrites a file
+    // here proves the run records nothing for bytes it did not check (see
+    // WS_VERIFY_PAUSE_POINTS).
+    "ws-verify:hashed-before-sync",
+    // `ws verify`: every checked file is synced, no directory yet. A harness
+    // that puts a fifo in place of a directory here proves the directory
+    // sync does not block on it.
+    "ws-verify:files-synced-before-dirs",
+    // `ws verify`: everything is synced, nothing recorded yet; the last look
+    // at the files, directories and index comes next.
+    "ws-verify:synced-before-recheck",
+];
+
+/// The `ws verify` slice of [`PAUSE_POINTS`], proven through the compiled
+/// CLI in `crates/checkpoint-cli/tests/ws_verify.rs`.
+pub const WS_VERIFY_PAUSE_POINTS: &[&str] = &[
+    "ws-verify:listed-before-hash",
+    "ws-verify:hashed-before-sync",
+    "ws-verify:files-synced-before-dirs",
+    "ws-verify:synced-before-recheck",
 ];
 
 /// The fresh-tree (`ckpt materialize`) slice of [`PAUSE_POINTS`], proven

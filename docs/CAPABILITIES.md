@@ -8,7 +8,7 @@ for individual failure cases.
 | Capability | Availability and boundary |
 | --- | --- |
 | Ordinary save and independent recovery | Linux; ordinary NTFS commands on Windows. Selected file bytes, with the documented metadata and size limits. No atomic snapshot of active writers. |
-| Workspace adopt, status, list, save | Linux. Workspace heads are separate from the project head. On Windows only the create-only workspace commands run (a plain `ws new`, `ws list`, `ws status`, `ws path`, `ws release`); the rest refuse. |
+| Workspace adopt, status, list, save | Linux. Workspace heads are separate from the project head. On Windows only the create-only workspace commands run (a plain `ws new`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`); the rest refuse. |
 | Workspace creation and recycling (`ws new`, `ws new --recycle`) | Linux, experimental. Builds a linked Git worktree from the store and registers it with Git itself (no `git worktree add`). Not yet faster than `git worktree add` in its default durable mode. Recycling reuses a released tree's path and build output after saving the previous owner's files; it has not shown a speed advantage over reusing a plain Git worktree at the same path. [Workflow](LINUX-RECYCLE-WORKFLOW.md). |
 | Workspace restore (`ws restore`) | Linux, experimental. Rebuilds a reclaimed tree from its verified rescue beside its old path and renames it into place. |
 | Reference workbench | Local Linux loopback interface for ordinary save, status, history and fresh file recovery; inactive lifecycle states remain explicit. [Launch and limits](../scripts/reference_gui/README.md). |

@@ -336,10 +336,13 @@ fn the_json_document_has_the_documented_shape() {
             "mounts",
             "vcs",
             "saved",
-            "policy"
+            "policy",
+            "torn_risk"
         ]
     );
     assert_eq!(int(&doc, &["schema"]), 1);
+    // Not a workspace `ws new` made: never flagged.
+    assert!(doc.as_object().unwrap().get("torn_risk").unwrap().is_null());
     // No mount points in an ordinary tree: the key is there, empty.
     assert_eq!(int(&doc, &["mounts", "count"]), 0);
     assert_eq!(

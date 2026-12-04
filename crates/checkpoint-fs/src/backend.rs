@@ -348,6 +348,92 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
     windows_impl::publication_identity(file)
 }
 
+/// A file's strong identity, read from an open handle and comparable with
+/// one read later from another handle: device and inode on Unix, the volume
+/// and the full 128-bit `FILE_ID_INFO` on Windows. An identity can be reused
+/// once its file is gone, so a caller that compares across time also
+/// compares what a write changes (size, times).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(PublicationIdentity);
+
+/// The [`FileId`] of the file `file` is open on.
+pub fn file_id(file: &File) -> io::Result<FileId> {
+    publication_identity(file).map(FileId)
+}
+
+/// Open the regular file at `path` without following a link in its last
+/// component (`O_NOFOLLOW | O_NONBLOCK` on Unix, so a fifo put there does not
+/// block; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows). `Ok(None)`: what is
+/// there now is a link or not a regular file. Directories above the last
+/// component are followed: a caller that must not follow them compares
+/// their identities itself.
+pub fn open_regular_nofollow(path: &std::path::Path, write: bool) -> io::Result<Option<File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(flags.bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            // A link in the last place (ELOOP on Linux, EMLINK or EFTYPE
+            // elsewhere), nothing there, or a directory above it replaced
+            // by something else: answer, not error.
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) if !meta.is_file() => Ok(None),
+                Err(gone)
+                    if matches!(
+                        gone.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(err),
+            };
+        }
+    };
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Open the directory at `path` without following a link in its last
+/// component and without blocking on whatever is there (`O_DIRECTORY |
+/// O_NOFOLLOW | O_NONBLOCK`): a link or anything else that is not a
+/// directory (a fifo put in its place) is `Ok(None)`. Unix only.
+#[cfg(unix)]
+pub fn open_directory_nofollow(path: &std::path::Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags =
+        rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => Ok(file.metadata()?.is_dir().then_some(file)),
+        Err(err) => match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_dir() => Ok(None),
+            Err(gone)
+                if matches!(
+                    gone.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            _ => Err(err),
+        },
+    }
+}
+
 /// Do two open handles denote one file? Strong identity on both platforms
 /// (device and inode on Unix, the 128-bit file id on Windows).
 pub fn same_file(a: &File, b: &File) -> io::Result<bool> {

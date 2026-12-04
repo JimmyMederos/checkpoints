@@ -117,6 +117,7 @@ const CREATE_ONLY_COMMANDS: &[&[&str]] = &[
     &["ws", "status", "some-dir"],
     &["ws", "path", "agent"],
     &["ws", "release", "agent"],
+    &["ws", "verify", "agent"],
 ];
 
 #[test]

@@ -64,7 +64,11 @@ pub fn workspace_store(root: &Path) -> Result<Option<PathBuf>, CheckpointError> 
 /// `None` means an unmanaged project, whose current project head applies.
 /// Registered workspaces always return their own head name, even when that
 /// head does not yet exist; absence must never fall back to the project head.
-pub(crate) fn head(root: &Path, store: &Path) -> Result<Option<String>, CheckpointError> {
+/// The record is returned whole (its id is the head name).
+pub(crate) fn registered(
+    root: &Path,
+    store: &Path,
+) -> Result<Option<crate::registry::Record>, CheckpointError> {
     let tree = PlatformRootedDir::open(root)?;
     let marker = marker(&tree)?;
     let canonical_root = canonical_tree(root)?;
@@ -100,7 +104,7 @@ pub(crate) fn head(root: &Path, store: &Path) -> Result<Option<String>, Checkpoi
                 && marker.nonce == record.marker_nonce
                 && record.state == STATE_READY =>
         {
-            Ok(Some(record.workspace_id.clone()))
+            Ok(Some((*record).clone()))
         }
         (None, None) if listing.damaged.is_empty() => Ok(None),
         (None, None) => Err(invalid("the workspace registry is damaged, so this tree's saved head cannot be established")),

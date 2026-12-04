@@ -42,7 +42,8 @@
 //!          | { "state": "unsaved", "head", "checkpoint", "paths": n,
 //!              "added": n, "modified": n, "removed": n, "sample": [ "<path>" ] }
 //!          | { "state": "no_store" } | { "state": "no_head" }
-//!          | { "state": "cannot_tell", "reason": "<why>" }
+//!          | { "state": "cannot_tell", "reason": "<why>" },
+//!   "torn_risk": null | "restarted" | "restart_unknown"
 //! }
 //! ```
 //!
@@ -60,6 +61,12 @@
 //! the tree's own, else the project's at the store's project root (see
 //! [`crate::policy`]). An ignore file that exists but cannot be read is a
 //! `cannot_tell` path named by that file, never an empty policy.
+//!
+//! `torn_risk` is set for a registered workspace `ws new` made without a
+//! sync and `ckpt ws verify` has not checked since, when the machine has
+//! restarted since it was written (`restarted`) or that cannot be told here
+//! (`restart_unknown`): a power loss may have torn a file git calls
+//! unmodified (HAZARDS H168 (c)). It does not change the verdict.
 //!
 //! The verdict is `cannot_tell` when any path could not be read or
 //! classified or when `saved.state` is `cannot_tell`; the CLI then exits 3.
@@ -109,6 +116,11 @@ pub struct WorkspaceStatus {
     pub saved: Saved,
     /// The `.ckptignore` that governed this look, and where it came from.
     pub policy: ResolvedPolicy,
+    /// For a registered workspace `ws new` made without a sync: whether a
+    /// power loss since may have torn a file git calls unmodified
+    /// ([`crate::registry::Record::torn_risk`]). `None` otherwise, and for
+    /// every look but [`workspace_status`]'s.
+    pub torn_risk: Option<crate::registry::TornRisk>,
 }
 
 impl WorkspaceStatus {
@@ -215,6 +227,11 @@ impl WorkspaceStatus {
         root.set("vcs", vcs_json(&self.vcs));
         root.set("saved", saved_json(&self.saved));
         root.set("policy", self.policy.to_json());
+        root.set(
+            "torn_risk",
+            self.torn_risk
+                .map_or(JsonValue::Null, |risk| JsonValue::from(risk.word())),
+        );
         JsonValue::Object(root)
     }
 }
@@ -318,8 +335,11 @@ pub fn workspace_status(
     root: &Path,
     store_root: &Path,
 ) -> Result<WorkspaceStatus, CheckpointError> {
-    let head = crate::status_identity::head(root, store_root)?;
-    workspace_status_impl(root, store_root, head.as_deref(), None, false)
+    let record = crate::status_identity::registered(root, store_root)?;
+    let head = record.as_ref().map(|record| record.workspace_id.as_str());
+    let mut status = workspace_status_impl(root, store_root, head, None, false)?;
+    status.torn_risk = record.as_ref().and_then(crate::registry::Record::torn_risk);
+    Ok(status)
 }
 
 /// [`workspace_status`] comparing with the store's head named `head` (a
@@ -427,6 +447,7 @@ fn workspace_status_impl(
                 reason: "the ignore file could not be read".to_string(),
             },
             policy: resolved,
+            torn_risk: None,
         });
     }
 
@@ -473,5 +494,6 @@ fn workspace_status_impl(
         vcs,
         saved,
         policy: resolved,
+        torn_risk: None,
     })
 }

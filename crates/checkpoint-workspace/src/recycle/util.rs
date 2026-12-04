@@ -401,6 +401,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
             register: None,
             tree_synced: None,
             boot_id: None,
+            tree_verified_at: None,
         }),
         recycle: None,
         recycled_from: Some(RecycledFrom {

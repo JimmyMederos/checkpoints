@@ -12,7 +12,8 @@
 //! What runs on Windows is the set that never deletes anything it did not
 //! make itself in the same run: a plain `ws new` (it removes only the
 //! staging it just made, a tree never placed), `ws list`, `ws status`,
-//! `ws path` and `ws release` (a registry flag). Everything else is refused,
+//! `ws path`, `ws release` (a registry flag) and `ws verify` (it reads the
+//! tree and syncs files; it never changes one). Everything else is refused,
 //! so a verb added later is refused on Windows until it is listed here. So
 //! are the `ws new` flags that recycle a tree, that resume or undo an
 //! interrupted run (`--continue`, `--abandon`: they remove staging found by
@@ -34,7 +35,7 @@ use crate::args::ParsedArgs;
 pub const UNSUPPORTED_ON_PLATFORM: &str = "cli/unsupported-on-windows";
 
 /// The `ws` subcommands Windows runs.
-const WINDOWS_WS_SUBCOMMANDS: &[&str] = &["new", "list", "status", "path", "release"];
+const WINDOWS_WS_SUBCOMMANDS: &[&str] = &["new", "list", "status", "path", "release", "verify"];
 
 /// The `ws new` flags Windows refuses, each with why.
 const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[

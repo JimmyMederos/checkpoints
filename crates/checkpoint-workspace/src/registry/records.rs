@@ -390,6 +390,9 @@ impl CreateInfo {
         if let Some(boot) = &self.boot_id {
             o.set("boot_id", JsonValue::from(boot.as_str()));
         }
+        if let Some(at) = &self.tree_verified_at {
+            o.set("tree_verified_at", JsonValue::from(at.as_str()));
+        }
         JsonValue::Object(o)
     }
 
@@ -425,6 +428,7 @@ impl CreateInfo {
                 _ => None,
             },
             boot_id: maybe("boot_id"),
+            tree_verified_at: maybe("tree_verified_at"),
         })
     }
 }

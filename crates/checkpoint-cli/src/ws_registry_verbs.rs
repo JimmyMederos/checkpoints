@@ -344,6 +344,7 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
 ///       <registry record without marker_nonce>,
 ///       "health": "ok" | "missing" | "not_a_directory" | "unreadable"
 ///               | "marker_missing" | "marker_mismatch" | "marker_unreadable",
+///       "torn_risk": null | "restarted" | "restart_unknown",  // see `ws verify`
 ///       "live": { "path": "ok"|"missing"|"not_a_directory"|"unreadable",
 ///                 "marker": "ok"|"missing"|"mismatch"|"unreadable"|"not_checked" },
 ///       "status": <the `ws status --json` document>   // only with --status,
@@ -360,6 +361,12 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
         .map(|row| {
             let mut object = public_record(&row.record);
             object.set("health", JsonValue::from(row_health(row)));
+            object.set(
+                "torn_risk",
+                row.record
+                    .torn_risk()
+                    .map_or(JsonValue::Null, |risk| JsonValue::from(risk.word())),
+            );
             object.set(
                 "live",
                 JsonValue::Object(JsonObject::from([
@@ -439,6 +446,9 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         lines.push(line);
         if let Some(note) = crate::ws_reclaim_verbs::state_note(&row.record) {
             lines.push(format!("      {note}"));
+        }
+        if let Some(risk) = row.record.torn_risk() {
+            lines.push(format!("      {}", risk.line(&row.record.name)));
         }
         if let Some(admin) = checkpoint_workspace::registry::leftover_lock(&row.record) {
             lines.push(format!(
@@ -569,4 +579,145 @@ pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     ]));
     emit(parsed, &doc, std::slice::from_ref(&record.path), stdout)?;
     Ok(0)
+}
+
+/// `ckpt ws verify <workspace> [--json]`: check that every file git calls
+/// unmodified in a tree `ws new` made without a sync holds git's bytes, and
+/// make them durable (HAZARDS H168 (c); see `checkpoint_workspace::verify`).
+///
+/// ```text
+/// { "schema": 1, "action": "verified" | "differs" | "changed" | "nothing_to_do",
+///   "workspace": <registry record without marker_nonce>,
+///   "checked": n, "modified": n, "unwatched": n, "synced": n,
+///   "differs": [ "<path>" ] }
+/// ```
+///
+/// Exit 0 when verified or there was nothing to do, 1 when files differ
+/// (nothing is changed then) or on a refusal, 3 when files changed while
+/// they were being checked (nothing recorded).
+pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    use checkpoint_workspace::verify::VerifyAction;
+    let selector = match parsed.positional.len() {
+        2 => parsed.positional[1].as_str(),
+        n if n < 2 => {
+            return Err(usage(
+                "ws verify takes the workspace to verify: a name, an id or a path",
+                String::new(),
+            ))
+        }
+        _ => {
+            return Err(usage(
+                "ws verify takes exactly one workspace",
+                parsed.positional[2..].join(" "),
+            ))
+        }
+    };
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(selector)?;
+    let outcome = checkpoint_workspace::verify::verify_tree(&registry, &record)?;
+    let mut doc = JsonObject::new();
+    doc.set("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA));
+    doc.set("action", JsonValue::from(outcome.action.word()));
+    doc.set(
+        "workspace",
+        JsonValue::Object(public_record(&outcome.record)),
+    );
+    for (key, value) in [
+        ("checked", outcome.checked),
+        ("modified", outcome.modified),
+        ("unwatched", outcome.unwatched),
+        ("synced", outcome.synced),
+    ] {
+        doc.set(key, JsonValue::Int(value as i64));
+    }
+    doc.set(
+        "differs",
+        JsonValue::Array(
+            outcome
+                .differs
+                .iter()
+                .map(|p| JsonValue::from(p.as_str()))
+                .collect(),
+        ),
+    );
+    let name = &outcome.record.name;
+    let path = &outcome.record.path;
+    let mut lines = Vec::new();
+    match outcome.action {
+        VerifyAction::NothingToDo => lines.push(format!(
+            "{name}: nothing to verify (its tree was synced when it was made, was verified \
+             before, or was not made by `ws new`)"
+        )),
+        VerifyAction::Verified => lines.push(format!(
+            "verified {name} ({path}): {} tracked regular file(s) git calls unmodified hold \
+             git's bytes and are on disk; {} modified and {} not watched by git \
+             (skip-worktree, assume-unchanged) were left alone. It is no longer flagged as \
+             possibly torn",
+            outcome.checked, outcome.modified, outcome.unwatched
+        )),
+        VerifyAction::Changed => lines.push(format!(
+            "{name}: files or git's index changed while they were being checked, so nothing \
+             was recorded; run `ckpt ws verify {name}` again when the tree is quiet"
+        )),
+        VerifyAction::Differs => {
+            lines.push(format!(
+                "{name} ({path}): {} file(s) git calls unmodified do not match its index (under \
+                 the current filters and line-ending rules). A power loss soon after `ws new` \
+                 leaves this, but so does a write git's stat check missed, so nothing was \
+                 changed:",
+                outcome.differs.len()
+            ));
+            for file in &outcome.differs {
+                lines.push(format!("  {file}"));
+            }
+            let aside = format!(
+                ".ckpt-differs-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            );
+            if cfg!(unix) {
+                lines.push(
+                    "To keep each one's current bytes and take git's back: a new directory \
+                     (mkdir refuses a name that exists) takes the file by a rename, so whatever \
+                     is at the name then is kept, and `git checkout-index` writes git's bytes \
+                     only where nothing is (it never overwrites):"
+                        .to_string(),
+                );
+                for file in &outcome.differs {
+                    let base = file.rsplit('/').next().unwrap_or(file);
+                    let kept = format!("{path}/{file}{aside}");
+                    lines.push(format!(
+                        "  mkdir -- {} && mv -- {} {} && git -C {} checkout-index -u -- {}",
+                        shell_quote(&kept),
+                        shell_quote(&format!("{path}/{file}")),
+                        shell_quote(&format!("{kept}/{base}")),
+                        shell_quote(path),
+                        shell_quote(file)
+                    ));
+                }
+            } else {
+                lines.push(format!(
+                    "To keep each one's current bytes and take git's back, make a new folder \
+                     <file>{aside} (a name not taken), move the file into it, then run \
+                     `git checkout-index -u -- <file>` in {path} (it writes git's bytes only \
+                     where nothing is)."
+                ));
+            }
+            lines.push(format!("then run `ckpt ws verify {name}` again"));
+        }
+    }
+    emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+    Ok(match outcome.action {
+        VerifyAction::NothingToDo | VerifyAction::Verified => 0,
+        VerifyAction::Differs => 1,
+        VerifyAction::Changed => 3,
+    })
+}
+
+/// `text` quoted for a POSIX shell (single quotes; a single quote inside is
+/// written `'\''`).
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
