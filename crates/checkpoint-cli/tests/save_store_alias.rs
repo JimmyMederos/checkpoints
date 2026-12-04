@@ -73,6 +73,28 @@ fn a_store_named_through_a_link_is_not_saved() {
     );
     assert_eq!(code, 0, "{out}");
 
+    // The two checkpoints' file lists differ by README.md only. (A diff
+    // against the working tree would not show it: the tree observation
+    // leaves the store out of both sides.)
+    let (code, log) = ckpt(&project, &["log"]);
+    assert_eq!(code, 0, "{log}");
+    let serials: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .take(2)
+        .collect();
+    let (code, out) = ckpt(
+        &project,
+        &["diff", serials[1], serials[0], "--detail", "files"],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("README.md"), "{out}");
+    assert!(!out.contains(".checkpoints"), "the store was saved: {out}");
+    if cfg!(target_os = "macos") {
+        // macOS does not write checkpoints out yet (cli/unsupported-on-macos).
+        return;
+    }
+
     let out_dir = scratch.0.join("out");
     let (code, out) = ckpt(
         &project,

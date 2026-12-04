@@ -444,13 +444,24 @@ fn a_store_named_in_another_case_is_not_saved() {
             "aliased",
         ],
     );
-    // Had the store been captured, the checkpoint would hold .checkpoints/
-    // files that the tree observation (which leaves the store out) lacks.
-    let diff = ok(&project, &["diff", "--detail", "files"]);
-    assert!(!diff.stdout.contains(".checkpoints"), "{}", diff.stdout);
+    // The last two checkpoints' file lists differ by README.md only. (A
+    // diff against the working tree would not show a captured store: the
+    // tree observation leaves the store out of both sides.)
+    let log = ok(&project, &["log"]);
+    let serials: Vec<&str> = log
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .take(2)
+        .collect();
+    let diff = ok(
+        &project,
+        &["diff", serials[1], serials[0], "--detail", "files"],
+    );
+    assert!(diff.stdout.contains("README.md"), "{}", diff.stdout);
     assert!(
-        !diff.stdout.to_lowercase().contains("store.json"),
-        "{}",
+        !diff.stdout.to_lowercase().contains(".checkpoints"),
+        "the store was saved: {}",
         diff.stdout
     );
 }
