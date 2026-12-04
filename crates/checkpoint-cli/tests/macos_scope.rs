@@ -229,6 +229,15 @@ fn a_refused_verb_needs_no_store() {
 }
 
 /// `hdiutil` on the path, run to completion.
+/// One disk-image test at a time: attaching images in parallel on a slow
+/// runner (Intel) took longer than a save's 30 s pause point waits.
+fn one_image_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static IMAGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    IMAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn hdiutil(args: &[&str]) {
     let status = Command::new("hdiutil")
         .args(args)
@@ -258,6 +267,7 @@ fn a_volume_mounted_inside_the_project_is_not_saved_and_save_says_so() {
         );
         return;
     }
+    let _images = one_image_test_at_a_time();
     let scratch = Scratch::new("mount");
     let project = scratch.0.join("project");
     let mnt = project.join("mnt");
@@ -330,6 +340,7 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
         );
         return;
     }
+    let _images = one_image_test_at_a_time();
     let scratch = Scratch::new("late-mount");
     let project = scratch.0.join("project");
     let sub = project.join("sub");
@@ -513,6 +524,7 @@ fn a_volume_mounted_inside_the_store_is_never_written() {
         );
         return;
     }
+    let _images = one_image_test_at_a_time();
     let scratch = Scratch::new("store-mount");
     let project = saved_project(&scratch);
     let image = scratch.0.join("trap");
