@@ -164,17 +164,19 @@ pub fn tree_durability_barriers() -> u64 {
 /// the husk pass, even when a replan sees the affected paths already gone.
 #[cfg(target_os = "macos")]
 pub(super) fn durability_dirs(
-    site: &Site<'_>,
+    authority: &crate::LiveTreeAuthority,
+    plan: &super::RestorePlan,
+    skipped_writes: &std::collections::HashSet<&str>,
+    bindings: Option<&super::apfs::Bindings>,
     prior: Option<&RestoreIntent>,
 ) -> Result<Vec<String>, CheckpointError> {
-    let writes = site
-        .plan
+    let writes = plan
         .entries
         .iter()
         .map(|entry| entry.path())
-        .filter(|path| !site.skipped_writes.contains(path))
-        .map(|path| site.apfs.map_or(path, |apfs| apfs.write_spelling(path)));
-    let deletes = super::listed_deletes(site.apfs, &site.plan.delete_paths);
+        .filter(|path| !skipped_writes.contains(path))
+        .map(|path| bindings.map_or(path, |apfs| apfs.write_spelling(path)));
+    let deletes = super::listed_deletes(bindings, &plan.delete_paths);
     let mut dirs = Vec::new();
     for path in writes.chain(deletes.iter().map(String::as_str)) {
         checkpoint_fs::validate_rel_path(path)?;
@@ -197,7 +199,7 @@ pub(super) fn durability_dirs(
                 .map(|path| (path, true))
                 .chain(prior.planned_deletes.iter().map(|path| (path, false)))
             {
-                if write && site.skipped_writes.contains(path.as_str()) {
+                if write && skipped_writes.contains(path.as_str()) {
                     continue;
                 }
                 checkpoint_fs::validate_rel_path(path)?;
@@ -207,13 +209,13 @@ pub(super) fn durability_dirs(
                     crate::resolve::boundary_for
                 };
                 if boundary(
-                    &site.root_real.join(path),
-                    &site.root_real,
-                    site.plan.store_root_real.as_deref(),
-                    &site.plan.floor_paths,
-                    site.authority.name_semantics(),
-                    site.authority.apfs_boundary_names(),
-                    &|rel| site.authority.folds_under(rel),
+                    &authority.root_real().join(path),
+                    authority.root_real(),
+                    plan.store_root_real.as_deref(),
+                    &plan.floor_paths,
+                    authority.name_semantics(),
+                    authority.apfs_boundary_names(),
+                    &|rel| authority.folds_under(rel),
                 )
                 .is_none()
                 {
@@ -228,6 +230,58 @@ pub(super) fn durability_dirs(
 #[cfg(target_os = "macos")]
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/// An abort can legitimately restore a leaf at a name the interrupted
+/// restore had reserved for a directory. Only a leaf verified against the
+/// abort plan can stand in for that part of the old directory set.
+#[cfg(target_os = "macos")]
+pub(super) fn abort_durability_dirs(
+    site: &Site<'_>,
+    dirs: &[String],
+) -> Result<Vec<String>, CheckpointError> {
+    let entries: std::collections::HashMap<_, _> = site
+        .plan
+        .entries
+        .iter()
+        .filter(|entry| !site.skipped_writes.contains(entry.path()))
+        .map(|entry| (entry.path(), entry))
+        .collect();
+    let names = site
+        .authority
+        .apfs_names()
+        .map(|policy| crate::apfs::ObservedPaths::new(policy, entries.keys().copied()));
+    dirs.iter()
+        .map(|dir| {
+            if dir.is_empty() {
+                return Ok(String::new());
+            }
+            for (end, _) in dir
+                .match_indices('/')
+                .chain(std::iter::once((dir.len(), "")))
+            {
+                let candidate = &dir[..end];
+                let listed = names
+                    .as_ref()
+                    .map(|names| names.find(candidate))
+                    .transpose()?
+                    .flatten();
+                if let Some(entry) = entries.get(listed.as_deref().unwrap_or(candidate)) {
+                    if site
+                        .rooted
+                        .metadata(candidate)?
+                        .is_some_and(|meta| meta.kind != checkpoint_fs::EntryKind::Dir)
+                    {
+                        // Verify this spelling, so neither a changed leaf nor
+                        // an alias on a case-sensitive volume is trusted blindly.
+                        super::verify::verify_entry(site.rooted, entry, candidate)?;
+                        return Ok(parent(candidate).to_string());
+                    }
+                }
+            }
+            Ok(dir.clone())
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]

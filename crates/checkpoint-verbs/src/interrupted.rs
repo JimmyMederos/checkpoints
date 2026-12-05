@@ -57,6 +57,10 @@ impl RestoreRun {
     pub fn is_resolution(&self) -> bool {
         self.supersede.is_some()
     }
+
+    pub(crate) fn is_abort(&self) -> bool {
+        self.basis == Some("abort")
+    }
 }
 
 /// Which resolution the person asked for.

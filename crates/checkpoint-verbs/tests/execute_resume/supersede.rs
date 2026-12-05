@@ -152,6 +152,7 @@ fn superseding_the_exact_record_is_a_fresh_run_that_keeps_the_origin() {
     let ctx = RestoreContext {
         target: None,
         supersede: Some(prior.clone()),
+        aborting: false,
     };
 
     // Not a consent bypass.
@@ -198,6 +199,7 @@ fn a_record_other_than_the_one_given_is_refused_and_nothing_changes() {
             RestoreContext {
                 target: None,
                 supersede: Some(other),
+                aborting: false,
             },
             "a record that differs",
         ),
@@ -205,6 +207,7 @@ fn a_record_other_than_the_one_given_is_refused_and_nothing_changes() {
             RestoreContext {
                 target: None,
                 supersede: Some(prior.clone()),
+                aborting: false,
             },
             "the record gone",
         ),
@@ -226,6 +229,7 @@ fn a_supersede_needs_a_lineage() {
     let ctx = RestoreContext {
         target: None,
         supersede: Some(prior),
+        aborting: false,
     };
     let err = exec(&t, &control, &ctx, true, false).unwrap_err();
     assert_eq!(err.code, "restore/no-lineage");

@@ -75,7 +75,7 @@ pub fn save_prefix(
     crate::lock::with_lock(publisher.paths().root.as_path(), "checkpoint", |lock| {
         let receipt = save_prefix_locked(publisher, project_id, root_id, args)?;
         // Housekeeping once the record is published, under the same lock.
-        let _ = publisher.consolidate_packs(lock);
+        publisher.consolidate_after_save(lock);
         Ok(receipt)
     })
 }
@@ -152,7 +152,7 @@ pub fn save_onto_internal_head(
                 },
             )?;
         }
-        let _ = publisher.consolidate_packs(lock);
+        publisher.consolidate_after_save(lock);
         then(&id)?;
         Ok(receipt)
     })

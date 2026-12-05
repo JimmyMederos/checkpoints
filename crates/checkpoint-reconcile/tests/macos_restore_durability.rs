@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{layout, sha256_hex, CheckpointError, ContentHash, JsonValue};
-use checkpoint_fs::directory_sync_test::{observe, SyncHook};
+use checkpoint_fs::directory_sync_test::{observe, observe_open, SyncHook};
 use checkpoint_fs::{ByteBudget, HandleIdentity, StdRootedDir};
 use checkpoint_reconcile::announce::{ManifestEntry as Write, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::describe::{
@@ -24,7 +24,8 @@ use checkpoint_reconcile::execute::{
 };
 use checkpoint_reconcile::fresh::{stage_new_tree, FreshOptions, Rehashing};
 use checkpoint_reconcile::{
-    LiveTreeAuthority, ManifestEntry, RescueDigests, RescueRef, RescueSink, TreeManifest,
+    LiveTreeAuthority, ManifestEntry, RescueDigests, RescueIdentityBudget, RescueRef, RescueSink,
+    TreeManifest,
 };
 
 const BYTES: &[u8] = b"from the checkpoint\n";
@@ -105,6 +106,14 @@ impl RescueSink for ScanRescue {
             digests: Some(RescueDigests::scan(root)?),
         })
     }
+
+    fn intent_identity_budget(&self) -> RescueIdentityBudget {
+        RescueIdentityBudget {
+            reference: "pre-restore@1".len() + 2,
+            head: "pre-restore".len() + 2,
+            id: 4,
+        }
+    }
 }
 
 struct Restore {
@@ -116,15 +125,21 @@ struct Restore {
 
 impl Restore {
     fn new() -> Self {
-        let scratch = Scratch::new();
+        let restore = Self::at(Scratch::new());
+        fs::create_dir(&restore.tree).unwrap();
+        let blob = restore
+            .blobs
+            .path_for(&ContentHash::new(sha256_hex(BYTES)).unwrap());
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(blob, BYTES).unwrap();
+        restore
+    }
+
+    fn at(scratch: Scratch) -> Self {
         let tree = scratch.0.join("tree");
         let store = scratch.0.join("store");
         let control = store.join("restore");
-        fs::create_dir(&tree).unwrap();
         let blobs = BlobReader::new(&layout(&store));
-        let blob = blobs.path_for(&ContentHash::new(sha256_hex(BYTES)).unwrap());
-        fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        fs::write(blob, BYTES).unwrap();
         Self {
             tree,
             control,
@@ -138,6 +153,23 @@ impl Restore {
         plan: &RestorePlan,
         prior: Option<RestoreIntent>,
     ) -> Result<ExecuteOutcome, CheckpointError> {
+        self.run_as(
+            plan,
+            &RestoreContext {
+                target: Some(target("main".into())),
+                supersede: prior,
+                aborting: false,
+            },
+            &ScanRescue,
+        )
+    }
+
+    fn run_as(
+        &self,
+        plan: &RestorePlan,
+        context: &RestoreContext,
+        rescue: &impl RescueSink,
+    ) -> Result<ExecuteOutcome, CheckpointError> {
         let rooted = StdRootedDir::open(&self.tree).unwrap();
         let authority = LiveTreeAuthority::from_rooted(rooted, &self.tree).unwrap();
         let token = confirm_plan(&authority, plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
@@ -150,20 +182,11 @@ impl Restore {
                 dry_run: false,
             },
             Some(&token),
-            Some(&ScanRescue),
+            Some(rescue),
             Some(&self.blobs),
             None,
             DEFAULT_DELETE_THRESHOLDS,
-            &RestoreContext {
-                target: Some(RestoreTarget {
-                    verb: VERB_RESTORE_FILES.into(),
-                    target_id: "1".repeat(64),
-                    target_head: None,
-                    target_ref: "main".into(),
-                    scope: None,
-                }),
-                supersede: prior,
-            },
+            context,
         )
     }
 
@@ -183,6 +206,16 @@ impl Restore {
         let lineage = intent.lineage.unwrap();
         assert!(!lineage.durability_unconfirmed);
         assert!(lineage.durability_dirs.is_none());
+    }
+}
+
+fn target(target_ref: String) -> RestoreTarget {
+    RestoreTarget {
+        verb: VERB_RESTORE_FILES.into(),
+        target_id: "1".repeat(64),
+        target_head: None,
+        target_ref,
+        scope: None,
     }
 }
 
@@ -436,6 +469,189 @@ fn a_near_limit_intent_remains_readable_when_its_resume_is_too_large() {
     assert_eq!(restore.interrupted().lineage.unwrap().attempt, 1);
 }
 
+#[test]
+fn abort_syncs_the_parent_of_a_verified_original_file() {
+    const CHILD: &str = "CKPT_TEST_ABORT_RESCUED_CHILD";
+    let file = |path: &str| Write::File {
+        path: path.into(),
+        digest: sha256_hex(BYTES),
+        size: BYTES.len() as u64,
+        mode: None,
+    };
+    if let Some(path) = std::env::var_os(CHILD) {
+        let restore = Restore::at(Scratch(path.into()));
+        checkpoint_format::seam::set_crash_death(|| std::process::exit(37));
+        let result = restore.run(&plan(&["a"], vec![file("a/b")]), None);
+        panic!("initial restore failed to reach the crash seam: {result:?}");
+    }
+
+    let restore = Restore::new();
+    fs::write(restore.tree.join("a"), BYTES).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "abort_syncs_the_parent_of_a_verified_original_file",
+            "--nocapture",
+        ])
+        .env(CHILD, &restore.scratch.0)
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", "restore:rescued-nothing-deleted")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(37),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("CRASH-POINT restore:rescued-nothing-deleted"),
+        "{stdout}"
+    );
+    let RestoreInspection::Incomplete(prior) = inspect_intent(&restore.control).unwrap() else {
+        panic!("expected an interrupted restore");
+    };
+    assert_eq!(prior.phase, RestorePhase::Rescued);
+    assert_eq!(
+        prior
+            .lineage
+            .as_ref()
+            .unwrap()
+            .durability_dirs
+            .as_ref()
+            .unwrap(),
+        &["a"]
+    );
+    assert_eq!(fs::read(restore.tree.join("a")).unwrap(), BYTES);
+
+    let (_hook, syncs) = observe_syncs(None);
+    let outcome = restore
+        .run_as(
+            &plan(&[], vec![file("a")]),
+            &RestoreContext {
+                supersede: Some(*prior),
+                aborting: true,
+                ..RestoreContext::default()
+            },
+            &ScanRescue,
+        )
+        .unwrap();
+    assert_eq!(outcome.verified, ["a"]);
+    let root = directory(&restore.tree);
+    assert_eq!(selected_syncs(&syncs, &[root]), [root]);
+    restore.assert_complete();
+}
+
+fn snapshot_store(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(
+        root: &Path,
+        path: &Path,
+        entries: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+    ) {
+        for child in fs::read_dir(path).unwrap() {
+            let child = child.unwrap();
+            let path = child.path();
+            let rel = path.strip_prefix(root).unwrap().to_owned();
+            let kind = child.file_type().unwrap();
+            if kind.is_dir() {
+                entries.insert(rel, None);
+                walk(root, &path, entries);
+            } else {
+                assert!(kind.is_file(), "unexpected store entry {path:?}");
+                entries.insert(rel, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    walk(root, root, &mut entries);
+    entries
+}
+
+struct PublishingRescue<'a>(&'a Path);
+
+impl RescueSink for PublishingRescue<'_> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+        for rel in [
+            "heads/pre-restore.json",
+            "records/ab/rescue.json",
+            "objects/ab/rescue",
+        ] {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"rescue publication").unwrap();
+        }
+        ScanRescue.capture(root)
+    }
+
+    fn intent_identity_budget(&self) -> RescueIdentityBudget {
+        ScanRescue.intent_identity_budget()
+    }
+}
+
+#[test]
+fn an_oversize_pending_phase_refuses_before_rescue_publication() {
+    let restore = Restore::new();
+    let parent = "directory".repeat(12);
+    let doomed = format!("{parent}/delete");
+    fs::create_dir(restore.tree.join(&parent)).unwrap();
+    fs::write(restore.tree.join(&doomed), b"live").unwrap();
+    fs::write(restore.tree.join(&parent).join("keep"), b"keep").unwrap();
+    fs::create_dir_all(&restore.control).unwrap();
+    let plan = plan(&[&doomed], vec![]);
+
+    // Measure every phase's real representation on the same plan, using a
+    // sink that only reads and a fault that stops before the delete pass.
+    let (hook, _) = observe_syncs(Some(directory(&restore.control)));
+    let error = restore.run(&plan, None).unwrap_err();
+    assert_eq!(error.code, "restore/intent-record-failed", "{error}");
+    drop(hook);
+    let path = restore.control.join(RESTORE_INTENT_FILE);
+    let rescued_bytes = fs::metadata(&path).unwrap().len();
+    let RestoreInspection::Incomplete(mut sample) = inspect_intent(&restore.control).unwrap()
+    else {
+        panic!("expected the pre-delete intent");
+    };
+    assert_eq!(sample.phase, RestorePhase::Rescued);
+    sample.phase = RestorePhase::Writing;
+    sample.lineage.as_mut().unwrap().durability_unconfirmed = true;
+    record_intent(&restore.control, &sample).unwrap();
+    let pending_bytes = fs::metadata(&path).unwrap().len();
+    sample.phase = RestorePhase::Complete;
+    sample.finished_at = Some(sample.started_at.clone());
+    sample.lineage.as_mut().unwrap().durability_unconfirmed = false;
+    sample.lineage.as_mut().unwrap().durability_dirs = None;
+    record_intent(&restore.control, &sample).unwrap();
+    let complete_bytes = fs::metadata(&path).unwrap().len();
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&restore.control).unwrap();
+
+    let limit = ByteBudget::RESTORE_INTENT.bytes;
+    let padding = limit - rescued_bytes - 1;
+    assert_eq!(rescued_bytes + padding, limit - 1);
+    assert!(complete_bytes + padding <= limit);
+    assert!(pending_bytes + padding > limit);
+    let store = restore.control.parent().unwrap();
+    let before = snapshot_store(store);
+    let error = restore
+        .run_as(
+            &plan,
+            &RestoreContext {
+                target: Some(target(format!("main{}", "x".repeat(padding as usize)))),
+                ..RestoreContext::default()
+            },
+            &PublishingRescue(store),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "restore/intent-too-large", "{error}");
+    assert_eq!(
+        error.detail.get("bytes"),
+        Some(&JsonValue::Int((pending_bytes + padding) as i64))
+    );
+    assert_eq!(snapshot_store(store), before);
+    assert_eq!(fs::read(restore.tree.join(doomed)).unwrap(), b"live");
+}
+
 fn hdiutil(args: &[&str]) {
     for attempt in 1..=5 {
         let output = Command::new("hdiutil").args(args).output().unwrap();
@@ -503,6 +719,17 @@ fn a_mount_that_appears_before_the_barrier_refuses_completion() {
             *attached.lock().unwrap() = Some(Attached(mount.clone()));
         }
     });
+    let root_id = directory(&restore.tree);
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let _open_hook = observe_open({
+        let opens = Arc::clone(&opens);
+        let mounted = Arc::clone(&fired);
+        move |parent, name| {
+            if parent == root_id && name == "under" {
+                opens.lock().unwrap().push(mounted.load(Ordering::Relaxed));
+            }
+        }
+    });
     let (_sync_hook, syncs) = observe_syncs(None);
     let err = restore
         .run(&plan(&["under/delete"], vec![]), None)
@@ -515,6 +742,15 @@ fn a_mount_that_appears_before_the_barrier_refuses_completion() {
     );
     let mounted = directory(&mount);
     assert_ne!(original.device, mounted.device);
+    let opens = opens.lock().unwrap();
+    assert!(
+        opens.contains(&false),
+        "the probe must see opens before the mount"
+    );
+    assert!(
+        !opens.contains(&true),
+        "the barrier tried to open the mounted directory"
+    );
     assert!(selected_syncs(&syncs, &[mounted]).is_empty());
     assert_eq!(restore.interrupted().phase, RestorePhase::Writing);
     drop(hook);

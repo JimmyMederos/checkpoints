@@ -499,10 +499,10 @@ impl DirHandle for StdDir {
     /// and `fstatfs`'s mount path catches mounts that share a device number.
     #[cfg(target_os = "macos")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
-        let device = self.identity()?.device;
+        let parent = self.identity()?;
         let entry = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(io::Error::from)?;
-        if entry.st_dev as u64 != device {
+        if entry.st_dev as u64 != parent.device {
             return Err(io::Error::from(Errno::XDEV));
         }
         match rustix::fs::FileType::from_raw_mode(entry.st_mode) {
@@ -510,8 +510,10 @@ impl DirHandle for StdDir {
             rustix::fs::FileType::Symlink => return Err(io::Error::from(Errno::LOOP)),
             _ => return Err(io::Error::from(Errno::NOTDIR)),
         }
+        #[cfg(feature = "test-directory-sync")]
+        crate::directory_sync_test::before_subdir_open(parent, name);
         let child = self.open_subdir(name)?;
-        if child.identity()?.device != device {
+        if child.identity()?.device != parent.device {
             return Err(io::Error::from(Errno::XDEV));
         }
         let here = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;

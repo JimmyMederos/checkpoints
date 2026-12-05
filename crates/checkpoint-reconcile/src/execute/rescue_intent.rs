@@ -79,13 +79,14 @@ pub(crate) fn phase_rescue<S: RescueSink>(
 /// receipt.
 pub(crate) fn mint_intent(
     verified: &VerifiedFresh<'_>,
-    site: &Site<'_>,
-    witnessed: &WitnessedRescue,
+    authority: &crate::LiveTreeAuthority,
+    plan: &super::RestorePlan,
+    rescue: &RescueNote,
     announcement: &Announcement,
     assessment: &crate::announce::Assessment,
     ctx: &RestoreContext,
 ) -> Result<RestoreIntent, CheckpointError> {
-    let root_id = site.authority.identity_summary();
+    let root_id = authority.identity_summary();
     let intent = {
         {
             let token = verified.token;
@@ -105,12 +106,8 @@ pub(crate) fn mint_intent(
                         ));
                     };
                     lineage.attempt += 1;
-                    if witnessed.ref_ != crate::NOTHING_TO_RESCUE {
-                        lineage.later_rescues.push(RescueNote {
-                            rescue_ref: witnessed.ref_.clone(),
-                            rescue_head: witnessed.head.clone(),
-                            rescue_id: witnessed.id.clone(),
-                        });
+                    if rescue.rescue_ref != crate::NOTHING_TO_RESCUE {
+                        lineage.later_rescues.push(rescue.clone());
                     }
                     (
                         prior.rescue_ref.clone(),
@@ -119,11 +116,11 @@ pub(crate) fn mint_intent(
                     )
                 }
                 None => (
-                    witnessed.ref_.to_string(),
-                    witnessed.head.clone(),
+                    rescue.rescue_ref.clone(),
+                    rescue.rescue_head.clone(),
                     ctx.target.clone().map(|target| Lineage {
                         target,
-                        rescue_id: witnessed.id.clone(),
+                        rescue_id: rescue.rescue_id.clone(),
                         later_rescues: Vec::new(),
                         attempt: 1,
                         durability_unconfirmed: false,
@@ -133,7 +130,7 @@ pub(crate) fn mint_intent(
             };
             RestoreIntent {
                 phase: RestorePhase::Rescued,
-                root: site.root_real.to_string_lossy().to_string(),
+                root: authority.root_real().to_string_lossy().to_string(),
                 root_id: root_id.clone(),
                 rescue_ref,
                 rescue_head,
@@ -145,13 +142,8 @@ pub(crate) fn mint_intent(
                 },
                 confirmed_unusual: token.confirmed_unusual,
                 unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
-                planned_deletes: site.plan.delete_paths.clone(),
-                planned_writes: site
-                    .plan
-                    .entries
-                    .iter()
-                    .map(|e| e.path().to_string())
-                    .collect(),
+                planned_deletes: plan.delete_paths.clone(),
+                planned_writes: plan.entries.iter().map(|e| e.path().to_string()).collect(),
                 plan_digest: Some(token.plan_digest.clone()),
                 started_at: now_iso(),
                 finished_at: None,
@@ -160,4 +152,52 @@ pub(crate) fn mint_intent(
         }
     };
     Ok(intent)
+}
+
+#[cfg(target_os = "macos")]
+impl crate::RescueIdentityBudget {
+    /// Placeholders whose encoded lengths cover the longest possible values.
+    /// The nullable fields reserve at least the width of `null`, and the
+    /// reference stands for a real rescue (the largest lineage adds a note).
+    pub(super) fn largest_note(self) -> RescueNote {
+        let placeholder = |width: usize, minimum: usize| {
+            let limit = checkpoint_fs::ByteBudget::RESTORE_INTENT.bytes as usize;
+            "x".repeat(width.clamp(minimum, limit) - 2)
+        };
+        RescueNote {
+            rescue_ref: placeholder(self.reference, 3),
+            rescue_head: Some(placeholder(self.head, 4)),
+            rescue_id: Some(placeholder(self.id, 4)),
+        }
+    }
+
+    pub(super) fn check_note(self, note: &RescueNote) -> Result<(), CheckpointError> {
+        let encoded_len = |value: Option<&str>| {
+            let json = value.map_or(
+                checkpoint_format::JsonValue::Null,
+                checkpoint_format::JsonValue::from,
+            );
+            checkpoint_format::stringify_json(&json).map(|text| text.len())
+        };
+        for (field, value, limit) in [
+            (
+                "rescue_ref",
+                Some(note.rescue_ref.as_str()),
+                self.reference.max(3),
+            ),
+            ("rescue_head", note.rescue_head.as_deref(), self.head.max(4)),
+            ("rescue_id", note.rescue_id.as_deref(), self.id.max(4)),
+        ] {
+            if encoded_len(value)? > limit {
+                return Err(refuse(
+                    "restore/rescue-identity-out-of-budget",
+                    format!(
+                        "the rescue sink returned {field} larger than its declared intent bound"
+                    ),
+                    JsonObject::from([("field", checkpoint_format::JsonValue::from(field))]),
+                ));
+            }
+        }
+        Ok(())
+    }
 }

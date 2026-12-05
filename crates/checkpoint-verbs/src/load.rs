@@ -494,6 +494,7 @@ where
             scope: None,
         }),
         supersede: run.supersede.clone(),
+        aborting: run.is_abort(),
     };
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),

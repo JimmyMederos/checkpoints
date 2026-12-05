@@ -199,6 +199,7 @@ pub fn restore_files(
             scope: None,
         }),
         supersede: request.run.supersede.clone(),
+        aborting: request.run.is_abort(),
     };
     let preview = execute_restore_with::<StoreRescue>(
         &authority,

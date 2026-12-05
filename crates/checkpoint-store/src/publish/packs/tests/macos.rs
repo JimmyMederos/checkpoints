@@ -109,7 +109,8 @@ fn failed_input_removal_sync_refuses_pack_consolidation() {
         .merge_group(&set, &[0, 1])
         .err()
         .expect("input removal sync must propagate");
-    assert_eq!(err.code, "EIO", "{err}");
+    assert_eq!(err.code, PACK_REMOVAL_NOT_DURABLE, "{err}");
+    assert_eq!(err.detail.get("cause"), Some(&JsonValue::from("EIO")));
     assert_eq!(*seen.lock().unwrap(), [2, 0]);
     drop(hook);
     assert!(originals.iter().all(|path| !path.exists()));

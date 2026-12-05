@@ -1,5 +1,6 @@
-//! Test-only observation and fault injection at the held directory's fsync.
+//! Test-only observation of directory opens and fault injection at fsync.
 
+use std::ffi::OsStr;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -40,4 +41,34 @@ pub(crate) fn before_sync(dir: &impl DirHandle) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+type OpenProbe = Arc<dyn Fn(HandleIdentity, &OsStr) + Send + Sync>;
+static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
+
+#[must_use]
+pub struct OpenHook(OpenProbe);
+
+impl Drop for OpenHook {
+    fn drop(&mut self) {
+        OPEN_PROBES
+            .lock()
+            .unwrap()
+            .retain(|probe| !Arc::ptr_eq(probe, &self.0));
+    }
+}
+
+/// Observe attempts to acquire a child descriptor in the no-cross-mount
+/// walk. A refusal before the open must never reach this probe.
+pub fn observe_open(probe: impl Fn(HandleIdentity, &OsStr) + Send + Sync + 'static) -> OpenHook {
+    let probe: OpenProbe = Arc::new(probe);
+    OPEN_PROBES.lock().unwrap().push(Arc::clone(&probe));
+    OpenHook(probe)
+}
+
+pub(crate) fn before_subdir_open(parent: HandleIdentity, name: &OsStr) {
+    let probes = OPEN_PROBES.lock().unwrap().clone();
+    for probe in probes {
+        probe(parent, name);
+    }
 }

@@ -82,30 +82,35 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         if !is_writable(rel) {
             continue;
         }
-        match entry {
-            ManifestEntry::File { digest, .. } => match measure_content(site.rooted, rel, digest) {
-                Ok(true) => {}
-                Ok(false) => return Err(unverified(rel, "does not hold the bytes it should")),
-                Err(MeasurementFailure::Vanished) => return Err(unverified(rel, "is missing")),
-                Err(_) => return Err(unverified(rel, "could not be read back")),
-            },
-            ManifestEntry::Link { target, .. } => match site.rooted.symlink_target(rel) {
-                Ok(Some(now)) if now == *target => {}
-                // The Windows backend creates links but cannot read a target
-                // back (W10). That is no evidence the link is wrong: calling
-                // it wrong kept the record of a restore that had finished,
-                // and the next `--continue` refused on the link it had left.
-                // What this platform can see is checked: a link is there.
-                Err(e) if e.code == "fs/link-unsupported" => match site.rooted.metadata(rel) {
-                    Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Symlink => {}
-                    Ok(None) => return Err(unverified(rel, "is missing")),
-                    _ => return Err(unverified(rel, "is not the link it should be")),
-                },
-                _ => return Err(unverified(rel, "is not the link it should be")),
-            },
-        }
+        verify_entry(site.rooted, entry, rel)?;
     }
     Ok(())
+}
+
+pub(super) fn verify_entry(
+    rooted: &checkpoint_fs::PlatformRootedDir,
+    entry: &ManifestEntry,
+    rel: &str,
+) -> Result<(), CheckpointError> {
+    match entry {
+        ManifestEntry::File { digest, .. } => match measure_content(rooted, rel, digest) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(unverified(rel, "does not hold the bytes it should")),
+            Err(MeasurementFailure::Vanished) => Err(unverified(rel, "is missing")),
+            Err(_) => Err(unverified(rel, "could not be read back")),
+        },
+        ManifestEntry::Link { target, .. } => match rooted.symlink_target(rel) {
+            Ok(Some(now)) if now == *target => Ok(()),
+            // The Windows backend creates links but cannot read a target
+            // back (W10). What it can see is checked: a link is there.
+            Err(e) if e.code == "fs/link-unsupported" => match rooted.metadata(rel) {
+                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Symlink => Ok(()),
+                Ok(None) => Err(unverified(rel, "is missing")),
+                _ => Err(unverified(rel, "is not the link it should be")),
+            },
+            _ => Err(unverified(rel, "is not the link it should be")),
+        },
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

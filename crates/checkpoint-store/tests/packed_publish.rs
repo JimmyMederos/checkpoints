@@ -13,9 +13,13 @@ use checkpoint_store::{init_store, init_store_legacy_loose, Publisher};
 
 fn temp_store(tag: &str, legacy: bool) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
     let root = std::env::temp_dir().join(format!(
-        "ckpt-packed-publish-{tag}-{}-{}",
+        "ckpt-packed-publish-{tag}-{}-{}-{}",
         std::process::id(),
+        now.as_nanos(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -446,5 +450,79 @@ fn store_receipts_wait_for_both_rename_parents() {
                 assert_eq!(syncs.iter().filter(|&&id| id == dest_id).count(), 1);
             }
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn save_keeps_its_receipt_and_warns_when_pack_removal_sync_fails() {
+    use checkpoint_format::{JsonObject, JsonValue};
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use checkpoint_store::{checkpoint, take_late_warnings, CheckpointArgs};
+    use std::io;
+    use std::sync::Arc;
+
+    let root = temp_store("late-pack-sync", false);
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    for index in 0..=PACK_MERGE_TRIGGER {
+        publisher
+            .with_batch(|batch| batch.publish_bytes("files", &payload(index)))
+            .unwrap();
+    }
+    let originals = pack_files(&root);
+    assert_eq!(originals.len(), PACK_MERGE_TRIGGER + 1);
+    assert!(take_late_warnings().is_empty());
+    let pack_dir = StdRootedDir::open(&root.join("objects/pack"))
+        .unwrap()
+        .identity();
+    let failures = Arc::new(AtomicU64::new(0));
+    let hook = observe({
+        let failures = Arc::clone(&failures);
+        move |dir| {
+            if dir == pack_dir && originals.iter().any(|path| !path.exists()) {
+                failures.fetch_add(1, Ordering::Relaxed);
+                return Err(io::Error::from_raw_os_error(5)); // EIO after input unlink
+            }
+            Ok(())
+        }
+    });
+
+    let bytes = payload(0);
+    let files = JsonValue::Object(JsonObject::from([(
+        "entries",
+        JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from("file.txt")),
+            ("kind", JsonValue::from("file")),
+            ("size", JsonValue::Int(bytes.len() as i64)),
+            ("hash", JsonValue::from(sha256_hex(&bytes))),
+        ]))]),
+    )]));
+    let receipt = checkpoint(
+        &publisher,
+        "proj",
+        "root",
+        || 1_787_000_000_000,
+        &CheckpointArgs::new(vec![("files".into(), files)], "2026-08-17T00:00:00.000Z"),
+    )
+    .expect("post-save pack cleanup cannot invalidate a durable receipt");
+    drop(hook);
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
+    let warnings = take_late_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("pack/consolidation-not-durable:"),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("EIO"), "{warnings:?}");
+    let id = receipt.record.id();
+    let records =
+        checkpoint_history::records::RecordStoreReader::new(&publisher.paths().records_dir);
+    assert_eq!(records.read(&id).unwrap().id(), id);
+    let reader = checkpoint_cas::BlobReader::new(publisher.paths());
+    for index in 0..=PACK_MERGE_TRIGGER {
+        let bytes = payload(index);
+        assert_eq!(reader.read_bytes(&hash(&bytes)).unwrap(), bytes);
     }
 }

@@ -605,6 +605,15 @@ pub fn record_intent_at(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn preflight_intent_size(
+    intent: &RestoreIntent,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    let rendered = intent.to_json()?;
+    // The record writer appends one trailing newline.
+    check_intent_size(intent, render_two_space(&rendered, 0).len() + 1)
+}
+
+#[cfg(target_os = "macos")]
 fn check_intent_size(
     intent: &RestoreIntent,
     encoded_bytes: usize,

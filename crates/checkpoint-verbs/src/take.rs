@@ -333,6 +333,7 @@ pub fn take_files_with(
             scope: Some(selectors.clone()),
         }),
         supersede: run.supersede.clone(),
+        aborting: run.is_abort(),
     };
 
     let plan: &RestorePlan = &planned.plan;

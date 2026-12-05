@@ -126,6 +126,29 @@ pub struct RescueRef {
     pub digests: Option<RescueDigests>,
 }
 
+/// Maximum JSON value widths for a rescue identity, including quotes or
+/// `null`. The default covers store rescue identities: a validated ASCII
+/// head of at most 128 bytes, with a serial of at most 64 hex digits in the
+/// `head@serial` reference and a 64-digit record ID.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+pub struct RescueIdentityBudget {
+    pub reference: usize,
+    pub head: usize,
+    pub id: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for RescueIdentityBudget {
+    fn default() -> Self {
+        Self {
+            reference: 128 + 1 + 64 + 2,
+            head: 128 + 2,
+            id: 64 + 2,
+        }
+    }
+}
+
 /// THE RESCUE RULE, as a type: there is deliberately no flag to skip it.
 ///
 /// A sink may answer [`NOTHING_TO_RESCUE`] and only that way skip: when the
@@ -134,6 +157,15 @@ pub struct RescueRef {
 /// protects nobody.
 pub trait RescueSink {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
+
+    /// A read-only upper bound for identities this sink can return. macOS
+    /// reserves that space in every intent phase before allowing capture to
+    /// publish anything. Sinks with a different identity format declare its
+    /// encoded bounds here.
+    #[cfg(target_os = "macos")]
+    fn intent_identity_budget(&self) -> RescueIdentityBudget {
+        RescueIdentityBudget::default()
+    }
 
     /// Capture with the listed paths a restore will need to find in the
     /// rescue. Sinks that capture the whole tree can use the default.

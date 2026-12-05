@@ -400,6 +400,8 @@ pub struct RestoreContext {
     /// anything changes. It does not replay the old plan, and the old record is
     /// replaced only once the new rescue exists. See `docs/HAZARDS.md` R1.
     pub supersede: Option<RestoreIntent>,
+    /// This resolution restores the original rescue (`--abort`).
+    pub aborting: bool,
 }
 
 /// Perform the destructive restore (an ordinary run: see [`RestoreContext`]).
@@ -524,6 +526,35 @@ pub fn execute_restore_with<S: RescueSink>(
     let verified =
         admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
 
+    #[cfg(target_os = "macos")]
+    let durability_dirs = husk_finalize::durability_dirs(
+        authority,
+        plan,
+        &skipped_writes,
+        apfs.as_ref(),
+        ctx.supersede.as_ref(),
+    )?;
+    #[cfg(target_os = "macos")]
+    let identity_budget = rescue
+        .map(RescueSink::intent_identity_budget)
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        let mut largest = rescue_intent::mint_intent(
+            &verified,
+            authority,
+            plan,
+            &identity_budget.largest_note(),
+            &announcement,
+            &assessment,
+            ctx,
+        )?;
+        if let Some(lineage) = largest.lineage.as_mut() {
+            lineage.durability_dirs = Some(durability_dirs.clone());
+        }
+        crate::describe::preflight_intent_size(&largest)?;
+    }
+
     let opened_after_preflight;
     let control = match control {
         Some(control) => control,
@@ -605,17 +636,23 @@ pub fn execute_restore_with<S: RescueSink>(
         }
 
         // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.
+        let note = crate::describe::RescueNote {
+            rescue_ref: witnessed.ref_.clone(),
+            rescue_head: witnessed.head.clone(),
+            rescue_id: witnessed.id.clone(),
+        };
+        #[cfg(target_os = "macos")]
+        identity_budget.check_note(&note)?;
         let mut intent = rescue_intent::mint_intent(
             &verified,
-            &site,
-            &witnessed,
+            authority,
+            plan,
+            &note,
             &announcement,
             &assessment,
             ctx,
         )?;
 
-        #[cfg(target_os = "macos")]
-        let durability_dirs = husk_finalize::durability_dirs(&site, ctx.supersede.as_ref())?;
         #[cfg(target_os = "macos")]
         if let Some(lineage) = intent.lineage.as_mut() {
             lineage.durability_dirs = Some(durability_dirs.clone());
@@ -668,6 +705,11 @@ pub fn execute_restore_with<S: RescueSink>(
             .map(|entry| entry.path().to_string())
             .collect();
         husk_finalize::finalize_intent(site.control, &mut intent, || {
+            #[cfg(target_os = "macos")]
+            if superseding && ctx.aborting {
+                let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
+                return husk_finalize::make_tree_durable(site.rooted, &dirs);
+            }
             husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
         })?;
 

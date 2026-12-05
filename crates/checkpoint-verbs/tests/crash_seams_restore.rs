@@ -696,6 +696,7 @@ fn run_executor_as(
         RestoreContext {
             target: None,
             supersede: Some(prior),
+            aborting: false,
         }
     } else {
         RestoreContext {
@@ -707,6 +708,7 @@ fn run_executor_as(
                 scope: None,
             }),
             supersede: None,
+            aborting: false,
         }
     };
     let args = build_args(control);
