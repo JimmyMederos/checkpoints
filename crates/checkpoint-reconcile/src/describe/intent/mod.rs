@@ -139,6 +139,9 @@ pub struct Lineage {
     /// read correctly (docs/HAZARDS.md H132). Carried by every pass until one
     /// completes. Written only when true (`durability_unconfirmed`).
     pub durability_unconfirmed: bool,
+    /// Namespace directories carried across interrupted attempts on macOS,
+    /// including ancestors of paths that the next plan may no longer list.
+    pub durability_dirs: Vec<String>,
 }
 
 impl Lineage {
@@ -184,6 +187,12 @@ impl Lineage {
         o.set("attempt", JsonValue::Int(attempt));
         if self.durability_unconfirmed {
             o.set("durability_unconfirmed", JsonValue::Bool(true));
+        }
+        if !self.durability_dirs.is_empty() {
+            o.set(
+                "durability_dirs",
+                JsonValue::Array(self.durability_dirs.iter().map(|p| jstr(p)).collect()),
+            );
         }
         Ok(JsonValue::Object(o))
     }
@@ -272,6 +281,23 @@ impl Lineage {
                 Some(_) => {
                     return Err("intent.lineage.durability_unconfirmed is not a boolean".to_string())
                 }
+            },
+            durability_dirs: match obj.get("durability_dirs") {
+                None => Vec::new(),
+                Some(JsonValue::Array(dirs)) => dirs
+                    .iter()
+                    .map(|dir| {
+                        let dir = dir
+                            .as_str()
+                            .ok_or("intent.lineage.durability_dirs entry is not a string")?;
+                        if !dir.is_empty() {
+                            checkpoint_fs::validate_rel_path(dir)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(dir.to_string())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                Some(_) => return Err("intent.lineage.durability_dirs is not an array".into()),
             },
         })
     }

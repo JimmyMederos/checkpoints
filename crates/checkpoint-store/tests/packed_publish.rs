@@ -360,3 +360,91 @@ fn duplicate_packs_are_harmless_and_merge_cleans_them() {
         payload(0).len() as u64
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_receipts_wait_for_both_rename_parents() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Publication {
+        Single,
+        LooseBatch,
+        Pack,
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let bytes = b"same-volume cross-parent publication";
+    let hash = hash(bytes);
+    for kind in [
+        Publication::Single,
+        Publication::LooseBatch,
+        Publication::Pack,
+    ] {
+        for fault in [None, Some("tmp"), Some("destination")] {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "ckpt-apfs-store-sync-{}-{}-{}",
+                std::process::id(),
+                now.as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            let _cleanup = Cleanup(root.clone());
+            if matches!(kind, Publication::Pack) {
+                init_store(&root, "proj", "root", || 1_787_000_000_000).unwrap();
+            } else {
+                init_store_legacy_loose(&root, "proj", "root", || 1_787_000_000_000).unwrap();
+            }
+            let dest = match kind {
+                Publication::Pack => root.join("objects/pack"),
+                _ => root.join("objects").join(hash.shard()),
+            };
+            std::fs::create_dir_all(&dest).unwrap();
+            let source_id = StdRootedDir::open(&root.join("tmp")).unwrap().identity();
+            let dest_id = StdRootedDir::open(&dest).unwrap().identity();
+            assert_eq!(source_id.device, dest_id.device);
+            assert_ne!(source_id, dest_id);
+
+            let fail = fault.map(|leg| if leg == "tmp" { source_id } else { dest_id });
+            let syncs = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&syncs);
+            let hook = observe(move |dir| {
+                if [source_id, dest_id].contains(&dir) {
+                    seen.lock().unwrap().push(dir);
+                }
+                if Some(dir) == fail {
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+                Ok(())
+            });
+            let publish = || {
+                let publisher = Publisher::open(&root).unwrap();
+                match kind {
+                    Publication::Single => publisher.publish_bytes("blob", bytes),
+                    _ => publisher.with_batch(|batch| batch.publish_bytes("blob", bytes)),
+                }
+            };
+            let result = publish();
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "{kind:?}");
+            if let Some(fail) = fail {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, "EIO", "{kind:?} {fault:?}: {err}");
+                assert!(syncs.lock().unwrap().contains(&fail));
+                // The inode reads back correctly after the failed barrier.
+                // Retrying the publication still has to pass both barriers.
+                assert_eq!(publish().unwrap_err().code, "EIO", "{kind:?} {fault:?}");
+                drop(hook);
+                assert!(publish().unwrap().deduped, "{kind:?}");
+            } else {
+                assert!(!result.unwrap().deduped, "{kind:?}");
+                let syncs = syncs.lock().unwrap();
+                assert_eq!(syncs.iter().filter(|&&id| id == source_id).count(), 1);
+                assert_eq!(syncs.iter().filter(|&&id| id == dest_id).count(), 1);
+            }
+        }
+    }
+}

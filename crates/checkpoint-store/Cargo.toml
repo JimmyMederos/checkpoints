@@ -18,6 +18,7 @@ checkpoint-integrity = { path = "../checkpoint-integrity" }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 [dev-dependencies]
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync"] }
 sha2 = { workspace = true }
 
 [[test]]

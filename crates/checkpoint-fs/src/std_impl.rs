@@ -782,6 +782,8 @@ impl DirHandle for StdDir {
 
     fn sync_dir(&self) -> io::Result<bool> {
         // fsync on a directory handle is a real POSIX guarantee (R5).
+        #[cfg(all(target_os = "macos", feature = "test-directory-sync"))]
+        crate::directory_sync_test::before_sync(self)?;
         self.file.sync_all()?;
         Ok(true)
     }

@@ -127,6 +127,7 @@ pub(crate) fn mint_intent(
                         later_rescues: Vec::new(),
                         attempt: 1,
                         durability_unconfirmed: false,
+                        durability_dirs: Vec::new(),
                     }),
                 ),
             };

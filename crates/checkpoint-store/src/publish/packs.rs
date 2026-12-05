@@ -204,6 +204,25 @@ pub(super) struct PackDirState {
     pub(super) created: Option<bool>,
     /// A pack was renamed into place: the directory needs its fsync.
     pub(super) dirty: bool,
+    /// Held staging parents for deferred pack and loose-object renames.
+    #[cfg(target_os = "macos")]
+    staging_parents: std::collections::BTreeMap<(u64, u64), checkpoint_fs::PlatformRootedDir>,
+}
+
+#[cfg(target_os = "macos")]
+impl PackDirState {
+    pub(super) fn track_staging_parent(
+        &mut self,
+        staged: &StagedPublication<'_, PlatformDir>,
+    ) -> Result<(), CheckpointError> {
+        let id = staged.staging_parent_identity()?;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.staging_parents.entry((id.device, id.inode))
+        {
+            entry.insert(staged.hold_staging_parent()?);
+        }
+        Ok(())
+    }
 }
 
 /// What [`Publisher::consolidate_packs`] did.
@@ -277,7 +296,7 @@ impl Publisher {
     /// Make a finished pack durable and visible: fsync the file, then
     /// rename it no-replace into `objects/pack/`. `seams` selects the
     /// batch's crash seams (`save:pack-*`). The directory fsync is the
-    /// caller's, once per batch ([`Publisher::sync_pack_dir`]).
+    /// caller's, once per batch ([`Publisher::sync_pack_dirs`]).
     pub(super) fn finalize_pack(
         &self,
         pack: FinishedPack<'_>,
@@ -288,6 +307,8 @@ impl Publisher {
             crate::seam::crash_point("save:pack-written-unsynced");
         }
         pack.staged.sync_file()?;
+        #[cfg(target_os = "macos")]
+        state.track_staging_parent(&pack.staged)?;
         if seams {
             crate::seam::crash_point("save:pack-synced-unrenamed");
         }
@@ -316,14 +337,16 @@ impl Publisher {
         Ok(pack.name)
     }
 
-    /// fsync `objects/pack/`, making every renamed pack durable. When
-    /// `state.created`, `objects/` gained the `pack/` entry and its own fsync
-    /// is the caller's (the batch always syncs `objects/` last).
-    pub(super) fn sync_pack_dir(&self, state: &PackDirState) -> Result<(), CheckpointError> {
-        if !state.dirty {
-            return Ok(());
+    /// Sync the held staging parents on macOS and `objects/pack/` when used.
+    /// A caller that may create `pack/` also syncs `objects/`.
+    pub(super) fn sync_pack_dirs(&self, state: &PackDirState) -> Result<(), CheckpointError> {
+        #[cfg(target_os = "macos")]
+        for parent in state.staging_parents.values() {
+            parent.sync_held_directory()?;
         }
-        self.root.sync_directory(PACK_DIR)?;
+        if state.dirty {
+            self.root.sync_directory(PACK_DIR)?;
+        }
         Ok(())
     }
 
@@ -422,7 +445,7 @@ impl Publisher {
         };
         let mut state = PackDirState::default();
         let output = self.finalize_pack(finished, &mut state, false)?;
-        self.sync_pack_dir(&state)?;
+        self.sync_pack_dirs(&state)?;
         crate::seam::crash_point("pack:merged-inputs-present");
         let mut removed = 0;
         for &pack_index in group {
@@ -493,7 +516,7 @@ impl Publisher {
         };
         let mut state = PackDirState::default();
         self.finalize_pack(finished, &mut state, false)?;
-        self.sync_pack_dir(&state)?;
+        self.sync_pack_dirs(&state)?;
         Ok(Rewrite::Replaced)
     }
 }

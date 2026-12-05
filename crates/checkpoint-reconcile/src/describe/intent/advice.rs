@@ -315,6 +315,7 @@ mod by_hand_advice_tests {
                 later_rescues: Vec::new(),
                 attempt: 1,
                 durability_unconfirmed: false,
+                durability_dirs: Vec::new(),
             }),
         }
     }

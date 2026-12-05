@@ -41,6 +41,10 @@ pub mod path;
 pub mod process;
 pub mod rooted;
 
+#[cfg(all(target_os = "macos", feature = "test-directory-sync"))]
+#[doc(hidden)]
+pub mod directory_sync_test;
+
 #[cfg(unix)]
 pub use backend::open_directory_nofollow;
 pub use backend::{

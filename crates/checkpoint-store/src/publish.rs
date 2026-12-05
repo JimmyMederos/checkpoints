@@ -724,7 +724,16 @@ impl Publisher {
                 // fsync makes the entry we are relying on durable too.
                 self.root
                     .sync_directory(&format!("objects/{}", hash.shard()))?;
+                #[cfg(target_os = "macos")]
+                {
+                    // An earlier attempt may have reached the address and
+                    // stopped before syncing the source parent.
+                    self.root.sync_directory_if_present("tmp")?;
+                    self.sync_object_ancestors()?;
+                }
                 crate::seam::crash_point("save:dest-synced");
+                #[cfg(target_os = "macos")]
+                self.root.revalidate_binding()?;
                 return Ok(PublishedReceipt {
                     hash,
                     size,
@@ -779,6 +788,14 @@ impl Publisher {
             deduped: false,
             repaired,
         })
+    }
+
+    /// The shard and staging directory can themselves be new in this store.
+    #[cfg(target_os = "macos")]
+    fn sync_object_ancestors(&self) -> Result<(), CheckpointError> {
+        self.root.sync_directory("objects")?;
+        self.root.sync_directory("")?;
+        Ok(())
     }
 }
 

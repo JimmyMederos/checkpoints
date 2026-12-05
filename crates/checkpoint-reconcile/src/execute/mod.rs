@@ -614,6 +614,13 @@ pub fn execute_restore_with<S: RescueSink>(
             ctx,
         )?;
 
+        #[cfg(target_os = "macos")]
+        let durability_dirs = husk_finalize::durability_dirs(&site, ctx.supersede.as_ref())?;
+        #[cfg(target_os = "macos")]
+        if let Some(lineage) = intent.lineage.as_mut() {
+            lineage.durability_dirs.clone_from(&durability_dirs);
+        }
+
         // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
         record_intent_at(site.control, &intent)?;
         crash_point("restore:rescued-nothing-deleted");
@@ -654,13 +661,14 @@ pub fn execute_restore_with<S: RescueSink>(
         }
 
         // ---- 7. DONE, once what was written is durable (H132).
-        let written_paths: Vec<String> = plan
+        #[cfg(not(target_os = "macos"))]
+        let durability_dirs: Vec<String> = plan
             .entries
             .iter()
             .map(|entry| entry.path().to_string())
             .collect();
         husk_finalize::finalize_intent(site.control, &mut intent, || {
-            husk_finalize::make_tree_durable(site.rooted, &written_paths)
+            husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
         })?;
 
         let lines = render_announcement(&announcement, &assessment);

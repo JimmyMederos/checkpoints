@@ -267,6 +267,13 @@ impl Bindings {
             .map_or(path, |target| target.path.as_str())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn write_spelling<'a>(&'a self, path: &'a str) -> &'a str {
+        self.writes
+            .get(path)
+            .map_or(path, |target| target.path.as_str())
+    }
+
     /// Existing files and links exposed to the write and delete passes.
     pub(super) fn required_rescue_paths(&self) -> Vec<&str> {
         let mut paths: Vec<_> = self
@@ -821,6 +828,7 @@ mod tests {
                     later_rescues: Vec::new(),
                     attempt: 1,
                     durability_unconfirmed: false,
+                    durability_dirs: Vec::new(),
                 }),
             };
             record_intent(&control, &prior).unwrap();
