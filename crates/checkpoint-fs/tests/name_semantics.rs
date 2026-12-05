@@ -193,8 +193,9 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
     let policy = root.apfs_name_policy().expect("staged APFS volume");
     assert!(policy.folds_case());
     let exact = match staged.as_deref() {
-        Some("sensitive") => true,
-        Some("insensitive") | None => false,
+        // Unstaged, the volume's rule is unknown: only the one-way check holds.
+        Some("sensitive") | None => true,
+        Some("insensitive") => false,
         Some(other) => panic!("unknown staged APFS case rule {other:?}"),
     };
 
