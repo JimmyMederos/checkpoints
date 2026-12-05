@@ -56,7 +56,7 @@ fn lineage() -> Lineage {
         later_rescues: vec![],
         attempt: 1,
         durability_unconfirmed: false,
-        durability_dirs: Vec::new(),
+        durability_dirs: None,
     }
 }
 

@@ -618,7 +618,7 @@ pub fn execute_restore_with<S: RescueSink>(
         let durability_dirs = husk_finalize::durability_dirs(&site, ctx.supersede.as_ref())?;
         #[cfg(target_os = "macos")]
         if let Some(lineage) = intent.lineage.as_mut() {
-            lineage.durability_dirs.clone_from(&durability_dirs);
+            lineage.durability_dirs = Some(durability_dirs.clone());
         }
 
         // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.

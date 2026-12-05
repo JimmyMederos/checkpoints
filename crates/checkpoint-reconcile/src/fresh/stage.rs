@@ -163,8 +163,9 @@ impl<D: DirHandle> StagedTree<'_, D> {
     /// nothing at it touched, the staging removed). A parent opened by path
     /// whose path no longer names it refuses `materialize/parent-moved` first.
     /// Durable: the destination parent is synced after the rename, as is
-    /// the source container on macOS. Then the empty container is removed (a
-    /// failure there is [`FreshReport::staging_left`], not an error).
+    /// the source container on macOS. Then the empty container is removed
+    /// and macOS syncs the destination parent again to persist that removal.
+    /// A failed removal is reported in [`FreshReport::staging_left`].
     pub fn place(mut self) -> Result<FreshReport, CheckpointError> {
         // Every handle below the tree is closed before it moves (Windows
         // will not rename a directory with open handles inside it).
@@ -223,6 +224,18 @@ impl<D: DirHandle> StagedTree<'_, D> {
         if self.parent.remove_empty_dir(&self.container_name).is_err() {
             report.staging_left = Some(self.container_name.clone());
         }
+        #[cfg(target_os = "macos")]
+        let parent_synced = parent_synced.map(|result| {
+            result.and_then(|synced| {
+                if report.staging_left.is_some() {
+                    return Ok(synced);
+                }
+                self.parent
+                    .sync_held_directory()
+                    .map(|removed| synced && removed)
+                    .map_err(|err| ("directory holding it after staging cleanup", err))
+            })
+        });
         match parent_synced {
             None => {}
             Some(Ok(synced)) => report.synced &= synced,

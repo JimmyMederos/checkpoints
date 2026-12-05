@@ -139,9 +139,10 @@ pub struct Lineage {
     /// read correctly (docs/HAZARDS.md H132). Carried by every pass until one
     /// completes. Written only when true (`durability_unconfirmed`).
     pub durability_unconfirmed: bool,
-    /// Namespace directories carried across interrupted attempts on macOS,
-    /// including ancestors of paths that the next plan may no longer list.
-    pub durability_dirs: Vec<String>,
+    /// Namespace directory paths carried across interrupted macOS attempts.
+    /// Their ancestors are derived at the barrier. `None` means no set was
+    /// recorded; `Some([])` means the attempt has no directory work.
+    pub durability_dirs: Option<Vec<String>>,
 }
 
 impl Lineage {
@@ -188,10 +189,10 @@ impl Lineage {
         if self.durability_unconfirmed {
             o.set("durability_unconfirmed", JsonValue::Bool(true));
         }
-        if !self.durability_dirs.is_empty() {
+        if let Some(dirs) = &self.durability_dirs {
             o.set(
                 "durability_dirs",
-                JsonValue::Array(self.durability_dirs.iter().map(|p| jstr(p)).collect()),
+                JsonValue::Array(dirs.iter().map(|p| jstr(p)).collect()),
             );
         }
         Ok(JsonValue::Object(o))
@@ -283,20 +284,21 @@ impl Lineage {
                 }
             },
             durability_dirs: match obj.get("durability_dirs") {
-                None => Vec::new(),
-                Some(JsonValue::Array(dirs)) => dirs
-                    .iter()
-                    .map(|dir| {
-                        let dir = dir
-                            .as_str()
-                            .ok_or("intent.lineage.durability_dirs entry is not a string")?;
-                        if !dir.is_empty() {
-                            checkpoint_fs::validate_rel_path(dir)
-                                .map_err(|error| error.to_string())?;
-                        }
-                        Ok(dir.to_string())
-                    })
-                    .collect::<Result<Vec<_>, String>>()?,
+                None => None,
+                Some(JsonValue::Array(dirs)) => Some(
+                    dirs.iter()
+                        .map(|dir| {
+                            let dir = dir
+                                .as_str()
+                                .ok_or("intent.lineage.durability_dirs entry is not a string")?;
+                            if !dir.is_empty() {
+                                checkpoint_fs::validate_rel_path(dir)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            Ok(dir.to_string())
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                ),
                 Some(_) => return Err("intent.lineage.durability_dirs is not an array".into()),
             },
         })
@@ -583,6 +585,8 @@ pub fn record_intent_at(
     let rooted = control;
     let rendered = intent.to_json()?;
     let text = format!("{}\n", render_two_space(&rendered, 0));
+    #[cfg(target_os = "macos")]
+    check_intent_size(intent, text.len())?;
     use checkpoint_fs::PublishOptions;
     rooted
         .durable_write(
@@ -598,6 +602,70 @@ pub fn record_intent_at(
                 checkpoint_format::JsonObject::new(),
             )
         })
+}
+
+#[cfg(target_os = "macos")]
+fn check_intent_size(
+    intent: &RestoreIntent,
+    encoded_bytes: usize,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    use checkpoint_fs::ByteBudget;
+
+    let limit = ByteBudget::RESTORE_INTENT.bytes as usize;
+    let mut largest = encoded_bytes;
+    if intent.phase == RestorePhase::Rescued && encoded_bytes <= limit {
+        // Check the later phases before the first live effect. Deleting and
+        // Complete each grow the phase name by one byte. Writing may add
+        // the pending flag, while Complete adds a timestamp and clears
+        // both durability fields.
+        let row_bytes = |key: &str, value: &JsonValue, depth: usize| {
+            let indent = (depth + 1) * 2;
+            indent
+                + format!("\"{key}\": ").len()
+                + render_two_space(value, depth + 1).len()
+                + ",\n".len()
+        };
+        let pending = row_bytes("durability_unconfirmed", &JsonValue::Bool(true), 1);
+        let mut complete = encoded_bytes
+            + 1
+            + row_bytes(
+                "finished_at",
+                &JsonValue::from(crate::execute::now_iso()),
+                0,
+            );
+        largest += 1; // Deleting
+        if let Some(lineage) = &intent.lineage {
+            if lineage.durability_unconfirmed {
+                complete -= pending;
+            } else {
+                largest = largest.max(encoded_bytes + pending);
+            }
+            // Only measure the omitted directory array when its removal
+            // could make a near-limit completion record fit.
+            if complete > limit {
+                if let Some(dirs) = &lineage.durability_dirs {
+                    let dirs = JsonValue::Array(
+                        dirs.iter()
+                            .map(|dir| JsonValue::from(dir.as_str()))
+                            .collect(),
+                    );
+                    complete -= row_bytes("durability_dirs", &dirs, 1);
+                }
+            }
+        }
+        largest = largest.max(complete);
+    }
+    if largest > limit {
+        return Err(checkpoint_format::error::refusal(
+            "restore/intent-too-large",
+            format!("the restore intent requires {largest} bytes, exceeding the {limit}-byte read limit"),
+            checkpoint_format::JsonObject::from([
+                ("bytes", JsonValue::Int(largest as i64)),
+                ("limit", JsonValue::Int(limit as i64)),
+            ]),
+        ));
+    }
+    Ok(())
 }
 
 /// Inspect the control directory's intent state. ENOENT reads as none; a

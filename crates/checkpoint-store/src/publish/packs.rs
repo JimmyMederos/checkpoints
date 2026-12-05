@@ -316,25 +316,43 @@ impl Publisher {
             state.created = Some(self.root.metadata(PACK_DIR)?.is_none());
         }
         let file_name = format!("{}.pack", pack.name);
-        let rel = format!("{PACK_DIR}/{file_name}");
-        if self.root.metadata(&rel)?.is_some() {
-            // Same name = same index bytes = same content set: keep theirs.
-            pack.staged.discard();
-        } else if let Err(error) = pack.staged.promote_noreplace(
-            PACK_DIR,
+        self.promote_pack(
+            pack.staged,
             &file_name,
             checkpoint_fs::PublishOptions::ATOMIC_ONLY,
-        ) {
-            // Lost a race to an identical pack: also fine.
-            if self.root.metadata(&rel)?.is_none() {
-                return Err(error);
-            }
-        }
+        )?;
         state.dirty = true;
         if seams {
             crate::seam::crash_point("save:pack-renamed-dir-unsynced");
         }
         Ok(pack.name)
+    }
+
+    fn promote_pack(
+        &self,
+        staged: StagedPublication<'_, PlatformDir>,
+        file_name: &str,
+        options: checkpoint_fs::PublishOptions<'_>,
+    ) -> Result<(), CheckpointError> {
+        let rel = format!("{PACK_DIR}/{file_name}");
+        if self.root.metadata(&rel)?.is_some() {
+            // Same name = same index bytes = same content set: keep theirs.
+            staged.discard();
+        } else if let Err(error) = staged.promote_noreplace(PACK_DIR, file_name, options) {
+            // Only a collision reported by the rename itself can be a
+            // lost race. Post-rename verification failures still refuse.
+            #[cfg(target_os = "macos")]
+            if error.kind != checkpoint_format::ErrorKind::Io
+                || error.code != "EEXIST"
+                || error.detail.get("op").and_then(JsonValue::as_str) != Some("promote")
+            {
+                return Err(error);
+            }
+            if self.root.metadata(&rel)?.is_none() {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Sync the held staging parents on macOS and `objects/pack/` when used.
@@ -464,6 +482,9 @@ impl Publisher {
             }
         }
         crate::seam::crash_point("pack:merged-inputs-removed-dir-unsynced");
+        #[cfg(target_os = "macos")]
+        self.root.sync_directory(PACK_DIR)?;
+        #[cfg(not(target_os = "macos"))]
         let _ = self.root.sync_directory(PACK_DIR);
         Ok(MergeStep::Merged { removed })
     }
@@ -529,6 +550,9 @@ enum MergeStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    mod macos;
 
     #[test]
     fn plan_merges_the_two_smallest_then_geometric_peers() {

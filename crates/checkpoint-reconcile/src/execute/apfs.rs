@@ -828,7 +828,7 @@ mod tests {
                     later_rescues: Vec::new(),
                     attempt: 1,
                     durability_unconfirmed: false,
-                    durability_dirs: Vec::new(),
+                    durability_dirs: None,
                 }),
             };
             record_intent(&control, &prior).unwrap();

@@ -492,20 +492,26 @@ impl DirHandle for StdDir {
         }
     }
 
-    /// Darwin has no `openat2`: open the one component no-follow, then
-    /// compare the descriptor just opened with this directory, by device and
-    /// by the mount it is on (`fstatfs`'s `f_mntonname`, the path the kernel
-    /// mounted that filesystem at). Either differing is a mount (`EXDEV`, as
-    /// `RESOLVE_NO_XDEV` reports it). The mount path catches a mount that
-    /// shares a device number with its parent (a nullfs or a FUSE volume
-    /// configured with one), and the other volume of an APFS volume group
-    /// behind a firmlink. The answer is about the descriptor returned, not
-    /// about the name. An automount (autofs) is triggered by the open itself,
-    /// before this check can refuse it.
+    /// Darwin has no `openat2`. Inspect the name without following links
+    /// first, so an already-visible mount on another device is refused before
+    /// opening it (an open itself can trigger autofs). After opening, check
+    /// the held descriptor too: the device may have changed in the meantime,
+    /// and `fstatfs`'s mount path catches mounts that share a device number.
     #[cfg(target_os = "macos")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        let device = self.identity()?.device;
+        let entry = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)?;
+        if entry.st_dev as u64 != device {
+            return Err(io::Error::from(Errno::XDEV));
+        }
+        match rustix::fs::FileType::from_raw_mode(entry.st_mode) {
+            rustix::fs::FileType::Directory => {}
+            rustix::fs::FileType::Symlink => return Err(io::Error::from(Errno::LOOP)),
+            _ => return Err(io::Error::from(Errno::NOTDIR)),
+        }
         let child = self.open_subdir(name)?;
-        if child.identity()?.device != self.identity()?.device {
+        if child.identity()?.device != device {
             return Err(io::Error::from(Errno::XDEV));
         }
         let here = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;

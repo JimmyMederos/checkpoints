@@ -4,18 +4,19 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{layout, sha256_hex, CheckpointError, ContentHash, JsonValue};
 use checkpoint_fs::directory_sync_test::{observe, SyncHook};
-use checkpoint_fs::{HandleIdentity, StdRootedDir};
+use checkpoint_fs::{ByteBudget, HandleIdentity, StdRootedDir};
 use checkpoint_reconcile::announce::{ManifestEntry as Write, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase, RestoreTarget,
-    VERB_RESTORE_FILES,
+    RESTORE_INTENT_FILE, VERB_RESTORE_FILES,
 };
 use checkpoint_reconcile::engine::BlobSource;
 use checkpoint_reconcile::execute::{
@@ -110,7 +111,7 @@ struct Restore {
     tree: PathBuf,
     control: PathBuf,
     blobs: BlobReader,
-    _scratch: Scratch,
+    scratch: Scratch,
 }
 
 impl Restore {
@@ -128,7 +129,7 @@ impl Restore {
             tree,
             control,
             blobs,
-            _scratch: scratch,
+            scratch,
         }
     }
 
@@ -181,7 +182,7 @@ impl Restore {
         };
         let lineage = intent.lineage.unwrap();
         assert!(!lineage.durability_unconfirmed);
-        assert!(lineage.durability_dirs.is_empty());
+        assert!(lineage.durability_dirs.is_none());
     }
 }
 
@@ -202,6 +203,32 @@ fn assert_eio(result: Result<ExecuteOutcome, CheckpointError>) {
     let err = result.unwrap_err();
     assert_eq!(err.code, "restore/not-durable", "{err}");
     assert_eq!(err.detail.get("cause"), Some(&JsonValue::from("EIO")));
+}
+
+fn at_pending_barrier(
+    restore: &Restore,
+    action: impl Fn() + Send + Sync + 'static,
+) -> (SyncHook, Arc<AtomicBool>) {
+    let control = restore.control.clone();
+    fs::create_dir_all(&control).unwrap();
+    let control_id = directory(&control);
+    let fired = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&fired);
+    let hook = observe(move |dir| {
+        if dir == control_id && !ran.load(Ordering::Relaxed) {
+            if let RestoreInspection::Incomplete(intent) = inspect_intent(&control).unwrap() {
+                if intent
+                    .lineage
+                    .is_some_and(|lineage| lineage.durability_unconfirmed)
+                {
+                    action();
+                    ran.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    });
+    (hook, fired)
 }
 
 #[test]
@@ -244,7 +271,12 @@ fn husk_only_syncs_the_parent_and_its_resume() {
     let empty = plan(&[], vec![]);
     // A record written before directory tracking still has its plan paths.
     let mut legacy = restore.interrupted();
-    legacy.lineage.as_mut().unwrap().durability_dirs.clear();
+    let lineage = legacy.lineage.as_mut().unwrap();
+    assert_eq!(
+        lineage.durability_dirs.as_deref(),
+        Some(&["survives/husk/inner".into()][..])
+    );
+    lineage.durability_dirs = None;
     record_intent(&restore.control, &legacy).unwrap();
     assert_eio(restore.run(&empty, Some(legacy)));
     let prior = restore.interrupted();
@@ -315,6 +347,182 @@ fn failed_directory_sync_leaves_the_restore_incomplete() {
     restore.assert_complete();
 }
 
+#[test]
+fn resume_does_not_queue_protected_or_skipped_writes() {
+    for legacy in [false, true] {
+        let restore = Restore::new();
+        fs::write(restore.tree.join(".git"), b"gitdir: somewhere\n").unwrap();
+        let skipped = |path: &str| Write::File {
+            path: path.into(),
+            digest: sha256_hex(BYTES),
+            size: BYTES.len() as u64,
+            mode: None,
+        };
+        let mut first = plan(&[], vec![skipped(".git/config")]);
+        first
+            .protected_by_boundary
+            .push((".git/config".into(), "git".into()));
+        if !legacy {
+            // This plan-only exclusion is absent from the new plan and
+            // can't be inferred from any built-in metadata boundary.
+            fs::write(restore.tree.join("inert"), b"keep").unwrap();
+            first.entries.push(skipped("inert/config"));
+            first
+                .inert_by_boundary
+                .push(("inert/config".into(), "prior floor".into()));
+        }
+        let moved = restore.tree.with_file_name("moved");
+        let (hook, fired) = at_pending_barrier(&restore, {
+            let tree = restore.tree.clone();
+            let moved = moved.clone();
+            move || fs::rename(&tree, &moved).unwrap()
+        });
+        let err = restore.run(&first, None).unwrap_err();
+        assert!(fired.load(Ordering::Relaxed));
+        assert_eq!(err.code, "restore/not-durable", "{err}");
+        drop(hook);
+        fs::rename(&moved, &restore.tree).unwrap();
+
+        let mut prior = restore.interrupted();
+        assert_eq!(
+            prior.lineage.as_ref().unwrap().durability_dirs,
+            Some(Vec::new())
+        );
+        if legacy {
+            prior.lineage.as_mut().unwrap().durability_dirs = None;
+            record_intent(&restore.control, &prior).unwrap();
+        }
+        let outcome = restore.run(&plan(&[], vec![]), Some(prior)).unwrap();
+        assert!(outcome.written.is_empty());
+        assert_eq!(
+            fs::read(restore.tree.join(".git")).unwrap(),
+            b"gitdir: somewhere\n"
+        );
+        restore.assert_complete();
+    }
+}
+
+#[test]
+fn a_near_limit_intent_remains_readable_when_its_resume_is_too_large() {
+    let restore = Restore::new();
+    fs::write(
+        restore.tree.join("live"),
+        b"keep before the intent is recorded",
+    )
+    .unwrap();
+    let (hook, _) = observe_syncs(Some(directory(&restore.tree)));
+    assert_eio(restore.run(&plan(&["already-absent"], vec![]), None));
+    drop(hook);
+    let mut prior = restore.interrupted();
+    let limit = ByteBudget::RESTORE_INTENT.bytes;
+    let path = restore.control.join(RESTORE_INTENT_FILE);
+    let old_len = fs::metadata(&path).unwrap().len();
+    let target_ref = &mut prior.lineage.as_mut().unwrap().target.target_ref;
+    target_ref.push_str(&"x".repeat((limit - old_len - 1) as usize));
+    record_intent(&restore.control, &prior).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), limit - 1);
+    assert_eq!(restore.interrupted().lineage.unwrap().attempt, 1);
+
+    let err = restore
+        .run(&plan(&["live"], vec![]), Some(prior))
+        .unwrap_err();
+    assert_eq!(err.code, "restore/intent-too-large", "{err}");
+    assert_eq!(err.detail.get("limit"), Some(&JsonValue::Int(limit as i64)));
+    assert_eq!(
+        fs::read(restore.tree.join("live")).unwrap(),
+        b"keep before the intent is recorded"
+    );
+    assert_eq!(fs::metadata(&path).unwrap().len(), limit - 1);
+    assert_eq!(restore.interrupted().lineage.unwrap().attempt, 1);
+}
+
+fn hdiutil(args: &[&str]) {
+    for attempt in 1..=5 {
+        let output = Command::new("hdiutil").args(args).output().unwrap();
+        if output.status.success() {
+            return;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            attempt < 5 && stderr.contains("Resource busy"),
+            "hdiutil {args:?} ({})\n{stderr}",
+            output.status
+        );
+        if args.first() == Some(&"create") {
+            let _ = fs::remove_file(format!("{}.sparseimage", args.last().unwrap()));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2 * attempt));
+    }
+}
+
+struct Attached(PathBuf);
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.0)
+            .output();
+    }
+}
+
+#[test]
+fn a_mount_that_appears_before_the_barrier_refuses_completion() {
+    let restore = Restore::new();
+    let mount = restore.tree.join("under");
+    fs::create_dir(&mount).unwrap();
+    fs::write(mount.join("delete"), b"from the restore root").unwrap();
+    fs::write(mount.join("keep"), b"keep the parent from being removed").unwrap();
+    let original = directory(&mount);
+    let image = restore.scratch.0.join("late");
+    hdiutil(&[
+        "create",
+        "-type",
+        "SPARSE",
+        "-size",
+        "32m",
+        "-fs",
+        "APFS",
+        "-volname",
+        "ckptlatebarrier",
+        image.to_str().unwrap(),
+    ]);
+    let sparse = image.with_extension("sparseimage");
+    let attached = Arc::new(Mutex::new(None));
+    let (hook, fired) = at_pending_barrier(&restore, {
+        let mount = mount.clone();
+        let attached = Arc::clone(&attached);
+        move || {
+            hdiutil(&[
+                "attach",
+                "-nobrowse",
+                "-mountpoint",
+                mount.to_str().unwrap(),
+                sparse.to_str().unwrap(),
+            ]);
+            *attached.lock().unwrap() = Some(Attached(mount.clone()));
+        }
+    });
+    let (_sync_hook, syncs) = observe_syncs(None);
+    let err = restore
+        .run(&plan(&["under/delete"], vec![]), None)
+        .unwrap_err();
+    assert!(fired.load(Ordering::Relaxed));
+    assert_eq!(err.code, "restore/not-durable", "{err}");
+    assert_eq!(
+        err.detail.get("cause"),
+        Some(&JsonValue::from("fs/mount-boundary"))
+    );
+    let mounted = directory(&mount);
+    assert_ne!(original.device, mounted.device);
+    assert!(selected_syncs(&syncs, &[mounted]).is_empty());
+    assert_eq!(restore.interrupted().phase, RestorePhase::Writing);
+    drop(hook);
+    drop(attached.lock().unwrap().take());
+    assert_eq!(directory(&mount), original);
+    assert!(!mount.join("delete").exists());
+}
+
 struct Blob;
 
 impl BlobSource for Blob {
@@ -337,7 +545,8 @@ fn both_publication_parents_are_synced_before_success() {
         }],
     )
     .unwrap();
-    for fail in [None, Some("source"), Some("destination")] {
+    let expected = [(true, true), (false, true), (false, false)];
+    for fail in [None, Some(0), Some(1), Some(2)] {
         let scratch = Scratch::new();
         let parent = StdRootedDir::open(&scratch.0).unwrap();
         let staged = stage_new_tree(
@@ -353,21 +562,33 @@ fn both_publication_parents_are_synced_before_success() {
         let dest = parent.identity();
         assert_eq!(source.device, dest.device);
         assert_ne!(source, dest);
-        let failed_dir = fail.map(|leg| if leg == "source" { source } else { dest });
-        let (_hook, syncs) = observe_syncs(failed_dir);
+        let syncs = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&syncs);
+        let staging = container.clone();
+        let _hook = observe(move |id| {
+            if [source, dest].contains(&id) {
+                let mut seen = seen.lock().unwrap();
+                let index = seen.len();
+                seen.push((id == source, staging.is_dir()));
+                if Some(index) == fail {
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+            }
+            Ok(())
+        });
         let result = staged.place();
         assert_eq!(fs::read(scratch.0.join("out/sub/file")).unwrap(), BYTES);
         assert!(!container.exists());
-        let synced = selected_syncs(&syncs, &[source, dest]);
-        if let Some(failed_dir) = failed_dir {
+        let synced = syncs.lock().unwrap();
+        if let Some(failed_sync) = fail {
             let err = result.unwrap_err();
             assert_eq!(err.code, "materialize/placed-not-durable", "{err}");
             assert_eq!(err.detail.get("placed"), Some(&JsonValue::Bool(true)));
             assert_eq!(err.detail.get("code"), Some(&JsonValue::from("EIO")));
-            assert_eq!(synced.last(), Some(&failed_dir));
+            assert_eq!(&*synced, &expected[..=failed_sync]);
         } else {
             assert!(result.unwrap().synced);
-            assert_eq!(synced, [source, dest]);
+            assert_eq!(&*synced, &expected);
         }
     }
 }

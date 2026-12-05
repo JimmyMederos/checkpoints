@@ -10,9 +10,13 @@ struct TempRoot(PathBuf);
 impl TempRoot {
     fn new(tag: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
         let path = std::env::temp_dir().join(format!(
-            "ckpt-store-record-{tag}-{}-{}",
+            "ckpt-store-record-{tag}-{}-{}-{}",
             std::process::id(),
+            now.as_nanos(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(path.join("records")).unwrap();
@@ -349,4 +353,73 @@ fn record_final_name_swapped_between_rename_and_verification_refuses() {
         .expect("tmp exists")
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mint_retry_rechecks_both_rename_parents() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::io;
+    use std::sync::Arc;
+
+    for fail_source in [true, false] {
+        let root = TempRoot::new("retry-sync");
+        let publisher = root.publisher();
+        let writer = RecordWriter::new(&publisher);
+        let args = MintArgs {
+            project_id: "p",
+            root_id: "r",
+            producer_app: "t",
+            producer_version: "1",
+            ts: "2026-08-20T00:00:00.000Z",
+            parents: Vec::new(),
+            timeline_id: None,
+            lanes: JsonObject::new(),
+            message: None,
+        };
+        let id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
+        let tmp = root.0.join("tmp");
+        let shard = root.0.join("records").join(id.shard());
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&shard).unwrap();
+        let source = StdRootedDir::open(&tmp).unwrap().identity();
+        let dest = StdRootedDir::open(&shard).unwrap().identity();
+        let failed = if fail_source { source } else { dest };
+        let attempts = Arc::new(AtomicU64::new(0));
+        let hook = observe({
+            let attempts = Arc::clone(&attempts);
+            move |dir| {
+                if dir == failed {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+                Ok(())
+            }
+        });
+        let error = writer
+            .mint(&args)
+            .expect_err("first barrier failure must propagate");
+        assert_eq!(error.code, "EIO", "{error}");
+        assert_eq!(writer.reader.read(&id).unwrap().id(), id);
+        let error = writer
+            .mint(&args)
+            .expect_err("retry barrier failure must propagate");
+        assert_eq!(error.code, "EIO", "{error}");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        drop(hook);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _hook = observe({
+            let seen = Arc::clone(&seen);
+            move |dir| {
+                if [source, dest].contains(&dir) {
+                    seen.lock().unwrap().push(dir);
+                }
+                Ok(())
+            }
+        });
+        assert!(!writer.mint(&args).unwrap().created);
+        assert_eq!(*seen.lock().unwrap(), [dest, source]);
+    }
 }

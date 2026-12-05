@@ -116,7 +116,7 @@ pub(crate) fn finalize_intent(
     make_durable()?;
     if let Some(lineage) = intent.lineage.as_mut() {
         lineage.durability_unconfirmed = false;
-        lineage.durability_dirs.clear();
+        lineage.durability_dirs = None;
     }
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
@@ -159,17 +159,14 @@ pub fn tree_durability_barriers() -> u64 {
     TREE_DURABILITY_BARRIERS.load(Ordering::SeqCst)
 }
 
-/// Every planned file parent and its ancestors can gain a name. Every
-/// planned deletion can remove a name in its parent and empty any ancestor
-/// for the husk pass. Record the entire set before either pass starts, so a
-/// crash or a replan that sees an already-absent path cannot lose a barrier.
+/// Record the deepest affected directory paths before either pass starts.
+/// The barrier expands them to cover mkdirs and any ancestors emptied by
+/// the husk pass, even when a replan sees the affected paths already gone.
 #[cfg(target_os = "macos")]
 pub(super) fn durability_dirs(
     site: &Site<'_>,
     prior: Option<&RestoreIntent>,
 ) -> Result<Vec<String>, CheckpointError> {
-    use std::collections::BTreeSet;
-
     let writes = site
         .plan
         .entries
@@ -178,29 +175,79 @@ pub(super) fn durability_dirs(
         .filter(|path| !site.skipped_writes.contains(path))
         .map(|path| site.apfs.map_or(path, |apfs| apfs.write_spelling(path)));
     let deletes = super::listed_deletes(site.apfs, &site.plan.delete_paths);
-    // Older records have only planned paths. They still describe which
-    // directory entries could have changed before the interruption.
-    let prior_paths = prior
-        .into_iter()
-        .flat_map(|intent| intent.planned_writes.iter().chain(&intent.planned_deletes));
-    let mut dirs = BTreeSet::new();
-    for path in writes.chain(deletes.iter().chain(prior_paths).map(String::as_str)) {
+    let mut dirs = Vec::new();
+    for path in writes.chain(deletes.iter().map(String::as_str)) {
         checkpoint_fs::validate_rel_path(path)?;
-        dirs.insert("");
-        let mut path = path;
-        while let Some((parent, _)) = path.rsplit_once('/') {
-            if !dirs.insert(parent) {
-                break;
+        dirs.push(parent(path));
+    }
+    if let Some(prior) = prior {
+        if let Some(recorded) = prior
+            .lineage
+            .as_ref()
+            .and_then(|l| l.durability_dirs.as_ref())
+        {
+            dirs.extend(recorded.iter().map(String::as_str));
+        } else {
+            // A legacy intent has no record of its skipped writes. Apply the
+            // current skip list and the same protection rules to its paths
+            // before inferring directory work from them.
+            for (path, write) in prior
+                .planned_writes
+                .iter()
+                .map(|path| (path, true))
+                .chain(prior.planned_deletes.iter().map(|path| (path, false)))
+            {
+                if write && site.skipped_writes.contains(path.as_str()) {
+                    continue;
+                }
+                checkpoint_fs::validate_rel_path(path)?;
+                let boundary = if write {
+                    crate::resolve::write_boundary_for
+                } else {
+                    crate::resolve::boundary_for
+                };
+                if boundary(
+                    &site.root_real.join(path),
+                    &site.root_real,
+                    site.plan.store_root_real.as_deref(),
+                    &site.plan.floor_paths,
+                    site.authority.name_semantics(),
+                    site.authority.apfs_boundary_names(),
+                    &|rel| site.authority.folds_under(rel),
+                )
+                .is_none()
+                {
+                    dirs.push(parent(path));
+                }
             }
-            path = parent;
         }
     }
-    if let Some(lineage) = prior.and_then(|intent| intent.lineage.as_ref()) {
-        dirs.extend(lineage.durability_dirs.iter().map(String::as_str));
-    }
-    // Descendants precede their ancestors. When a husk is gone, its nearest
-    // surviving ancestor is already in this set.
-    Ok(dirs.into_iter().rev().map(str::to_owned).collect())
+    Ok(deepest_directories(dirs))
+}
+
+#[cfg(target_os = "macos")]
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+#[cfg(target_os = "macos")]
+fn deepest_directories(mut dirs: Vec<&str>) -> Vec<String> {
+    // Component ordering makes every descendant adjacent to its ancestors,
+    // even when neighboring directory names contain punctuation.
+    dirs.sort_unstable_by(|a, b| a.split('/').cmp(b.split('/')));
+    dirs.dedup();
+    dirs.iter()
+        .enumerate()
+        .filter_map(|(index, &dir)| {
+            let covered = dirs.get(index + 1).is_some_and(|next| {
+                dir.is_empty()
+                    || next
+                        .strip_prefix(dir)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            });
+            (!covered).then(|| dir.to_owned())
+        })
+        .collect()
 }
 
 /// The barrier [`finalize_intent`] runs on a live restore: everything the
@@ -240,8 +287,19 @@ pub(crate) fn make_tree_durable(
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    for dir in paths {
-        rooted.sync_directory_if_present(dir).map_err(not_durable)?;
+    {
+        let mut dirs = std::collections::BTreeSet::new();
+        for path in paths {
+            let mut dir = path.as_str();
+            while dirs.insert(dir) && !dir.is_empty() {
+                dir = parent(dir);
+            }
+        }
+        // Descendants precede ancestors. An absent husk is covered by its
+        // nearest surviving ancestor; a refused open still fails the barrier.
+        for dir in dirs.into_iter().rev() {
+            rooted.sync_directory_if_present(dir).map_err(not_durable)?;
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -353,7 +411,7 @@ mod tests {
                 later_rescues: Vec::new(),
                 attempt: 1,
                 durability_unconfirmed: false,
-                durability_dirs: Vec::new(),
+                durability_dirs: None,
             }),
             ..writing_intent()
         }
