@@ -55,7 +55,7 @@ pub(crate) fn boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
-    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    apfs: Option<(checkpoint_fs::apfs::ApfsNamePolicy, bool)>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     // Where the destination opens (or may open) one name for another,
@@ -77,7 +77,7 @@ pub(crate) fn boundary_for(
         .join("/");
     let judge = |fold: bool| -> Option<String> {
         let inside = |dir: &Path| {
-            apfs.is_some_and(|apfs| apfs.strip_boundary_prefix(dir, resolved).is_some())
+            apfs.is_some_and(|(policy, _)| policy.strip_boundary_prefix(dir, resolved).is_some())
                 || if fold {
                     is_inside_dir_any_case(dir, resolved)
                 } else {
@@ -91,7 +91,7 @@ pub(crate) fn boundary_for(
             return Some("state-lane-floor".to_string());
         }
         let protected = apfs
-            .and_then(|apfs| apfs.protected_metadata_name(&joined))
+            .and_then(|(policy, _)| policy.protected_metadata_name(&joined))
             .or_else(|| {
                 if fold {
                     checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
@@ -101,8 +101,8 @@ pub(crate) fn boundary_for(
             });
         protected.map(str::to_string)
     };
-    if apfs.is_some() {
-        return judge(names.refuses_aliases());
+    if let Some((_, fold)) = apfs {
+        return judge(fold);
     }
     if names.folds_boundaries() {
         return judge(true);
@@ -128,7 +128,7 @@ pub(crate) fn write_boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
-    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    apfs: Option<(checkpoint_fs::apfs::ApfsNamePolicy, bool)>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     if let Some(boundary) = boundary_for(
@@ -166,14 +166,7 @@ pub(crate) fn write_boundary_for(
 /// [`is_inside_dir`] with each component compared under the NTFS fold. For
 /// boundaries only.
 fn is_inside_dir_any_case(dir: &Path, candidate: &Path) -> bool {
-    let mut got = candidate.components();
-    dir.components().all(|want| match (want, got.next()) {
-        (Component::Normal(a), Some(Component::Normal(b))) => {
-            checkpoint_fs::ntfs::same_name_any_case(&a.to_string_lossy(), &b.to_string_lossy())
-        }
-        (a, Some(b)) => a == b,
-        (_, None) => false,
-    })
+    checkpoint_fs::ntfs::strip_boundary_prefix_any_case(dir, candidate).is_some()
 }
 
 /// `isInsideDir`: true when candidate IS the dir or sits beneath it.
@@ -263,7 +256,7 @@ pub fn resolve_for_unlink(
         store_root_real,
         floor_paths,
         authority.name_semantics(),
-        authority.apfs_names(),
+        authority.apfs_boundary_names(),
         &|rel| authority.folds_under(rel),
     ) {
         return UnlinkResolution::Protected { resolved, boundary };

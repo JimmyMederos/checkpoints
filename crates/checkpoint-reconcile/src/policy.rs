@@ -120,6 +120,22 @@ impl ReconcilePolicy {
         self.refuse_aliases |= names.refuses_aliases();
         self
     }
+
+    /// Set the name rules from a held restore destination. Native APFS uses
+    /// its component policy. The macOS fallback also protects boundaries
+    /// under the destination's own fold when that fold applies.
+    pub fn for_live_destination(self, authority: &crate::LiveTreeAuthority) -> Self {
+        Self {
+            apfs_names: authority.apfs_names(),
+            fold_boundaries: authority.folds_restore_boundaries(),
+            ..self.for_destination(authority.name_semantics())
+        }
+    }
+
+    /// Classify a root-relative restore path against the plan's boundaries.
+    pub fn boundary_for(&self, rel: &str) -> Option<crate::plan::Boundary> {
+        BoundaryPolicy::new(self).check(rel)
+    }
 }
 
 /// Is `rel` protected by a folded boundary and not by an exact one? Only
@@ -197,8 +213,7 @@ impl<'a> BoundaryPolicy<'a> {
             apfs: policy.apfs_names,
             store_prefix: policy.store_prefix.as_deref(),
             floor_prefixes: &policy.floor_prefixes,
-            fold: policy.fold_boundaries
-                && (policy.apfs_names.is_none() || policy.refuse_aliases || policy.ntfs_names),
+            fold: policy.fold_boundaries,
             folding_dirs: &policy.folding_dirs,
         }
     }

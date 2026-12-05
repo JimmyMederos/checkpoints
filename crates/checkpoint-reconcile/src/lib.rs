@@ -202,6 +202,7 @@ pub struct LiveTreeAuthority {
     /// The root's name rules, asked once of the held handle (W24).
     names: checkpoint_fs::NameSemantics,
     apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    native_apfs: bool,
     /// Directories below the root already asked whether they fold names
     /// (a `chattr +F` directory under a POSIX root; W24).
     dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -257,13 +258,15 @@ impl LiveTreeAuthority {
             ));
         }
         #[cfg(target_os = "macos")]
-        let apfs_names = Some(
-            rooted
-                .apfs_name_policy()
-                .unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE),
-        );
+        let (apfs_names, native_apfs) = {
+            let native = rooted.apfs_name_policy();
+            (
+                Some(native.unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE)),
+                native.is_some(),
+            )
+        };
         #[cfg(not(target_os = "macos"))]
-        let apfs_names = None;
+        let (apfs_names, native_apfs) = (None, false);
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
@@ -272,6 +275,7 @@ impl LiveTreeAuthority {
             rooted,
             names,
             apfs_names,
+            native_apfs,
             dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -306,6 +310,17 @@ impl LiveTreeAuthority {
     /// filesystem cannot be identified as APFS.
     pub fn apfs_names(&self) -> Option<checkpoint_fs::apfs::ApfsNamePolicy> {
         self.apfs_names
+    }
+
+    pub(crate) fn folds_restore_boundaries(&self) -> bool {
+        !self.native_apfs && self.names.folds_boundaries()
+    }
+
+    pub(crate) fn apfs_boundary_names(
+        &self,
+    ) -> Option<(checkpoint_fs::apfs::ApfsNamePolicy, bool)> {
+        self.apfs_names
+            .map(|apfs| (apfs, self.folds_restore_boundaries()))
     }
 
     /// Does the existing directory `rel_dir` (root-relative, `/`-separated;

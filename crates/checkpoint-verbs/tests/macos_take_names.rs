@@ -4,17 +4,22 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{sha256_hex, RecordId};
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::{
+    plan_reconcile, Boundary, Conflict, LiveTreeAuthority, ManifestEntry, ReconcilePolicy,
+    TreeManifest, TreeObservation,
+};
 use checkpoint_verbs::take::{take_files, TakeOutcome};
 use common::{
-    capture_files, head_checkpoint_id, name_head, open_store, read_head, set_current, write_file,
-    StoreFixture, TempDir,
+    capture_files, capture_files_and_state, head_checkpoint_id, name_head, open_store, read_head,
+    set_current, write_file, StoreFixture, TempDir,
 };
 
 fn take(
@@ -137,4 +142,100 @@ fn absolute_selectors_accept_only_a_prefix_that_opens_the_held_root() {
     }
     assert!(!root.join("selected").exists());
     assert!(common::rescue_heads(&store, "take").is_empty());
+}
+
+#[test]
+fn exfat_selectors_and_planning_protect_the_same_unicode_floor() {
+    const FLOOR: &str = "a\u{0345}\u{0300}";
+    const SELECTOR: &str = "a\u{03B9}\u{0300}/file";
+
+    struct Mount(PathBuf);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.0)
+                .output();
+        }
+    }
+    fn image(args: &[&str]) {
+        let output = Command::new("hdiutil").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "hdiutil {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let base = TempDir::new("mac-exfat-floor");
+    let store = open_store(&base.0);
+    let disk = base.0.join("floor.dmg");
+    let mount = base.0.join("volume");
+    fs::create_dir(&mount).unwrap();
+    image(&[
+        "create",
+        "-size",
+        "64m",
+        "-layout",
+        "NONE",
+        "-fs",
+        "ExFAT",
+        "-volname",
+        "CKPTFLOOR",
+        disk.to_str().unwrap(),
+    ]);
+    image(&[
+        "attach",
+        "-nobrowse",
+        "-mountpoint",
+        mount.to_str().unwrap(),
+        disk.to_str().unwrap(),
+    ]);
+    let mount = Mount(mount);
+    let root = mount.0.join("target");
+    fs::create_dir(&root).unwrap();
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
+    assert!(rooted.apfs_name_policy().is_none());
+    let authority = LiveTreeAuthority::from_rooted(rooted, &root).unwrap();
+    assert!(!authority.apfs_names().unwrap().contains(FLOOR, SELECTOR));
+    assert!(checkpoint_fs::ntfs::prefix_contains_any_case(
+        FLOOR, SELECTOR
+    ));
+
+    let source = base.0.join("source");
+    write_file(&source.join(SELECTOR), b"from checkpoint");
+    let record = capture_files_and_state(&store, &source, &root.join(FLOOR));
+    name_head(&store, "main", &record);
+    set_current(&store, "main");
+    let refusal = take(&store, &root, SELECTOR, true).unwrap_err();
+    assert_eq!(refusal.code, "take/path-in-boundary");
+    assert_eq!(
+        refusal.detail.get("boundary").and_then(|v| v.as_str()),
+        Some("state-lane-floor")
+    );
+
+    let manifest = TreeManifest::new(
+        None,
+        Vec::new(),
+        None,
+        vec![ManifestEntry::File {
+            path: SELECTOR.into(),
+            hash: Some(sha256_hex(b"from checkpoint")),
+            size: Some(b"from checkpoint".len() as u64),
+            mode: None,
+        }],
+    )
+    .unwrap();
+    let policy = ReconcilePolicy {
+        floor_prefixes: vec![FLOOR.into()],
+        ..ReconcilePolicy::default()
+    }
+    .for_live_destination(&authority);
+    let plan = plan_reconcile(&manifest, &TreeObservation::empty(), &policy).unwrap();
+    assert!(plan.effects.is_empty());
+    assert!(matches!(
+        plan.conflicts.as_slice(),
+        [Conflict::InertByBoundary { path, boundary: Boundary::StateFloor }] if path == SELECTOR
+    ));
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
 }

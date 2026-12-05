@@ -6,7 +6,10 @@ use checkpoint_history::records::RecordStoreReader;
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 
-use crate::plan::{floors_inside_root_for, near_misses_for, state_floor_rows};
+use crate::plan::{
+    boundary_string, floors_inside_root_for, near_misses_for, realize_restore_boundaries,
+    restore_boundary_policy, state_floor_rows,
+};
 use crate::rescue_core::witness_source;
 use checkpoint_capture::in_selection_for;
 
@@ -39,6 +42,15 @@ pub(super) fn normalize_selectors(
     authority: Option<&LiveTreeAuthority>,
 ) -> Result<Vec<String>, checkpoint_format::CheckpointError> {
     let apfs = authority.and_then(LiveTreeAuthority::apfs_names);
+    let boundaries = authority.filter(|_| apfs.is_some()).map(|held| {
+        let (store, floors) = realize_restore_boundaries(
+            target_root,
+            held.root_real(),
+            Some(store_root),
+            floor_paths,
+        );
+        restore_boundary_policy(held, store.as_deref(), &floors)
+    });
     let mut selectors: Vec<String> = Vec::new();
     for raw in paths {
         let text = raw.trim().trim_end_matches(['/', '\\']);
@@ -91,19 +103,14 @@ pub(super) fn normalize_selectors(
         // `resolved` rather than the raw text: a boundary is a PLACE, and
         // the same check the plan and the executor make decides here.
         let normalized = rel.replace('\\', "/");
-        let boundary_path = if apfs.is_some() {
-            target_root.join(&normalized)
+        let boundary = if let Some(boundaries) = &boundaries {
+            boundaries
+                .boundary_for(&normalized)
+                .as_ref()
+                .map(boundary_string)
         } else {
-            resolved.clone()
+            lexical_boundary(store_root, floor_paths, target_root, &resolved, fold_names)
         };
-        let boundary = lexical_boundary(
-            store_root,
-            floor_paths,
-            target_root,
-            &boundary_path,
-            fold_names,
-            apfs,
-        );
         if let Some(b) = boundary {
             return Err(refuse(
                 "take/path-in-boundary",
@@ -140,21 +147,7 @@ fn lexical_boundary(
     root: &Path,
     resolved: &Path,
     fold_names: bool,
-    apfs: Option<ApfsNamePolicy>,
 ) -> Option<String> {
-    if let Some(policy) = apfs {
-        if policy.strip_boundary_prefix(store_root, resolved).is_some() {
-            return Some("checkpoint-store".to_string());
-        }
-        if floor_paths
-            .iter()
-            .any(|floor| policy.strip_boundary_prefix(floor, resolved).is_some())
-        {
-            return Some("state-lane-floor".to_string());
-        }
-        let rel = resolved.strip_prefix(root).ok()?.to_str()?;
-        return policy.protected_metadata_name(rel).map(str::to_string);
-    }
     if let Ok(rest) = resolved.strip_prefix(store_root) {
         if !rest.as_os_str().is_empty() || resolved == store_root && store_root.starts_with(root) {
             return Some("checkpoint-store".to_string());

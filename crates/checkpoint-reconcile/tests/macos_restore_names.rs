@@ -113,11 +113,10 @@ impl Fixture {
 
     fn policy(&self) -> ReconcilePolicy {
         ReconcilePolicy {
-            apfs_names: self.authority.apfs_names(),
             store_prefix: Some(".checkpoints".into()),
             ..ReconcilePolicy::default()
         }
-        .for_destination(self.authority.name_semantics())
+        .for_live_destination(&self.authority)
     }
 
     fn plan(&self, writes: Vec<Write>, deletes: &[&str]) -> RestorePlan {

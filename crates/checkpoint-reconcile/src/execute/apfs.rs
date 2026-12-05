@@ -111,7 +111,7 @@ impl Probe<'_> {
             self.plan.store_root_real.as_deref(),
             &self.plan.floor_paths,
             self.authority.name_semantics(),
-            Some(self.policy),
+            self.authority.apfs_boundary_names(),
             &|_| false,
         );
         if let Some(boundary) = boundary {
@@ -296,15 +296,14 @@ pub(super) struct EffectPaths<'a> {
 
 impl<'a> EffectPaths<'a> {
     pub(super) fn new(root: &'a PlatformRootedDir, bindings: Option<&'a Bindings>) -> Self {
-        #[cfg(target_os = "macos")]
-        let siblings =
-            (bindings.is_some() && root.apfs_name_policy().is_some()).then(Siblings::default);
-        #[cfg(not(target_os = "macos"))]
-        let siblings = None;
+        // Both native APFS and the macOS fallback have live name bindings.
+        let siblings = bindings.map(|_| Siblings::default());
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-        let siblings = SIBLING_SCAN_COUNTER.with(|counter| match counter.borrow().clone() {
-            Some(counter) => Some(Siblings::counted(counter)),
-            None => siblings,
+        let siblings = siblings.map(|cache| {
+            SIBLING_SCAN_COUNTER.with(|counter| match counter.borrow().clone() {
+                Some(counter) => cache.with_scan_counter(counter),
+                None => cache,
+            })
         });
         Self {
             root,
@@ -397,14 +396,10 @@ impl<'a> EffectPaths<'a> {
         name: &str,
         held: Option<&mut LockedDirectory<'_>>,
     ) -> Result<bool, CheckpointError> {
-        Siblings::is_listed(
-            self.siblings.as_ref(),
-            self.root,
-            policy,
-            parent,
-            name,
-            held,
-        )
+        self.siblings
+            .as_ref()
+            .expect("path bindings have a sibling cache")
+            .is_listed(self.root, policy, parent, name, held)
     }
 
     pub(super) fn ensure_parents(&self, path: &str) -> Result<(), CheckpointError> {
@@ -509,14 +504,16 @@ impl<'a> EffectPaths<'a> {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 thread_local! {
-    // Each executor pass shares this probe with its workers. The test
-    // calling the executor opts in, including on a Linux test filesystem.
+    // Count scans without enabling or replacing the production cache.
     static SIBLING_SCAN_COUNTER: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>>
         = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    #[cfg(target_os = "macos")]
+    mod exfat;
+
     use std::fs::{self, File, FileTimes};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -564,8 +561,12 @@ mod tests {
 
     fn authority(root: &Path) -> LiveTreeAuthority {
         let rooted = PlatformRootedDir::open(root).unwrap();
-        let mut authority = LiveTreeAuthority::from_rooted(rooted, root).unwrap();
-        authority.apfs_names = Some(ApfsNamePolicy::CONSERVATIVE);
+        let authority = LiveTreeAuthority::from_rooted(rooted, root).unwrap();
+        #[cfg(target_os = "linux")]
+        let authority = LiveTreeAuthority {
+            apfs_names: Some(ApfsNamePolicy::CONSERVATIVE),
+            ..authority
+        };
         authority
     }
 
@@ -607,14 +608,7 @@ mod tests {
         let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes())
             .unwrap()
             .unwrap();
-        let new_pass = || {
-            // Exercise the cache on Linux using its real directory stamps as
-            // well. Live Linux restore does not use APFS names.
-            EffectPaths {
-                siblings: Some(Siblings::default()),
-                ..EffectPaths::new(authority.rooted(), Some(&bindings))
-            }
-        };
+        let new_pass = || EffectPaths::new(authority.rooted(), Some(&bindings));
         let paths = new_pass();
         let scans = || paths.siblings.as_ref().unwrap().scans();
         for entry in &plan.entries {
@@ -706,10 +700,7 @@ mod tests {
         let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes())
             .unwrap()
             .unwrap();
-        let paths = EffectPaths {
-            siblings: Some(Siblings::default()),
-            ..EffectPaths::new(authority.rooted(), Some(&bindings))
-        };
+        let paths = EffectPaths::new(authority.rooted(), Some(&bindings));
         assert_eq!(paths.path("first", true).unwrap(), "first");
         let effect = MaterializeEffect::PublishFile {
             path: "first".into(),
@@ -736,13 +727,13 @@ mod tests {
 
     fn restore_counting_scans(
         scratch: &Scratch,
+        tree: &Path,
         paths: impl Iterator<Item = String>,
         delete_paths: Vec<String>,
         inert_by_boundary: Vec<(String, String)>,
         resume: bool,
     ) -> usize {
         let store = scratch.0.join("store");
-        let tree = scratch.0.join("tree");
         let control = store.join("restore");
         fs::create_dir_all(&control).unwrap();
         let digest = sha256_hex(RESTORED_BYTES);
@@ -769,7 +760,7 @@ mod tests {
             inert_by_boundary,
             root_override: None,
         };
-        let authority = authority(&tree);
+        let authority = authority(tree);
         let consent =
             confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
         let supersede = resume.then(|| {
@@ -853,6 +844,7 @@ mod tests {
         }
         let scans = restore_counting_scans(
             &scratch,
+            &tree,
             (0..100).map(|index| format!("wide/new-{index}")),
             delete_paths,
             Vec::new(),
@@ -873,6 +865,7 @@ mod tests {
         let count = 200;
         let scans = restore_counting_scans(
             &scratch,
+            &tree,
             (0..count).map(|index| format!("d{index:04}/file")),
             Vec::new(),
             Vec::new(),
@@ -906,7 +899,7 @@ mod tests {
 
         VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(0));
         VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(0));
-        restore_counting_scans(&scratch, writes.into_iter(), deletes, inert, true);
+        restore_counting_scans(&scratch, &tree, writes.into_iter(), deletes, inert, true);
         assert_eq!(
             VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.get()),
             2 * (count + inert_count),

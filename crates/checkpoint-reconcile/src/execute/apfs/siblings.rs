@@ -11,7 +11,7 @@ use checkpoint_fs::{EntryKind, PlatformDir, PlatformRootedDir};
 
 use crate::apfs::{join, unproven, Names};
 
-use super::{index_directory, list, LIST_BUDGET};
+use super::{index_directory, LIST_BUDGET};
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -98,26 +98,21 @@ impl Siblings {
     }
 
     pub(super) fn is_listed(
-        cache: Option<&Self>,
+        &self,
         root: &PlatformRootedDir,
         policy: ApfsNamePolicy,
         parent: &str,
         name: &str,
         held: Option<&mut LockedDirectory<'_>>,
     ) -> Result<bool, CheckpointError> {
-        let Some(cache) = cache else {
-            // An unidentified filesystem may have coarse change times.
-            // Keep the original live listing check there.
-            return is_listed(&list(root, parent, policy)?, policy, parent, name);
-        };
         let check = |directory: &mut LockedDirectory<'_>| {
             let dir = open_parent(root, parent)?;
-            cache.is_listed_at(directory, root, &dir, policy, name, None)
+            self.is_listed_at(directory, root, &dir, policy, name, None)
         };
         if let Some(held) = held.filter(|dir| dir.path == parent) {
             return check(held);
         }
-        cache.with_directory(parent, check)
+        self.with_directory(parent, check)
     }
 
     pub(super) fn is_listed_at(
@@ -202,11 +197,9 @@ impl Siblings {
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn counted(scans: Arc<AtomicUsize>) -> Self {
-        Self {
-            scans,
-            ..Self::default()
-        }
+    pub(super) fn with_scan_counter(mut self, scans: Arc<AtomicUsize>) -> Self {
+        self.scans = scans;
+        self
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

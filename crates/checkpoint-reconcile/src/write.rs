@@ -70,7 +70,7 @@ fn component_boundary(
         store_root_real,
         floor_paths,
         authority.name_semantics(),
-        authority.apfs_names(),
+        authority.apfs_boundary_names(),
         &|rel| authority.folds_under(rel),
     )
 }

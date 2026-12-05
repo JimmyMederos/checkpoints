@@ -314,12 +314,9 @@ pub fn build_restore_plan(
     // they are observed against, turned into prefixes, or stored in the plan.
     let real_root = authority.root_real().to_path_buf();
     let apfs_names = authority.apfs_names();
-    let store_root_real = store_root_real.map(realize_boundary);
+    let (store_root_real, floor_paths) =
+        realize_restore_boundaries(&target_path, &real_root, store_root_real, &floor_paths);
     let store_root_real = store_root_real.as_deref();
-    let floor_paths: Vec<PathBuf> = floor_paths
-        .iter()
-        .map(|floor| realize_floor(&target_path, &real_root, floor))
-        .collect();
     let observation = observe_tree_through(
         authority,
         &target_path,
@@ -331,19 +328,10 @@ pub fn build_restore_plan(
     // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
     // itself never names an absolute path.
     let policy = ReconcilePolicy {
-        apfs_names,
         scope,
         accept_different_root,
-        expect_root_id: None,
-        root_override_captured_for: None,
-        store_prefix: relative_prefix(&real_root, store_root_real, apfs_names),
-        floor_prefixes: relative_prefixes(&real_root, &floor_paths, apfs_names),
-        ..ReconcilePolicy::default()
-    }
-    // The destination's own name rules (a FAT stick or SMB share on Linux
-    // is judged like Windows; HAZARDS W23, W24), asked of the same handle the
-    // executor acts through.
-    .for_destination(authority.name_semantics());
+        ..restore_boundary_policy(authority, store_root_real, &floor_paths)
+    };
     // Below a root that does not fold, a directory still may (`chattr +F`
     // on ext4, f2fs, tmpfs; W24). Asked only for the paths it decides: one
     // that a folded boundary protects and an exact one does not.
@@ -722,7 +710,7 @@ fn observe_tree_through(
 /// The pinned boundary spellings the executor and announcement renderer
 /// already speak (`checkpoint-reconcile::resolve::boundary_for`):
 /// `checkpoint-store`, `state-lane-floor`, or the protected name itself.
-fn boundary_string(boundary: &Boundary) -> String {
+pub(crate) fn boundary_string(boundary: &Boundary) -> String {
     match boundary {
         Boundary::ProtectedName(name) => name.clone(),
         Boundary::CheckpointStore => "checkpoint-store".to_string(),
@@ -763,6 +751,55 @@ fn realize_floor(target_lexical: &Path, real_root: &Path, floor: &Path) -> PathB
     }
 }
 
+pub(crate) fn realize_restore_boundaries(
+    target_lexical: &Path,
+    real_root: &Path,
+    store: Option<&Path>,
+    floors: &[PathBuf],
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    (
+        store.map(realize_boundary),
+        floors
+            .iter()
+            .map(|floor| realize_floor(target_lexical, real_root, floor))
+            .collect(),
+    )
+}
+
+pub(crate) fn restore_boundary_policy(
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
+    store: Option<&Path>,
+    floors: &[PathBuf],
+) -> ReconcilePolicy {
+    let mut policy = ReconcilePolicy::default().for_live_destination(authority);
+    let prefix = |candidate| {
+        relative_prefix(
+            authority.root_real(),
+            candidate,
+            policy.apfs_names,
+            policy.fold_boundaries,
+        )
+    };
+    policy.store_prefix = prefix(store);
+    policy.floor_prefixes = floors
+        .iter()
+        .filter_map(|floor| prefix(Some(floor)))
+        .collect();
+    policy
+}
+
+fn strip_restore_boundary_prefix<'a>(
+    prefix: &Path,
+    candidate: &'a Path,
+    apfs: ApfsNamePolicy,
+    fold: bool,
+) -> Option<&'a Path> {
+    apfs.strip_boundary_prefix(prefix, candidate).or_else(|| {
+        fold.then(|| checkpoint_fs::ntfs::strip_boundary_prefix_any_case(prefix, candidate))
+            .flatten()
+    })
+}
+
 /// Root-relative POSIX prefix of `candidate` inside `root`, lexically;
 /// `None` when it lives outside the planned tree. `Some("")` means the
 /// candidate IS the root (everything beneath protected — the policy's own
@@ -771,29 +808,18 @@ fn relative_prefix(
     root: &Path,
     candidate: Option<&Path>,
     apfs: Option<ApfsNamePolicy>,
+    fold: bool,
 ) -> Option<String> {
     if let Some(policy) = apfs {
         let candidate = candidate?;
-        if policy.strip_boundary_prefix(candidate, root).is_some() {
+        if strip_restore_boundary_prefix(candidate, root, policy, fold).is_some() {
             return Some(String::new());
         }
-        return policy
-            .strip_boundary_prefix(root, candidate)?
+        return strip_restore_boundary_prefix(root, candidate, policy, fold)?
             .to_str()
             .map(str::to_string);
     }
     checkpoint_fs::relative_posix_prefix(root, candidate?)
-}
-
-fn relative_prefixes(
-    root: &Path,
-    candidates: &[PathBuf],
-    apfs: Option<ApfsNamePolicy>,
-) -> Vec<String> {
-    candidates
-        .iter()
-        .filter_map(|candidate| relative_prefix(root, Some(candidate), apfs))
-        .collect()
 }
 
 fn nullable_str(value: Option<&str>) -> JsonValue {
