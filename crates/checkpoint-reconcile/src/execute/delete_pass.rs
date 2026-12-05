@@ -88,14 +88,14 @@ pub(crate) fn phase_delete_pass(
                 let removed = site.rooted.remove_entry_no_xdev_guarded(destination, &|existing| {
                     rescue_check::check(rescued, destination, existing, "delete", &site.resolve_with)
                 });
-                paths.invalidate_parent(destination);
                 removed.map_err(|e| {
                     if e.code == "restore/changed-after-rescue" {
                         e
                     } else {
                         refuse("restore/unlink-failed", e.to_string(), JsonObject::new())
                     }
-                })?
+                })?;
+                paths.record_removal(destination);
             }
         }
         deleted.push(path.clone());

@@ -268,7 +268,7 @@ jobs:
             -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
             || status=1
           cargo test --locked -p checkpoint-reconcile --lib \
-            unchanged_sibling_indexes_are_built_once_per_directory_per_pass || status=1
+            execute::apfs::tests:: || status=1
           exit $status
 
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native

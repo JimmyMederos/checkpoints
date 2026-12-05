@@ -106,37 +106,38 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
-            let destination = paths.path(rel, true)?;
-            guard_write(site, destination)?;
-            let replace_guard = replace_guard(site, destination)?;
+            let destination = paths.prepare_write(rel, |path| guard_write(site, path))?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            let published = site.authority.publish_effect(
-                &&NoBlobsAtThisSite,
-                &MaterializeEffect::PublishLink {
-                    path: destination.to_string(),
-                    target: target.clone(),
-                },
-                Some(&replace_guard as ExistingGuard<'_>),
-            );
-            paths.invalidate_parent(destination);
-            match published {
-                Ok(_) => {}
-                Err(failure) => {
-                    if let Some(half_done) = half_done_refusal(site, &failure.error) {
-                        return Err(half_done);
-                    }
-                    return Err(match failure.origin {
-                        _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
-                        crate::engine::Origin::LinkCreate => refusal(
-                            "restore/link-unwritable",
-                            failure.error.to_string(),
-                            JsonObject::new(),
-                        ),
-                        _ => failure.error,
-                    });
-                }
-            }
+            paths.publish(rel, destination, |destination| {
+                let replace_guard = replace_guard(site, destination)?;
+                site.authority
+                    .publish_effect(
+                        &&NoBlobsAtThisSite,
+                        &MaterializeEffect::PublishLink {
+                            path: destination.to_string(),
+                            target: target.clone(),
+                        },
+                        Some(&replace_guard as ExistingGuard<'_>),
+                    )
+                    .map_err(|failure| {
+                        if let Some(half_done) = half_done_refusal(site, &failure.error) {
+                            return half_done;
+                        }
+                        match failure.origin {
+                            _ if failure.error.code == "restore/changed-after-rescue" => {
+                                failure.error
+                            }
+                            crate::engine::Origin::LinkCreate => refusal(
+                                "restore/link-unwritable",
+                                failure.error.to_string(),
+                                JsonObject::new(),
+                            ),
+                            _ => failure.error,
+                        }
+                    })
+                    .map(|_| ())
+            })?;
             written.push(rel.to_string());
             crash_point("restore:mid-write");
             continue;
@@ -357,8 +358,7 @@ fn write_one_file(
     blobs: Option<&BlobReader>,
     entry: &ManifestEntry,
 ) -> Result<FileOutcome, CheckpointError> {
-    let rel = paths.path(entry.path(), true)?;
-    guard_write(site, rel)?;
+    let rel = paths.prepare_write(entry.path(), |path| guard_write(site, path))?;
     let ManifestEntry::File {
         digest, size, mode, ..
     } = entry
@@ -424,39 +424,39 @@ fn write_one_file(
     // THE ENGINE publishes: bounded validated read (CAS-certified port),
     // staged-write + rename THROUGH AUTHORITY that never follows a final-
     // component link; a directory in the way is a typed refusal.
-    let effect = MaterializeEffect::PublishFile {
-        path: rel.to_string(),
-        hash: Some(digest.clone()),
-        claimed_size: Some(*size),
-        claimed_mode: *mode,
-    };
-    let replace_guard = replace_guard(site, rel)?;
-    let published = site.authority.publish_effect(
-        &&CasBlobs(blob_reader),
-        &effect,
-        Some(&replace_guard as ExistingGuard<'_>),
-    );
-    paths.invalidate_parent(rel);
-    match published {
-        Ok(_) => {}
-        Err(failure) => {
-            if let Some(half_done) = half_done_refusal(site, &failure.error) {
-                return Err(half_done);
-            }
-            return Err(match failure.origin {
-                // Blob-read refusals propagate verbatim (cas/* codes).
-                crate::engine::Origin::BlobRead => failure.error,
-                // The rescue check stopped the replace before it touched the
-                // file: its own refusal, not a write failure.
-                _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
-                _ => refusal(
-                    "restore/write-failed",
-                    failure.error.to_string(),
-                    JsonObject::new(),
-                ),
-            });
-        }
-    }
+    paths.publish(entry.path(), rel, |rel| {
+        let effect = MaterializeEffect::PublishFile {
+            path: rel.to_string(),
+            hash: Some(digest.clone()),
+            claimed_size: Some(*size),
+            claimed_mode: *mode,
+        };
+        let replace_guard = replace_guard(site, rel)?;
+        site.authority
+            .publish_effect(
+                &&CasBlobs(blob_reader),
+                &effect,
+                Some(&replace_guard as ExistingGuard<'_>),
+            )
+            .map_err(|failure| {
+                if let Some(half_done) = half_done_refusal(site, &failure.error) {
+                    return half_done;
+                }
+                match failure.origin {
+                    // Blob-read refusals propagate verbatim (cas/* codes).
+                    crate::engine::Origin::BlobRead => failure.error,
+                    // The rescue check stopped the replace before it touched the
+                    // file: its own refusal, not a write failure.
+                    _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
+                    _ => refusal(
+                        "restore/write-failed",
+                        failure.error.to_string(),
+                        JsonObject::new(),
+                    ),
+                }
+            })
+            .map(|_| ())
+    })?;
     crash_point("restore:mid-write");
     Ok(FileOutcome::Written)
 }

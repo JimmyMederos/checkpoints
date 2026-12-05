@@ -5,23 +5,59 @@ use std::collections::{HashMap, HashSet};
 use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::apfs::ApfsNamePolicy;
 
+enum Spellings {
+    One(String),
+    Many(HashSet<String>),
+}
+
+impl Spellings {
+    fn insert(&mut self, name: &str) {
+        match self {
+            Self::One(existing) if existing != name => {
+                *self = Self::Many(HashSet::from([std::mem::take(existing), name.to_string()]));
+            }
+            Self::Many(names) => {
+                names.insert(name.to_string());
+            }
+            Self::One(_) => {}
+        }
+    }
+
+    /// Returns whether the key has no spellings left.
+    fn remove(&mut self, name: &str) -> bool {
+        match self {
+            Self::One(existing) => existing == name,
+            Self::Many(names) => {
+                names.remove(name);
+                if names.len() == 1 {
+                    *self = Self::One(names.iter().next().unwrap().clone());
+                }
+                false
+            }
+        }
+    }
+
+    fn unique(&self) -> Result<&str, ()> {
+        match self {
+            Self::One(name) => Ok(name),
+            Self::Many(_) => Err(()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Names {
-    primary: HashMap<String, Option<String>>,
-    uppercase: HashMap<String, Option<String>>,
+    primary: HashMap<String, Spellings>,
+    uppercase: HashMap<String, Spellings>,
 }
 
 impl Names {
     pub(crate) fn insert(&mut self, policy: ApfsNamePolicy, name: &str) {
-        fn add(index: &mut HashMap<String, Option<String>>, key: &str, name: &str) {
+        fn add(index: &mut HashMap<String, Spellings>, key: &str, name: &str) {
             index
                 .entry(key.to_string())
-                .and_modify(|found| {
-                    if found.as_deref() != Some(name) {
-                        *found = None;
-                    }
-                })
-                .or_insert_with(|| Some(name.to_string()));
+                .and_modify(|spellings| spellings.insert(name))
+                .or_insert_with(|| Spellings::One(name.to_string()));
         }
         let key = policy.comparison_key(name);
         add(&mut self.primary, key.primary(), name);
@@ -30,15 +66,38 @@ impl Names {
         }
     }
 
+    pub(crate) fn remove(&mut self, policy: ApfsNamePolicy, name: &str) {
+        fn remove(index: &mut HashMap<String, Spellings>, key: &str, name: &str) {
+            if index
+                .get_mut(key)
+                .is_some_and(|spellings| spellings.remove(name))
+            {
+                index.remove(key);
+            }
+        }
+        let key = policy.comparison_key(name);
+        remove(&mut self.primary, key.primary(), name);
+        if let Some(upper) = key.uppercase() {
+            remove(&mut self.uppercase, upper, name);
+        }
+    }
+
     /// A unique spelling among the siblings under both comparison keys.
     pub(crate) fn find(&self, policy: ApfsNamePolicy, name: &str) -> Result<Option<&str>, ()> {
         let key = policy.comparison_key(name);
-        let primary = self.primary.get(key.primary());
-        let uppercase = key.uppercase().and_then(|key| self.uppercase.get(key));
+        let primary = self
+            .primary
+            .get(key.primary())
+            .map(Spellings::unique)
+            .transpose()?;
+        let uppercase = key
+            .uppercase()
+            .and_then(|key| self.uppercase.get(key))
+            .map(Spellings::unique)
+            .transpose()?;
         match (primary, uppercase) {
-            (Some(None), _) | (_, Some(None)) => Err(()),
-            (Some(Some(a)), Some(Some(b))) if a != b => Err(()),
-            (Some(Some(found)), _) | (_, Some(Some(found))) => Ok(Some(found)),
+            (Some(a), Some(b)) if a != b => Err(()),
+            (Some(found), _) | (_, Some(found)) => Ok(Some(found)),
             (None, None) => Ok(None),
         }
     }

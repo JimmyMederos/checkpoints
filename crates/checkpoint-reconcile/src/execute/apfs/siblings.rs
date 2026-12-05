@@ -2,7 +2,7 @@
 //! current directory handle reports the same identity and change times.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::apfs::ApfsNamePolicy;
@@ -13,16 +13,41 @@ use crate::apfs::{join, unproven, Names};
 
 use super::{index_directory, list, LIST_BUDGET};
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 #[derive(Default)]
 pub(super) struct Siblings {
-    directories: Mutex<HashMap<String, Snapshot>>,
-    #[cfg(test)]
-    scans: std::sync::atomic::AtomicUsize,
+    directories: Mutex<HashMap<String, Arc<Mutex<Option<Snapshot>>>>>,
+    // A missing parent can require mkdirs at several levels. Keep that
+    // single operation apart from publications in any of those directories.
+    pub(super) mkdirs: RwLock<()>,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    scans: Arc<AtomicUsize>,
 }
 
 struct Snapshot {
     stamp: StatFacts,
     names: Names,
+}
+
+pub(super) struct LockedDirectory<'a> {
+    path: &'a str,
+    snapshot: &'a mut Option<Snapshot>,
+}
+
+fn open_parent(root: &PlatformRootedDir, parent: &str) -> Result<PlatformDir, CheckpointError> {
+    // Reopen through the held root so a rebound parent cannot reuse an
+    // old snapshot. Stat and list the same directory handle.
+    let mut dir = root.walk_root()?;
+    let mut prefix = String::new();
+    for part in parent.split('/').filter(|_| !parent.is_empty()) {
+        prefix = join(&prefix, part);
+        dir = root
+            .walk_open_dir(&dir, part, &prefix)?
+            .ok_or_else(|| unproven(&prefix))?;
+    }
+    Ok(dir)
 }
 
 fn stamp(
@@ -53,67 +78,103 @@ fn is_listed(
 }
 
 impl Siblings {
+    pub(super) fn with_directory<T>(
+        &self,
+        parent: &str,
+        work: impl FnOnce(&mut LockedDirectory<'_>) -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        let directory = {
+            let mut directories = self.directories.lock().map_err(|_| unproven(parent))?;
+            directories.entry(parent.to_string()).or_default().clone()
+        };
+        let mut snapshot = directory.lock().map_err(|_| unproven(parent))?;
+        work(&mut LockedDirectory {
+            path: parent,
+            snapshot: &mut snapshot,
+        })
+    }
+
     pub(super) fn is_listed(
         cache: Option<&Self>,
         root: &PlatformRootedDir,
         policy: ApfsNamePolicy,
         parent: &str,
         name: &str,
+        held: Option<&mut LockedDirectory<'_>>,
     ) -> Result<bool, CheckpointError> {
         let Some(cache) = cache else {
             // An unidentified filesystem may have coarse change times.
             // Keep the original live listing check there.
             return is_listed(&list(root, parent, policy)?, policy, parent, name);
         };
-        let mut directories = cache.directories.lock().map_err(|_| unproven(parent))?;
-        // Reopen through the held root so a rebound parent cannot reuse an
-        // old snapshot. Stat and list the same directory handle.
-        let mut dir = root.walk_root()?;
-        let mut prefix = String::new();
-        for part in parent.split('/').filter(|_| !parent.is_empty()) {
-            prefix = join(&prefix, part);
-            dir = root
-                .walk_open_dir(&dir, part, &prefix)?
-                .ok_or_else(|| unproven(&prefix))?;
-        }
-        let before = stamp(root, &dir, parent)?;
-        if let Some(snapshot) = directories.get(parent) {
-            if Some(snapshot.stamp) == before {
-                return is_listed(&snapshot.names, policy, parent, name);
+        let check = |directory: &mut LockedDirectory<'_>| {
+            let dir = open_parent(root, parent)?;
+            let before = stamp(root, &dir, parent)?;
+            if let Some(snapshot) = &*directory.snapshot {
+                if Some(snapshot.stamp) == before {
+                    return is_listed(&snapshot.names, policy, parent, name);
+                }
             }
-        }
-        directories.remove(parent);
-        #[cfg(test)]
-        cache
-            .scans
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let names = index_directory(root.walk_list(&dir, parent, LIST_BUDGET)?, policy);
-        let result = is_listed(&names, policy, parent, name);
-        if let Some(before) = before {
-            // A concurrent mutation can split a listing. Use it just for
-            // this check as before, and never reuse it as a snapshot.
-            if stamp(root, &dir, parent)? == Some(before) {
-                directories.insert(
-                    parent.to_string(),
-                    Snapshot {
+            *directory.snapshot = None;
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            cache.scans.fetch_add(1, Ordering::Relaxed);
+            let names = index_directory(root.walk_list(&dir, parent, LIST_BUDGET)?, policy);
+            let result = is_listed(&names, policy, parent, name);
+            if let Some(before) = before {
+                // A concurrent mutation can split a listing. Use it just for
+                // this check as before, and never reuse it as a snapshot.
+                if stamp(root, &dir, parent)? == Some(before) {
+                    *directory.snapshot = Some(Snapshot {
                         stamp: before,
                         names,
-                    },
-                );
+                    });
+                }
             }
+            result
+        };
+        if let Some(held) = held.filter(|dir| dir.path == parent) {
+            return check(held);
         }
-        result
+        cache.with_directory(parent, check)
     }
 
-    pub(super) fn invalidate_parent(&self, path: &str) {
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if let Ok(mut directories) = self.directories.lock() {
-            directories.remove(parent);
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn counted(scans: Arc<AtomicUsize>) -> Self {
+        Self {
+            scans,
+            ..Self::default()
         }
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn scans(&self) -> usize {
-        self.scans.load(std::sync::atomic::Ordering::Relaxed)
+        self.scans.load(Ordering::Relaxed)
+    }
+}
+
+impl LockedDirectory<'_> {
+    pub(super) fn record_effect(
+        &mut self,
+        root: &PlatformRootedDir,
+        edit: impl FnOnce(&mut Names),
+    ) {
+        let Some(mut snapshot) = self.snapshot.take() else {
+            return;
+        };
+        // An outside change between our effect and this stat can be absorbed into the new stamp.
+        let after = open_parent(root, self.path).and_then(|dir| stamp(root, &dir, self.path));
+        if let Ok(Some(after)) = after {
+            if (after.device, after.inode, after.birth_ns)
+                == (
+                    snapshot.stamp.device,
+                    snapshot.stamp.inode,
+                    snapshot.stamp.birth_ns,
+                )
+            {
+                edit(&mut snapshot.names);
+                snapshot.stamp = after;
+                *self.snapshot = Some(snapshot);
+            }
+        }
     }
 }

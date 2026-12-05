@@ -52,10 +52,9 @@ pub(crate) fn phase_husk_pass(
             kept_dirs.push((dir.clone(), error.code.to_string()));
             continue;
         }
-        let removed = site.rooted.remove_empty_dir_no_xdev(dir);
-        paths.invalidate_parent(dir);
-        match removed {
+        match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
+                paths.record_removal(dir);
                 removed_dirs.push(dir.clone());
                 // PER-EFFECT GRANULARITY:
                 // the same law mid-delete carries — a kill between two
