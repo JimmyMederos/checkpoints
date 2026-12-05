@@ -382,7 +382,7 @@ impl LiveTreeAuthority {
         source: &S,
         effect: &MaterializeEffect,
         guard: Option<checkpoint_fs::ExistingGuard<'_>>,
-        before_effect: Option<crate::engine::BeforeEffect<'_>>,
+        destination_check: Option<crate::engine::DestinationCheck<'_, checkpoint_fs::PlatformDir>>,
     ) -> Result<EngineOutcome, EngineFailure> {
         crate::engine::apply_effect_guarded(
             &self.rooted,
@@ -397,7 +397,7 @@ impl LiveTreeAuthority {
             },
             effect,
             guard,
-            before_effect,
+            destination_check,
         )
     }
 

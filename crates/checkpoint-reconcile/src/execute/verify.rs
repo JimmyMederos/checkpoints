@@ -13,6 +13,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use super::{refuse, Site};
 use crate::announce::ManifestEntry;
+use crate::apfs::ObservedPaths;
 use crate::describe::{measure_content, MeasurementFailure};
 
 fn unverified(path: &str, what: &str) -> CheckpointError {
@@ -38,17 +39,30 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
             JsonObject::new(),
         )
     })?;
+    let recreated_dirs = site
+        .authority
+        .apfs_names()
+        .filter(|_| !site.plan.delete_paths.is_empty())
+        .map(|apfs| {
+            let writes = site
+                .plan
+                .entries
+                .iter()
+                .map(ManifestEntry::path)
+                .filter(|path| !site.plan.skips_write(path));
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            let writes = writes.inspect(|_| record_step());
+            ObservedPaths::new(apfs, writes)
+        });
     for path in &site.plan.delete_paths {
         match site.rooted.metadata(path) {
             Ok(None) => {}
             Ok(Some(meta))
                 if meta.kind == checkpoint_fs::EntryKind::Dir
-                    && site.authority.apfs_names().is_some_and(|apfs| {
-                        site.plan.entries.iter().any(|entry| {
-                            !site.plan.skips_write(entry.path())
-                                && entry.path().split('/').count() > path.split('/').count()
-                                && apfs.contains(path, entry.path())
-                        })
+                    && recreated_dirs.as_ref().is_some_and(|dirs| {
+                        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                        record_step();
+                        dirs.contains_directory(path)
                     }) => {}
             Ok(Some(_)) => return Err(unverified(path, "is still there")),
             Err(e) => {
@@ -88,4 +102,16 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    pub(super) static DIRECTORY_VERIFICATION_STEPS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn record_step() {
+    DIRECTORY_VERIFICATION_STEPS.with(|steps| steps.set(steps.get() + 1));
 }

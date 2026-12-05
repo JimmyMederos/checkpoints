@@ -527,23 +527,22 @@ pub fn plan_reconcile(
         });
     }
 
-    // Only what this run would write is judged by the two name checks below:
-    // a scoped restore (`take`) is judged on its selection, which is how the
-    // person gets round a name Windows cannot hold.
+    // Name admission for a scoped restore checks only the selection. With
+    // APFS comparison, all admission checks also exclude protected entries.
     let is_written = |e: &&ManifestEntry| {
         scope.is_none_or(|selectors| in_selection_for(selectors, e.path(), policy.apfs_names))
     };
     let boundary = BoundaryPolicy::new(policy);
+    let admitted_paths = || {
+        source
+            .entries()
+            .iter()
+            .filter(is_written)
+            .map(ManifestEntry::path)
+            .filter(|path| policy.apfs_names.is_none() || boundary.check(path).is_none())
+    };
     if let Some(apfs) = policy.apfs_names {
-        crate::apfs::validate_paths(
-            apfs,
-            source
-                .entries()
-                .iter()
-                .filter(is_written)
-                .map(ManifestEntry::path)
-                .filter(|path| boundary.check(path).is_none()),
-        )?;
+        crate::apfs::validate_paths(apfs, admitted_paths())?;
     }
 
     // --- an NTFS destination cannot hold a name Windows will not create.
@@ -552,12 +551,9 @@ pub fn plan_reconcile(
     // (`UNKNOWN: rename failed`), leaving an interrupted restore behind
     // (docs/HAZARDS.md W5, W4).
     if policy.ntfs_names {
-        let mut unwritable: Vec<(&str, &'static str)> = source
-            .entries()
-            .iter()
-            .filter(|e| is_written(e))
-            .filter_map(|e| {
-                checkpoint_fs::ntfs::unwritable_path_reason(e.path()).map(|why| (e.path(), why))
+        let mut unwritable: Vec<(&str, &'static str)> = admitted_paths()
+            .filter_map(|path| {
+                checkpoint_fs::ntfs::unwritable_path_reason(path).map(|why| (path, why))
             })
             .collect();
         if !unwritable.is_empty() {
@@ -607,11 +603,7 @@ pub fn plan_reconcile(
     // name an alias stands for cannot be known from the manifest, so every
     // short-name-shaped component is refused, before the first effect.
     if policy.refuse_aliases || policy.ntfs_names {
-        let mut aliases: Vec<&str> = source
-            .entries()
-            .iter()
-            .filter(|e| is_written(e))
-            .map(ManifestEntry::path)
+        let mut aliases: Vec<&str> = admitted_paths()
             .filter(|p| checkpoint_fs::ntfs::path_may_be_alias(p))
             .collect();
         if !aliases.is_empty() {
@@ -655,15 +647,8 @@ pub fn plan_reconcile(
     // --- case-insensitive destinations cannot hold manifest paths that fold
     // to the same name. The fold is NTFS's, per code point (see
     // `checkpoint_fs::ntfs::fold_for_ntfs`): `str::to_lowercase` is not it.
-    if policy.case_insensitive
-        && (policy.apfs_names.is_none() || policy.ntfs_names || policy.refuse_aliases)
-    {
-        let paths: Vec<&str> = source
-            .entries()
-            .iter()
-            .filter(|e| is_written(e))
-            .map(ManifestEntry::path)
-            .collect();
+    if policy.apfs_names.is_none() && policy.case_insensitive {
+        let paths: Vec<&str> = admitted_paths().collect();
         let collisions = case_collisions(&paths);
         if !collisions.is_empty() {
             let shown: Vec<String> = collisions

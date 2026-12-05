@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::layout::layout;
@@ -64,8 +65,12 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let tree =
-            std::env::temp_dir().join(format!("ckpt-apfs-restore-{tag}-{}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let tree = std::env::temp_dir().join(format!(
+            "ckpt-apfs-restore-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let fixture = Self::create(tree);
         assert!(StdRootedDir::open(&fixture.tree)
             .unwrap()
@@ -566,6 +571,18 @@ fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
     assert!(fixture.authority.name_semantics().ntfs_names);
     assert!(fixture.authority.apfs_names().unwrap().folds_case());
 
+    let plan = plan_reconcile(
+        &manifest(&["safe.txt", ".git/Config", ".GIT/config"]),
+        &TreeObservation::empty(),
+        &fixture.policy(),
+    )
+    .unwrap();
+    assert!(matches!(
+        plan.effects.as_slice(),
+        [Effect::CreateFile { path, .. }] if path == "safe.txt"
+    ));
+    assert_eq!(plan.conflicts.len(), 2);
+
     for (name, code) in [
         ("new-dir/bad?.txt", "files/names-unwritable-on-windows"),
         ("new-dir/GIT~1", "files/short-name-alias"),
@@ -592,11 +609,24 @@ fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
     assert_eq!(error.code, "files/apfs-name-collision");
 }
 
+fn wait_for_pause(child: &mut std::process::Child, signal: &Path, seam: &str) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fs::read_to_string(signal).is_ok_and(|signal| signal.contains(seam)) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "restore exited before {seam}"
+        );
+        assert!(Instant::now() < deadline, "restore did not reach {seam}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
     use std::os::unix::fs::MetadataExt;
     use std::process::Command;
-    use std::time::{Duration, Instant};
 
     const ROOT: &str = "CKPT_APFS_RESTORE_RACE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
@@ -652,20 +682,7 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !fs::read_to_string(&signal)
-        .is_ok_and(|signal| signal.contains("restore:resolved-before-unlink"))
-    {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "restore exited before the pause"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "restore did not reach the unlink pause"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_pause(&mut child, &signal, "restore:resolved-before-unlink");
     assert!(fixture.store.join("restore/restore-intent.json").is_file());
     // Avoid filesystems treating a case-only rename as a no-op.
     if native_folds {
@@ -690,6 +707,80 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
         "the race was after the second preflight"
     );
     assert!(fixture.store.join(RESCUE_HEAD).is_file());
+}
+
+#[test]
+fn a_rename_during_staging_preserves_the_new_spelling() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    const ROOT: &str = "CKPT_APFS_STAGED_RENAME_ROOT";
+    const SEAM: &str = "fs:staged-before-replace";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let fixture = Fixture::open(PathBuf::from(root));
+        let plan = fixture.plan(vec![write("Widget")], &[]);
+        let token = confirm_plan(
+            &fixture.authority,
+            &plan,
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+            true,
+        )
+        .unwrap();
+        let error = execute_restore(
+            &fixture.authority,
+            &plan,
+            &ExecuteArgs {
+                control_dir: fixture.store.join("restore"),
+                control: None,
+                dry_run: false,
+            },
+            Some(&token),
+            Some(&fixture),
+            Some(&fixture.blobs),
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+        )
+        .expect_err("the original spelling changed while staging");
+        assert_eq!(error.code, "restore/apfs-name-unproven", "{error}");
+        return;
+    }
+
+    let fixture = Fixture::new("staged-rename");
+    let original = fixture.tree.join("Widget");
+    let renamed = fixture.tree.join("widget");
+    fs::write(&original, b"before").unwrap();
+    let inode = fs::metadata(&original).unwrap().ino();
+    let signal = fixture.store.join("stage-signal");
+    let release = fixture.store.join("stage-release");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_rename_during_staging_preserves_the_new_spelling",
+            "--nocapture",
+        ])
+        .env(ROOT, &fixture.tree)
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", SEAM)
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .spawn()
+        .unwrap();
+    wait_for_pause(&mut child, &signal, SEAM);
+    assert!(fixture.store.join(RESCUE_HEAD).is_file());
+    assert!(fixture.store.join("restore/restore-intent.json").is_file());
+
+    let swap = fixture.tree.join("swap-name");
+    fs::rename(&original, &swap).unwrap();
+    fs::rename(&swap, &renamed).unwrap();
+    fs::write(release, b"continue").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(fs::metadata(renamed).unwrap().ino(), inode);
+    let nodes = snapshot(&fixture.tree);
+    assert_eq!(nodes.get("widget"), Some(&Node::File(b"before".to_vec())));
+    assert!(!nodes.contains_key("Widget"));
+    let top_level: Vec<_> = nodes.keys().filter(|name| !name.contains('/')).collect();
+    assert_eq!(top_level, [".checkpoints", "delete-me", "widget"]);
 }
 
 #[test]

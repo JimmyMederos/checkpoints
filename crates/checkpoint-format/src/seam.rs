@@ -418,6 +418,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     // checkpoint-store/tests/lock_takeover.rs.
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
+    // Staged restore bytes are ready and the guarded replacement has not
+    // displaced the old entry. The native APFS restore test renames it here.
+    "fs:staged-before-replace",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last

@@ -25,7 +25,7 @@ checkpoint-fs publication_identity 1
 checkpoint-fs public_contract 5
 checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5
-checkpoint-reconcile macos_restore_names 8
+checkpoint-reconcile macos_restore_names 9
 checkpoint-verbs macos_take_names 2
 checkpoint-capture lib 30
 checkpoint-capture observe_walk 8

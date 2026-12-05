@@ -112,7 +112,7 @@ impl Siblings {
         };
         let check = |directory: &mut LockedDirectory<'_>| {
             let dir = open_parent(root, parent)?;
-            cache.is_listed_at(directory, root, &dir, policy, name)
+            cache.is_listed_at(directory, root, &dir, policy, name, None)
         };
         if let Some(held) = held.filter(|dir| dir.path == parent) {
             return check(held);
@@ -120,13 +120,14 @@ impl Siblings {
         cache.with_directory(parent, check)
     }
 
-    fn is_listed_at(
+    pub(super) fn is_listed_at(
         &self,
         locked: &mut LockedDirectory<'_>,
         root: &PlatformRootedDir,
         dir: &PlatformDir,
         policy: ApfsNamePolicy,
         name: &str,
+        staging: Option<&str>,
     ) -> Result<bool, CheckpointError> {
         let parent = locked.path;
         let before = stamp(root, dir, parent)?;
@@ -138,7 +139,11 @@ impl Siblings {
         *locked.snapshot = None;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         self.scans.fetch_add(1, Ordering::Relaxed);
-        let names = index_directory(root.walk_list(dir, parent, LIST_BUDGET)?, policy);
+        let mut listing = root.walk_list(dir, parent, LIST_BUDGET)?;
+        if let Some(staging) = staging {
+            listing.retain(|entry| entry.name != staging);
+        }
+        let names = index_directory(listing, policy);
         let result = is_listed(&names, policy, parent, name);
         // A concurrent mutation can split a listing. Use an unstable
         // listing for this check only.
@@ -165,7 +170,8 @@ impl Siblings {
             |dir, path| {
                 let (name, parents) = path.split_last().expect("mkdir has a child name");
                 self.with_directory(&parents.join("/"), |locked| {
-                    self.is_listed_at(locked, root, dir, policy, name).map(drop)
+                    self.is_listed_at(locked, root, dir, policy, name, None)
+                        .map(drop)
                 })
             },
             |dir, path| {
@@ -210,6 +216,12 @@ impl Siblings {
 }
 
 impl LockedDirectory<'_> {
+    pub(super) fn staging_created(&mut self, root: &PlatformRootedDir, dir: &PlatformDir) {
+        // Adopt the stamp of our exclusive create while keeping the
+        // temporary name out of the index.
+        self.record_stamp(stamp(root, dir, self.path), |_| {});
+    }
+
     pub(super) fn record_effect(
         &mut self,
         root: &PlatformRootedDir,

@@ -230,4 +230,10 @@ impl ObservedPaths {
         }
         Ok(Some(parent))
     }
+
+    /// A proper ancestor implied by at least one of the indexed paths.
+    pub(crate) fn contains_directory(&self, path: &str) -> bool {
+        self.find(path)
+            .is_ok_and(|found| found.is_some_and(|listed| self.siblings.contains_key(&listed)))
+    }
 }

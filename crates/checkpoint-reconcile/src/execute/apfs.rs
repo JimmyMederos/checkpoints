@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet};
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::apfs::ApfsNamePolicy;
-use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformRootedDir};
+use checkpoint_fs::{
+    ByteBudget, DirEntryInfo, EntryKind, PlatformDir, PlatformRootedDir, WriteStagingPhase,
+};
 
 use super::RestorePlan;
 use crate::apfs::{collision, join, unproven, validate_path, validate_paths, Names, ObservedPaths};
-use crate::engine::{BeforeEffect, MaterializeEffect};
+use crate::engine::{DestinationCheck, DestinationCheckPoint, MaterializeEffect};
 use crate::LiveTreeAuthority;
 use siblings::{LockedDirectory, Siblings};
 
@@ -417,23 +419,47 @@ impl<'a> EffectPaths<'a> {
         &self,
         planned: &str,
         effect: &MaterializeEffect,
-        apply: impl FnOnce(Option<BeforeEffect<'_>>) -> Result<(), CheckpointError>,
+        apply: impl FnOnce(Option<DestinationCheck<'_, PlatformDir>>) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let (Some(siblings), Some(bindings)) = (&self.siblings, self.bindings) else {
             return apply(None);
         };
         let _mkdirs = siblings.mkdirs.read().map_err(|_| unproven(planned))?;
         let destination = effect.path();
+        let target = bindings
+            .writes
+            .get(planned)
+            .ok_or_else(|| unproven(planned))?;
         let (parent, name) = destination.rsplit_once('/').unwrap_or(("", destination));
         // Keep same-parent publications and listings apart so a snapshot
         // cannot include temporary names from another writer's staging.
         // Rechecking the path only locks strict ancestors of this parent.
         siblings.with_directory(parent, |held| {
             let mut binding_error = None;
-            let result = apply(Some(&mut || {
-                self.check_path(planned, true, Some(held))
-                    .map(drop)
-                    .inspect_err(|error| binding_error = Some(error.clone()))
+            let result = apply(Some(&mut |point| {
+                let checked = match point {
+                    DestinationCheckPoint::BeforeEffect => {
+                        self.check_path(planned, true, Some(held)).map(drop)
+                    }
+                    DestinationCheckPoint::Staging(dir, _, WriteStagingPhase::Created) => {
+                        held.staging_created(self.root, dir);
+                        Ok(())
+                    }
+                    DestinationCheckPoint::Staging(
+                        dir,
+                        staging,
+                        WriteStagingPhase::BeforeReplace,
+                    ) => siblings
+                        .is_listed_at(held, self.root, dir, bindings.policy, name, Some(staging))
+                        .and_then(|listed| {
+                            if listed == target.existing_leaf.is_some() {
+                                Ok(())
+                            } else {
+                                Err(unproven(destination))
+                            }
+                        }),
+                };
+                checked.inspect_err(|error| binding_error = Some(error.clone()))
             }));
             // Keep the typed binding refusal even when the caller wraps
             // failures from the filesystem operation itself.
@@ -500,8 +526,13 @@ mod tests {
 
     use super::*;
     use crate::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
+    use crate::describe::{
+        inspect_intent, record_intent, AnnouncedTotals, Lineage, RestoreInspection, RestoreIntent,
+        RestorePhase, RestoreTarget, VERB_RESTORE_FILES,
+    };
     use crate::engine::BlobSource;
-    use crate::execute::{confirm_plan, execute_restore, ExecuteArgs};
+    use crate::execute::verify::DIRECTORY_VERIFICATION_STEPS;
+    use crate::execute::{confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext};
     use crate::{RescueDigests, RescueRef, RescueSink};
 
     struct Scratch(PathBuf);
@@ -702,6 +733,7 @@ mod tests {
         scratch: &Scratch,
         paths: impl Iterator<Item = String>,
         delete_paths: Vec<String>,
+        resume: bool,
     ) -> usize {
         let store = scratch.0.join("store");
         let tree = scratch.0.join("tree");
@@ -733,9 +765,45 @@ mod tests {
         let authority = authority(&tree);
         let consent =
             confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+        let supersede = resume.then(|| {
+            let prior = RestoreIntent {
+                phase: RestorePhase::Rescued,
+                root: authority.root_real().to_string_lossy().into_owned(),
+                root_id: authority.identity_summary(),
+                rescue_ref: "original-rescue@1".into(),
+                rescue_head: Some("original-rescue".into()),
+                announced: AnnouncedTotals::default(),
+                confirmed_unusual: true,
+                unusual_reasons: Vec::new(),
+                planned_deletes: plan.delete_paths.clone(),
+                planned_writes: plan
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path().into())
+                    .collect(),
+                plan_digest: None,
+                started_at: "2026-12-05T00:00:00.000Z".into(),
+                finished_at: None,
+                lineage: Some(Lineage {
+                    target: RestoreTarget {
+                        verb: VERB_RESTORE_FILES.into(),
+                        target_id: "1".repeat(64),
+                        target_head: None,
+                        target_ref: "main".into(),
+                        scope: None,
+                    },
+                    rescue_id: None,
+                    later_rescues: Vec::new(),
+                    attempt: 1,
+                    durability_unconfirmed: false,
+                }),
+            };
+            record_intent(&control, &prior).unwrap();
+            prior
+        });
         let scans = Arc::new(AtomicUsize::new(0));
         SIBLING_SCAN_COUNTER.with(|counter| *counter.borrow_mut() = Some(scans.clone()));
-        let outcome = execute_restore(
+        let outcome = execute_restore_with(
             &authority,
             &plan,
             &ExecuteArgs {
@@ -748,6 +816,10 @@ mod tests {
             Some(&blobs),
             None,
             DEFAULT_DELETE_THRESHOLDS,
+            &RestoreContext {
+                target: None,
+                supersede,
+            },
         );
         SIBLING_SCAN_COUNTER.with(|counter| counter.borrow_mut().take());
         let outcome = outcome.unwrap();
@@ -773,6 +845,7 @@ mod tests {
             &scratch,
             (0..100).map(|index| format!("wide/new-{index}")),
             delete_paths,
+            false,
         );
         assert_eq!(fs::read_dir(&wide).unwrap().count(), 100);
         assert!(
@@ -791,11 +864,37 @@ mod tests {
             &scratch,
             (0..count).map(|index| format!("d{index:04}/file")),
             Vec::new(),
+            false,
         );
         assert_eq!(fs::read_dir(&tree).unwrap().count(), count);
         assert!(
             (count + 1..=count + 2).contains(&scans),
             "expected one scan per new directory and at most two root scans, got {scans}"
         );
+    }
+
+    #[test]
+    fn resume_verifies_recreated_directories_with_one_lookup_each() {
+        let scratch = scratch();
+        let tree = scratch.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let count = 200;
+        let deletes: Vec<_> = (0..count).map(|index| format!("d{index:04}")).collect();
+        for path in &deletes {
+            fs::write(tree.join(path), b"old file").unwrap();
+        }
+        let writes: Vec<_> = deletes.iter().map(|path| format!("{path}/file")).collect();
+        DIRECTORY_VERIFICATION_STEPS.with(|steps| steps.set(0));
+        restore_counting_scans(&scratch, writes.into_iter(), deletes, true);
+        assert_eq!(
+            DIRECTORY_VERIFICATION_STEPS.with(|steps| steps.get()),
+            count * 2,
+            "verification must index each write once and look up each replaced directory once"
+        );
+        let control = scratch.0.join("store/restore");
+        match inspect_intent(&control).unwrap() {
+            RestoreInspection::Complete(done) => assert_eq!(done.lineage.unwrap().attempt, 2),
+            other => panic!("expected the superseding restore to complete, got {other:?}"),
+        }
     }
 }
