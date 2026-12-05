@@ -42,7 +42,10 @@ fn tmp_entries(root: &std::path::Path) -> Vec<String> {
 fn a_busy_guard_is_waited_for_no_longer_than_the_lock_timeout() {
     let root = temp_root("budget");
     let _busy = hold_guard(&root);
-    for (limit, ceiling) in [(1.0, 4.0), (0.0, 1.5)] {
+    // The ceilings sit below the 10 s guard wait the timeout must cap, with
+    // room for durable writes: on a sparse disk image on a slow macOS runner
+    // the claim's flushes alone have taken two seconds.
+    for (limit, ceiling) in [(1.0, 8.0), (0.0, 7.0)] {
         let mut lock = StoreLock::new(&root).unwrap();
         let started = Instant::now();
         let error = lock
@@ -93,8 +96,10 @@ fn a_release_that_cannot_take_the_guard_keeps_the_verbs_result_and_warns() {
         Ok(42)
     });
     assert_eq!(result.expect("the work succeeded; so does the verb"), 42);
+    // Below the 10 s guard wait, with room for the claim's durable writes on
+    // a slow runner (see the ceilings above).
     assert!(
-        started.elapsed() < Duration::from_secs(6),
+        started.elapsed() < Duration::from_secs(9),
         "a release gives up on the guard after a moment, not ten seconds"
     );
     let warnings = take_late_warnings();
