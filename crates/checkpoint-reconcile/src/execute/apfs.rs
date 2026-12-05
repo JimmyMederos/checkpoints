@@ -514,13 +514,17 @@ mod tests {
     fn scratch() -> Scratch {
         let temp = std::env::temp_dir();
         fs::create_dir_all(&temp).unwrap();
+        // macOS clocks tick in microseconds, so parallel tests need a
+        // counter as well as the time.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = temp.join(format!(
-            "ckpt-apfs-index-{}-{}",
+            "ckpt-apfs-index-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ));
         fs::create_dir(&path).unwrap();
         Scratch(path)
