@@ -781,6 +781,7 @@ fn a_rename_during_staging_preserves_the_new_spelling() {
     assert!(!nodes.contains_key("Widget"));
     let top_level: Vec<_> = nodes.keys().filter(|name| !name.contains('/')).collect();
     assert_eq!(top_level, [".checkpoints", "delete-me", "widget"]);
+    assert_eq!(checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS, &[SEAM]);
 }
 
 #[test]
