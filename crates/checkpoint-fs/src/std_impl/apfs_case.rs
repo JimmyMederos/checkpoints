@@ -12,8 +12,12 @@
 use super::StdDir;
 use crate::apfs::ApfsNamePolicy;
 
-/// `f_fssubtype` values of case-sensitive APFS, as reported on the staged
-/// case-sensitive image (`name_semantics::apfs_native_lookups_agree_with_the_component_policy`).
+/// `f_fssubtype` values of case-sensitive APFS. The staged case-sensitive
+/// image reports 0 on both Apple silicon and Intel runners; the staged
+/// case-insensitive image reports something else, and
+/// `name_semantics::apfs_native_lookups_agree_with_the_component_policy`
+/// fails on either image if that changes. Undocumented by Apple, hence an
+/// allowlist: any other subtype (encrypted personalities included) folds.
 const CASE_SENSITIVE_APFS_SUBTYPES: &[u32] = &[0];
 
 impl StdDir {
