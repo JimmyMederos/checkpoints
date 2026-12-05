@@ -88,19 +88,24 @@ fn a_claim_that_cannot_take_the_guard_leaves_no_staging_file() {
 fn a_release_that_cannot_take_the_guard_keeps_the_verbs_result_and_warns() {
     let root = temp_root("release");
     let mut keep: Option<File> = None;
-    let started = Instant::now();
+    // Timed from the end of the work, so the acquire's durable writes (slow
+    // on a sparse disk image) are not counted against the release's short
+    // guard wait.
+    let mut released_from: Option<Instant> = None;
     let result = with_lock(&root, "work", |_| {
         // Someone else is in the middle of changing the lock when this work
         // finishes and the release runs.
         keep = Some(hold_guard(&root));
+        released_from = Some(Instant::now());
         Ok(42)
     });
     assert_eq!(result.expect("the work succeeded; so does the verb"), 42);
-    // Below the 10 s guard wait, with room for the claim's durable writes on
-    // a slow runner (see the ceilings above).
+    // Below the 10 s guard wait, with room for the deferral's durable writes
+    // on a slow runner (see the ceilings above).
     assert!(
-        started.elapsed() < Duration::from_secs(9),
-        "a release gives up on the guard after a moment, not ten seconds"
+        released_from.unwrap().elapsed() < Duration::from_secs(9),
+        "a release gives up on the guard after a moment, not ten seconds (took {:?})",
+        released_from.unwrap().elapsed()
     );
     let warnings = take_late_warnings();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
