@@ -349,9 +349,13 @@ mod tests {
                             "younger buffers must fill the budget"
                         );
                         // A retry drops the old allocation BEFORE changing its
-                        // charge or allocating the larger observation.
+                        // charge or allocating the larger observation. The
+                        // younger buffers are parked, so `live` moves only by
+                        // this drop; how many there are depends on whether a
+                        // younger reader reserved before item 0 did.
+                        let before = live.load(Ordering::SeqCst);
                         drop(resident);
-                        initial_drop.store(live.load(Ordering::SeqCst), Ordering::SeqCst);
+                        initial_drop.store(before - live.load(Ordering::SeqCst), Ordering::SeqCst);
                         if !reservation.reserve(0) || !reservation.reserve(CAP) {
                             return None;
                         }
