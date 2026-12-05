@@ -287,40 +287,47 @@ fn an_interrupted_take_has_manual_recovery_on_macos() {
     target.verb = "take".into();
     target.scope = Some(vec!["src/file".into()]);
     checkpoint_reconcile::record_intent(&project.store.join("restore"), &intent).unwrap();
-    let before = listing(&project.tree);
-
-    for args in [
-        &["restore-files", "main", "--dry-run", "--json"][..],
-        &["load", "--continue", "--json"],
-    ] {
-        let outcome = ckpt(&project.tree, args);
-        assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
-        let envelope = checkpoint_format::parse_json(&outcome.stdout).unwrap();
-        let details = envelope
-            .as_object()
-            .unwrap()
-            .get("details")
-            .unwrap()
-            .as_object()
-            .unwrap();
-        let advice = details.get("recover").and_then(JsonValue::as_str).unwrap();
-        assert!(
-            advice.contains(
-                "On Linux, you can finish the interrupted take with `ckpt take --continue`"
-            ),
-            "{advice}"
-        );
-        assert!(
-            advice.contains("restore-intent.json.kept")
-                && advice.contains("move it aside and keep it"),
-            "{advice}"
-        );
-        assert!(
-            advice.contains("ckpt restore-files")
-                && advice.contains(intent.rescue_head.as_deref().unwrap()),
-            "{advice}"
-        );
-        assert_eq!(listing(&project.tree), before);
+    let original_rescue = intent.rescue_head.clone().unwrap();
+    for had_rescue in [true, false] {
+        if !had_rescue {
+            intent.rescue_head = None;
+            intent.rescue_ref = checkpoint_reconcile::NOTHING_TO_RESCUE.into();
+            intent.lineage.as_mut().unwrap().rescue_id = None;
+            checkpoint_reconcile::record_intent(&project.store.join("restore"), &intent).unwrap();
+        }
+        let before = listing(&project.tree);
+        for args in [
+            &["restore-files", "main", "--dry-run", "--json"][..],
+            &["load", "--continue", "--json"],
+        ] {
+            let outcome = ckpt(&project.tree, args);
+            assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+            let envelope = checkpoint_format::parse_json(&outcome.stdout).unwrap();
+            let details = envelope
+                .as_object()
+                .unwrap()
+                .get("details")
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let advice = details.get("recover").and_then(JsonValue::as_str).unwrap();
+            assert!(
+                advice.contains(
+                    "On Linux, you can finish the interrupted take with `ckpt take --continue`"
+                ),
+                "{advice}"
+            );
+            assert!(
+                advice.contains("restore-intent.json.kept")
+                    && advice.contains("move it aside and keep it"),
+                "{advice}"
+            );
+            assert!(!advice.contains("ckpt restore-files"), "{advice}");
+            if had_rescue {
+                assert!(advice.contains(&original_rescue), "{advice}");
+            }
+            assert_eq!(listing(&project.tree), before);
+        }
     }
 }
 

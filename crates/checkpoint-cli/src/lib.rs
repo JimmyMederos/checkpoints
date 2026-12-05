@@ -169,7 +169,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     // policy is the calling thread's, for the length of the command.
     let _lock_wait = checkpoint_store::set_lock_wait(Some(lock_timeout(&parsed)?));
 
-    match parsed.command.as_str() {
+    let result = match parsed.command.as_str() {
         "init" => mutations::cmd_init(&parsed, stdout),
         "save" => mutations::cmd_save(&parsed, stdout),
         "fork" => head_verbs::cmd_fork(&parsed, stdout),
@@ -444,7 +444,8 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             ]),
         )
         .into()),
-    }
+    };
+    result.map_err(|error| file_verbs::restore_error_with_store(error, &parsed))
 }
 
 fn into_io(err: std::io::Error) -> CliError {
@@ -461,8 +462,14 @@ pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
     let code = run_verb(argv, stdout, stderr);
     // Warnings raised after a verb's work was done (a lock release that could
     // not take its guard) never change the result, but they are not silent.
-    for warning in checkpoint_store::take_late_warnings() {
-        let _ = writeln!(stderr, "warning: {warning}");
+    let warnings = checkpoint_store::take_late_warnings();
+    if !warnings.is_empty() {
+        let parsed = parse_args(argv).ok();
+        let store = parsed.as_ref().and_then(|args| args.flag("store"));
+        for warning in warnings {
+            let text = file_verbs::restore_store_in_recovery(&warning.to_string(), store);
+            let _ = writeln!(stderr, "warning: {text}");
+        }
     }
     code
 }

@@ -91,6 +91,21 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             target_words(&lineage.target)
         ));
     }
+    let move_aside = format!(
+        "By hand, nothing is deleted:\n\
+         \x20 1. rename {}\n\
+         \x20    to {} (move it aside and keep it). That clears the block.",
+        intent_file.display(),
+        kept.display(),
+    );
+    if cfg!(target_os = "macos")
+        && prior
+            .lineage
+            .as_ref()
+            .is_some_and(|lineage| lineage.target.verb == super::VERB_TAKE)
+    {
+        return format!("{move_aside}\n  What is saved: {}.", heads.join("; "));
+    }
     // The command that makes the tree consistent again, spelled out. The
     // directory is, by the time anyone reads this, not where the restore began
     // (that is why the way out is by hand), so the by-hand restore needs
@@ -125,14 +140,10 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
         )
     };
     format!(
-        "By hand, nothing is deleted:\n\
-         \x20 1. rename {}\n\
-         \x20    to {} (move it aside and keep it). That clears the block.\n\
+        "{move_aside}\n\
          \x20 2. BEWARE: the directory may be HALF RESTORED, and once the record is aside nothing \
          stops `ckpt save` from recording that mixture. Make it consistent FIRST; {consistent}\n\
          \x20 What is saved: {}.",
-        intent_file.display(),
-        kept.display(),
         heads.join("; ")
     )
 }

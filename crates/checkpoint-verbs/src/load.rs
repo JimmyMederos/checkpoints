@@ -566,10 +566,11 @@ where
                 target_root,
                 &announcement,
                 &assessment,
-                &restore_preview_command(
+                &restore_preview_hint(
                     "load",
                     Some(name),
                     root,
+                    None,
                     expect_tip,
                     accept_different_root,
                 ),
@@ -861,7 +862,7 @@ fn ceremony_detail(
     root: &Path,
     announcement: &Announcement,
     assessment: &Assessment,
-    preview_command: &str,
+    preview_hint: &str,
 ) -> Result<JsonObject, checkpoint_format::CheckpointError> {
     let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
     let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
@@ -890,20 +891,16 @@ fn ceremony_detail(
             ])),
         ),
         ("confirm_with", str("confirm: true (CLI: --yes)")),
-        (
-            "recover",
-            str(&format!(
-                "run `{preview_command}` first — it prints the whole plan and touches nothing"
-            )),
-        ),
+        ("recover", str(preview_hint)),
     ]))
 }
 
 /// A preview of the same restore, with the destination and source pin carried over.
-pub fn restore_preview_command(
+pub fn restore_preview_hint(
     verb: &str,
     reference: Option<&str>,
     root: Option<&Path>,
+    store: Option<&str>,
     expect_tip: Option<&str>,
     accept_different_root: bool,
 ) -> String {
@@ -912,9 +909,22 @@ pub fn restore_preview_command(
         command.push(' ');
         command.push_str(reference);
     }
-    if let Some(root) = root {
-        command.push_str(" --root ");
-        command.push_str(&checkpoint_format::shell_quote(&root.to_string_lossy()));
+    let mut guidance = String::new();
+    for (flag, path) in [("store", store.map(Path::new)), ("root", root)] {
+        if let Some(path) = path {
+            // The CLI reads a joined value through the second equals sign.
+            if let Some(value) = path
+                .to_str()
+                .filter(|value| !value.contains(['\u{fffd}', '=']))
+            {
+                command.push_str(&format!(
+                    " --{flag}={}",
+                    checkpoint_format::shell_quote(value)
+                ));
+            } else {
+                guidance.push_str(&format!(" Pass the same --{flag} path you used."));
+            }
+        }
     }
     if let Some(tip) = expect_tip.filter(|tip| !tip.is_empty()) {
         command.push_str(" --at ");
@@ -924,5 +934,5 @@ pub fn restore_preview_command(
         command.push_str(" --accept-different-root");
     }
     command.push_str(" --dry-run");
-    command
+    format!("run `{command}` first — it prints the whole plan and touches nothing.{guidance}")
 }

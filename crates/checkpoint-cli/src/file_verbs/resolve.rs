@@ -207,7 +207,7 @@ pub(crate) fn cmd_resolve(
         Resolution::Abort => abort_run(&publisher, &open)?,
     };
     let root = open.root();
-    let command = resolution.command(verb);
+    let command = super::restore_store_in_recovery(&resolution.command(verb), parsed.flag("store"));
     let name = match resolution {
         Resolution::Continue => "continue",
         Resolution::Abort => "abort",
@@ -218,15 +218,14 @@ pub(crate) fn cmd_resolve(
     let confirm_unusual = parsed.flag_bool("confirm-unusual");
     let accept_different_root = parsed.flag_bool("accept-different-root");
     let dry_run = parsed.flag_bool("dry-run");
-    let preview = checkpoint_verbs::load::restore_preview_command(
+    let preview_hint = checkpoint_verbs::load::restore_preview_hint(
         verb,
         Some(resolution.flag()),
         None,
+        parsed.flag("store"),
         None,
         accept_different_root,
     );
-    let preview_hint =
-        format!("run `{preview}` first — it prints the whole plan and touches nothing");
 
     match (verb, resolution) {
         ("load", Resolution::Continue) => {

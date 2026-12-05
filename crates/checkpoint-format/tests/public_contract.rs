@@ -261,6 +261,7 @@ fn verb_pause_surfaces_are_exact() {
     assert_eq!(
         checkpoint_format::seam::RESTORE_PAUSE_POINTS,
         &[
+            "restore:root-checked-before-rescue",
             "restore:resolved-before-unlink",
             "restore:verified-before-removal",
             "restore:guard-held-before-record-read",

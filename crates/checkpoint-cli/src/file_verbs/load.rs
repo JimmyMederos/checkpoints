@@ -111,10 +111,11 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         .flag("root")
         .map(std::path::PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
+    let head = parsed.positional.first().map(String::as_str).unwrap_or("");
     let outcome = load_save_file(
         &publisher,
         now_epoch_ms,
-        parsed.positional.first().map(String::as_str).unwrap_or(""),
+        head,
         Some(&root),
         parsed.flag("at"),
         parsed.flag_bool("yes"),
@@ -122,7 +123,21 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         parsed.flag_bool("accept-different-root"),
         parsed.flag_bool("dry-run"),
         DEFAULT_DELETE_THRESHOLDS,
-    )?;
+    )
+    .map_err(|mut error| {
+        if error.code == "ceremony/confirmation-required" && error.detail.get("recover").is_some() {
+            let hint = checkpoint_verbs::load::restore_preview_hint(
+                "load",
+                Some(head),
+                Some(&root),
+                parsed.flag("store"),
+                parsed.flag("at"),
+                parsed.flag_bool("accept-different-root"),
+            );
+            error.detail.set("recover", JsonValue::from(hint));
+        }
+        error
+    })?;
     render_load(parsed, &outcome, None, stdout)
 }
 

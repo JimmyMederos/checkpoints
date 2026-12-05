@@ -176,6 +176,15 @@ pub trait RescueSink {
     ) -> Result<RescueRef, CheckpointError> {
         self.capture(root)
     }
+
+    /// Capture through the directory authority that planned the restore.
+    fn capture_from_authority(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        self.capture_with_required_paths(authority.root_real(), required)
+    }
 }
 
 /// The reference a [`RescueSink`] returns when the directory held nothing.
@@ -458,6 +467,39 @@ impl LiveTreeAuthority {
     /// The REAL root this authority resolves to.
     pub fn root_real(&self) -> &Path {
         &self.root_real
+    }
+
+    /// Read the rescue through the held directory and its restore boundaries.
+    pub fn capture_rescue_files<S: checkpoint_capture::CaptureSink>(
+        &self,
+        mut request: checkpoint_capture::CaptureRequest,
+        required: &[&str],
+        sink: &mut S,
+    ) -> Result<checkpoint_capture::payload::CaptureOutcome, CheckpointError> {
+        if !required.is_empty() {
+            let ignore = match request.ignore.take() {
+                Some(ignore) => ignore,
+                None => checkpoint_capture::ignore::read_ignore(&self.rooted)?,
+            };
+            request.ignore = Some(ignore.with_required_paths(required));
+        }
+        checkpoint_capture::payload::capture_files_for_restore(
+            self.root_real(),
+            &self.rooted,
+            request,
+            sink,
+            &(),
+            self.apfs_boundary_names(),
+        )
+    }
+
+    /// Re-read a file for rescue object publication without exposing mutation.
+    pub fn read_rescue_file(
+        &self,
+        path: &str,
+        budget: checkpoint_fs::ByteBudget,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        self.rooted.read_file_bounded(path, budget)
     }
 
     /// The OWNED handle — the ONLY route to mutation. Crate-internal.

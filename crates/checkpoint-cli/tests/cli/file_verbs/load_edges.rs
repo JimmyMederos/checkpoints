@@ -44,6 +44,97 @@ fn load_keeps_the_root_it_planned_through_when_the_path_is_replaced_before_previ
 }
 
 #[test]
+fn swapping_the_root_after_the_rescue_binding_check_captures_no_replacement_rescue() {
+    let temp = TempDir::new("rescue-root-swap");
+    initialize(&temp.0);
+    let root = temp.0.join("work");
+    let original = temp.0.join("original");
+    let store = temp.0.join(".checkpoints");
+    std::fs::write(root.join("one.txt"), b"working bytes").unwrap();
+    let heads = tree_bytes(&store.join("heads"));
+    let out = run_paused(
+        &temp.0,
+        "restore:root-checked-before-rescue",
+        &[
+            "load",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        || {
+            std::fs::rename(&root, &original).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("one.txt"), b"replacement bytes").unwrap();
+        },
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("restore/root-identity-changed"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(
+        std::fs::read(root.join("one.txt")).unwrap(),
+        b"replacement bytes"
+    );
+    assert_eq!(
+        std::fs::read(original.join("one.txt")).unwrap(),
+        b"working bytes"
+    );
+    assert_eq!(tree_bytes(&store.join("heads")), heads);
+    assert!(!store.join("restore/restore-intent.json").exists());
+    let replacement =
+        checkpoint_format::ContentHash::new(checkpoint_format::sha256_hex(b"replacement bytes"))
+            .unwrap();
+    let publisher = checkpoint_store::Publisher::open(&store).unwrap();
+    assert!(publisher
+        .blob_reader()
+        .unwrap()
+        .read_bytes(&replacement)
+        .is_err());
+}
+
+fn recover(out: &super::support::Outcome) -> String {
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let envelope = checkpoint_format::parse_json(&out.stdout).unwrap();
+    let details = envelope
+        .as_object()
+        .unwrap()
+        .get("details")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    details
+        .get("recover")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
+fn run_printed_preview(cwd: &std::path::Path, command: &str) -> String {
+    let command = command.replacen(
+        "ckpt",
+        &checkpoint_format::shell_quote(super::support::BIN),
+        1,
+    );
+    let output = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{command}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
 fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
     let temp = TempDir::new("restore-confirmation-root");
     initialize(&temp.0);
@@ -79,28 +170,117 @@ fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
         let command = hint.split('`').nth(1).unwrap();
         assert_eq!(
             command,
-            format!("ckpt {verb} main --root '{root}' --accept-different-root --dry-run")
+            format!("ckpt {verb} main --root='{root}' --accept-different-root --dry-run")
         );
         #[cfg(unix)]
-        {
-            let command = command.replacen(
-                "ckpt",
-                &checkpoint_format::shell_quote(super::support::BIN),
-                1,
-            );
-            let output = std::process::Command::new("sh")
-                .args(["-c", &command])
-                .current_dir(&temp.0)
-                .env_remove("CHECKPOINT_ENV_KEY")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{command}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        run_printed_preview(&temp.0, command);
         assert_eq!(tree_bytes(&temp.0), before);
+    }
+}
+
+#[test]
+fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
+    let temp = TempDir::new("restore-explicit-store");
+    initialize(&temp.0);
+    let second = temp.0.join("other store");
+    initialize(&second);
+    std::fs::write(second.join("work/selected.txt"), b"only in the second main").unwrap();
+    let saved = run(&second, &["save", "--files", "--root=./work"]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    std::fs::create_dir(temp.0.join("--dest")).unwrap();
+    let before = tree_bytes(&temp.0);
+    for verb in ["load", "restore-files"] {
+        let hint = recover(&run(
+            &temp.0,
+            &[
+                verb,
+                "main",
+                "--store=./other store/.checkpoints",
+                "--root=--dest",
+                "--accept-different-root",
+                "--json",
+            ],
+        ));
+        let command = hint.split('`').nth(1).unwrap();
+        assert_eq!(command, format!("ckpt {verb} main --store='./other store/.checkpoints' --root='--dest' --accept-different-root --dry-run"));
+        #[cfg(unix)]
+        assert!(run_printed_preview(&temp.0, &format!("{command} --json")).contains("selected.txt"));
+        assert_eq!(tree_bytes(&temp.0), before);
+    }
+}
+
+#[test]
+fn recovery_hints_keep_the_explicit_store_for_both_actions() {
+    for verb in ["load", "restore-files"] {
+        let temp = TempDir::new(&format!("explicit-store-{verb}-recovery"));
+        initialize(&temp.0);
+        let second = temp.0.join("other store");
+        initialize(&second);
+        std::fs::write(second.join("work/one.txt"), b"working bytes").unwrap();
+        let store = "--store=./other store/.checkpoints";
+        let crashed = super::support::run_crash(
+            &temp.0,
+            "restore:mid-write",
+            &[
+                verb,
+                "main",
+                store,
+                "--root=./other store/work",
+                "--yes",
+                "--confirm-unusual",
+            ],
+        );
+        assert!(
+            crashed.stdout.contains("CRASH-POINT restore:mid-write"),
+            "{}{}",
+            crashed.stdout,
+            crashed.stderr
+        );
+        let blocked = recover(&run(
+            &temp.0,
+            &[
+                verb,
+                "main",
+                store,
+                "--root=./other store/work",
+                "--dry-run",
+                "--json",
+            ],
+        ));
+        for flag in ["--continue", "--abort"] {
+            let command = format!("ckpt {verb} {flag} --store='./other store/.checkpoints'");
+            assert!(blocked.contains(&format!("`{command} --yes`")), "{blocked}");
+            let hint = recover(&run(&temp.0, &[verb, flag, store, "--json"]));
+            assert!(hint.contains(&format!("`{command} --dry-run`")), "{hint}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_working_directory_is_not_embedded_in_a_preview_command() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = TempDir::new("restore-non-utf8-root");
+    initialize(&temp.0);
+    let root = temp.0.join(std::ffi::OsStr::from_bytes(b"work-\xff"));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("one.txt"), b"working bytes").unwrap();
+    let store = format!("--store={}", temp.0.join(".checkpoints").display());
+    for verb in ["load", "restore-files"] {
+        let hint = recover(&run(
+            &root,
+            &[verb, "main", &store, "--accept-different-root", "--json"],
+        ));
+        let command = hint.split('`').nth(1).unwrap();
+        assert!(
+            !command.contains("--root") && !command.contains('\u{fffd}'),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("Pass the same --root path you used."),
+            "{hint}"
+        );
     }
 }
 

@@ -469,6 +469,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     // harness that opens a file here proves the second preflight refuses
     // with nothing changed and no interrupted restore on record.
     "restore:rescued-before-intent",
+    "restore:root-checked-before-rescue",
     // restore: a `--continue` or `--abort` has written everything and has not
     // yet looked at the tree again. A harness that changes a file here proves
     // the record is kept (not released) when the tree no longer agrees.
@@ -522,6 +523,7 @@ pub const FRESH_TREE_PAUSE_POINTS: &[&str] = &["fresh-tree:staged-before-place"]
 /// The `restore-files` pause-seam slice of [`PAUSE_POINTS`], proven through
 /// the compiled CLI in `crates/checkpoint-cli/tests/ws_reclaim_mounts.rs`.
 pub const RESTORE_PAUSE_POINTS: &[&str] = &[
+    "restore:root-checked-before-rescue",
     "restore:resolved-before-unlink",
     "restore:verified-before-removal",
     "restore:guard-held-before-record-read",
