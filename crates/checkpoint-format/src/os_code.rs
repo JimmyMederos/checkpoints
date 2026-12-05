@@ -65,7 +65,7 @@ pub(crate) fn errno_spelling(err: &std::io::Error) -> &'static str {
     }
 }
 
-/// Linux/POSIX errno-number table — the historical mapping, unchanged.
+/// Linux/POSIX errno-number table.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn unix_spelling(errno: i32) -> &'static str {
     match errno {
@@ -101,6 +101,7 @@ fn unix_spelling(errno: i32) -> &'static str {
         36 => "ENAMETOOLONG",
         39 => "ENOTEMPTY",
         40 => "ELOOP",
+        95 => "EOPNOTSUPP",
         98 => "EADDRINUSE",
         99 => "EADDRNOTAVAIL",
         100 => "ENETDOWN",
@@ -155,6 +156,7 @@ fn unix_spelling(errno: i32) -> &'static str {
         34 => "ERANGE",
         35 => "EAGAIN",
         36 => "EINPROGRESS",
+        45 => "ENOTSUP",
         48 => "EADDRINUSE",
         49 => "EADDRNOTAVAIL",
         50 => "ENETDOWN",
@@ -171,6 +173,7 @@ fn unix_spelling(errno: i32) -> &'static str {
         69 => "EDQUOT",
         70 => "ESTALE",
         92 => "EILSEQ",
+        102 => "EOPNOTSUPP",
         _ => "UNKNOWN",
     }
 }
@@ -214,6 +217,18 @@ fn win32_spelling(code: i32) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unsupported_operation_uses_the_platform_errno() {
+        #[cfg(target_os = "linux")]
+        let pairs = [(95, "EOPNOTSUPP")];
+        #[cfg(target_os = "macos")]
+        let pairs = [(45, "ENOTSUP"), (102, "EOPNOTSUPP")];
+        for (errno, name) in pairs {
+            assert_eq!(os_code(&std::io::Error::from_raw_os_error(errno)), name);
+        }
+    }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 

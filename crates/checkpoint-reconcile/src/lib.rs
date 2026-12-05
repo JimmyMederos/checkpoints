@@ -235,6 +235,8 @@ pub struct LiveTreeAuthority {
     names: checkpoint_fs::NameSemantics,
     apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     native_apfs: bool,
+    #[cfg(target_os = "macos")]
+    filesystem_type: std::io::Result<String>,
     /// Directories below the root already asked whether they fold names
     /// (a `chattr +F` directory under a POSIX root; W24).
     dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -290,7 +292,10 @@ impl LiveTreeAuthority {
             ));
         }
         #[cfg(target_os = "macos")]
-        let apfs_probe = rooted.apfs_name_policy();
+        let filesystem_type = rooted.filesystem_type();
+        #[cfg(target_os = "macos")]
+        let apfs_probe = matches!(filesystem_type.as_deref(), Ok("apfs"))
+            .then_some(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE);
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
@@ -300,6 +305,8 @@ impl LiveTreeAuthority {
             names,
             apfs_names: None,
             native_apfs: false,
+            #[cfg(target_os = "macos")]
+            filesystem_type,
             dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         #[cfg(target_os = "macos")]
@@ -312,6 +319,36 @@ impl LiveTreeAuthority {
         self.apfs_names = Some(probe.unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE));
         self.native_apfs = probe.is_some();
         self
+    }
+
+    /// Refuse a macOS destination unless its held root is on APFS, where the
+    /// restore's exclusive renames and directory durability are supported.
+    #[cfg(target_os = "macos")]
+    pub fn require_apfs_restore_destination(&self) -> Result<(), CheckpointError> {
+        use checkpoint_format::{error::refusal, JsonObject, JsonValue};
+
+        if self.native_apfs {
+            return Ok(());
+        }
+        let (description, filesystem) = match &self.filesystem_type {
+            Ok(name) if !name.is_empty() => (
+                format!("the destination filesystem is {name:?}"),
+                JsonValue::from(name.as_str()),
+            ),
+            Ok(_) => (
+                "the destination filesystem type is unknown".into(),
+                JsonValue::Null,
+            ),
+            Err(error) => (
+                format!("the destination filesystem type could not be determined ({error})"),
+                JsonValue::Null,
+            ),
+        };
+        Err(refusal(
+            "restore/unsupported-filesystem",
+            format!("macOS restores require an APFS destination, but {description}. Nothing was changed."),
+            JsonObject::from([("filesystem", filesystem)]),
+        ))
     }
 
     /// Re-witness the root binding before each destructive phase.

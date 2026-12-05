@@ -338,3 +338,31 @@ fn confirmed_recovery_commands_pass_cli_resolution_validation() {
         assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn macos_dispatches_the_printed_restore_recovery_commands() {
+    use crate::platform_scope::{refuse_unsupported_verbs_on, Platform};
+
+    for verb in ["load", "restore-files"] {
+        for resolution in [Resolution::Continue, Resolution::Abort] {
+            for command in [
+                resolution.command(verb),
+                format!("{} --dry-run", resolution.command(verb)),
+                resolution.confirmed_command(verb),
+            ] {
+                let argv = command
+                    .split_whitespace()
+                    .skip(1)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let parsed = crate::args::parse_args(&argv).unwrap();
+                crate::args::reject_unknown_flags(&parsed).unwrap();
+                crate::help::reject_flags_the_command_does_not_take(&parsed).unwrap();
+                assert_eq!(parsed.command, verb);
+                assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
+                refuse_unsupported_verbs_on(Platform::MacOs, &parsed).unwrap();
+            }
+        }
+    }
+}

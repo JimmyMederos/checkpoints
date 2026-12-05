@@ -91,7 +91,7 @@ fn a_store_named_through_a_link_is_not_saved() {
     assert!(out.contains("README.md"), "{out}");
     assert!(!out.contains(".checkpoints"), "the store was saved: {out}");
     if cfg!(target_os = "macos") {
-        // macOS does not write checkpoints out yet (cli/unsupported-on-macos).
+        // `materialize` still refuses on macOS (cli/unsupported-on-macos).
         return;
     }
 

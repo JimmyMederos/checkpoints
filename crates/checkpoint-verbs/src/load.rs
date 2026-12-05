@@ -356,6 +356,8 @@ where
     };
     if let Some(authority) = &authority {
         bind_root(run, authority)?;
+        #[cfg(target_os = "macos")]
+        authority.require_apfs_restore_destination()?;
     }
     let files = prepare_files(
         publisher,

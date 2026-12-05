@@ -22,17 +22,11 @@
 //! and `--sync` (Windows has no filesystem barrier to give it).
 //!
 //! On macOS the descriptor backend is new, and the gate is an allow list of
-//! whole verbs: `init`, `save` and the verbs that only read the store or the
-//! tree (`heads`, `log`, `journal`, `show`, `graph`, `diff`, `size-report`,
-//! `verify`, `ids`, `reachability`). Everything else refuses there, a verb
-//! added later included: the verbs that write a checkpoint back into a
-//! directory (`load`, `take`, `restore`, `restore-files`, `materialize`,
-//! `prove`, which restores into scratch and judges the result) wait on one
-//! APFS name-equivalence policy (NFC and NFD, both case rules) and directory
-//! durability for deletions; every `ws` verb waits on those and on the
-//! workspace safeguards; the verbs that change heads, the journal or the
-//! store's objects (`fork`, `delete`, `overwrite`, `undo`, `redo`, `gc`,
-//! `upgrade`) wait on their own macOS review.
+//! whole verbs: `init`, `save`, `load`, `restore-files` and the verbs that
+//! only read the store or the tree (`heads`, `log`, `journal`, `show`,
+//! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
+//! and `restore-files` require an APFS destination and admit previews and
+//! recovery. Every other verb refuses until its macOS review lands.
 //!
 //! The refusal is decided from the command line alone, ahead of store
 //! discovery, so it cannot be skipped by a store that has workspaces in it or
@@ -71,10 +65,12 @@ impl Platform {
     };
 }
 
-/// The verbs macOS runs: `init`, `save`, and the verbs that only read.
+/// The verbs macOS runs, including the two APFS restore verbs.
 const MACOS_VERBS: &[&str] = &[
     "init",
     "save",
+    "load",
+    "restore-files",
     "heads",
     "log",
     "journal",
@@ -90,15 +86,15 @@ const MACOS_VERBS: &[&str] = &[
 /// Why macOS refuses a verb, for the verbs whose reason is known; a verb
 /// not named here gets the general reason.
 const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
-    ("load", MACOS_WRITES_TREES),
     ("take", MACOS_WRITES_TREES),
-    ("restore", MACOS_WRITES_TREES),
-    ("restore-files", MACOS_WRITES_TREES),
+    (
+        "restore",
+        "restoring environment state has not been reviewed for macOS",
+    ),
     ("materialize", MACOS_WRITES_TREES),
     (
         "prove",
-        "it restores the checkpoint into scratch and judges the result, and restoring on \
-         APFS waits on one Unicode-normalization and case policy",
+        "restoring the checkpoint into scratch to judge the result has not been reviewed for macOS",
     ),
     (
         "ws",
@@ -114,8 +110,8 @@ const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
     ("upgrade", MACOS_CHANGES_STORE),
 ];
 
-const MACOS_WRITES_TREES: &str = "writing a checkpoint back into a directory on APFS waits on \
-     one Unicode-normalization and case policy and on directory durability for deletions";
+const MACOS_WRITES_TREES: &str =
+    "its file selection or publication path has not been reviewed for macOS";
 
 const MACOS_CHANGES_STORE: &str =
     "changing heads, the journal or the store's objects on macOS is not reviewed yet";
@@ -199,9 +195,9 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on macOS, `ckpt init`, `ckpt save` and the verbs that only read (heads, \
-                     log, journal, show, graph, diff, size-report, verify, ids, reachability) \
-                     run; restore a checkpoint on Linux for now",
+                    "on macOS, `ckpt init`, `ckpt save`, `ckpt load`, `ckpt restore-files` and \
+                     the verbs that only read (heads, log, journal, show, graph, diff, \
+                     size-report, verify, ids, reachability) run. Restore destinations must be APFS",
                 ),
             ),
         ]),
@@ -375,12 +371,16 @@ mod tests {
     }
 
     #[test]
-    fn macos_runs_init_save_and_the_verbs_that_only_read() {
+    fn macos_runs_init_save_the_reading_verbs_and_apfs_restore_verbs() {
         for words in [
             &["init"][..],
             &["init", "--project", "webapp"],
             &["save"],
             &["save", "-m", "note", "--allow-unchanged"],
+            &["load", "main", "--yes"],
+            &["load", "main", "--dry-run"],
+            &["restore-files", "main", "--yes"],
+            &["restore-files", "main", "--dry-run"],
             &["heads"],
             &["log"],
             &["journal"],
@@ -402,10 +402,10 @@ mod tests {
     #[test]
     fn macos_refuses_every_other_verb_with_its_reason() {
         for words in [
-            &["load", "main"][..],
-            &["take", "main", "--", "a"],
+            &["take", "main", "--", "a"][..],
+            &["take", "--continue", "--yes"],
+            &["take", "--abort", "--dry-run"],
             &["restore", "main"],
-            &["restore-files", "main"],
             &["materialize", "main", "--into", "x"],
             &["prove"],
             &["fork", "x"],
@@ -458,9 +458,9 @@ mod tests {
             assert!(verbs.contains(name), "{name} is not a verb");
         }
         for name in &verbs {
-            let run = MACOS_VERBS.contains(name);
-            let refused = MACOS_REFUSED_WHY.iter().any(|(n, _)| n == name);
-            assert!(run != refused, "{name}: run {run}, refused {refused}");
+            let runs = MACOS_VERBS.iter().filter(|n| *n == name).count();
+            let refusals = MACOS_REFUSED_WHY.iter().filter(|(n, _)| n == name).count();
+            assert_eq!(runs + refusals, 1, "{name}: run {runs}, refused {refusals}");
         }
     }
 
