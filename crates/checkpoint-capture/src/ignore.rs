@@ -18,6 +18,7 @@
 //! generated grammar is only literals, `[^/]*`, `.*` and `/`, so a small
 //! NFA over parsed tokens is exact and polynomially bounded.
 
+use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, RootedDir};
 
@@ -47,12 +48,13 @@ pub struct IgnoreSet {
     source: Option<String>,
     patterns: Vec<String>,
     compiled: Vec<Compiled>,
+    apfs: Option<ApfsNamePolicy>,
 }
 
 impl PartialEq for IgnoreSet {
     fn eq(&self, other: &Self) -> bool {
-        // `compiled` is a pure function of `patterns`.
-        self.source == other.source && self.patterns == other.patterns
+        // `compiled` is a pure function of the patterns and name policy.
+        self.source == other.source && self.patterns == other.patterns && self.apfs == other.apfs
     }
 }
 
@@ -77,7 +79,20 @@ impl IgnoreSet {
             source,
             patterns,
             compiled,
+            apfs: None,
         }
+    }
+
+    /// Compare ignore patterns as destination names, leaving the original
+    /// pattern text intact for capture and reporting.
+    pub fn for_apfs(mut self, policy: ApfsNamePolicy) -> Self {
+        self.compiled = self
+            .patterns
+            .iter()
+            .map(|p| Compiled::for_apfs(p, policy))
+            .collect();
+        self.apfs = Some(policy);
+        self
     }
 
     /// Where the set came from (`None` when there was no ignore file).
@@ -157,6 +172,20 @@ pub fn exact_ignore_line(rel_path: &str) -> String {
 
 /// Is this path covered by the given ignore set?
 pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
+    if ignore.compiled.is_empty() {
+        return false;
+    }
+    let comparison;
+    let rel_path = if let Some(policy) = ignore.apfs {
+        comparison = rel_path
+            .split('/')
+            .map(|part| matcher::apfs_text(policy, part))
+            .collect::<Vec<_>>()
+            .join("/");
+        comparison.as_str()
+    } else {
+        rel_path
+    };
     ignore
         .compiled
         .iter()
@@ -166,7 +195,19 @@ pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
 /// Does a selector name this manifest path? `""` is the whole root; a
 /// selector otherwise matches itself or a subtree separated by `/`.
 pub fn in_selection(selectors: &[String], rel_path: &str) -> bool {
+    in_selection_for(selectors, rel_path, None)
+}
+
+/// Restore selection using the held destination's component comparison.
+pub fn in_selection_for(
+    selectors: &[String],
+    rel_path: &str,
+    apfs: Option<ApfsNamePolicy>,
+) -> bool {
     selectors.iter().any(|selector| {
+        if let Some(policy) = apfs {
+            return policy.contains(selector, rel_path);
+        }
         selector.is_empty()
             || rel_path == selector
             || rel_path

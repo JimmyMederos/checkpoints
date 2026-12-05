@@ -30,7 +30,6 @@
 #![deny(unsafe_code)]
 
 pub mod account;
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod apfs;
 pub mod backend;
 pub mod budget;

@@ -7,10 +7,13 @@
 //! property).
 
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::apfs::ApfsNamePolicy;
 
 /// Policy for one `plan_reconcile` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilePolicy {
+    /// APFS component comparison for a macOS destination.
+    pub apfs_names: Option<ApfsNamePolicy>,
     /// Caller-supplied scope selectors; takes precedence over the scope
     /// captured with the manifest.
     /// `None` = use the manifest's scope (or the whole root if neither).
@@ -84,6 +87,7 @@ pub struct ReconcilePolicy {
 impl Default for ReconcilePolicy {
     fn default() -> Self {
         Self {
+            apfs_names: cfg!(target_os = "macos").then_some(ApfsNamePolicy::CONSERVATIVE),
             scope: None,
             accept_different_root: false,
             expect_root_id: None,
@@ -124,6 +128,7 @@ impl ReconcilePolicy {
 /// [`ReconcilePolicy::folding_dirs`]).
 pub fn boundary_differs_by_case(policy: &ReconcilePolicy, rel: &str) -> bool {
     let exact = BoundaryPolicy {
+        apfs: None,
         store_prefix: policy.store_prefix.as_deref(),
         floor_prefixes: &policy.floor_prefixes,
         fold: false,
@@ -179,6 +184,7 @@ pub fn validate_selectors(selectors: &[String]) -> Result<(), CheckpointError> {
 /// comparison is exact: `.GIT` is project data there.
 #[derive(Clone, Copy)]
 pub(crate) struct BoundaryPolicy<'a> {
+    apfs: Option<ApfsNamePolicy>,
     store_prefix: Option<&'a str>,
     floor_prefixes: &'a [String],
     fold: bool,
@@ -188,6 +194,7 @@ pub(crate) struct BoundaryPolicy<'a> {
 impl<'a> BoundaryPolicy<'a> {
     pub(crate) fn new(policy: &'a ReconcilePolicy) -> Self {
         Self {
+            apfs: policy.apfs_names,
             store_prefix: policy.store_prefix.as_deref(),
             floor_prefixes: &policy.floor_prefixes,
             fold: policy.fold_boundaries,
@@ -204,26 +211,32 @@ impl<'a> BoundaryPolicy<'a> {
 
     /// Classify `rel` against the boundaries; `None` = not protected.
     pub(crate) fn check(&self, rel: &str) -> Option<crate::plan::Boundary> {
-        if !self.fold && self.under_folding_dir(rel) {
+        if self.apfs.is_none() && !self.fold && self.under_folding_dir(rel) {
             return Self {
                 fold: true,
                 ..*self
             }
             .check(rel);
         }
+        let contains = |prefix| match self.apfs {
+            Some(apfs) => apfs.contains(prefix, rel),
+            None => prefix_contains(prefix, rel, self.fold),
+        };
         if let Some(store) = self.store_prefix {
-            if prefix_contains(store, rel, self.fold) {
+            if contains(store) {
                 return Some(crate::plan::Boundary::CheckpointStore);
             }
         }
         for floor in self.floor_prefixes {
-            if prefix_contains(floor, rel, self.fold) {
+            if contains(floor) {
                 return Some(crate::plan::Boundary::StateFloor);
             }
         }
         // PROTECTED_DIR_NAMES: any path segment equal to a protected name
         // (in any case, where the destination folds) protects the subtree.
-        let protected = if self.fold {
+        let protected = if let Some(apfs) = self.apfs {
+            apfs.protected_metadata_name(rel)
+        } else if self.fold {
             checkpoint_fs::ntfs::protected_metadata_name_any_case(rel)
         } else {
             checkpoint_format::layout::protected_metadata_name(rel)

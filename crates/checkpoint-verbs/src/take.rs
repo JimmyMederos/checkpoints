@@ -216,9 +216,18 @@ pub fn take_files_with(
     // For `--abort` of a restore into an empty directory the source is the
     // target with no entries (see `RestoreRun::empty_source`).
     let payload = crate::restore_files::run_payload(run, payload);
-    let floor_paths = state_floors(&blobs, &registry, &record, &target_root)?;
+    let mac_authority = if cfg!(target_os = "macos") {
+        Some(open_authority(&target_root)?)
+    } else {
+        None
+    };
+    let apfs = mac_authority
+        .as_ref()
+        .and_then(|authority| authority.apfs_names());
+    let floor_paths = state_floors(&blobs, &registry, &record, &target_root, apfs)?;
     // `.GIT` is a boundary only where the destination opens `.git` for it (W23).
-    let fold_names = checkpoint_fs::name_semantics_at(&target_root).folds_boundaries();
+    let fold_names =
+        apfs.is_none() && checkpoint_fs::name_semantics_at(&target_root).folds_boundaries();
     let selectors = match &run.selectors {
         // Recorded when the take began. NOT trusted as recorded: it is put
         // through the same validation a path typed on the command line gets
@@ -250,24 +259,40 @@ pub fn take_files_with(
                     )]),
                 )
             };
-            let again =
-                normalize_selectors(&refs, &target_root, &store_root, &floor_paths, fold_names)
-                    .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
+            let again = normalize_selectors(
+                &refs,
+                &target_root,
+                &store_root,
+                &floor_paths,
+                fold_names,
+                apfs,
+            )
+            .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
             if again != *recorded {
                 return Err(invalid(format!("they normalize to {again:?}")));
             }
             again
         }
-        None => normalize_selectors(paths, &target_root, &store_root, &floor_paths, fold_names)?,
+        None => normalize_selectors(
+            paths,
+            &target_root,
+            &store_root,
+            &floor_paths,
+            fold_names,
+            apfs,
+        )?,
     };
-    let selection = select_entries(&payload, &selectors, run.lenient_scope)?;
+    let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
 
     // THE SCOPED PAYLOAD IS THE ONE THE PLANNER SEES — an entry that is
     // not selected is not written by any code path, and the scope also
     // disarms the delete branch by construction.
     // ACQUIRE FIRST: the plan is derived from the SAME
     // witnessed directory execution will own.
-    let authority = open_authority(&target_root)?;
+    let authority = match mac_authority {
+        Some(authority) => authority,
+        None => open_authority(&target_root)?,
+    };
     bind_root(run, &authority)?;
     let mut planned = build_restore_plan(
         publisher,

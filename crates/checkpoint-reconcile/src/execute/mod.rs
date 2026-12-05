@@ -15,6 +15,7 @@
 //!   and its inability to remove a non-empty directory IS the guard.
 
 mod admission;
+mod apfs;
 mod delete_pass;
 mod husk_finalize;
 mod preflight;
@@ -78,6 +79,13 @@ pub struct RootOverrideEvidence {
 }
 
 impl RestorePlan {
+    fn skips_write(&self, path: &str) -> bool {
+        self.inert_by_boundary
+            .iter()
+            .chain(&self.protected_by_boundary)
+            .any(|(p, _)| p == path)
+    }
+
     /// THE STABLE PLAN IDENTITY: a canonical digest
     /// over the root witness, the exact planned effects, AND every
     /// effect-bearing boundary policy — store/floor boundaries and plan-
@@ -354,6 +362,7 @@ pub(crate) struct Site<'a> {
     pub(crate) authority: &'a crate::LiveTreeAuthority,
     pub(crate) rooted: &'a checkpoint_fs::PlatformRootedDir,
     pub(crate) plan: &'a RestorePlan,
+    apfs: Option<&'a apfs::Bindings>,
     /// The held `restore/` every record of this run is written through.
     pub(crate) control: &'a checkpoint_fs::PlatformRootedDir,
     pub(crate) root_real: std::path::PathBuf,
@@ -369,6 +378,15 @@ pub(crate) struct Site<'a> {
     /// as correct: set when this run finishes a restore whose durability
     /// barrier failed (`Lineage::durability_unconfirmed`, H132).
     pub(crate) rewrite_files: bool,
+}
+
+impl Site<'_> {
+    fn effect_path<'a>(&'a self, path: &'a str, write: bool) -> Result<&'a str, CheckpointError> {
+        match self.apfs {
+            Some(bindings) => bindings.path(self.rooted, path, write),
+            None => Ok(path),
+        }
+    }
 }
 
 /// What a run knows beyond its plan: what it is FOR, and which interrupted
@@ -469,14 +487,21 @@ pub fn execute_restore_with<S: RescueSink>(
     // it and every phase below writes the record through it (R19).
     let opened;
     let control = match args.control {
-        Some(control) => control,
+        Some(control) => Some(control),
+        // Keep a direct library caller's unopened control directory
+        // untouched if APFS preflight refuses the plan.
+        None if authority.apfs_names().is_some() => None,
         None => {
             opened = open_control_dir(&args.control_dir)?;
-            &opened
+            Some(&opened)
         }
     };
     checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
-    let existing = inspect_intent_at(control).map_err(|e| {
+    let existing = match control {
+        Some(control) => inspect_intent_at(control),
+        None => inspect_intent_no_follow(&args.control_dir),
+    }
+    .map_err(|e| {
         refusal(
             "restore/intent-inspect-failed",
             e.to_string(),
@@ -496,13 +521,29 @@ pub fn execute_restore_with<S: RescueSink>(
 
     // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
     // found NOW, before consent, rescue or any change.
-    preflight::refuse_if_blocked(authority, &announcement)?;
+    let apfs = preflight::refuse_if_blocked(authority, plan, &announcement)?;
 
     // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
     // phase below ever re-checks for a missing token.
     let verified =
         admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
 
+    let opened_after_preflight;
+    let control = match control {
+        Some(control) => control,
+        None => {
+            opened_after_preflight = open_control_dir(&args.control_dir)?;
+            let existing = inspect_intent_at(&opened_after_preflight).map_err(|e| {
+                refusal(
+                    "restore/intent-inspect-failed",
+                    e.to_string(),
+                    JsonObject::new(),
+                )
+            })?;
+            admission::admit(&existing, ctx.supersede.as_ref(), &args.control_dir)?;
+            &opened_after_preflight
+        }
+    };
     let verb = ctx
         .supersede
         .as_ref()
@@ -512,6 +553,7 @@ pub fn execute_restore_with<S: RescueSink>(
         authority,
         rooted: authority.rooted(),
         plan,
+        apfs: apfs.as_ref(),
         control,
         root_real: authority.root_real().to_path_buf(),
         rescued: None,
@@ -545,7 +587,11 @@ pub fn execute_restore_with<S: RescueSink>(
         // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
         // and no interrupted restore (nothing was changed, and nothing blocks).
         checkpoint_format::seam::pause_point("restore:rescued-before-intent");
-        preflight::refuse_if_blocked(authority, &announcement)?;
+        if preflight::refuse_if_blocked(authority, plan, &announcement)? != apfs {
+            return Err(crate::apfs::unproven(
+                "restore targets changed during rescue",
+            ));
+        }
 
         // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.
         let mut intent = rescue_intent::mint_intent(
@@ -685,7 +731,7 @@ fn phase_dry_run(
     let announcement = build_announcement(authority, plan)?;
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
-    preflight::refuse_if_blocked(authority, &announcement)?;
+    preflight::refuse_if_blocked(authority, plan, &announcement)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     Ok(ExecuteOutcome {
         rescue_head: None,

@@ -1,5 +1,12 @@
 //! Compiled literal and wildcard matching with bounded reusable scratch.
 
+use checkpoint_fs::apfs::ApfsNamePolicy;
+
+pub(super) fn apfs_text(policy: ApfsNamePolicy, text: &str) -> String {
+    let key = policy.comparison_key(text);
+    key.uppercase().unwrap_or_else(|| key.primary()).to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok {
     Lit(char),
@@ -33,6 +40,14 @@ enum Kind {
 
 impl Compiled {
     pub(super) fn new(pattern: &str) -> Self {
+        Self::compile(pattern, None)
+    }
+
+    pub(super) fn for_apfs(pattern: &str, policy: ApfsNamePolicy) -> Self {
+        Self::compile(pattern, Some(policy))
+    }
+
+    fn compile(pattern: &str, apfs: Option<ApfsNamePolicy>) -> Self {
         let anchored = pattern.starts_with('/');
         // One leading `/` and one trailing `/` stripped, each AT MOST once —
         // `replace(/^\//u)` / `replace(/\/$/u)` semantics, not `trim_matches`.
@@ -41,9 +56,37 @@ impl Compiled {
         let kind = if body.is_empty() {
             Kind::Never
         } else if !body.contains('*') {
-            Kind::Literal(body.to_string())
+            let literal = match apfs {
+                Some(policy) => body
+                    .split('/')
+                    .map(|part| apfs_text(policy, part))
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                None => body.to_string(),
+            };
+            Kind::Literal(literal)
         } else {
-            let toks = compile_body(body);
+            let mut toks = compile_body(body);
+            if let Some(policy) = apfs {
+                // Normalize literal runs after parsing the glob operators.
+                // An ignored Unicode character between stars cannot turn
+                // two component-local stars into a globstar.
+                let mut literal = String::new();
+                let mut normalized = Vec::new();
+                for token in toks {
+                    if let Tok::Lit(ch) = token {
+                        if ch != '/' {
+                            literal.push(ch);
+                            continue;
+                        }
+                    }
+                    normalized.extend(apfs_text(policy, &literal).chars().map(Tok::Lit));
+                    literal.clear();
+                    normalized.push(token);
+                }
+                normalized.extend(apfs_text(policy, &literal).chars().map(Tok::Lit));
+                toks = normalized;
+            }
             let lit_count = toks.iter().filter(|t| matches!(t, Tok::Lit(_))).count();
             let (mut best, mut run) = (String::new(), String::new());
             for tok in &toks {

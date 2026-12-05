@@ -41,6 +41,15 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
     for path in &site.plan.delete_paths {
         match site.rooted.metadata(path) {
             Ok(None) => {}
+            Ok(Some(meta))
+                if meta.kind == checkpoint_fs::EntryKind::Dir
+                    && site.authority.apfs_names().is_some_and(|apfs| {
+                        site.plan.entries.iter().any(|entry| {
+                            !site.plan.skips_write(entry.path())
+                                && entry.path().split('/').count() > path.split('/').count()
+                                && apfs.contains(path, entry.path())
+                        })
+                    }) => {}
             Ok(Some(_)) => return Err(unverified(path, "is still there")),
             Err(e) => {
                 return Err(unverified(
@@ -50,17 +59,9 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
             }
         }
     }
-    let boundary_skipped = |rel: &str| {
-        site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
-            || site
-                .plan
-                .protected_by_boundary
-                .iter()
-                .any(|(p, _)| p == rel)
-    };
     for entry in &site.plan.entries {
         let rel = entry.path();
-        if boundary_skipped(rel) {
+        if site.plan.skips_write(rel) {
             continue;
         }
         match entry {

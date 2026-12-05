@@ -192,7 +192,7 @@ pub fn walk_tree<D: DirHandle + Sync>(
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
 ) -> Result<WalkOutput, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, None, false).map(|observed| observed.walk)
+    walk_with(root, boundary, ignore, budgets, None, false, None).map(|observed| observed.walk)
 }
 
 /// [`walk_tree`] for a reader that ACTS on what it sees (a restore deletes
@@ -206,7 +206,25 @@ pub fn walk_tree_strict<D: DirHandle + Sync>(
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
 ) -> Result<WalkOutput, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, None, true).map(|observed| observed.walk)
+    walk_tree_strict_for(root, boundary, ignore, budgets, None)
+}
+
+/// Strict destination observation using the restore's APFS comparison.
+pub fn walk_tree_strict_for<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    ignore: &IgnoreSet,
+    budgets: WalkBudgets,
+    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+) -> Result<WalkOutput, CheckpointError> {
+    let folded;
+    let ignore = if let Some(policy) = apfs {
+        folded = ignore.clone().for_apfs(policy);
+        &folded
+    } else {
+        ignore
+    };
+    walk_with(root, boundary, ignore, budgets, None, true, apfs).map(|observed| observed.walk)
 }
 
 /// The same walk, for a reader that only LOOKS (`ws status`, never a
@@ -224,5 +242,5 @@ pub fn observe_tree<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     options: ObserveOptions<'_>,
 ) -> Result<ObservedWalk, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, Some(options), true)
+    walk_with(root, boundary, ignore, budgets, Some(options), true, None)
 }

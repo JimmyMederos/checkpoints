@@ -91,21 +91,12 @@ pub(crate) fn phase_write_pass(
     let mut mode_unclaimed = Vec::new();
     let mut mode_unenforceable = Vec::new();
 
-    let skipped = |rel: &str| {
-        site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
-            || site
-                .plan
-                .protected_by_boundary
-                .iter()
-                .any(|(p, _)| p == rel)
-    };
-
     let entries = &site.plan.entries;
     let mut cursor = 0;
     while cursor < entries.len() {
         let entry = &entries[cursor];
         let rel = entry.path();
-        if skipped(rel) {
+        if site.plan.skips_write(rel) {
             cursor += 1;
             continue;
         }
@@ -114,14 +105,15 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
-            guard_write(site, rel)?;
-            let replace_guard = replace_guard(site, rel)?;
+            let destination = site.effect_path(rel, true)?;
+            guard_write(site, destination)?;
+            let replace_guard = replace_guard(site, destination)?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
             match site.authority.publish_effect(
                 &&NoBlobsAtThisSite,
                 &MaterializeEffect::PublishLink {
-                    path: rel.to_string(),
+                    path: destination.to_string(),
                     target: target.clone(),
                 },
                 Some(&replace_guard as ExistingGuard<'_>),
@@ -156,7 +148,7 @@ pub(crate) fn phase_write_pass(
                 break;
             }
             cursor += 1;
-            if !skipped(next.path()) {
+            if !site.plan.skips_write(next.path()) {
                 run.push(next);
             }
         }
@@ -166,7 +158,9 @@ pub(crate) fn phase_write_pass(
         // set of names, and the only shared state is directories that
         // `ensure_dir_all` creates race-safely. A hostile manifest that
         // names `a` and `a/b` keeps the strictly sequential semantics.
-        let threads = if run_is_disjoint(&run) {
+        // APFS preflight already checked all writable paths together, with
+        // both APFS keys and the live bindings.
+        let threads = if site.apfs.is_some() || run_is_disjoint(&run) {
             crate::engine::default_write_threads()
         } else {
             1
@@ -359,7 +353,7 @@ fn write_one_file(
     blobs: Option<&BlobReader>,
     entry: &ManifestEntry,
 ) -> Result<FileOutcome, CheckpointError> {
-    let rel = entry.path();
+    let rel = site.effect_path(entry.path(), true)?;
     guard_write(site, rel)?;
     let ManifestEntry::File {
         digest, size, mode, ..

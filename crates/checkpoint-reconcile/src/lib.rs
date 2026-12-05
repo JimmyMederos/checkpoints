@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 
 pub mod announce;
+mod apfs;
 pub mod consequence_json;
 pub mod describe;
 pub mod engine;
@@ -190,6 +191,7 @@ pub struct LiveTreeAuthority {
     rooted: PlatformRootedDir,
     /// The root's name rules, asked once of the held handle (W24).
     names: checkpoint_fs::NameSemantics,
+    apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     /// Directories below the root already asked whether they fold names
     /// (a `chattr +F` directory under a POSIX root; W24).
     dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -244,6 +246,14 @@ impl LiveTreeAuthority {
                 "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
             ));
         }
+        #[cfg(target_os = "macos")]
+        let apfs_names = Some(
+            rooted
+                .apfs_name_policy()
+                .unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let apfs_names = None;
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
@@ -251,6 +261,7 @@ impl LiveTreeAuthority {
             root_real,
             rooted,
             names,
+            apfs_names,
             dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -274,6 +285,12 @@ impl LiveTreeAuthority {
     /// boundary the executor checks start from this answer.
     pub fn name_semantics(&self) -> checkpoint_fs::NameSemantics {
         self.names
+    }
+
+    /// The macOS restore comparison, conservatively folding even when the
+    /// filesystem cannot be identified as APFS.
+    pub fn apfs_names(&self) -> Option<checkpoint_fs::apfs::ApfsNamePolicy> {
+        self.apfs_names
     }
 
     /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
@@ -376,11 +393,12 @@ impl LiveTreeAuthority {
         boundary: &checkpoint_capture::walk::Boundary,
         ignore: &checkpoint_capture::ignore::IgnoreSet,
     ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
-        checkpoint_capture::walk::walk_tree_strict(
+        checkpoint_capture::walk::walk_tree_strict_for(
             self.rooted(),
             boundary,
             ignore,
             checkpoint_capture::walk::WalkBudgets::default(),
+            self.apfs_names(),
         )
         .map_err(|e| {
             checkpoint_format::error::refusal(

@@ -2,6 +2,7 @@
 //! data only. Callers retain the original names for manifests and opens.
 
 use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
+use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
 
 /// APFS name rules witnessed from a directory handle. An inconclusive case
@@ -44,7 +45,13 @@ impl ApfsNameKey {
 }
 
 impl ApfsNamePolicy {
-    pub(crate) fn new(case_sensitive: bool) -> Self {
+    /// Conservative comparison when the destination's case behavior is unknown.
+    pub const CONSERVATIVE: Self = Self {
+        case_sensitive: false,
+    };
+
+    #[cfg(test)]
+    fn new(case_sensitive: bool) -> Self {
         Self { case_sensitive }
     }
 
@@ -58,6 +65,12 @@ impl ApfsNamePolicy {
     /// deliberately conservative even where the native volume accepts
     /// longer multibyte names.
     pub fn component_key(self, name: &str) -> Result<ApfsNameKey, CheckpointError> {
+        self.validate_component(name)?;
+        Ok(self.comparison_key(name))
+    }
+
+    /// Check the original spelling of a destination component.
+    pub fn validate_component(self, name: &str) -> Result<(), CheckpointError> {
         let invalid = if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0'])
         {
             Some("expected a single file name")
@@ -73,7 +86,12 @@ impl ApfsNamePolicy {
                 JsonObject::from([("name", JsonValue::from(name))]),
             ));
         }
+        Ok(())
+    }
 
+    /// Compare existing names and patterns without applying the write bound.
+    /// These keys are never passed back to the filesystem.
+    pub fn comparison_key(self, name: &str) -> ApfsNameKey {
         // Removing an ignorable between two combining marks may change their
         // canonical order, so remove it before doing the final decomposition.
         let decomposed: String = name
@@ -82,15 +100,62 @@ impl ApfsNamePolicy {
             .nfd()
             .collect();
         if self.case_sensitive {
-            return Ok(ApfsNameKey {
+            return ApfsNameKey {
                 primary: decomposed,
                 uppercase: None,
-            });
+            };
         }
         let lower = decomposed.to_lowercase();
-        Ok(ApfsNameKey {
+        ApfsNameKey {
             primary: lower.nfd().collect(),
             uppercase: Some(lower.to_uppercase().nfd().collect()),
+        }
+    }
+
+    pub fn same_component(self, a: &str, b: &str) -> bool {
+        a == b
+            || self
+                .comparison_key(a)
+                .collides_with(&self.comparison_key(b))
+    }
+
+    /// Does the relative prefix name this path or one of its ancestors?
+    pub fn contains(self, prefix: &str, path: &str) -> bool {
+        let mut parts = path.split('/');
+        prefix.is_empty()
+            || prefix
+                .split('/')
+                .all(|a| parts.next().is_some_and(|b| self.same_component(a, b)))
+    }
+
+    /// Strip an absolute boundary prefix component by component. This is a
+    /// conservative protection test, not proof of filesystem containment.
+    pub fn strip_boundary_prefix<'a>(self, prefix: &Path, path: &'a Path) -> Option<&'a Path> {
+        let mut rest = path.components();
+        for component in prefix.components() {
+            let found = rest.next()?;
+            if component == found {
+                continue;
+            }
+            let (Component::Normal(a), Component::Normal(b)) = (component, found) else {
+                return None;
+            };
+            if !self.same_component(a.to_str()?, b.to_str()?) {
+                return None;
+            }
+        }
+        Some(rest.as_path())
+    }
+
+    pub fn protected_metadata_name(self, rel: &str) -> Option<&'static str> {
+        use checkpoint_format::layout::{VCS_METADATA_NAMES, WORKSPACE_MARKER};
+        if self.same_component(rel.split('/').next().unwrap_or(""), WORKSPACE_MARKER) {
+            return Some(WORKSPACE_MARKER);
+        }
+        rel.split('/').find_map(|component| {
+            VCS_METADATA_NAMES
+                .into_iter()
+                .find(|name| self.same_component(component, name))
         })
     }
 }

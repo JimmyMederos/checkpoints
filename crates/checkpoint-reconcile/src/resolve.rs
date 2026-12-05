@@ -55,6 +55,7 @@ pub(crate) fn boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     // Where the destination opens (or may open) one name for another,
@@ -74,6 +75,16 @@ pub(crate) fn boundary_for(
         })
         .collect::<Vec<_>>()
         .join("/");
+    if let Some(apfs) = apfs {
+        let contains = |dir: &Path| apfs.strip_boundary_prefix(dir, resolved).is_some();
+        if store_root_real.is_some_and(contains) {
+            return Some("checkpoint-store".to_string());
+        }
+        if floor_paths.iter().any(|floor| contains(floor)) {
+            return Some("state-lane-floor".to_string());
+        }
+        return apfs.protected_metadata_name(&joined).map(str::to_string);
+    }
     let judge = |fold: bool| -> Option<String> {
         let inside = |dir: &Path| {
             if fold {
@@ -119,6 +130,7 @@ pub(crate) fn write_boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     if let Some(boundary) = boundary_for(
@@ -127,11 +139,12 @@ pub(crate) fn write_boundary_for(
         store_root_real,
         floor_paths,
         names,
+        apfs,
         folds_under,
     ) {
         return Some(boundary);
     }
-    if !names.refuses_aliases() {
+    if apfs.is_some() || !names.refuses_aliases() {
         return None;
     }
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);
@@ -252,6 +265,7 @@ pub fn resolve_for_unlink(
         store_root_real,
         floor_paths,
         authority.name_semantics(),
+        authority.apfs_names(),
         &|rel| authority.folds_under(rel),
     ) {
         return UnlinkResolution::Protected { resolved, boundary };
@@ -320,7 +334,15 @@ mod tests {
         let store = PathBuf::from("/p/.checkpoints");
         let floors = vec![PathBuf::from("/p/node_modules/.state")];
         let ask = |rel: &str, names| {
-            boundary_for(&root.join(rel), root, Some(&store), &floors, names, &never)
+            boundary_for(
+                &root.join(rel),
+                root,
+                Some(&store),
+                &floors,
+                names,
+                None,
+                &never,
+            )
         };
         for (rel, want) in [
             (".GIT/hooks/post-checkout", ".git"),
@@ -348,8 +370,9 @@ mod tests {
     #[test]
     fn a_write_through_an_alias_is_a_boundary_where_the_destination_has_them() {
         let root = Path::new("/p");
-        let write =
-            |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names, &never);
+        let write = |rel: &str, names| {
+            write_boundary_for(&root.join(rel), root, None, &[], names, None, &never)
+        };
         assert_eq!(
             write("GIT~1/hooks/x", NTFS).as_deref(),
             Some("possible-8.3-short-name")
@@ -362,7 +385,7 @@ mod tests {
         assert_eq!(write(".git./hooks/x", POSIX), None);
         // A delete names the long name a listing gave it: never refused here.
         assert_eq!(
-            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS, &never),
+            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS, None, &never),
             None
         );
     }
@@ -373,8 +396,9 @@ mod tests {
     #[test]
     fn uncertain_and_casefold_destinations_are_judged_apart() {
         let root = Path::new("/p");
-        let at =
-            |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names, &never);
+        let at = |rel: &str, names| {
+            write_boundary_for(&root.join(rel), root, None, &[], names, None, &never)
+        };
         assert_eq!(at(".GIT/config", UNKNOWN).as_deref(), Some(".git"));
         assert_eq!(
             at("GIT~1/config", UNKNOWN).as_deref(),
@@ -395,7 +419,8 @@ mod tests {
             asked.borrow_mut().push(rel.to_string());
             rel.starts_with("steam/")
         };
-        let ask = |rel: &str| boundary_for(&root.join(rel), root, None, &[], POSIX, &folds_under);
+        let ask =
+            |rel: &str| boundary_for(&root.join(rel), root, None, &[], POSIX, None, &folds_under);
         assert_eq!(ask("steam/.GIT/hooks/x").as_deref(), Some(".git"));
         assert_eq!(ask("other/.GIT/hooks/x"), None);
         assert_eq!(ask("steam/.git/hooks/x").as_deref(), Some(".git"));

@@ -31,7 +31,10 @@ pub fn derive_emptied_directories(
         let prefix = format!("{dir}/");
         manifest_entries
             .iter()
-            .any(|e| e.path().starts_with(&prefix))
+            .any(|e| match authority.apfs_names() {
+                Some(apfs) => apfs.contains(dir, e.path()),
+                None => e.path().starts_with(&prefix),
+            })
     };
 
     // Every PROPER ancestor of a doomed path, deepest first.
@@ -71,7 +74,12 @@ pub fn derive_emptied_directories(
                 if c.kind == EntryKind::Dir {
                     !emptied.contains(&rel)
                 } else {
-                    !doomed.contains(&rel)
+                    match authority.apfs_names() {
+                        Some(apfs) => !doomed
+                            .iter()
+                            .any(|path| apfs.contains(path, &rel) && apfs.contains(&rel, path)),
+                        None => !doomed.contains(&rel),
+                    }
                 }
             })
             .count();

@@ -30,9 +30,10 @@ pub(crate) fn phase_delete_pass(
     let mut skipped = Vec::new();
     for path in &site.plan.delete_paths {
         use crate::resolve::UnlinkResolution;
+        let destination = site.effect_path(path, false)?;
         match crate::resolve::resolve_for_unlink(
             site.authority,
-            path,
+            destination,
             site.plan.store_root_real.as_deref(),
             &site.plan.floor_paths,
         ) {
@@ -76,14 +77,15 @@ pub(crate) fn phase_delete_pass(
             // this path resolve into somebody else's data.)
             UnlinkResolution::Ok { .. } => {
                 checkpoint_format::seam::pause_point("restore:resolved-before-unlink");
+                let destination = site.effect_path(path, false)?;
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created
                 // after the rescue) is left exactly as it is.
                 // There is no unchecked delete: without the rescue's table
                 // the run stops here (H133).
                 let rescued = site.rescued.ok_or_else(super::write_pass::no_rescue_table)?;
-                let removed = site.rooted.remove_entry_no_xdev_guarded(path, &|existing| {
-                    rescue_check::check(rescued, path, existing, "delete", &site.resolve_with)
+                let removed = site.rooted.remove_entry_no_xdev_guarded(destination, &|existing| {
+                    rescue_check::check(rescued, destination, existing, "delete", &site.resolve_with)
                 });
                 removed.map_err(|e| {
                     if e.code == "restore/changed-after-rescue" {

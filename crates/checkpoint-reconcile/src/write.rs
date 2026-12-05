@@ -58,19 +58,18 @@ pub enum WriteResolution {
 
 fn component_boundary(
     resolved: &Path,
-    root_real: &Path,
+    authority: &crate::LiveTreeAuthority,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
-    names: checkpoint_fs::NameSemantics,
-    folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     write_boundary_for(
         resolved,
-        root_real,
+        authority.root_real(),
         store_root_real,
         floor_paths,
-        names,
-        folds_under,
+        authority.name_semantics(),
+        authority.apfs_names(),
+        &|rel| authority.folds_under(rel),
     )
 }
 
@@ -128,7 +127,6 @@ fn resolve_inner(
 ) -> std::io::Result<WriteResolution> {
     let root_real = authority.root_real();
     let rooted = authority.rooted();
-    let names = authority.name_semantics();
     let norm = rel_path.replace('\\', "/");
     let full_rel = norm.trim_matches('/');
     let parent_rel = match full_rel.rfind('/') {
@@ -192,14 +190,9 @@ fn resolve_inner(
                 at: "ancestor",
             });
         }
-        if let Some(boundary) = component_boundary(
-            &ancestor_abs,
-            root_real,
-            store_root_real,
-            floor_paths,
-            names,
-            &|rel| authority.folds_under(rel),
-        ) {
+        if let Some(boundary) =
+            component_boundary(&ancestor_abs, authority, store_root_real, floor_paths)
+        {
             return Ok(WriteResolution::Protected {
                 resolved: ancestor_abs,
                 boundary,
@@ -230,14 +223,7 @@ fn resolve_inner(
             at: "parent",
         });
     }
-    if let Some(boundary) = component_boundary(
-        &resolved,
-        root_real,
-        store_root_real,
-        floor_paths,
-        names,
-        &|rel| authority.folds_under(rel),
-    ) {
+    if let Some(boundary) = component_boundary(&resolved, authority, store_root_real, floor_paths) {
         return Ok(WriteResolution::Protected {
             resolved,
             boundary,
