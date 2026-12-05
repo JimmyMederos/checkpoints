@@ -28,7 +28,7 @@ checkpoint-fs ancestry 5
 # Native exFAT checks in the name suites plan or preview only.
 checkpoint-reconcile macos_restore_names 9
 checkpoint-verbs macos_take_names 3
-checkpoint-verbs macos_restore_floors 6
+checkpoint-verbs restore_floors 7
 checkpoint-capture lib 31
 checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10

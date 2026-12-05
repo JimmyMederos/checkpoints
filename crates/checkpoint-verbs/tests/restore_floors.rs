@@ -1,7 +1,28 @@
-//! Library restore boundaries on both staged APFS volume types.
-#![cfg(target_os = "macos")]
+//! Library restore boundaries on Linux and both staged APFS volume types.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
+
+#[cfg(target_os = "macos")]
+use checkpoint_cas::BlobReader;
+#[cfg(target_os = "macos")]
+use checkpoint_format::RecordId;
+#[cfg(target_os = "macos")]
+use checkpoint_fs::PlatformRootedDir;
+#[cfg(target_os = "macos")]
+use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
+#[cfg(target_os = "macos")]
+use checkpoint_history::records::RecordStoreReader;
+#[cfg(target_os = "macos")]
+use checkpoint_reconcile::announce::Announcement;
+#[cfg(target_os = "macos")]
+use checkpoint_reconcile::LiveTreeAuthority;
+#[cfg(target_os = "macos")]
+use checkpoint_verbs::load::load_save_file;
+#[cfg(target_os = "macos")]
+use checkpoint_verbs::plan::build_restore_plan;
+#[cfg(target_os = "macos")]
+use common::{capture_files, epoch_ms};
 
 use std::{
     fs,
@@ -9,21 +30,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use checkpoint_cas::BlobReader;
-use checkpoint_format::{CheckpointError, RecordId};
-use checkpoint_fs::PlatformRootedDir;
-use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
-use checkpoint_history::records::RecordStoreReader;
-use checkpoint_reconcile::announce::{Announcement, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_reconcile::LiveTreeAuthority;
+use checkpoint_format::CheckpointError;
+use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_verbs::interrupted::RestoreRun;
-use checkpoint_verbs::load::load_save_file;
-use checkpoint_verbs::plan::build_restore_plan;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
 
 use common::{
-    capture_files, capture_files_and_state, epoch_ms, name_head, open_store, set_current,
-    write_file, StoreFixture, TempDir,
+    capture_files_and_state, name_head, open_store, set_current, write_file, StoreFixture, TempDir,
 };
 
 struct Fixture {
@@ -34,10 +47,6 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(tag: &str) -> Self {
-        Self::with_floor(tag, |base, _| base.join("Project/state"))
-    }
-
     fn with_floor(tag: &str, declare: impl FnOnce(&Path, &Path) -> PathBuf) -> Self {
         let base = TempDir::new(tag);
         let store = open_store(&base.0);
@@ -65,17 +74,6 @@ impl Fixture {
     }
 }
 
-fn assert_restored_with_floor(root: &Path, announcement: &Announcement, written: &[String]) {
-    assert!(announcement
-        .inert_by_boundary
-        .iter()
-        .any(|(path, reason)| { path == "state/floor" && reason == "state-lane-floor" }));
-    assert_eq!(written, ["ordinary"]);
-    assert_eq!(fs::read(root.join("ordinary")).unwrap(), b"saved ordinary");
-    assert_eq!(fs::read(root.join("state/floor")).unwrap(), b"live floor");
-    assert_eq!(fs::read(root.join("state/stray")).unwrap(), b"floor stray");
-}
-
 fn restore(
     store: &StoreFixture,
     root: &Path,
@@ -97,8 +95,51 @@ fn restore(
 }
 
 #[test]
+fn a_declared_floor_symlink_survives_restore_when_absent_from_the_checkpoint() {
+    let fixture = Fixture::with_floor("restore-floor-link", |_, root| {
+        let link = root.join("floor");
+        symlink("./state", &link).unwrap();
+        link
+    });
+    let outcome = fixture.restore().unwrap();
+    assert!(!outcome
+        .announcement
+        .delete_paths()
+        .contains(&"floor".into()));
+    let target = fs::read_link(fixture.root.join("floor")).unwrap();
+    assert_eq!(target.as_os_str().as_encoded_bytes(), b"./state");
+    assert_eq!(
+        fs::read(fixture.root.join("ordinary")).unwrap(),
+        b"saved ordinary"
+    );
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        fs::read(fixture.root.join("state/floor")).unwrap(),
+        b"live floor"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn alternate_root_floor(tag: &str) -> Fixture {
+    Fixture::with_floor(tag, |base, _| base.join("Project/state"))
+}
+
+#[cfg(target_os = "macos")]
+fn assert_restored_with_floor(root: &Path, announcement: &Announcement, written: &[String]) {
+    assert!(announcement
+        .inert_by_boundary
+        .iter()
+        .any(|(path, reason)| { path == "state/floor" && reason == "state-lane-floor" }));
+    assert_eq!(written, ["ordinary"]);
+    assert_eq!(fs::read(root.join("ordinary")).unwrap(), b"saved ordinary");
+    assert_eq!(fs::read(root.join("state/floor")).unwrap(), b"live floor");
+    assert_eq!(fs::read(root.join("state/stray")).unwrap(), b"floor stray");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn library_load_keeps_a_floor_under_an_alternate_root_spelling() {
-    let fixture = Fixture::new("mac-load-floor");
+    let fixture = alternate_root_floor("mac-load-floor");
     let outcome = load_save_file(
         &fixture.store.publisher,
         epoch_ms,
@@ -119,9 +160,10 @@ fn library_load_keeps_a_floor_under_an_alternate_root_spelling() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn library_restore_files_keeps_a_floor_under_an_alternate_root_spelling() {
-    let fixture = Fixture::new("mac-restore-files-floor");
+    let fixture = alternate_root_floor("mac-restore-files-floor");
     let outcome = fixture.restore().unwrap();
     assert_restored_with_floor(
         &fixture.root,
@@ -130,6 +172,7 @@ fn library_restore_files_keeps_a_floor_under_an_alternate_root_spelling() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn library_restore_files_protects_the_real_floor_behind_a_root_spelled_symlink() {
     let fixture = Fixture::with_floor("mac-restore-symlink-floor", |base, root| {
@@ -154,22 +197,36 @@ fn library_restore_files_protects_the_real_floor_behind_a_root_spelled_symlink()
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn an_unresolvable_floor_refuses_before_ordinary_writes() {
+fn an_unresolvable_floor_refuses_before_rescue() {
     let fixture = Fixture::with_floor("mac-restore-dangling-floor", |base, root| {
         let link = base.join("state-link");
         symlink(root.join("uncreated"), &link).unwrap();
         link.join("floor")
     });
+    let paths = fixture.store.publisher.paths();
+    let heads = snapshot_files(&paths.heads_dir);
+    let records = snapshot_files(&paths.records_dir);
+    let current = fs::read(&paths.current_file).unwrap();
+    let target = snapshot_files(&fixture.root);
     let error = match fixture.restore() {
         Ok(_) => panic!("restore discarded a floor behind a dangling link"),
         Err(error) => error,
     };
     assert_eq!(error.code, "verbs/floor-unproven");
     assert_eq!(
-        fs::read(fixture.root.join("ordinary")).unwrap(),
-        b"live ordinary"
+        snapshot_files(&paths.heads_dir),
+        heads,
+        "published a rescue head"
     );
+    assert_eq!(
+        snapshot_files(&paths.records_dir),
+        records,
+        "published a rescue record"
+    );
+    assert_eq!(fs::read(&paths.current_file).unwrap(), current);
+    assert_eq!(snapshot_files(&fixture.root), target);
     assert!(!fixture
         .store
         .store_root
@@ -177,6 +234,23 @@ fn an_unresolvable_floor_refuses_before_ordinary_writes() {
         .exists());
 }
 
+#[cfg(target_os = "macos")]
+fn snapshot_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            files.extend(snapshot_files(&path));
+        } else {
+            files.push((path.clone(), fs::read(path).unwrap()));
+        }
+    }
+    files.sort_unstable();
+    files
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn unrelated_floors_do_not_reach_the_per_target_executor_checks() {
     const FILES: usize = 200;
@@ -226,6 +300,7 @@ fn unrelated_floors_do_not_reach_the_per_target_executor_checks() {
     assert_eq!(planned.plan.floor_paths, [absent_floor]);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn ignored_subtree_keeps_files_with_unicode_line_separators() {
     let base = TempDir::new("mac-restore-ignore-separators");
