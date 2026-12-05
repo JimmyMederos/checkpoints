@@ -238,12 +238,37 @@ fn one_image_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Right after a detach the disk-image helper can still be busy, and the next
+/// `create` or `attach` fails with "Resource busy". That is retried a few
+/// times; any other failure is not.
 fn hdiutil(args: &[&str]) {
-    let status = Command::new("hdiutil")
-        .args(args)
-        .status()
-        .expect("spawn hdiutil");
-    assert!(status.success(), "hdiutil {args:?}: {status}");
+    let mut attempt = 1;
+    loop {
+        let output = Command::new("hdiutil")
+            .args(args)
+            .output()
+            .expect("spawn hdiutil");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        print!("{stdout}");
+        eprint!("{stderr}");
+        if output.status.success() {
+            return;
+        }
+        let busy = stderr.contains("Resource busy");
+        assert!(
+            busy && attempt < 5,
+            "hdiutil {args:?}: {} (attempt {attempt})",
+            output.status
+        );
+        if args.first() == Some(&"create") {
+            if let Some(image) = args.last() {
+                let _ = std::fs::remove_file(format!("{image}.sparseimage"));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2 * attempt));
+        attempt += 1;
+    }
 }
 
 /// Detaches the image when the test ends, however it ends.
