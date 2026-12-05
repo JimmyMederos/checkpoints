@@ -630,18 +630,31 @@ pub(crate) fn record_completed_intent(
         control.publish_synced_file_at_root(RESTORE_INTENT_FILE, text)
     })?;
     if let Err(error) = control.sync_held_directory() {
-        let flag = if aborting { "--abort" } else { "--continue" };
+        let resolution = if aborting {
+            Resolution::Abort
+        } else {
+            Resolution::Continue
+        };
+        let mut detail = JsonObject::from([("cause", JsonValue::from(error.code))]);
+        let recovery = match &intent.lineage {
+            Some(lineage)
+                if [VERB_LOAD, VERB_TAKE, VERB_RESTORE_FILES]
+                    .contains(&lineage.target.verb.as_str()) =>
+            {
+                let command = resolution.confirmed_command(&lineage.target.verb);
+                detail.set("recover_flag", JsonValue::from(resolution.flag()));
+                detail.set("recover", JsonValue::from(command.as_str()));
+                format!("run `{command}` to finish it")
+            }
+            _ => "see the interrupted-restore advice for manual recovery".to_string(),
+        };
         record_late_warning(LateWarning::Typed(checkpoint_format::error::refusal(
             "restore/intent-not-durable",
             format!(
                 "the restore is durable, but its completion record may not survive a crash \
-                 ({error}). If a crash brings back an interrupted restore, run the same command \
-                 with {flag} to finish it"
+                 ({error}). If a crash brings back an interrupted restore, {recovery}"
             ),
-            JsonObject::from([
-                ("cause", JsonValue::from(error.code)),
-                ("recover_flag", JsonValue::from(flag)),
-            ]),
+            detail,
         )));
     }
     Ok(())
@@ -900,4 +913,5 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 mod advice;
 pub use advice::{
     interrupted_restore_advice, release_record_by_hand, unreadable_intent_advice, BlockedAdvice,
+    Resolution,
 };

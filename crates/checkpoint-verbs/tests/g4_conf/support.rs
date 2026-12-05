@@ -2,8 +2,8 @@ use std::path::Path;
 
 use checkpoint_format::{JsonValue, RecordId};
 
+pub(super) use super::common::FixtureControl;
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_reconcile::execute::ExecuteArgs;
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_reconcile::{RescueRef, RescueSink};
 
@@ -33,14 +33,6 @@ impl RescueSink for FakeRescue {
             id: None,
             digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
-    }
-}
-
-pub(super) fn args(control: &Path) -> ExecuteArgs<'static> {
-    ExecuteArgs {
-        control_dir: control.to_path_buf(),
-        control: None,
-        dry_run: false,
     }
 }
 

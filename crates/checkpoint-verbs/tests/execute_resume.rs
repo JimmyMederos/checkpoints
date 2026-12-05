@@ -1,5 +1,6 @@
 //! End-to-end destructive restore proofs, separated by safety responsibility.
 
+mod common;
 #[path = "execute_resume/consent_matrix.rs"]
 mod consent_matrix;
 #[path = "execute_resume/execution.rs"]

@@ -6,7 +6,7 @@ use super::common::{
     capture_files, epoch_ms, head_checkpoint_id, name_head, open_store, read_head, rescue_heads,
     set_current, write_file, TempDir,
 };
-use super::support::{args, authority, files_payload, sha, FakeRescue, THRESHOLDS};
+use super::support::{authority, files_payload, sha, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // THE RESCUE RULE (restore torture law 1).
@@ -32,7 +32,7 @@ fn rescue_rule_no_sink_no_deletion() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         None,
         None, // NO rescue sink — the only door refuses
         None,
@@ -98,7 +98,7 @@ fn rescue_rule_real_bytes_captured_and_independently_recoverable() {
     let outcome = execute_restore::<checkpoint_verbs::StoreRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&rescue),
         Some(&blobs),

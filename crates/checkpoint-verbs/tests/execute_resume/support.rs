@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub(super) use crate::common::FixtureControl;
 use checkpoint_format::CheckpointError;
 use checkpoint_reconcile::announce::CapturedPaths;
 use checkpoint_reconcile::execute::{execute_restore, ExecuteArgs, RestorePlan};
@@ -51,14 +52,6 @@ impl RescueSink for FakeRescue {
             id: None,
             digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
-    }
-}
-
-pub(super) fn args(control: &Path) -> ExecuteArgs<'static> {
-    ExecuteArgs {
-        control_dir: control.to_path_buf(),
-        control: None,
-        dry_run: false,
     }
 }
 

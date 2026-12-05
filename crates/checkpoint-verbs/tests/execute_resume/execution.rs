@@ -8,7 +8,7 @@ use checkpoint_format::CheckpointError;
 use checkpoint_reconcile::execute::{execute_restore, RestorePlan};
 use checkpoint_verbs::{RescueRef, RescueSink};
 
-use super::support::{args, authority, run, sha, FakeRescue, TempRoot};
+use super::support::{authority, run, sha, FakeRescue, FixtureControl, TempRoot};
 
 #[test]
 fn happy_path_deletes_writes_husks_and_completes() {
@@ -49,7 +49,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
     let outcome = run(
         &t,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         &FakeRescue {
             panic_if_called: false,
         },
@@ -125,7 +125,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     let _unused = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         None, // confirmation itself refused; nothing reaches execution
         Some(&FakeRescue {
             panic_if_called: true,
@@ -143,7 +143,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     let outcome = run(
         &t,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         &FakeRescue {
             panic_if_called: false,
         },
@@ -214,7 +214,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
     let err = run(
         &t,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         &FakeRescue {
             panic_if_called: true,
         },
@@ -256,7 +256,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
     let outcome = checkpoint_reconcile::execute::execute_restore_with(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&sink),
         None,
@@ -441,7 +441,7 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
     let err = run(
         &t,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         &FakeRescue {
             panic_if_called: true,
         },
@@ -457,8 +457,8 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
     assert!(t.0.join("f.txt").exists(), "the refusal touched nothing");
     assert_eq!(std::fs::read(&record).unwrap(), b"{\"phase\":");
 
-    let mut dry = args(&control);
-    dry.dry_run = true;
+    let access = FixtureControl::new(&control);
+    let dry = access.args(true);
     let auth = authority(&t.0);
     let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
@@ -540,7 +540,7 @@ fn run_with<S: RescueSink>(
     execute_restore::<S>(
         &auth,
         plan,
-        &args(control),
+        &FixtureControl::new(control).args(false),
         Some(&token),
         Some(sink),
         None,

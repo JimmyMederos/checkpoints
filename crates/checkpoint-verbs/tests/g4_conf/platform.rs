@@ -8,7 +8,7 @@ use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 use super::common::TempDir;
 #[cfg(unix)]
 use super::support::put_blob;
-use super::support::{args, authority, FakeRescue, THRESHOLDS};
+use super::support::{authority, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // PLATFORM LANES (Linux-runnable now; guarded #[cfg(unix)] where the
@@ -51,7 +51,7 @@ fn hardlink_restore_replaces_only_the_named_link() {
     let outcome = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         Some(&blobs),
@@ -110,7 +110,7 @@ fn locked_file_restore_succeeds_over_an_open_write_handle() {
     let outcome = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         Some(&blobs),
@@ -191,7 +191,7 @@ fn unreadable_path_delete_refuses_and_preserves() {
     let result = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -243,7 +243,7 @@ fn protected_boundary_delete_refuses_inside_root() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,

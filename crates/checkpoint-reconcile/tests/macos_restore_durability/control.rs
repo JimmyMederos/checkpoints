@@ -119,6 +119,18 @@ fn check_control_path_syncs(retry: bool) {
 
 #[test]
 fn failed_complete_sync_returns_success_with_one_typed_warning() {
+    for (verb, recovery) in [
+        (
+            checkpoint_reconcile::VERB_TAKE,
+            "ckpt take --continue --yes",
+        ),
+        (VERB_RESTORE_FILES, "ckpt restore-files --continue --yes"),
+    ] {
+        check_complete_sync_warning(verb, recovery);
+    }
+}
+
+fn check_complete_sync_warning(verb: &str, recovery: &str) {
     use checkpoint_format::late_warnings::{take_late_warnings, LateWarning};
 
     let restore = Restore::new();
@@ -154,7 +166,18 @@ fn failed_complete_sync_returns_success_with_one_typed_warning() {
     );
 
     assert!(take_late_warnings().is_empty());
-    let outcome = restore.run(&wanted, None).unwrap();
+    let mut restore_target = target("main".into());
+    restore_target.verb = verb.to_string();
+    if verb == checkpoint_reconcile::VERB_TAKE {
+        restore_target.scope = Some(vec!["file".into()]);
+    }
+    let context = RestoreContext {
+        target: Some(restore_target),
+        supersede: None,
+    };
+    let outcome = restore
+        .run_as(&wanted, &context, &ScanRescue, false)
+        .unwrap();
     assert_eq!(outcome.written, ["file"]);
     restore.assert_complete();
     assert_eq!(fs::read(restore.tree.join("file")).unwrap(), BYTES);
@@ -165,5 +188,11 @@ fn failed_complete_sync_returns_success_with_one_typed_warning() {
     assert_eq!(warning.code, "restore/intent-not-durable");
     assert_eq!(warning.detail.get("cause"), Some(&JsonValue::from("EIO")));
     assert!(warning.message.contains("may not survive a crash"));
-    assert!(warning.message.contains("--continue"));
+    assert_eq!(
+        warning.detail.get("recover"),
+        Some(&JsonValue::from(recovery))
+    );
+    assert!(warning
+        .message
+        .contains(&format!("run `{recovery}` to finish it")));
 }

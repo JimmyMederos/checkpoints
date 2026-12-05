@@ -30,6 +30,7 @@ checkpoint-reconcile macos_restore_names 9
 checkpoint-reconcile macos_restore_durability 14
 checkpoint-verbs macos_take_names 5
 checkpoint-verbs restore_floors 14
+checkpoint-verbs shared_core_proof 4
 checkpoint-capture lib 31
 checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10

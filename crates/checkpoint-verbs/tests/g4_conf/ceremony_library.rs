@@ -2,7 +2,7 @@ use checkpoint_reconcile::announce::CapturedPaths;
 use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::TempDir;
-use super::support::{args, authority, FakeRescue, THRESHOLDS};
+use super::support::{authority, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // THE RESTORE CEREMONY — consent-bound plans:
@@ -36,7 +36,7 @@ fn ceremony_library_rungs_and_missing_cli() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         None,
         Some(&FakeRescue),
         None,
@@ -69,7 +69,7 @@ fn ceremony_library_rungs_and_missing_cli() {
     let err = execute_restore::<FakeRescue>(
         &auth2,
         &plan2,
-        &args(&control2),
+        &FixtureControl::new(&control2).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,

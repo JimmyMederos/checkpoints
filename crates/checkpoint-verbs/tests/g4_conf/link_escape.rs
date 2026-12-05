@@ -3,7 +3,7 @@ use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{write_file, TempDir};
-use super::support::{args, authority, FakeRescue, THRESHOLDS};
+use super::support::{authority, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // LINK ESCAPE — restore torture law 3 (TOCTOU). Two sides.
@@ -50,7 +50,7 @@ fn link_escape_refuses_at_effect_time() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -120,7 +120,7 @@ fn link_escape_delete_side_refuses_at_effect_time() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -188,7 +188,7 @@ fn doomed_link_unlinked_as_link_target_survives() {
     let outcome = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -240,7 +240,7 @@ fn containment_battery_dotdot_absent_prefix() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -275,7 +275,7 @@ fn containment_battery_dotdot_absent_prefix() {
     let outcome_b = execute_restore::<FakeRescue>(
         &auth_b,
         &plan_b,
-        &args(&control_b),
+        &FixtureControl::new(&control_b).args(false),
         Some(&token_b),
         Some(&FakeRescue),
         None,
@@ -308,7 +308,7 @@ fn containment_battery_dotdot_absent_prefix() {
     let outcome_c = execute_restore::<FakeRescue>(
         &auth_c,
         &plan_c,
-        &args(&control_c),
+        &FixtureControl::new(&control_c).args(false),
         Some(&token_c),
         Some(&FakeRescue),
         None,

@@ -12,11 +12,12 @@ use checkpoint_reconcile::describe::{
     RestoreTarget,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
+    confirm_plan, execute_restore_with, RestoreContext, RestorePlan,
 };
 use checkpoint_reconcile::{RescueRef, RescueSink};
 
 use super::support::{authority, TempRoot};
+use crate::common::FixtureControl;
 
 struct Sink;
 impl RescueSink for Sink {
@@ -92,11 +93,7 @@ fn exec(
     execute_restore_with::<Sink>(
         &auth,
         &plan,
-        &ExecuteArgs {
-            control_dir: control.to_path_buf(),
-            control: None,
-            dry_run,
-        },
+        &FixtureControl::new(control).args(dry_run),
         consent.then_some(&token),
         Some(&Sink),
         None,

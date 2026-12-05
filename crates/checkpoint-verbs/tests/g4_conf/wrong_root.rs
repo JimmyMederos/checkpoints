@@ -3,7 +3,7 @@ use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{capture_files, open_store, seed_tree, FileRow, TempDir};
-use super::support::{args, authority, files_payload, sha, FakeRescue, THRESHOLDS};
+use super::support::{authority, files_payload, sha, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // WRONG ROOT — restore torture law 2. THREE planner rungs through the REAL
@@ -184,7 +184,7 @@ fn wrong_root_refuses_and_override_announces() {
     let outcome = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,

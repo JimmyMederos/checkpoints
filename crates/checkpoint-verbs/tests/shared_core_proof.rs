@@ -18,6 +18,8 @@
 //! static mutex — a slow sibling can never advance the counter inside a
 //! sibling's read window and turn the negative control into a flake.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -32,7 +34,7 @@ use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::store::StoreReader;
 use checkpoint_reconcile::announce::{CapturedPaths, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::engine::engine_effect_applications;
-use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_reconcile::RescueSink;
 #[cfg(unix)]
@@ -46,16 +48,23 @@ use checkpoint_reconcile::{scratch_materialize_parallel, MaterializeOptions};
 use checkpoint_store::init_store_legacy_loose;
 use checkpoint_store::publish::Publisher;
 use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use common::FixtureControl;
 
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
 
 fn unique_temp(tag: &str) -> PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "ckpt-shared-core-{tag}-{}-{}",
+        "ckpt-shared-core-{tag}-{}-{}-{}",
         std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&path);
@@ -105,6 +114,16 @@ struct Fixture {
     reader: StoreReader,
     /// The files-lane payload of the saved record.
     payload: JsonValue,
+}
+
+impl Fixture {
+    fn control(&self, name: &str) -> FixtureControl {
+        #[cfg(target_os = "macos")]
+        let path = self._store.0.join(name);
+        #[cfg(not(target_os = "macos"))]
+        let path = unique_temp(name);
+        FixtureControl::new(path)
+    }
 }
 
 fn fixture() -> Fixture {
@@ -227,15 +246,10 @@ fn live_leg(fx: &Fixture, into: &Path) {
         true,
     )
     .unwrap();
-    let control = unique_temp("control");
     let outcome = execute_restore(
         &authority,
         &plan,
-        &ExecuteArgs {
-            control_dir: control,
-            control: None,
-            dry_run: false,
-        },
+        &fx.control("control").args(false),
         Some(&token),
         Some(&NamedRescue),
         Some(&fx.reader.blobs),
@@ -381,11 +395,7 @@ fn prove_and_live_restore_enter_the_same_effect_engine() {
     execute_restore(
         &authority,
         &plan,
-        &ExecuteArgs {
-            control_dir: unique_temp("dry-control"),
-            control: None,
-            dry_run: true,
-        },
+        &fx.control("dry-control").args(true),
         None,
         Option::<&NamedRescue>::None,
         None,
@@ -596,11 +606,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
     let err = execute_restore(
         &live_authority,
         &live_plan,
-        &ExecuteArgs {
-            control_dir: unique_temp("corrupt-control"),
-            control: None,
-            dry_run: false,
-        },
+        &fx.control("corrupt-control").args(false),
         Some(&token),
         Some(&NamedRescue),
         Some(&fx.reader.blobs),

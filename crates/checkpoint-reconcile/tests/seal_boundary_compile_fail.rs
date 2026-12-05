@@ -289,14 +289,12 @@ fn only_live_door_requires_typed_evidence(
     }
     type Sink = Witness;
     // A receipt-less fresh run MUST refuse before any rescue/effect:
+    let control_dir = empty_control();
+    let control = checkpoint_fs::PlatformRootedDir::open(&control_dir).unwrap();
     let err = execute_restore::<Sink>(
         authority,
         plan,
-        &ExecuteArgs {
-            control_dir: empty_control(),
-            control: None,
-            dry_run: false,
-        },
+        &ExecuteArgs::held(control_dir, &control),
         None,
         Some(&Witness),
         None,

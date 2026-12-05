@@ -445,16 +445,17 @@ fn an_unsynced_abort_completion_points_back_to_the_original_tree() {
         panic!("expected one typed warning, got {warnings:?}");
     };
     assert_eq!(warning.code, "restore/intent-not-durable");
-    assert!(warning.message.contains("--abort"));
+    assert!(warning
+        .message
+        .contains("run `ckpt take --abort --yes` to finish it"));
     assert!(!warning.message.contains("--continue"));
     let recovery = match warning
         .detail
-        .get("recover_flag")
+        .get("recover")
         .and_then(|value| value.as_str())
     {
-        Some("--abort") => Resolution::Abort,
-        Some("--continue") => Resolution::Continue,
-        flag => panic!("unknown recovery flag {flag:?}"),
+        Some("ckpt take --abort --yes") => Resolution::Abort,
+        command => panic!("unexpected recovery command {command:?}"),
     };
     let abort_writing = writing.lock().unwrap().take().unwrap();
     assert!(

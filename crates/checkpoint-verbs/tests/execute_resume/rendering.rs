@@ -5,9 +5,9 @@ use checkpoint_reconcile::announce::Announcement;
 use checkpoint_reconcile::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
-use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
-use super::support::{args, authority, FakeRescue, TempRoot};
+use super::support::{authority, FakeRescue, FixtureControl, TempRoot};
 
 #[test]
 fn root_override_renders_in_dry_run_and_real_run_lines() {
@@ -36,11 +36,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
     let dry = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &ExecuteArgs {
-            control_dir: control.clone(),
-            control: None,
-            dry_run: true,
-        },
+        &FixtureControl::new(&control).args(true),
         None,
         Some(&FakeRescue {
             panic_if_called: true,
@@ -71,7 +67,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
     let outcome = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: false,
@@ -575,11 +571,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
     let outcome = execute_restore(
         &authority,
         &plan,
-        &ExecuteArgs {
-            control_dir: control.clone(),
-            control: None,
-            dry_run: false,
-        },
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&RescueProbe {
             head: Some("pre-load-0801".to_string()),

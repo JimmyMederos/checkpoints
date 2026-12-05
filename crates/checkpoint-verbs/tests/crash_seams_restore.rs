@@ -26,10 +26,13 @@ use checkpoint_reconcile::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::describe::{inspect_intent, RestoreInspection};
 use checkpoint_reconcile::describe::{RestoreTarget, VERB_RESTORE_FILES};
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
+    confirm_plan, execute_restore_with, RestoreContext, RestorePlan,
 };
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_verbs::{RescueRef, RescueSink};
+
+mod common;
+use common::FixtureControl;
 
 const RESCUE_REF: &str = "restore-rescue@deadbeef";
 /// The rescue the RECOVERY run takes of the tree as it found it.
@@ -660,14 +663,6 @@ type CrashCase = (&'static str, fn() -> Result<(), String>);
 
 // ---- crash-child entry points ----------------------------------------------
 
-fn build_args(control: &Path) -> ExecuteArgs<'static> {
-    ExecuteArgs {
-        control_dir: control.to_path_buf(),
-        control: None,
-        dry_run: false,
-    }
-}
-
 fn run_executor(root: &Path, control: &Path, kind: PlanKind, recover: bool) {
     run_executor_as(root, control, kind, recover, false)
 }
@@ -709,7 +704,8 @@ fn run_executor_as(
             supersede: None,
         }
     };
-    let args = build_args(control);
+    let access = FixtureControl::new(control);
+    let args = access.args(false);
     let sink = FakeRescue {
         ref_: if recover {
             RECOVERY_RESCUE_REF
