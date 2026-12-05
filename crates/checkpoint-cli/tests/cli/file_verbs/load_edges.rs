@@ -114,7 +114,7 @@ fn recover(out: &super::support::Outcome) -> String {
 }
 
 #[cfg(unix)]
-fn run_printed_preview(cwd: &std::path::Path, command: &str) -> String {
+fn run_printed_command(cwd: &std::path::Path, command: &str) -> String {
     let command = command.replacen(
         "ckpt",
         &checkpoint_format::shell_quote(super::support::BIN),
@@ -138,7 +138,7 @@ fn run_printed_preview(cwd: &std::path::Path, command: &str) -> String {
 fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
     let temp = TempDir::new("restore-confirmation-root");
     initialize(&temp.0);
-    let root = "./Work Disk/project";
+    let root = "./Work Disk/project=work";
     std::fs::create_dir_all(temp.0.join(root)).unwrap();
     std::fs::write(temp.0.join(root).join("one.txt"), b"working bytes").unwrap();
     let before = tree_bytes(&temp.0);
@@ -173,7 +173,7 @@ fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
             format!("ckpt {verb} main --root='{root}' --accept-different-root --dry-run")
         );
         #[cfg(unix)]
-        run_printed_preview(&temp.0, command);
+        run_printed_command(&temp.0, command);
         assert_eq!(tree_bytes(&temp.0), before);
     }
 }
@@ -182,12 +182,12 @@ fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
 fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
     let temp = TempDir::new("restore-explicit-store");
     initialize(&temp.0);
-    let second = temp.0.join("other store");
+    let second = temp.0.join("store=other project");
     initialize(&second);
     std::fs::write(second.join("work/selected.txt"), b"only in the second main").unwrap();
     let saved = run(&second, &["save", "--files", "--root=./work"]);
     assert_eq!(saved.code, 0, "{}", saved.stderr);
-    std::fs::create_dir(temp.0.join("--dest")).unwrap();
+    std::fs::create_dir(temp.0.join("--dest=work")).unwrap();
     let before = tree_bytes(&temp.0);
     for verb in ["load", "restore-files"] {
         let hint = recover(&run(
@@ -195,16 +195,17 @@ fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
             &[
                 verb,
                 "main",
-                "--store=./other store/.checkpoints",
-                "--root=--dest",
+                "--store",
+                "./store=other project/.checkpoints",
+                "--root=--dest=work",
                 "--accept-different-root",
                 "--json",
             ],
         ));
         let command = hint.split('`').nth(1).unwrap();
-        assert_eq!(command, format!("ckpt {verb} main --store='./other store/.checkpoints' --root='--dest' --accept-different-root --dry-run"));
+        assert_eq!(command, format!("ckpt {verb} main --store='./store=other project/.checkpoints' --root='--dest=work' --accept-different-root --dry-run"));
         #[cfg(unix)]
-        assert!(run_printed_preview(&temp.0, &format!("{command} --json")).contains("selected.txt"));
+        assert!(run_printed_command(&temp.0, &format!("{command} --json")).contains("selected.txt"));
         assert_eq!(tree_bytes(&temp.0), before);
     }
 }
@@ -212,46 +213,77 @@ fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
 #[test]
 fn recovery_hints_keep_the_explicit_store_for_both_actions() {
     for verb in ["load", "restore-files"] {
-        let temp = TempDir::new(&format!("explicit-store-{verb}-recovery"));
-        initialize(&temp.0);
-        let second = temp.0.join("other store");
-        initialize(&second);
-        std::fs::write(second.join("work/one.txt"), b"working bytes").unwrap();
-        let store = "--store=./other store/.checkpoints";
-        let crashed = super::support::run_crash(
-            &temp.0,
-            "restore:mid-write",
-            &[
-                verb,
-                "main",
-                store,
-                "--root=./other store/work",
-                "--yes",
-                "--confirm-unusual",
-            ],
-        );
-        assert!(
-            crashed.stdout.contains("CRASH-POINT restore:mid-write"),
-            "{}{}",
-            crashed.stdout,
-            crashed.stderr
-        );
-        let blocked = recover(&run(
-            &temp.0,
-            &[
-                verb,
-                "main",
-                store,
-                "--root=./other store/work",
-                "--dry-run",
-                "--json",
-            ],
-        ));
         for flag in ["--continue", "--abort"] {
-            let command = format!("ckpt {verb} {flag} --store='./other store/.checkpoints'");
-            assert!(blocked.contains(&format!("`{command} --yes`")), "{blocked}");
-            let hint = recover(&run(&temp.0, &[verb, flag, store, "--json"]));
-            assert!(hint.contains(&format!("`{command} --dry-run`")), "{hint}");
+            let temp = TempDir::new(&format!("explicit-store-{verb}-recovery"));
+            initialize(&temp.0);
+            let second = temp.0.join("store=other project");
+            initialize(&second);
+            std::fs::write(second.join("work/one.txt"), b"working bytes").unwrap();
+            let store = "./store=other project/.checkpoints";
+            let root = "./store=other project/work";
+            let default_before = tree_bytes(&temp.0.join(".checkpoints"));
+            let crashed = super::support::run_crash(
+                &temp.0,
+                "restore:mid-write",
+                &[
+                    verb,
+                    "main",
+                    "--store",
+                    store,
+                    "--root",
+                    root,
+                    "--yes",
+                    "--confirm-unusual",
+                ],
+            );
+            assert!(
+                crashed.stdout.contains("CRASH-POINT restore:mid-write"),
+                "{}{}",
+                crashed.stdout,
+                crashed.stderr
+            );
+            let blocked = recover(&run(
+                &temp.0,
+                &[
+                    verb,
+                    "main",
+                    "--store",
+                    store,
+                    "--root",
+                    root,
+                    "--dry-run",
+                    "--json",
+                ],
+            ));
+            let command = format!("ckpt {verb} {flag} --store='{store}'");
+            let confirm = format!("{command} --yes");
+            assert!(blocked.split('`').any(|part| part == confirm), "{blocked}");
+            let hint = recover(&run(&temp.0, &[verb, flag, "--store", store, "--json"]));
+            let preview = hint.split('`').nth(1).unwrap();
+            assert_eq!(preview, format!("{command} --dry-run"));
+            #[cfg(unix)]
+            {
+                let intent = second.join(".checkpoints/restore/restore-intent.json");
+                let before = std::fs::read(&intent).unwrap();
+                run_printed_command(&temp.0, preview);
+                assert_eq!(std::fs::read(&intent).unwrap(), before);
+                let confirm = blocked.split('`').find(|part| *part == confirm).unwrap();
+                run_printed_command(&temp.0, confirm);
+                assert!(matches!(
+                    checkpoint_reconcile::inspect_intent(intent.parent().unwrap()).unwrap(),
+                    checkpoint_reconcile::RestoreInspection::Complete(_),
+                ));
+                let expected = if flag == "--abort" {
+                    &b"working bytes"[..]
+                } else {
+                    &b"saved\n"[..]
+                };
+                assert_eq!(
+                    std::fs::read(second.join("work/one.txt")).unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), default_before);
         }
     }
 }

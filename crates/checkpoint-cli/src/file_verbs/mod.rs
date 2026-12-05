@@ -45,7 +45,7 @@ pub(crate) fn restore_store_in_recovery(text: &str, store: Option<&str>) -> Stri
         if text[end..].starts_with(" --store=") {
             continue;
         }
-        if store.contains(['\u{fffd}', '=']) {
+        if store.contains('\u{fffd}') {
             return format!("{text}\nPass the same --store path you used.");
         }
         rewritten.push_str(&text[copied..end]);

@@ -912,11 +912,7 @@ pub fn restore_preview_hint(
     let mut guidance = String::new();
     for (flag, path) in [("store", store.map(Path::new)), ("root", root)] {
         if let Some(path) = path {
-            // The CLI reads a joined value through the second equals sign.
-            if let Some(value) = path
-                .to_str()
-                .filter(|value| !value.contains(['\u{fffd}', '=']))
-            {
+            if let Some(value) = path.to_str().filter(|value| !value.contains('\u{fffd}')) {
                 command.push_str(&format!(
                     " --{flag}={}",
                     checkpoint_format::shell_quote(value)
