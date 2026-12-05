@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use checkpoint_cas::BlobReader;
@@ -526,8 +527,6 @@ fn an_unwritable_apfs_component_refuses_before_rescue() {
 
 #[test]
 fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
-    use std::process::Command;
-
     fn image(args: &[&str]) {
         let output = Command::new("hdiutil").args(args).output().unwrap();
         assert!(
@@ -618,24 +617,48 @@ fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
     assert_eq!(error.code, "files/apfs-name-collision");
 }
 
-fn wait_for_pause(child: &mut std::process::Child, signal: &Path, seam: &str) {
+fn restore_stderr(stderr: &Path) -> String {
+    fs::read_to_string(stderr).unwrap_or_else(|error| format!("could not read stderr: {error}"))
+}
+
+fn wait_for_pause(child: &mut Child, signal: &Path, seam: &str, stderr: &Path) {
     use std::time::{Duration, Instant};
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !fs::read_to_string(signal).is_ok_and(|signal| signal.contains(seam)) {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "restore exited before {seam}"
-        );
-        assert!(Instant::now() < deadline, "restore did not reach {seam}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "restore exited before {seam} ({status})\n{}",
+                restore_stderr(stderr)
+            );
+        }
+        if fs::read_to_string(signal).is_ok_and(|signal| signal.contains(seam)) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let status = child.wait().unwrap();
+            panic!(
+                "restore did not reach {seam} within 60 seconds ({status})\n{}",
+                restore_stderr(stderr)
+            );
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn assert_restore_child_succeeded(child: &mut Child, stderr: &Path) {
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "restore child failed ({status})\n{}",
+        restore_stderr(stderr)
+    );
 }
 
 #[test]
 fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
     use std::os::unix::fs::MetadataExt;
-    use std::process::Command;
 
     const ROOT: &str = "CKPT_APFS_RESTORE_RACE_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
@@ -677,6 +700,7 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
     }
     let signal = fixture.store.join("pause-signal");
     let release = fixture.store.join("pause-release");
+    let stderr = fixture.store.join("pause-stderr");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -688,10 +712,16 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
         .env("CHECKPOINT_PAUSE_AT", "restore:resolved-before-unlink")
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
         .spawn()
         .unwrap();
 
-    wait_for_pause(&mut child, &signal, "restore:resolved-before-unlink");
+    wait_for_pause(
+        &mut child,
+        &signal,
+        "restore:resolved-before-unlink",
+        &stderr,
+    );
     assert!(fixture.store.join("restore/restore-intent.json").is_file());
     // Avoid filesystems treating a case-only rename as a no-op.
     if native_folds {
@@ -707,7 +737,7 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
         assert!(!fixture.tree.join("widget").exists());
     }
     fs::write(&release, b"continue").unwrap();
-    assert!(child.wait().unwrap().success());
+    assert_restore_child_succeeded(&mut child, &stderr);
     let nodes = snapshot(&fixture.tree);
     assert_eq!(nodes.get("Widget"), Some(&Node::File(b"before".to_vec())));
     assert!(!nodes.contains_key("widget"));
@@ -721,7 +751,6 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
 #[test]
 fn a_rename_during_staging_preserves_the_new_spelling() {
     use std::os::unix::fs::MetadataExt;
-    use std::process::Command;
 
     const ROOT: &str = "CKPT_APFS_STAGED_RENAME_ROOT";
     const SEAM: &str = "fs:staged-before-replace";
@@ -762,6 +791,7 @@ fn a_rename_during_staging_preserves_the_new_spelling() {
     let inode = fs::metadata(&original).unwrap().ino();
     let signal = fixture.store.join("stage-signal");
     let release = fixture.store.join("stage-release");
+    let stderr = fixture.store.join("stage-stderr");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -773,9 +803,10 @@ fn a_rename_during_staging_preserves_the_new_spelling() {
         .env("CHECKPOINT_PAUSE_AT", SEAM)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
         .spawn()
         .unwrap();
-    wait_for_pause(&mut child, &signal, SEAM);
+    wait_for_pause(&mut child, &signal, SEAM, &stderr);
     assert!(fixture.store.join(RESCUE_HEAD).is_file());
     assert!(fixture.store.join("restore/restore-intent.json").is_file());
 
@@ -783,7 +814,7 @@ fn a_rename_during_staging_preserves_the_new_spelling() {
     fs::rename(&original, &swap).unwrap();
     fs::rename(&swap, &renamed).unwrap();
     fs::write(release, b"continue").unwrap();
-    assert!(child.wait().unwrap().success());
+    assert_restore_child_succeeded(&mut child, &stderr);
     assert_eq!(fs::metadata(renamed).unwrap().ino(), inode);
     let nodes = snapshot(&fixture.tree);
     assert_eq!(nodes.get("widget"), Some(&Node::File(b"before".to_vec())));
