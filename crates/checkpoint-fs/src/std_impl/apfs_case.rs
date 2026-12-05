@@ -14,7 +14,7 @@ use crate::apfs::ApfsNamePolicy;
 
 /// `f_fssubtype` values of case-sensitive APFS, as reported on the staged
 /// case-sensitive image (`name_semantics::apfs_native_lookups_agree_with_the_component_policy`).
-const CASE_SENSITIVE_APFS_SUBTYPES: &[u32] = &[];
+const CASE_SENSITIVE_APFS_SUBTYPES: &[u32] = &[0];
 
 impl StdDir {
     /// The APFS comparison policy for this held directory, or `None` when
