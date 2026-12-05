@@ -297,4 +297,19 @@ impl Bindings {
         }
         Ok(&target.path)
     }
+
+    pub(super) fn check_husk(
+        &self,
+        root: &PlatformRootedDir,
+        path: &str,
+    ) -> Result<(), CheckpointError> {
+        let mut parent = String::new();
+        for name in path.split('/') {
+            if list(root, &parent, self.policy)?.find(self.policy, name) != Ok(Some(name)) {
+                return Err(unproven(path));
+            }
+            parent = join(&parent, name);
+        }
+        Ok(())
+    }
 }

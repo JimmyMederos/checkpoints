@@ -47,6 +47,12 @@ pub(crate) fn phase_husk_pass(
             kept_dirs.push((dir.clone(), "protected boundary".to_string()));
             continue;
         }
+        if let Some(bindings) = site.apfs {
+            if let Err(error) = bindings.check_husk(site.rooted, dir) {
+                kept_dirs.push((dir.clone(), error.code.to_string()));
+                continue;
+            }
+        }
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
                 removed_dirs.push(dir.clone());
