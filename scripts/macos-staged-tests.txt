@@ -15,7 +15,7 @@ checkpoint-fs capture_meta 8
 checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 10
 checkpoint-fs name_semantics 6
-checkpoint-fs lib 50
+checkpoint-fs lib 51
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
 checkpoint-fs removal_witness 7
@@ -50,7 +50,7 @@ checkpoint-store lock_takeover 1 cases
 checkpoint-store crash_seams 11 cases
 checkpoint-store crash_seams_batch 9 cases
 checkpoint-store crash_seams_packs 9 cases
-checkpoint-cli macos_scope 9
+checkpoint-cli macos_scope 10
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1
