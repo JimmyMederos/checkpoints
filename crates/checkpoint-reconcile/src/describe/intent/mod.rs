@@ -1,6 +1,8 @@
 //! Durable restore-intent state, exact serialization, and inspection.
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::PlatformRootedDir;
+use std::path::Path;
 
 // THE DURABLE RESTORE INTENT — the FULL contract. These fields bind a
 // resume to the prior rescue, plan,
@@ -548,56 +550,94 @@ pub fn record_intent(
             checkpoint_format::JsonObject::new(),
         ));
     }
-    let rooted = open_control_dir(control_dir)?;
+    let rooted = open_control_dir(control_dir, None)?;
     record_intent_at(&rooted, intent)
 }
 
 /// Open the control directory for a caller that didn't supply a held guard.
 pub(crate) fn open_control_dir(
-    path: &std::path::Path,
-) -> Result<checkpoint_fs::PlatformRootedDir, checkpoint_format::CheckpointError> {
-    let failed = |message: String| {
-        checkpoint_format::error::refusal(
-            "restore/intent-record-failed",
-            message,
-            checkpoint_format::JsonObject::new(),
-        )
-    };
+    path: &Path,
+    _store_root: Option<&Path>,
+) -> Result<PlatformRootedDir, CheckpointError> {
     #[cfg(target_os = "macos")]
-    return open_durable_control_dir(path).map_err(|error| failed(error.to_string()));
+    return open_durable_control_dir(path, _store_root).map_err(intent_record_failed);
     #[cfg(not(target_os = "macos"))]
     {
-        std::fs::create_dir_all(path).map_err(|error| failed(error.to_string()))?;
-        checkpoint_fs::PlatformRootedDir::open(path).map_err(|error| failed(error.to_string()))
+        std::fs::create_dir_all(path).map_err(intent_record_failed)?;
+        PlatformRootedDir::open(path).map_err(intent_record_failed)
     }
 }
 
 #[cfg(target_os = "macos")]
 fn open_durable_control_dir(
-    path: &std::path::Path,
-) -> Result<checkpoint_fs::PlatformRootedDir, checkpoint_format::CheckpointError> {
-    use checkpoint_fs::PlatformRootedDir;
-    let Some(name) = path.file_name() else {
-        return PlatformRootedDir::open(path);
+    path: &Path,
+    store_root: Option<&Path>,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    let read_error =
+        |error| checkpoint_fs::error::io(error, "resolve control path", &path.to_string_lossy());
+    let path = std::path::absolute(path).map_err(read_error)?;
+    let Some(parent) = path.parent() else {
+        return PlatformRootedDir::open(&path);
     };
-    let name = name.to_str().ok_or_else(|| {
-        checkpoint_fs::error::path_invalid(&path.to_string_lossy(), "non-UTF-8 component")
-    })?;
-    let parent_path = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let parent = match PlatformRootedDir::open(parent_path) {
-        Ok(parent) => parent,
-        Err(error) if error.code == "ENOENT" => open_durable_control_dir(parent_path)?,
-        Err(error) => return Err(error),
+    let anchor = match store_root.filter(|root| parent.starts_with(root)) {
+        Some(root) => root,
+        // A path-only caller provides no store boundary. Use the top of the
+        // parent volume as the stable anchor, even if a previous call left
+        // part of the directory chain visible after a failed sync.
+        None => control_volume_root(parent)?,
     };
-    parent.ensure_dir_all(name)?;
-    let control = parent.open_child_root(name)?;
-    // Persist each new name before descending. Also sync the immediate
-    // parent on retries, even when the control directory already exists.
-    parent.sync_held_directory()?;
-    Ok(control)
+    let mut dir = PlatformRootedDir::open(anchor)?;
+    for component in path
+        .strip_prefix(anchor)
+        .expect("anchor is an ancestor")
+        .components()
+    {
+        let name = component.as_os_str().to_str().ok_or_else(|| {
+            checkpoint_fs::error::path_invalid(&path.to_string_lossy(), "non-UTF-8 component")
+        })?;
+        dir.ensure_dir_all(name)?;
+        let child = dir.open_child_root(name)?;
+        // An existing child may be the result of an earlier failed fsync.
+        // Persist its entry through the held parent before descending.
+        dir.sync_held_directory()?;
+        dir = child;
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn control_volume_root(parent: &Path) -> Result<&Path, CheckpointError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut floor = parent;
+    let mut device = None;
+    for ancestor in parent.ancestors() {
+        let metadata = match std::fs::metadata(ancestor) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(checkpoint_fs::error::io(
+                    error,
+                    "locate control volume",
+                    &ancestor.to_string_lossy(),
+                ))
+            }
+        };
+        if device.is_some_and(|device| device != metadata.dev()) {
+            break;
+        }
+        device = Some(metadata.dev());
+        floor = ancestor;
+    }
+    Ok(floor)
+}
+
+fn intent_record_failed(error: impl std::fmt::Display) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "restore/intent-record-failed",
+        error.to_string(),
+        JsonObject::new(),
+    )
 }
 
 /// [`record_intent`] through an already held control directory: the record
@@ -606,9 +646,48 @@ fn open_durable_control_dir(
 /// writes every phase of its record this way, through the `restore/` its
 /// caller's exclusive guard was taken in (docs/HAZARDS.md R19).
 pub fn record_intent_at(
-    control: &checkpoint_fs::PlatformRootedDir,
+    control: &PlatformRootedDir,
     intent: &RestoreIntent,
-) -> Result<(), checkpoint_format::CheckpointError> {
+) -> Result<(), CheckpointError> {
+    use checkpoint_fs::PublishOptions;
+
+    write_intent(intent, |text| {
+        control.durable_write(RESTORE_INTENT_FILE, text, PublishOptions::DURABLE)?;
+        Ok(())
+    })
+}
+
+/// Publish Complete after the live-tree barrier has succeeded. A failure
+/// after the rename can roll the record back to the durable Writing phase
+/// on crash, so the caller reports success with a warning in that case.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_completed_intent(
+    control: &PlatformRootedDir,
+    intent: &RestoreIntent,
+) -> Result<(), CheckpointError> {
+    use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
+
+    write_intent(intent, |text| {
+        control.publish_synced_file_at_root(RESTORE_INTENT_FILE, text)
+    })?;
+    if let Err(error) = control.sync_held_directory() {
+        record_late_warning(LateWarning::Typed(checkpoint_format::error::refusal(
+            "restore/intent-not-durable",
+            format!(
+                "the restore is durable, but its completion record may not survive a crash \
+                 ({error}). If a crash brings back an interrupted restore, run the same command \
+                 with --continue to finish it"
+            ),
+            JsonObject::from([("cause", JsonValue::from(error.code))]),
+        )));
+    }
+    Ok(())
+}
+
+fn write_intent(
+    intent: &RestoreIntent,
+    publish: impl FnOnce(&[u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
     use checkpoint_format::error::refusal as fmt_refusal;
     if let Err(why) = intent.validate() {
         return Err(fmt_refusal(
@@ -617,26 +696,11 @@ pub fn record_intent_at(
             checkpoint_format::JsonObject::new(),
         ));
     }
-    let rooted = control;
     let rendered = intent.to_json()?;
     let text = format!("{}\n", render_two_space(&rendered, 0));
     #[cfg(target_os = "macos")]
     check_intent_size(intent, text.len())?;
-    use checkpoint_fs::PublishOptions;
-    rooted
-        .durable_write(
-            RESTORE_INTENT_FILE,
-            text.as_bytes(),
-            PublishOptions::DURABLE,
-        )
-        .map(|_| ())
-        .map_err(|e| {
-            fmt_refusal(
-                "restore/intent-record-failed",
-                e.to_string(),
-                checkpoint_format::JsonObject::new(),
-            )
-        })
+    publish(text.as_bytes()).map_err(intent_record_failed)
 }
 
 #[cfg(target_os = "macos")]

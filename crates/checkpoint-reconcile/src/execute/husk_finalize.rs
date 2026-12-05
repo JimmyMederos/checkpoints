@@ -120,6 +120,9 @@ pub(crate) fn finalize_intent(
     }
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
+    #[cfg(target_os = "macos")]
+    return crate::describe::record_completed_intent(control, intent);
+    #[cfg(not(target_os = "macos"))]
     crate::describe::record_intent_at(control, intent)
 }
 

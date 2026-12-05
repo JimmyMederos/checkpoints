@@ -170,6 +170,19 @@ impl<D: DirHandle> RootedDir<D> {
             .sync_dir()
             .map_err(|e| io_err(e, "sync dir", "<root>"))
     }
+
+    /// Sync each proper ancestor of `rel`, deepest first, through the
+    /// guarded walk. These directories contain the path's directory entries.
+    #[cfg(target_os = "macos")]
+    pub fn sync_ancestor_directories(&self, mut rel: &str) -> Result<bool, CheckpointError> {
+        let mut synced = true;
+        // The entry for a newly created directory lives in its parent.
+        while !rel.is_empty() {
+            rel = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            synced &= self.sync_directory(rel)?;
+        }
+        Ok(synced)
+    }
 }
 
 fn parent_and_name(rel: &str) -> (&str, &str) {

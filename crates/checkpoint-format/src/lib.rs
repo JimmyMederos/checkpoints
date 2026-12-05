@@ -89,6 +89,7 @@ pub mod error;
 pub mod heads;
 pub mod ids;
 pub mod js;
+pub mod late_warnings;
 pub mod layout;
 mod measure;
 pub mod os_code;

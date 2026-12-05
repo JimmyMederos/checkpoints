@@ -7,7 +7,7 @@ mod observation;
 
 pub(crate) use intent::open_control_dir;
 #[cfg(target_os = "macos")]
-pub(crate) use intent::preflight_intent_size;
+pub(crate) use intent::{preflight_intent_size, record_completed_intent};
 
 pub use husks::{apply_emptied_report, derive_emptied_directories, EmptiedReport};
 pub use intent::{

@@ -415,7 +415,29 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, None, options, WritePlacement::Replace)
+        self.durable_write_inner(rel, bytes, None, options, WritePlacement::Replace, true)
+    }
+
+    /// Sync a file before renaming it into the held root. The caller must
+    /// sync the held directory separately to make the rename durable.
+    #[cfg(target_os = "macos")]
+    pub fn publish_synced_file_at_root(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), CheckpointError> {
+        if name.contains('/') {
+            return Err(crate::error::path_invalid(name, "expected one name"));
+        }
+        self.durable_write_inner(
+            name,
+            bytes,
+            None,
+            PublishOptions::DURABLE,
+            WritePlacement::Replace,
+            false,
+        )?;
+        Ok(())
     }
 
     /// [`durable_write`](Self::durable_write) carrying the published file's
@@ -434,7 +456,14 @@ impl<D: DirHandle> RootedDir<D> {
         mode: u32,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, Some(mode), options, WritePlacement::Replace)
+        self.durable_write_inner(
+            rel,
+            bytes,
+            Some(mode),
+            options,
+            WritePlacement::Replace,
+            true,
+        )
     }
 
     /// [`durable_write`](Self::durable_write) /
@@ -462,6 +491,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode,
             options,
             WritePlacement::Guarded(guard, None),
+            true,
         )
     }
 
@@ -483,6 +513,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode,
             options,
             WritePlacement::Guarded(guard, Some(staging_check)),
+            true,
         )
     }
 
@@ -498,7 +529,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: Option<u32>,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, mode, options, WritePlacement::NoReplace)
+        self.durable_write_inner(rel, bytes, mode, options, WritePlacement::NoReplace, true)
     }
 
     fn durable_write_inner(
@@ -508,6 +539,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: Option<u32>,
         options: PublishOptions,
         placement: WritePlacement<'_, D>,
+        sync_parent: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
@@ -548,6 +580,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode.map(|mode| mode & MODE_MASK),
             rel,
             placement,
+            sync_parent,
         );
         // The staging file is swept on any failure but one: when the old file
         // is already gone and the new one could not be put at its name, the
@@ -633,19 +666,6 @@ impl<D: DirHandle> RootedDir<D> {
         dir.sync_dir()
             .map(Some)
             .map_err(|e| io_err(e, "sync dir", rel))
-    }
-
-    /// Sync each proper ancestor of `rel`, deepest first, through the
-    /// guarded walk. These directories contain the path's directory entries.
-    #[cfg(target_os = "macos")]
-    pub fn sync_ancestor_directories(&self, mut rel: &str) -> Result<bool, CheckpointError> {
-        let mut synced = true;
-        // The entry for a newly created directory lives in its parent.
-        while !rel.is_empty() {
-            rel = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-            synced &= self.sync_directory(rel)?;
-        }
-        Ok(synced)
     }
 
     /// How the filesystem holding this root compares and accepts names
@@ -827,6 +847,7 @@ fn finish_write<D: DirHandle>(
     mode: Option<u32>,
     rel: &str,
     mut placement: WritePlacement<'_, D>,
+    sync_parent: bool,
 ) -> Result<PublishOutcome, CheckpointError> {
     if let WritePlacement::Guarded(_, Some(check)) = &mut placement {
         check(dir, staging, WriteStagingPhase::Created)?;
@@ -858,7 +879,7 @@ fn finish_write<D: DirHandle>(
             replace_checked(dir, staging, final_name, rel, guard)?;
         }
     }
-    let dir_synced = if options.fsync {
+    let dir_synced = if options.fsync && sync_parent {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))?
     } else {
         false

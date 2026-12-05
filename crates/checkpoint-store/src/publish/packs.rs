@@ -449,7 +449,8 @@ impl Publisher {
         #[cfg(target_os = "macos")]
         if let Err(error) = result {
             if error.code == CONSOLIDATION_NOT_DURABLE {
-                crate::lock::record_pack_consolidation_warning(error);
+                use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
+                record_late_warning(LateWarning::Typed(error));
             }
         }
         #[cfg(not(target_os = "macos"))]

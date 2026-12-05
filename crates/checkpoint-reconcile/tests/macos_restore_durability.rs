@@ -839,6 +839,15 @@ fn both_publication_parents_are_synced_before_success() {
 
 #[test]
 fn a_new_control_path_syncs_each_parent_before_writing_the_intent() {
+    check_control_path_syncs(false);
+}
+
+#[test]
+fn retry_syncs_the_store_after_an_earlier_nested_control_path_failure() {
+    check_control_path_syncs(true);
+}
+
+fn check_control_path_syncs(retry: bool) {
     use std::os::unix::fs::MetadataExt;
 
     let mut restore = Restore::new();
@@ -851,6 +860,33 @@ fn a_new_control_path_syncs_each_parent_before_writing_the_intent() {
     restore.control = store.join("outer/inner/restore");
     assert!(!parents[1].exists());
     let selected = restore.tree.join("file");
+    let mut wanted = plan(
+        &[],
+        vec![Write::File {
+            path: "file".into(),
+            digest: sha256_hex(BYTES),
+            size: BYTES.len() as u64,
+            mode: None,
+        }],
+    );
+    if retry {
+        // Exercise the path-only entry point, which has no store root hint.
+        let store_id = directory(&store);
+        let (_hook, syncs) = observe_syncs(Some(store_id));
+        let error = restore.run(&wanted, None).unwrap_err();
+        assert_eq!(error.code, "restore/intent-record-failed");
+        assert!(error.message.contains("EIO"), "{error}");
+        assert_eq!(selected_syncs(&syncs, &[store_id]), [store_id]);
+        assert!(parents[1].is_dir());
+        assert!(!parents[2].exists());
+        assert!(!selected.exists());
+        assert!(matches!(
+            inspect_intent(&restore.control).unwrap(),
+            RestoreInspection::None
+        ));
+    } else {
+        wanted.store_root_real = Some(store);
+    }
     let observations = Arc::new(Mutex::new(Vec::new()));
     let _hook = observe({
         let observations = Arc::clone(&observations);
@@ -872,6 +908,41 @@ fn a_new_control_path_syncs_each_parent_before_writing_the_intent() {
         }
     });
 
+    restore.run(&wanted, None).unwrap();
+    assert_eq!(
+        *observations.lock().unwrap(),
+        [(0, false, false), (1, false, false), (2, false, false)]
+    );
+    assert_eq!(fs::read(selected).unwrap(), BYTES);
+    restore.assert_complete();
+}
+
+#[test]
+fn failed_complete_sync_returns_success_with_one_typed_warning() {
+    use checkpoint_format::late_warnings::{take_late_warnings, LateWarning};
+
+    let restore = Restore::new();
+    fs::create_dir(&restore.control).unwrap();
+    let control_id = directory(&restore.control);
+    let tree_id = directory(&restore.tree);
+    let control = restore.control.clone();
+    let barrier_seen = AtomicBool::new(false);
+    let _hook = observe(move |dir| {
+        if dir == tree_id || dir == control_id {
+            let intent = inspect_intent(&control).unwrap();
+            if dir == tree_id
+                && matches!(intent, RestoreInspection::Incomplete(ref intent)
+                if intent.lineage.as_ref().is_some_and(|lineage| lineage.durability_unconfirmed))
+            {
+                barrier_seen.store(true, Ordering::Relaxed);
+            }
+            if dir == control_id && matches!(intent, RestoreInspection::Complete(_)) {
+                assert!(barrier_seen.load(Ordering::Relaxed));
+                return Err(io::Error::from_raw_os_error(5)); // EIO
+            }
+        }
+        Ok(())
+    });
     let wanted = plan(
         &[],
         vec![Write::File {
@@ -881,11 +952,18 @@ fn a_new_control_path_syncs_each_parent_before_writing_the_intent() {
             mode: None,
         }],
     );
-    restore.run(&wanted, None).unwrap();
-    assert_eq!(
-        *observations.lock().unwrap(),
-        [(0, false, false), (1, false, false), (2, false, false)]
-    );
-    assert_eq!(fs::read(selected).unwrap(), BYTES);
+
+    assert!(take_late_warnings().is_empty());
+    let outcome = restore.run(&wanted, None).unwrap();
+    assert_eq!(outcome.written, ["file"]);
     restore.assert_complete();
+    assert_eq!(fs::read(restore.tree.join("file")).unwrap(), BYTES);
+    let warnings = take_late_warnings();
+    let [LateWarning::Typed(warning)] = warnings.as_slice() else {
+        panic!("expected one typed warning, got {warnings:?}");
+    };
+    assert_eq!(warning.code, "restore/intent-not-durable");
+    assert_eq!(warning.detail.get("cause"), Some(&JsonValue::from("EIO")));
+    assert!(warning.message.contains("may not survive a crash"));
+    assert!(warning.message.contains("--continue"));
 }

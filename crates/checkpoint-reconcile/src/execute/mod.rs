@@ -463,7 +463,7 @@ fn execute_restore_impl<S: RescueSink>(
         // untouched if APFS preflight refuses the plan.
         None if authority.apfs_names().is_some() => None,
         None => {
-            opened = open_control_dir(&args.control_dir)?;
+            opened = open_control_dir(&args.control_dir, plan.store_root_real.as_deref())?;
             Some(&opened)
         }
     };
@@ -533,7 +533,8 @@ fn execute_restore_impl<S: RescueSink>(
     let control = match control {
         Some(control) => control,
         None => {
-            opened_after_preflight = open_control_dir(&args.control_dir)?;
+            opened_after_preflight =
+                open_control_dir(&args.control_dir, plan.store_root_real.as_deref())?;
             let existing = inspect_intent_at(&opened_after_preflight).map_err(|e| {
                 refusal(
                     "restore/intent-inspect-failed",
