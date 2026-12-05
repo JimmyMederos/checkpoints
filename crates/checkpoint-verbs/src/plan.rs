@@ -69,23 +69,20 @@ pub(crate) fn floors_inside_root_for(
             }
             let resolved = lexical_resolve(Path::new(path));
             if let Some((held, policy)) = apfs {
-                let real_root = held.root_real();
-                if let Some(relative) = policy
-                    .strip_prefix(&resolved_root, &resolved)
-                    .or_else(|| policy.strip_prefix(real_root, &resolved))
-                {
-                    // Drop the root itself only when it is witnessed. A
-                    // possible alias remains protected without native proof.
-                    if relative.as_os_str().is_empty() && held.assert_root_path(&resolved).is_ok() {
-                        return None;
-                    }
-                    return Some(real_root.join(relative));
+                // Keep the declaration until its real path can be resolved.
+                // Only discard a declaration of the root itself here.
+                let names_root = [resolved_root.as_path(), held.root_real()]
+                    .iter()
+                    .any(|root| {
+                        policy
+                            .strip_prefix(root, &resolved)
+                            .is_some_and(|rel| rel.as_os_str().is_empty())
+                    });
+                if names_root && held.assert_root_path(&resolved).is_ok() {
+                    return None;
                 }
-                // Preserve an unmatched declaration in the canonical namespace
-                // so a symlinked or unresolved ancestor cannot hide a floor.
-                return Some(realize_boundary(&resolved));
-            }
-            if resolved != resolved_root && resolved.starts_with(&resolved_root) {
+                Some(resolved)
+            } else if resolved != resolved_root && resolved.starts_with(&resolved_root) {
                 Some(resolved)
             } else {
                 None
@@ -329,7 +326,7 @@ pub fn build_restore_plan(
     let real_root = authority.root_real().to_path_buf();
     let apfs_names = authority.apfs_names();
     let (store_root_real, floor_paths) =
-        realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths);
+        realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths)?;
     let store_root_real = store_root_real.as_deref();
     let observation = observe_tree_through(
         authority,
@@ -757,35 +754,31 @@ fn realize_boundary(path: &Path) -> PathBuf {
 /// A floor is declared INSIDE the lexical target root; re-root it onto the
 /// canonical root (the namespace execution compares in). A floor that is not
 /// lexically under the target is realized on its own.
-fn realize_floor(
-    target_lexical: &Path,
-    authority: &checkpoint_reconcile::LiveTreeAuthority,
-    floor: &Path,
-) -> PathBuf {
+fn realize_floor(target_lexical: &Path, real_root: &Path, floor: &Path) -> PathBuf {
     let lexical = lexical_resolve(floor);
-    let rel = match authority.apfs_boundary_names() {
-        Some(policy) => policy.strip_prefix(target_lexical, &lexical),
-        None => lexical.strip_prefix(target_lexical).ok(),
-    };
-    match rel {
-        Some(rel) => authority.root_real().join(rel),
-        None => realize_boundary(&lexical),
+    match lexical.strip_prefix(target_lexical) {
+        Ok(rel) => real_root.join(rel),
+        Err(_) => realize_boundary(&lexical),
     }
 }
+
+mod floors;
 
 pub(crate) fn realize_restore_boundaries(
     target_lexical: &Path,
     authority: &checkpoint_reconcile::LiveTreeAuthority,
     store: Option<&Path>,
     floors: &[PathBuf],
-) -> (Option<PathBuf>, Vec<PathBuf>) {
-    (
-        store.map(realize_boundary),
+) -> Result<(Option<PathBuf>, Vec<PathBuf>), CheckpointError> {
+    let floors = if let Some(policy) = authority.apfs_boundary_names() {
+        floors::resolve_macos_floors(authority, policy, floors)?
+    } else {
         floors
             .iter()
-            .map(|floor| realize_floor(target_lexical, authority, floor))
-            .collect(),
-    )
+            .map(|floor| realize_floor(target_lexical, authority.root_real(), floor))
+            .collect()
+    };
+    Ok((store.map(realize_boundary), floors))
 }
 
 pub(crate) fn restore_boundary_policy(

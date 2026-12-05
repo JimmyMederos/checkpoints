@@ -42,11 +42,13 @@ pub(super) fn normalize_selectors(
     authority: Option<&LiveTreeAuthority>,
 ) -> Result<Vec<String>, checkpoint_format::CheckpointError> {
     let apfs = authority.and_then(LiveTreeAuthority::apfs_names);
-    let boundaries = authority.filter(|_| apfs.is_some()).map(|held| {
+    let boundaries = if let Some(held) = authority.filter(|_| apfs.is_some()) {
         let (store, floors) =
-            realize_restore_boundaries(target_root, held, Some(store_root), floor_paths);
-        restore_boundary_policy(held, store.as_deref(), &floors)
-    });
+            realize_restore_boundaries(target_root, held, Some(store_root), floor_paths)?;
+        Some(restore_boundary_policy(held, store.as_deref(), &floors))
+    } else {
+        None
+    };
     let mut selectors: Vec<String> = Vec::new();
     for raw in paths {
         let text = raw.trim().trim_end_matches(['/', '\\']);
