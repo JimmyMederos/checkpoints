@@ -81,7 +81,7 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
         b"from checkpoint"
     );
     let head = read_head(&store, &outcome.rescue_head.unwrap());
-    let id = RecordId::new(&head_checkpoint_id(&head)).unwrap();
+    let id = RecordId::new(head_checkpoint_id(&head)).unwrap();
     let record = RecordStoreReader::new(&store.publisher.paths().records_dir)
         .read(&id)
         .unwrap();
