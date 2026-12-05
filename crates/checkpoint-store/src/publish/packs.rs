@@ -247,6 +247,19 @@ impl PackDirState {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn track_held_staging_parent(&mut self, parent: checkpoint_fs::PlatformRootedDir) {
+        let id = parent.identity();
+        self.staging_parents
+            .entry((id.device, id.inode))
+            .or_insert(parent);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_staging_parents(&self) -> bool {
+        !self.staging_parents.is_empty()
+    }
+
     /// An earlier publication we deduped against may have missed this
     /// barrier. Include the current tmp/ once, even in a mixed batch.
     #[cfg(target_os = "linux")]
@@ -257,10 +270,7 @@ impl PackDirState {
         root.revalidate_binding()?;
         match root.open_child_root("tmp") {
             Ok(parent) => {
-                let id = parent.identity();
-                self.staging_parents
-                    .entry((id.device, id.inode))
-                    .or_insert(parent);
+                self.track_held_staging_parent(parent);
                 Ok(())
             }
             Err(error) if error.code == "ENOENT" => Ok(()),

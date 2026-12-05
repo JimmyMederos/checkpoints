@@ -135,6 +135,11 @@ impl<D: DirHandle> RootedDir<D> {
 
 #[cfg(target_os = "linux")]
 impl<'r, D: DirHandle> PublicationStaging<'r, D> {
+    /// Retain this directory for the batch barrier after staging completes.
+    pub fn hold_parent(&self) -> Result<RootedDir<D>, CheckpointError> {
+        self.parent.hold(self.root)
+    }
+
     /// Stage through the shared handle after revalidating the store root.
     pub fn stage_named(
         &self,
@@ -160,6 +165,22 @@ impl<'r, D: DirHandle> PublicationStaging<'r, D> {
             staging: staging.to_string(),
             live: true,
             staged_file,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<D: DirHandle> StagingParent<D> {
+    pub(super) fn hold(&self, root: &RootedDir<D>) -> Result<RootedDir<D>, CheckpointError> {
+        Ok(RootedDir {
+            root: self
+                .dir
+                .try_clone()
+                .map_err(|e| io_err(e, "retain staging directory", &self.rel))?,
+            identity: self.identity,
+            forbidden: root.forbidden.clone(),
+            no_cross_mounts: root.no_cross_mounts,
+            acquired_from: None,
         })
     }
 }

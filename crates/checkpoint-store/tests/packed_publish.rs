@@ -200,22 +200,23 @@ fn linux_mixed_batch_shares_one_tmp_barrier() {
     let observed = Arc::clone(&syncs);
     let observed_root = root.clone();
     let repaired_object = repaired_path.clone();
-    let synced_destinations = Mutex::new(Vec::new());
+    let synced_destinations = Arc::new(Mutex::new(Vec::new()));
+    let observed_destinations = Arc::clone(&synced_destinations);
     let _hook = observe(move |dir| {
         if destinations.contains(&dir)
             && repaired_object
                 .metadata()
                 .is_ok_and(|m| m.len() == size as u64)
-            && fresh_path.exists()
+            && (dir == destinations[0] || fresh_path.exists())
         {
-            synced_destinations.lock().unwrap().push(dir);
+            observed_destinations.lock().unwrap().push(dir);
         }
         if dir == tmp_id {
             assert_eq!(pack_files(&observed_root).len(), 2);
             assert_eq!(loose_files(&observed_root).len(), 2);
             assert_eq!(tmp_entries(&observed_root), 0);
             for destination in destinations {
-                assert!(synced_destinations.lock().unwrap().contains(&destination));
+                assert!(observed_destinations.lock().unwrap().contains(&destination));
             }
             observed.fetch_add(1, Ordering::Relaxed);
         }
@@ -227,6 +228,11 @@ fn linux_mixed_batch_shares_one_tmp_barrier() {
             assert!(batch.publish_bytes("files", &payload(0))?.deduped);
             batch.publish_bytes("files", &payload(1))?;
             assert!(batch.publish_bytes("files", &repaired)?.repaired.is_some());
+            assert!(synced_destinations
+                .lock()
+                .unwrap()
+                .contains(&destinations[0]));
+            assert_eq!(syncs.load(Ordering::Relaxed), 0);
             batch.publish_bytes("files", &fresh)?;
             Ok(())
         })

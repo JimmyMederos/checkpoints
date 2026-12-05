@@ -34,9 +34,9 @@
 //! cleanup, never referenced by a record. No object is renamed before its
 //! bytes are synced, so a post-crash object at its address is never torn.
 //!
-//! Linux stages repairs with the other loose objects after preserving the
-//! damaged bytes in quarantine. Other platforms use the standalone repair
-//! path. A failed or abandoned batch sweeps unpromoted staging files.
+//! Repairs preserve the damaged bytes and publish the replacement
+//! immediately. On Linux only their staging-parent barrier joins the
+//! batch. A failed or abandoned batch sweeps unpromoted staging files.
 //!
 //! The four batch boundaries are crash seams: `save:batch-staged-unsynced`,
 //! `save:batch-synced-unrenamed`, `save:batch-renamed-dirs-unsynced`,
@@ -86,29 +86,6 @@ struct Pending<'p> {
     staged: StagedPublication<'p, PlatformDir>,
     hash: ContentHash,
     size: u64,
-    #[cfg(target_os = "linux")]
-    undo_repair: Option<RepairUndo<'p>>,
-}
-
-/// Restore the quarantined occupant if the replacement never reaches its
-/// name. The no-replace restore also preserves an occupant that raced us.
-#[cfg(target_os = "linux")]
-struct RepairUndo<'p> {
-    root: &'p checkpoint_fs::PlatformRootedDir,
-    original: String,
-    quarantined: String,
-    staged: Option<StagedRemoval>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for RepairUndo<'_> {
-    fn drop(&mut self) {
-        if let Some(staged) = &self.staged {
-            let _ = self
-                .root
-                .restore_staged_removal(&self.original, &self.quarantined, staged);
-        }
-    }
 }
 
 /// Work handed to the background worker.
@@ -117,6 +94,9 @@ enum Work<'p> {
     Loose(Vec<Pending<'p>>),
     /// A finished pack.
     Pack(FinishedPack<'p>),
+    /// Immediate loose repairs share one staging-parent barrier.
+    #[cfg(target_os = "linux")]
+    RepairParent(checkpoint_fs::PlatformRootedDir),
     /// Directories holding objects this batch found already present and
     /// relied on without writing them (see `PublishBatch::dedup_shards`).
     Dedup {
@@ -140,6 +120,8 @@ pub struct PublishBatch<'p> {
     /// have acquired another handle if the staging name moved meanwhile.
     #[cfg(target_os = "linux")]
     loose_staging: Option<checkpoint_fs::rooted::PublicationStaging<'p, PlatformDir>>,
+    #[cfg(target_os = "linux")]
+    repair_parent_registered: bool,
     /// Hashes staged, packed or handed off by this batch.
     seen: HashSet<String>,
     to_worker: SyncSender<Work<'p>>,
@@ -270,6 +252,19 @@ struct WorkerDone {
     dedup_pack_dir: bool,
 }
 
+impl WorkerDone {
+    fn needs_dir_sync(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.pack_dir.has_staging_parents() {
+            return true;
+        }
+        !self.shards.is_empty()
+            || self.pack_dir.dirty
+            || !self.dedup_shards.is_empty()
+            || self.dedup_pack_dir
+    }
+}
+
 impl Publisher {
     /// Run `work` with a [`PublishBatch`]. When this returns `Ok`, every
     /// object `work` published through the batch is durable and findable:
@@ -320,10 +315,7 @@ impl Publisher {
                 // Anything to fsync, whether this batch renamed it or only
                 // relied on it: the dirs-synced seam below means "every
                 // entry the record will name is durable".
-                let wrote = !done.shards.is_empty()
-                    || done.pack_dir.dirty
-                    || !done.dedup_shards.is_empty()
-                    || done.dedup_pack_dir;
+                let wrote = done.needs_dir_sync();
                 if !broken {
                     if let Err(error) = self.finish_dirs(&mut pool, &mut done) {
                         worker_failure
@@ -339,6 +331,8 @@ impl Publisher {
                 pending: Vec::new(),
                 #[cfg(target_os = "linux")]
                 loose_staging: None,
+                #[cfg(target_os = "linux")]
+                repair_parent_registered: false,
                 seen: HashSet::new(),
                 to_worker,
                 failure: Arc::clone(&failure),
@@ -389,6 +383,11 @@ impl Publisher {
             Work::Pack(pack) => self
                 .finalize_pack(pack, &mut done.pack_dir, true)
                 .map(|_| ()),
+            #[cfg(target_os = "linux")]
+            Work::RepairParent(parent) => {
+                done.pack_dir.track_held_staging_parent(parent);
+                Ok(())
+            }
             Work::Dedup { shards, pack_dir } => {
                 done.dedup_shards.extend(shards);
                 done.dedup_pack_dir |= pack_dir;
@@ -420,12 +419,9 @@ impl Publisher {
         pool.run(chunk, |p| {
             let options = batch_options(p.hash.as_str(), p.size);
             let shard_rel = format!("objects/{}", p.hash.shard());
-            p.staged.promote(&shard_rel, p.hash.as_str(), options)?;
-            #[cfg(target_os = "linux")]
-            if let Some(mut undo) = p.undo_repair {
-                undo.staged = None;
-            }
-            Ok(())
+            p.staged
+                .promote(&shard_rel, p.hash.as_str(), options)
+                .map(|_| ())
         })?;
         crate::seam::crash_point("save:batch-renamed-dirs-unsynced");
         Ok(())
@@ -439,11 +435,7 @@ impl Publisher {
         pool: &mut Pool<'s, '_>,
         done: &mut WorkerDone,
     ) -> Result<(), CheckpointError> {
-        if done.shards.is_empty()
-            && !done.pack_dir.dirty
-            && done.dedup_shards.is_empty()
-            && !done.dedup_pack_dir
-        {
+        if !done.needs_dir_sync() {
             return Ok(());
         }
         let root = &self.root;
@@ -598,8 +590,7 @@ impl<'p> PublishBatch<'p> {
         if self.packs.is_some() && size < PACK_OBJECT_LIMIT {
             return self.publish_packed(hash, raw, bytes);
         }
-        let verdict = self.publisher.verified_object_at_address(&hash, bytes)?;
-        match verdict {
+        match self.publisher.verified_object_at_address(&hash, bytes)? {
             AddressVerdict::Verified => {
                 self.dedup_shards.insert(hash.shard().to_string());
                 return Ok(PublishedReceipt {
@@ -611,55 +602,27 @@ impl<'p> PublishBatch<'p> {
             }
             #[cfg(not(target_os = "linux"))]
             AddressVerdict::Corrupt => return self.publisher.publish_bytes(label, bytes),
-            _ => {}
+            #[cfg(target_os = "linux")]
+            AddressVerdict::Corrupt => return self.repair_loose_object(label, bytes, hash),
+            AddressVerdict::Absent => {}
         }
 
         let options = batch_options(hash.as_str(), size);
         let staging = try_staging_name(self.publisher.entropy.as_ref(), label)?;
         #[cfg(target_os = "linux")]
-        let staged = {
-            if self.loose_staging.is_none() {
-                self.loose_staging = Some(self.publisher.root.open_publication_staging("tmp")?);
-            }
-            self.loose_staging
-                .as_ref()
-                .expect("loose staging was acquired")
-                .stage_named(&staging, bytes, options)?
-        };
+        let staged = self
+            .loose_staging()?
+            .stage_named(&staging, bytes, options)?;
         #[cfg(not(target_os = "linux"))]
         let staged = self
             .publisher
             .root
             .stage_named_publication("tmp", &staging, bytes, options)?;
-        #[cfg(target_os = "linux")]
-        let (repaired, undo_repair) = if matches!(verdict, AddressVerdict::Corrupt) {
-            let original = format!("objects/{}/{}", hash.shard(), hash.as_str());
-            let moved = self.publisher.quarantine_damaged(&hash, &original)?;
-            let undo = moved.undo.map(|(quarantined, staged)| RepairUndo {
-                root: &self.publisher.root,
-                original,
-                quarantined,
-                staged: Some(staged),
-            });
-            crate::seam::pause_point("cas:quarantined-before-republish");
-            (
-                Some(RepairedObject {
-                    quarantined: moved.path,
-                }),
-                undo,
-            )
-        } else {
-            (None, None)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let repaired = None;
         self.seen.insert(hash.as_str().to_string());
         self.pending.push(Pending {
             staged,
             hash: hash.clone(),
             size,
-            #[cfg(target_os = "linux")]
-            undo_repair,
         });
         if self.pending.len() >= CHUNK_OBJECTS {
             self.hand_off()?;
@@ -668,8 +631,42 @@ impl<'p> PublishBatch<'p> {
             hash,
             size,
             deduped: false,
-            repaired,
+            repaired: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn loose_staging(
+        &mut self,
+    ) -> Result<&checkpoint_fs::rooted::PublicationStaging<'p, PlatformDir>, CheckpointError> {
+        if self.loose_staging.is_none() {
+            self.loose_staging = Some(self.publisher.root.open_publication_staging("tmp")?);
+        }
+        Ok(self
+            .loose_staging
+            .as_ref()
+            .expect("loose staging was acquired"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn repair_loose_object(
+        &mut self,
+        label: &str,
+        bytes: &[u8],
+        hash: ContentHash,
+    ) -> Result<PublishedReceipt, CheckpointError> {
+        let publisher = self.publisher;
+        let receipt = publisher.publish_object(label, bytes, hash, Some(self.loose_staging()?))?;
+        // A concurrent repair can win before the standalone path rechecks.
+        if receipt.deduped {
+            self.dedup_shards.insert(receipt.hash.shard().to_string());
+        } else if !self.repair_parent_registered {
+            let parent = self.loose_staging()?.hold_parent()?;
+            self.send(Work::RepairParent(parent))?;
+            self.repair_parent_registered = true;
+        }
+        self.seen.insert(receipt.hash.as_str().to_string());
+        Ok(receipt)
     }
 
     /// The pack path of [`Self::publish_bytes`]: dedup against the pack

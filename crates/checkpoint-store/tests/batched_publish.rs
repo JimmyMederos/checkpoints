@@ -256,7 +256,7 @@ fn corrupt_occupant_is_quarantined_and_republished_through_a_batch() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn aborting_before_a_repair_is_promoted_restores_the_damaged_occupant() {
+fn aborting_a_batch_leaves_its_completed_repair_in_place() {
     let root = temp_store("aborted-repair");
     let _cleanup = Cleanup(root.clone());
     let publisher = Publisher::open(&root).unwrap();
@@ -267,10 +267,78 @@ fn aborting_before_a_repair_is_promoted_restores_the_damaged_occupant() {
     std::fs::write(&target, damaged).unwrap();
     let result: Result<(), _> = publisher.with_batch(|batch| {
         assert!(batch.publish_bytes("files", &good)?.repaired.is_some());
-        assert!(!target.exists(), "quarantine ran before the abort");
+        assert_eq!(std::fs::read(&target).unwrap(), good);
         Err(boom())
     });
     assert_eq!(result.unwrap_err().code, "test/boom");
-    assert_eq!(std::fs::read(target).unwrap(), damaged);
+    assert_eq!(std::fs::read(target).unwrap(), good);
+    assert_eq!(tmp_entries(&root), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_batch_repairs_100_loose_objects_under_a_128_descriptor_limit() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::Arc;
+
+    const TEST: &str = "a_batch_repairs_100_loose_objects_under_a_128_descriptor_limit";
+    const CHILD: &str = "CKPT_TEST_LOW_FD_REPAIR_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 128 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads", "4"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "repair probe failed: {}\n{}",
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    const N: usize = 100;
+    let root = temp_store("many-repairs");
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    for i in 0..N {
+        let target = address(&root, &payload(i));
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, b"corrupt").unwrap();
+    }
+
+    let tmp_id = StdRootedDir::open(&root.join("tmp")).unwrap().identity();
+    let source_syncs = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&source_syncs);
+    let observed_root = root.clone();
+    let _hook = observe(move |dir| {
+        if dir == tmp_id {
+            assert_all_objects_intact(&observed_root);
+            assert_eq!(object_files(&observed_root).len(), N);
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+
+    publisher
+        .with_batch(|batch| {
+            for i in 0..N {
+                let expected = payload(i);
+                assert!(batch.publish_bytes("files", &expected)?.repaired.is_some());
+                assert_eq!(std::fs::read(address(&root, &expected)).unwrap(), expected);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(source_syncs.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        std::fs::read_dir(root.join("quarantine")).unwrap().count(),
+        N
+    );
     assert_eq!(tmp_entries(&root), 0);
 }

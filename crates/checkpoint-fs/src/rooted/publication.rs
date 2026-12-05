@@ -109,12 +109,41 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// On ANY error the staged file is swept through authority (Drop) and
     /// the refusal propagates.
     pub fn promote(
-        mut self,
+        self,
         dest_parent_rel: &str,
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options, false);
+        self.promote_replacing(dest_parent_rel, final_name, options, false)
+    }
+
+    /// Promote immediately, including the destination barrier under durable
+    /// options. The caller owns the staging-parent barrier before reporting
+    /// batch success.
+    #[cfg(target_os = "linux")]
+    pub fn promote_defer_source_sync(
+        self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.promote_replacing(dest_parent_rel, final_name, options, true)
+    }
+
+    fn promote_replacing(
+        mut self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+        defer_source_sync: bool,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        let result = self.promote_inner(
+            dest_parent_rel,
+            final_name,
+            options,
+            false,
+            defer_source_sync,
+        );
         if result.is_ok() {
             // The rename consumed the staging name; Drop must not sweep.
             self.live = false;
@@ -135,7 +164,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options, true);
+        let result = self.promote_inner(dest_parent_rel, final_name, options, true, false);
         if result.is_ok() {
             self.live = false;
         }
@@ -148,6 +177,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
         no_replace: bool,
+        defer_source_sync: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         // C5: both names validated before any syscall. An empty parent
         // names the ROOT ITSELF (e.g. `store.json` at the store top level);
@@ -326,7 +356,8 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             // Linux retries can reuse a visible destination after a failed
             // source barrier. Make the destination durable before that error.
             #[cfg(target_os = "linux")]
-            let source_synced = self.sync_staging_parent_unless(dest_identity)?;
+            let source_synced =
+                !defer_source_sync && self.sync_staging_parent_unless(dest_identity)?;
             #[cfg(target_os = "macos")]
             let ancestors_synced = self.root.sync_ancestor_directories(dest_parent_rel)?;
             #[cfg(not(target_os = "macos"))]
@@ -334,7 +365,9 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             // The publication's directory barriers have run: a death at
             // this boundary is durability-equivalent to full success — only
             // the receipt never reached the caller.
-            options.announce("save:dest-synced");
+            if !defer_source_sync {
+                options.announce("save:dest-synced");
+            }
             source_synced && synced && ancestors_synced
         } else {
             false
@@ -400,17 +433,24 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// of `tmp/` would not necessarily reach the directory the rename used.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn hold_staging_parent(&self) -> Result<RootedDir<D>, CheckpointError> {
-        let identity = self.staging_parent_identity()?;
-        Ok(RootedDir {
-            root: self
-                .tmp_dir()
-                .try_clone()
-                .map_err(|e| io_err(e, "retain staging directory", self.tmp_rel()))?,
-            identity,
-            forbidden: self.root.forbidden.clone(),
-            no_cross_mounts: self.root.no_cross_mounts,
-            acquired_from: None,
-        })
+        #[cfg(target_os = "linux")]
+        {
+            self.tmp_parent.hold(self.root)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let identity = self.staging_parent_identity()?;
+            Ok(RootedDir {
+                root: self
+                    .tmp_dir()
+                    .try_clone()
+                    .map_err(|e| io_err(e, "retain staging directory", self.tmp_rel()))?,
+                identity,
+                forbidden: self.root.forbidden.clone(),
+                no_cross_mounts: self.root.no_cross_mounts,
+                acquired_from: None,
+            })
+        }
     }
 
     /// The staging file's write handle, for streaming a large publication

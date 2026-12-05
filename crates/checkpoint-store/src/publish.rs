@@ -711,7 +711,26 @@ impl Publisher {
         // pathFor's regex gate over the address we just computed — always
         // true for sha256_hex output, kept because the gate owns the code.
         let hash = ContentHash::new(sha256_hex(bytes))?;
+        self.publish_object(
+            label,
+            bytes,
+            hash,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    fn publish_object(
+        &self,
+        label: &str,
+        bytes: &[u8],
+        hash: ContentHash,
+        #[cfg(target_os = "linux")] batch_staging: Option<
+            &checkpoint_fs::rooted::PublicationStaging<'_, checkpoint_fs::PlatformDir>,
+        >,
+    ) -> Result<PublishedReceipt, CheckpointError> {
         let size = bytes.len() as u64;
+        let shard_rel = format!("objects/{}", hash.shard());
         // Dedup verification is ROLE-DERIVED: the expected size is exactly
         // this call's payload length (see `verified_object_at_address`).
         let mut repaired = None;
@@ -722,10 +741,15 @@ impl Publisher {
                 // between its rename and the shard directory fsync, and the
                 // caller is about to name it in something durable.
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                self.root
-                    .sync_directory(&format!("objects/{}", hash.shard()))?;
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                self.sync_reused_publication(&format!("objects/{}", hash.shard()))?;
+                self.root.sync_directory(&shard_rel)?;
+                #[cfg(target_os = "macos")]
+                self.sync_reused_publication(&shard_rel)?;
+                #[cfg(target_os = "linux")]
+                if batch_staging.is_some() {
+                    self.root.sync_directory(&shard_rel)?;
+                } else {
+                    self.sync_reused_publication(&shard_rel)?;
+                }
                 crate::seam::crash_point("save:dest-synced");
                 #[cfg(target_os = "macos")]
                 self.root.revalidate_binding()?;
@@ -740,7 +764,7 @@ impl Publisher {
             AddressVerdict::Corrupt => {
                 // REPAIR (module doc): we hold bytes that hash to this
                 // address; file the damaged bytes, then republish below.
-                let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
+                let rel = format!("{shard_rel}/{}", hash.as_str());
                 let moved = self.quarantine_damaged(&hash, &rel)?;
                 repaired = Some(RepairedObject {
                     quarantined: moved.path,
@@ -757,9 +781,14 @@ impl Publisher {
         // a handle-relative rename + post-promote visibility verification.
         // Any failure sweeps the staging file through the pinned tmp handle
         // (StagedPublication's Drop) and propagates.
-        let shard_rel = format!("objects/{}", hash.shard());
         let options = object_publish_options(hash.as_str(), size);
         let published = try_staging_name(self.entropy.as_ref(), label).and_then(|staging| {
+            #[cfg(target_os = "linux")]
+            if let Some(parent) = batch_staging {
+                return parent
+                    .stage_named(&staging, bytes, options)?
+                    .promote_defer_source_sync(&shard_rel, hash.as_str(), options);
+            }
             self.root
                 .stage_named_publication("tmp", &staging, bytes, options)
                 .and_then(|staged| staged.promote(&shard_rel, hash.as_str(), options))
@@ -770,7 +799,7 @@ impl Publisher {
             // occupies the address this refuses and changes nothing) and
             // let the original failure stand.
             if let Some((target, staged_removal)) = &undo {
-                let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
+                let rel = format!("{shard_rel}/{}", hash.as_str());
                 let _ = self
                     .root
                     .restore_staged_removal(&rel, target, staged_removal);

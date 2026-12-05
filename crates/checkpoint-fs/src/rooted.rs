@@ -414,9 +414,9 @@ pub struct StreamOutcome {
     pub bytes: u64,
 }
 
-/// The result of a durable publication: whether the parent-directory fsync
-/// actually ran (R5 — `false` is the honest win32 answer; always `true` on
-/// this platform when fsync was requested).
+/// Whether the publication completed its directory durability barriers
+/// (R5). This is false when the caller deferred a barrier to the batch or
+/// when the backend cannot sync directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishOutcome {
     pub dir_synced: bool,
