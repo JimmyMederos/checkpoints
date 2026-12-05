@@ -52,9 +52,17 @@ struct Fixture {
 
 impl Fixture {
     fn with_floor(tag: &str, declare: impl FnOnce(&Path, &Path) -> PathBuf) -> Self {
+        Self::with_root_and_floor(tag, "project", declare)
+    }
+
+    fn with_root_and_floor(
+        tag: &str,
+        root_name: &str,
+        declare: impl FnOnce(&Path, &Path) -> PathBuf,
+    ) -> Self {
         let base = TempDir::new(tag);
         let store = open_store(&base.0);
-        let root = base.0.join("project");
+        let root = base.0.join(root_name);
         let source = base.0.join("source");
         write_file(&root.join("state/floor"), b"live floor");
         write_file(&root.join("state/stray"), b"floor stray");
@@ -287,7 +295,19 @@ fn assert_symlink_floor_contents(root: &Path) {
 
 #[cfg(target_os = "macos")]
 fn alternate_root_floor(tag: &str) -> Fixture {
-    Fixture::with_floor(tag, |base, _| base.join("Project/state"))
+    Fixture::with_root_and_floor(tag, "Projéct", |base, root| {
+        let case_alias = base.join("PROJÉCT");
+        let alias = if case_alias.is_dir() {
+            case_alias
+        } else {
+            base.join("Proje\u{301}ct")
+        };
+        assert_eq!(
+            fs::canonicalize(&alias).unwrap(),
+            fs::canonicalize(root).unwrap()
+        );
+        alias.join("state")
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -606,11 +626,11 @@ fn ignored_subtree_keeps_files_with_unicode_line_separators() {
     let root = base.0.join("project");
     let source = base.0.join("source");
     let store = open_store(&base.0);
-    write_file(&source.join(".ckptignore"), b"/private\n");
+    write_file(&source.join(".ckptignore"), "/privaté\n".as_bytes());
     write_file(&source.join("ordinary"), b"saved");
     let id = capture_files(&store, &source);
     let paths = ['\u{2028}', '\u{2029}', '\u{0085}']
-        .map(|separator| root.join(format!("PRIVATE/notes{separator}old")));
+        .map(|separator| root.join(format!("private\u{301}/notes{separator}old")));
     for path in &paths {
         write_file(path, b"private");
     }
