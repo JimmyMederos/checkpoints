@@ -19,7 +19,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::{Existing, ExistingGuard};
 
-use super::{crash_point, refuse, Site};
+use super::{apfs::EffectPaths, crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
 use crate::describe::{measure_content, RestoreIntent, RestorePhase};
 
@@ -90,6 +90,7 @@ pub(crate) fn phase_write_pass(
     let mut mode_repaired = Vec::new();
     let mut mode_unclaimed = Vec::new();
     let mut mode_unenforceable = Vec::new();
+    let paths = site.effect_paths();
 
     let entries = &site.plan.entries;
     let mut cursor = 0;
@@ -105,19 +106,21 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
-            let destination = site.effect_path(rel, true)?;
+            let destination = paths.path(rel, true)?;
             guard_write(site, destination)?;
             let replace_guard = replace_guard(site, destination)?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            match site.authority.publish_effect(
+            let published = site.authority.publish_effect(
                 &&NoBlobsAtThisSite,
                 &MaterializeEffect::PublishLink {
                     path: destination.to_string(),
                     target: target.clone(),
                 },
                 Some(&replace_guard as ExistingGuard<'_>),
-            ) {
+            );
+            paths.invalidate_parent(destination);
+            match published {
                 Ok(_) => {}
                 Err(failure) => {
                     if let Some(half_done) = half_done_refusal(site, &failure.error) {
@@ -166,7 +169,7 @@ pub(crate) fn phase_write_pass(
             1
         };
         let results = crate::engine::run_pool(&run, threads, |entry| {
-            let result = write_one_file(site, blobs, entry);
+            let result = write_one_file(site, &paths, blobs, entry);
             let failed = result.is_err();
             (result, failed)
         });
@@ -350,10 +353,11 @@ fn run_is_disjoint(run: &[&ManifestEntry]) -> bool {
 /// pool inline, so the seam still sees one effect at a time).
 fn write_one_file(
     site: &Site<'_>,
+    paths: &EffectPaths<'_>,
     blobs: Option<&BlobReader>,
     entry: &ManifestEntry,
 ) -> Result<FileOutcome, CheckpointError> {
-    let rel = site.effect_path(entry.path(), true)?;
+    let rel = paths.path(entry.path(), true)?;
     guard_write(site, rel)?;
     let ManifestEntry::File {
         digest, size, mode, ..
@@ -427,11 +431,13 @@ fn write_one_file(
         claimed_mode: *mode,
     };
     let replace_guard = replace_guard(site, rel)?;
-    match site.authority.publish_effect(
+    let published = site.authority.publish_effect(
         &&CasBlobs(blob_reader),
         &effect,
         Some(&replace_guard as ExistingGuard<'_>),
-    ) {
+    );
+    paths.invalidate_parent(rel);
+    match published {
         Ok(_) => {}
         Err(failure) => {
             if let Some(half_done) = half_done_refusal(site, &failure.error) {

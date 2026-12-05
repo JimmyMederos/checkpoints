@@ -381,11 +381,8 @@ pub(crate) struct Site<'a> {
 }
 
 impl Site<'_> {
-    fn effect_path<'a>(&'a self, path: &'a str, write: bool) -> Result<&'a str, CheckpointError> {
-        match self.apfs {
-            Some(bindings) => bindings.path(self.rooted, path, write),
-            None => Ok(path),
-        }
+    fn effect_paths(&self) -> apfs::EffectPaths<'_> {
+        apfs::EffectPaths::new(self.rooted, self.apfs)
     }
 }
 

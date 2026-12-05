@@ -1,15 +1,20 @@
 //! Bind a conservative comparison to the names the live filesystem opens.
 //! Keep the manifest spelling for reporting and the listed spelling for I/O.
 
+mod siblings;
+
 use std::collections::{HashMap, HashSet};
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::apfs::ApfsNamePolicy;
-use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir};
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformRootedDir};
 
 use super::RestorePlan;
 use crate::apfs::{collision, join, unproven, validate_path, validate_paths, Names, ObservedPaths};
 use crate::LiveTreeAuthority;
+use siblings::Siblings;
+
+const LIST_BUDGET: ByteBudget = ByteBudget::custom("dir-entries", 1024 * 1024);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Identity {
@@ -37,13 +42,16 @@ fn list(
     parent: &str,
     policy: ApfsNamePolicy,
 ) -> Result<Names, CheckpointError> {
-    let budget = ByteBudget::custom("dir-entries", 1024 * 1024);
     let listing = if parent.is_empty() {
-        root.walk_list(&root.walk_root()?, ".", budget)?
+        root.walk_list(&root.walk_root()?, ".", LIST_BUDGET)?
     } else {
-        root.read_dir_bounded(parent, budget)?
+        root.read_dir_bounded(parent, LIST_BUDGET)?
             .ok_or_else(|| unproven(parent))?
     };
+    Ok(index_directory(listing, policy))
+}
+
+fn index_directory(listing: Vec<DirEntryInfo>, policy: ApfsNamePolicy) -> Names {
     let mut names = Names::default();
     for item in listing {
         // This comparison never invents a UTF-8 spelling for an undecodable
@@ -53,7 +61,7 @@ fn list(
             names.insert(policy, name);
         }
     }
-    Ok(names)
+    names
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,70 +256,6 @@ impl Bindings {
         }))
     }
 
-    pub(super) fn path<'a>(
-        &'a self,
-        root: &PlatformRootedDir,
-        path: &'a str,
-        write: bool,
-    ) -> Result<&'a str, CheckpointError> {
-        let target = if write {
-            self.writes.get(path)
-        } else {
-            self.deletes.get(path)
-        }
-        .ok_or_else(|| unproven(path))?;
-        for binding in &target.components {
-            let (parent, name) = binding
-                .listed
-                .rsplit_once('/')
-                .unwrap_or(("", &binding.listed));
-            if identity(root, &binding.listed)? != Some(binding.identity)
-                || list(root, parent, self.policy)?.find(self.policy, name) != Ok(Some(name))
-            {
-                return Err(unproven(&binding.listed));
-            }
-            if let Some(alias) = &binding.alias {
-                if identity(root, alias)? != Some(binding.identity) {
-                    return Err(unproven(alias));
-                }
-            }
-        }
-        if let Some(vacant) = &target.vacant {
-            // A previously absent part can now be a directory created by an
-            // earlier write. Expect its exact spelling before descending.
-            let start = vacant.len();
-            for (end, _) in target
-                .path
-                .match_indices('/')
-                .filter(|(at, _)| *at >= start)
-                .chain(std::iter::once((target.path.len(), "")))
-            {
-                let prefix = &target.path[..end];
-                let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", prefix));
-                let names = list(root, parent, self.policy)?;
-                let found = names.find(self.policy, name);
-                match (identity(root, prefix)?, found) {
-                    (None, Ok(None)) => break,
-                    (Some(found), Ok(Some(listed)))
-                        if write
-                            && end != target.path.len()
-                            && found.kind == EntryKind::Dir
-                            && listed == name => {}
-                    (Some(directory), Ok(None))
-                        if write
-                            && end != target.path.len()
-                            && directory.kind == EntryKind::Dir
-                            // Another writer in this run can create a shared
-                            // parent between the listing and the lookup.
-                            && list(root, parent, self.policy)?.find(self.policy, name)
-                                == Ok(Some(name)) => {}
-                    _ => return Err(unproven(prefix)),
-                }
-            }
-        }
-        Ok(&target.path)
-    }
-
     /// Listed spelling from admission, usable even after the leaf is gone.
     pub(super) fn delete_spelling<'a>(&'a self, path: &'a str) -> &'a str {
         self.deletes
@@ -336,19 +280,234 @@ impl Bindings {
         paths.dedup();
         paths
     }
+}
 
-    pub(super) fn check_husk(
+/// Reusable sibling listings for one execution pass. Plan and rescue
+/// witnesses stay separate from the listings used to recheck their names.
+pub(super) struct EffectPaths<'a> {
+    root: &'a PlatformRootedDir,
+    bindings: Option<&'a Bindings>,
+    siblings: Option<Siblings>,
+}
+
+impl<'a> EffectPaths<'a> {
+    pub(super) fn new(root: &'a PlatformRootedDir, bindings: Option<&'a Bindings>) -> Self {
+        #[cfg(target_os = "macos")]
+        let siblings =
+            (bindings.is_some() && root.apfs_name_policy().is_some()).then(Siblings::default);
+        #[cfg(not(target_os = "macos"))]
+        let siblings = None;
+        Self {
+            root,
+            bindings,
+            siblings,
+        }
+    }
+
+    pub(super) fn path<'p>(
+        &'p self,
+        path: &'p str,
+        write: bool,
+    ) -> Result<&'p str, CheckpointError> {
+        let Some(bindings) = self.bindings else {
+            return Ok(path);
+        };
+        let root = self.root;
+        let target = if write {
+            bindings.writes.get(path)
+        } else {
+            bindings.deletes.get(path)
+        }
+        .ok_or_else(|| unproven(path))?;
+        for binding in &target.components {
+            let (parent, name) = binding
+                .listed
+                .rsplit_once('/')
+                .unwrap_or(("", &binding.listed));
+            if identity(root, &binding.listed)? != Some(binding.identity)
+                || !self.is_listed(bindings.policy, parent, name)?
+            {
+                return Err(unproven(&binding.listed));
+            }
+            if let Some(alias) = &binding.alias {
+                if identity(root, alias)? != Some(binding.identity) {
+                    return Err(unproven(alias));
+                }
+            }
+        }
+        if let Some(vacant) = &target.vacant {
+            // A previously absent part can now be a directory created by an
+            // earlier write. Expect its exact spelling before descending.
+            let start = vacant.len();
+            for (end, _) in target
+                .path
+                .match_indices('/')
+                .filter(|(at, _)| *at >= start)
+                .chain(std::iter::once((target.path.len(), "")))
+            {
+                let prefix = &target.path[..end];
+                let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+                let listed = self.is_listed(bindings.policy, parent, name)?;
+                match (identity(root, prefix)?, listed) {
+                    (None, false) => break,
+                    (Some(found), true)
+                        if write && end != target.path.len() && found.kind == EntryKind::Dir => {}
+                    (Some(directory), false)
+                        if write
+                            && end != target.path.len()
+                            && directory.kind == EntryKind::Dir
+                            // Another writer in this run can create a shared
+                            // parent between the listing and the lookup.
+                            && self.is_listed(bindings.policy, parent, name)? => {}
+                    _ => return Err(unproven(prefix)),
+                }
+            }
+        }
+        Ok(&target.path)
+    }
+
+    fn is_listed(
         &self,
-        root: &PlatformRootedDir,
-        path: &str,
-    ) -> Result<(), CheckpointError> {
+        policy: ApfsNamePolicy,
+        parent: &str,
+        name: &str,
+    ) -> Result<bool, CheckpointError> {
+        Siblings::is_listed(self.siblings.as_ref(), self.root, policy, parent, name)
+    }
+
+    pub(super) fn invalidate_parent(&self, path: &str) {
+        if let Some(siblings) = &self.siblings {
+            siblings.invalidate_parent(path);
+        }
+    }
+
+    pub(super) fn check_husk(&self, path: &str) -> Result<(), CheckpointError> {
+        let Some(bindings) = self.bindings else {
+            return Ok(());
+        };
         let mut parent = String::new();
         for name in path.split('/') {
-            if list(root, &parent, self.policy)?.find(self.policy, name) != Ok(Some(name)) {
+            if !self.is_listed(bindings.policy, &parent, name)? {
                 return Err(unproven(path));
             }
             parent = join(&parent, name);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use std::fs::{self, File, FileTimes};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use checkpoint_format::sha256_hex;
+
+    use super::*;
+    use crate::announce::ManifestEntry;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn unchanged_sibling_indexes_are_built_once_per_directory_per_pass() {
+        let temp = std::env::temp_dir();
+        fs::create_dir_all(&temp).unwrap();
+        let path = temp.join(format!(
+            "ckpt-apfs-index-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let mut entries = Vec::new();
+        for dir in ["a", "b"] {
+            fs::create_dir(scratch.0.join(dir)).unwrap();
+            for index in 0..64 {
+                let path = format!("{dir}/{index}");
+                fs::write(scratch.0.join(&path), b"x").unwrap();
+                entries.push(ManifestEntry::File {
+                    path,
+                    digest: sha256_hex(b"x"),
+                    size: 1,
+                    mode: None,
+                });
+            }
+        }
+        let vacant = "a/widget";
+        entries.push(ManifestEntry::File {
+            path: vacant.into(),
+            digest: sha256_hex(b"x"),
+            size: 1,
+            mode: None,
+        });
+        let rooted = PlatformRootedDir::open(&scratch.0).unwrap();
+        let mut authority = LiveTreeAuthority::from_rooted(rooted, &scratch.0).unwrap();
+        authority.apfs_names = Some(ApfsNamePolicy::CONSERVATIVE);
+        let plan = RestorePlan {
+            delete_paths: Vec::new(),
+            source_tip: None,
+            entries,
+            store_root_real: None,
+            floor_paths: Vec::new(),
+            protected_by_boundary: Vec::new(),
+            inert_by_boundary: Vec::new(),
+            root_override: None,
+        };
+        let bindings = Bindings::probe(&authority, &plan).unwrap().unwrap();
+        let new_pass = || {
+            let paths = EffectPaths::new(authority.rooted(), Some(&bindings));
+            // Exercise the cache on Linux using its real directory stamps as
+            // well. Live Linux restore does not use APFS names.
+            #[cfg(target_os = "linux")]
+            let paths = EffectPaths {
+                siblings: Some(Siblings::default()),
+                ..paths
+            };
+            paths
+        };
+        let paths = new_pass();
+        let scans = || paths.siblings.as_ref().unwrap().scans();
+        for entry in &plan.entries {
+            assert_eq!(paths.path(entry.path(), true).unwrap(), entry.path());
+        }
+        assert_eq!(scans(), 3, "one scan each for the root, a, and b");
+
+        // A new sibling invalidates even a warm snapshot. Set a different
+        // mtime explicitly so this test does not depend on clock resolution.
+        fs::write(scratch.0.join("a/Widget"), b"late").unwrap();
+        File::open(scratch.0.join("a"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH))
+            .unwrap();
+        assert_eq!(
+            paths.path(vacant, true).unwrap_err().code,
+            "restore/apfs-name-unproven"
+        );
+        assert_eq!(scans(), 4, "only the changed directory was rescanned");
+
+        paths.invalidate_parent("b/0");
+        assert_eq!(paths.path("b/1", true).unwrap(), "b/1");
+        assert_eq!(
+            scans(),
+            5,
+            "a pass's own namespace change invalidates its parent"
+        );
+
+        let next_pass = new_pass();
+        assert_eq!(next_pass.path("b/1", true).unwrap(), "b/1");
+        assert_eq!(
+            next_pass.siblings.as_ref().unwrap().scans(),
+            2,
+            "a new pass starts with fresh snapshots"
+        );
     }
 }
