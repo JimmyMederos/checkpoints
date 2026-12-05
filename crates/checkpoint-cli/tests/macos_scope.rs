@@ -355,7 +355,8 @@ fn a_volume_mounted_inside_the_project_is_not_saved_and_save_says_so() {
 /// A volume mounted over a listed directory AFTER the walk listed the tree
 /// and before the files are read (`save:walked-before-read`): the content
 /// read refuses to cross it, so its bytes never enter a checkpoint under the
-/// listed directory's names.
+/// listed directory's names. A live restore authority also refuses the
+/// mounted path through the handle it acquired before the mount.
 #[test]
 fn a_volume_mounted_after_the_listing_is_never_read() {
     if std::env::var_os("CKPT_TEST_HDIUTIL").is_none_or(|v| v != "1") {
@@ -393,6 +394,14 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
     std::fs::write(staging.join("notes.txt"), b"IMAGE BYTES\n").unwrap();
     hdiutil(&["detach", staging.to_str().unwrap()]);
 
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&project).unwrap();
+    let authority = checkpoint_reconcile::LiveTreeAuthority::from_rooted(rooted, &project).unwrap();
+    let own_notes = Some(checkpoint_format::sha256_hex(b"the project's own notes\n"));
+    assert_eq!(
+        authority.hash_file_observed("sub/notes.txt").unwrap(),
+        own_notes
+    );
+
     let signal = scratch.0.join("paused");
     let release = scratch.0.join("go");
     let child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
@@ -428,6 +437,7 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
         b"IMAGE BYTES\n",
         "the image is not mounted over sub"
     );
+    let mounted_hash = authority.hash_file_observed("sub/notes.txt");
     std::fs::write(&release, b"").unwrap();
     let output = child.wait_with_output().expect("wait for ckpt save");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -445,6 +455,12 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
     // Nothing was recorded: with the image gone, the project saves its own
     // notes.
     drop(attached);
+    let blocked = mounted_hash.expect_err("the live restore authority read through the mount");
+    assert_eq!(blocked.code, "fs/mount-boundary", "{blocked}");
+    assert_eq!(
+        authority.hash_file_observed("sub/notes.txt").unwrap(),
+        own_notes
+    );
     let log = ckpt(&project, &["log"]);
     assert!(!log.stdout.contains("late mount"), "{}", log.stdout);
     ok(&project, &["save", "-m", "after"]);
