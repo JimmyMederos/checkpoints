@@ -42,7 +42,9 @@ fn main() {
 
 fn run_all() -> Result<(), String> {
     seam_files_restored_current_unmoved()?;
-    coverage_law()
+    coverage_law()?;
+    println!("{SEAM}: ok");
+    Ok(())
 }
 
 struct World {

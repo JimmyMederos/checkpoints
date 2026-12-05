@@ -365,6 +365,14 @@ pub fn open_restore(
             };
             if lineage.target.verb != verb {
                 let other = &lineage.target.verb;
+                if cfg!(target_os = "macos") && other == checkpoint_reconcile::VERB_TAKE {
+                    return Err(blocked(
+                        "restore/wrong-verb-for-record",
+                        "",
+                        &prior,
+                        store_root,
+                    ));
+                }
                 return Err(refusal(
                     "restore/wrong-verb-for-record",
                     format!(

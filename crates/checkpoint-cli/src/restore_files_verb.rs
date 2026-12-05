@@ -13,6 +13,7 @@ use checkpoint_reconcile::announce::{
 use checkpoint_reconcile::consequence_json::{announcement_json, assessment_json};
 use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::RestoreRun;
+use checkpoint_verbs::load::restore_preview_command;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
 
 use crate::args::ParsedArgs;
@@ -83,11 +84,14 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         thresholds: RESTORE_THRESHOLDS,
         run: &RestoreRun::default(),
     })?;
-    let recover = format!(
-        "run `ckpt restore-files {} --root {} --dry-run` first",
-        positional_ref.unwrap_or(""),
-        target_root.display()
+    let preview = restore_preview_command(
+        "restore-files",
+        positional_ref,
+        parsed.flag("root").map(Path::new),
+        None,
+        parsed.flag_bool("accept-different-root"),
     );
+    let recover = format!("run `{preview}` first");
     present(parsed, &outcome, &recover, None, stdout)
 }
 

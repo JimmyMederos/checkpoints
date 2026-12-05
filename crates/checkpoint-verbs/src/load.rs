@@ -356,13 +356,14 @@ where
     };
     if let Some(authority) = &authority {
         bind_root(run, authority)?;
+        #[cfg(target_os = "macos")]
+        authority.require_apfs_restore_destination()?;
     }
     let files = prepare_files(
         publisher,
         name,
         &record_id,
-        root,
-        authority.as_ref(),
+        target_root_for_open.as_deref().zip(authority.as_ref()),
         accept_different_root,
     )?;
 
@@ -476,8 +477,10 @@ where
         plan, target_root, ..
     } = &restored_files.planned;
 
-    let authority = open_authority(target_root)?;
-    bind_root(run, &authority)?;
+    checkpoint_format::seam::pause_point("load:files-planned-before-preview");
+    let authority = authority
+        .as_ref()
+        .expect("files planned through the held root");
     let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
     if run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
@@ -501,7 +504,7 @@ where
         dry_run: true,
     };
     let preview = execute_restore_with(
-        &authority,
+        authority,
         plan,
         &args,
         None,
@@ -563,6 +566,13 @@ where
                 target_root,
                 &announcement,
                 &assessment,
+                &restore_preview_command(
+                    "load",
+                    Some(name),
+                    root,
+                    expect_tip,
+                    accept_different_root,
+                ),
             )?,
         ));
     }
@@ -575,13 +585,7 @@ where
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
-    let token = confirm_plan(
-        &authority,
-        plan,
-        Some(captured),
-        thresholds,
-        confirm_unusual,
-    )?;
+    let token = confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
@@ -595,7 +599,7 @@ where
         execute_restore_with
     };
     let executed = execute(
-        &authority,
+        authority,
         plan,
         &real_args,
         Some(&token),
@@ -689,13 +693,11 @@ where
 /// Read the files half of the checkpoint a head names, without touching a
 /// thing. A pruned tip is answered as cannot-tell rather than "no files
 /// lane": the record's bytes are what would say which lanes it carried.
-#[allow(clippy::too_many_arguments)]
 fn prepare_files(
     publisher: &Publisher,
     head_name: &str,
     record_id: &RecordId,
-    root: Option<&Path>,
-    authority: Option<&LiveTreeAuthority>,
+    destination: Option<(&Path, &LiveTreeAuthority)>,
     accept_different_root: bool,
 ) -> Result<FilesHalf, checkpoint_format::CheckpointError> {
     let records = records_reader(publisher);
@@ -750,8 +752,8 @@ fn prepare_files(
     // THE TARGET ROOT IS NOT INFERRED HERE. A caller that means "here"
     // says so; what makes the caller's choice safe is the ROOT IDENTITY
     // the manifest carries.
-    let root_path = match root {
-        Some(r) => r.to_path_buf(),
+    let (root_resolved, authority) = match destination {
+        Some(destination) => destination,
         None => {
             return Err(refuse(
                 "load/no-root",
@@ -760,7 +762,6 @@ fn prepare_files(
             ))
         }
     };
-    let root_resolved = checkpoint_capture::walk::lexical_resolve(&root_path);
     let store_root_real = publisher.paths().root.clone();
 
     // Floors come from the checkpoint itself, never from a flag. ONLY an
@@ -769,28 +770,20 @@ fn prepare_files(
     // swallowing it would silently drop the protections it carried.
     let floor_paths =
         match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE).map_err(flatten)? {
-            Some(state_payload) => {
-                floors_inside_root_for(&root_resolved, &state_floor_rows(&state_payload), authority)
-            }
+            Some(state_payload) => floors_inside_root_for(
+                root_resolved,
+                &state_floor_rows(&state_payload),
+                Some(authority),
+            ),
             None => Vec::new(),
         };
 
     // The caller acquired the authority BEFORE this function ran; observe
     // through ITS handle so plan and execution share one witness.
-    let authority = match authority {
-        Some(a) => a,
-        None => {
-            return Err(refuse(
-                "load/no-root",
-                "loading a save file that carries files needs an acquired live-tree authority",
-                JsonObject::new(),
-            ))
-        }
-    };
     let mut planned = build_restore_plan(
         publisher,
         &payload,
-        &root_resolved,
+        root_resolved,
         authority,
         Some(&store_root_real),
         floor_paths,
@@ -868,6 +861,7 @@ fn ceremony_detail(
     root: &Path,
     announcement: &Announcement,
     assessment: &Assessment,
+    preview_command: &str,
 ) -> Result<JsonObject, checkpoint_format::CheckpointError> {
     let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
     let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
@@ -899,8 +893,36 @@ fn ceremony_detail(
         (
             "recover",
             str(&format!(
-                "run `ckpt load {head_name} --dry-run` first — it prints the whole plan and touches nothing"
+                "run `{preview_command}` first — it prints the whole plan and touches nothing"
             )),
         ),
     ]))
+}
+
+/// A preview of the same restore, with the destination and source pin carried over.
+pub fn restore_preview_command(
+    verb: &str,
+    reference: Option<&str>,
+    root: Option<&Path>,
+    expect_tip: Option<&str>,
+    accept_different_root: bool,
+) -> String {
+    let mut command = format!("ckpt {verb}");
+    if let Some(reference) = reference {
+        command.push(' ');
+        command.push_str(reference);
+    }
+    if let Some(root) = root {
+        command.push_str(" --root ");
+        command.push_str(&checkpoint_format::shell_quote(&root.to_string_lossy()));
+    }
+    if let Some(tip) = expect_tip.filter(|tip| !tip.is_empty()) {
+        command.push_str(" --at ");
+        command.push_str(&checkpoint_format::shell_quote(tip));
+    }
+    if accept_different_root {
+        command.push_str(" --accept-different-root");
+    }
+    command.push_str(" --dry-run");
+    command
 }

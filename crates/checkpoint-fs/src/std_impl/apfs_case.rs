@@ -16,16 +16,21 @@ use super::StdDir;
 use crate::apfs::ApfsNamePolicy;
 
 impl StdDir {
+    /// The filesystem name reported for this held directory.
+    pub(crate) fn filesystem_type(&self) -> std::io::Result<String> {
+        let stat = rustix::fs::fstatfs(&self.file).map_err(std::io::Error::from)?;
+        let bytes: Vec<u8> = stat
+            .f_fstypename
+            .iter()
+            .take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8)
+            .collect();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// The APFS comparison policy for this held directory, or `None` when
     /// the directory is not on APFS.
     pub(crate) fn apfs_name_policy(&self) -> Option<ApfsNamePolicy> {
-        let stat = rustix::fs::fstatfs(&self.file).ok()?;
-        if !stat
-            .f_fstypename
-            .starts_with(&[b'a' as _, b'p' as _, b'f' as _, b's' as _, 0])
-        {
-            return None;
-        }
-        Some(ApfsNamePolicy::CONSERVATIVE)
+        (self.filesystem_type().ok()?.as_str() == "apfs").then_some(ApfsNamePolicy::CONSERVATIVE)
     }
 }

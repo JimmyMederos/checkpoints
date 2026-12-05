@@ -75,16 +75,10 @@ pub(crate) fn resolution_flag(
 }
 
 /// A refusal to confirm names the command that was run, not the plain verb.
-fn recover_with(error: CliError, command: &str) -> CliError {
+fn recover_with(error: CliError, preview_hint: &str) -> CliError {
     match error {
         CliError::Checkpoint(mut error) if error.code == "ceremony/confirmation-required" => {
-            error.detail.set(
-                "recover",
-                JsonValue::from(format!(
-                    "run `{command} --dry-run` first — it prints the whole plan and touches \
-                     nothing"
-                )),
-            );
+            error.detail.set("recover", JsonValue::from(preview_hint));
             CliError::Checkpoint(error)
         }
         other => other,
@@ -224,6 +218,15 @@ pub(crate) fn cmd_resolve(
     let confirm_unusual = parsed.flag_bool("confirm-unusual");
     let accept_different_root = parsed.flag_bool("accept-different-root");
     let dry_run = parsed.flag_bool("dry-run");
+    let preview = checkpoint_verbs::load::restore_preview_command(
+        verb,
+        Some(resolution.flag()),
+        None,
+        None,
+        accept_different_root,
+    );
+    let preview_hint =
+        format!("run `{preview}` first — it prints the whole plan and touches nothing");
 
     match (verb, resolution) {
         ("load", Resolution::Continue) => {
@@ -240,7 +243,7 @@ pub(crate) fn cmd_resolve(
                 DEFAULT_DELETE_THRESHOLDS,
                 &run,
             )
-            .map_err(|e| recover_with(e.into(), &command))?;
+            .map_err(|e| recover_with(e.into(), &preview_hint))?;
             render_load(parsed, &outcome, Some((name, &headline)), stdout)
         }
         ("take", _) => {
@@ -268,7 +271,7 @@ pub(crate) fn cmd_resolve(
                 DEFAULT_DELETE_THRESHOLDS,
                 &run,
             )
-            .map_err(|e| recover_with(e.into(), &command))?;
+            .map_err(|e| recover_with(e.into(), &preview_hint))?;
             render_take(parsed, &outcome, Some(name), Some(&headline), stdout)
         }
         // `restore-files` of either kind, and an abort of a `load` (a load
@@ -296,10 +299,7 @@ pub(crate) fn cmd_resolve(
             present(
                 parsed,
                 &outcome,
-                &format!(
-                    "run `{command} --dry-run` first — it prints the whole plan and touches \
-                     nothing"
-                ),
+                &preview_hint,
                 Some(&Resolving {
                     command: &command,
                     resolution: name,
@@ -336,5 +336,33 @@ fn confirmed_recovery_commands_pass_cli_resolution_validation() {
         assert_eq!(parsed.command, verb);
         assert!(parsed.flag_bool("yes"));
         assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn macos_dispatches_the_printed_restore_recovery_commands() {
+    use crate::platform_scope::{refuse_unsupported_verbs_on, Platform};
+
+    for verb in ["load", "restore-files"] {
+        for resolution in [Resolution::Continue, Resolution::Abort] {
+            for command in [
+                resolution.command(verb),
+                format!("{} --dry-run", resolution.command(verb)),
+                resolution.confirmed_command(verb),
+            ] {
+                let argv = command
+                    .split_whitespace()
+                    .skip(1)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let parsed = crate::args::parse_args(&argv).unwrap();
+                crate::args::reject_unknown_flags(&parsed).unwrap();
+                crate::help::reject_flags_the_command_does_not_take(&parsed).unwrap();
+                assert_eq!(parsed.command, verb);
+                assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
+                refuse_unsupported_verbs_on(Platform::MacOs, &parsed).unwrap();
+            }
+        }
     }
 }

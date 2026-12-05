@@ -3,6 +3,108 @@ use checkpoint_format::JsonValue;
 use super::support::{initialize, run, run_paused, tree_bytes, TempDir};
 
 #[test]
+fn load_keeps_the_root_it_planned_through_when_the_path_is_replaced_before_preview() {
+    let temp = TempDir::new("load-initial-root-swap");
+    initialize(&temp.0);
+    let root = temp.0.join("work");
+    let original = temp.0.join("original");
+    std::fs::write(root.join("one.txt"), b"working bytes").unwrap();
+    let before = tree_bytes(&temp.0.join(".checkpoints"));
+    let out = run_paused(
+        &temp.0,
+        "load:files-planned-before-preview",
+        &[
+            "load",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        || {
+            std::fs::rename(&root, &original).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            // A replacement with the same bytes can satisfy plan checks.
+            std::fs::write(root.join("one.txt"), b"working bytes").unwrap();
+        },
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("restore/root-identity-changed"),
+        "{}",
+        out.stderr
+    );
+    for dir in [root, original] {
+        assert_eq!(
+            std::fs::read(dir.join("one.txt")).unwrap(),
+            b"working bytes"
+        );
+    }
+    assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before);
+}
+
+#[test]
+fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
+    let temp = TempDir::new("restore-confirmation-root");
+    initialize(&temp.0);
+    let root = "./Work Disk/project";
+    std::fs::create_dir_all(temp.0.join(root)).unwrap();
+    std::fs::write(temp.0.join(root).join("one.txt"), b"working bytes").unwrap();
+    let before = tree_bytes(&temp.0);
+
+    for (verb, refusal) in [
+        ("load", "ceremony/confirmation-required"),
+        ("restore-files", "cli/no-confirmation"),
+    ] {
+        let out = run(
+            &temp.0,
+            &[
+                verb,
+                "main",
+                "--root",
+                root,
+                "--accept-different-root",
+                "--json",
+            ],
+        );
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        let envelope = checkpoint_format::parse_json(&out.stdout).unwrap();
+        let envelope = envelope.as_object().unwrap();
+        assert_eq!(
+            envelope.get("code").and_then(JsonValue::as_str),
+            Some(refusal)
+        );
+        let details = envelope.get("details").unwrap().as_object().unwrap();
+        let hint = details.get("recover").and_then(JsonValue::as_str).unwrap();
+        let command = hint.split('`').nth(1).unwrap();
+        assert_eq!(
+            command,
+            format!("ckpt {verb} main --root '{root}' --accept-different-root --dry-run")
+        );
+        #[cfg(unix)]
+        {
+            let command = command.replacen(
+                "ckpt",
+                &checkpoint_format::shell_quote(super::support::BIN),
+                1,
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&temp.0)
+                .env_remove("CHECKPOINT_ENV_KEY")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(tree_bytes(&temp.0), before);
+    }
+}
+
+#[test]
 fn load_swapped_root_after_planning_refuses_without_store_or_tree_effects() {
     let temp = TempDir::new("load-root-swap");
     initialize(&temp.0);

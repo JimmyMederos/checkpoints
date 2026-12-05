@@ -161,9 +161,8 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     args::reject_unknown_flags(&parsed)?;
     help::reject_flags_the_command_does_not_take(&parsed)?;
 
-    // Verbs this platform does not run yet (workspace verbs on Windows,
-    // everything but init, save and the reading verbs on macOS) refuse here, from the command line alone: before store discovery, a
-    // lock, or any look at a tree.
+    // Verbs outside this platform's scope refuse from the command line
+    // alone, before store discovery, a lock, or any look at a tree.
     platform_scope::refuse_unsupported_verbs(&parsed)?;
 
     // Every verb that takes the store lock waits for it, this long. The

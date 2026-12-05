@@ -137,18 +137,9 @@ impl Fixture {
     }
 
     fn assert_refuses(&self, plan: &RestorePlan, code: &str) {
-        self.assert_refuses_in_modes(plan, code, [true, false]);
-    }
-
-    fn assert_refuses_in_modes(
-        &self,
-        plan: &RestorePlan,
-        code: &str,
-        modes: impl IntoIterator<Item = bool>,
-    ) {
         let store = snapshot(&self.store);
         let target = snapshot(&self.tree);
-        for dry_run in modes {
+        for dry_run in [true, false] {
             let err = execute_restore(
                 &self.authority,
                 plan,
@@ -532,7 +523,7 @@ fn an_unwritable_apfs_component_refuses_before_rescue() {
 }
 
 #[test]
-fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
+fn exfat_keeps_its_name_rules_and_refuses_restore_before_rescue() {
     fn image(args: &[&str]) {
         let output = Command::new("hdiutil").args(args).output().unwrap();
         assert!(
@@ -583,6 +574,10 @@ fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
         .is_none());
     assert!(fixture.authority.name_semantics().ntfs_names);
     assert!(fixture.authority.apfs_names().unwrap().folds_case());
+    fixture.assert_refuses(
+        &fixture.plan(vec![write("safe.txt")], &["delete-me"]),
+        "restore/unsupported-filesystem",
+    );
 
     let plan = plan_reconcile(
         &manifest(&["safe.txt", ".git/Config", ".GIT/config"]),
@@ -607,12 +602,6 @@ fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
         )
         .unwrap_err();
         assert_eq!(error.code, code);
-        fixture.assert_refuses_in_modes(
-            &fixture.plan(vec![write(name)], &["delete-me"]),
-            "restore/write-boundary-escape",
-            [true],
-        );
-        assert!(!fixture.tree.join("new-dir").exists());
     }
     let error = plan_reconcile(
         &manifest(&["Café", "Cafe\u{301}"]),
