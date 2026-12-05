@@ -2,7 +2,23 @@
 //! data only. Callers retain the original names for manifests and opens.
 
 use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
+use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
+
+#[cfg(feature = "test-apfs-key-count")]
+thread_local! {
+    static COMPARISON_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count all APFS component keys prepared on this thread by a test operation.
+#[cfg(feature = "test-apfs-key-count")]
+#[doc(hidden)]
+pub fn measure_comparison_keys<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    let before = COMPARISON_KEYS.with(std::cell::Cell::get);
+    let result = operation();
+    let after = COMPARISON_KEYS.with(std::cell::Cell::get);
+    (result, after - before)
+}
 
 /// APFS name rules witnessed from a directory handle. An inconclusive case
 /// probe uses the case-insensitive comparison.
@@ -11,10 +27,116 @@ pub struct ApfsNamePolicy {
     case_sensitive: bool,
 }
 
+/// The comparison for restore boundaries on a macOS destination.
+#[derive(Clone, Copy)]
+pub struct ApfsBoundaryPolicy {
+    pub names: ApfsNamePolicy,
+    pub fold_destination: bool,
+}
+
+pub enum ApfsBoundary {
+    Store,
+    Floor,
+    Metadata(&'static str),
+}
+
+impl ApfsBoundaryPolicy {
+    pub fn for_destination(probe: Option<ApfsNamePolicy>, names: crate::NameSemantics) -> Self {
+        Self {
+            names: probe.unwrap_or(ApfsNamePolicy::CONSERVATIVE),
+            fold_destination: probe.is_none() && names.folds_boundaries(),
+        }
+    }
+
+    pub fn strip_prefix<'a>(self, prefix: &Path, path: &'a Path) -> Option<&'a Path> {
+        self.names.strip_boundary_prefix(prefix, path).or_else(|| {
+            self.fold_destination
+                .then(|| crate::ntfs::strip_boundary_prefix_any_case(prefix, path))
+                .flatten()
+        })
+    }
+
+    pub fn protected_metadata_name(self, path: &str) -> Option<&'static str> {
+        self.names.protected_metadata_name(path).or_else(|| {
+            self.fold_destination
+                .then(|| crate::ntfs::protected_metadata_name_any_case(path))
+                .flatten()
+        })
+    }
+
+    pub fn protected_boundary(
+        self,
+        path: &str,
+        store: Option<&str>,
+        floors: &[String],
+    ) -> Option<ApfsBoundary> {
+        let contains = |prefix| {
+            self.names.contains(prefix, path)
+                || (self.fold_destination && crate::ntfs::prefix_contains_any_case(prefix, path))
+        };
+        if store.is_some_and(contains) {
+            Some(ApfsBoundary::Store)
+        } else if floors.iter().any(|floor| contains(floor)) {
+            Some(ApfsBoundary::Floor)
+        } else {
+            self.protected_metadata_name(path)
+                .map(ApfsBoundary::Metadata)
+        }
+    }
+
+    /// Prepare the relative path for repeated boundary comparisons. Equal
+    /// keys protect exactly the same paths under both active comparisons.
+    pub fn boundary_key(self, path: &str) -> ApfsBoundaryKey {
+        ApfsBoundaryKey {
+            whole_tree: path.is_empty(),
+            components: path
+                .split('/')
+                .map(|part| self.names.comparison_key(part))
+                .collect(),
+            destination: self
+                .fold_destination
+                .then(|| crate::ntfs::fold_for_ntfs(path)),
+        }
+    }
+}
+
+/// Comparison data for a root-relative store or floor boundary and its candidates.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApfsBoundaryKey {
+    whole_tree: bool,
+    components: Vec<ApfsNameKey>,
+    destination: Option<String>,
+}
+
+impl ApfsBoundaryKey {
+    /// Test a prepared boundary prefix against a prepared candidate. The
+    /// destination fold is a separate whole-prefix comparison.
+    pub fn contains(&self, path: &Self) -> bool {
+        self.whole_tree
+            || path
+                .components
+                .get(..self.components.len())
+                .is_some_and(|head| {
+                    self.components
+                        .iter()
+                        .zip(head)
+                        .all(|(a, b)| a.collides_with(b))
+                })
+            || self
+                .destination
+                .as_deref()
+                .zip(path.destination.as_deref())
+                .is_some_and(|(prefix, path)| {
+                    path.strip_prefix(prefix)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+                })
+    }
+}
+
 /// One or two comparison keys for a validated component. A collision on
 /// either corresponding key protects cases where lowercase and uppercase
 /// do not map a name the same way. Keep separate indexes for the two keys.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ApfsNameKey {
     primary: String,
     uppercase: Option<String>,
@@ -44,7 +166,13 @@ impl ApfsNameKey {
 }
 
 impl ApfsNamePolicy {
-    pub(crate) fn new(case_sensitive: bool) -> Self {
+    /// Conservative comparison when the destination's case behavior is unknown.
+    pub const CONSERVATIVE: Self = Self {
+        case_sensitive: false,
+    };
+
+    #[cfg(test)]
+    fn new(case_sensitive: bool) -> Self {
         Self { case_sensitive }
     }
 
@@ -58,6 +186,12 @@ impl ApfsNamePolicy {
     /// deliberately conservative even where the native volume accepts
     /// longer multibyte names.
     pub fn component_key(self, name: &str) -> Result<ApfsNameKey, CheckpointError> {
+        self.validate_component(name)?;
+        Ok(self.comparison_key(name))
+    }
+
+    /// Check the original spelling of a destination component.
+    pub fn validate_component(self, name: &str) -> Result<(), CheckpointError> {
         let invalid = if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0'])
         {
             Some("expected a single file name")
@@ -73,6 +207,14 @@ impl ApfsNamePolicy {
                 JsonObject::from([("name", JsonValue::from(name))]),
             ));
         }
+        Ok(())
+    }
+
+    /// Compare existing names and patterns without applying the write bound.
+    /// These keys are never passed back to the filesystem.
+    pub fn comparison_key(self, name: &str) -> ApfsNameKey {
+        #[cfg(feature = "test-apfs-key-count")]
+        COMPARISON_KEYS.with(|keys| keys.set(keys.get() + 1));
 
         // Removing an ignorable between two combining marks may change their
         // canonical order, so remove it before doing the final decomposition.
@@ -82,15 +224,62 @@ impl ApfsNamePolicy {
             .nfd()
             .collect();
         if self.case_sensitive {
-            return Ok(ApfsNameKey {
+            return ApfsNameKey {
                 primary: decomposed,
                 uppercase: None,
-            });
+            };
         }
         let lower = decomposed.to_lowercase();
-        Ok(ApfsNameKey {
+        ApfsNameKey {
             primary: lower.nfd().collect(),
             uppercase: Some(lower.to_uppercase().nfd().collect()),
+        }
+    }
+
+    pub fn same_component(self, a: &str, b: &str) -> bool {
+        a == b
+            || self
+                .comparison_key(a)
+                .collides_with(&self.comparison_key(b))
+    }
+
+    /// Does the relative prefix name this path or one of its ancestors?
+    pub fn contains(self, prefix: &str, path: &str) -> bool {
+        let mut parts = path.split('/');
+        prefix.is_empty()
+            || prefix
+                .split('/')
+                .all(|a| parts.next().is_some_and(|b| self.same_component(a, b)))
+    }
+
+    /// Strip an absolute boundary prefix component by component. This is a
+    /// conservative protection test, not proof of filesystem containment.
+    pub fn strip_boundary_prefix<'a>(self, prefix: &Path, path: &'a Path) -> Option<&'a Path> {
+        let mut rest = path.components();
+        for component in prefix.components() {
+            let found = rest.next()?;
+            if component == found {
+                continue;
+            }
+            let (Component::Normal(a), Component::Normal(b)) = (component, found) else {
+                return None;
+            };
+            if !self.same_component(a.to_str()?, b.to_str()?) {
+                return None;
+            }
+        }
+        Some(rest.as_path())
+    }
+
+    pub fn protected_metadata_name(self, rel: &str) -> Option<&'static str> {
+        use checkpoint_format::layout::{VCS_METADATA_NAMES, WORKSPACE_MARKER};
+        if self.same_component(rel.split('/').next().unwrap_or(""), WORKSPACE_MARKER) {
+            return Some(WORKSPACE_MARKER);
+        }
+        rel.split('/').find_map(|component| {
+            VCS_METADATA_NAMES
+                .into_iter()
+                .find(|name| self.same_component(component, name))
         })
     }
 }
