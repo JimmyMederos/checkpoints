@@ -97,7 +97,7 @@ pub(crate) fn phase_write_pass(
     while cursor < entries.len() {
         let entry = &entries[cursor];
         let rel = entry.path();
-        if site.plan.skips_write(rel) {
+        if site.skipped_writes.contains(rel) {
             cursor += 1;
             continue;
         }
@@ -155,7 +155,7 @@ pub(crate) fn phase_write_pass(
                 break;
             }
             cursor += 1;
-            if !site.plan.skips_write(next.path()) {
+            if !site.skipped_writes.contains(next.path()) {
                 run.push(next);
             }
         }

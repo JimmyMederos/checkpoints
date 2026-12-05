@@ -32,7 +32,7 @@ mod durability_tests;
 mod preview_tests;
 pub use rescue_check::hash_open_file;
 
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
@@ -79,11 +79,8 @@ pub struct RootOverrideEvidence {
 }
 
 impl RestorePlan {
-    fn skips_write(&self, path: &str) -> bool {
-        self.inert_by_boundary
-            .iter()
-            .chain(&self.protected_by_boundary)
-            .any(|(p, _)| p == path)
+    fn skipped_writes(&self) -> HashSet<&str> {
+        crate::describe::skipped_write_paths(&self.protected_by_boundary, &self.inert_by_boundary)
     }
 
     /// THE STABLE PLAN IDENTITY: a canonical digest
@@ -246,7 +243,7 @@ pub fn confirm_plan(
 ) -> Result<ConsentToken, CheckpointError> {
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
-    let (announcement, _) = build_announcement(authority, plan)?;
+    let (announcement, _) = build_announcement(authority, plan, &plan.skipped_writes())?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     // THE CEREMONY'S DOOR: an unusual or unanswerable set refuses right
     // here unless the explicit second confirmation was given.
@@ -362,6 +359,7 @@ pub(crate) struct Site<'a> {
     pub(crate) authority: &'a crate::LiveTreeAuthority,
     pub(crate) rooted: &'a checkpoint_fs::PlatformRootedDir,
     pub(crate) plan: &'a RestorePlan,
+    skipped_writes: &'a HashSet<&'a str>,
     apfs: Option<&'a apfs::Bindings>,
     /// The held `restore/` every record of this run is written through.
     pub(crate) control: &'a checkpoint_fs::PlatformRootedDir,
@@ -513,7 +511,8 @@ pub fn execute_restore_with<S: RescueSink>(
     // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
-    let (announcement, apfs) = build_announcement(authority, plan)?;
+    let skipped_writes = plan.skipped_writes();
+    let (announcement, apfs) = build_announcement(authority, plan, &skipped_writes)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
 
     // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
@@ -550,6 +549,7 @@ pub fn execute_restore_with<S: RescueSink>(
         authority,
         rooted: authority.rooted(),
         plan,
+        skipped_writes: &skipped_writes,
         apfs: apfs.as_ref(),
         control,
         root_real: authority.root_real().to_path_buf(),
@@ -584,7 +584,7 @@ pub fn execute_restore_with<S: RescueSink>(
         // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
         // and no interrupted restore (nothing was changed, and nothing blocks).
         checkpoint_format::seam::pause_point("restore:rescued-before-intent");
-        if apfs::Bindings::probe(authority, plan)? != apfs {
+        if apfs::Bindings::probe(authority, plan, &skipped_writes)? != apfs {
             return Err(crate::apfs::unproven(
                 "restore targets changed during rescue",
             ));
@@ -737,7 +737,7 @@ fn phase_dry_run(
     // Returns before any requirement only a destructive run has — no
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
-    let (announcement, _) = build_announcement(authority, plan)?;
+    let (announcement, _) = build_announcement(authority, plan, &plan.skipped_writes())?;
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
     preflight::refuse_if_blocked(authority, &announcement)?;
@@ -817,8 +817,9 @@ fn listed_deletes<'a>(
 fn build_announcement(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
+    skipped_writes: &HashSet<&str>,
 ) -> Result<(Announcement, Option<apfs::Bindings>), CheckpointError> {
-    let apfs = apfs::Bindings::probe(authority, plan)?;
+    let apfs = apfs::Bindings::probe(authority, plan, skipped_writes)?;
     let root_label = authority.root_real().to_string_lossy().to_string();
     let mut announcement = describe_delete_set(
         authority,

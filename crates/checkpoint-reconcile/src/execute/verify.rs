@@ -39,6 +39,11 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
             JsonObject::new(),
         )
     })?;
+    let is_writable = |path: &str| {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+        !site.skipped_writes.contains(path)
+    };
     let recreated_dirs = site
         .authority
         .apfs_names()
@@ -49,9 +54,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                 .entries
                 .iter()
                 .map(ManifestEntry::path)
-                .filter(|path| !site.plan.skips_write(path));
-            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-            let writes = writes.inspect(|_| record_step());
+                .filter(|path| is_writable(path));
             ObservedPaths::new(apfs, writes)
         });
     for path in &site.plan.delete_paths {
@@ -61,7 +64,8 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                 if meta.kind == checkpoint_fs::EntryKind::Dir
                     && recreated_dirs.as_ref().is_some_and(|dirs| {
                         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                        record_step();
+                        VERIFICATION_DIRECTORY_LOOKUPS
+                            .with(|lookups| lookups.set(lookups.get() + 1));
                         dirs.contains_directory(path)
                     }) => {}
             Ok(Some(_)) => return Err(unverified(path, "is still there")),
@@ -75,7 +79,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
     }
     for entry in &site.plan.entries {
         let rel = entry.path();
-        if site.plan.skips_write(rel) {
+        if !is_writable(rel) {
             continue;
         }
         match entry {
@@ -106,12 +110,8 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 thread_local! {
-    pub(super) static DIRECTORY_VERIFICATION_STEPS: std::cell::Cell<usize> = const {
-        std::cell::Cell::new(0)
-    };
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-fn record_step() {
-    DIRECTORY_VERIFICATION_STEPS.with(|steps| steps.set(steps.get() + 1));
+    pub(super) static VERIFICATION_BOUNDARY_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static VERIFICATION_DIRECTORY_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }

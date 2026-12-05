@@ -214,6 +214,7 @@ impl Bindings {
     pub(super) fn probe(
         authority: &LiveTreeAuthority,
         plan: &RestorePlan,
+        skipped_writes: &HashSet<&str>,
     ) -> Result<Option<Self>, CheckpointError> {
         let Some(policy) = authority.apfs_names() else {
             return Ok(None);
@@ -222,7 +223,7 @@ impl Bindings {
             plan.entries
                 .iter()
                 .map(|entry| entry.path())
-                .filter(|path| !plan.skips_write(path))
+                .filter(|path| !skipped_writes.contains(path))
         };
         validate_paths(policy, writes())?;
         validate_paths(policy, plan.delete_paths.iter().map(String::as_str))?;
@@ -531,7 +532,7 @@ mod tests {
         RestorePhase, RestoreTarget, VERB_RESTORE_FILES,
     };
     use crate::engine::BlobSource;
-    use crate::execute::verify::DIRECTORY_VERIFICATION_STEPS;
+    use crate::execute::verify::{VERIFICATION_BOUNDARY_LOOKUPS, VERIFICATION_DIRECTORY_LOOKUPS};
     use crate::execute::{confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext};
     use crate::{RescueDigests, RescueRef, RescueSink};
 
@@ -603,7 +604,9 @@ mod tests {
             inert_by_boundary: Vec::new(),
             root_override: None,
         };
-        let bindings = Bindings::probe(&authority, &plan).unwrap().unwrap();
+        let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes())
+            .unwrap()
+            .unwrap();
         let new_pass = || {
             // Exercise the cache on Linux using its real directory stamps as
             // well. Live Linux restore does not use APFS names.
@@ -700,7 +703,9 @@ mod tests {
             inert_by_boundary: Vec::new(),
             root_override: None,
         };
-        let bindings = Bindings::probe(&authority, &plan).unwrap().unwrap();
+        let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes())
+            .unwrap()
+            .unwrap();
         let paths = EffectPaths {
             siblings: Some(Siblings::default()),
             ..EffectPaths::new(authority.rooted(), Some(&bindings))
@@ -733,6 +738,7 @@ mod tests {
         scratch: &Scratch,
         paths: impl Iterator<Item = String>,
         delete_paths: Vec<String>,
+        inert_by_boundary: Vec<(String, String)>,
         resume: bool,
     ) -> usize {
         let store = scratch.0.join("store");
@@ -745,6 +751,7 @@ mod tests {
         fs::write(shard.join(&digest), RESTORED_BYTES).unwrap();
         let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
         let entries = paths
+            .chain(inert_by_boundary.iter().map(|(path, _)| path.clone()))
             .map(|path| ManifestEntry::File {
                 path,
                 digest: digest.clone(),
@@ -759,7 +766,7 @@ mod tests {
             store_root_real: None,
             floor_paths: Vec::new(),
             protected_by_boundary: Vec::new(),
-            inert_by_boundary: Vec::new(),
+            inert_by_boundary,
             root_override: None,
         };
         let authority = authority(&tree);
@@ -824,9 +831,12 @@ mod tests {
         SIBLING_SCAN_COUNTER.with(|counter| counter.borrow_mut().take());
         let outcome = outcome.unwrap();
         assert_eq!(outcome.deleted, plan.delete_paths);
-        assert_eq!(outcome.written.len(), plan.entries.len());
-        for entry in &plan.entries {
-            assert_eq!(fs::read(tree.join(entry.path())).unwrap(), RESTORED_BYTES);
+        assert_eq!(
+            outcome.written.len(),
+            plan.entries.len() - plan.inert_by_boundary.len()
+        );
+        for path in &outcome.written {
+            assert_eq!(fs::read(tree.join(path)).unwrap(), RESTORED_BYTES);
         }
         scans.load(Ordering::Relaxed)
     }
@@ -845,6 +855,7 @@ mod tests {
             &scratch,
             (0..100).map(|index| format!("wide/new-{index}")),
             delete_paths,
+            Vec::new(),
             false,
         );
         assert_eq!(fs::read_dir(&wide).unwrap().count(), 100);
@@ -864,6 +875,7 @@ mod tests {
             &scratch,
             (0..count).map(|index| format!("d{index:04}/file")),
             Vec::new(),
+            Vec::new(),
             false,
         );
         assert_eq!(fs::read_dir(&tree).unwrap().count(), count);
@@ -874,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_verifies_recreated_directories_with_one_lookup_each() {
+    fn resume_verification_bounds_directory_and_boundary_lookups() {
         let scratch = scratch();
         let tree = scratch.0.join("tree");
         fs::create_dir(&tree).unwrap();
@@ -884,12 +896,31 @@ mod tests {
             fs::write(tree.join(path), b"old file").unwrap();
         }
         let writes: Vec<_> = deletes.iter().map(|path| format!("{path}/file")).collect();
-        DIRECTORY_VERIFICATION_STEPS.with(|steps| steps.set(0));
-        restore_counting_scans(&scratch, writes.into_iter(), deletes, true);
+        let inert_count = 256;
+        let inert = (0..inert_count)
+            .map(|index| (format!(".git/inert-{index:04}"), ".git".to_string()))
+            .collect();
+        let protected_dir = tree.join(".git");
+        fs::create_dir(&protected_dir).unwrap();
+        fs::write(protected_dir.join("inert-0000"), b"protected").unwrap();
+
+        VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(0));
+        VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(0));
+        restore_counting_scans(&scratch, writes.into_iter(), deletes, inert, true);
         assert_eq!(
-            DIRECTORY_VERIFICATION_STEPS.with(|steps| steps.get()),
-            count * 2,
-            "verification must index each write once and look up each replaced directory once"
+            VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.get()),
+            2 * (count + inert_count),
+            "each manifest candidate must use one indexed boundary lookup per verification pass"
+        );
+        assert_eq!(
+            VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.get()),
+            count,
+            "verification must look up each replaced directory once"
+        );
+        assert_eq!(fs::read_dir(&protected_dir).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(protected_dir.join("inert-0000")).unwrap(),
+            b"protected"
         );
         let control = scratch.0.join("store/restore");
         match inspect_intent(&control).unwrap() {
