@@ -17,13 +17,18 @@ use checkpoint_store::{init_store, Publisher};
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn unique_temp(label: &str) -> PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let path = std::env::temp_dir().join(format!(
-        "ckpt-verbtest-{label}-{}-{}",
+        "ckpt-verbtest-{label}-{}-{}-{}",
         std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
     path
 }
 

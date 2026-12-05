@@ -14,10 +14,7 @@ use checkpoint_verbs::{RescueRef, RescueSink};
 pub(super) struct TempRoot(pub(super) PathBuf);
 impl TempRoot {
     pub(super) fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ckpt-exec-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        TempRoot(p)
+        Self(crate::common::unique_temp(&format!("exec-{tag}")))
     }
 }
 impl Drop for TempRoot {

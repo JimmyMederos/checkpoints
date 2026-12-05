@@ -67,11 +67,7 @@ impl RescueSink for FakeRescue {
 struct TempRoot(PathBuf);
 impl TempRoot {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ckpt-rkill-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        let _ = std::fs::remove_dir_all(blob_store(&p));
-        std::fs::create_dir_all(&p).unwrap();
-        TempRoot(p)
+        Self(common::unique_temp(&format!("rkill-{tag}")))
     }
 }
 impl Drop for TempRoot {
@@ -814,6 +810,9 @@ fn main() {
     let mut failed = 0;
     for (name, case) in &cases {
         match case() {
+            #[cfg(target_os = "macos")]
+            Ok(()) => println!("{name}: ok"),
+            #[cfg(not(target_os = "macos"))]
             Ok(()) => println!("ok - {name}"),
             Err(why) => {
                 failed += 1;
