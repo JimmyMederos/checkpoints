@@ -313,10 +313,14 @@ fn a_batch_repairs_100_loose_objects_under_a_128_descriptor_limit() {
     }
 
     let tmp_id = StdRootedDir::open(&root.join("tmp")).unwrap().identity();
+    let objects_id = StdRootedDir::open(&root.join("objects"))
+        .unwrap()
+        .identity();
     let source_syncs = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&source_syncs);
     let observed_root = root.clone();
     let _hook = observe(move |dir| {
+        assert_ne!(dir, objects_id, "a repair-only batch defers only tmp/");
         if dir == tmp_id {
             assert_all_objects_intact(&observed_root);
             assert_eq!(object_files(&observed_root).len(), N);

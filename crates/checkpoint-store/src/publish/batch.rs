@@ -258,6 +258,10 @@ impl WorkerDone {
         if self.pack_dir.has_staging_parents() {
             return true;
         }
+        self.needs_destination_sync()
+    }
+
+    fn needs_destination_sync(&self) -> bool {
         !self.shards.is_empty()
             || self.pack_dir.dirty
             || !self.dedup_shards.is_empty()
@@ -435,7 +439,12 @@ impl Publisher {
         pool: &mut Pool<'s, '_>,
         done: &mut WorkerDone,
     ) -> Result<(), CheckpointError> {
-        if !done.needs_dir_sync() {
+        if !done.needs_destination_sync() {
+            // An immediate repair already synced its destination. A batch
+            // with only repairs owes just the held staging-parent barrier.
+            #[cfg(target_os = "linux")]
+            return done.pack_dir.sync_staging_parents();
+            #[cfg(not(target_os = "linux"))]
             return Ok(());
         }
         let root = &self.root;
