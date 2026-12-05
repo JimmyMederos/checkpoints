@@ -1,24 +1,19 @@
-//! The case rule of an APFS volume, read from the volume itself.
+//! The case rule of an APFS volume.
 //!
 //! Looking names up cannot prove that a volume distinguishes case: any
 //! sequence of lookups can be matched by ordinary concurrent activity (an
-//! atomic save, an entry renamed away and back, an update rolled back). The
-//! volume's personality is a property of the mount, reported race-free by
-//! `fstatfs` on the held directory: case-sensitive APFS has its own
-//! `f_fssubtype`. Only a subtype known to be case-sensitive (pinned by the
-//! staged tests on a case-sensitive image) turns folding off; every other
-//! APFS subtype folds, which refuses rather than risks a case collision.
+//! atomic save, an entry renamed away and back, an update rolled back).
+//! `fstatfs().f_fssubtype` is not proof either: case-sensitive APFS reports
+//! 0, but XNU zero-fills the statistics and leaves 0 whenever a mount does
+//! not supply a subtype, so a folding volume can read 0 too. The documented
+//! answer (`VOL_CAP_FMT_CASE_SENSITIVE`, `_PC_CASE_SENSITIVE`) needs a raw
+//! libc call, which this crate's unsafe policy (FS-THREAT-MODEL §6 U2) does
+//! not admit outside the Windows backend. Until it does, every APFS volume
+//! folds case: on a case-sensitive volume that refuses names differing
+//! only in case rather than risking a collision on a folding one.
 
 use super::StdDir;
 use crate::apfs::ApfsNamePolicy;
-
-/// `f_fssubtype` values of case-sensitive APFS. The staged case-sensitive
-/// image reports 0 on both Apple silicon and Intel runners; the staged
-/// case-insensitive image reports something else, and
-/// `name_semantics::apfs_native_lookups_agree_with_the_component_policy`
-/// fails on either image if that changes. Undocumented by Apple, hence an
-/// allowlist: any other subtype (encrypted personalities included) folds.
-const CASE_SENSITIVE_APFS_SUBTYPES: &[u32] = &[0];
 
 impl StdDir {
     /// The APFS comparison policy for this held directory, or `None` when
@@ -31,8 +26,6 @@ impl StdDir {
         {
             return None;
         }
-        Some(ApfsNamePolicy::new(
-            CASE_SENSITIVE_APFS_SUBTYPES.contains(&stat.f_fssubtype),
-        ))
+        Some(ApfsNamePolicy::new(false))
     }
 }
