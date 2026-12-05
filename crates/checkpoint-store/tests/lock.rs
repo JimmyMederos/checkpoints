@@ -22,6 +22,10 @@ const ENV_MODE: &str = "CKPT_RS_LOCK_HELPER";
 const ENV_ROOT: &str = "CKPT_RS_LOCK_ROOT";
 const ENV_COMMAND: &str = "CKPT_RS_LOCK_COMMAND";
 const ENV_HOLD_MS: &str = "CKPT_RS_LOCK_HOLD_MS";
+/// When set, a `try-once` winner holds the lock until its stdin closes
+/// instead of for `ENV_HOLD_MS`: the parent closes it only after it has read
+/// both racers' outcomes, so the loser's attempt always overlaps the hold.
+const ENV_HOLD_UNTIL_EOF: &str = "CKPT_RS_LOCK_HOLD_UNTIL_EOF";
 
 /// Dispatch point for respawned helpers. With no mode env set (an ordinary
 /// `cargo test` run) it returns immediately.
@@ -57,7 +61,11 @@ fn lock_helper_entrypoint() {
             Ok(mut lock) => match lock.acquire(&command) {
                 Ok(()) => {
                     println!("ACQUIRED pid={}", std::process::id());
-                    std::thread::sleep(Duration::from_millis(hold_ms));
+                    if std::env::var_os(ENV_HOLD_UNTIL_EOF).is_some() {
+                        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                    } else {
+                        std::thread::sleep(Duration::from_millis(hold_ms));
+                    }
                     let _ = lock.release();
                 }
                 Err(err) => println!(
@@ -110,6 +118,7 @@ impl Helper {
             .env(ENV_MODE, mode)
             .env(ENV_ROOT, root.display().to_string())
             .envs(extra.iter().map(|(key, value)| (*key, value.clone())))
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -151,6 +160,8 @@ impl Helper {
     /// Drain remaining output to EOF (so the helper can never block or
     /// SIGPIPE on its summary), then reap it.
     fn wait(&mut self) -> bool {
+        // Close stdin first: a winner holding until EOF exits only then.
+        drop(self.child.stdin.take());
         if self.stdout.is_none() {
             self.stdout = Some(self.child.stdout.take().expect("piped stdout"));
         }
@@ -193,13 +204,25 @@ fn write_stamp(root: &Path, pid: i64, host: &str, started_at: &str, command: &st
 
 /// TWO REAL PROCESSES RACE FOR ONE LOCK: exactly one wins the link claim,
 /// the loser refuses with lock/held / process-alive naming the WINNER's pid.
-/// Laddered over rounds.
+/// Laddered over rounds. The winner holds until both outcomes are read (its
+/// stdin closes when it is reaped), so a racer that starts late on a slow
+/// machine still meets a live holder instead of a lock already released.
 #[test]
 fn two_processes_race_exactly_one_wins() {
     for round in 0..5 {
         let root = temp_root(&format!("race-{round}"));
-        let mut a = Helper::spawn("try-once", &root, &[(ENV_COMMAND, "racer-a".into())]);
-        let mut b = Helper::spawn("try-once", &root, &[(ENV_COMMAND, "racer-b".into())]);
+        let racer = |name: &str| {
+            Helper::spawn(
+                "try-once",
+                &root,
+                &[
+                    (ENV_COMMAND, name.to_string()),
+                    (ENV_HOLD_UNTIL_EOF, "1".to_string()),
+                ],
+            )
+        };
+        let mut a = racer("racer-a");
+        let mut b = racer("racer-b");
 
         // Winner announces first (it prints right after acquiring); give the
         // loser its line too, then join both.
