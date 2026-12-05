@@ -145,11 +145,39 @@ fn path_is_within(path: &Path, tree: &Path) -> bool {
 
 #[cfg(windows)]
 fn path_is_within(path: &Path, tree: &Path) -> bool {
-    let folded = |path: &Path| {
-        let text = path.to_string_lossy().to_uppercase();
-        std::path::PathBuf::from(checkpoint_fs::ntfs::plain_from_verbatim(&text).unwrap_or(text))
+    use std::ffi::OsStr;
+    use std::path::{Component, Prefix};
+
+    let same_name = |left: &OsStr, right: &OsStr| {
+        left == right
+            || match (left.to_str(), right.to_str()) {
+                (Some(left), Some(right)) => checkpoint_fs::ntfs::same_name_any_case(left, right),
+                _ => false,
+            }
     };
-    folded(path).starts_with(folded(tree))
+    let mut path = path.components();
+    tree.components()
+        .all(|expected| match (path.next(), expected) {
+            (Some(Component::Normal(left)), Component::Normal(right)) => same_name(left, right),
+            (Some(Component::Prefix(left)), Component::Prefix(right)) => {
+                match (left.kind(), right.kind()) {
+                    (
+                        Prefix::Disk(left) | Prefix::VerbatimDisk(left),
+                        Prefix::Disk(right) | Prefix::VerbatimDisk(right),
+                    ) => left.eq_ignore_ascii_case(&right),
+                    (
+                        Prefix::UNC(left_host, left_share)
+                        | Prefix::VerbatimUNC(left_host, left_share),
+                        Prefix::UNC(right_host, right_share)
+                        | Prefix::VerbatimUNC(right_host, right_share),
+                    ) => same_name(left_host, right_host) && same_name(left_share, right_share),
+                    (Prefix::Verbatim(left), Prefix::Verbatim(right)) => same_name(left, right),
+                    (left, right) => left == right,
+                }
+            }
+            (Some(actual), expected) => actual == expected,
+            (None, _) => false,
+        })
 }
 
 /// Protect the path recovery must open even if a symlink on it points
@@ -157,7 +185,9 @@ fn path_is_within(path: &Path, tree: &Path) -> bool {
 /// the recorded path may reach into the tree through a symlink elsewhere.
 /// If the root does not resolve to its recorded identity, fail closed.
 fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool, String> {
-    if path_is_within(root, tree) {
+    if path_is_within(root, tree)
+        || std::fs::canonicalize(tree).is_ok_and(|current| path_is_within(root, &current))
+    {
         return Ok(true);
     }
     let restored = PlatformRootedDir::open(root).map_err(|err| err.message)?;
@@ -235,6 +265,45 @@ mod tests {
             Path::new(r"\\?\UNC\host\share\work\data"),
             Path::new(r"\\HOST\SHARE\Work"),
         ));
+        assert!(!path_is_within(
+            Path::new(r"c:\work\strasse\data"),
+            Path::new(r"C:\Work\straße"),
+        ));
+        let name = "ß".repeat(128);
+        let plain = std::path::PathBuf::from(r"C:\Work").join(&name);
+        let verbatim = std::path::PathBuf::from(r"\\?\c:\work")
+            .join(&name)
+            .join("data");
+        assert!(path_is_within(&verbatim, &plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_recorded_path_can_be_inside_the_current_canonical_tree_only() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-reclaim-current-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let actual = base.join("current/workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&actual).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let actual = std::fs::canonicalize(actual).unwrap();
+        let root = actual.join("data");
+        symlink(&outside, &root).unwrap();
+        symlink(base.join("current"), base.join("registered")).unwrap();
+        let tree = base.join("registered/workspace");
+        let root_id = identity_text(PlatformRootedDir::open(&outside).unwrap().identity());
+
+        assert!(!path_is_within(&root, &tree));
+        assert!(!path_is_within(
+            &std::fs::canonicalize(&root).unwrap(),
+            &actual
+        ));
+        assert_eq!(contains_restore_root(&tree, &root, &root_id), Ok(true));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// A reclaim reads the record through the reader it was given, and an
