@@ -41,7 +41,10 @@ pub mod path;
 pub mod process;
 pub mod rooted;
 
-#[cfg(all(target_os = "macos", feature = "test-directory-sync"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "test-directory-sync"
+))]
 #[doc(hidden)]
 pub mod directory_sync_test;
 

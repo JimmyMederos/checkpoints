@@ -163,6 +163,129 @@ fn objects_over_the_limit_stay_loose_and_mix_with_packed_ones() {
     assert_eq!(reader.read_bytes(&hash(&payload(2))).unwrap(), payload(2));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mixed_batch_shares_one_tmp_barrier() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    let root = temp_store("mixed-tmp-barrier", false);
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    publisher
+        .with_batch(|batch| batch.publish_bytes("files", &payload(0)))
+        .unwrap();
+    let size = checkpoint_cas::pack::PACK_OBJECT_LIMIT as usize;
+    let repaired = vec![b'r'; size];
+    let fresh = vec![b'f'; size];
+    let repaired_hash = hash(&repaired);
+    let fresh_hash = hash(&fresh);
+    let repaired_parent = root.join("objects").join(repaired_hash.shard());
+    let fresh_parent = root.join("objects").join(fresh_hash.shard());
+    std::fs::create_dir_all(&repaired_parent).unwrap();
+    std::fs::create_dir_all(&fresh_parent).unwrap();
+    let repaired_path = repaired_parent.join(repaired_hash.as_str());
+    let fresh_path = fresh_parent.join(fresh_hash.as_str());
+    std::fs::write(&repaired_path, b"corrupt").unwrap();
+    let destinations = [
+        repaired_parent,
+        fresh_parent,
+        root.join("objects/pack"),
+        root.join("objects"),
+    ]
+    .map(|path| StdRootedDir::open(&path).unwrap().identity());
+    let tmp_id = StdRootedDir::open(&root.join("tmp")).unwrap().identity();
+    let syncs = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&syncs);
+    let observed_root = root.clone();
+    let repaired_object = repaired_path.clone();
+    let synced_destinations = Arc::new(Mutex::new(Vec::new()));
+    let observed_destinations = Arc::clone(&synced_destinations);
+    let _hook = observe(move |dir| {
+        if destinations.contains(&dir)
+            && repaired_object
+                .metadata()
+                .is_ok_and(|m| m.len() == size as u64)
+            && (dir == destinations[0] || fresh_path.exists())
+        {
+            observed_destinations.lock().unwrap().push(dir);
+        }
+        if dir == tmp_id {
+            assert_eq!(pack_files(&observed_root).len(), 2);
+            assert_eq!(loose_files(&observed_root).len(), 2);
+            assert_eq!(tmp_entries(&observed_root), 0);
+            for destination in destinations {
+                assert!(observed_destinations.lock().unwrap().contains(&destination));
+            }
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+
+    publisher
+        .with_batch(|batch| {
+            assert!(batch.publish_bytes("files", &payload(0))?.deduped);
+            batch.publish_bytes("files", &payload(1))?;
+            assert!(batch.publish_bytes("files", &repaired)?.repaired.is_some());
+            assert!(synced_destinations
+                .lock()
+                .unwrap()
+                .contains(&destinations[0]));
+            assert_eq!(syncs.load(Ordering::Relaxed), 0);
+            batch.publish_bytes("files", &fresh)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+    assert_eq!(std::fs::read(repaired_path).unwrap(), repaired);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mixed_batch_syncs_two_distinct_held_staging_parents() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    let root = temp_store("mixed-two-staging-parents", false);
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let tmp = root.join("tmp");
+    let old = root.join("old-tmp");
+    let old_id = StdRootedDir::open(&tmp).unwrap().identity();
+    let syncs = Arc::new(Mutex::new(Vec::new()));
+    let after = Arc::clone(&syncs);
+    let current = Arc::new(Mutex::new(None));
+    let watch_current = Arc::clone(&current);
+    let watched_root = root.clone();
+    let _hook = observe(move |dir| {
+        if dir == old_id || Some(dir) == *watch_current.lock().unwrap() {
+            assert_eq!(pack_files(&watched_root).len(), 1);
+            assert_eq!(loose_files(&watched_root).len(), 1);
+            after.lock().unwrap().push(dir);
+        }
+        Ok(())
+    });
+    publisher
+        .with_batch(|batch| {
+            batch.publish_bytes("files", &payload(0))?;
+            std::fs::rename(&tmp, &old).unwrap();
+            std::fs::create_dir(&tmp).unwrap();
+            *current.lock().unwrap() = Some(StdRootedDir::open(&tmp).unwrap().identity());
+            batch.publish_bytes(
+                "files",
+                &vec![0; checkpoint_cas::pack::PACK_OBJECT_LIMIT as usize],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let syncs = syncs.lock().unwrap();
+    assert_eq!(syncs.len(), 2);
+    assert!(syncs.contains(&old_id));
+    assert!(syncs.contains(&current.lock().unwrap().unwrap()));
+}
+
 #[test]
 fn a_legacy_store_never_gets_a_pack() {
     let root = temp_store("legacy", true);
@@ -365,7 +488,7 @@ fn duplicate_packs_are_harmless_and_merge_cleans_them() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn store_receipts_wait_for_both_rename_parents() {
     use checkpoint_fs::directory_sync_test::observe;
@@ -392,7 +515,7 @@ fn store_receipts_wait_for_both_rename_parents() {
         for fault in [None, Some("tmp"), Some("destination")] {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             let root = std::env::temp_dir().join(format!(
-                "ckpt-apfs-store-sync-{}-{}-{}",
+                "ckpt-store-sync-{}-{}-{}",
                 std::process::id(),
                 now.as_nanos(),
                 NEXT.fetch_add(1, Ordering::Relaxed),

@@ -30,12 +30,23 @@ impl<D: DirHandle> Drop for StagedPublication<'_, D> {
             // if `<root>/tmp` itself was renamed or re-linked mid-flight.
             // Best-effort: a sweep error must
             // not mask the operation's own outcome.
-            let _ = self.tmp_dir.remove_file(OsStr::new(&self.staging));
+            let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
         }
     }
 }
 
 impl<D: DirHandle> StagedPublication<'_, D> {
+    fn tmp_dir(&self) -> &D {
+        #[cfg(target_os = "linux")]
+        {
+            &self.tmp_parent.dir
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            &self.tmp_dir
+        }
+    }
+
     /// The staging file's name inside the authority's tmp/ tree
     /// (`<label>-<pid hex>-<16 hex>.tmp`).
     pub fn staging_name(&self) -> &str {
@@ -82,29 +93,57 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   The moved staging name is gone from tmp/ either way, so the Drop
     ///   sweep is a harmless ENOENT; the orphaned copy sits in a detached
     ///   inode the next GC pass reclaims.
-    /// - **receipt guard**: after the destination-directory
-    ///   fsync and the `save:dest-synced` boundary,
+    /// - **receipt guard**: after the directory barriers and the
+    ///   `save:dest-synced` boundary,
     ///   [`RootedDir::revalidate_binding`] runs ONE more time immediately
     ///   before [`PublishOutcome`] is returned; its refusal propagates
     ///   typed. This encodes the durability-vs-receipt asymmetry: bytes
     ///   may be published AND durable in a tree the root's name no longer
     ///   names — durable truth that is unreachable through the operator's
     ///   store path still refuses the RECEIPT (`fs/root-identity-changed`).
-    /// - **e) directory fsync** (R5): real fsync on POSIX. On macOS the
-    ///   held source parent is also synced when it differs from the
-    ///   destination, along with the destination's directory chain if
-    ///   newly created or left unconfirmed by another publication. Win32
-    ///   answers the honest `dir_synced: false`.
+    /// - **e) directory fsync** (R5): real fsync on POSIX. On Linux and
+    ///   macOS the held source parent is also synced when it differs from
+    ///   the destination. macOS also syncs the destination's ancestors.
+    ///   Win32 answers the honest `dir_synced: false`.
     ///
     /// On ANY error the staged file is swept through authority (Drop) and
     /// the refusal propagates.
     pub fn promote(
-        mut self,
+        self,
         dest_parent_rel: &str,
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options, false);
+        self.promote_replacing(dest_parent_rel, final_name, options, false)
+    }
+
+    /// Promote immediately, including the destination barrier under durable
+    /// options. The caller owns the staging-parent barrier before reporting
+    /// batch success.
+    #[cfg(target_os = "linux")]
+    pub fn promote_defer_source_sync(
+        self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.promote_replacing(dest_parent_rel, final_name, options, true)
+    }
+
+    fn promote_replacing(
+        mut self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+        defer_source_sync: bool,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        let result = self.promote_inner(
+            dest_parent_rel,
+            final_name,
+            options,
+            false,
+            defer_source_sync,
+        );
         if result.is_ok() {
             // The rename consumed the staging name; Drop must not sweep.
             self.live = false;
@@ -125,7 +164,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options, true);
+        let result = self.promote_inner(dest_parent_rel, final_name, options, true, false);
         if result.is_ok() {
             self.live = false;
         }
@@ -138,6 +177,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
         no_replace: bool,
+        defer_source_sync: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         // C5: both names validated before any syscall. An empty parent
         // names the ROOT ITSELF (e.g. `store.json` at the store top level);
@@ -201,13 +241,13 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // never follows the resolved target of a dirfd-relative path) —
         // nothing escapes, and the verification below catches the swap.
         let renamed = if no_replace {
-            self.tmp_dir.rename_noreplace(
+            self.tmp_dir().rename_noreplace(
                 OsStr::new(&self.staging),
                 &dest_dir,
                 OsStr::new(final_name),
             )
         } else {
-            self.tmp_dir
+            self.tmp_dir()
                 .rename(OsStr::new(&self.staging), &dest_dir, OsStr::new(final_name))
         };
         renamed.map_err(|e| io_err(e, "promote", dest_parent_rel))?;
@@ -307,18 +347,17 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // barrier; win32: the backend returns the honest `false`.
         let dir_synced = if options.fsync {
             #[cfg(target_os = "macos")]
-            let source_synced = if self.staging_parent_identity()? == dest_identity {
-                true
-            } else {
-                self.tmp_dir
-                    .sync_dir()
-                    .map_err(|e| io_err(e, "sync staging directory", &self.tmp_rel))?
-            };
-            #[cfg(not(target_os = "macos"))]
+            let source_synced = self.sync_staging_parent_unless(dest_identity)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let source_synced = true;
             let synced = dest_dir
                 .sync_dir()
                 .map_err(|e| io_err(e, "sync dir", dest_parent_rel))?;
+            // Linux retries can reuse a visible destination after a failed
+            // source barrier. Make the destination durable before that error.
+            #[cfg(target_os = "linux")]
+            let source_synced =
+                !defer_source_sync && self.sync_staging_parent_unless(dest_identity)?;
             #[cfg(target_os = "macos")]
             let ancestors_synced = self.root.sync_ancestor_directories(dest_parent_rel)?;
             #[cfg(not(target_os = "macos"))]
@@ -326,7 +365,9 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             // The publication's directory barriers have run: a death at
             // this boundary is durability-equivalent to full success — only
             // the receipt never reached the caller.
-            options.announce("save:dest-synced");
+            if !defer_source_sync {
+                options.announce("save:dest-synced");
+            }
             source_synced && synced && ancestors_synced
         } else {
             false
@@ -348,29 +389,68 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         Ok(PublishOutcome { dir_synced })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sync_staging_parent_unless(
+        &self,
+        dest_identity: crate::HandleIdentity,
+    ) -> Result<bool, CheckpointError> {
+        if self.staging_parent_identity()? == dest_identity {
+            return Ok(true);
+        }
+        self.tmp_dir()
+            .sync_dir()
+            .map_err(|e| io_err(e, "sync staging directory", self.tmp_rel()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tmp_rel(&self) -> &str {
+        #[cfg(target_os = "linux")]
+        {
+            &self.tmp_parent.rel
+        }
+        #[cfg(target_os = "macos")]
+        {
+            &self.tmp_rel
+        }
+    }
+
     /// Identity of the held source parent for deferred group commit.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn staging_parent_identity(&self) -> Result<crate::HandleIdentity, CheckpointError> {
-        self.tmp_dir
-            .identity()
-            .map_err(|e| io_err(e, "witness staging directory", &self.tmp_rel))
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self.tmp_parent.identity)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.tmp_dir()
+                .identity()
+                .map_err(|e| io_err(e, "witness staging directory", self.tmp_rel()))
+        }
     }
 
     /// Retain the source parent for a later directory barrier. A new walk
     /// of `tmp/` would not necessarily reach the directory the rename used.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn hold_staging_parent(&self) -> Result<RootedDir<D>, CheckpointError> {
-        let identity = self.staging_parent_identity()?;
-        Ok(RootedDir {
-            root: self
-                .tmp_dir
-                .try_clone()
-                .map_err(|e| io_err(e, "retain staging directory", &self.tmp_rel))?,
-            identity,
-            forbidden: self.root.forbidden.clone(),
-            no_cross_mounts: self.root.no_cross_mounts,
-            acquired_from: None,
-        })
+        #[cfg(target_os = "linux")]
+        {
+            self.tmp_parent.hold(self.root)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let identity = self.staging_parent_identity()?;
+            Ok(RootedDir {
+                root: self
+                    .tmp_dir()
+                    .try_clone()
+                    .map_err(|e| io_err(e, "retain staging directory", self.tmp_rel()))?,
+                identity,
+                forbidden: self.root.forbidden.clone(),
+                no_cross_mounts: self.root.no_cross_mounts,
+                acquired_from: None,
+            })
+        }
     }
 
     /// The staging file's write handle, for streaming a large publication
@@ -399,7 +479,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// discarding a vanished staging file is success.
     pub fn discard(mut self) {
         self.live = false;
-        let _ = self.tmp_dir.remove_file(OsStr::new(&self.staging));
+        let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
     }
 }
 
@@ -711,125 +791,9 @@ impl<D: DirHandle> RootedDir<D> {
             .sync_filesystem()
             .map_err(|e| io_err(e, "sync filesystem", ""))
     }
-
-    /// Stage bytes for a LATER cross-directory promotion, holding authority
-    /// continuously until [`StagedPublication::promote`] or
-    /// [`StagedPublication::discard`] — the tmp/-based lifecycle
-    /// `BlobStore.putBytes` runs, which
-    /// [`Self::durable_write`]'s destination-local staging cannot spell:
-    /// its rename is within ONE directory, while the CAS protocol stages in
-    /// `<root>/tmp/` and promotes into `objects/<hh>/`.
-    ///
-    /// Authority argument of every step:
-    ///
-    /// - **binding witness (R2)**: the root's name binding is revalidated
-    ///   before anything is created — a store root swapped after open
-    ///   refuses typed instead of staging into a ghost tree.
-    /// - **tmp acquisition (C2/C3)**: `tmp_rel` is validated (C5), created
-    ///   if absent ([`Self::ensure_dir_all`]), then RE-DERIVED as a child
-    ///   root through the root handle — every component opened no-follow,
-    ///   so a `<root>/tmp` replaced by a symlink (to anywhere) fails typed
-    ///   `fs/type-mismatch` BEFORE the create; staging never follows it.
-    /// - **a) exclusive create**: [`DirHandle::create_staging`] —
-    ///   O_CREAT|O_EXCL|O_NOFOLLOW relative to the PINNED tmp handle; a
-    ///   link planted at the staging name fails rather than being written
-    ///   through.
-    /// - **b) staged-file fsync**: on the staging fd itself, while the
-    ///   bytes are still private to tmp/ (skipped
-    ///   under `PublishOptions::ATOMIC_ONLY`, R5).
-    /// - **f) failure sweep**: any post-create failure unlinks the staging
-    ///   name THROUGH THE PINNED TMP HANDLE before returning; the returned
-    ///   holder's [`Drop`](StagedPublication) keeps that guarantee for
-    ///   every later failure path, including panics.
-    pub fn stage_publication(
-        &self,
-        tmp_rel: &str,
-        label: &str,
-        bytes: &[u8],
-        options: PublishOptions,
-    ) -> Result<StagedPublication<'_, D>, CheckpointError> {
-        let staging = staging_name(label)?;
-        self.stage_named_publication(tmp_rel, &staging, bytes, options)
-    }
-
-    /// [`Self::stage_publication`] with a CALLER-SUPPLIED staging name —
-    /// for authorities whose layer owns the staging-name vocabulary (the
-    /// store mints `<label>-<pid>-<entropy>.tmp` names itself). The name
-    /// must be a single validated component (C5); exclusivity still comes
-    /// from the exclusive create, so a colliding name fails EEXIST-shaped
-    /// rather than clobbering.
-    pub fn stage_named_publication(
-        &self,
-        tmp_rel: &str,
-        staging: &str,
-        bytes: &[u8],
-        options: PublishOptions,
-    ) -> Result<StagedPublication<'_, D>, CheckpointError> {
-        let components = validate_rel_path(tmp_rel)?;
-        if validate_rel_path(staging)?.len() != 1 {
-            return Err(checkpoint_format::error::refusal(
-                "fs/path-invalid",
-                format!("staging name {staging:?} must be a single component"),
-                JsonObject::from([("path", JsonValue::from(staging))]),
-            ));
-        }
-        // R2 binding witness before the first effect (the create below).
-        self.revalidate_binding()?;
-        // C2/C3: acquire the tmp directory through the root handle chain;
-        // ensure_dir_all type-checks every component it opens no-follow.
-        self.ensure_dir_all(tmp_rel)?;
-        let tmp_dir = self.walk(&components, tmp_rel)?.ok_or_else(|| {
-            io_err(
-                io::Error::from(io::ErrorKind::NotFound),
-                "open staging directory",
-                tmp_rel,
-            )
-        })?;
-        // a) exclusive create through the pinned handle (no-follow).
-        let mut staged = tmp_dir
-            .create_staging(OsStr::new(staging))
-            .map_err(|e| io_err(e, "stage", tmp_rel))?;
-        options.announce("save:staging-created");
-        // b) write + fsync on the staging fd, then witness the staging
-        // INODE's identity through that same fd (this is the
-        // identity the post-promote verification compares against). Any
-        // post-create failure is swept THROUGH AUTHORITY (f) before the
-        // error propagates.
-        let outcome = (|| -> Result<(), CheckpointError> {
-            staged
-                .write_all(bytes)
-                .map_err(|e| io_err(e, "write staging", tmp_rel))?;
-            if options.fsync {
-                staged
-                    .sync_all()
-                    .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
-            }
-            crate::backend::publication_identity(&staged)
-                .map_err(|e| io_err(e, "witness staged identity", tmp_rel))?;
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => {}
-            Err(err) => {
-                drop(staged);
-                let _ = tmp_dir.remove_file(OsStr::new(staging));
-                return Err(err);
-            }
-        }
-        // The staged bytes are private to tmp/ and (under DURABLE) fsynced:
-        // this is the last boundary before promotion begins.
-        options.announce("save:staged-synced");
-        Ok(StagedPublication {
-            root: self,
-            tmp_dir,
-            #[cfg(target_os = "macos")]
-            tmp_rel: tmp_rel.to_string(),
-            staging: staging.to_string(),
-            live: true,
-            staged_file: staged,
-        })
-    }
 }
+
+mod staging;
 
 /// Write-fsync-rename-dirsync a staged file into place.
 /// A carried `mode` is fchmod'd onto the staging INODE through its own fd

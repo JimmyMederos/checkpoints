@@ -210,12 +210,17 @@ impl Publisher {
         if let Some(last) = writer.finish()? {
             pack_names.insert(self.finalize_pack(last, &mut state, true)?);
         }
+        #[cfg(target_os = "linux")]
+        self.sync_pack_destination(&state)?;
+        #[cfg(not(target_os = "linux"))]
         self.sync_pack_dirs(&state)?;
         if !pack_names.is_empty() {
             self.root.sync_directory("objects")?;
             #[cfg(target_os = "macos")]
             self.root.sync_directory("")?;
         }
+        #[cfg(target_os = "linux")]
+        state.sync_staging_parents()?;
         crate::seam::crash_point("upgrade:packs-durable-loose-present");
 
         // 3. Read every packed object back from its pack and re-hash it.

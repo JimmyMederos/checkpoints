@@ -1,0 +1,238 @@
+use std::ffi::OsStr;
+use std::io::{self, Write};
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+
+use crate::backend::DirHandle;
+use crate::error::io as io_err;
+use crate::path::validate_rel_path;
+
+use super::{staging_name, PublishOptions, RootedDir, StagedPublication};
+#[cfg(target_os = "linux")]
+use crate::rooted::{PublicationStaging, StagingParent};
+
+impl<D: DirHandle> RootedDir<D> {
+    /// Stage bytes for a LATER cross-directory promotion, holding authority
+    /// continuously until [`StagedPublication::promote`] or
+    /// [`StagedPublication::discard`] — the tmp/-based lifecycle
+    /// `BlobStore.putBytes` runs, which
+    /// [`Self::durable_write`]'s destination-local staging cannot spell:
+    /// its rename is within ONE directory, while the CAS protocol stages in
+    /// `<root>/tmp/` and promotes into `objects/<hh>/`.
+    ///
+    /// Authority argument of every step:
+    ///
+    /// - **binding witness (R2)**: the root's name binding is revalidated
+    ///   before anything is created — a store root swapped after open
+    ///   refuses typed instead of staging into a ghost tree.
+    /// - **tmp acquisition (C2/C3)**: `tmp_rel` is validated (C5), created
+    ///   if absent ([`Self::ensure_dir_all`]), then RE-DERIVED as a child
+    ///   root through the root handle — every component opened no-follow,
+    ///   so a `<root>/tmp` replaced by a symlink (to anywhere) fails typed
+    ///   `fs/type-mismatch` BEFORE the create; staging never follows it.
+    /// - **a) exclusive create**: [`DirHandle::create_staging`] —
+    ///   O_CREAT|O_EXCL|O_NOFOLLOW relative to the PINNED tmp handle; a
+    ///   link planted at the staging name fails rather than being written
+    ///   through.
+    /// - **b) staged-file fsync**: on the staging fd itself, while the
+    ///   bytes are still private to tmp/ (skipped
+    ///   under `PublishOptions::ATOMIC_ONLY`, R5).
+    /// - **f) failure sweep**: any post-create failure unlinks the staging
+    ///   name THROUGH THE PINNED TMP HANDLE before returning; the returned
+    ///   holder's [`Drop`](StagedPublication) keeps that guarantee for
+    ///   every later failure path, including panics.
+    pub fn stage_publication(
+        &self,
+        tmp_rel: &str,
+        label: &str,
+        bytes: &[u8],
+        options: PublishOptions,
+    ) -> Result<StagedPublication<'_, D>, CheckpointError> {
+        let staging = staging_name(label)?;
+        self.stage_named_publication(tmp_rel, &staging, bytes, options)
+    }
+
+    /// [`Self::stage_publication`] with a CALLER-SUPPLIED staging name —
+    /// for authorities whose layer owns the staging-name vocabulary (the
+    /// store mints `<label>-<pid>-<entropy>.tmp` names itself). The name
+    /// must be a single validated component (C5); exclusivity still comes
+    /// from the exclusive create, so a colliding name fails EEXIST-shaped
+    /// rather than clobbering.
+    pub fn stage_named_publication(
+        &self,
+        tmp_rel: &str,
+        staging: &str,
+        bytes: &[u8],
+        options: PublishOptions,
+    ) -> Result<StagedPublication<'_, D>, CheckpointError> {
+        #[cfg(target_os = "linux")]
+        {
+            let components = validate_rel_path(tmp_rel)?;
+            validate_staging_name(staging)?;
+            self.open_publication_staging_inner(tmp_rel, &components)?
+                .stage_validated(staging, bytes, options)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let components = validate_rel_path(tmp_rel)?;
+            validate_staging_name(staging)?;
+            self.revalidate_binding()?;
+            self.ensure_dir_all(tmp_rel)?;
+            let tmp_dir = self
+                .walk(&components, tmp_rel)?
+                .ok_or_else(|| staging_parent_absent(tmp_rel))?;
+            let staged_file = stage_file(&tmp_dir, tmp_rel, staging, bytes, options)?;
+            Ok(StagedPublication {
+                root: self,
+                tmp_dir,
+                #[cfg(target_os = "macos")]
+                tmp_rel: tmp_rel.to_string(),
+                staging: staging.to_string(),
+                live: true,
+                staged_file,
+            })
+        }
+    }
+
+    /// Acquire one no-follow staging directory for a group of publications.
+    /// Each file gets its own exclusive name in the same held directory.
+    #[cfg(target_os = "linux")]
+    pub fn open_publication_staging(
+        &self,
+        tmp_rel: &str,
+    ) -> Result<PublicationStaging<'_, D>, CheckpointError> {
+        self.open_publication_staging_inner(tmp_rel, &validate_rel_path(tmp_rel)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_publication_staging_inner(
+        &self,
+        tmp_rel: &str,
+        components: &[String],
+    ) -> Result<PublicationStaging<'_, D>, CheckpointError> {
+        self.revalidate_binding()?;
+        let dir = match self.walk(components, tmp_rel)? {
+            Some(dir) => dir,
+            None => {
+                self.ensure_dir_all(tmp_rel)?;
+                self.walk(components, tmp_rel)?
+                    .ok_or_else(|| staging_parent_absent(tmp_rel))?
+            }
+        };
+        let identity = dir
+            .identity()
+            .map_err(|e| io_err(e, "witness staging directory", tmp_rel))?;
+        Ok(PublicationStaging {
+            root: self,
+            parent: std::sync::Arc::new(StagingParent {
+                dir,
+                identity,
+                rel: tmp_rel.to_string(),
+            }),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<'r, D: DirHandle> PublicationStaging<'r, D> {
+    /// Retain this directory for the batch barrier after staging completes.
+    pub fn hold_parent(&self) -> Result<RootedDir<D>, CheckpointError> {
+        self.parent.hold(self.root)
+    }
+
+    /// Stage through the shared handle after revalidating the store root.
+    pub fn stage_named(
+        &self,
+        staging: &str,
+        bytes: &[u8],
+        options: PublishOptions,
+    ) -> Result<StagedPublication<'r, D>, CheckpointError> {
+        validate_staging_name(staging)?;
+        self.root.revalidate_binding()?;
+        self.stage_validated(staging, bytes, options)
+    }
+
+    fn stage_validated(
+        &self,
+        staging: &str,
+        bytes: &[u8],
+        options: PublishOptions,
+    ) -> Result<StagedPublication<'r, D>, CheckpointError> {
+        let staged_file = stage_file(&self.parent.dir, &self.parent.rel, staging, bytes, options)?;
+        Ok(StagedPublication {
+            root: self.root,
+            tmp_parent: std::sync::Arc::clone(&self.parent),
+            staging: staging.to_string(),
+            live: true,
+            staged_file,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<D: DirHandle> StagingParent<D> {
+    pub(super) fn hold(&self, root: &RootedDir<D>) -> Result<RootedDir<D>, CheckpointError> {
+        Ok(RootedDir {
+            root: self
+                .dir
+                .try_clone()
+                .map_err(|e| io_err(e, "retain staging directory", &self.rel))?,
+            identity: self.identity,
+            forbidden: root.forbidden.clone(),
+            no_cross_mounts: root.no_cross_mounts,
+            acquired_from: None,
+        })
+    }
+}
+
+fn validate_staging_name(staging: &str) -> Result<(), CheckpointError> {
+    if validate_rel_path(staging)?.len() != 1 {
+        return Err(checkpoint_format::error::refusal(
+            "fs/path-invalid",
+            format!("staging name {staging:?} must be a single component"),
+            JsonObject::from([("path", JsonValue::from(staging))]),
+        ));
+    }
+    Ok(())
+}
+
+fn staging_parent_absent(tmp_rel: &str) -> CheckpointError {
+    io_err(
+        io::Error::from(io::ErrorKind::NotFound),
+        "open staging directory",
+        tmp_rel,
+    )
+}
+
+fn stage_file(
+    tmp_dir: &impl DirHandle,
+    tmp_rel: &str,
+    staging: &str,
+    bytes: &[u8],
+    options: PublishOptions,
+) -> Result<std::fs::File, CheckpointError> {
+    let mut staged = tmp_dir
+        .create_staging(OsStr::new(staging))
+        .map_err(|e| io_err(e, "stage", tmp_rel))?;
+    options.announce("save:staging-created");
+    let outcome = (|| -> Result<(), CheckpointError> {
+        staged
+            .write_all(bytes)
+            .map_err(|e| io_err(e, "write staging", tmp_rel))?;
+        if options.fsync {
+            staged
+                .sync_all()
+                .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
+        }
+        crate::backend::publication_identity(&staged)
+            .map_err(|e| io_err(e, "witness staged identity", tmp_rel))?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        drop(staged);
+        let _ = tmp_dir.remove_file(OsStr::new(staging));
+        return Err(error);
+    }
+    options.announce("save:staged-synced");
+    Ok(staged)
+}

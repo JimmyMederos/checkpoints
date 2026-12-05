@@ -414,9 +414,9 @@ pub struct StreamOutcome {
     pub bytes: u64,
 }
 
-/// The result of a durable publication: whether the parent-directory fsync
-/// actually ran (R5 — `false` is the honest win32 answer; always `true` on
-/// this platform when fsync was requested).
+/// Whether the publication completed its directory durability barriers
+/// (R5). This is false when the caller deferred a barrier to the batch or
+/// when the backend cannot sync directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishOutcome {
     pub dir_synced: bool,
@@ -537,9 +537,12 @@ pub struct StagedPublication<'r, D: DirHandle> {
     root: &'r RootedDir<D>,
     /// The pinned directory holding the staging name (the walked tmp/
     /// inode, NOT the possibly-replaced `<root>/tmp` name).
+    #[cfg(not(target_os = "linux"))]
     tmp_dir: D,
     #[cfg(target_os = "macos")]
     tmp_rel: String,
+    #[cfg(target_os = "linux")]
+    tmp_parent: std::sync::Arc<StagingParent<D>>,
     /// The staging file's single-component name inside `tmp_dir`.
     staging: String,
     /// True while the staging name still exists in `tmp_dir`. Cleared by a
@@ -549,6 +552,21 @@ pub struct StagedPublication<'r, D: DirHandle> {
     /// complete post-promotion verification. Keeping this handle open means
     /// unlink-and-replace cannot recycle its identity before comparison.
     staged_file: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+struct StagingParent<D> {
+    dir: D,
+    identity: HandleIdentity,
+    rel: String,
+}
+
+/// A staging directory pinned for a group of publications. Its handle and
+/// witnessed identity stay valid if the directory's name is moved.
+#[cfg(target_os = "linux")]
+pub struct PublicationStaging<'r, D: DirHandle> {
+    root: &'r RootedDir<D>,
+    parent: std::sync::Arc<StagingParent<D>>,
 }
 
 /// A directory tree rooted at an opened handle, with its identity witnessed
