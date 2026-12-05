@@ -43,6 +43,47 @@ pub(crate) fn before_sync(dir: &impl DirHandle) -> io::Result<()> {
     Ok(())
 }
 
+type FileHook = Arc<dyn Fn(HandleIdentity, u32) -> io::Result<()> + Send + Sync>;
+static FILE_HOOKS: Mutex<Vec<FileHook>> = Mutex::new(Vec::new());
+
+#[must_use]
+pub struct FileSyncHook(FileHook);
+
+impl Drop for FileSyncHook {
+    fn drop(&mut self) {
+        FILE_HOOKS
+            .lock()
+            .unwrap()
+            .retain(|hook| !Arc::ptr_eq(hook, &self.0));
+    }
+}
+
+/// Observe the identity and current mode of the held file at its fsync.
+pub fn observe_file(
+    hook: impl Fn(HandleIdentity, u32) -> io::Result<()> + Send + Sync + 'static,
+) -> FileSyncHook {
+    let hook: FileHook = Arc::new(hook);
+    FILE_HOOKS.lock().unwrap().push(Arc::clone(&hook));
+    FileSyncHook(hook)
+}
+
+pub(crate) fn before_file_sync(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let hooks = FILE_HOOKS.lock().unwrap().clone();
+    if !hooks.is_empty() {
+        let metadata = file.metadata()?;
+        let identity = HandleIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        for hook in hooks {
+            hook(identity, metadata.mode())?;
+        }
+    }
+    Ok(())
+}
+
 type OpenProbe = Arc<dyn Fn(HandleIdentity, &OsStr) + Send + Sync>;
 static OPEN_PROBES: Mutex<Vec<OpenProbe>> = Mutex::new(Vec::new());
 

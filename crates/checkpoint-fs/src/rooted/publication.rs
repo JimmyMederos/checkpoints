@@ -855,11 +855,14 @@ fn finish_write<D: DirHandle>(
     staged
         .write_all(bytes)
         .map_err(|e| io_err(e, "write staging", rel))?;
-    if options.fsync {
-        staged
-            .sync_all()
-            .map_err(|e| io_err(e, "fsync file", rel))?;
+    #[cfg(target_os = "macos")]
+    if let Some(mode) = mode {
+        chmod_staged_file(&staged, mode, rel)?;
     }
+    if options.fsync {
+        crate::sync_regular_file(&staged).map_err(|e| io_err(e, "fsync file", rel))?;
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(mode) = mode {
         chmod_staged_file(&staged, mode, rel)?;
     }

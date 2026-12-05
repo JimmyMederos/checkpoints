@@ -16,6 +16,7 @@
 
 mod admission;
 mod apfs;
+mod control;
 mod delete_pass;
 mod entry;
 mod husk_finalize;
@@ -25,6 +26,7 @@ mod rescue_intent;
 mod verify;
 mod write_pass;
 
+pub use control::{ExecuteArgs, RestoreControl};
 pub use entry::{execute_restore, execute_restore_abort, execute_restore_with};
 pub use husk_finalize::tree_durability_barriers;
 
@@ -46,8 +48,7 @@ use crate::announce::{
 };
 use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent_at, inspect_intent_no_follow, open_control_dir, record_intent_at, RestoreIntent,
-    RestoreTarget,
+    inspect_intent_at, record_intent_at, RestoreIntent, RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -275,30 +276,6 @@ pub fn confirm_plan(
     })
 }
 
-/// Executor inputs beyond the plan.
-pub struct ExecuteArgs<'a> {
-    /// The store's `restore/` directory, by path: what the advice and the
-    /// refusals name.
-    pub control_dir: PathBuf,
-    /// THE HELD `restore/` (docs/HAZARDS.md R19): the directory the caller's
-    /// restore guard was taken in. Given, the executor reads the record for
-    /// admission and writes every phase of it (the intent, each pass, the
-    /// barrier-pending record and `complete`) through this handle and never
-    /// opens `control_dir`: a `restore/` renamed or replaced by a link while
-    /// the restore runs cannot move the record out of the directory the lock
-    /// stands in. Every destructive run of a verb passes it. `None`: a dry
-    /// run (the verbs' previews, which hold no guard) looks the record up
-    /// with `control_dir`'s last component opened no-follow, read rights
-    /// only (`inspect_intent_no_follow`), so a link there is refused; a
-    /// destructive run without one (tests that hold no guard) opens
-    /// `control_dir` once, at the start, and uses that one handle throughout.
-    pub control: Option<&'a checkpoint_fs::PlatformRootedDir>,
-    /// There is no `resume`: an interrupted record is superseded by a fresh
-    /// run with its own rescue (`RestoreContext::supersede`), never resumed
-    /// on an earlier process's rescue (docs/HAZARDS.md H133).
-    pub dry_run: bool,
-}
-
 #[derive(Debug)]
 pub struct ExecuteOutcome {
     pub announcement: Announcement,
@@ -435,11 +412,7 @@ fn execute_restore_impl<S: RescueSink>(
         // record is looked up WITHOUT FOLLOWING `control_dir`'s last
         // component: a link put at `<store>/restore` after the guard probe is
         // refused, never followed to a record somewhere else (R19).
-        let existing = match args.control {
-            Some(control) => inspect_intent_at(control),
-            None => inspect_intent_no_follow(&args.control_dir),
-        }
-        .map_err(|e| {
+        let existing = args.inspect().map_err(|e| {
             refusal(
                 "restore/intent-inspect-failed",
                 e.to_string(),
@@ -456,29 +429,21 @@ fn execute_restore_impl<S: RescueSink>(
 
     // THE CONTROL DIRECTORY, HELD ONCE: admission reads the record through
     // it and every phase below writes the record through it (R19).
-    #[cfg(target_os = "macos")]
-    let store_root = plan
-        .store_root_real
-        .as_deref()
-        .filter(|root| args.control_dir.starts_with(root))
-        .or_else(|| blobs.map(BlobReader::store_root));
-    #[cfg(not(target_os = "macos"))]
-    let store_root = None;
     let opened;
-    let control = match args.control {
+    let control = match args.held_control() {
         Some(control) => Some(control),
         // Keep a direct library caller's unopened control directory
         // untouched if APFS preflight refuses the plan.
         None if authority.apfs_names().is_some() => None,
         None => {
-            opened = open_control_dir(&args.control_dir, store_root)?;
+            opened = args.open()?;
             Some(&opened)
         }
     };
     checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
     let existing = match control {
         Some(control) => inspect_intent_at(control),
-        None => inspect_intent_no_follow(&args.control_dir),
+        None => args.inspect(),
     }
     .map_err(|e| {
         refusal(
@@ -541,7 +506,7 @@ fn execute_restore_impl<S: RescueSink>(
     let control = match control {
         Some(control) => control,
         None => {
-            opened_after_preflight = open_control_dir(&args.control_dir, store_root)?;
+            opened_after_preflight = args.open()?;
             let existing = inspect_intent_at(&opened_after_preflight).map_err(|e| {
                 refusal(
                     "restore/intent-inspect-failed",
@@ -686,7 +651,7 @@ fn execute_restore_impl<S: RescueSink>(
             .iter()
             .map(|entry| entry.path().to_string())
             .collect();
-        husk_finalize::finalize_intent(site.control, &mut intent, || {
+        husk_finalize::finalize_intent(site.control, &mut intent, aborting, || {
             #[cfg(target_os = "macos")]
             if superseding && aborting {
                 let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
@@ -816,6 +781,10 @@ fn preflight_guard<S: RescueSink>(
                 JsonValue::from("pass a RescueSink — there is no flag to skip it"),
             )]),
         ));
+    }
+    #[cfg(target_os = "macos")]
+    if args.control.is_none() {
+        return Err(control::missing_control());
     }
     Ok(())
 }

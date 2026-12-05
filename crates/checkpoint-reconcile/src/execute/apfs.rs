@@ -836,14 +836,20 @@ mod tests {
         });
         let scans = Arc::new(AtomicUsize::new(0));
         SIBLING_SCAN_COUNTER.with(|counter| *counter.borrow_mut() = Some(scans.clone()));
+        #[cfg(target_os = "macos")]
+        let store_root = PlatformRootedDir::open(&store).unwrap();
+        #[cfg(target_os = "macos")]
+        let args = ExecuteArgs::in_store(&store_root, "restore", control, false);
+        #[cfg(not(target_os = "macos"))]
+        let args = ExecuteArgs {
+            control_dir: control,
+            control: None,
+            dry_run: false,
+        };
         let outcome = execute_restore_with(
             authority,
             &plan,
-            &ExecuteArgs {
-                control_dir: control,
-                control: None,
-                dry_run: false,
-            },
+            &args,
             Some(&consent),
             Some(&ScanRescue),
             Some(&blobs),

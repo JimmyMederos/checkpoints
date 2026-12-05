@@ -345,3 +345,137 @@ fn the_first_restore_syncs_the_store_root_before_using_its_guard() {
         assert!(control.join("restore-intent.json").is_file());
     }
 }
+
+#[test]
+fn an_unsynced_abort_completion_points_back_to_the_original_tree() {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use checkpoint_format::late_warnings::{take_late_warnings, LateWarning};
+    use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
+    use checkpoint_reconcile::describe::{
+        inspect_intent, record_intent, RestoreInspection, RestorePhase,
+    };
+    use checkpoint_verbs::interrupted::{abort_run, continue_run, open_restore, Resolution};
+    use checkpoint_verbs::take::take_files_with;
+
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = TempDir::new(&format!("mac-abort-completion-{tick}"));
+    let store = open_store(&base.0);
+    let root = base.0.join("target");
+    let file = root.join("selected");
+    write_file(&file, b"B from checkpoint");
+    let record = capture_files(&store, &root);
+    name_head(&store, "main", &record);
+    set_current(&store, "main");
+    write_file(&file, b"A before restore");
+
+    let control = store.store_root.join("restore");
+    fs::create_dir(&control).unwrap();
+    let control_id = PlatformRootedDir::open(&control).unwrap().identity();
+    let writing = Arc::new(Mutex::new(None));
+    let fail_complete = Arc::new(AtomicBool::new(false));
+    let hook = observe({
+        let writing = Arc::clone(&writing);
+        let fail_complete = Arc::clone(&fail_complete);
+        let control = control.clone();
+        move |id| {
+            if id == control_id {
+                match inspect_intent(&control).unwrap() {
+                    RestoreInspection::Incomplete(intent)
+                        if intent.phase == RestorePhase::Writing =>
+                    {
+                        *writing.lock().unwrap() = Some(*intent);
+                    }
+                    RestoreInspection::Complete(_) if fail_complete.load(Ordering::Relaxed) => {
+                        return Err(io::Error::from_raw_os_error(5)); // EIO
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    });
+    let resolve = |resolution| {
+        let open = open_restore(
+            &store.store_root,
+            checkpoint_reconcile::VERB_TAKE,
+            resolution,
+        )
+        .unwrap();
+        let run = match resolution {
+            Resolution::Abort => abort_run(&store.publisher, &open),
+            Resolution::Continue => continue_run(&store.publisher, &open),
+        }
+        .unwrap();
+        take_files_with(
+            &store.publisher,
+            "main",
+            Some(&root),
+            &[],
+            true,
+            true,
+            false,
+            false,
+            DEFAULT_DELETE_THRESHOLDS,
+            &run,
+        )
+        .unwrap();
+    };
+
+    take(&store, &root, "selected", false).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"B from checkpoint");
+    let forward = writing.lock().unwrap().take().unwrap();
+    record_intent(&control, &forward).unwrap();
+    assert!(take_late_warnings().is_empty());
+    fail_complete.store(true, Ordering::Relaxed);
+    resolve(Resolution::Abort);
+    assert_eq!(fs::read(&file).unwrap(), b"A before restore");
+    assert!(matches!(
+        inspect_intent(&control).unwrap(),
+        RestoreInspection::Complete(_)
+    ));
+    let warnings = take_late_warnings();
+    let [LateWarning::Typed(warning)] = warnings.as_slice() else {
+        panic!("expected one typed warning, got {warnings:?}");
+    };
+    assert_eq!(warning.code, "restore/intent-not-durable");
+    assert!(warning.message.contains("--abort"));
+    assert!(!warning.message.contains("--continue"));
+    let recovery = match warning
+        .detail
+        .get("recover_flag")
+        .and_then(|value| value.as_str())
+    {
+        Some("--abort") => Resolution::Abort,
+        Some("--continue") => Resolution::Continue,
+        flag => panic!("unknown recovery flag {flag:?}"),
+    };
+    let abort_writing = writing.lock().unwrap().take().unwrap();
+    assert!(
+        abort_writing
+            .lineage
+            .as_ref()
+            .unwrap()
+            .durability_unconfirmed
+    );
+    assert_eq!(abort_writing.lineage.as_ref().unwrap().attempt, 2);
+    drop(hook);
+
+    // Model loss of the Complete rename, then require the advertised command
+    // to select the original rescue even if the live file has changed again.
+    record_intent(&control, &abort_writing).unwrap();
+    write_file(&file, b"B from checkpoint");
+    resolve(recovery);
+    assert_eq!(fs::read(&file).unwrap(), b"A before restore");
+    assert!(matches!(
+        inspect_intent(&control).unwrap(),
+        RestoreInspection::Complete(_)
+    ));
+    assert!(take_late_warnings().is_empty());
+}

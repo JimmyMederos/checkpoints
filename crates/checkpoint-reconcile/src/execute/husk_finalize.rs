@@ -85,6 +85,7 @@ pub(crate) fn phase_husk_pass(
 pub(crate) fn finalize_intent(
     control: &checkpoint_fs::PlatformRootedDir,
     intent: &mut RestoreIntent,
+    _aborting: bool,
     make_durable: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     // BARRIER PENDING, recorded durably BEFORE the barrier runs (H132): a
@@ -121,7 +122,7 @@ pub(crate) fn finalize_intent(
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
     #[cfg(target_os = "macos")]
-    return crate::describe::record_completed_intent(control, intent);
+    return crate::describe::record_completed_intent(control, intent, _aborting);
     #[cfg(not(target_os = "macos"))]
     crate::describe::record_intent_at(control, intent)
 }
@@ -425,7 +426,7 @@ mod tests {
         let mut intent = writing_intent();
         crate::describe::record_intent(&control, &intent).unwrap();
         let mut barrier_saw = None;
-        finalize_intent(&held(&control), &mut intent, || {
+        finalize_intent(&held(&control), &mut intent, false, || {
             barrier_saw = Some(inspect_intent(&control).unwrap().phase());
             Ok(())
         })
@@ -442,7 +443,7 @@ mod tests {
 
         let mut intent = writing_intent();
         crate::describe::record_intent(&control, &intent).unwrap();
-        let err = finalize_intent(&held(&control), &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, false, || {
             Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
         })
         .unwrap_err();
@@ -494,7 +495,7 @@ mod tests {
         let mut intent = with_lineage();
         crate::describe::record_intent(&control, &intent).unwrap();
         let mut seen = None;
-        finalize_intent(&held(&control), &mut intent, || {
+        finalize_intent(&held(&control), &mut intent, false, || {
             seen = unconfirmed_on_disk(&control);
             Ok(())
         })
@@ -509,7 +510,7 @@ mod tests {
         // The barrier fails (or the process dies in it): the mark stays.
         let mut intent = with_lineage();
         crate::describe::record_intent(&control, &intent).unwrap();
-        let err = finalize_intent(&held(&control), &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, false, || {
             Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
         })
         .unwrap_err();
@@ -527,7 +528,7 @@ mod tests {
         crate::describe::record_intent(&control, &intent).unwrap();
         FAIL_NEXT_PENDING_RECORD.with(|fail| fail.set(true));
         let mut ran = false;
-        let err = finalize_intent(&held(&control), &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, false, || {
             ran = true;
             Ok(())
         })

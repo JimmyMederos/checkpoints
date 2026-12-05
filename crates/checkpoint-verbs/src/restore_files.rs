@@ -262,13 +262,7 @@ pub fn restore_files(
     let executed = execute(
         &authority,
         &planned.plan,
-        &ExecuteArgs {
-            control_dir,
-            // The executor reads and writes the record only through the
-            // `restore/` the guard was taken in (HAZARDS R19).
-            control: Some(guard.control()),
-            dry_run: false,
-        },
+        &ExecuteArgs::held(control_dir, guard.control()),
         Some(&token),
         Some(&rescue),
         Some(&blobs),

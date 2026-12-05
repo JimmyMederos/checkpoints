@@ -1,6 +1,11 @@
 //! Native directory barriers on each staged APFS volume.
 #![cfg(target_os = "macos")]
 
+#[path = "macos_restore_durability/control.rs"]
+mod control;
+#[path = "macos_restore_durability/mode.rs"]
+mod mode;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -120,6 +125,7 @@ impl RescueSink for ScanRescue {
 struct Restore {
     tree: PathBuf,
     control: PathBuf,
+    control_relative: &'static str,
     blobs: BlobReader,
     scratch: Scratch,
 }
@@ -144,6 +150,7 @@ impl Restore {
         Self {
             tree,
             control,
+            control_relative: "restore",
             blobs,
             scratch,
         }
@@ -174,6 +181,7 @@ impl Restore {
     ) -> Result<ExecuteOutcome, CheckpointError> {
         let rooted = StdRootedDir::open(&self.tree).unwrap();
         let authority = LiveTreeAuthority::from_rooted(rooted, &self.tree).unwrap();
+        let store = StdRootedDir::open(&self.scratch.0.join("store")).unwrap();
         let token = confirm_plan(&authority, plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
         let execute = if aborting {
             execute_restore_abort
@@ -183,11 +191,7 @@ impl Restore {
         execute(
             &authority,
             plan,
-            &ExecuteArgs {
-                control_dir: self.control.clone(),
-                control: None,
-                dry_run: false,
-            },
+            &ExecuteArgs::in_store(&store, self.control_relative, self.control.clone(), false),
             Some(&token),
             Some(rescue),
             Some(&self.blobs),
@@ -835,135 +839,4 @@ fn both_publication_parents_are_synced_before_success() {
             assert_eq!(&*synced, &expected);
         }
     }
-}
-
-#[test]
-fn a_new_control_path_syncs_each_parent_before_writing_the_intent() {
-    check_control_path_syncs(false);
-}
-
-#[test]
-fn retry_syncs_the_store_after_an_earlier_nested_control_path_failure() {
-    check_control_path_syncs(true);
-}
-
-fn check_control_path_syncs(retry: bool) {
-    use std::os::unix::fs::MetadataExt;
-
-    let mut restore = Restore::new();
-    let store = restore.control.parent().unwrap().to_path_buf();
-    let parents = [
-        store.clone(),
-        store.join("outer"),
-        store.join("outer/inner"),
-    ];
-    restore.control = store.join("outer/inner/restore");
-    assert!(!parents[1].exists());
-    let selected = restore.tree.join("file");
-    let mut wanted = plan(
-        &[],
-        vec![Write::File {
-            path: "file".into(),
-            digest: sha256_hex(BYTES),
-            size: BYTES.len() as u64,
-            mode: None,
-        }],
-    );
-    if retry {
-        // Exercise the store root supplied by the blob reader, with no plan hint.
-        let store_id = directory(&store);
-        let (_hook, syncs) = observe_syncs(Some(store_id));
-        let error = restore.run(&wanted, None).unwrap_err();
-        assert_eq!(error.code, "restore/intent-record-failed");
-        assert!(error.message.contains("EIO"), "{error}");
-        assert_eq!(selected_syncs(&syncs, &[store_id]), [store_id]);
-        assert!(parents[1].is_dir());
-        assert!(!parents[2].exists());
-        assert!(!selected.exists());
-        assert!(matches!(
-            inspect_intent(&restore.control).unwrap(),
-            RestoreInspection::None
-        ));
-    } else {
-        wanted.store_root_real = Some(store);
-    }
-    let observations = Arc::new(Mutex::new(Vec::new()));
-    let _hook = observe({
-        let observations = Arc::clone(&observations);
-        let intent_path = restore.control.join(RESTORE_INTENT_FILE);
-        let selected = selected.clone();
-        move |id| {
-            for (index, path) in parents.iter().enumerate() {
-                if fs::metadata(path)
-                    .is_ok_and(|meta| id.device == meta.dev() && id.inode == meta.ino())
-                {
-                    observations.lock().unwrap().push((
-                        index,
-                        intent_path.exists(),
-                        selected.exists(),
-                    ));
-                }
-            }
-            Ok(())
-        }
-    });
-
-    restore.run(&wanted, None).unwrap();
-    assert_eq!(
-        *observations.lock().unwrap(),
-        [(0, false, false), (1, false, false), (2, false, false)]
-    );
-    assert_eq!(fs::read(selected).unwrap(), BYTES);
-    restore.assert_complete();
-}
-
-#[test]
-fn failed_complete_sync_returns_success_with_one_typed_warning() {
-    use checkpoint_format::late_warnings::{take_late_warnings, LateWarning};
-
-    let restore = Restore::new();
-    fs::create_dir(&restore.control).unwrap();
-    let control_id = directory(&restore.control);
-    let tree_id = directory(&restore.tree);
-    let control = restore.control.clone();
-    let barrier_seen = AtomicBool::new(false);
-    let _hook = observe(move |dir| {
-        if dir == tree_id || dir == control_id {
-            let intent = inspect_intent(&control).unwrap();
-            if dir == tree_id
-                && matches!(intent, RestoreInspection::Incomplete(ref intent)
-                if intent.lineage.as_ref().is_some_and(|lineage| lineage.durability_unconfirmed))
-            {
-                barrier_seen.store(true, Ordering::Relaxed);
-            }
-            if dir == control_id && matches!(intent, RestoreInspection::Complete(_)) {
-                assert!(barrier_seen.load(Ordering::Relaxed));
-                return Err(io::Error::from_raw_os_error(5)); // EIO
-            }
-        }
-        Ok(())
-    });
-    let wanted = plan(
-        &[],
-        vec![Write::File {
-            path: "file".into(),
-            digest: sha256_hex(BYTES),
-            size: BYTES.len() as u64,
-            mode: None,
-        }],
-    );
-
-    assert!(take_late_warnings().is_empty());
-    let outcome = restore.run(&wanted, None).unwrap();
-    assert_eq!(outcome.written, ["file"]);
-    restore.assert_complete();
-    assert_eq!(fs::read(restore.tree.join("file")).unwrap(), BYTES);
-    let warnings = take_late_warnings();
-    let [LateWarning::Typed(warning)] = warnings.as_slice() else {
-        panic!("expected one typed warning, got {warnings:?}");
-    };
-    assert_eq!(warning.code, "restore/intent-not-durable");
-    assert_eq!(warning.detail.get("cause"), Some(&JsonValue::from("EIO")));
-    assert!(warning.message.contains("may not survive a crash"));
-    assert!(warning.message.contains("--continue"));
 }

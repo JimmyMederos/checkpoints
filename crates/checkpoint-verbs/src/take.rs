@@ -462,13 +462,7 @@ pub fn take_files_with(
             crate::payload::IgnoreContext::Take,
         )?),
     };
-    let real_args = ExecuteArgs {
-        control_dir: store_root.join("restore"),
-        // The executor reads and writes the record only through the
-        // `restore/` the guard was taken in (HAZARDS R19).
-        control: Some(guard.control()),
-        dry_run: false,
-    };
+    let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let execute = if run.is_abort() {
         execute_restore_abort
     } else {

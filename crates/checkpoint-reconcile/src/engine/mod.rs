@@ -291,7 +291,16 @@ pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
             check_destination()?;
             // No-follow end to end; the fs layer masks with MODE_MASK.
             // Ok(None) = absent at apply time (C8): reported, not failed.
-            match root.chmod(&full(path), *mode) {
+            let rel = full(path);
+            #[cfg(target_os = "macos")]
+            let changed = if options.content_fsync {
+                root.chmod_durable(&rel, *mode)
+            } else {
+                root.chmod(&rel, *mode)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let changed = root.chmod(&rel, *mode);
+            match changed {
                 Ok(Some(())) => {
                     ENGINE_APPLICATIONS.fetch_add(1, Ordering::SeqCst);
                     Ok(EngineOutcome::ModeApplied {

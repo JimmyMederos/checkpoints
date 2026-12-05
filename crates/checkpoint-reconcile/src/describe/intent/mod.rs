@@ -4,6 +4,11 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod control;
+#[cfg(target_os = "macos")]
+pub(crate) use control::{inspect_control_at, open_control_at};
+
 // THE DURABLE RESTORE INTENT — the FULL contract. These fields bind a
 // resume to the prior rescue, plan,
 // consequence, and consent; omitting any of them breaks crash-detectability.
@@ -551,17 +556,33 @@ pub fn record_intent(
             checkpoint_format::JsonObject::new(),
         ));
     }
-    let rooted = open_control_dir(control_dir, None)?;
+    let rooted = open_control_dir(control_dir)?;
     record_intent_at(&rooted, intent)
 }
 
 /// Open the control directory for a caller that didn't supply a held guard.
-pub(crate) fn open_control_dir(
-    path: &Path,
-    _store_root: Option<&Path>,
-) -> Result<PlatformRootedDir, CheckpointError> {
+pub(crate) fn open_control_dir(path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
     #[cfg(target_os = "macos")]
-    return open_durable_control_dir(path, _store_root).map_err(intent_record_failed);
+    {
+        (|| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    checkpoint_fs::error::path_invalid(
+                        &path.to_string_lossy(),
+                        "expected a control directory name",
+                    )
+                })?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let store = PlatformRootedDir::open(parent)?;
+            open_control_at(&store, name)
+        })()
+        .map_err(intent_record_failed)
+    }
     #[cfg(not(target_os = "macos"))]
     {
         std::fs::create_dir_all(path).map_err(intent_record_failed)?;
@@ -569,95 +590,7 @@ pub(crate) fn open_control_dir(
     }
 }
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn open_durable_control_dir(
-    path: &Path,
-    store_root: Option<&Path>,
-) -> Result<PlatformRootedDir, CheckpointError> {
-    let read_error =
-        |error| checkpoint_fs::error::io(error, "resolve control path", &path.to_string_lossy());
-    let path = std::path::absolute(path).map_err(read_error)?;
-    let Some(parent) = path.parent() else {
-        return PlatformRootedDir::open(&path);
-    };
-    let store_root = store_root
-        .map(std::path::absolute)
-        .transpose()
-        .map_err(read_error)?;
-    // Path-only callers name the control directory immediately inside the
-    // store. Open the store once, permitting aliases in its acquisition
-    // path, and resolve every subsequent component through held handles.
-    let anchor = store_root
-        .as_deref()
-        .filter(|root| path.starts_with(root))
-        .unwrap_or(parent);
-    let mut dir = PlatformRootedDir::open(anchor)?;
-    for component in path
-        .strip_prefix(anchor)
-        .expect("anchor is an ancestor")
-        .components()
-    {
-        let name = component.as_os_str().to_str().ok_or_else(|| {
-            checkpoint_fs::error::path_invalid(&path.to_string_lossy(), "non-UTF-8 component")
-        })?;
-        dir.ensure_dir_all(name)?;
-        let child = dir.open_child_root(name)?;
-        // An existing child may be the result of an earlier failed fsync.
-        // Persist its entry through the held parent before descending.
-        dir.sync_held_directory()?;
-        dir = child;
-    }
-    Ok(dir)
-}
-
-#[cfg(all(test, unix))]
-#[test]
-fn control_walk_starts_at_the_store_below_a_symlinked_ancestor() {
-    use std::os::unix::fs::symlink;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Scratch(std::path::PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ckpt-control-anchor-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    )));
-    let real = scratch.0.join("real");
-    let alias = scratch.0.join("alias");
-    let real_store = real.join("store");
-    std::fs::create_dir_all(&real_store).unwrap();
-    symlink(&real, &alias).unwrap();
-    let store = alias.join("store");
-
-    let simple = open_durable_control_dir(&store.join("restore"), None).unwrap();
-    let nested = open_durable_control_dir(&store.join("outer/restore"), Some(&store)).unwrap();
-    assert_eq!(
-        simple.identity(),
-        PlatformRootedDir::open(&real_store.join("restore"))
-            .unwrap()
-            .identity()
-    );
-    assert_eq!(
-        nested.identity(),
-        PlatformRootedDir::open(&real_store.join("outer/restore"))
-            .unwrap()
-            .identity()
-    );
-
-    symlink(&real, store.join("redirected")).unwrap();
-    assert!(open_durable_control_dir(&store.join("redirected/restore"), Some(&store)).is_err());
-    assert!(!real.join("restore").exists());
-}
-
-fn intent_record_failed(error: impl std::fmt::Display) -> CheckpointError {
+pub(crate) fn intent_record_failed(error: impl std::fmt::Display) -> CheckpointError {
     checkpoint_format::error::refusal(
         "restore/intent-record-failed",
         error.to_string(),
@@ -689,6 +622,7 @@ pub fn record_intent_at(
 pub(crate) fn record_completed_intent(
     control: &PlatformRootedDir,
     intent: &RestoreIntent,
+    aborting: bool,
 ) -> Result<(), CheckpointError> {
     use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
 
@@ -696,14 +630,18 @@ pub(crate) fn record_completed_intent(
         control.publish_synced_file_at_root(RESTORE_INTENT_FILE, text)
     })?;
     if let Err(error) = control.sync_held_directory() {
+        let flag = if aborting { "--abort" } else { "--continue" };
         record_late_warning(LateWarning::Typed(checkpoint_format::error::refusal(
             "restore/intent-not-durable",
             format!(
                 "the restore is durable, but its completion record may not survive a crash \
                  ({error}). If a crash brings back an interrupted restore, run the same command \
-                 with --continue to finish it"
+                 with {flag} to finish it"
             ),
-            JsonObject::from([("cause", JsonValue::from(error.code))]),
+            JsonObject::from([
+                ("cause", JsonValue::from(error.code)),
+                ("recover_flag", JsonValue::from(flag)),
+            ]),
         )));
     }
     Ok(())
