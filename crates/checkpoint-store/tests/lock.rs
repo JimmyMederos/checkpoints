@@ -22,9 +22,10 @@ const ENV_MODE: &str = "CKPT_RS_LOCK_HELPER";
 const ENV_ROOT: &str = "CKPT_RS_LOCK_ROOT";
 const ENV_COMMAND: &str = "CKPT_RS_LOCK_COMMAND";
 const ENV_HOLD_MS: &str = "CKPT_RS_LOCK_HOLD_MS";
-/// When set, a `try-once` winner holds the lock until its stdin closes
-/// instead of for `ENV_HOLD_MS`: the parent closes it only after it has read
-/// both racers' outcomes, so the loser's attempt always overlaps the hold.
+/// When set, a `hold` helper or a `try-once` winner holds the lock until its
+/// stdin closes instead of for `ENV_HOLD_MS`: the parent closes it only after
+/// it has read the other side's outcome, so that attempt always overlaps the
+/// hold however slowly the second process starts.
 const ENV_HOLD_UNTIL_EOF: &str = "CKPT_RS_LOCK_HOLD_UNTIL_EOF";
 
 /// Dispatch point for respawned helpers. With no mode env set (an ordinary
@@ -46,7 +47,11 @@ fn lock_helper_entrypoint() {
             let mut lock = StoreLock::new(&root).expect("helper constructs");
             lock.acquire(&command).expect("helper acquires");
             println!("READY pid={}", std::process::id());
-            std::thread::sleep(Duration::from_millis(hold_ms));
+            if std::env::var_os(ENV_HOLD_UNTIL_EOF).is_some() {
+                let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            } else {
+                std::thread::sleep(Duration::from_millis(hold_ms));
+            }
             // Release honestly reported, never asserted: the ownership law
             // means a mid-hold rewrite makes release REFUSE, and this helper
             // must exit 0 either way.
@@ -345,7 +350,7 @@ fn live_holder_is_never_reclaimed() {
         &root,
         &[
             (ENV_COMMAND, "holder".to_string()),
-            (ENV_HOLD_MS, "1500".to_string()),
+            (ENV_HOLD_UNTIL_EOF, "1".to_string()),
         ],
     );
     let ready = holder.next_line();
