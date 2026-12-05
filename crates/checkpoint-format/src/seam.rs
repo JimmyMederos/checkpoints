@@ -361,6 +361,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     // Load: authority and source-tip witnesses are fixed, but no
     // confirmation or filesystem effect has begun. A harness can replace the
     // root or move the source head and prove the ensuing revalidation refuses.
+    "load:files-planned-before-preview",
     "load:planned-before-confirm",
     "take:planned-before-confirm",
     // Diff: the rooted live tree has been observed, but comparison and
@@ -596,8 +597,11 @@ pub const MATERIALIZE_PAUSE_POINTS: &[&str] = &[
     "materialize:pre-mode-set",
 ];
 
-/// Load's plan-to-confirm race seam, proven through the compiled CLI.
-pub const LOAD_PAUSE_POINTS: &[&str] = &["load:planned-before-confirm"];
+/// Load's planning race seams, proven through the compiled CLI.
+pub const LOAD_PAUSE_POINTS: &[&str] = &[
+    "load:files-planned-before-preview",
+    "load:planned-before-confirm",
+];
 
 /// Take's plan-to-confirm race seam, proven through the compiled CLI.
 pub const TAKE_PAUSE_POINTS: &[&str] = &["take:planned-before-confirm"];
