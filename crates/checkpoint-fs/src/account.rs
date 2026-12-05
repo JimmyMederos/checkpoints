@@ -2,10 +2,11 @@
 //!
 //! `$HOME` can be unset, empty or wrong (cron, systemd units, CI, `sudo`), so
 //! a command that must recognise a home directory asks the account database
-//! too. Unix only; elsewhere there is nothing to ask and the caller uses the
-//! profile variables. The database is read as the plain `passwd` file: names
-//! served by NSS (LDAP, sssd) are not found, which the caller must treat as
-//! "home not known", never as "no home".
+//! too. Linux reads the plain passwd file, which misses accounts served by
+//! NSS (for example LDAP or sssd). macOS also queries the system account
+//! database, which includes Open Directory accounts. An unsuccessful lookup
+//! means "home not known", never "no home". Other platforms use their profile
+//! variables.
 
 use std::path::PathBuf;
 
@@ -19,6 +20,16 @@ pub fn effective_uid() -> Option<u32> {
     {
         None
     }
+}
+
+/// The account's absolute home directory as reported by the macOS account
+/// database. An unavailable entry, invalid path or lookup error is unknown.
+#[cfg(target_os = "macos")]
+pub fn home_from_directory_service(uid: u32) -> Option<PathBuf> {
+    let home = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+        .ok()??
+        .dir;
+    home.is_absolute().then_some(home)
 }
 
 /// The home directory field of the `passwd`-format line for `uid`, if there is
@@ -40,6 +51,14 @@ pub fn home_in_passwd(text: &str, uid: u32) -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn directory_service_returns_an_existing_absolute_home_for_the_effective_uid() {
+        let home = home_from_directory_service(effective_uid().unwrap())
+            .expect("the effective user has a directory-service home");
+        assert!(home.is_absolute() && home.is_dir(), "{}", home.display());
+    }
 
     #[test]
     fn the_home_field_of_the_matching_uid_is_found() {

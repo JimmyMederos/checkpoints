@@ -40,6 +40,7 @@ record here.
 | `ring` 0.17.14 (no default features; x86-64 Linux/Windows only) | Native SHA-256 acceleration without maintaining custom assembly. The larger native dependency surface is recorded below. | `checkpoint-format/src/sha256.rs` streaming/one-shot and clone tests; `checkpoint-store/tests/idempotency_above_cap.rs`; real save/diff and store read-back tests |
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
 | `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
+| `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
 | `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
 | `scrypt` 0.11 | Same reasoning for scrypt (RFC 7914). | `crypto/tests.rs :: scrypt_rfc7914_empty_both_implementations`, `scrypt_rfc7914_password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
@@ -51,7 +52,7 @@ record here.
 
 Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 0.12.4, scrypt 0.11.0, base64 0.22.1, getrandom 0.2.17, zeroize 1.9.0, subtle
-2.6.1, rustix 1.1.4, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
+2.6.1, rustix 1.1.4, nix 0.32.0, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
 (subtle: BSD-3-Clause).
 
 ### Per-dependency notes
@@ -414,6 +415,16 @@ that the CLI uses to find the account's home directory in the passwd database
 SIGKILL that `ckpt` sends itself at an armed test crash point
 (`checkpoint_fs::process::die_without_core`, so no core dump starts a crash
 reporter). It adds no new package. `checkpoint-fs` stays unsafe-free on Unix.
+
+**`nix`** is maintained by [nix-rust](https://github.com/nix-rust/nix).
+The macOS-only `user` feature exposes the safe `User::from_uid` wrapper.
+The wrapper owns the unsafe `getpwuid_r` call and its buffers. The package
+uses `libc` for FFI. `nix` and the new build dependency `cfg_aliases` are MIT.
+The already locked `bitflags`, `cfg-if` and `libc` are MIT OR Apache-2.0.
+[RUSTSEC-2021-0119](https://rustsec.org/advisories/RUSTSEC-2021-0119.html)
+concerns `getgrouplist` and is fixed in the selected version. The removal
+boundary is `checkpoint-fs/src/account.rs::home_from_directory_service`,
+its CLI caller, and the macOS dependency declaration.
 
 **`cap-std`** was evaluated as the Linux containment backend and rejected for
 production. It is a sound containment engine, but it adds four transitive crates

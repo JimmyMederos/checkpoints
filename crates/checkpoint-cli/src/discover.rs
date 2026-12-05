@@ -82,8 +82,8 @@ pub(crate) enum Search {
 }
 
 /// Test hook: read this file instead of `/etc/passwd` for the account's home
-/// directory. It REPLACES the real database, so a stray or hostile value
-/// could hide the real home from the home-store guard; it is therefore live
+/// directory. It replaces the passwd-file lookup, so a stray or hostile
+/// value could hide a home from the home-store guard. It is therefore live
 /// only behind [`TEST_HOOKS_GATE_VAR`] (as crash points are behind
 /// `CHECKPOINT_ALLOW_CRASH_POINTS`) and ignored otherwise.
 const PASSWD_FILE_VAR: &str = "CHECKPOINT_RS_PASSWD_FILE";
@@ -120,12 +120,12 @@ pub(crate) fn home_dirs() -> Vec<PathBuf> {
         joined.push(path);
         raw.push(PathBuf::from(joined));
     }
-    let passwd = passwd_path();
-    if let (Some(uid), Ok(text)) = (
-        checkpoint_fs::account::effective_uid(),
-        std::fs::read_to_string(passwd),
-    ) {
-        raw.extend(checkpoint_fs::account::home_in_passwd(&text, uid));
+    if let Some(uid) = checkpoint_fs::account::effective_uid() {
+        if let Ok(text) = std::fs::read_to_string(passwd_path()) {
+            raw.extend(checkpoint_fs::account::home_in_passwd(&text, uid));
+        }
+        #[cfg(target_os = "macos")]
+        raw.extend(checkpoint_fs::account::home_from_directory_service(uid));
     }
     let mut homes: Vec<PathBuf> = Vec::new();
     for candidate in raw {

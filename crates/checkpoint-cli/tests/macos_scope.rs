@@ -638,3 +638,66 @@ fn a_project_under_the_home_firmlink_initialises_and_saves() {
     );
     assert!(elsewhere.is_dir());
 }
+
+#[test]
+fn discovery_refuses_the_account_home_store_with_an_unrelated_home() {
+    if std::env::var_os("CKPT_TEST_WRITE_HOME").is_none_or(|v| v != "1") {
+        println!(
+            "SKIPPED discovery_refuses_the_account_home_store_with_an_unrelated_home: \
+             set CKPT_TEST_WRITE_HOME=1 to allow the temporary home store"
+        );
+        return;
+    }
+
+    use checkpoint_fs::account::{effective_uid, home_from_directory_service};
+    let home = home_from_directory_service(effective_uid().unwrap())
+        .expect("the effective user has a directory-service home");
+    let store_path = home.join(".checkpoints");
+    match std::fs::create_dir(&store_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            println!(
+                "SKIPPED discovery_refuses_the_account_home_store_with_an_unrelated_home: \
+                 the account already has a .checkpoints entry"
+            );
+            return;
+        }
+        Err(error) => panic!("could not create a temporary home store: {error}"),
+    }
+    let store = Scratch(store_path);
+    ok(&home, &["init", "--project", "account-home"]);
+
+    let project = home.join(format!(".ckpt-mac-discovery-{}", std::process::id()));
+    std::fs::create_dir(&project).unwrap();
+    let project = Scratch(project);
+    std::fs::write(project.0.join("README.md"), b"an uninitialised project\n").unwrap();
+    let unrelated = Scratch::new("unrelated-home");
+    let before = (
+        listing(&store.0),
+        listing(&project.0),
+        listing(&unrelated.0),
+    );
+
+    // Limit the capture to the fixture even if discovery regresses.
+    let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .args(["save", "--root", ".", "--json"])
+        .current_dir(&project.0)
+        .env("HOME", &unrelated.0)
+        .env_remove("USERPROFILE")
+        .env_remove("HOMEDRIVE")
+        .env_remove("HOMEPATH")
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .output()
+        .expect("spawn ckpt");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cli/discovered-home"), "{stderr}");
+    assert_eq!(
+        before,
+        (
+            listing(&store.0),
+            listing(&project.0),
+            listing(&unrelated.0)
+        )
+    );
+}
