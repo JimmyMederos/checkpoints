@@ -54,7 +54,9 @@ impl ApfsNamePolicy {
     }
 
     /// Comparison keys for one component. Validation is about the original
-    /// bytes. The decomposed keys may be longer.
+    /// bytes. The decomposed keys may be longer. The 255-byte bound is
+    /// deliberately conservative even where the native volume accepts
+    /// longer multibyte names.
     pub fn component_key(self, name: &str) -> Result<ApfsNameKey, CheckpointError> {
         let invalid = if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0'])
         {

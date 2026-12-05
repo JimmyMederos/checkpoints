@@ -58,15 +58,17 @@ fn probe_child_name(parent: &StdDir, child: &StdDir) -> Option<bool> {
         return None;
     }
     let child_id = child.identity().ok()?;
-    let names_child =
-        || parent.open_subdir(name).and_then(|dir| dir.identity()).ok() == Some(child_id);
-    if !names_child() {
-        return None;
-    }
-    let folds = match parent.symlink_metadata(OsStr::new(&flipped)) {
-        Ok(meta) => meta.facts?.inode? == child_id.inode,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => return None,
-    };
-    names_child().then_some(folds)
+    super::case_probe::probe_case(
+        || {
+            let observed = parent.open_subdir(name)?.identity()?;
+            if observed == child_id {
+                Ok(observed)
+            } else {
+                Err(io::Error::other(
+                    "the basename no longer names the held child",
+                ))
+            }
+        },
+        || parent.case_entry_identity(OsStr::new(&flipped)),
+    )
 }
