@@ -169,3 +169,55 @@ fn an_apfs_directory_reports_its_case_rule() {
         ),
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_native_lookups_agree_with_the_component_policy() {
+    let dir = std::env::temp_dir().join(format!("ckpt-apfs-equivalence-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(dir);
+    let dir = &scratch.0;
+    let root = checkpoint_fs::StdRootedDir::open(dir).unwrap();
+    // Nothing to probe yet. Even on a case-sensitive APFS volume the
+    // production policy must assume case-insensitivity in this situation.
+    assert!(root.apfs_name_policy().folds_case());
+    let stored = "Café";
+    std::fs::write(dir.join(stored), b"same entry").unwrap();
+    let policy = root.apfs_name_policy();
+    let key = policy.component_key(stored).unwrap();
+
+    for spelling in ["Cafe\u{301}", "CAFÉ", "CAFE\u{301}", "Different"] {
+        let resolves = match std::fs::read(dir.join(spelling)) {
+            Ok(bytes) => {
+                assert_eq!(bytes, b"same entry");
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("looking up {spelling:?}: {error}"),
+        };
+        assert_eq!(
+            policy.component_key(spelling).unwrap() == key,
+            resolves,
+            "{spelling:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(dir.join("Cafe\u{301}")).unwrap(),
+        b"same entry"
+    );
+    let mut names = std::fs::read_dir(dir).unwrap();
+    assert_eq!(names.next().unwrap().unwrap().file_name(), stored);
+    assert!(names.next().is_none());
+    match std::env::var("CKPT_TEST_APFS_CASE").as_deref() {
+        Ok("sensitive") => assert!(!policy.folds_case()),
+        Ok("insensitive") => assert!(policy.folds_case()),
+        Ok(other) => panic!("unknown staged APFS case rule {other:?}"),
+        Err(_) => {}
+    }
+}
