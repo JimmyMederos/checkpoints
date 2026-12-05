@@ -327,7 +327,11 @@ impl LiveTreeAuthority {
     pub fn require_apfs_restore_destination(&self) -> Result<(), CheckpointError> {
         use checkpoint_format::{error::refusal, JsonObject, JsonValue};
 
-        if self.native_apfs {
+        // Decided by the held root's filesystem type, not by whether the
+        // APFS name policy is in force: tests run the fallback name policy on
+        // an APFS volume, and the refusal is about the volume's rename and
+        // durability support.
+        if matches!(self.filesystem_type.as_deref(), Ok("apfs")) {
             return Ok(());
         }
         let (description, filesystem) = match &self.filesystem_type {
