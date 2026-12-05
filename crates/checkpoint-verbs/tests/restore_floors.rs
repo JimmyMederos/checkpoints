@@ -302,10 +302,10 @@ fn alternate_root_floor(tag: &str) -> Fixture {
         } else {
             base.join("Proje\u{301}ct")
         };
-        assert_eq!(
-            fs::canonicalize(&alias).unwrap(),
-            fs::canonicalize(root).unwrap()
-        );
+        PlatformRootedDir::open(root)
+            .unwrap()
+            .assert_path_binding(&alias)
+            .unwrap();
         alias.join("state")
     })
 }
