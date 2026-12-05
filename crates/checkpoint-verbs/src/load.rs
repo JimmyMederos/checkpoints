@@ -24,7 +24,7 @@ use checkpoint_reconcile::announce::{
     DeleteThresholds,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext,
+    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
 };
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
@@ -494,7 +494,6 @@ where
             scope: None,
         }),
         supersede: run.supersede.clone(),
-        aborting: run.is_abort(),
     };
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
@@ -596,7 +595,12 @@ where
         control: Some(guard.control()),
         dry_run: false,
     };
-    let executed = execute_restore_with(
+    let execute = if run.is_abort() {
+        execute_restore_abort
+    } else {
+        execute_restore_with
+    };
+    let executed = execute(
         &authority,
         plan,
         &real_args,

@@ -266,3 +266,82 @@ fn exfat_selectors_and_planning_protect_the_same_unicode_floor() {
         b"protected floor content"
     );
 }
+
+#[test]
+fn the_first_restore_syncs_the_store_root_before_using_its_guard() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::PlatformRootedDir;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    for fail_first_sync in [false, true] {
+        let tick = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = TempDir::new(&format!("mac-first-restore-{tick}"));
+        let store = open_store(&base.0);
+        let root = base.0.join("target");
+        let file = root.join("selected");
+        write_file(&file, b"from checkpoint");
+        let record = capture_files(&store, &root);
+        name_head(&store, "main", &record);
+        set_current(&store, "main");
+        fs::remove_file(&file).unwrap();
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+
+        let control = store.store_root.join("restore");
+        assert!(!control.exists(), "the store has never had a restore guard");
+        let store_id = PlatformRootedDir::open(&store.store_root)
+            .unwrap()
+            .identity();
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let _hook = observe({
+            let observations = Arc::clone(&observations);
+            let control = control.clone();
+            let file = file.clone();
+            move |id| {
+                if id == store_id {
+                    let mut seen = observations.lock().unwrap();
+                    let first = seen.is_empty();
+                    seen.push((
+                        control.is_dir(),
+                        control.join("restore-intent.json").exists(),
+                        file.exists(),
+                    ));
+                    if first && fail_first_sync {
+                        return Err(io::Error::from_raw_os_error(5)); // EIO
+                    }
+                }
+                Ok(())
+            }
+        });
+
+        let first = take(&store, &root, "selected", false);
+        if fail_first_sync {
+            let error = first.unwrap_err();
+            assert_eq!(error.code, "restore/guard-unusable", "{error}");
+            assert!(error.message.contains("EIO"), "{error}");
+            assert!(!control.join("restore-intent.json").exists());
+            assert!(!file.exists());
+            // The existing but unconfirmed control directory still needs
+            // the parent barrier when the restore is retried.
+            take(&store, &root, "selected", false).unwrap();
+        } else {
+            first.unwrap();
+        }
+
+        let pre_effect_syncs = 1 + usize::from(fail_first_sync);
+        let seen = observations.lock().unwrap();
+        assert!(seen.len() >= pre_effect_syncs, "{seen:?}");
+        assert!(
+            seen[..pre_effect_syncs]
+                .iter()
+                .all(|&state| state == (true, false, false)),
+            "{seen:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"from checkpoint");
+        assert!(control.join("restore-intent.json").is_file());
+    }
+}

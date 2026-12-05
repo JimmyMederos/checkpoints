@@ -20,7 +20,8 @@ use checkpoint_reconcile::describe::{
 };
 use checkpoint_reconcile::engine::BlobSource;
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, ExecuteOutcome, RestoreContext, RestorePlan,
+    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, ExecuteOutcome,
+    RestoreContext, RestorePlan,
 };
 use checkpoint_reconcile::fresh::{stage_new_tree, FreshOptions, Rehashing};
 use checkpoint_reconcile::{
@@ -158,9 +159,9 @@ impl Restore {
             &RestoreContext {
                 target: Some(target("main".into())),
                 supersede: prior,
-                aborting: false,
             },
             &ScanRescue,
+            false,
         )
     }
 
@@ -169,11 +170,17 @@ impl Restore {
         plan: &RestorePlan,
         context: &RestoreContext,
         rescue: &impl RescueSink,
+        aborting: bool,
     ) -> Result<ExecuteOutcome, CheckpointError> {
         let rooted = StdRootedDir::open(&self.tree).unwrap();
         let authority = LiveTreeAuthority::from_rooted(rooted, &self.tree).unwrap();
         let token = confirm_plan(&authority, plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
-        execute_restore_with(
+        let execute = if aborting {
+            execute_restore_abort
+        } else {
+            execute_restore_with
+        };
+        execute(
             &authority,
             plan,
             &ExecuteArgs {
@@ -531,10 +538,10 @@ fn abort_syncs_the_parent_of_a_verified_original_file() {
             &plan(&[], vec![file("a")]),
             &RestoreContext {
                 supersede: Some(*prior),
-                aborting: true,
                 ..RestoreContext::default()
             },
             &ScanRescue,
+            true,
         )
         .unwrap();
     assert_eq!(outcome.verified, ["a"]);
@@ -641,6 +648,7 @@ fn an_oversize_pending_phase_refuses_before_rescue_publication() {
                 ..RestoreContext::default()
             },
             &PublishingRescue(store),
+            false,
         )
         .unwrap_err();
     assert_eq!(error.code, "restore/intent-too-large", "{error}");
@@ -827,4 +835,57 @@ fn both_publication_parents_are_synced_before_success() {
             assert_eq!(&*synced, &expected);
         }
     }
+}
+
+#[test]
+fn a_new_control_path_syncs_each_parent_before_writing_the_intent() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut restore = Restore::new();
+    let store = restore.control.parent().unwrap().to_path_buf();
+    let parents = [
+        store.clone(),
+        store.join("outer"),
+        store.join("outer/inner"),
+    ];
+    restore.control = store.join("outer/inner/restore");
+    assert!(!parents[1].exists());
+    let selected = restore.tree.join("file");
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let _hook = observe({
+        let observations = Arc::clone(&observations);
+        let intent_path = restore.control.join(RESTORE_INTENT_FILE);
+        let selected = selected.clone();
+        move |id| {
+            for (index, path) in parents.iter().enumerate() {
+                if fs::metadata(path)
+                    .is_ok_and(|meta| id.device == meta.dev() && id.inode == meta.ino())
+                {
+                    observations.lock().unwrap().push((
+                        index,
+                        intent_path.exists(),
+                        selected.exists(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    });
+
+    let wanted = plan(
+        &[],
+        vec![Write::File {
+            path: "file".into(),
+            digest: sha256_hex(BYTES),
+            size: BYTES.len() as u64,
+            mode: None,
+        }],
+    );
+    restore.run(&wanted, None).unwrap();
+    assert_eq!(
+        *observations.lock().unwrap(),
+        [(0, false, false), (1, false, false), (2, false, false)]
+    );
+    assert_eq!(fs::read(selected).unwrap(), BYTES);
+    restore.assert_complete();
 }

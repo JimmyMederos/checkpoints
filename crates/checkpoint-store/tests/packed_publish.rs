@@ -456,6 +456,17 @@ fn store_receipts_wait_for_both_rename_parents() {
 #[cfg(target_os = "macos")]
 #[test]
 fn save_keeps_its_receipt_and_warns_when_pack_removal_sync_fails() {
+    save_with_pack_sync_failure(false);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn save_keeps_its_receipt_and_warns_when_replacement_pack_sync_fails() {
+    save_with_pack_sync_failure(true);
+}
+
+#[cfg(target_os = "macos")]
+fn save_with_pack_sync_failure(before_unlink: bool) {
     use checkpoint_format::{JsonObject, JsonValue};
     use checkpoint_fs::directory_sync_test::observe;
     use checkpoint_fs::StdRootedDir;
@@ -480,10 +491,21 @@ fn save_keeps_its_receipt_and_warns_when_pack_removal_sync_fails() {
     let failures = Arc::new(AtomicU64::new(0));
     let hook = observe({
         let failures = Arc::clone(&failures);
+        let root = root.clone();
+        let originals = originals.clone();
         move |dir| {
-            if dir == pack_dir && originals.iter().any(|path| !path.exists()) {
+            if dir != pack_dir {
+                return Ok(());
+            }
+            let inputs_intact = originals.iter().all(|path| path.exists());
+            let at_requested_barrier = if before_unlink {
+                inputs_intact && pack_files(&root).len() > originals.len()
+            } else {
+                !inputs_intact
+            };
+            if at_requested_barrier {
                 failures.fetch_add(1, Ordering::Relaxed);
-                return Err(io::Error::from_raw_os_error(5)); // EIO after input unlink
+                return Err(io::Error::from_raw_os_error(5)); // EIO
             }
             Ok(())
         }
@@ -516,6 +538,13 @@ fn save_keeps_its_receipt_and_warns_when_pack_removal_sync_fails() {
         "{warnings:?}"
     );
     assert!(warnings[0].contains("EIO"), "{warnings:?}");
+    assert_eq!(originals.iter().all(|path| path.exists()), before_unlink);
+    if before_unlink {
+        assert!(
+            warnings[0].contains("input packs were preserved"),
+            "{warnings:?}"
+        );
+    }
     let id = receipt.record.id();
     let records =
         checkpoint_history::records::RecordStoreReader::new(&publisher.paths().records_dir);

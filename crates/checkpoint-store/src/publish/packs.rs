@@ -63,7 +63,20 @@ pub const PACK_MERGE_BYTES_PER_SAVE: u64 = 64 * 1024 * 1024;
 pub const PACK_MERGE_HARD_LIMIT: usize = 4 * PACK_MERGE_TRIGGER;
 
 #[cfg(target_os = "macos")]
-const PACK_REMOVAL_NOT_DURABLE: &str = "pack/consolidation-not-durable";
+const CONSOLIDATION_NOT_DURABLE: &str = "pack/consolidation-not-durable";
+
+#[cfg(target_os = "macos")]
+fn consolidation_not_durable(
+    error: CheckpointError,
+    operation: &str,
+    outcome: &str,
+) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        CONSOLIDATION_NOT_DURABLE,
+        format!("could not {operation} ({error}); {outcome}"),
+        JsonObject::from([("cause", JsonValue::from(error.code))]),
+    )
+}
 
 /// Milliseconds since the Unix epoch (0 if the clock is before it).
 pub(super) fn now_ms() -> u64 {
@@ -435,7 +448,7 @@ impl Publisher {
         let result = self.consolidate_packs(lock);
         #[cfg(target_os = "macos")]
         if let Err(error) = result {
-            if error.code == PACK_REMOVAL_NOT_DURABLE {
+            if error.code == CONSOLIDATION_NOT_DURABLE {
                 crate::lock::record_pack_consolidation_warning(error);
             }
         }
@@ -478,8 +491,21 @@ impl Publisher {
             return Ok(MergeStep::Merged { removed: 0 });
         };
         let mut state = PackDirState::default();
-        let output = self.finalize_pack(finished, &mut state, false)?;
-        self.sync_pack_dirs(&state)?;
+        let replacement = self
+            .finalize_pack(finished, &mut state, false)
+            .and_then(|output| {
+                self.sync_pack_dirs(&state)?;
+                Ok(output)
+            });
+        #[cfg(target_os = "macos")]
+        let replacement = replacement.map_err(|error| {
+            consolidation_not_durable(
+                error,
+                "make the replacement pack durable",
+                "the input packs were preserved",
+            )
+        });
+        let output = replacement?;
         crate::seam::crash_point("pack:merged-inputs-present");
         let mut removed = 0;
         for &pack_index in group {
@@ -500,13 +526,10 @@ impl Publisher {
         crate::seam::crash_point("pack:merged-inputs-removed-dir-unsynced");
         #[cfg(target_os = "macos")]
         self.root.sync_directory(PACK_DIR).map_err(|error| {
-            checkpoint_format::error::refusal(
-                PACK_REMOVAL_NOT_DURABLE,
-                format!(
-                    "could not sync the pack directory after removing the input packs ({error}); \
-                         the replacement pack is durable and redundant input packs may reappear"
-                ),
-                JsonObject::from([("cause", JsonValue::from(error.code))]),
+            consolidation_not_durable(
+                error,
+                "sync the pack directory after removing the input packs",
+                "the replacement pack is durable and redundant input packs may reappear",
             )
         })?;
         #[cfg(not(target_os = "macos"))]

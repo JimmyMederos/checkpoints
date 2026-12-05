@@ -852,7 +852,6 @@ mod tests {
             &RestoreContext {
                 target: None,
                 supersede,
-                aborting: false,
             },
         );
         SIBLING_SCAN_COUNTER.with(|counter| counter.borrow_mut().take());

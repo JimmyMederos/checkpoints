@@ -17,6 +17,7 @@
 mod admission;
 mod apfs;
 mod delete_pass;
+mod entry;
 mod husk_finalize;
 mod preflight;
 mod rescue_check;
@@ -24,6 +25,7 @@ mod rescue_intent;
 mod verify;
 mod write_pass;
 
+pub use entry::{execute_restore, execute_restore_abort, execute_restore_with};
 pub use husk_finalize::tree_durability_barriers;
 
 #[cfg(test)]
@@ -44,7 +46,8 @@ use crate::announce::{
 };
 use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent_at, inspect_intent_no_follow, record_intent_at, RestoreIntent, RestoreTarget,
+    inspect_intent_at, inspect_intent_no_follow, open_control_dir, record_intent_at, RestoreIntent,
+    RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -400,43 +403,10 @@ pub struct RestoreContext {
     /// anything changes. It does not replay the old plan, and the old record is
     /// replaced only once the new rescue exists. See `docs/HAZARDS.md` R1.
     pub supersede: Option<RestoreIntent>,
-    /// This resolution restores the original rescue (`--abort`).
-    pub aborting: bool,
 }
 
-/// Perform the destructive restore (an ordinary run: see [`RestoreContext`]).
-///
-/// The eight-parameter signature is the PUBLIC API (pinned by every
-/// caller); the allow applies to this
-/// entry point only — every INTERNAL phase function takes a Site or a
-/// typed outcome struct.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_restore<S: RescueSink>(
-    authority: &crate::LiveTreeAuthority,
-    plan: &RestorePlan,
-    args: &ExecuteArgs<'_>,
-    confirmation: Option<&ConsentToken>,
-    rescue: Option<&S>,
-    blobs: Option<&BlobReader>,
-    captured_paths: Option<&CapturedPaths>,
-    thresholds: DeleteThresholds,
-) -> Result<ExecuteOutcome, CheckpointError> {
-    execute_restore_with(
-        authority,
-        plan,
-        args,
-        confirmation,
-        rescue,
-        blobs,
-        captured_paths,
-        thresholds,
-        &RestoreContext::default(),
-    )
-}
-
-/// [`execute_restore`] with a [`RestoreContext`].
-#[allow(clippy::too_many_arguments)]
-pub fn execute_restore_with<S: RescueSink>(
+fn execute_restore_impl<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
     args: &ExecuteArgs<'_>,
@@ -446,7 +416,11 @@ pub fn execute_restore_with<S: RescueSink>(
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
     ctx: &RestoreContext,
+    aborting: bool,
 ) -> Result<ExecuteOutcome, CheckpointError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = aborting;
+
     // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved
     // verbatim — the order of effects, refusals, intent states, consent
@@ -706,7 +680,7 @@ pub fn execute_restore_with<S: RescueSink>(
             .collect();
         husk_finalize::finalize_intent(site.control, &mut intent, || {
             #[cfg(target_os = "macos")]
-            if superseding && ctx.aborting {
+            if superseding && aborting {
                 let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
                 return husk_finalize::make_tree_durable(site.rooted, &dirs);
             }
@@ -836,16 +810,6 @@ fn preflight_guard<S: RescueSink>(
         ));
     }
     Ok(())
-}
-
-/// The control directory of a run given none held: created if missing and
-/// opened once, by path (test callers only; every verb passes its guard's).
-fn open_control_dir(
-    control_dir: &std::path::Path,
-) -> Result<checkpoint_fs::PlatformRootedDir, CheckpointError> {
-    let failed = |e: String| refusal("restore/intent-record-failed", e, JsonObject::new());
-    std::fs::create_dir_all(control_dir).map_err(|e| failed(e.to_string()))?;
-    checkpoint_fs::PlatformRootedDir::open(control_dir).map_err(|e| failed(e.to_string()))
 }
 
 /// One derivation for dry run AND real run: what the user was shown and

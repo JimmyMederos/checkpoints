@@ -5,6 +5,7 @@ mod intent;
 mod measurement;
 mod observation;
 
+pub(crate) use intent::open_control_dir;
 #[cfg(target_os = "macos")]
 pub(crate) use intent::preflight_intent_size;
 

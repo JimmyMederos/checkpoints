@@ -24,7 +24,8 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
+    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
+    RestorePlan,
 };
 use checkpoint_store::Publisher;
 
@@ -333,7 +334,6 @@ pub fn take_files_with(
             scope: Some(selectors.clone()),
         }),
         supersede: run.supersede.clone(),
-        aborting: run.is_abort(),
     };
 
     let plan: &RestorePlan = &planned.plan;
@@ -469,7 +469,12 @@ pub fn take_files_with(
         control: Some(guard.control()),
         dry_run: false,
     };
-    let taken = execute_restore_with(
+    let execute = if run.is_abort() {
+        execute_restore_abort
+    } else {
+        execute_restore_with
+    };
+    let taken = execute(
         &authority,
         plan,
         &real_args,

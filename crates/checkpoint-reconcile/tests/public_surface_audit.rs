@@ -34,10 +34,8 @@ const SANCTIONED_SITES: &[(&str, &str)] = &[
     // identity-proof/witness fns have no tree effect.
     ("lib.rs", "from_rooted"),
     ("lib.rs", "revalidate_binding"),
-    // execute/execute_restore — THE one sanctioned public live operation.
-    ("execute/mod.rs", "execute_restore"),
-    // execute/* phase internals are pub(crate): no entry needed. confirm_plan
-    // is public but observation-only (derives announcement/assessment).
+    // Restore entry points delegate to the private executor. confirm_plan
+    // is observation-only (derives announcement/assessment).
     ("execute/mod.rs", "confirm_plan"),
     // describe/intent/mod.rs — control-dir bookkeeping (handle over the CONTROL dir,
     // one pinned file; capability note in source).

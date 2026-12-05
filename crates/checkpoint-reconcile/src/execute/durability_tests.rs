@@ -108,7 +108,6 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
             scope: None,
         }),
         supersede: None,
-        aborting: false,
     };
     let err = run(&first).unwrap_err();
     assert_eq!(err.code, "restore/not-durable", "{}", err.message);
@@ -133,7 +132,6 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
     let second = RestoreContext {
         target: None,
         supersede: Some(prior),
-        aborting: false,
     };
     let outcome = run(&second).unwrap();
     assert_eq!(

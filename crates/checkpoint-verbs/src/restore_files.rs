@@ -26,7 +26,8 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, ExecuteOutcome, RestoreContext,
+    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, ExecuteOutcome,
+    RestoreContext,
 };
 use checkpoint_store::Publisher;
 
@@ -199,7 +200,6 @@ pub fn restore_files(
             scope: None,
         }),
         supersede: request.run.supersede.clone(),
-        aborting: request.run.is_abort(),
     };
     let preview = execute_restore_with::<StoreRescue>(
         &authority,
@@ -254,7 +254,12 @@ pub fn restore_files(
         floor_paths: planned.plan.floor_paths.clone(),
         ignore: Some(payload_ignore_set(&payload)?),
     };
-    let executed = execute_restore_with(
+    let execute = if request.run.is_abort() {
+        execute_restore_abort
+    } else {
+        execute_restore_with
+    };
+    let executed = execute(
         &authority,
         &planned.plan,
         &ExecuteArgs {

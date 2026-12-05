@@ -548,21 +548,56 @@ pub fn record_intent(
             checkpoint_format::JsonObject::new(),
         ));
     }
-    std::fs::create_dir_all(control_dir).map_err(|e| {
-        fmt_refusal(
-            "restore/intent-record-failed",
-            e.to_string(),
-            checkpoint_format::JsonObject::new(),
-        )
-    })?;
-    let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir).map_err(|e| {
-        fmt_refusal(
-            "restore/intent-record-failed",
-            e.to_string(),
-            checkpoint_format::JsonObject::new(),
-        )
-    })?;
+    let rooted = open_control_dir(control_dir)?;
     record_intent_at(&rooted, intent)
+}
+
+/// Open the control directory for a caller that didn't supply a held guard.
+pub(crate) fn open_control_dir(
+    path: &std::path::Path,
+) -> Result<checkpoint_fs::PlatformRootedDir, checkpoint_format::CheckpointError> {
+    let failed = |message: String| {
+        checkpoint_format::error::refusal(
+            "restore/intent-record-failed",
+            message,
+            checkpoint_format::JsonObject::new(),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    return open_durable_control_dir(path).map_err(|error| failed(error.to_string()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::create_dir_all(path).map_err(|error| failed(error.to_string()))?;
+        checkpoint_fs::PlatformRootedDir::open(path).map_err(|error| failed(error.to_string()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_durable_control_dir(
+    path: &std::path::Path,
+) -> Result<checkpoint_fs::PlatformRootedDir, checkpoint_format::CheckpointError> {
+    use checkpoint_fs::PlatformRootedDir;
+    let Some(name) = path.file_name() else {
+        return PlatformRootedDir::open(path);
+    };
+    let name = name.to_str().ok_or_else(|| {
+        checkpoint_fs::error::path_invalid(&path.to_string_lossy(), "non-UTF-8 component")
+    })?;
+    let parent_path = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent = match PlatformRootedDir::open(parent_path) {
+        Ok(parent) => parent,
+        Err(error) if error.code == "ENOENT" => open_durable_control_dir(parent_path)?,
+        Err(error) => return Err(error),
+    };
+    parent.ensure_dir_all(name)?;
+    let control = parent.open_child_root(name)?;
+    // Persist each new name before descending. Also sync the immediate
+    // parent on retries, even when the control directory already exists.
+    parent.sync_held_directory()?;
+    Ok(control)
 }
 
 /// [`record_intent`] through an already held control directory: the record

@@ -265,7 +265,6 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
         &checkpoint_reconcile::execute::RestoreContext {
             target: None,
             supersede: Some(prior),
-            aborting: false,
         },
     )
     .unwrap();
