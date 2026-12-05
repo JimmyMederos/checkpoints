@@ -128,6 +128,8 @@ pub fn restore_files(
     let target_root = checkpoint_capture::walk::lexical_resolve(request.root);
     let authority = crate::plan::open_authority(&target_root)?;
     crate::interrupted::bind_root(request.run, &authority)?;
+    #[cfg(target_os = "macos")]
+    authority.require_apfs_restore_destination()?;
 
     // ---- 3. THE CHECKPOINT. `store_root_real` travels the way load carries
     // it: ALWAYS, real-resolved (the planner turns it into a root-relative

@@ -397,6 +397,8 @@ fn execute_restore_impl<S: RescueSink>(
 ) -> Result<ExecuteOutcome, CheckpointError> {
     #[cfg(not(target_os = "macos"))]
     let _ = aborting;
+    #[cfg(target_os = "macos")]
+    authority.require_apfs_restore_destination()?;
 
     // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved

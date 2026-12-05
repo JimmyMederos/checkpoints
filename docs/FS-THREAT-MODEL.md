@@ -607,15 +607,19 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   included (an autofs trigger still mounts on the open itself); there is no
   `syncfs`
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
-  no-replace rename never falls back. The CLI runs only `init`, `save` and
-  the reading verbs there; everything else refuses `cli/unsupported-on-macos`
-  from the command line alone (`checkpoint-cli/src/platform_scope.rs`).
-  Restoring into a directory waits on one APFS Unicode-normalization and
-  case policy. Test: the CI job `test (<runner>, descriptor backend on
+  no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
+  `restore-files` and the reading verbs. Every other command refuses
+  `cli/unsupported-on-macos` from the command line alone
+  (`checkpoint-cli/src/platform_scope.rs`). Live restore uses the APFS
+  Unicode-normalization and case policy and requires `fstatfs` on the held
+  destination root to identify it as APFS. A failed probe or another filesystem
+  refuses before rescue and intent, including on a dry run. The no-cross-mount
+  directory opens apply throughout the restore. The CI job `test (<runner>, descriptor backend on
   APFS)` runs `scripts/macos-staged-tests.txt` on case-insensitive and
   case-sensitive APFS volumes, including `cli/tests/macos_scope.rs` (a disk
   image mounted inside the project, before or during the save, is not
-  saved). `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
+  saved) and `cli/tests/macos_restore_scope.rs` (late mount and non-APFS
+  restore refusals, previews and recovery). `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
   on macOS too (HAZARDS M5).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
   the engine's typed conditions, never raw `errno` or NTSTATUS. Test:

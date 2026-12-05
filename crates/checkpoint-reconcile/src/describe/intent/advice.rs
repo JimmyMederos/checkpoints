@@ -232,6 +232,9 @@ pub fn interrupted_restore_advice(
                           needs that program closed; on Linux a file or directory this user \
                           cannot write)";
     let recover = match &prior.lineage {
+        Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE => {
+            "Resolve the interrupted take on the system where it began.".to_string()
+        }
         Some(lineage) => {
             let finish = Resolution::Continue.command(verb);
             let undo = Resolution::Abort.command(verb);
