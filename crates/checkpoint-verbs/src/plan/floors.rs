@@ -59,16 +59,15 @@ pub(super) fn resolve_macos_floors(
             relative_paths.push(target);
         }
         for relative in relative_paths {
-            if relative.to_str().is_none() {
+            let Some(relative_text) = relative.to_str() else {
                 return Err(unproven(&floor, "the resolved floor is not UTF-8"));
-            }
-            let path = if relative.as_os_str().is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(relative)
             };
-            if seen.insert(path.clone()) {
-                protected.push(path);
+            if seen.insert(policy.boundary_key(relative_text)) {
+                protected.push(if relative_text.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(relative)
+                });
             }
         }
     }

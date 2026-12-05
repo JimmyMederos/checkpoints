@@ -62,6 +62,8 @@
 //! - The plan carries no absolute paths and no store/floor policy paths
 //!   (a pinned property).
 
+use std::{cell::RefCell, collections::HashMap};
+
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 
 use crate::glob::is_ignored;
@@ -533,13 +535,27 @@ pub fn plan_reconcile(
         scope.is_none_or(|selectors| in_selection_for(selectors, e.path(), policy.apfs_names))
     };
     let boundary = BoundaryPolicy::new(policy);
+    // Admission and effect classification may ask about the same path.
+    // Reuse its boundary result across passes on an APFS destination.
+    let apfs_checks = policy.apfs_names.map(|_| RefCell::new(HashMap::new()));
+    let check_boundary = |path| {
+        if let Some(checks) = &apfs_checks {
+            checks
+                .borrow_mut()
+                .entry(path)
+                .or_insert_with(|| boundary.check(path))
+                .clone()
+        } else {
+            boundary.check(path)
+        }
+    };
     let admitted_paths = || {
         source
             .entries()
             .iter()
             .filter(is_written)
             .map(ManifestEntry::path)
-            .filter(|path| policy.apfs_names.is_none() || boundary.check(path).is_none())
+            .filter(|path| policy.apfs_names.is_none() || check_boundary(*path).is_none())
     };
     if let Some(apfs) = policy.apfs_names {
         crate::apfs::validate_paths(apfs, admitted_paths())?;
@@ -709,7 +725,7 @@ pub fn plan_reconcile(
         let path = entry.path().to_string();
 
         // Protected-at-plan-time beats every other classification.
-        if let Some(b) = boundary.check(&path) {
+        if let Some(b) = check_boundary(entry.path()) {
             conflicts.push(Conflict::InertByBoundary { path, boundary: b });
             continue;
         }
@@ -717,7 +733,7 @@ pub fn plan_reconcile(
         let on_disk = if policy.apfs_names.is_some() {
             let matched = folded.counterpart_checked(entry.path())?;
             if let Some(entry) = matched {
-                if let Some(boundary) = boundary.check(entry.path()) {
+                if let Some(boundary) = check_boundary(entry.path()) {
                     conflicts.push(Conflict::InertByBoundary { path, boundary });
                     continue;
                 }
@@ -835,7 +851,7 @@ pub fn plan_reconcile(
 
     for rel in dest_paths {
         // Protected check comes FIRST, before manifest membership
-        if let Some(b) = boundary.check(rel) {
+        if let Some(b) = check_boundary(rel) {
             if !scoped {
                 conflicts.push(Conflict::ProtectedByBoundary {
                     path: rel.to_string(),

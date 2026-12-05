@@ -450,6 +450,7 @@ fn unrelated_floors_do_not_reach_the_per_target_executor_checks() {
 #[test]
 fn shared_relay_reaches_the_executor_once_for_all_declared_floors() {
     const FILES: usize = 200;
+    const RELAY: &str = "SharedReláy";
     let base = TempDir::new("mac-restore-shared-floor-relay");
     let root = base.0.join("project");
     let entrance = base.0.join("entrance");
@@ -459,19 +460,38 @@ fn shared_relay_reaches_the_executor_once_for_all_declared_floors() {
     fs::create_dir(&root).unwrap();
     fs::create_dir(&external).unwrap();
     symlink(&root, &entrance).unwrap();
-    symlink(&external, root.join("relay")).unwrap();
+    symlink(&external, root.join(RELAY)).unwrap();
+    // The staged case-sensitive image still accepts Unicode normalization
+    // aliases. Only mix case where the kernel opens the same link for it.
+    let folds_case = fs::symlink_metadata(root.join(RELAY.to_uppercase())).is_ok();
     let mut floors = Vec::new();
     for index in 0..FILES {
         let file = format!("floor-{index}");
         write_file(&source.join(&file), b"saved");
         write_file(&external.join(&file), b"external floor");
-        floors.push(entrance.join("relay").join(file));
+        let prefix: String = "SharedRel"
+            .bytes()
+            .enumerate()
+            .map(|(bit, byte)| {
+                char::from(if folds_case && index & (1 << bit) != 0 {
+                    if byte.is_ascii_lowercase() {
+                        byte.to_ascii_uppercase()
+                    } else {
+                        byte.to_ascii_lowercase()
+                    }
+                } else {
+                    byte
+                })
+            })
+            .collect();
+        let suffix = if index % 2 == 0 { "áy" } else { "a\u{301}y" };
+        floors.push(entrance.join(format!("{prefix}{suffix}")).join(file));
     }
     let planned = plan_with_floors(&store, &source, &root, floors);
     assert_eq!(planned.plan.entries.len(), FILES);
     assert_eq!(
         planned.plan.floor_paths,
-        [fs::canonicalize(&root).unwrap().join("relay")]
+        [fs::canonicalize(&root).unwrap().join(RELAY)]
     );
 }
 

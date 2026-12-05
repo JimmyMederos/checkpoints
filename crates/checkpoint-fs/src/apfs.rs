@@ -68,12 +68,60 @@ impl ApfsBoundaryPolicy {
                 .map(ApfsBoundary::Metadata)
         }
     }
+
+    /// Prepare the relative path for repeated boundary comparisons. Equal
+    /// keys protect exactly the same paths under both active comparisons.
+    pub fn boundary_key(self, path: &str) -> ApfsBoundaryKey {
+        ApfsBoundaryKey {
+            whole_tree: path.is_empty(),
+            components: path
+                .split('/')
+                .map(|part| self.names.comparison_key(part))
+                .collect(),
+            destination: self
+                .fold_destination
+                .then(|| crate::ntfs::fold_for_ntfs(path)),
+        }
+    }
+}
+
+/// Comparison data for a root-relative store or floor boundary and its candidates.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApfsBoundaryKey {
+    whole_tree: bool,
+    components: Vec<ApfsNameKey>,
+    destination: Option<String>,
+}
+
+impl ApfsBoundaryKey {
+    /// Test a prepared boundary prefix against a prepared candidate. The
+    /// destination fold is a separate whole-prefix comparison.
+    pub fn contains(&self, path: &Self) -> bool {
+        self.whole_tree
+            || path
+                .components
+                .get(..self.components.len())
+                .is_some_and(|head| {
+                    self.components
+                        .iter()
+                        .zip(head)
+                        .all(|(a, b)| a.collides_with(b))
+                })
+            || self
+                .destination
+                .as_deref()
+                .zip(path.destination.as_deref())
+                .is_some_and(|(prefix, path)| {
+                    path.strip_prefix(prefix)
+                        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+                })
+    }
 }
 
 /// One or two comparison keys for a validated component. A collision on
 /// either corresponding key protects cases where lowercase and uppercase
 /// do not map a name the same way. Keep separate indexes for the two keys.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ApfsNameKey {
     primary: String,
     uppercase: Option<String>,
