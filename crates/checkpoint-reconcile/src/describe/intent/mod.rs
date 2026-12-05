@@ -524,8 +524,9 @@ impl RestoreInspection {
     }
 }
 
-/// Record an intent phase durably (control dir created recursively; two-
-/// space JSON + trailing newline). REFUSES to write
+/// Record an intent phase durably (two-space JSON + trailing newline).
+/// On macOS the parent is the existing store root, and the control
+/// directory is opened or created relative to that root. REFUSES to write
 /// internally inconsistent evidence: the strict reader must
 /// never be the only line of defense against a caller constructing
 /// Complete-without-finished_at or Rescued-with-finished_at.
@@ -568,7 +569,7 @@ pub(crate) fn open_control_dir(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn open_durable_control_dir(
     path: &Path,
     store_root: Option<&Path>,
@@ -579,13 +580,17 @@ fn open_durable_control_dir(
     let Some(parent) = path.parent() else {
         return PlatformRootedDir::open(&path);
     };
-    let anchor = match store_root.filter(|root| parent.starts_with(root)) {
-        Some(root) => root,
-        // A path-only caller provides no store boundary. Use the top of the
-        // parent volume as the stable anchor, even if a previous call left
-        // part of the directory chain visible after a failed sync.
-        None => control_volume_root(parent)?,
-    };
+    let store_root = store_root
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(read_error)?;
+    // Path-only callers name the control directory immediately inside the
+    // store. Open the store once, permitting aliases in its acquisition
+    // path, and resolve every subsequent component through held handles.
+    let anchor = store_root
+        .as_deref()
+        .filter(|root| path.starts_with(root))
+        .unwrap_or(parent);
     let mut dir = PlatformRootedDir::open(anchor)?;
     for component in path
         .strip_prefix(anchor)
@@ -605,31 +610,51 @@ fn open_durable_control_dir(
     Ok(dir)
 }
 
-#[cfg(target_os = "macos")]
-fn control_volume_root(parent: &Path) -> Result<&Path, CheckpointError> {
-    use std::os::unix::fs::MetadataExt;
+#[cfg(all(test, unix))]
+#[test]
+fn control_walk_starts_at_the_store_below_a_symlinked_ancestor() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let mut floor = parent;
-    let mut device = None;
-    for ancestor in parent.ancestors() {
-        let metadata = match std::fs::metadata(ancestor) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(checkpoint_fs::error::io(
-                    error,
-                    "locate control volume",
-                    &ancestor.to_string_lossy(),
-                ))
-            }
-        };
-        if device.is_some_and(|device| device != metadata.dev()) {
-            break;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
-        device = Some(metadata.dev());
-        floor = ancestor;
     }
-    Ok(floor)
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "ckpt-control-anchor-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    )));
+    let real = scratch.0.join("real");
+    let alias = scratch.0.join("alias");
+    let real_store = real.join("store");
+    std::fs::create_dir_all(&real_store).unwrap();
+    symlink(&real, &alias).unwrap();
+    let store = alias.join("store");
+
+    let simple = open_durable_control_dir(&store.join("restore"), None).unwrap();
+    let nested = open_durable_control_dir(&store.join("outer/restore"), Some(&store)).unwrap();
+    assert_eq!(
+        simple.identity(),
+        PlatformRootedDir::open(&real_store.join("restore"))
+            .unwrap()
+            .identity()
+    );
+    assert_eq!(
+        nested.identity(),
+        PlatformRootedDir::open(&real_store.join("outer/restore"))
+            .unwrap()
+            .identity()
+    );
+
+    symlink(&real, store.join("redirected")).unwrap();
+    assert!(open_durable_control_dir(&store.join("redirected/restore"), Some(&store)).is_err());
+    assert!(!real.join("restore").exists());
 }
 
 fn intent_record_failed(error: impl std::fmt::Display) -> CheckpointError {

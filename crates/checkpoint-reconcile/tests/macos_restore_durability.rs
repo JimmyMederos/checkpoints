@@ -870,7 +870,7 @@ fn check_control_path_syncs(retry: bool) {
         }],
     );
     if retry {
-        // Exercise the path-only entry point, which has no store root hint.
+        // Exercise the store root supplied by the blob reader, with no plan hint.
         let store_id = directory(&store);
         let (_hook, syncs) = observe_syncs(Some(store_id));
         let error = restore.run(&wanted, None).unwrap_err();

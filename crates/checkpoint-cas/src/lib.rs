@@ -83,7 +83,7 @@
 
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use checkpoint_format::error::{integrity_error, refusal};
@@ -136,6 +136,11 @@ impl BlobReader {
             authority: None,
             packs: Arc::default(),
         }
+    }
+
+    /// The store root that supplies this reader's objects.
+    pub fn store_root(&self) -> &Path {
+        &self.paths.root
     }
 
     /// Construct a reader bound to an already-opened store authority.

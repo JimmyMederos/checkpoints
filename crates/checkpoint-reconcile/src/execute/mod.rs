@@ -456,6 +456,14 @@ fn execute_restore_impl<S: RescueSink>(
 
     // THE CONTROL DIRECTORY, HELD ONCE: admission reads the record through
     // it and every phase below writes the record through it (R19).
+    #[cfg(target_os = "macos")]
+    let store_root = plan
+        .store_root_real
+        .as_deref()
+        .filter(|root| args.control_dir.starts_with(root))
+        .or_else(|| blobs.map(BlobReader::store_root));
+    #[cfg(not(target_os = "macos"))]
+    let store_root = None;
     let opened;
     let control = match args.control {
         Some(control) => Some(control),
@@ -463,7 +471,7 @@ fn execute_restore_impl<S: RescueSink>(
         // untouched if APFS preflight refuses the plan.
         None if authority.apfs_names().is_some() => None,
         None => {
-            opened = open_control_dir(&args.control_dir, plan.store_root_real.as_deref())?;
+            opened = open_control_dir(&args.control_dir, store_root)?;
             Some(&opened)
         }
     };
@@ -533,8 +541,7 @@ fn execute_restore_impl<S: RescueSink>(
     let control = match control {
         Some(control) => control,
         None => {
-            opened_after_preflight =
-                open_control_dir(&args.control_dir, plan.store_root_real.as_deref())?;
+            opened_after_preflight = open_control_dir(&args.control_dir, store_root)?;
             let existing = inspect_intent_at(&opened_after_preflight).map_err(|e| {
                 refusal(
                     "restore/intent-inspect-failed",
