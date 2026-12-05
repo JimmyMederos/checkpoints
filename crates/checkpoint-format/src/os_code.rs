@@ -170,6 +170,7 @@ fn unix_spelling(errno: i32) -> &'static str {
         66 => "ENOTEMPTY",
         69 => "EDQUOT",
         70 => "ESTALE",
+        92 => "EILSEQ",
         _ => "UNKNOWN",
     }
 }

@@ -169,3 +169,63 @@ fn an_apfs_directory_reports_its_case_rule() {
         ),
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_native_lookups_agree_with_the_component_policy() {
+    let dir = std::env::temp_dir().join(format!("ckpt-apfs-equivalence-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(dir);
+    let dir = &scratch.0;
+    let staged = std::env::var("CKPT_TEST_APFS_CASE").ok();
+    let root = checkpoint_fs::StdRootedDir::open(dir).unwrap();
+
+    // Every APFS volume folds case: nothing race-free and unsafe-free
+    // proves a volume case-sensitive (`std_impl/apfs_case.rs`). On the
+    // case-sensitive image that is conservative: every spelling the volume
+    // resolves must collide, though some that collide do not resolve.
+    let policy = root.apfs_name_policy().expect("staged APFS volume");
+    assert!(policy.folds_case());
+    let exact = match staged.as_deref() {
+        // Unstaged, the volume's rule is unknown: only the one-way check holds.
+        Some("sensitive") | None => true,
+        Some("insensitive") => false,
+        Some(other) => panic!("unknown staged APFS case rule {other:?}"),
+    };
+
+    let stored = "Café";
+    std::fs::write(dir.join(stored), b"same entry").unwrap();
+    let key = policy.component_key(stored).unwrap();
+    for spelling in ["Cafe\u{301}", "CAFÉ", "CAFE\u{301}", "Different"] {
+        let resolves = match std::fs::read(dir.join(spelling)) {
+            Ok(bytes) => {
+                assert_eq!(bytes, b"same entry");
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("looking up {spelling:?}: {error}"),
+        };
+        let collides = policy.component_key(spelling).unwrap().collides_with(&key);
+        if exact {
+            assert!(
+                collides || !resolves,
+                "{spelling:?} resolves but does not collide"
+            );
+        } else {
+            assert_eq!(collides, resolves, "{spelling:?}");
+        }
+    }
+    // APFS keeps the stored spelling.
+    let names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(names.iter().any(|name| name == stored), "{names:?}");
+    assert!(!names.iter().any(|name| name == "Cafe\u{301}"), "{names:?}");
+}

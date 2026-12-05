@@ -77,6 +77,8 @@ fn frozen_module_surface_still_compiles() {
     #[cfg(target_os = "macos")]
     {
         let _ = std::mem::size_of::<checkpoint_fs::backend::std_impl::StdDir>();
+        let _ = checkpoint_fs::StdRootedDir::apfs_name_policy;
+        let _ = checkpoint_fs::apfs::ApfsNamePolicy::component_key;
     }
     #[cfg(windows)]
     {
@@ -195,6 +197,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
     }
 
     let expected = BTreeSet::from([
+        "fs/apfs-name-unwritable",
         "fs/aside-lost",
         "fs/budget-exceeded",
         "fs/budget-override-invalid",

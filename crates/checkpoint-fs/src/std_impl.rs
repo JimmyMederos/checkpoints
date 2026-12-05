@@ -344,6 +344,10 @@ impl StdDir {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "std_impl/apfs_case.rs"]
+mod apfs_case;
+
 impl StdDir {
     /// Does this directory open a name spelled in another case? Asked of
     /// existing entries whose names have an ASCII letter: look the name up
