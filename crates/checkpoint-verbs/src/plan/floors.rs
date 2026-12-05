@@ -1,14 +1,13 @@
 //! Resolve declared macOS floors before applying destination name policy.
 
-use std::fs;
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
+use std::{env, fs};
 
 use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{apfs::ApfsBoundaryPolicy, PlatformRootedDir};
 use checkpoint_reconcile::LiveTreeAuthority;
-
-use super::lexical_resolve;
 
 pub(super) fn resolve_macos_floors(
     authority: &LiveTreeAuthority,
@@ -20,67 +19,132 @@ pub(super) fn resolve_macos_floors(
         authority.assert_root_path(root)?;
     }
     let mut protected = Vec::new();
-    for floor in floors {
-        let floor = lexical_resolve(floor);
-        let prefix = existing_prefix(&floor)?;
-        let missing = floor.strip_prefix(&prefix).expect("floor ancestor");
-        let existing = fs::canonicalize(&prefix).map_err(|e| unproven(&floor, e))?;
-        let mut links = Vec::new();
-        trace_links(&prefix, &mut PathBuf::new(), &mut links).map_err(|e| unproven(&floor, e))?;
+    let mut seen = BTreeSet::new();
+    for declared in floors {
+        let floor = if declared.is_absolute() {
+            declared.clone()
+        } else {
+            env::current_dir()
+                .map_err(|e| unproven(declared, e))?
+                .join(declared)
+        };
+        let mut walk = FloorWalk::default();
+        let missing = walk
+            .follow(&floor)
+            .map_err(|e| unproven(&floor, e))?
+            .unwrap_or(Path::new(""));
+        // The walk has resolved links and `..`. Ask the kernel for the
+        // spelling of that existing endpoint, including case aliases.
+        let existing = fs::canonicalize(&walk.resolved).map_err(|e| unproven(&floor, e))?;
         let mut relative_paths = Vec::new();
-        for link in links {
+        for link in walk.links {
             let parent = link.parent().expect("a symlink has a parent");
             if let Some(relative) = existing_relative(authority, policy, &floor, parent)? {
                 let name = link.file_name().expect("a symlink has a name");
                 relative_paths.push(relative.join(name));
             }
         }
-        relative_paths.extend(relative_floor(
-            authority, policy, &floor, &existing, missing,
-        )?);
+        if let Some(target) = relative_floor(authority, policy, &floor, &existing, missing)? {
+            // The unresolved tail is still literal. A parent step there
+            // could reach an existing path that this boundary cannot name.
+            if missing
+                .components()
+                .any(|part| part == Component::ParentDir)
+            {
+                return Err(unproven(
+                    &floor,
+                    "a parent step follows a missing component",
+                ));
+            }
+            relative_paths.push(target);
+        }
         for relative in relative_paths {
             if relative.to_str().is_none() {
                 return Err(unproven(&floor, "the resolved floor is not UTF-8"));
             }
-            if relative.as_os_str().is_empty() {
-                protected.push(root.to_path_buf());
+            let path = if relative.as_os_str().is_empty() {
+                root.to_path_buf()
             } else {
-                protected.push(root.join(relative));
+                root.join(relative)
+            };
+            if seen.insert(path.clone()) {
+                protected.push(path);
             }
         }
     }
     Ok(protected)
 }
 
-/// Record each link at the resolved parent where an unlink would land.
-/// Walk relative targets from that parent so their `..` components apply
-/// after any links they cross. Native canonicalization checks the endpoint.
-fn trace_links(path: &Path, resolved: &mut PathBuf, links: &mut Vec<PathBuf>) -> io::Result<()> {
-    const MAX_LINKS: usize = 40;
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                resolved.push(name);
-                if fs::symlink_metadata(&*resolved)?.is_symlink() {
-                    if links.len() >= MAX_LINKS {
-                        return Err(io::Error::other(
-                            "state-lane floor crosses more than 40 symlinks",
-                        ));
-                    }
-                    let target = fs::read_link(&*resolved)?;
-                    links.push(resolved.clone());
-                    resolved.pop();
-                    trace_links(&target, resolved, links)?;
+#[derive(Default)]
+struct FloorWalk {
+    resolved: PathBuf,
+    links: Vec<PathBuf>,
+}
+
+impl FloorWalk {
+    /// Resolve components in kernel order, keeping each link at the parent
+    /// where unlink would land. Return the untouched tail at the first
+    /// absent component. A missing target while expanding a link is dangling.
+    fn follow<'a>(&mut self, path: &'a Path) -> io::Result<Option<&'a Path>> {
+        const MAX_LINKS: usize = 40;
+        let mut components = path.components();
+        loop {
+            let tail = components.as_path();
+            match components.next() {
+                Some(Component::RootDir) => self.resolved.push(std::path::MAIN_SEPARATOR_STR),
+                Some(Component::Prefix(_)) => return Err(io::ErrorKind::InvalidInput.into()),
+                Some(Component::CurDir) => self.require_directory()?,
+                Some(Component::ParentDir) => {
+                    fs::symlink_metadata(self.resolved.join(".."))?;
+                    self.resolved.pop();
                 }
+                Some(Component::Normal(name)) => {
+                    self.resolved.push(name);
+                    let metadata = match fs::symlink_metadata(&self.resolved) {
+                        Ok(metadata) => metadata,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            self.resolved.pop();
+                            return Ok(Some(tail));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if metadata.is_symlink() {
+                        if self.links.len() == MAX_LINKS {
+                            return Err(io::Error::other(
+                                "state-lane floor crosses more than 40 symlinks",
+                            ));
+                        }
+                        let target = fs::read_link(&self.resolved)?;
+                        self.links.push(self.resolved.clone());
+                        self.resolved.pop();
+                        if self.follow(&target)?.is_some() {
+                            return Err(io::Error::new(
+                                ErrorKind::NotFound,
+                                "state-lane floor crosses a dangling symlink",
+                            ));
+                        }
+                    }
+                }
+                None => break,
             }
-            Component::RootDir | Component::Prefix(_) => resolved.push(component.as_os_str()),
         }
+        // Path::components discards trailing separators and `.`. Both
+        // require a directory when the OS resolves the same path.
+        let raw = path.as_os_str().as_encoded_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            self.require_directory()?;
+        }
+        Ok(None)
     }
-    Ok(())
+
+    fn require_directory(&self) -> io::Result<()> {
+        fs::symlink_metadata(self.resolved.join(".")).map(|_| ())
+    }
 }
 
 /// The canonical existing prefix might be reached through a symlink that
@@ -149,33 +213,6 @@ fn existing_relative<'a>(
         Err(e) if e.code == "fs/root-identity-changed" => Ok(None),
         Err(e) => Err(unproven(floor, e)),
     }
-}
-
-/// Find the longest existing prefix. The leaf probe handles the usual case
-/// in one lookup. For a missing suffix, stop at the first absent component.
-/// A dangling symlink remains in the prefix, so canonicalization refuses it.
-fn existing_prefix(floor: &Path) -> Result<PathBuf, CheckpointError> {
-    let absent = |kind| matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory);
-    match fs::symlink_metadata(floor) {
-        Ok(_) => return Ok(floor.to_path_buf()),
-        Err(e) if absent(e.kind()) => {}
-        Err(e) => return Err(unproven(floor, e)),
-    }
-    let mut prefix = PathBuf::new();
-    for component in floor.components() {
-        prefix.push(component.as_os_str());
-        match fs::symlink_metadata(&prefix) {
-            Ok(_) => {}
-            Err(e) if absent(e.kind()) => {
-                if !prefix.pop() {
-                    return Err(unproven(floor, e));
-                }
-                break;
-            }
-            Err(e) => return Err(unproven(floor, e)),
-        }
-    }
-    Ok(prefix)
 }
 
 fn is_directory(path: &Path, floor: &Path) -> Result<bool, CheckpointError> {

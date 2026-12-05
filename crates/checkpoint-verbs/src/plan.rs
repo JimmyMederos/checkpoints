@@ -67,7 +67,7 @@ pub(crate) fn floors_inside_root_for(
             if path.is_empty() {
                 return None;
             }
-            let resolved = lexical_resolve(Path::new(path));
+            let declared = Path::new(path);
             if let Some((held, policy)) = apfs {
                 // Keep the declaration until its real path can be resolved.
                 // Only discard a declaration of the root itself here.
@@ -75,18 +75,16 @@ pub(crate) fn floors_inside_root_for(
                     .iter()
                     .any(|root| {
                         policy
-                            .strip_prefix(root, &resolved)
+                            .strip_prefix(root, declared)
                             .is_some_and(|rel| rel.as_os_str().is_empty())
                     });
-                if names_root && held.assert_root_path(&resolved).is_ok() {
+                if names_root && held.assert_root_path(declared).is_ok() {
                     return None;
                 }
-                Some(resolved)
-            } else if resolved != resolved_root && resolved.starts_with(&resolved_root) {
-                Some(resolved)
-            } else {
-                None
+                return Some(declared.to_path_buf());
             }
+            let resolved = lexical_resolve(declared);
+            (resolved != resolved_root && resolved.starts_with(&resolved_root)).then_some(resolved)
         })
         .collect()
 }

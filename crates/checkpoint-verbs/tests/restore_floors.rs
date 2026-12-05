@@ -2,13 +2,13 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
+#[path = "../src/plan/floors.rs"]
+mod floor_resolution;
 
 #[cfg(target_os = "macos")]
 use checkpoint_cas::BlobReader;
 #[cfg(target_os = "macos")]
 use checkpoint_format::RecordId;
-#[cfg(target_os = "macos")]
-use checkpoint_fs::PlatformRootedDir;
 #[cfg(target_os = "macos")]
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 #[cfg(target_os = "macos")]
@@ -16,24 +16,26 @@ use checkpoint_history::records::RecordStoreReader;
 #[cfg(target_os = "macos")]
 use checkpoint_reconcile::announce::Announcement;
 #[cfg(target_os = "macos")]
-use checkpoint_reconcile::LiveTreeAuthority;
-#[cfg(target_os = "macos")]
 use checkpoint_verbs::load::load_save_file;
 #[cfg(target_os = "macos")]
-use checkpoint_verbs::plan::build_restore_plan;
+use checkpoint_verbs::plan::{build_restore_plan, PlannedRestore};
 #[cfg(target_os = "macos")]
 use common::{capture_files, epoch_ms};
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
 };
 
 use checkpoint_format::CheckpointError;
+use checkpoint_fs::apfs::{ApfsBoundaryPolicy, ApfsNamePolicy};
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
 
@@ -148,6 +150,90 @@ fn a_declared_floor_resolves_through_two_symlinks() {
     assert_symlink_floor_contents(&fixture.root);
 }
 
+#[test]
+fn floor_walk_agrees_with_native_resolution_and_protects_each_traversed_link() {
+    fn pick(seed: &mut u64, choices: usize) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((*seed >> 32) as usize) % choices
+    }
+
+    let base = TempDir::new("floor-walk-property");
+    let base = fs::canonicalize(&base.0).unwrap();
+    let mut seed = 0x38a7_34ac_9142_6d90;
+    for case in 0..300 {
+        let root = base.join(format!("case-{case}"));
+        let directories = pick(&mut seed, 3) + 2;
+        for index in 0..directories {
+            let dir = root.join(format!("d-{index}"));
+            fs::create_dir_all(dir.join("nested")).unwrap();
+            fs::write(dir.join("floor"), b"fixture").unwrap();
+        }
+        let first = pick(&mut seed, directories);
+        let second = pick(&mut seed, directories);
+        let chain_target = ["relay/step", "relay/../nested/step"][pick(&mut seed, 2)];
+        let links = [
+            (root.join("relay"), format!("d-{first}/nested"), ""),
+            (
+                root.join(format!("d-{first}/nested/step")),
+                format!("d-{second}/nested"),
+                "../../",
+            ),
+            (root.join("chain"), chain_target.into(), ""),
+        ];
+        for (link, target, upward) in &links {
+            let target = if pick(&mut seed, 2) == 0 {
+                PathBuf::from(format!("{upward}{target}"))
+            } else {
+                root.join(target)
+            };
+            symlink(target, link).unwrap();
+        }
+
+        let declarations = [
+            "relay/../floor".to_string(),
+            "chain/../floor".to_string(),
+            "relay/step/.././floor".to_string(),
+            "relay/../../chain/../floor".to_string(),
+            format!("d-{first}/nested/step/../floor"),
+            format!("d-{second}/nested/../floor"),
+        ];
+        let declared = root.join(&declarations[pick(&mut seed, declarations.len())]);
+        let native = fs::canonicalize(&declared).unwrap();
+        let mut expected = BTreeSet::from([native.clone()]);
+        for (link, _, _) in &links {
+            // Removing a traversed link makes this otherwise valid lookup
+            // fail. This lets the kernel identify the links independently
+            // of the component walk used to build the protection list.
+            let moved = link.with_file_name("link-held-aside");
+            fs::rename(link, &moved).unwrap();
+            let without_link = fs::canonicalize(&declared);
+            fs::rename(&moved, link).unwrap();
+            match without_link {
+                Ok(resolved) => assert_eq!(resolved, native),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{declared:?}");
+                    expected.insert(link.clone());
+                }
+            }
+        }
+
+        let authority =
+            LiveTreeAuthority::from_rooted(PlatformRootedDir::open(&root).unwrap(), &root).unwrap();
+        let policy = ApfsBoundaryPolicy::for_destination(
+            Some(ApfsNamePolicy::CONSERVATIVE),
+            authority.name_semantics(),
+        );
+        let protected = floor_resolution::resolve_macos_floors(
+            &authority,
+            policy,
+            std::slice::from_ref(&declared),
+        )
+        .unwrap();
+        assert_eq!(protected.len(), expected.len(), "{declared:?}");
+        assert_eq!(BTreeSet::from_iter(protected), expected, "{declared:?}");
+    }
+}
+
 fn assert_symlink_floor_contents(root: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -246,6 +332,38 @@ fn library_restore_files_protects_the_real_floor_behind_a_root_spelled_symlink()
 
 #[cfg(target_os = "macos")]
 #[test]
+fn a_parent_step_after_a_symlink_protects_the_kernel_resolved_floor() {
+    let fixture = Fixture::with_floor("mac-restore-floor-parent-step", |_, root| {
+        fs::create_dir(root.join("state/nested")).unwrap();
+        symlink("./state/nested", root.join("relay")).unwrap();
+        let declared = root.join("relay/../floor");
+        assert_eq!(
+            fs::canonicalize(&declared).unwrap(),
+            fs::canonicalize(root.join("state/floor")).unwrap()
+        );
+        declared
+    });
+    let result = fixture.restore().unwrap();
+    assert!(result
+        .announcement
+        .inert_by_boundary
+        .contains(&("state/floor".into(), "state-lane-floor".into())));
+    assert_eq!(result.executed.unwrap().written, ["ordinary"]);
+    assert_eq!(
+        fs::read(fixture.root.join("state/floor")).unwrap(),
+        b"live floor"
+    );
+    assert_eq!(
+        fs::read_link(fixture.root.join("relay"))
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+        b"./state/nested"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn an_unresolvable_floor_refuses_before_rescue() {
     let fixture = Fixture::with_floor("mac-restore-dangling-floor", |base, root| {
         fs::create_dir(root.join("empty")).unwrap();
@@ -254,25 +372,14 @@ fn an_unresolvable_floor_refuses_before_rescue() {
         symlink(root.join("uncreated"), &link).unwrap();
         link.join("floor")
     });
-    let paths = fixture.store.publisher.paths();
-    let heads = snapshot(&paths.heads_dir);
-    let records = snapshot(&paths.records_dir);
-    let objects = snapshot(&paths.objects_dir);
-    let current = fs::read(&paths.current_file).unwrap();
+    let store = snapshot(&fixture.store.store_root);
     let target = snapshot(&fixture.root);
     let error = match fixture.restore() {
         Ok(_) => panic!("restore discarded a floor behind a dangling link"),
         Err(error) => error,
     };
     assert_eq!(error.code, "verbs/floor-unproven");
-    assert_eq!(snapshot(&paths.heads_dir), heads, "published a rescue head");
-    assert_eq!(
-        snapshot(&paths.records_dir),
-        records,
-        "published a rescue record"
-    );
-    assert_eq!(snapshot(&paths.objects_dir), objects, "changed CAS objects");
-    assert_eq!(fs::read(&paths.current_file).unwrap(), current);
+    assert_eq!(snapshot(&fixture.store.store_root), store);
     assert_eq!(snapshot(&fixture.root), target);
     assert!(!fixture
         .store
@@ -331,7 +438,51 @@ fn unrelated_floors_do_not_reach_the_per_target_executor_checks() {
         write_file(&file, b"saved");
         floors.push(file);
     }
-    let id = RecordId::new(capture_files(&store, &source)).unwrap();
+    let absent_floor = fs::canonicalize(&root).unwrap().join("uncreated/state");
+    floors.push(absent_floor.clone());
+    let planned = plan_with_floors(&store, &source, &root, floors);
+    assert_eq!(planned.plan.entries.len(), FILES);
+    // One floor per target bounds the executor's floor comparisons by FILES.
+    assert_eq!(planned.plan.floor_paths, [absent_floor]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shared_relay_reaches_the_executor_once_for_all_declared_floors() {
+    const FILES: usize = 200;
+    let base = TempDir::new("mac-restore-shared-floor-relay");
+    let root = base.0.join("project");
+    let entrance = base.0.join("entrance");
+    let external = base.0.join("external");
+    let source = base.0.join("source");
+    let store = open_store(&base.0);
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&external).unwrap();
+    symlink(&root, &entrance).unwrap();
+    symlink(&external, root.join("relay")).unwrap();
+    let mut floors = Vec::new();
+    for index in 0..FILES {
+        let file = format!("floor-{index}");
+        write_file(&source.join(&file), b"saved");
+        write_file(&external.join(&file), b"external floor");
+        floors.push(entrance.join("relay").join(file));
+    }
+    let planned = plan_with_floors(&store, &source, &root, floors);
+    assert_eq!(planned.plan.entries.len(), FILES);
+    assert_eq!(
+        planned.plan.floor_paths,
+        [fs::canonicalize(&root).unwrap().join("relay")]
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn plan_with_floors(
+    store: &StoreFixture,
+    source: &Path,
+    root: &Path,
+    floors: Vec<PathBuf>,
+) -> PlannedRestore {
+    let id = RecordId::new(capture_files(store, source)).unwrap();
     let paths = store.publisher.paths();
     let record = RecordStoreReader::new(&paths.records_dir)
         .read(&id)
@@ -344,23 +495,18 @@ fn unrelated_floors_do_not_reach_the_per_target_executor_checks() {
     )
     .unwrap();
     let authority =
-        LiveTreeAuthority::from_rooted(PlatformRootedDir::open(&root).unwrap(), &root).unwrap();
-    let absent_floor = authority.root_real().join("uncreated/state");
-    floors.push(absent_floor.clone());
-    let planned = build_restore_plan(
+        LiveTreeAuthority::from_rooted(PlatformRootedDir::open(root).unwrap(), root).unwrap();
+    build_restore_plan(
         &store.publisher,
         &payload,
-        &root,
+        root,
         &authority,
         Some(&store.store_root),
         floors,
         None,
         true,
     )
-    .unwrap();
-    assert_eq!(planned.plan.entries.len(), FILES);
-    // One floor per target bounds the executor's floor comparisons by FILES.
-    assert_eq!(planned.plan.floor_paths, [absent_floor]);
+    .unwrap()
 }
 
 #[cfg(target_os = "macos")]
