@@ -112,7 +112,7 @@ impl Siblings {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn scans(&self) -> usize {
         self.scans.load(std::sync::atomic::Ordering::Relaxed)
     }
