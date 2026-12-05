@@ -273,8 +273,7 @@ impl<D: DirHandle> RootedDir<D> {
                 .open_subdir_no_xdev(OsStr::new(&components[0]))
                 .map_err(|e| no_xdev_err(e, name))?
         } else {
-            open(&self.root, OsStr::new(&components[0]))
-                .map_err(|e| open_subdir_err(e, name))?
+            open(&self.root, OsStr::new(&components[0])).map_err(|e| open_subdir_err(e, name))?
         };
         let identity = root
             .identity()

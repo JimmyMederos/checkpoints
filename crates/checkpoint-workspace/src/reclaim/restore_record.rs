@@ -11,12 +11,14 @@
 //! or is there but cannot be read as a record (torn, not UTF-8, invalid), is
 //! never taken for "no restore": it blocks the reclaim as cannot-tell.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use checkpoint_format::CheckpointError;
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_reconcile::RestoreInspection;
 
-use super::Blocker;
+use super::{engine::identity_text, Blocker, TRASH_DIR};
 use crate::registry::Registry;
 
 /// Reads the store's restore record for a reclaim: in the CLI, through the
@@ -97,22 +99,22 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
             ))
         }
     };
-    let recorded = prior.root.strip_prefix(r"\\?\").unwrap_or(&prior.root);
-    let root = PathBuf::from(recorded);
-    let real_tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.to_path_buf());
-    let real_tree = PathBuf::from(
-        real_tree
-            .to_string_lossy()
-            .strip_prefix(r"\\?\")
-            .map(str::to_string)
-            .unwrap_or_else(|| real_tree.to_string_lossy().into_owned()),
-    );
-    if !(root == real_tree
-        || root.starts_with(&real_tree)
-        || root == tree
-        || root.starts_with(tree))
-    {
-        return None;
+    let root = Path::new(&prior.root);
+    match contains_restore_root(tree, root, &prior.root_id) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(reason) => {
+            return Some(Blocker::cannot_tell(
+                "ws/cannot-tell",
+                format!(
+                    "the store's interrupted restore at {} could not be located relative to {} \
+                     ({reason}); finish or undo it before reclaiming, or {}",
+                    root.display(),
+                    tree.display(),
+                    release_record_by_hand(&prior, &control_dir),
+                ),
+            ));
+        }
     }
     let advice = interrupted_restore_advice(&prior, &control_dir);
     let way = match &prior.lineage {
@@ -137,6 +139,49 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
     ))
 }
 
+/// Compare the current directories reached by the names. A moved ancestor
+/// can leave a symlink at its old name while the recorded root still opens
+/// with the original identity. If the root no longer resolves to that
+/// identity, its whereabouts are unknown and the caller refuses.
+fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool, String> {
+    let restored = PlatformRootedDir::open(root).map_err(|err| err.message)?;
+    if identity_text(restored.identity()) != root_id {
+        return Err("the recorded root's identity changed".into());
+    }
+    let candidate = PlatformRootedDir::open(tree).map_err(|err| err.message)?;
+    if restored.identity() == candidate.identity() {
+        return Ok(true);
+    }
+    match restored
+        .has_ancestor(candidate.identity())
+        .map_err(|err| err.message)?
+    {
+        Some(inside) => Ok(inside),
+        None => {
+            match (
+                restored.held_path().map_err(|err| err.message)?,
+                candidate.held_path().map_err(|err| err.message)?,
+            ) {
+                (Some(restored), Some(candidate)) => Ok(restored.starts_with(candidate)),
+                _ => {
+                    let canonical =
+                        |path: &Path| std::fs::canonicalize(path).map_err(|err| err.to_string());
+                    Ok(canonical(root)?.starts_with(canonical(tree)?))
+                }
+            }
+        }
+    }
+}
+
+/// Remove an emptied trash directory if the restore record allows it.
+pub(super) fn tidy(registry: &Registry, parent: &Path) {
+    if interrupted_restore_blocker(registry, &parent.join(TRASH_DIR)).is_none() {
+        if let Ok(dir) = PlatformRootedDir::open(parent) {
+            let _ = dir.remove_empty_dir(TRASH_DIR);
+        }
+    }
+}
+
 /// [`interrupted_restore_blocker`] for a reclaim about to delete `tree` (or
 /// move it, before the rename): `Err(refuse(blocker))` when the record names
 /// `tree` or a directory inside it, or cannot be read. Every delete calls it
@@ -146,8 +191,8 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
 pub(crate) fn refuse_restore_in(
     registry: &Registry,
     tree: &Path,
-    refuse: impl FnOnce(Blocker) -> checkpoint_format::CheckpointError,
-) -> Result<(), checkpoint_format::CheckpointError> {
+    refuse: impl FnOnce(Blocker) -> CheckpointError,
+) -> Result<(), CheckpointError> {
     match interrupted_restore_blocker(registry, tree) {
         Some(blocker) => Err(refuse(blocker)),
         None => Ok(()),

@@ -56,6 +56,7 @@ use checkpoint_store::seam::{crash_point, pause_point};
 use checkpoint_store::{HeadStore, Publisher};
 
 use super::delete::{remove_known_gated, Known, Removed};
+use super::quarantine_status::quarantine_pending;
 use super::rescue::{check_tree, marker_agrees, save_and_tag, verify_objects, StoreIdentity};
 use super::vcs::{Storage, VcsReclaim};
 use super::{Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
@@ -873,6 +874,7 @@ impl<'a> Run<'a> {
             if self.stale.is_none() || purge_pending {
                 return Err(quarantine_pending(&self.record));
             }
+            self.check_trash_restore(&trash)?;
             return self.quarantine(trash, tree, recorded_tip);
         }
         // The history checks the plan made were made BEFORE the tree moved
@@ -945,9 +947,7 @@ impl<'a> Run<'a> {
         pause_point("ws-reclaim:deleting-recorded-before-delete");
         // An interrupted restore into the tree where it NOW stands (`--root`
         // at its trash path) stops every delete: purge, resume, fresh (R20).
-        super::refuse_restore_in(self.registry, &trash.path, |b| {
-            stopped(&self.record, b.message, b.code)
-        })?;
+        self.check_trash_restore(&trash)?;
 
         // THE LAST LOOK, immediately before the first unlink (everything
         // above, the walk, the hashing, the rescue, the stamp, the record,
@@ -1235,6 +1235,12 @@ impl<'a> Run<'a> {
         self.undo_rename_as(trash, why, "ws/tree-changing")
     }
 
+    fn check_trash_restore(&self, trash: &Trash) -> Result<(), CheckpointError> {
+        super::refuse_restore_in(self.registry, &trash.path, |b| {
+            stopped(&self.record, b.message, b.code)
+        })
+    }
+
     /// [`Self::undo_rename`] refusing with `code`.
     fn undo_rename_as(&self, trash: &Trash, why: &str, code: &'static str) -> CheckpointError {
         // A purge never moves the tree back on its own: whatever stops it
@@ -1242,6 +1248,9 @@ impl<'a> Run<'a> {
         // holds the tree in quarantine, where `--move-back` returns it.
         if self.purging {
             return self.hold(why);
+        }
+        if let Err(err) = self.check_trash_restore(trash) {
+            return err;
         }
         let back = trash.parent.rename_noreplace(&trash.rel(), &trash.name);
         match back {
@@ -1768,7 +1777,9 @@ impl<'a> Run<'a> {
                     )),
                 }
             })?;
-        tidy(&record);
+        if let Some(parent) = Path::new(&record.path).parent() {
+            super::restore_record::tidy(self.registry, parent);
+        }
         let info = record.reclaim.clone();
         Ok(ReclaimReport {
             rescue_head: self.head.clone(),
@@ -2059,49 +2070,6 @@ fn iso_after(after: std::time::Duration) -> String {
     checkpoint_store::iso_ms_utc(ms)
 }
 
-/// A quarantined (or quarantining) workspace that an ordinary reclaim was
-/// asked to finish: it waits for its purge.
-pub(crate) fn quarantine_pending(record: &Record) -> CheckpointError {
-    let info = record.reclaim.as_ref();
-    let due = info.and_then(|i| i.due_at.clone()).unwrap_or_default();
-    let in_trash = info.is_some_and(|i| Path::new(&i.trash_path).exists());
-    let phase = match info {
-        Some(i) if purge_not_begun(i) => Some(PHASE_PURGING),
-        Some(i) => Some(i.phase.as_str()),
-        None => None,
-    };
-    let message = match phase {
-        Some(PHASE_PURGING) => format!(
-            "a purge of {} stopped part way; `ckpt ws reclaim --stale --yes` purges it again \
-             (every check repeated), `ckpt ws reclaim {} --move-back` returns it",
-            record.name, record.name
-        ),
-        Some(PHASE_INTENT) if !in_trash => format!(
-            "a stale reclaim of {} stopped before moving it into quarantine; `ckpt ws reclaim \
-             --stale --yes` continues it (every check repeated), `ckpt ws reclaim {} \
-             --move-back` returns it to ready",
-            record.name, record.name
-        ),
-        _ => format!(
-            "{} is in quarantine until {due}; `ckpt ws reclaim --stale --yes` deletes it after \
-             that (if it still matches its rescue), and `ckpt ws reclaim {} --move-back` \
-             returns it now",
-            record.name, record.name
-        ),
-    };
-    refusal(
-        "ws/quarantined",
-        message,
-        JsonObject::from([
-            (
-                "workspace_id",
-                JsonValue::from(record.workspace_id.as_str()),
-            ),
-            ("due_at", JsonValue::from(due.as_str())),
-        ]),
-    )
-}
-
 /// Run a stale reclaim: quarantine a fresh candidate, or finish the
 /// quarantine of one a crashed run began. Never deletes project data.
 pub fn quarantine(
@@ -2345,6 +2313,9 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
                 JsonObject::new(),
             ));
         }
+        super::refuse_restore_in(registry, &trash.path, |b| {
+            refusal(b.code, b.message, JsonObject::new())
+        })?;
         drop(in_trash);
         trash
             .parent
@@ -2465,15 +2436,4 @@ fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {
         state: "pending".to_string(),
         detail: None,
     })
-}
-
-/// Remove an emptied `.ckpt-trash` (best effort: another reclaim may be
-/// using it).
-fn tidy(record: &Record) {
-    let Some(parent) = Path::new(&record.path).parent() else {
-        return;
-    };
-    if let Ok(dir) = PlatformRootedDir::open(parent) {
-        let _ = dir.remove_empty_dir(TRASH_DIR);
-    }
 }

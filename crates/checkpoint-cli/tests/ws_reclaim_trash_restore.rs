@@ -26,7 +26,7 @@ fn sudo_ok(test: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
+        eprintln!("SKIPPED (needs passwordless sudo for --sudo-scan): {test}");
     }
     ok
 }
@@ -141,6 +141,11 @@ fn a_purge_refuses_an_interrupted_restore_into_the_quarantined_tree() {
         text(action(&doc, "w1"), &["code"]),
         "ws/restore-interrupted-here"
     );
+    assert_eq!(snapshot(&held), before);
+
+    let moved = sb.ckpt(&["ws", "reclaim", "w1", "--move-back", "--json"]);
+    assert_eq!(moved.code, 1, "{}{}", moved.stdout, moved.stderr);
+    assert!(moved.stderr.contains("ws/restore-interrupted-here"));
     assert_eq!(snapshot(&held), before);
 
     // Resolved, the purge goes ahead: the abort puts back what the tree held.
@@ -283,4 +288,145 @@ fn the_delete_reads_the_restore_record_again_after_its_pause() {
     assert_eq!(output.status.code(), Some(3), "{said}");
     assert!(said.contains("ws/cannot-tell"), "{said}");
     assert_eq!(snapshot(&trashed), before, "nothing was deleted");
+}
+
+#[test]
+fn a_resumed_quarantine_preserves_ignored_output_with_an_interrupted_restore() {
+    if !sudo_ok("resume-quarantine-restore") {
+        return;
+    }
+    let sb = Sandbox::new("resume-quarantine-restore");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+        ],
+    );
+    assert!(
+        crashed.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
+    let held = trashed_tree(&sb);
+    let root = held.join("target");
+    assert!(root.join("debug/big.bin").is_file());
+    interrupt_a_restore_before_any_change(&sb, &root);
+    let before = snapshot(&held);
+
+    let (out, doc) = stale_yes(&sb, &[]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        text(action(&doc, "w1"), &["code"]),
+        "ws/restore-interrupted-here"
+    );
+    assert_eq!(snapshot(&held), before);
+    assert_eq!(text(&sb.record(&id), &["reclaim", "phase"]), "intent");
+}
+
+#[test]
+fn finishing_reclaim_preserves_trash_for_a_matching_or_unreadable_record() {
+    for readable in [true, false] {
+        let sb = Sandbox::new("restore-root-is-trash");
+        let tree = sb.tree("alpha");
+        let id = sb.adopt(&tree);
+        let crashed = sb.ckpt_crash(
+            "ws-reclaim:tree-gone-record-unfinished",
+            &["ws", "reclaim", "alpha", "--yes"],
+        );
+        assert!(
+            crashed.stdout.contains("CRASH-POINT"),
+            "{}{}",
+            crashed.stdout,
+            crashed.stderr
+        );
+        let trash = sb.ws_dir().join(".ckpt-trash");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 0);
+        interrupt_a_restore_before_any_change(&sb, &trash);
+        if !readable {
+            fs::write(record_file(&sb), b"{").unwrap();
+        }
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(trash.is_dir());
+        assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    }
+}
+
+#[test]
+fn reclaim_refuses_a_restore_root_relocated_into_the_tree_behind_a_symlink() {
+    let sb = Sandbox::new("restore-root-through-symlink");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    let outside = sb.0.join("outside");
+    let root = outside.join("root");
+    fs::create_dir_all(&root).unwrap();
+    interrupt_a_restore_before_any_change(&sb, &root);
+    fs::rename(&outside, tree.join("incoming")).unwrap();
+    std::os::unix::fs::symlink(tree.join("incoming"), &outside).unwrap();
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/restore-interrupted-here"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(root.is_dir());
+
+    // With the link removed, the record no longer tells where its root is.
+    fs::remove_file(&outside).unwrap();
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("ws/cannot-tell"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(tree.join("incoming/root").is_dir());
+}
+
+#[test]
+fn a_history_blocker_cannot_move_back_a_tree_with_an_interrupted_restore() {
+    use ws_sandbox::{git, repo, with_origin, write};
+    let sb = Sandbox::new("restore-prevents-auto-move-back");
+    let tree = repo(&sb, "alpha");
+    with_origin(&sb, &tree, "alpha");
+    let id = sb.adopt(&tree);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &["ws", "reclaim", "alpha", "--yes"],
+    );
+    assert!(
+        crashed.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
+    let trash = tree.parent().unwrap().join(".ckpt-trash");
+    let held = fs::read_dir(trash).unwrap().next().unwrap().unwrap().path();
+    write(&held, "src/main.rs", "fn main() { /* local commit */ }\n");
+    git(&held, &["commit", "-qam", "new local commit"]);
+    interrupt_a_restore_before_any_change(&sb, &held);
+    let before = snapshot(&held);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/restore-interrupted-here"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(snapshot(&held), before);
+    assert!(!tree.exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }

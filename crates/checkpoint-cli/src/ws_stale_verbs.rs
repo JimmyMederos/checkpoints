@@ -714,7 +714,7 @@ pub(crate) fn cmd_ws_move_back(
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let opened = resolve_store(parsed)?;
-    let registry = Registry::open(&opened.root);
+    let registry = crate::ws_reclaim_verbs::reclaim_registry(&opened.root, true)?;
     let _run_lock = registry.stale_run_lock()?;
     let record = registry.resolve(selector)?;
     let record = reclaim::move_back(&registry, record)?;

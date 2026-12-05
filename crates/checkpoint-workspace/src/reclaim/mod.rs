@@ -41,6 +41,7 @@ pub mod cleanup;
 pub mod delete;
 mod engine;
 pub mod mounts;
+mod quarantine_status;
 mod rescue;
 mod restore_record;
 pub mod vcs;
@@ -286,7 +287,9 @@ pub fn plan(
         }
         // A stale reclaim's quarantine is finished by its purge, never by
         // an ordinary reclaim (docs/HAZARDS.md, Agent-box reclaim).
-        crate::registry::STATE_QUARANTINED => return Err(engine::quarantine_pending(&record)),
+        crate::registry::STATE_QUARANTINED => {
+            return Err(quarantine_status::quarantine_pending(&record))
+        }
         crate::registry::STATE_HELD => {
             return Err(refusal(
                 "ws/stale-held",
@@ -385,7 +388,7 @@ pub fn plan(
             // In place, with a stale reclaim's `due_at`: its quarantine was
             // interrupted before the move. Only a stale run continues it.
             if !options.stale && record.reclaim.as_ref().is_some_and(|i| i.due_at.is_some()) {
-                return Err(engine::quarantine_pending(&record));
+                return Err(quarantine_status::quarantine_pending(&record));
             }
         }
         _ => {}

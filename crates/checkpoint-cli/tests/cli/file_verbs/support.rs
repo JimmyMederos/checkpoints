@@ -63,6 +63,7 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
 /// [`run`] that gives up after `seconds` (the process is killed and the code
 /// is -9): for a command that, if a guard under test were missing, would wait
 /// forever on a lock held by a process this test has paused.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn run_bounded(cwd: &Path, args: &[&str], seconds: u64) -> Outcome {
     let mut child = Command::new(BIN)
         .args(args)

@@ -5,5 +5,5 @@
 1258 crates/checkpoint-cli/src/ws_stale_verbs.rs
 2337 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
 1514 crates/checkpoint-cli/tests/ws_restore.rs
-1306 crates/checkpoint-fs/src/windows_impl.rs
-2479 crates/checkpoint-workspace/src/reclaim/engine.rs
+1305 crates/checkpoint-fs/src/windows_impl.rs
+2439 crates/checkpoint-workspace/src/reclaim/engine.rs

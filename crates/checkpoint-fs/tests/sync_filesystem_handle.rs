@@ -61,6 +61,9 @@ impl DirHandle for StampedDir {
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
         self.inner.open_subdir(name).map(StampedDir::wrap)
     }
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        self.inner.open_subdir_no_xdev(name).map(StampedDir::wrap)
+    }
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
         self.inner.open_file(name)
     }

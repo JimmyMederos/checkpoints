@@ -754,7 +754,8 @@ the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); an
 activity look that cannot be completed leaves it quarantined (`ws/cannot-tell`),
 and so does an interrupted restore into the quarantined tree
 (`ws/restore-interrupted-here`, or `ws/cannot-tell` for a record that cannot
-be read; the run exits 3); anything that stops it later holds it; a
+be read; the run exits 3). A resumed quarantine also checks the record before
+freeing ignored output. Anything that stops a purge later holds it. A
 tree that matches is deleted as an ordinary reclaim finishes. The document
 adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
 run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
@@ -781,11 +782,14 @@ that resumes a stale reclaim interrupted before its quarantine was recorded
 finishes the quarantine instead of deleting. `ckpt ws reclaim <workspace>
 --move-back` returns a quarantined or held tree to its path as a ready
 workspace (`ws/not-quarantined` for any other state, `ws/move-back-failed`
-when the path is taken); the build output freed in quarantine does not come
-back.
+when the path is taken). An interrupted restore rooted in the trash tree
+blocks the move (`ws/restore-interrupted-here`), and an unreadable or
+unresolvable record gives `ws/cannot-tell`. Build output freed in quarantine
+does not come back.
 
-Exit 0, or 3 when any row or action is `cannot_tell` or a registry file is
-damaged.
+Exit 0, or 3 when any row or action is `cannot_tell`, a registry file is
+damaged, or an interrupted restore blocks a quarantine or purge
+(`ws/restore-interrupted-here`).
 
 ## Writing a checkpoint out as a new directory: `materialize`
 
