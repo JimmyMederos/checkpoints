@@ -344,18 +344,11 @@ impl StdDir {
     }
 }
 
-impl StdDir {
-    /// The conservative APFS comparison policy for this held directory.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn apfs_name_policy(&self) -> crate::apfs::ApfsNamePolicy {
-        let is_apfs = rustix::fs::fstatfs(&self.file).is_ok_and(|stat| {
-            let name = &stat.f_fstypename;
-            name.starts_with(&[b'a' as _, b'p' as _, b'f' as _, b's' as _, 0])
-        });
-        let case_sensitive = is_apfs && self.case_probe() == Some(false);
-        crate::apfs::ApfsNamePolicy::new(is_apfs, case_sensitive)
-    }
+#[cfg(target_os = "macos")]
+#[path = "std_impl/apfs_case.rs"]
+mod apfs_case;
 
+impl StdDir {
     /// Does this directory open a name spelled in another case? Asked of
     /// existing entries whose names have an ASCII letter: look the name up
     /// with every ASCII letter's case flipped. The same file: yes. Another
@@ -373,16 +366,7 @@ impl StdDir {
         };
         let candidates = entries.iter().filter_map(|entry| {
             let name = entry.name.to_str()?;
-            let flipped: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c.to_ascii_lowercase()
-                    }
-                })
-                .collect();
+            let flipped = flip_ascii_case(name);
             (flipped != name).then(|| (name.to_string(), flipped))
         });
         for (name, flipped) in candidates.take(TRIES) {
@@ -405,6 +389,18 @@ impl StdDir {
         }
         None
     }
+}
+
+fn flip_ascii_case(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 impl DirHandle for StdDir {

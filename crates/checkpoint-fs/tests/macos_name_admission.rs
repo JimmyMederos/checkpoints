@@ -52,6 +52,10 @@ fn apfs_refuses_a_valid_unicode_name_over_its_limit() {
         "ENAMETOOLONG",
     );
     let root = checkpoint_fs::StdRootedDir::open(&scratch.0).unwrap();
-    let error = root.apfs_name_policy().component_key(&name).unwrap_err();
+    let error = root
+        .apfs_name_policy()
+        .unwrap()
+        .component_key(&name)
+        .unwrap_err();
     assert_eq!(error.code, "fs/apfs-name-unwritable");
 }

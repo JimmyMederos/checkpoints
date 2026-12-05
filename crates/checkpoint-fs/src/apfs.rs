@@ -1,30 +1,51 @@
-//! Conservative component comparison for an APFS destination.
-//!
-//! APFS preserves the stored spelling but compares canonical equivalents.
-//! Its Unicode tables need not match the library's. Admit a deliberately
-//! narrow profile: printable ASCII and the tested Latin accents, with at
-//! most one admitted combining mark after an ASCII letter. A name outside
-//! the profile is unknown, even when normalization would turn it into an
-//! admitted spelling. The returned keys are only for comparing names.
+//! Component comparison for a held APFS destination. Keys are comparison
+//! data only. Callers retain the original names for manifests and opens.
 
 use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
 use unicode_normalization::UnicodeNormalization;
 
 /// APFS name rules witnessed from a directory handle. An inconclusive case
-/// probe folds ASCII case. A volume whose type cannot be shown to be APFS
-/// has no admitted keys under this policy.
+/// probe uses the case-insensitive comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApfsNamePolicy {
-    known_apfs: bool,
     case_sensitive: bool,
 }
 
+/// One or two comparison keys for a validated component. A collision on
+/// either corresponding key protects cases where lowercase and uppercase
+/// do not map a name the same way. Keep separate indexes for the two keys.
+#[derive(Debug)]
+pub struct ApfsNameKey {
+    primary: String,
+    uppercase: Option<String>,
+}
+
+impl ApfsNameKey {
+    /// Canonically decomposed, and lowercased on a folding volume.
+    pub fn primary(&self) -> &str {
+        &self.primary
+    }
+
+    /// Additional canonically decomposed uppercase key on folding volumes.
+    pub fn uppercase(&self) -> Option<&str> {
+        self.uppercase.as_deref()
+    }
+
+    /// Whether these keys, computed under the same policy, may name the
+    /// same directory entry.
+    pub fn collides_with(&self, other: &Self) -> bool {
+        self.primary == other.primary
+            || self
+                .uppercase
+                .as_ref()
+                .zip(other.uppercase.as_ref())
+                .is_some_and(|(left, right)| left == right)
+    }
+}
+
 impl ApfsNamePolicy {
-    pub(crate) fn new(known_apfs: bool, case_sensitive: bool) -> Self {
-        Self {
-            known_apfs,
-            case_sensitive: known_apfs && case_sensitive,
-        }
+    pub(crate) fn new(case_sensitive: bool) -> Self {
+        Self { case_sensitive }
     }
 
     /// Does comparison fold case? Unknown case is treated as insensitive.
@@ -32,101 +53,55 @@ impl ApfsNamePolicy {
         !self.case_sensitive
     }
 
-    /// A comparison key for one component, or a typed refusal before the
-    /// caller can rely on it being a distinct, writable entry.
-    pub fn component_key(self, name: &str) -> Result<String, CheckpointError> {
-        let error = |code, why| {
-            refusal(
-                code,
-                format!("cannot compare APFS component {name:?}: {why}"),
-                JsonObject::from([("name", JsonValue::from(name))]),
-            )
-        };
-        if !self.known_apfs {
-            return Err(error(
-                "fs/apfs-name-unproven",
-                "the held volume was not identified as APFS",
-            ));
-        }
-        if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) {
-            return Err(error(
-                "fs/apfs-name-unwritable",
-                "expected a single file name",
-            ));
-        }
-        // This is a conservative product bound, not a claim that all APFS
-        // versions reject every longer multibyte name.
-        if name.len() > 255 {
-            return Err(error(
-                "fs/apfs-name-unwritable",
-                "exceeds the supported 255-byte component bound",
-            ));
-        }
-
-        let mut key = String::with_capacity(name.len());
-        let mut pending_accent = false;
-        for ch in name.chars() {
-            match ch {
-                ' '..='~' => {
-                    key.push(self.case_key(ch));
-                    pending_accent = ch.is_ascii_alphabetic();
-                }
-                ch if is_admitted_accent(ch) && pending_accent => {
-                    key.push(ch);
-                    pending_accent = false;
-                }
-                // Latin-1 precomposed accents are admitted only when their
-                // entire canonical decomposition is one proven pair.
-                '\u{00C0}'..='\u{00FF}' => {
-                    let mut parts = std::iter::once(ch).nfd();
-                    match (parts.next(), parts.next(), parts.next()) {
-                        (Some(base), Some(accent), None)
-                            if base.is_ascii_alphabetic() && is_admitted_accent(accent) =>
-                        {
-                            key.push(self.case_key(base));
-                            key.push(accent);
-                            pending_accent = false;
-                        }
-                        _ => {
-                            return Err(error(
-                                "fs/apfs-name-unproven",
-                                "its Unicode equivalence is outside the supported profile",
-                            ))
-                        }
-                    }
-                }
-                _ => {
-                    return Err(error(
-                        "fs/apfs-name-unproven",
-                        "its Unicode equivalence is outside the supported profile",
-                    ))
-                }
-            }
-        }
-        // Include decomposed byte length so the admission decision does
-        // not depend on which of the two spellings was supplied.
-        if key.len() > 255 {
-            return Err(error(
-                "fs/apfs-name-unwritable",
-                "exceeds the supported 255-byte component bound after decomposition",
-            ));
-        }
-        Ok(key)
-    }
-
-    fn case_key(self, ch: char) -> char {
-        if self.folds_case() {
-            ch.to_ascii_lowercase()
+    /// Comparison keys for one component. Validation is about the original
+    /// bytes. The decomposed keys may be longer.
+    pub fn component_key(self, name: &str) -> Result<ApfsNameKey, CheckpointError> {
+        let invalid = if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0'])
+        {
+            Some("expected a single file name")
+        } else if name.len() > 255 {
+            Some("exceeds the 255-byte component bound")
         } else {
-            ch
+            None
+        };
+        if let Some(reason) = invalid {
+            return Err(refusal(
+                "fs/apfs-name-unwritable",
+                format!("cannot use APFS component {name:?}: {reason}"),
+                JsonObject::from([("name", JsonValue::from(name))]),
+            ));
         }
+
+        // Removing an ignorable between two combining marks may change their
+        // canonical order, so remove it before doing the final decomposition.
+        let decomposed: String = name
+            .nfd()
+            .filter(|&ch| !default_ignorable(ch))
+            .nfd()
+            .collect();
+        if self.case_sensitive {
+            return Ok(ApfsNameKey {
+                primary: decomposed,
+                uppercase: None,
+            });
+        }
+        let lower = decomposed.to_lowercase();
+        Ok(ApfsNameKey {
+            primary: lower.nfd().collect(),
+            uppercase: Some(lower.to_uppercase().nfd().collect()),
+        })
     }
 }
 
-fn is_admitted_accent(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0300}'..='\u{0303}' | '\u{0308}' | '\u{030A}' | '\u{0327}'
+/// Unicode 17.0 DerivedCoreProperties, Default_Ignorable_Code_Point.
+/// https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
+fn default_ignorable(ch: char) -> bool {
+    matches!(ch,
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}'
+        | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
@@ -134,57 +109,64 @@ fn is_admitted_accent(ch: char) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn normalization_preserves_case_on_a_proven_sensitive_volume() {
-        let sensitive = ApfsNamePolicy::new(true, true);
-        assert_eq!(
-            sensitive.component_key("Café").unwrap(),
-            sensitive.component_key("Cafe\u{301}").unwrap()
-        );
-        assert_ne!(
-            sensitive.component_key("CAFÉ").unwrap(),
-            sensitive.component_key("Café").unwrap()
-        );
+    fn collides(policy: ApfsNamePolicy, a: &str, b: &str) -> bool {
+        policy
+            .component_key(a)
+            .unwrap()
+            .collides_with(&policy.component_key(b).unwrap())
     }
 
     #[test]
-    fn uncertain_case_folds_ascii_and_proven_accents() {
-        let unknown = ApfsNamePolicy::new(true, false);
-        assert!(unknown.folds_case());
-        assert_eq!(
-            unknown.component_key("CAFÉ").unwrap(),
-            unknown.component_key("cafe\u{301}").unwrap()
-        );
-        assert!(ApfsNamePolicy::new(false, true).folds_case());
+    fn canonical_comparison_preserves_case_on_a_proven_sensitive_volume() {
+        let sensitive = ApfsNamePolicy::new(true);
+        assert!(collides(sensitive, "Café", "Cafe\u{301}"));
+        assert!(collides(
+            sensitive,
+            "한글",
+            "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"
+        ));
+        assert!(!collides(sensitive, "CAFÉ", "Café"));
+        assert!(!collides(sensitive, "报告", "報告"));
     }
 
     #[test]
-    fn a_name_outside_the_profile_has_no_comparison_key() {
-        let policy = ApfsNamePolicy::new(true, false);
-        for name in ["\u{212a}", "ß", "\u{200d}", "e\u{301}\u{300}"] {
-            assert_eq!(
-                policy.component_key(name).unwrap_err().code,
-                "fs/apfs-name-unproven"
-            );
+    fn folding_uses_unicode_lowercase_and_uppercase() {
+        let insensitive = ApfsNamePolicy::new(false);
+        assert!(insensitive.folds_case());
+        for (a, b) in [
+            ("CAFÉ", "cafe\u{301}"),
+            ("Ж", "ж"),
+            ("ΟΣ", "οσ"),
+            ("Straße", "STRASSE"),
+            ("STRAẞE", "STRASSE"),
+        ] {
+            assert!(collides(insensitive, a, b), "{a:?} and {b:?}");
         }
-        assert_eq!(
-            ApfsNamePolicy::new(false, false)
-                .component_key("plain")
-                .unwrap_err()
-                .code,
-            "fs/apfs-name-unproven"
-        );
+        assert!(insensitive.component_key("ß").is_ok());
     }
 
     #[test]
-    fn the_component_bound_refuses_long_unicode_in_both_spellings() {
-        let policy = ApfsNamePolicy::new(true, false);
+    fn comparison_drops_default_ignorables_without_refusing_the_name() {
+        let policy = ApfsNamePolicy::new(true);
+        assert!(collides(policy, "a\u{200D}b\u{FE0F}", "ab"));
+        assert!(collides(
+            policy,
+            "a\u{301}\u{034F}\u{327}",
+            "a\u{327}\u{301}"
+        ));
+        assert!(policy.component_key("\u{200D}").is_ok());
+    }
+
+    #[test]
+    fn the_component_bound_checks_original_bytes() {
+        let policy = ApfsNamePolicy::new(false);
         for name in ["é".repeat(128), "e\u{301}".repeat(128)] {
             assert_eq!(
                 policy.component_key(&name).unwrap_err().code,
                 "fs/apfs-name-unwritable"
             );
         }
+        assert!(policy.component_key(&"é".repeat(100)).is_ok());
         assert!(policy.component_key(&"x".repeat(255)).is_ok());
         for path in ["", ".", "..", "a/b", "a\0b"] {
             assert_eq!(

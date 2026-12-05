@@ -184,12 +184,21 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
     let scratch = Scratch(dir);
     let dir = &scratch.0;
     let root = checkpoint_fs::StdRootedDir::open(dir).unwrap();
-    // Nothing to probe yet. Even on a case-sensitive APFS volume the
-    // production policy must assume case-insensitivity in this situation.
-    assert!(root.apfs_name_policy().folds_case());
+    // The root has no children. Read its case rule via the name in its parent.
+    let empty_policy = root.apfs_name_policy().expect("staged APFS volume");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    // This basename has no letters. The probe has to go up another level.
+    std::fs::create_dir(dir.join("123")).unwrap();
+    let nested = root.open_child_root("123").unwrap();
+    assert_eq!(nested.apfs_name_policy(), Some(empty_policy));
+    assert_eq!(std::fs::read_dir(dir.join("123")).unwrap().count(), 0);
+    drop(nested);
+    std::fs::remove_dir(dir.join("123")).unwrap();
+
     let stored = "Café";
     std::fs::write(dir.join(stored), b"same entry").unwrap();
-    let policy = root.apfs_name_policy();
+    let policy = root.apfs_name_policy().unwrap();
+    assert_eq!(empty_policy.folds_case(), policy.folds_case());
     let key = policy.component_key(stored).unwrap();
 
     for spelling in ["Cafe\u{301}", "CAFÉ", "CAFE\u{301}", "Different"] {
@@ -202,7 +211,7 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
             Err(error) => panic!("looking up {spelling:?}: {error}"),
         };
         assert_eq!(
-            policy.component_key(spelling).unwrap() == key,
+            policy.component_key(spelling).unwrap().collides_with(&key),
             resolves,
             "{spelling:?}"
         );
