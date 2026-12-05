@@ -285,12 +285,28 @@ pub fn capture_files_and_state(
     root_path: &Path,
     floor_path: &Path,
 ) -> String {
+    capture_files_and_state_floors(fixture, root_path, &[("messages", floor_path)])
+}
+
+/// Capture FILES plus a STATE lane with the floor declarations in order.
+pub fn capture_files_and_state_floors(
+    fixture: &StoreFixture,
+    root_path: &Path,
+    declared_floors: &[(&str, &Path)],
+) -> String {
     use checkpoint_format::JsonObject;
     use checkpoint_store::save::StateJourneySpec;
-    let floors = JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
-        ("name", JsonValue::from("messages")),
-        ("path", JsonValue::from(floor_path.display().to_string())),
-    ]))]);
+    let floors = JsonValue::Array(
+        declared_floors
+            .iter()
+            .map(|(name, path)| {
+                JsonValue::Object(JsonObject::from([
+                    ("name", JsonValue::from(*name)),
+                    ("path", JsonValue::from(path.display().to_string())),
+                ]))
+            })
+            .collect(),
+    );
     let mut journey = SaveJourney {
         publisher: &fixture.publisher,
         project_id: "verbs-project",

@@ -5,6 +5,21 @@ use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
 use std::path::{Component, Path};
 use unicode_normalization::UnicodeNormalization;
 
+#[cfg(feature = "test-apfs-key-count")]
+thread_local! {
+    static COMPARISON_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count all APFS component keys prepared on this thread by a test operation.
+#[cfg(feature = "test-apfs-key-count")]
+#[doc(hidden)]
+pub fn measure_comparison_keys<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    let before = COMPARISON_KEYS.with(std::cell::Cell::get);
+    let result = operation();
+    let after = COMPARISON_KEYS.with(std::cell::Cell::get);
+    (result, after - before)
+}
+
 /// APFS name rules witnessed from a directory handle. An inconclusive case
 /// probe uses the case-insensitive comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,6 +213,9 @@ impl ApfsNamePolicy {
     /// Compare existing names and patterns without applying the write bound.
     /// These keys are never passed back to the filesystem.
     pub fn comparison_key(self, name: &str) -> ApfsNameKey {
+        #[cfg(feature = "test-apfs-key-count")]
+        COMPARISON_KEYS.with(|keys| keys.set(keys.get() + 1));
+
         // Removing an ignorable between two combining marks may change their
         // canonical order, so remove it before doing the final decomposition.
         let decomposed: String = name

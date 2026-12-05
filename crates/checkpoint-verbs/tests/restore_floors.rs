@@ -20,7 +20,7 @@ use checkpoint_verbs::load::load_save_file;
 #[cfg(target_os = "macos")]
 use checkpoint_verbs::plan::{build_restore_plan, PlannedRestore};
 #[cfg(target_os = "macos")]
-use common::{capture_files, epoch_ms};
+use common::{capture_files, capture_files_and_state_floors, epoch_ms};
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
 
@@ -234,6 +234,39 @@ fn floor_walk_agrees_with_native_resolution_and_protects_each_traversed_link() {
     }
 }
 
+#[test]
+fn floor_dedup_uses_normalized_components() {
+    let base = TempDir::new("normalized-floor-boundaries");
+    let root = fs::canonicalize(&base.0).unwrap();
+    let authority =
+        LiveTreeAuthority::from_rooted(PlatformRootedDir::open(&root).unwrap(), &root).unwrap();
+    let policy = ApfsBoundaryPolicy::for_destination(
+        Some(ApfsNamePolicy::CONSERVATIVE),
+        authority.name_semantics(),
+    );
+    let dotted = root.join("missing/./floor");
+    let plain = root.join("missing/floor");
+    let floors = floor_resolution::resolve_macos_floors(
+        &authority,
+        policy,
+        &[dotted.clone(), plain.clone()],
+    )
+    .unwrap();
+    assert_eq!(floors.len(), 1);
+    assert_eq!(floors[0].as_os_str(), plain.as_os_str());
+
+    for component in ["\u{200d}", ".\u{200d}", "..\u{200d}"] {
+        let ambiguous = root.join("missing").join(component).join("floor");
+        let error = floor_resolution::resolve_macos_floors(
+            &authority,
+            policy,
+            &[ambiguous, dotted.clone()],
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "verbs/floor-unproven", "{component:?}");
+    }
+}
+
 fn assert_symlink_floor_contents(root: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -372,17 +405,54 @@ fn an_unresolvable_floor_refuses_before_rescue() {
         symlink(root.join("uncreated"), &link).unwrap();
         link.join("floor")
     });
-    let store = snapshot(&fixture.store.store_root);
-    let target = snapshot(&fixture.root);
-    let error = match fixture.restore() {
-        Ok(_) => panic!("restore discarded a floor behind a dangling link"),
+    assert_refuses_floor_before_rescue(&fixture.store, &fixture.root, &fixture.record);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_floor_component_that_collapses_to_dot_refuses_before_rescue() {
+    assert_dotted_floor_refuses("mac-floor-collapsed-dot", ".\u{200d}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_floor_component_that_collapses_to_parent_refuses_before_rescue() {
+    assert_dotted_floor_refuses("mac-floor-collapsed-parent", "..\u{200d}");
+}
+
+#[cfg(target_os = "macos")]
+fn assert_dotted_floor_refuses(tag: &str, component: &str) {
+    let base = TempDir::new(tag);
+    let root = base.0.join("project");
+    let source = base.0.join("source");
+    let store = open_store(&base.0);
+    write_file(&root.join("ordinary"), b"live ordinary");
+    write_file(&source.join("ordinary"), b"saved ordinary");
+    write_file(&source.join("missing/floor/data"), b"checkpoint data");
+    let ambiguous = root.join("missing").join(component).join("floor");
+    let dotted = root.join("missing/./floor");
+    let record = capture_files_and_state_floors(
+        &store,
+        &source,
+        &[("first", &ambiguous), ("second", &dotted)],
+    );
+    name_head(&store, "main", &record);
+    set_current(&store, "main");
+    assert_refuses_floor_before_rescue(&store, &root, &record);
+}
+
+#[cfg(target_os = "macos")]
+fn assert_refuses_floor_before_rescue(store: &StoreFixture, root: &Path, record: &str) {
+    let store_before = snapshot(&store.store_root);
+    let target_before = snapshot(root);
+    let error = match restore(store, root, record) {
+        Ok(_) => panic!("restore admitted an unproven floor"),
         Err(error) => error,
     };
     assert_eq!(error.code, "verbs/floor-unproven");
-    assert_eq!(snapshot(&fixture.store.store_root), store);
-    assert_eq!(snapshot(&fixture.root), target);
-    assert!(!fixture
-        .store
+    assert_eq!(snapshot(&store.store_root), store_before);
+    assert_eq!(snapshot(root), target_before);
+    assert!(!store
         .store_root
         .join("restore/restore-intent.json")
         .exists());

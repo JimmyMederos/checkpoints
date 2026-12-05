@@ -6,7 +6,10 @@ use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
 
 use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{apfs::ApfsBoundaryPolicy, PlatformRootedDir};
+use checkpoint_fs::{
+    apfs::{ApfsBoundaryPolicy, ApfsNamePolicy},
+    PlatformRootedDir,
+};
 use checkpoint_reconcile::LiveTreeAuthority;
 
 pub(super) fn resolve_macos_floors(
@@ -30,7 +33,7 @@ pub(super) fn resolve_macos_floors(
         };
         let mut walk = FloorWalk::default();
         let missing = walk
-            .follow(&floor)
+            .follow(policy.names, &floor)
             .map_err(|e| unproven(&floor, e))?
             .unwrap_or(Path::new(""));
         // The walk has resolved links and `..`. Ask the kernel for the
@@ -59,6 +62,12 @@ pub(super) fn resolve_macos_floors(
             relative_paths.push(target);
         }
         for relative in relative_paths {
+            let relative: PathBuf = relative
+                .components()
+                .filter(|part| *part != Component::CurDir)
+                .collect();
+            reject_ambiguous_components(policy.names, &relative)
+                .map_err(|e| unproven(&floor, e))?;
             let Some(relative_text) = relative.to_str() else {
                 return Err(unproven(&floor, "the resolved floor is not UTF-8"));
             };
@@ -84,8 +93,15 @@ impl FloorWalk {
     /// Resolve components in kernel order, keeping each link at the parent
     /// where unlink would land. Return the untouched tail at the first
     /// absent component. A missing target while expanding a link is dangling.
-    fn follow<'a>(&mut self, path: &'a Path) -> io::Result<Option<&'a Path>> {
+    fn follow<'a>(
+        &mut self,
+        names: ApfsNamePolicy,
+        path: &'a Path,
+    ) -> io::Result<Option<&'a Path>> {
         const MAX_LINKS: usize = 40;
+        // Check the entire declaration, including any missing suffix that
+        // the component walk will leave unresolved.
+        reject_ambiguous_components(names, path)?;
         let mut components = path.components();
         loop {
             let tail = components.as_path();
@@ -121,7 +137,7 @@ impl FloorWalk {
                         let target = fs::read_link(&self.resolved)?;
                         self.links.push(self.resolved.clone());
                         self.resolved.pop();
-                        if self.follow(&target)?.is_some() {
+                        if self.follow(names, &target)?.is_some() {
                             return Err(io::Error::new(
                                 ErrorKind::NotFound,
                                 "state-lane floor crosses a dangling symlink",
@@ -144,6 +160,26 @@ impl FloorWalk {
     fn require_directory(&self) -> io::Result<()> {
         fs::symlink_metadata(self.resolved.join(".")).map(|_| ())
     }
+}
+
+pub(super) fn reject_ambiguous_components(names: ApfsNamePolicy, path: &Path) -> io::Result<()> {
+    let is_navigation_key = |key: &str| matches!(key, "" | "." | "..");
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            continue;
+        };
+        let Some(name) = name.to_str().filter(|name| !name.is_ascii()) else {
+            continue;
+        };
+        let key = names.comparison_key(name);
+        if is_navigation_key(key.primary()) || key.uppercase().is_some_and(is_navigation_key) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("component {name:?} has an ambiguous APFS comparison key"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The canonical existing prefix might be reached through a symlink that

@@ -228,11 +228,11 @@ impl<'a> BoundaryPolicy<'a> {
                 store: policy
                     .store_prefix
                     .as_deref()
-                    .map(|path| apfs_key(names, path)),
+                    .map(|path| names.boundary_key(path)),
                 floors: policy
                     .floor_prefixes
                     .iter()
-                    .map(|path| apfs_key(names, path))
+                    .map(|path| names.boundary_key(path))
                     .collect(),
             }),
             store_prefix: policy.store_prefix.as_deref(),
@@ -289,7 +289,7 @@ struct ApfsPrefixes {
 impl ApfsPrefixes {
     fn check(&self, rel: &str) -> Option<ApfsBoundary> {
         if self.store.is_some() || !self.floors.is_empty() {
-            let key = apfs_key(self.names, rel);
+            let key = self.names.boundary_key(rel);
             if self
                 .store
                 .as_ref()
@@ -315,17 +315,6 @@ fn apfs_boundary(boundary: ApfsBoundary) -> Boundary {
     }
 }
 
-fn apfs_key(policy: ApfsBoundaryPolicy, path: &str) -> ApfsBoundaryKey {
-    #[cfg(test)]
-    APFS_KEYS.with(|keys| keys.set(keys.get() + 1));
-    policy.boundary_key(path)
-}
-
-#[cfg(test)]
-thread_local! {
-    static APFS_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// `prefix` contains `rel` when it is empty, equal to it, or a path prefix of
 /// it — mirroring the ECMAScript string-prefix check after resolve
 /// which is a plan-time *string* comparison, not
@@ -344,9 +333,10 @@ mod tests {
     use super::*;
     use crate::manifest::{ManifestEntry, ObservedEntry, TreeManifest, TreeObservation};
     use crate::plan::{plan_reconcile, Conflict};
+    use checkpoint_fs::apfs::measure_comparison_keys;
 
     #[test]
-    fn admission_prepares_one_key_per_floor_and_distinct_candidate() {
+    fn admission_key_work_is_bounded_by_floors_and_candidates() {
         const FILES: usize = 200;
         const FLOORS: usize = 200;
         let policy = ReconcilePolicy {
@@ -389,14 +379,29 @@ mod tests {
             ..TreeObservation::empty()
         };
 
-        APFS_KEYS.with(|keys| keys.set(0));
-        let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+        let (boundary, direct_keys) =
+            measure_comparison_keys(|| policy.boundary_for("ordinary/file.txt"));
+        assert!(boundary.is_none());
+        assert!(
+            direct_keys >= FLOORS * 2,
+            "direct boundary keys: {direct_keys}"
+        );
+
+        let (plan, prepared_keys) =
+            measure_comparison_keys(|| plan_reconcile(&source, &dest, &policy).unwrap());
         assert_eq!(plan.effects.len(), FILES - 1);
         assert!(plan.conflicts.iter().any(|conflict| matches!(conflict,
             Conflict::InertByBoundary { path, boundary: Boundary::StateFloor }
                 if path == "live\u{301}-0/file.txt"
         )));
-        APFS_KEYS.with(|keys| assert_eq!(keys.get(), FLOORS + FILES));
+        // Count component keys from all planner phases, including name
+        // admission, metadata boundaries, and observed counterparts.
+        assert!(prepared_keys >= FLOORS + FILES);
+        let bound = 32 * (FLOORS + FILES);
+        assert!(
+            prepared_keys <= bound,
+            "prepared {prepared_keys} keys, bound was {bound}"
+        );
     }
 
     #[test]

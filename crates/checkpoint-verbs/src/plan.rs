@@ -78,7 +78,10 @@ pub(crate) fn floors_inside_root_for(
                             .strip_prefix(root, declared)
                             .is_some_and(|rel| rel.as_os_str().is_empty())
                     });
-                if names_root && held.assert_root_path(declared).is_ok() {
+                if names_root
+                    && floors::reject_ambiguous_components(policy.names, declared).is_ok()
+                    && held.assert_root_path(declared).is_ok()
+                {
                     return None;
                 }
                 return Some(declared.to_path_buf());
