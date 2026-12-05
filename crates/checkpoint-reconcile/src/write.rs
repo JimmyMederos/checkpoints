@@ -18,11 +18,13 @@
 //! - The caller writes without following a link at the final component
 //!   (staged-write + rename law lives with the executor).
 
-use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use std::path::{Path, PathBuf};
 
 use super::resolve::{is_inside_dir, write_boundary_for};
+
+type CreateParents<'a> = &'a dyn Fn(&str) -> Result<(), CheckpointError>;
 
 /// Why a write at `rel_path` may not proceed, or how it may. `at` names the
 /// guard that spoke (`ancestor` vs `parent`) because the fix differs.
@@ -86,7 +88,7 @@ pub fn observe_for_write(
     // absent-parent branch already returns NeedsCreate; an existing-parent
     // observation is a real Ok and must stay one. Converting every Ok to
     // NeedsCreate misreported ordinary writes as creations.
-    resolve_inner(authority, rel_path, store_root_real, floor_paths, false)
+    resolve_inner(authority, rel_path, store_root_real, floor_paths, None)
 }
 
 /// POST-CONSENT parent creation through the owned handle. Re-witnesses every
@@ -102,8 +104,15 @@ pub(crate) fn resolve_for_write(
     rel_path: &str,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    create_parents: CreateParents<'_>,
 ) -> std::io::Result<WriteResolution> {
-    let r = resolve_inner(authority, rel_path, store_root_real, floor_paths, true)?;
+    let r = resolve_inner(
+        authority,
+        rel_path,
+        store_root_real,
+        floor_paths,
+        Some(create_parents),
+    )?;
     match r {
         WriteResolution::NeedsCreate { resolved } => Ok(WriteResolution::Ok {
             parent_real: resolved
@@ -116,14 +125,13 @@ pub(crate) fn resolve_for_write(
     }
 }
 
-/// The single judgement. `create` false = observe-only (no mkdir ever);
-/// true = post-consent execution (ensure_dir_all through the handle).
+/// The single judgement. The creator is only available after consent.
 fn resolve_inner(
     authority: &crate::LiveTreeAuthority,
     rel_path: &str,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
-    create: bool,
+    create_parents: Option<CreateParents<'_>>,
 ) -> std::io::Result<WriteResolution> {
     let root_real = authority.root_real();
     let rooted = authority.rooted();
@@ -200,16 +208,16 @@ fn resolve_inner(
             });
         }
 
-        if !create {
+        let Some(create_parents) = create_parents else {
             // OBSERVE-ONLY: report NeedsCreate, touch nothing.
             return Ok(WriteResolution::NeedsCreate {
                 resolved: root_real.join(full_rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
             });
-        }
+        };
         // Creation THROUGH THE HANDLE: its ensure_dir_all re-witnesses each
         // component as it descends, closing the validate-then-create window
         // a parent swap would open.
-        if let Err(e) = rooted.ensure_dir_all(&parent_rel) {
+        if let Err(e) = create_parents(&parent_rel) {
             // A swap DURING creation surfaces here as a TYPED refusal,
             // never an io::Error escape.
             return Ok(WriteResolution::Refused { error: e });

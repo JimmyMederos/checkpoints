@@ -11,6 +11,7 @@ use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformRootedDir};
 
 use super::RestorePlan;
 use crate::apfs::{collision, join, unproven, validate_path, validate_paths, Names, ObservedPaths};
+use crate::engine::{BeforeEffect, MaterializeEffect};
 use crate::LiveTreeAuthority;
 use siblings::{LockedDirectory, Siblings};
 
@@ -314,7 +315,12 @@ impl<'a> EffectPaths<'a> {
         path: &'p str,
         write: bool,
     ) -> Result<&'p str, CheckpointError> {
-        self.check_path(path, write, None).map(|(path, _)| path)
+        let _mkdirs = self
+            .siblings
+            .as_ref()
+            .map(|siblings| siblings.mkdirs.read().map_err(|_| unproven(path)))
+            .transpose()?;
+        self.check_path(path, write, None)
     }
 
     fn check_path<'p>(
@@ -322,9 +328,9 @@ impl<'a> EffectPaths<'a> {
         path: &'p str,
         write: bool,
         mut held: Option<&mut LockedDirectory<'_>>,
-    ) -> Result<(&'p str, Option<&'p str>), CheckpointError> {
+    ) -> Result<&'p str, CheckpointError> {
         let Some(bindings) = self.bindings else {
-            return Ok((path, None));
+            return Ok(path);
         };
         let root = self.root;
         let target = if write {
@@ -363,7 +369,7 @@ impl<'a> EffectPaths<'a> {
                 let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", prefix));
                 let listed = self.is_listed(bindings.policy, parent, name, held.as_deref_mut())?;
                 match (identity(root, prefix)?, listed) {
-                    (None, false) => return Ok((&target.path, Some(prefix))),
+                    (None, false) if held.is_none() || end == target.path.len() => break,
                     (Some(found), true)
                         if write && end != target.path.len() && found.kind == EntryKind::Dir => {}
                     (Some(directory), false)
@@ -378,7 +384,7 @@ impl<'a> EffectPaths<'a> {
                 }
             }
         }
-        Ok((&target.path, None))
+        Ok(&target.path)
     }
 
     fn is_listed(
@@ -398,50 +404,46 @@ impl<'a> EffectPaths<'a> {
         )
     }
 
-    pub(super) fn prepare_write<'p>(
-        &'p self,
-        planned: &'p str,
-        guard: impl FnOnce(&str) -> Result<(), CheckpointError>,
-    ) -> Result<&'p str, CheckpointError> {
-        let Some(siblings) = &self.siblings else {
-            let path = self.path(planned, true)?;
-            guard(path)?;
-            return Ok(path);
-        };
-        {
-            let _mkdirs = siblings.mkdirs.read().map_err(|_| unproven(planned))?;
-            let (path, missing) = self.check_path(planned, true, None)?;
-            if missing.is_none_or(|prefix| prefix == path) {
-                guard(path)?;
-                return Ok(path);
+    pub(super) fn ensure_parents(&self, path: &str) -> Result<(), CheckpointError> {
+        match (&self.siblings, self.bindings) {
+            (Some(siblings), Some(bindings)) => {
+                siblings.ensure_dir_all(self.root, bindings.policy, path)
             }
+            _ => self.root.ensure_dir_all(path),
         }
-        let _mkdirs = siblings.mkdirs.write().map_err(|_| unproven(planned))?;
-        let (path, _) = self.check_path(planned, true, None)?;
-        // An ensure-dir can also open a concurrently created directory.
-        // Let the changed stamp trigger a listing to prove its spelling.
-        guard(path)?;
-        Ok(path)
     }
 
-    pub(super) fn publish(
+    pub(super) fn apply_write(
         &self,
         planned: &str,
-        destination: &str,
-        effect: impl FnOnce(&str) -> Result<(), CheckpointError>,
+        effect: &MaterializeEffect,
+        apply: impl FnOnce(Option<BeforeEffect<'_>>) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let (Some(siblings), Some(bindings)) = (&self.siblings, self.bindings) else {
-            return effect(destination);
+            return apply(None);
         };
         let _mkdirs = siblings.mkdirs.read().map_err(|_| unproven(planned))?;
+        let destination = effect.path();
         let (parent, name) = destination.rsplit_once('/').unwrap_or(("", destination));
         // Keep same-parent publications and listings apart so a snapshot
         // cannot include temporary names from another writer's staging.
         // Rechecking the path only locks strict ancestors of this parent.
         siblings.with_directory(parent, |held| {
-            let (destination, _) = self.check_path(planned, true, Some(held))?;
-            effect(destination)?;
-            held.record_effect(self.root, |names| names.insert(bindings.policy, name));
+            let mut binding_error = None;
+            let result = apply(Some(&mut || {
+                self.check_path(planned, true, Some(held))
+                    .map(drop)
+                    .inspect_err(|error| binding_error = Some(error.clone()))
+            }));
+            // Keep the typed binding refusal even when the caller wraps
+            // failures from the filesystem operation itself.
+            if let Some(error) = binding_error {
+                return Err(error);
+            }
+            result?;
+            if !matches!(effect, MaterializeEffect::SetMode { .. }) {
+                held.record_effect(self.root, |names| names.insert(bindings.policy, name));
+            }
             Ok(())
         })
     }
@@ -453,6 +455,13 @@ impl<'a> EffectPaths<'a> {
                 held.record_effect(self.root, |names| names.remove(bindings.policy, name));
                 Ok(())
             });
+        }
+    }
+
+    pub(super) fn record_husk_removal(&self, path: &str) {
+        self.record_removal(path);
+        if let Some(siblings) = &self.siblings {
+            siblings.forget_subtree(path);
         }
     }
 
@@ -491,6 +500,7 @@ mod tests {
 
     use super::*;
     use crate::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
+    use crate::engine::BlobSource;
     use crate::execute::{confirm_plan, execute_restore, ExecuteArgs};
     use crate::{RescueDigests, RescueRef, RescueSink};
 
@@ -612,30 +622,97 @@ mod tests {
         }
     }
 
+    const RESTORED_BYTES: &[u8] = b"restored";
+
     #[test]
-    fn mutating_restore_passes_keep_sibling_scans_bounded() {
+    fn publication_refreshes_the_parent_after_reading_the_blob() {
+        struct LateSibling<'a>(&'a Path);
+        impl BlobSource for LateSibling<'_> {
+            fn read_blob(
+                &self,
+                _: &checkpoint_format::ContentHash,
+            ) -> Result<Vec<u8>, CheckpointError> {
+                fs::write(self.0.join("Widget"), b"concurrent").unwrap();
+                File::open(self.0)
+                    .unwrap()
+                    .set_times(
+                        FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(60)),
+                    )
+                    .unwrap();
+                Ok(RESTORED_BYTES.to_vec())
+            }
+        }
+
         let scratch = scratch();
-        let tree = scratch.0.join("tree");
-        let wide = tree.join("wide");
+        let authority = authority(&scratch.0);
+        let digest = sha256_hex(RESTORED_BYTES);
+        let size = RESTORED_BYTES.len() as u64;
+        let plan = RestorePlan {
+            delete_paths: Vec::new(),
+            entries: ["first", "widget"]
+                .into_iter()
+                .map(|path| ManifestEntry::File {
+                    path: path.into(),
+                    digest: digest.clone(),
+                    size,
+                    mode: None,
+                })
+                .collect(),
+            source_tip: None,
+            store_root_real: None,
+            floor_paths: Vec::new(),
+            protected_by_boundary: Vec::new(),
+            inert_by_boundary: Vec::new(),
+            root_override: None,
+        };
+        let bindings = Bindings::probe(&authority, &plan).unwrap().unwrap();
+        let paths = EffectPaths {
+            siblings: Some(Siblings::default()),
+            ..EffectPaths::new(authority.rooted(), Some(&bindings))
+        };
+        assert_eq!(paths.path("first", true).unwrap(), "first");
+        let effect = MaterializeEffect::PublishFile {
+            path: "first".into(),
+            hash: Some(digest),
+            claimed_size: Some(size),
+            claimed_mode: None,
+        };
+        paths
+            .apply_write("first", &effect, |before_effect| {
+                authority
+                    .publish_effect(&LateSibling(&scratch.0), &effect, None, before_effect)
+                    .map(drop)
+                    .map_err(|failure| failure.error)
+            })
+            .unwrap();
+        assert_eq!(paths.siblings.as_ref().unwrap().scans(), 2);
+        assert_eq!(
+            paths.path("widget", true).unwrap_err().code,
+            "restore/apfs-name-unproven"
+        );
+        assert_eq!(fs::read(scratch.0.join("first")).unwrap(), RESTORED_BYTES);
+        assert_eq!(fs::read(scratch.0.join("Widget")).unwrap(), b"concurrent");
+    }
+
+    fn restore_counting_scans(
+        scratch: &Scratch,
+        paths: impl Iterator<Item = String>,
+        delete_paths: Vec<String>,
+    ) -> usize {
         let store = scratch.0.join("store");
+        let tree = scratch.0.join("tree");
         let control = store.join("restore");
-        fs::create_dir_all(&wide).unwrap();
         fs::create_dir_all(&control).unwrap();
-        let bytes = b"restored";
-        let digest = sha256_hex(bytes);
+        let digest = sha256_hex(RESTORED_BYTES);
         let shard = store.join("objects").join(&digest[..2]);
         fs::create_dir_all(&shard).unwrap();
-        fs::write(shard.join(&digest), bytes).unwrap();
+        fs::write(shard.join(&digest), RESTORED_BYTES).unwrap();
         let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
-        let delete_paths: Vec<_> = (0..200).map(|index| format!("wide/old-{index}")).collect();
-        for path in &delete_paths {
-            fs::write(tree.join(path), b"old").unwrap();
-        }
-        let entries = (0..100)
-            .map(|index| ManifestEntry::File {
-                path: format!("wide/new-{index}"),
+        let entries = paths
+            .map(|path| ManifestEntry::File {
+                path,
                 digest: digest.clone(),
-                size: bytes.len() as u64,
+                size: RESTORED_BYTES.len() as u64,
                 mode: None,
             })
             .collect();
@@ -672,14 +749,49 @@ mod tests {
         let outcome = outcome.unwrap();
         assert_eq!(outcome.deleted, plan.delete_paths);
         assert_eq!(outcome.written.len(), plan.entries.len());
-        assert_eq!(fs::read_dir(&wide).unwrap().count(), plan.entries.len());
         for entry in &plan.entries {
-            assert_eq!(fs::read(tree.join(entry.path())).unwrap(), bytes);
+            assert_eq!(fs::read(tree.join(entry.path())).unwrap(), RESTORED_BYTES);
         }
-        let scans = scans.load(Ordering::Relaxed);
+        scans.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn mutating_restore_passes_keep_sibling_scans_bounded() {
+        let scratch = scratch();
+        let tree = scratch.0.join("tree");
+        let wide = tree.join("wide");
+        fs::create_dir_all(&wide).unwrap();
+        let delete_paths: Vec<_> = (0..200).map(|index| format!("wide/old-{index}")).collect();
+        for path in &delete_paths {
+            fs::write(tree.join(path), b"old").unwrap();
+        }
+        let scans = restore_counting_scans(
+            &scratch,
+            (0..100).map(|index| format!("wide/new-{index}")),
+            delete_paths,
+        );
+        assert_eq!(fs::read_dir(&wide).unwrap().count(), 100);
         assert!(
             (4..=6).contains(&scans),
             "expected a constant number of scans for the root and wide directory, got {scans}"
+        );
+    }
+
+    #[test]
+    fn creating_sibling_directories_does_not_rescan_the_root() {
+        let scratch = scratch();
+        let tree = scratch.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let count = 200;
+        let scans = restore_counting_scans(
+            &scratch,
+            (0..count).map(|index| format!("d{index:04}/file")),
+            Vec::new(),
+        );
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), count);
+        assert!(
+            (count + 1..=count + 2).contains(&scans),
+            "expected one scan per new directory and at most two root scans, got {scans}"
         );
     }
 }

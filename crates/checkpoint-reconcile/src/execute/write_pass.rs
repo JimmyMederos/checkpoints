@@ -106,19 +106,22 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
-            let destination = paths.prepare_write(rel, |path| guard_write(site, path))?;
+            let destination = paths.path(rel, true)?;
+            guard_write(site, &paths, destination)?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            paths.publish(rel, destination, |destination| {
+            let effect = MaterializeEffect::PublishLink {
+                path: destination.to_string(),
+                target: target.clone(),
+            };
+            paths.apply_write(rel, &effect, |before_effect| {
                 let replace_guard = replace_guard(site, destination)?;
                 site.authority
                     .publish_effect(
                         &&NoBlobsAtThisSite,
-                        &MaterializeEffect::PublishLink {
-                            path: destination.to_string(),
-                            target: target.clone(),
-                        },
+                        &effect,
                         Some(&replace_guard as ExistingGuard<'_>),
+                        before_effect,
                     )
                     .map_err(|failure| {
                         if let Some(half_done) = half_done_refusal(site, &failure.error) {
@@ -224,12 +227,13 @@ enum FileOutcome {
 /// The FILESYSTEM'S OWN ANSWER, one write away from the syscall: judge where
 /// this write may land, creating missing parents through the owned handle
 /// after the ancestor checks. Every refusal keeps its pinned code.
-fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
+fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<(), CheckpointError> {
     match crate::write::resolve_for_write(
         site.authority,
         rel,
         site.plan.store_root_real.as_deref(),
         &site.plan.floor_paths,
+        &|parent| paths.ensure_parents(parent),
     )
     .map_err(|e| {
         refusal(
@@ -358,7 +362,8 @@ fn write_one_file(
     blobs: Option<&BlobReader>,
     entry: &ManifestEntry,
 ) -> Result<FileOutcome, CheckpointError> {
-    let rel = paths.prepare_write(entry.path(), |path| guard_write(site, path))?;
+    let rel = paths.path(entry.path(), true)?;
+    guard_write(site, paths, rel)?;
     let ManifestEntry::File {
         digest, size, mode, ..
     } = entry
@@ -389,23 +394,23 @@ fn write_one_file(
                 // THE ENGINE carries the repair too (same chmod law scratch
                 // uses); an absent target lands in the same repaired bucket
                 // as today's silent Ok(None).
-                match site.authority.publish_effect(
-                    &&NoBlobsAtThisSite,
-                    &MaterializeEffect::SetMode {
-                        path: rel.to_string(),
-                        mode: mode.unwrap_or(0o644),
-                    },
-                    None,
-                ) {
-                    Ok(_) => ModeBucket::Repaired,
-                    Err(failure) => {
-                        return Err(refuse(
-                            "restore/chmod-failed",
-                            failure.error.to_string(),
-                            JsonObject::new(),
-                        ))
-                    }
-                }
+                let effect = MaterializeEffect::SetMode {
+                    path: rel.to_string(),
+                    mode: mode.unwrap_or(0o644),
+                };
+                paths.apply_write(entry.path(), &effect, |before_effect| {
+                    site.authority
+                        .publish_effect(&&NoBlobsAtThisSite, &effect, None, before_effect)
+                        .map(|_| ())
+                        .map_err(|failure| {
+                            refuse(
+                                "restore/chmod-failed",
+                                failure.error.to_string(),
+                                JsonObject::new(),
+                            )
+                        })
+                })?;
+                ModeBucket::Repaired
             }
             ModeVerdict::NoClaim => ModeBucket::Unclaimed,
             ModeVerdict::Unenforceable => ModeBucket::Unenforceable,
@@ -424,19 +429,20 @@ fn write_one_file(
     // THE ENGINE publishes: bounded validated read (CAS-certified port),
     // staged-write + rename THROUGH AUTHORITY that never follows a final-
     // component link; a directory in the way is a typed refusal.
-    paths.publish(entry.path(), rel, |rel| {
-        let effect = MaterializeEffect::PublishFile {
-            path: rel.to_string(),
-            hash: Some(digest.clone()),
-            claimed_size: Some(*size),
-            claimed_mode: *mode,
-        };
+    let effect = MaterializeEffect::PublishFile {
+        path: rel.to_string(),
+        hash: Some(digest.clone()),
+        claimed_size: Some(*size),
+        claimed_mode: *mode,
+    };
+    paths.apply_write(entry.path(), &effect, |before_effect| {
         let replace_guard = replace_guard(site, rel)?;
         site.authority
             .publish_effect(
                 &&CasBlobs(blob_reader),
                 &effect,
                 Some(&replace_guard as ExistingGuard<'_>),
+                before_effect,
             )
             .map_err(|failure| {
                 if let Some(half_done) = half_done_refusal(site, &failure.error) {
