@@ -67,6 +67,15 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
     )
     .unwrap_err();
     assert_eq!(refused.code, "restore/changed-after-rescue");
+    #[cfg(target_os = "macos")]
+    assert!(
+        refused
+            .message
+            .contains("the rescue did not capture \"extra.txt\""),
+        "{}",
+        refused.message
+    );
+    #[cfg(not(target_os = "macos"))]
     assert!(
         refused.message.contains("extra.txt") && refused.message.contains(".ckptignore"),
         "{}",
