@@ -240,6 +240,13 @@ impl PackDirState {
         Ok(())
     }
 
+    pub(super) fn sync_staging_parents(&self) -> Result<(), CheckpointError> {
+        for parent in self.staging_parents.values() {
+            parent.sync_held_directory()?;
+        }
+        Ok(())
+    }
+
     /// An earlier publication we deduped against may have missed this
     /// barrier. Include the current tmp/ once, even in a mixed batch.
     #[cfg(target_os = "linux")]
@@ -396,10 +403,18 @@ impl Publisher {
     /// `objects/pack/` when used.
     /// A caller that may create `pack/` also syncs `objects/`.
     pub(super) fn sync_pack_dirs(&self, state: &PackDirState) -> Result<(), CheckpointError> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        for parent in state.staging_parents.values() {
-            parent.sync_held_directory()?;
-        }
+        #[cfg(target_os = "macos")]
+        state.sync_staging_parents()?;
+        self.sync_pack_destination(state)?;
+        #[cfg(target_os = "linux")]
+        state.sync_staging_parents()?;
+        Ok(())
+    }
+
+    pub(super) fn sync_pack_destination(
+        &self,
+        state: &PackDirState,
+    ) -> Result<(), CheckpointError> {
         if state.dirty {
             self.root.sync_directory(PACK_DIR)?;
         }

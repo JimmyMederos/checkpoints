@@ -109,6 +109,55 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
     assert_eq!(third.record.id(), second.record.id());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn source_sync_failure_leaves_the_head_durable_for_an_unchanged_retry() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    let store = Store::new("head-tmp-sync");
+    let publisher = store.publisher();
+    let head_path = store.head_path();
+    let head_id = StdRootedDir::open(head_path.parent().unwrap())
+        .unwrap()
+        .identity();
+    let tmp_id = StdRootedDir::open(&store.root.join("tmp"))
+        .unwrap()
+        .identity();
+    let syncs = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&syncs);
+    let hook = observe(move |dir| {
+        if head_path.is_file() {
+            if dir == head_id {
+                observed.lock().unwrap().push("heads");
+            }
+            if dir == tmp_id {
+                let mut syncs = observed.lock().unwrap();
+                if !syncs.contains(&"tmp") {
+                    syncs.push("tmp");
+                    return Err(std::io::Error::from_raw_os_error(5)); // EIO
+                }
+            }
+        }
+        Ok(())
+    });
+    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args());
+    assert_eq!(save().unwrap_err().code, "EIO");
+    assert_eq!(*syncs.lock().unwrap(), ["heads", "tmp"]);
+    drop(hook);
+
+    let retry = save().unwrap();
+    assert!(retry.unchanged);
+    assert_eq!(
+        store
+            .head()
+            .get("checkpoint_id")
+            .and_then(JsonValue::as_str),
+        Some(retry.record.id().as_str())
+    );
+}
+
 #[test]
 fn workspace_composition_tags_written_and_unchanged_receipts_without_rewriting_a_matching_tag() {
     let store = Store::new("idempotent");

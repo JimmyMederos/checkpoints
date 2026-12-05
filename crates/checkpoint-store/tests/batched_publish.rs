@@ -97,12 +97,12 @@ fn many_objects_span_chunks_and_all_land_intact() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_syncs_each_held_tmp_once_after_all_batch_renames() {
+fn linux_syncs_the_held_tmp_once_after_all_batch_renames() {
     use checkpoint_fs::directory_sync_test::observe;
     use checkpoint_fs::StdRootedDir;
     use std::sync::{Arc, Mutex};
 
-    const N: usize = 270; // multiple chunks, including one that uses both parents
+    const N: usize = 270; // multiple chunks through one held staging parent
     let root = temp_store("tmp-barrier");
     let _cleanup = Cleanup(root.clone());
     let publisher = Publisher::open(&root).unwrap();
@@ -133,8 +133,7 @@ fn linux_syncs_each_held_tmp_once_after_all_batch_renames() {
         .with_batch(|batch| {
             for i in 0..N {
                 if i == 140 {
-                    // Staging already handed to the worker must still use
-                    // its original parent, even after the name moves.
+                    // Moving the staging name cannot redirect this batch.
                     std::fs::rename(&tmp, &old_tmp).unwrap();
                     std::fs::create_dir(&tmp).unwrap();
                     *current_id.lock().unwrap() =
@@ -146,11 +145,7 @@ fn linux_syncs_each_held_tmp_once_after_all_batch_renames() {
         })
         .unwrap();
 
-    let current_id = current_id.lock().unwrap().unwrap();
-    let source_syncs = source_syncs.lock().unwrap();
-    assert_eq!(source_syncs.len(), 2);
-    assert!(source_syncs.contains(&old_id));
-    assert!(source_syncs.contains(&current_id));
+    assert_eq!(*source_syncs.lock().unwrap(), [old_id]);
 }
 
 #[test]
@@ -256,5 +251,26 @@ fn corrupt_occupant_is_quarantined_and_republished_through_a_batch() {
     assert_eq!(std::fs::read(&target).unwrap(), good);
     assert!(!receipts[1].deduped);
     assert_all_objects_intact(&root);
+    assert_eq!(tmp_entries(&root), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn aborting_before_a_repair_is_promoted_restores_the_damaged_occupant() {
+    let root = temp_store("aborted-repair");
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let good = payload(7);
+    let target = address(&root, &good);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let damaged = b"corrupt";
+    std::fs::write(&target, damaged).unwrap();
+    let result: Result<(), _> = publisher.with_batch(|batch| {
+        assert!(batch.publish_bytes("files", &good)?.repaired.is_some());
+        assert!(!target.exists(), "quarantine ran before the abort");
+        Err(boom())
+    });
+    assert_eq!(result.unwrap_err().code, "test/boom");
+    assert_eq!(std::fs::read(target).unwrap(), damaged);
     assert_eq!(tmp_entries(&root), 0);
 }

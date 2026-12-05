@@ -303,7 +303,9 @@ never a crossing missed).
   On Linux and macOS, a store promotion also syncs the held source parent.
   A same-directory rename needs one parent barrier. A batch shares each
   staging-parent barrier across loose objects and packs and waits for it
-  before returning to the save. Directory fsync is a documented **no-op on Windows**.
+  before returning to the save. Linux runs the destination barriers first,
+  so a staging sync failure leaves the published entries durable. Directory
+  fsync is a documented **no-op on Windows**.
   **Format-locked** durability claim. Doing more on Windows is permitted only if
   it cannot change observable refusal or error surfaces. Restore content writes
   are rename-only (atomic, not individually fsynced) on Linux, and the restore
@@ -645,7 +647,7 @@ U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (th
 | boundary | protocol | evidence |
 |---|---|---|
 | record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync directory | `store/tests/crash_seams.rs`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
-| loose object publish | stage exclusively, fsync, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_each_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
+| loose object publish | stage exclusively, fsync, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
 | pack publish | stage in `tmp/`, fsync, no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |

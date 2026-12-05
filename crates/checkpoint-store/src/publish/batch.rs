@@ -34,9 +34,9 @@
 //! cleanup, never referenced by a record. No object is renamed before its
 //! bytes are synced, so a post-crash object at its address is never torn.
 //!
-//! Corrupt occupants take the unchanged repair path (delegated to
-//! [`Publisher::publish_bytes`], fully durable on its own). A failed or
-//! abandoned batch sweeps every not-yet-promoted staging file.
+//! Linux stages repairs with the other loose objects after preserving the
+//! damaged bytes in quarantine. Other platforms use the standalone repair
+//! path. A failed or abandoned batch sweeps unpromoted staging files.
 //!
 //! The four batch boundaries are crash seams: `save:batch-staged-unsynced`,
 //! `save:batch-synced-unrenamed`, `save:batch-renamed-dirs-unsynced`,
@@ -86,6 +86,29 @@ struct Pending<'p> {
     staged: StagedPublication<'p, PlatformDir>,
     hash: ContentHash,
     size: u64,
+    #[cfg(target_os = "linux")]
+    undo_repair: Option<RepairUndo<'p>>,
+}
+
+/// Restore the quarantined occupant if the replacement never reaches its
+/// name. The no-replace restore also preserves an occupant that raced us.
+#[cfg(target_os = "linux")]
+struct RepairUndo<'p> {
+    root: &'p checkpoint_fs::PlatformRootedDir,
+    original: String,
+    quarantined: String,
+    staged: Option<StagedRemoval>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RepairUndo<'_> {
+    fn drop(&mut self) {
+        if let Some(staged) = &self.staged {
+            let _ = self
+                .root
+                .restore_staged_removal(&self.original, &self.quarantined, staged);
+        }
+    }
 }
 
 /// Work handed to the background worker.
@@ -113,6 +136,10 @@ fn take_failure(failure: &Failure) -> Option<CheckpointError> {
 pub struct PublishBatch<'p> {
     publisher: &'p Publisher,
     pending: Vec<Pending<'p>>,
+    /// All loose files stage through this held Linux directory. Packs can
+    /// have acquired another handle if the staging name moved meanwhile.
+    #[cfg(target_os = "linux")]
+    loose_staging: Option<checkpoint_fs::rooted::PublicationStaging<'p, PlatformDir>>,
     /// Hashes staged, packed or handed off by this batch.
     seen: HashSet<String>,
     to_worker: SyncSender<Work<'p>>,
@@ -310,6 +337,8 @@ impl Publisher {
             let mut batch = PublishBatch {
                 publisher: self,
                 pending: Vec::new(),
+                #[cfg(target_os = "linux")]
+                loose_staging: None,
                 seen: HashSet::new(),
                 to_worker,
                 failure: Arc::clone(&failure),
@@ -381,17 +410,22 @@ impl Publisher {
         crate::seam::crash_point("save:batch-staged-unsynced");
         let chunk = pool.run(chunk, |p| p.staged.sync_file().map(|()| p))?;
         crate::seam::crash_point("save:batch-synced-unrenamed");
+        #[cfg(target_os = "linux")]
+        done.pack_dir.track_staging_parent(&chunk[0].staged)?;
         for p in &chunk {
             done.shards.insert(p.hash.shard().to_string());
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             done.pack_dir.track_staging_parent(&p.staged)?;
         }
         pool.run(chunk, |p| {
             let options = batch_options(p.hash.as_str(), p.size);
             let shard_rel = format!("objects/{}", p.hash.shard());
-            p.staged
-                .promote(&shard_rel, p.hash.as_str(), options)
-                .map(|_| ())
+            p.staged.promote(&shard_rel, p.hash.as_str(), options)?;
+            #[cfg(target_os = "linux")]
+            if let Some(mut undo) = p.undo_repair {
+                undo.staged = None;
+            }
+            Ok(())
         })?;
         crate::seam::crash_point("save:batch-renamed-dirs-unsynced");
         Ok(())
@@ -435,9 +469,8 @@ impl Publisher {
             root.sync_directory(&rel).map(|_| ())
         })?;
         #[cfg(target_os = "linux")]
-        if relied_on_existing {
-            done.pack_dir.track_reused_staging_parent(root)?;
-        }
+        self.sync_pack_destination(&done.pack_dir)?;
+        #[cfg(not(target_os = "linux"))]
         self.sync_pack_dirs(&done.pack_dir)?;
         #[cfg(target_os = "macos")]
         if relied_on_existing {
@@ -450,6 +483,13 @@ impl Publisher {
         root.sync_directory("objects")?;
         #[cfg(target_os = "macos")]
         root.sync_directory("")?;
+        #[cfg(target_os = "linux")]
+        {
+            if relied_on_existing {
+                done.pack_dir.track_reused_staging_parent(root)?;
+            }
+            done.pack_dir.sync_staging_parents()?;
+        }
         Ok(())
     }
 }
@@ -558,7 +598,8 @@ impl<'p> PublishBatch<'p> {
         if self.packs.is_some() && size < PACK_OBJECT_LIMIT {
             return self.publish_packed(hash, raw, bytes);
         }
-        match self.publisher.verified_object_at_address(&hash, bytes)? {
+        let verdict = self.publisher.verified_object_at_address(&hash, bytes)?;
+        match verdict {
             AddressVerdict::Verified => {
                 self.dedup_shards.insert(hash.shard().to_string());
                 return Ok(PublishedReceipt {
@@ -568,23 +609,57 @@ impl<'p> PublishBatch<'p> {
                     repaired: None,
                 });
             }
-            // Damaged occupant: the full quarantine-and-republish protocol,
-            // durable on its own, is not re-implemented here.
+            #[cfg(not(target_os = "linux"))]
             AddressVerdict::Corrupt => return self.publisher.publish_bytes(label, bytes),
-            AddressVerdict::Absent => {}
+            _ => {}
         }
 
         let options = batch_options(hash.as_str(), size);
         let staging = try_staging_name(self.publisher.entropy.as_ref(), label)?;
+        #[cfg(target_os = "linux")]
+        let staged = {
+            if self.loose_staging.is_none() {
+                self.loose_staging = Some(self.publisher.root.open_publication_staging("tmp")?);
+            }
+            self.loose_staging
+                .as_ref()
+                .expect("loose staging was acquired")
+                .stage_named(&staging, bytes, options)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let staged = self
             .publisher
             .root
             .stage_named_publication("tmp", &staging, bytes, options)?;
+        #[cfg(target_os = "linux")]
+        let (repaired, undo_repair) = if matches!(verdict, AddressVerdict::Corrupt) {
+            let original = format!("objects/{}/{}", hash.shard(), hash.as_str());
+            let moved = self.publisher.quarantine_damaged(&hash, &original)?;
+            let undo = moved.undo.map(|(quarantined, staged)| RepairUndo {
+                root: &self.publisher.root,
+                original,
+                quarantined,
+                staged: Some(staged),
+            });
+            crate::seam::pause_point("cas:quarantined-before-republish");
+            (
+                Some(RepairedObject {
+                    quarantined: moved.path,
+                }),
+                undo,
+            )
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let repaired = None;
         self.seen.insert(hash.as_str().to_string());
         self.pending.push(Pending {
             staged,
             hash: hash.clone(),
             size,
+            #[cfg(target_os = "linux")]
+            undo_repair,
         });
         if self.pending.len() >= CHUNK_OBJECTS {
             self.hand_off()?;
@@ -593,7 +668,7 @@ impl<'p> PublishBatch<'p> {
             hash,
             size,
             deduped: false,
-            repaired: None,
+            repaired,
         })
     }
 
