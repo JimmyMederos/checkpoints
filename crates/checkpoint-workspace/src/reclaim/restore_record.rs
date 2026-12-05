@@ -129,21 +129,37 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
     Some(Blocker::verdict(
         "ws/restore-interrupted-here",
         format!(
-            "a restore into {} (inside this workspace) was interrupted and its record is in the \
-             store at {}. Reclaiming the workspace deletes that directory, after which \
-             `--continue` and `--abort` could not act on it and the record would block `ckpt \
-             save` and every restore from this store. {way}",
+            "a restore into {} was interrupted and its record is in the store at {}. \
+             Moving or deleting this tree would put the restore directory or its recorded path \
+             out of reach, preventing `--continue` and `--abort`. {way}",
             root.display(),
             record_file.display(),
         ),
     ))
 }
 
-/// Compare the current directories reached by the names. A moved ancestor
-/// can leave a symlink at its old name while the recorded root still opens
-/// with the original identity. If the root no longer resolves to that
-/// identity, its whereabouts are unknown and the caller refuses.
+#[cfg(not(windows))]
+fn path_is_within(path: &Path, tree: &Path) -> bool {
+    path.starts_with(tree)
+}
+
+#[cfg(windows)]
+fn path_is_within(path: &Path, tree: &Path) -> bool {
+    let folded = |path: &Path| {
+        let text = path.to_string_lossy().to_uppercase();
+        std::path::PathBuf::from(checkpoint_fs::ntfs::plain_from_verbatim(&text).unwrap_or(text))
+    };
+    folded(path).starts_with(folded(tree))
+}
+
+/// Protect the path recovery must open even if a symlink on it points
+/// outside the tree. Also compare the directories reached by the paths:
+/// the recorded path may reach into the tree through a symlink elsewhere.
+/// If the root does not resolve to its recorded identity, fail closed.
 fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool, String> {
+    if path_is_within(root, tree) {
+        return Ok(true);
+    }
     let restored = PlatformRootedDir::open(root).map_err(|err| err.message)?;
     if identity_text(restored.identity()) != root_id {
         return Err("the recorded root's identity changed".into());
@@ -162,11 +178,11 @@ fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool
                 restored.held_path().map_err(|err| err.message)?,
                 candidate.held_path().map_err(|err| err.message)?,
             ) {
-                (Some(restored), Some(candidate)) => Ok(restored.starts_with(candidate)),
+                (Some(restored), Some(candidate)) => Ok(path_is_within(&restored, &candidate)),
                 _ => {
                     let canonical =
                         |path: &Path| std::fs::canonicalize(path).map_err(|err| err.to_string());
-                    Ok(canonical(root)?.starts_with(canonical(tree)?))
+                    Ok(path_is_within(&canonical(root)?, &canonical(tree)?))
                 }
             }
         }
@@ -202,6 +218,24 @@ pub(crate) fn refuse_restore_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_containment_ignores_case_and_respects_component_boundaries() {
+        let tree = Path::new(r"C:\Work\Workspace");
+        assert!(path_is_within(
+            Path::new(r"\\?\c:\work\workspace\data"),
+            tree
+        ));
+        assert!(!path_is_within(
+            Path::new(r"c:\work\workspace-two\data"),
+            tree
+        ));
+        assert!(path_is_within(
+            Path::new(r"\\?\UNC\host\share\work\data"),
+            Path::new(r"\\HOST\SHARE\Work"),
+        ));
+    }
 
     /// A reclaim reads the record through the reader it was given, and an
     /// inspection that fails is never taken for "no restore".

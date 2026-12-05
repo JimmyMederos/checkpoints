@@ -396,6 +396,34 @@ fn reclaim_refuses_a_restore_root_relocated_into_the_tree_behind_a_symlink() {
 }
 
 #[test]
+fn reclaim_preserves_the_recorded_path_through_an_outward_symlink() {
+    let sb = Sandbox::new("restore-root-outward-symlink");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let root = tree.join("data");
+    ws_sandbox::write(&root, "original", "restore input\n");
+    interrupt_a_restore_before_any_change(&sb, &root);
+
+    let outside = sb.0.join("recovery");
+    fs::rename(&root, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/restore-interrupted-here"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fs::read_link(&root).unwrap(), outside);
+    assert_eq!(
+        fs::read_to_string(outside.join("original")).unwrap(),
+        "restore input\n"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+#[test]
 fn a_history_blocker_cannot_move_back_a_tree_with_an_interrupted_restore() {
     use ws_sandbox::{git, repo, with_origin, write};
     let sb = Sandbox::new("restore-prevents-auto-move-back");
