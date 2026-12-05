@@ -56,9 +56,10 @@ pub fn floors_inside_root(root: &Path, floors: &[JsonValue]) -> Vec<PathBuf> {
 pub(crate) fn floors_inside_root_for(
     root: &Path,
     floors: &[JsonValue],
-    apfs: Option<ApfsNamePolicy>,
+    authority: Option<&checkpoint_reconcile::LiveTreeAuthority>,
 ) -> Vec<PathBuf> {
     let resolved_root = lexical_resolve(root);
+    let apfs = authority.and_then(|held| held.apfs_boundary_names().map(|policy| (held, policy)));
     floors
         .iter()
         .filter_map(|floor| {
@@ -67,9 +68,22 @@ pub(crate) fn floors_inside_root_for(
                 return None;
             }
             let resolved = lexical_resolve(Path::new(path));
-            if let Some(policy) = apfs {
-                let relative = policy.strip_boundary_prefix(&resolved_root, &resolved)?;
-                return (!relative.as_os_str().is_empty()).then(|| resolved_root.join(relative));
+            if let Some((held, policy)) = apfs {
+                let real_root = held.root_real();
+                if let Some(relative) = policy
+                    .strip_prefix(&resolved_root, &resolved)
+                    .or_else(|| policy.strip_prefix(real_root, &resolved))
+                {
+                    // Drop the root itself only when it is witnessed. A
+                    // possible alias remains protected without native proof.
+                    if relative.as_os_str().is_empty() && held.assert_root_path(&resolved).is_ok() {
+                        return None;
+                    }
+                    return Some(real_root.join(relative));
+                }
+                // Preserve an unmatched declaration in the canonical namespace
+                // so a symlinked or unresolved ancestor cannot hide a floor.
+                return Some(realize_boundary(&resolved));
             }
             if resolved != resolved_root && resolved.starts_with(&resolved_root) {
                 Some(resolved)
@@ -307,7 +321,7 @@ pub fn build_restore_plan(
 
     // BOUNDARY NAMESPACE (store alias): execution builds every path
     // from the authority's CANONICAL root (`resolve_for_unlink` joins onto
-    // `root_real`) and compares boundaries with a plain `starts_with`. A
+    // `root_real`). A
     // store or floor named through a symlinked ancestor would compare
     // unequal to where the unlink lands and the boundary would MISS. So the
     // boundary inputs are put in the canonical namespace ONCE, here, before
@@ -315,7 +329,7 @@ pub fn build_restore_plan(
     let real_root = authority.root_real().to_path_buf();
     let apfs_names = authority.apfs_names();
     let (store_root_real, floor_paths) =
-        realize_restore_boundaries(&target_path, &real_root, store_root_real, &floor_paths);
+        realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths);
     let store_root_real = store_root_real.as_deref();
     let observation = observe_tree_through(
         authority,
@@ -743,17 +757,25 @@ fn realize_boundary(path: &Path) -> PathBuf {
 /// A floor is declared INSIDE the lexical target root; re-root it onto the
 /// canonical root (the namespace execution compares in). A floor that is not
 /// lexically under the target is realized on its own.
-fn realize_floor(target_lexical: &Path, real_root: &Path, floor: &Path) -> PathBuf {
+fn realize_floor(
+    target_lexical: &Path,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
+    floor: &Path,
+) -> PathBuf {
     let lexical = lexical_resolve(floor);
-    match lexical.strip_prefix(target_lexical) {
-        Ok(rel) => real_root.join(rel),
-        Err(_) => realize_boundary(&lexical),
+    let rel = match authority.apfs_boundary_names() {
+        Some(policy) => policy.strip_prefix(target_lexical, &lexical),
+        None => lexical.strip_prefix(target_lexical).ok(),
+    };
+    match rel {
+        Some(rel) => authority.root_real().join(rel),
+        None => realize_boundary(&lexical),
     }
 }
 
 pub(crate) fn realize_restore_boundaries(
     target_lexical: &Path,
-    real_root: &Path,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
     store: Option<&Path>,
     floors: &[PathBuf],
 ) -> (Option<PathBuf>, Vec<PathBuf>) {
@@ -761,7 +783,7 @@ pub(crate) fn realize_restore_boundaries(
         store.map(realize_boundary),
         floors
             .iter()
-            .map(|floor| realize_floor(target_lexical, real_root, floor))
+            .map(|floor| realize_floor(target_lexical, authority, floor))
             .collect(),
     )
 }
@@ -776,8 +798,7 @@ pub(crate) fn restore_boundary_policy(
         relative_prefix(
             authority.root_real(),
             candidate,
-            policy.apfs_names,
-            policy.fold_boundaries,
+            authority.apfs_boundary_names(),
         )
     };
     policy.store_prefix = prefix(store);
@@ -788,18 +809,6 @@ pub(crate) fn restore_boundary_policy(
     policy
 }
 
-fn strip_restore_boundary_prefix<'a>(
-    prefix: &Path,
-    candidate: &'a Path,
-    apfs: ApfsNamePolicy,
-    fold: bool,
-) -> Option<&'a Path> {
-    apfs.strip_boundary_prefix(prefix, candidate).or_else(|| {
-        fold.then(|| checkpoint_fs::ntfs::strip_boundary_prefix_any_case(prefix, candidate))
-            .flatten()
-    })
-}
-
 /// Root-relative POSIX prefix of `candidate` inside `root`, lexically;
 /// `None` when it lives outside the planned tree. `Some("")` means the
 /// candidate IS the root (everything beneath protected — the policy's own
@@ -807,15 +816,15 @@ fn strip_restore_boundary_prefix<'a>(
 fn relative_prefix(
     root: &Path,
     candidate: Option<&Path>,
-    apfs: Option<ApfsNamePolicy>,
-    fold: bool,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
 ) -> Option<String> {
     if let Some(policy) = apfs {
         let candidate = candidate?;
-        if strip_restore_boundary_prefix(candidate, root, policy, fold).is_some() {
+        if policy.strip_prefix(candidate, root).is_some() {
             return Some(String::new());
         }
-        return strip_restore_boundary_prefix(root, candidate, policy, fold)?
+        return policy
+            .strip_prefix(root, candidate)?
             .to_str()
             .map(str::to_string);
     }

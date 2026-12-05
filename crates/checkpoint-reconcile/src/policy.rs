@@ -7,7 +7,7 @@
 //! property).
 
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::apfs::ApfsNamePolicy;
+use checkpoint_fs::apfs::{ApfsBoundary, ApfsBoundaryPolicy, ApfsNamePolicy};
 
 /// Policy for one `plan_reconcile` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,17 +227,28 @@ impl<'a> BoundaryPolicy<'a> {
 
     /// Classify `rel` against the boundaries; `None` = not protected.
     pub(crate) fn check(&self, rel: &str) -> Option<crate::plan::Boundary> {
-        if self.apfs.is_none() && !self.fold && self.under_folding_dir(rel) {
+        if let Some(names) = self.apfs {
+            return (ApfsBoundaryPolicy {
+                names,
+                fold_destination: self.fold,
+            })
+            .protected_boundary(rel, self.store_prefix, self.floor_prefixes)
+            .map(|boundary| match boundary {
+                ApfsBoundary::Store => crate::plan::Boundary::CheckpointStore,
+                ApfsBoundary::Floor => crate::plan::Boundary::StateFloor,
+                ApfsBoundary::Metadata(name) => {
+                    crate::plan::Boundary::ProtectedName(name.to_string())
+                }
+            });
+        }
+        if !self.fold && self.under_folding_dir(rel) {
             return Self {
                 fold: true,
                 ..*self
             }
             .check(rel);
         }
-        let contains = |prefix| {
-            self.apfs.is_some_and(|apfs| apfs.contains(prefix, rel))
-                || prefix_contains(prefix, rel, self.fold)
-        };
+        let contains = |prefix| prefix_contains(prefix, rel, self.fold);
         if let Some(store) = self.store_prefix {
             if contains(store) {
                 return Some(crate::plan::Boundary::CheckpointStore);
@@ -250,16 +261,11 @@ impl<'a> BoundaryPolicy<'a> {
         }
         // PROTECTED_DIR_NAMES: any path segment equal to a protected name
         // (in any case, where the destination folds) protects the subtree.
-        let protected = self
-            .apfs
-            .and_then(|apfs| apfs.protected_metadata_name(rel))
-            .or_else(|| {
-                if self.fold {
-                    checkpoint_fs::ntfs::protected_metadata_name_any_case(rel)
-                } else {
-                    checkpoint_format::layout::protected_metadata_name(rel)
-                }
-            });
+        let protected = if self.fold {
+            checkpoint_fs::ntfs::protected_metadata_name_any_case(rel)
+        } else {
+            checkpoint_format::layout::protected_metadata_name(rel)
+        };
         if let Some(name) = protected {
             return Some(crate::plan::Boundary::ProtectedName(name.to_string()));
         }

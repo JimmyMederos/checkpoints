@@ -1,6 +1,6 @@
 //! Lexical capture boundaries and per-entry protection policy.
 
-use checkpoint_fs::apfs::ApfsNamePolicy;
+use checkpoint_fs::apfs::ApfsBoundaryPolicy;
 use std::path::{Path, PathBuf};
 
 /// The capture boundary: containment-computed, never string-prefixed, and
@@ -109,22 +109,22 @@ pub(super) struct Protection<'a> {
     store: Option<String>,
     floors: Vec<String>,
     extra_names: &'a [&'a str],
-    apfs: Option<ApfsNamePolicy>,
+    apfs: Option<ApfsBoundaryPolicy>,
 }
 
 impl<'a> Protection<'a> {
     pub(super) fn new(
         boundary: &Boundary,
         extra_names: &'a [&'a str],
-        apfs: Option<ApfsNamePolicy>,
+        apfs: Option<ApfsBoundaryPolicy>,
     ) -> Self {
         let inside = |dir: &Path, candidate: &Path| match apfs {
-            Some(policy) => policy.strip_boundary_prefix(dir, candidate).is_some(),
+            Some(policy) => policy.strip_prefix(dir, candidate).is_some(),
             None => is_inside_dir(dir, candidate),
         };
         let relative = |dir: &Path| -> Option<String> {
             let rest = match apfs {
-                Some(policy) => policy.strip_boundary_prefix(&boundary.root, dir)?,
+                Some(policy) => policy.strip_prefix(&boundary.root, dir)?,
                 None => dir.strip_prefix(&boundary.root).ok()?,
             };
             let parts: Vec<_> = rest
@@ -170,16 +170,13 @@ impl<'a> Protection<'a> {
     pub(super) fn protects(&self, name: &str, rel: &str) -> bool {
         if let Some(apfs) = self.apfs {
             return self.everything
-                || apfs.protected_metadata_name(rel).is_some()
+                || apfs
+                    .protected_boundary(rel, self.store.as_deref(), &self.floors)
+                    .is_some()
                 || self
                     .extra_names
                     .iter()
-                    .any(|extra| apfs.same_component(extra, name))
-                || self
-                    .store
-                    .as_deref()
-                    .is_some_and(|store| apfs.contains(store, rel))
-                || self.floors.iter().any(|floor| apfs.contains(floor, rel));
+                    .any(|extra| apfs.names.same_component(extra, name));
         }
         self.everything
             || rel == WORKSPACE_MARKER

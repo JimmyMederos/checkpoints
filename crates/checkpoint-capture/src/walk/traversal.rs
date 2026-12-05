@@ -24,7 +24,7 @@ pub(super) fn walk_with<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     observe: Option<ObserveOptions<'_>>,
     strict: bool,
-    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
 ) -> Result<ObservedWalk, CheckpointError> {
     let mut walker = Walker {
         root,

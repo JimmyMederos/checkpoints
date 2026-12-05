@@ -12,6 +12,64 @@ pub struct ApfsNamePolicy {
     case_sensitive: bool,
 }
 
+/// The comparison for restore boundaries on a macOS destination.
+#[derive(Clone, Copy)]
+pub struct ApfsBoundaryPolicy {
+    pub names: ApfsNamePolicy,
+    pub fold_destination: bool,
+}
+
+pub enum ApfsBoundary {
+    Store,
+    Floor,
+    Metadata(&'static str),
+}
+
+impl ApfsBoundaryPolicy {
+    pub fn for_destination(probe: Option<ApfsNamePolicy>, names: crate::NameSemantics) -> Self {
+        Self {
+            names: probe.unwrap_or(ApfsNamePolicy::CONSERVATIVE),
+            fold_destination: probe.is_none() && names.folds_boundaries(),
+        }
+    }
+
+    pub fn strip_prefix<'a>(self, prefix: &Path, path: &'a Path) -> Option<&'a Path> {
+        self.names.strip_boundary_prefix(prefix, path).or_else(|| {
+            self.fold_destination
+                .then(|| crate::ntfs::strip_boundary_prefix_any_case(prefix, path))
+                .flatten()
+        })
+    }
+
+    pub fn protected_metadata_name(self, path: &str) -> Option<&'static str> {
+        self.names.protected_metadata_name(path).or_else(|| {
+            self.fold_destination
+                .then(|| crate::ntfs::protected_metadata_name_any_case(path))
+                .flatten()
+        })
+    }
+
+    pub fn protected_boundary(
+        self,
+        path: &str,
+        store: Option<&str>,
+        floors: &[String],
+    ) -> Option<ApfsBoundary> {
+        let contains = |prefix| {
+            self.names.contains(prefix, path)
+                || (self.fold_destination && crate::ntfs::prefix_contains_any_case(prefix, path))
+        };
+        if store.is_some_and(contains) {
+            Some(ApfsBoundary::Store)
+        } else if floors.iter().any(|floor| contains(floor)) {
+            Some(ApfsBoundary::Floor)
+        } else {
+            self.protected_metadata_name(path)
+                .map(ApfsBoundary::Metadata)
+        }
+    }
+}
+
 /// One or two comparison keys for a validated component. A collision on
 /// either corresponding key protects cases where lowercase and uppercase
 /// do not map a name the same way. Keep separate indexes for the two keys.

@@ -215,16 +215,27 @@ pub fn walk_tree_strict_for<D: DirHandle + Sync>(
     boundary: &Boundary,
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
-    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+) -> Result<WalkOutput, CheckpointError> {
+    restore_walk(root, boundary, ignore, budgets, true, apfs)
+}
+
+pub(crate) fn restore_walk<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    ignore: &IgnoreSet,
+    budgets: WalkBudgets,
+    strict: bool,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
 ) -> Result<WalkOutput, CheckpointError> {
     let folded;
     let ignore = if let Some(policy) = apfs {
-        folded = ignore.clone().for_apfs(policy);
+        folded = ignore.clone().for_apfs(policy.names);
         &folded
     } else {
         ignore
     };
-    walk_with(root, boundary, ignore, budgets, None, true, apfs).map(|observed| observed.walk)
+    walk_with(root, boundary, ignore, budgets, None, strict, apfs).map(|observed| observed.walk)
 }
 
 /// The same walk, for a reader that only LOOKS (`ws status`, never a

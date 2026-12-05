@@ -224,7 +224,13 @@ pub fn take_files_with(
     let apfs = mac_authority
         .as_ref()
         .and_then(|authority| authority.apfs_names());
-    let floor_paths = state_floors(&blobs, &registry, &record, &target_root, apfs)?;
+    let floor_paths = state_floors(
+        &blobs,
+        &registry,
+        &record,
+        &target_root,
+        mac_authority.as_ref(),
+    )?;
     // `.GIT` is a boundary only where the destination opens `.git` for it (W23).
     let fold_names =
         apfs.is_none() && checkpoint_fs::name_semantics_at(&target_root).folds_boundaries();

@@ -55,7 +55,7 @@ pub(crate) fn boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
-    apfs: Option<(checkpoint_fs::apfs::ApfsNamePolicy, bool)>,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     // Where the destination opens (or may open) one name for another,
@@ -77,12 +77,13 @@ pub(crate) fn boundary_for(
         .join("/");
     let judge = |fold: bool| -> Option<String> {
         let inside = |dir: &Path| {
-            apfs.is_some_and(|(policy, _)| policy.strip_boundary_prefix(dir, resolved).is_some())
-                || if fold {
-                    is_inside_dir_any_case(dir, resolved)
-                } else {
-                    is_inside_dir(dir, resolved)
-                }
+            if let Some(policy) = apfs {
+                policy.strip_prefix(dir, resolved).is_some()
+            } else if fold {
+                is_inside_dir_any_case(dir, resolved)
+            } else {
+                is_inside_dir(dir, resolved)
+            }
         };
         if store_root_real.is_some_and(inside) {
             return Some("checkpoint-store".to_string());
@@ -90,19 +91,17 @@ pub(crate) fn boundary_for(
         if floor_paths.iter().any(|floor| inside(floor)) {
             return Some("state-lane-floor".to_string());
         }
-        let protected = apfs
-            .and_then(|(policy, _)| policy.protected_metadata_name(&joined))
-            .or_else(|| {
-                if fold {
-                    checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
-                } else {
-                    checkpoint_format::layout::protected_metadata_name(&joined)
-                }
-            });
+        let protected = if let Some(policy) = apfs {
+            policy.protected_metadata_name(&joined)
+        } else if fold {
+            checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
+        } else {
+            checkpoint_format::layout::protected_metadata_name(&joined)
+        };
         protected.map(str::to_string)
     };
-    if let Some((_, fold)) = apfs {
-        return judge(fold);
+    if apfs.is_some() {
+        return judge(false);
     }
     if names.folds_boundaries() {
         return judge(true);
@@ -128,7 +127,7 @@ pub(crate) fn write_boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
-    apfs: Option<(checkpoint_fs::apfs::ApfsNamePolicy, bool)>,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     if let Some(boundary) = boundary_for(

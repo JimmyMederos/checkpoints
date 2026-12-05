@@ -258,26 +258,28 @@ impl LiveTreeAuthority {
             ));
         }
         #[cfg(target_os = "macos")]
-        let (apfs_names, native_apfs) = {
-            let native = rooted.apfs_name_policy();
-            (
-                Some(native.unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE)),
-                native.is_some(),
-            )
-        };
-        #[cfg(not(target_os = "macos"))]
-        let (apfs_names, native_apfs) = (None, false);
+        let apfs_probe = rooted.apfs_name_policy();
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
-        Ok(LiveTreeAuthority {
+        let authority = LiveTreeAuthority {
             root_real,
             rooted,
             names,
-            apfs_names,
-            native_apfs,
+            apfs_names: None,
+            native_apfs: false,
             dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
-        })
+        };
+        #[cfg(target_os = "macos")]
+        let authority = authority.with_macos_apfs_probe(apfs_probe);
+        Ok(authority)
+    }
+
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    fn with_macos_apfs_probe(mut self, probe: Option<checkpoint_fs::apfs::ApfsNamePolicy>) -> Self {
+        self.apfs_names = Some(probe.unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE));
+        self.native_apfs = probe.is_some();
+        self
     }
 
     /// Re-witness the root binding before each destructive phase.
@@ -316,11 +318,13 @@ impl LiveTreeAuthority {
         !self.native_apfs && self.names.folds_boundaries()
     }
 
-    pub(crate) fn apfs_boundary_names(
-        &self,
-    ) -> Option<(checkpoint_fs::apfs::ApfsNamePolicy, bool)> {
+    /// The held destination's comparison for restore boundaries on macOS.
+    pub fn apfs_boundary_names(&self) -> Option<checkpoint_fs::apfs::ApfsBoundaryPolicy> {
         self.apfs_names
-            .map(|apfs| (apfs, self.folds_restore_boundaries()))
+            .map(|names| checkpoint_fs::apfs::ApfsBoundaryPolicy {
+                names,
+                fold_destination: self.folds_restore_boundaries(),
+            })
     }
 
     /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
@@ -430,7 +434,7 @@ impl LiveTreeAuthority {
             boundary,
             ignore,
             checkpoint_capture::walk::WalkBudgets::default(),
-            self.apfs_names(),
+            self.apfs_boundary_names(),
         )
         .map_err(|e| {
             checkpoint_format::error::refusal(

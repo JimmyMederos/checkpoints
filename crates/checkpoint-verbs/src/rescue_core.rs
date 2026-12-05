@@ -17,9 +17,10 @@
 //! the store into itself at the exact moment the store is most
 //! load-bearing.
 
-use checkpoint_capture::{payload::capture_files, CaptureRequest, CaptureSink};
+use checkpoint_capture::{payload::capture_files_for_restore, CaptureRequest, CaptureSink};
 use checkpoint_format::error::refusal as fmt_refusal;
 use checkpoint_format::CheckpointError;
+use checkpoint_fs::apfs::ApfsBoundaryPolicy;
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,13 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         let publisher = Publisher::open(&self.store_root)?;
         // The rescue captures the CURRENT tree with its own rooted handle.
         let rooted = PlatformRootedDir::open(root)?;
+        #[cfg(target_os = "macos")]
+        let apfs = Some(ApfsBoundaryPolicy::for_destination(
+            rooted.apfs_name_policy(),
+            rooted.name_semantics(),
+        ));
+        #[cfg(not(target_os = "macos"))]
+        let apfs: Option<ApfsBoundaryPolicy> = None;
         let ignore = if required.is_empty() {
             self.ignore.clone()
         } else {
@@ -91,12 +99,13 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         // One durability batch: every captured blob is durable at its address
         // before `with_batch` returns, i.e. before the rescue head names them.
         let outcome = publisher.with_batch(|batch| {
-            capture_files(
+            capture_files_for_restore(
                 root,
                 &rooted,
                 request,
                 &mut FilesPublishingSink { batch },
                 &(),
+                apfs,
             )
         })?;
 

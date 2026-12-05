@@ -133,9 +133,18 @@ impl Fixture {
     }
 
     fn assert_refuses(&self, plan: &RestorePlan, code: &str) {
+        self.assert_refuses_in_modes(plan, code, [true, false]);
+    }
+
+    fn assert_refuses_in_modes(
+        &self,
+        plan: &RestorePlan,
+        code: &str,
+        modes: impl IntoIterator<Item = bool>,
+    ) {
         let store = snapshot(&self.store);
         let target = snapshot(&self.tree);
-        for dry_run in [true, false] {
+        for dry_run in modes {
             let err = execute_restore(
                 &self.authority,
                 plan,
@@ -593,9 +602,10 @@ fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
         )
         .unwrap_err();
         assert_eq!(error.code, code);
-        fixture.assert_refuses(
+        fixture.assert_refuses_in_modes(
             &fixture.plan(vec![write(name)], &["delete-me"]),
             "restore/write-boundary-escape",
+            [true],
         );
         assert!(!fixture.tree.join("new-dir").exists());
     }

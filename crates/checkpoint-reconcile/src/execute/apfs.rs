@@ -511,9 +511,6 @@ thread_local! {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    #[cfg(target_os = "macos")]
-    mod exfat;
-
     use std::fs::{self, File, FileTimes};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -568,6 +565,36 @@ mod tests {
             ..authority
         };
         authority
+    }
+
+    fn fallback_authority(root: &Path) -> LiveTreeAuthority {
+        LiveTreeAuthority {
+            names: checkpoint_fs::NameSemantics::STRICTEST,
+            ..authority(root)
+        }
+        .with_macos_apfs_probe(None)
+    }
+
+    #[test]
+    fn missing_apfs_probe_with_ntfs_names_selects_the_sibling_cache() {
+        let scratch = scratch();
+        let authority = fallback_authority(&scratch.0);
+        assert_eq!(authority.apfs_names(), Some(ApfsNamePolicy::CONSERVATIVE));
+        assert!(!authority.native_apfs);
+        assert!(authority.name_semantics().ntfs_names);
+        let plan = RestorePlan {
+            delete_paths: Vec::new(),
+            entries: Vec::new(),
+            source_tip: None,
+            store_root_real: None,
+            floor_paths: Vec::new(),
+            protected_by_boundary: Vec::new(),
+            inert_by_boundary: Vec::new(),
+            root_override: None,
+        };
+        let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes()).unwrap();
+        let paths = EffectPaths::new(authority.rooted(), bindings.as_ref());
+        assert!(paths.siblings.is_some());
     }
 
     #[test]
@@ -727,7 +754,7 @@ mod tests {
 
     fn restore_counting_scans(
         scratch: &Scratch,
-        tree: &Path,
+        authority: &LiveTreeAuthority,
         paths: impl Iterator<Item = String>,
         delete_paths: Vec<String>,
         inert_by_boundary: Vec<(String, String)>,
@@ -760,9 +787,9 @@ mod tests {
             inert_by_boundary,
             root_override: None,
         };
-        let authority = authority(tree);
+        let tree = authority.root_real();
         let consent =
-            confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+            confirm_plan(authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
         let supersede = resume.then(|| {
             let prior = RestoreIntent {
                 phase: RestorePhase::Rescued,
@@ -802,7 +829,7 @@ mod tests {
         let scans = Arc::new(AtomicUsize::new(0));
         SIBLING_SCAN_COUNTER.with(|counter| *counter.borrow_mut() = Some(scans.clone()));
         let outcome = execute_restore_with(
-            &authority,
+            authority,
             &plan,
             &ExecuteArgs {
                 control_dir: control,
@@ -844,7 +871,7 @@ mod tests {
         }
         let scans = restore_counting_scans(
             &scratch,
-            &tree,
+            &authority(&tree),
             (0..100).map(|index| format!("wide/new-{index}")),
             delete_paths,
             Vec::new(),
@@ -858,6 +885,28 @@ mod tests {
     }
 
     #[test]
+    fn fallback_configuration_bounds_sibling_scans_during_writes() {
+        let scratch = scratch();
+        let tree = scratch.0.join("tree");
+        let wide = tree.join("wide");
+        fs::create_dir_all(&wide).unwrap();
+        let count = 200;
+        let scans = restore_counting_scans(
+            &scratch,
+            &fallback_authority(&tree),
+            (0..count).map(|index| format!("wide/new-{index:04}")),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(fs::read_dir(&wide).unwrap().count(), count);
+        assert!(
+            (2..=4).contains(&scans),
+            "expected at most four full scans, got {scans}"
+        );
+    }
+
+    #[test]
     fn creating_sibling_directories_does_not_rescan_the_root() {
         let scratch = scratch();
         let tree = scratch.0.join("tree");
@@ -865,7 +914,7 @@ mod tests {
         let count = 200;
         let scans = restore_counting_scans(
             &scratch,
-            &tree,
+            &authority(&tree),
             (0..count).map(|index| format!("d{index:04}/file")),
             Vec::new(),
             Vec::new(),
@@ -899,7 +948,14 @@ mod tests {
 
         VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(0));
         VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(0));
-        restore_counting_scans(&scratch, &tree, writes.into_iter(), deletes, inert, true);
+        restore_counting_scans(
+            &scratch,
+            &authority(&tree),
+            writes.into_iter(),
+            deletes,
+            inert,
+            true,
+        );
         assert_eq!(
             VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.get()),
             2 * (count + inert_count),

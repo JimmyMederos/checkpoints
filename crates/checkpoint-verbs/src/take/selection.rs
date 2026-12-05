@@ -43,12 +43,8 @@ pub(super) fn normalize_selectors(
 ) -> Result<Vec<String>, checkpoint_format::CheckpointError> {
     let apfs = authority.and_then(LiveTreeAuthority::apfs_names);
     let boundaries = authority.filter(|_| apfs.is_some()).map(|held| {
-        let (store, floors) = realize_restore_boundaries(
-            target_root,
-            held.root_real(),
-            Some(store_root),
-            floor_paths,
-        );
+        let (store, floors) =
+            realize_restore_boundaries(target_root, held, Some(store_root), floor_paths);
         restore_boundary_policy(held, store.as_deref(), &floors)
     });
     let mut selectors: Vec<String> = Vec::new();
@@ -356,7 +352,7 @@ pub(super) fn state_floors(
     registry: &checkpoint_history::lanes::LaneRegistryReader,
     record: &checkpoint_format::records::CheckpointRecord,
     target_root: &Path,
-    apfs: Option<ApfsNamePolicy>,
+    authority: Option<&LiveTreeAuthority>,
 ) -> Result<Vec<PathBuf>, checkpoint_format::CheckpointError> {
     // A checkpoint WITHOUT a state lane declares no floors; a state lane
     // that exists but cannot be read refuses rather than dropping them.
@@ -371,7 +367,7 @@ pub(super) fn state_floors(
         Some(state_payload) => Ok(floors_inside_root_for(
             target_root,
             &state_floor_rows(&state_payload),
-            apfs,
+            authority,
         )),
         None => Ok(Vec::new()),
     }

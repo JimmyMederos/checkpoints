@@ -60,7 +60,7 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
     write_file(&root.join(&entry), b"from checkpoint");
     write_file(
         &root.join(".ckptignore"),
-        format!("/{live}/*\n/{live}\n").as_bytes(),
+        format!("/{live}/*\n/{live}\n/private\n").as_bytes(),
     );
     write_file(&root.join("another-file"), b"another rescue entry");
     let record = capture_files(&store, &root);
@@ -76,6 +76,10 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
     write_file(
         &root.join(live).join("ignored-sibling"),
         b"leave out of rescue",
+    );
+    write_file(
+        &root.join("PRIVATE/notes"),
+        b"leave private notes out of rescue",
     );
     let preview = take(&store, &root, &entry, true).unwrap();
     assert_eq!(preview.taking, [entry.as_str()]);
@@ -109,9 +113,14 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
     }));
     assert!(manifest.contains("another-file"));
     assert!(!manifest.contains(&format!("{live}/ignored-sibling")));
+    assert!(!manifest.contains("PRIVATE/notes"));
+    assert_eq!(
+        fs::read(root.join("PRIVATE/notes")).unwrap(),
+        b"leave private notes out of rescue"
+    );
     assert_eq!(
         manifest.ignore_patterns(),
-        [format!("/{live}/*"), format!("/{live}")]
+        [format!("/{live}/*"), format!("/{live}"), "/private".into()]
     );
 }
 
@@ -201,6 +210,21 @@ fn exfat_selectors_and_planning_protect_the_same_unicode_floor() {
     assert!(checkpoint_fs::ntfs::prefix_contains_any_case(
         FLOOR, SELECTOR
     ));
+    write_file(&root.join(SELECTOR), b"protected floor content");
+    write_file(&root.join("visible"), b"outside the floor");
+    let boundary = checkpoint_capture::walk::Boundary::new(authority.root_real())
+        .with_floor_paths(vec![authority.root_real().join(FLOOR)]);
+    let observed = authority
+        .walk_observed(&boundary, &checkpoint_capture::ignore::IgnoreSet::none())
+        .unwrap();
+    assert_eq!(
+        observed
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        ["visible"]
+    );
 
     let source = base.0.join("source");
     write_file(&source.join(SELECTOR), b"from checkpoint");
@@ -237,5 +261,8 @@ fn exfat_selectors_and_planning_protect_the_same_unicode_floor() {
         plan.conflicts.as_slice(),
         [Conflict::InertByBoundary { path, boundary: Boundary::StateFloor }] if path == SELECTOR
     ));
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(
+        fs::read(root.join(SELECTOR)).unwrap(),
+        b"protected floor content"
+    );
 }
