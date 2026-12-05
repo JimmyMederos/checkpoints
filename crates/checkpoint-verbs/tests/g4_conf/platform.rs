@@ -131,7 +131,7 @@ fn locked_file_restore_succeeds_over_an_open_write_handle() {
 
 /// Effective uid via /proc/self/status (std-only); u32::MAX treated as
 /// "not root" (the safe direction: never skip coverage silently).
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn euid() -> u32 {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
@@ -145,6 +145,22 @@ fn euid() -> u32 {
         }
     }
     u32::MAX
+}
+
+#[cfg(target_os = "macos")]
+fn euid() -> u32 {
+    let output = std::process::Command::new("id").arg("-u").output().unwrap();
+    assert!(
+        output.status.success(),
+        "id -u failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 /// UNREADABLE-PATH DELETE: the doomed file sits inside a directory made
@@ -182,22 +198,23 @@ fn unreadable_path_delete_refuses_and_preserves() {
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
 
-    // THE LOCK: sub becomes untraversable BEFORE the ceremony, so the
-    // receipt binds the exact (already-unmeasurable) consequence — the
-    // cannot-tell row is part of what accept_unusual=true confirms.
+    // APFS needs to list the locked parent during consent measurement.
+    // Other backends can confirm the unmeasurable consequence and then
+    // refuse when resolving the delete. Both leave the file intact.
     let sub = t.0.join("sub");
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let token = confirm_plan(&auth, &plan, None, THRESHOLDS, true).unwrap();
-    let result = execute_restore::<FakeRescue>(
-        &auth,
-        &plan,
-        &FixtureControl::new(&control).args(false),
-        Some(&token),
-        Some(&FakeRescue),
-        None,
-        None,
-        THRESHOLDS,
-    );
+    let result = confirm_plan(&auth, &plan, None, THRESHOLDS, true).and_then(|token| {
+        execute_restore::<FakeRescue>(
+            &auth,
+            &plan,
+            &FixtureControl::new(&control).args(false),
+            Some(&token),
+            Some(&FakeRescue),
+            None,
+            None,
+            THRESHOLDS,
+        )
+    });
     // RESTORE PERMISSIONS FIRST — cleanup must be able to remove the tree.
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -205,8 +222,13 @@ fn unreadable_path_delete_refuses_and_preserves() {
     // The raw typed error passes through UNCHANGED (no re-wrap): the io
     // error's errno spelling IS the code.
     assert_eq!(err.code, "EACCES", "got {:?}", err.message);
+    let refused_path = if auth.apfs_names().is_some() {
+        "sub"
+    } else {
+        "doomed.txt"
+    };
     assert!(
-        err.message.contains("doomed.txt"),
+        err.message.contains(refused_path),
         "refusal must name what could not be measured: {}",
         err.message
     );
@@ -239,18 +261,20 @@ fn protected_boundary_delete_refuses_inside_root() {
     let auth = authority(&t.0);
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let token = confirm_plan(&auth, &plan, None, THRESHOLDS, true).unwrap();
-    let err = execute_restore::<FakeRescue>(
-        &auth,
-        &plan,
-        &FixtureControl::new(&control).args(false),
-        Some(&token),
-        Some(&FakeRescue),
-        None,
-        None,
-        THRESHOLDS,
-    )
-    .unwrap_err();
+    let err = confirm_plan(&auth, &plan, None, THRESHOLDS, true)
+        .and_then(|token| {
+            execute_restore::<FakeRescue>(
+                &auth,
+                &plan,
+                &FixtureControl::new(&control).args(false),
+                Some(&token),
+                Some(&FakeRescue),
+                None,
+                None,
+                THRESHOLDS,
+            )
+        })
+        .unwrap_err();
     assert_eq!(err.code, "restore/boundary-escape", "got {:?}", err.message);
     // FILE INTACT.
     assert_eq!(

@@ -209,15 +209,15 @@ fn doomed_link_unlinked_as_link_target_survives() {
 
 /// CONTAINMENT BATTERY for the delete pass's remaining shapes:
 ///   (a) `..` TRAVERSAL: a planned delete of "../evil" can never reach the
-///       filesystem — the C5 gate refuses the shape (`fs/path-invalid`)
-///       through resolve-before-touch at effect time, before any unlink;
+///       filesystem — path admission or the delete resolver refuses it
+///       before any unlink;
 ///   (b) ABSENT PARENT: "ghost/f.txt" resolves as Gone (the parent chain
 ///       is absent, so the entry provably is too) and is SKIPPED, no error;
 ///   (c) SHARED-PREFIX TRAP: deleting "doomed.txt" must not touch
 ///       "doomed.txt.bak" — prefix sharing is not subtree deletion.
 #[test]
 fn containment_battery_dotdot_absent_prefix() {
-    // ---- (a) ../evil refuses at effect time, outside-root family ----
+    // ---- (a) ../evil refuses before unlink ----
     let a = TempDir::new("contain-dotdot");
     write_file(&a.0.join("precious.txt"), b"stay");
     let plan = RestorePlan {
@@ -233,23 +233,29 @@ fn containment_battery_dotdot_absent_prefix() {
     let auth = authority(&a.0);
     let control = a.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    // accept_unusual=true: the ONLY thing under test is the effect-time
-    // traversal refusal, not the cannot-assess escalation (which fires
-    // first, separately pinned by the ceremony rungs).
-    let token = confirm_plan(&auth, &plan, None, THRESHOLDS, true).unwrap();
-    let err = execute_restore::<FakeRescue>(
-        &auth,
-        &plan,
-        &FixtureControl::new(&control).args(false),
-        Some(&token),
-        Some(&FakeRescue),
-        None,
-        None,
-        THRESHOLDS,
-    )
-    .unwrap_err();
+    // APFS checks the path shape during consent measurement. The other
+    // backends reach the same refusal through the delete resolver.
+    let err = confirm_plan(&auth, &plan, None, THRESHOLDS, true)
+        .and_then(|token| {
+            execute_restore::<FakeRescue>(
+                &auth,
+                &plan,
+                &FixtureControl::new(&control).args(false),
+                Some(&token),
+                Some(&FakeRescue),
+                None,
+                None,
+                THRESHOLDS,
+            )
+        })
+        .unwrap_err();
+    let expected = if auth.apfs_names().is_some() {
+        "fs/apfs-name-unwritable"
+    } else {
+        "fs/path-invalid"
+    };
     assert_eq!(
-        err.code, "fs/path-invalid",
+        err.code, expected,
         "the ..-shaped delete path must refuse before any syscall: {:?}",
         err.message
     );

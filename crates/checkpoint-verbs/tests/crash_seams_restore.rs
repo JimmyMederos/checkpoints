@@ -285,6 +285,11 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
 /// taking a rescue of its own.
 fn nothing_to_rescue_survives_a_kill_and_a_recovery() -> Result<(), String> {
     let (t, control) = scenario("nothing-to-rescue");
+    // APFS checks its existing target bindings against the rescue table
+    // before recording the intent. Start empty, then edit the tree while
+    // the restore is interrupted so recovery must capture the new bytes.
+    #[cfg(target_os = "macos")]
+    std::fs::remove_file(t.0.join("doomed.txt")).unwrap();
     assert_eq!(
         spawn(
             "--restore-crash-probe-nothing",
@@ -310,6 +315,8 @@ fn nothing_to_rescue_survives_a_kill_and_a_recovery() -> Result<(), String> {
     if !inspect_intent(&control).unwrap().blocks_fresh_restore() {
         return Err("incomplete intent must block a fresh restore".into());
     }
+    #[cfg(target_os = "macos")]
+    std::fs::write(t.0.join("doomed.txt"), b"edited after the interruption").unwrap();
     // The recovery child exits 3 unless it took its own rescue.
     assert_eq!(
         spawn("--restore-recover-probe-nothing", &t.0, &control, None),

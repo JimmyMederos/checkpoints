@@ -580,12 +580,17 @@ fn a_file_that_appears_after_an_empty_rescue_is_not_deleted() {
     std::fs::create_dir_all(&control).unwrap();
     let sink = EmptyThenALateFile(t.0.clone());
     let refused = run_with(&t, &delete_plan("late.txt"), &sink, &control).unwrap_err();
-    assert_eq!(refused.code, "restore/changed-after-rescue");
-    assert!(
-        refused.message.contains("is not in the rescue"),
-        "{}",
-        refused.message
-    );
+    let (code, reason) = if authority(&t.0).apfs_names().is_some() {
+        // The late file invalidates the APFS binding before the delete pass.
+        (
+            "restore/apfs-name-unproven",
+            "restore targets changed during rescue",
+        )
+    } else {
+        ("restore/changed-after-rescue", "is not in the rescue")
+    };
+    assert_eq!(refused.code, code);
+    assert!(refused.message.contains(reason), "{}", refused.message);
     assert_eq!(
         std::fs::read(t.0.join("late.txt")).unwrap(),
         b"appeared after the rescue"
