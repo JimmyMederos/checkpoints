@@ -538,7 +538,7 @@ pub struct StagedPublication<'r, D: DirHandle> {
     /// The pinned directory holding the staging name (the walked tmp/
     /// inode, NOT the possibly-replaced `<root>/tmp` name).
     tmp_dir: D,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     tmp_rel: String,
     /// The staging file's single-component name inside `tmp_dir`.
     staging: String,

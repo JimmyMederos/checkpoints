@@ -95,6 +95,64 @@ fn many_objects_span_chunks_and_all_land_intact() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_syncs_each_held_tmp_once_after_all_batch_renames() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    const N: usize = 270; // multiple chunks, including one that uses both parents
+    let root = temp_store("tmp-barrier");
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let tmp = root.join("tmp");
+    let old_tmp = root.join("old-tmp");
+    let old_id = StdRootedDir::open(&tmp).unwrap().identity();
+    let source_syncs = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&source_syncs);
+    let observed_root = root.clone();
+    let current_id = Arc::new(Mutex::new(None));
+    let current = Arc::clone(&current_id);
+    let _hook = observe(move |dir| {
+        if dir == old_id || Some(dir) == *current.lock().unwrap() {
+            assert_eq!(object_files(&observed_root).len(), N);
+            assert_eq!(tmp_entries(&observed_root), 0);
+            assert_eq!(
+                std::fs::read_dir(observed_root.join("old-tmp"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            observed.lock().unwrap().push(dir);
+        }
+        Ok(())
+    });
+
+    publisher
+        .with_batch(|batch| {
+            for i in 0..N {
+                if i == 140 {
+                    // Staging already handed to the worker must still use
+                    // its original parent, even after the name moves.
+                    std::fs::rename(&tmp, &old_tmp).unwrap();
+                    std::fs::create_dir(&tmp).unwrap();
+                    *current_id.lock().unwrap() =
+                        Some(StdRootedDir::open(&tmp).unwrap().identity());
+                }
+                batch.publish_bytes("files", &payload(i))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let current_id = current_id.lock().unwrap().unwrap();
+    let source_syncs = source_syncs.lock().unwrap();
+    assert_eq!(source_syncs.len(), 2);
+    assert!(source_syncs.contains(&old_id));
+    assert!(source_syncs.contains(&current_id));
+}
+
 #[test]
 fn duplicates_within_and_across_batches_and_publish_bytes_dedup() {
     let root = temp_store("dedup");

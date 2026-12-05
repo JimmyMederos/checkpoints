@@ -82,19 +82,18 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   The moved staging name is gone from tmp/ either way, so the Drop
     ///   sweep is a harmless ENOENT; the orphaned copy sits in a detached
     ///   inode the next GC pass reclaims.
-    /// - **receipt guard**: after the destination-directory
-    ///   fsync and the `save:dest-synced` boundary,
+    /// - **receipt guard**: after the directory barriers and the
+    ///   `save:dest-synced` boundary,
     ///   [`RootedDir::revalidate_binding`] runs ONE more time immediately
     ///   before [`PublishOutcome`] is returned; its refusal propagates
     ///   typed. This encodes the durability-vs-receipt asymmetry: bytes
     ///   may be published AND durable in a tree the root's name no longer
     ///   names — durable truth that is unreachable through the operator's
     ///   store path still refuses the RECEIPT (`fs/root-identity-changed`).
-    /// - **e) directory fsync** (R5): real fsync on POSIX. On macOS the
-    ///   held source parent is also synced when it differs from the
-    ///   destination, along with the destination's directory chain if
-    ///   newly created or left unconfirmed by another publication. Win32
-    ///   answers the honest `dir_synced: false`.
+    /// - **e) directory fsync** (R5): real fsync on POSIX. On Linux and
+    ///   macOS the held source parent is also synced when it differs from
+    ///   the destination. macOS also syncs the destination's ancestors.
+    ///   Win32 answers the honest `dir_synced: false`.
     ///
     /// On ANY error the staged file is swept through authority (Drop) and
     /// the refusal propagates.
@@ -306,7 +305,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // pins the inode regardless of later name games). POSIX: a real
         // barrier; win32: the backend returns the honest `false`.
         let dir_synced = if options.fsync {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let source_synced = if self.staging_parent_identity()? == dest_identity {
                 true
             } else {
@@ -314,7 +313,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
                     .sync_dir()
                     .map_err(|e| io_err(e, "sync staging directory", &self.tmp_rel))?
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let source_synced = true;
             let synced = dest_dir
                 .sync_dir()
@@ -349,7 +348,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     }
 
     /// Identity of the held source parent for deferred group commit.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn staging_parent_identity(&self) -> Result<crate::HandleIdentity, CheckpointError> {
         self.tmp_dir
             .identity()
@@ -358,7 +357,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
 
     /// Retain the source parent for a later directory barrier. A new walk
     /// of `tmp/` would not necessarily reach the directory the rename used.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn hold_staging_parent(&self) -> Result<RootedDir<D>, CheckpointError> {
         let identity = self.staging_parent_identity()?;
         Ok(RootedDir {
@@ -822,7 +821,7 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(StagedPublication {
             root: self,
             tmp_dir,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             tmp_rel: tmp_rel.to_string(),
             staging: staging.to_string(),
             live: true,

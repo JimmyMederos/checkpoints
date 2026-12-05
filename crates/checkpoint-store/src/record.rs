@@ -256,7 +256,7 @@ impl<'a> RecordWriter<'a> {
         // Identical content, identical address: the stored read comes back.
         if self.reader.has(&id).map_err(flatten)? {
             let record = self.reader.read(&id).map_err(flatten)?;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             self.publisher
                 .sync_reused_publication(&format!("records/{}", id.shard()))?;
             return Ok(MintedRecord {

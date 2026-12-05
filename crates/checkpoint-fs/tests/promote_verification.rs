@@ -37,6 +37,35 @@ use support::TempDir;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "test-directory-sync")]
+#[test]
+fn same_parent_promotion_syncs_the_directory_once() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use std::sync::Arc;
+
+    let base = TempDir::new("promote-same-parent");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let staged = root
+        .stage_publication("tmp", "blob", b"staged bytes", PublishOptions::DURABLE)
+        .unwrap();
+    let tmp_id = root.open_child_root("tmp").unwrap().identity();
+    let syncs = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&syncs);
+    let _hook = observe(move |dir| {
+        if dir == tmp_id {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    assert!(
+        staged
+            .promote("tmp", "final", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+}
+
 /// Swap the destination shard directory right before the rename: move the
 /// real shard aside under a new name (keeping its inode, now detached from
 /// the store's address space) and plant a fresh, empty directory at the

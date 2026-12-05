@@ -259,7 +259,8 @@ never a crossing missed).
   `other_vcs_metadata_and_the_root_workspace_marker_are_protected_too`;
   `verbs/tests/take_verb.rs :: other_vcs_metadata_and_the_root_marker_are_boundaries_too`.
 - C7. **Atomic destination-local staging and publication**: stage in the
-  destination's own `tmp/`, fsync, rename, fsync the parent directory.
+  destination's directory or the store's `tmp/`, fsync, rename and sync
+  the rename parents as described in R5.
   Cross-filesystem rename is impossible by construction, since staging is always
   destination-local. Publication that must not replace uses a no-replace rename.
   Tests: `fs/tests/removal_witness.rs :: no_replace_publication_never_clobbers_an_existing_canonical_name`,
@@ -298,8 +299,11 @@ never a crossing missed).
   sparse_oversized_file_refuses_without_reading`; `capture/src/pipeline/ordered.rs ::
   bytes_in_flight_stay_bounded`; `cas/tests/blob_reader.rs ::
   oversized_object_is_refused_not_read`.
-- R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX;
-  the parent-directory fsync is a documented **no-op on Windows**.
+- R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX.
+  On Linux and macOS, a store promotion also syncs the held source parent.
+  A same-directory rename needs one parent barrier. A batch shares each
+  staging-parent barrier across loose objects and packs and waits for it
+  before returning to the save. Directory fsync is a documented **no-op on Windows**.
   **Format-locked** durability claim. Doing more on Windows is permitted only if
   it cannot change observable refusal or error surfaces. Restore content writes
   are rename-only (atomic, not individually fsynced) on Linux, and the restore
@@ -641,8 +645,8 @@ U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (th
 | boundary | protocol | evidence |
 |---|---|---|
 | record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync directory | `store/tests/crash_seams.rs`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
-| loose object publish | stage exclusively, fsync, promote (rename + directory fsync); failure sweeps staging | `store/tests/batched_publish.rs :: failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
-| pack publish | stage in `tmp/`, fsync, no-replace rename, fsync `objects/pack/` and `objects/` | `store/tests/crash_seams_packs.rs` |
+| loose object publish | stage exclusively, fsync, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_each_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
+| pack publish | stage in `tmp/`, fsync, no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |

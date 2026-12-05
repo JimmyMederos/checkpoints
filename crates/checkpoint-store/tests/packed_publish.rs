@@ -163,6 +163,44 @@ fn objects_over_the_limit_stay_loose_and_mix_with_packed_ones() {
     assert_eq!(reader.read_bytes(&hash(&payload(2))).unwrap(), payload(2));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mixed_batch_shares_one_tmp_barrier() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::Arc;
+
+    let root = temp_store("mixed-tmp-barrier", false);
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    publisher
+        .with_batch(|batch| batch.publish_bytes("files", &payload(0)))
+        .unwrap();
+    let tmp_id = StdRootedDir::open(&root.join("tmp")).unwrap().identity();
+    let syncs = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&syncs);
+    let observed_root = root.clone();
+    let _hook = observe(move |dir| {
+        if dir == tmp_id {
+            assert_eq!(pack_files(&observed_root).len(), 2);
+            assert_eq!(loose_files(&observed_root).len(), 1);
+            assert_eq!(tmp_entries(&observed_root), 0);
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+
+    publisher
+        .with_batch(|batch| {
+            assert!(batch.publish_bytes("files", &payload(0))?.deduped);
+            batch.publish_bytes("files", &payload(1))?;
+            batch.publish_bytes("files", &vec![b'x'; 1024 * 1024])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn a_legacy_store_never_gets_a_pack() {
     let root = temp_store("legacy", true);
@@ -365,7 +403,7 @@ fn duplicate_packs_are_harmless_and_merge_cleans_them() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn store_receipts_wait_for_both_rename_parents() {
     use checkpoint_fs::directory_sync_test::observe;
@@ -392,7 +430,7 @@ fn store_receipts_wait_for_both_rename_parents() {
         for fault in [None, Some("tmp"), Some("destination")] {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             let root = std::env::temp_dir().join(format!(
-                "ckpt-apfs-store-sync-{}-{}-{}",
+                "ckpt-store-sync-{}-{}-{}",
                 std::process::id(),
                 now.as_nanos(),
                 NEXT.fetch_add(1, Ordering::Relaxed),

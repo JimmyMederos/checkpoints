@@ -761,8 +761,10 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
 - A pack is written under `tmp/`, then: index and footer, fsync the file,
   rename into `objects/pack/<name>.pack` **no-replace** (an existing pack with
   that name has the same content set, so ours is discarded), fsync
-  `objects/pack/`, and `objects/`. Only then may the save return. Records and
-  manifests that reference packed objects are published afterwards. The batch
+  `objects/pack/` and `objects/`. On Linux and macOS, the batch also syncs
+  the held `tmp/` directory after the last rename, once per distinct
+  staging parent across packs and loose objects. Records and manifests that
+  reference packed objects are published after these barriers. The batch
   law: a save returns success only when every object it published is durable
   where readers will look. Tests: `store/tests/crash_seams_packs.rs` (kills at
   `save:pack-written-unsynced`, `save:pack-synced-unrenamed`,

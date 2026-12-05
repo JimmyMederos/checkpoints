@@ -221,11 +221,11 @@ pub(super) struct PackDirState {
     /// A pack was renamed into place: the directory needs its fsync.
     pub(super) dirty: bool,
     /// Held staging parents for deferred pack and loose-object renames.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     staging_parents: std::collections::BTreeMap<(u64, u64), checkpoint_fs::PlatformRootedDir>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PackDirState {
     pub(super) fn track_staging_parent(
         &mut self,
@@ -238,6 +238,27 @@ impl PackDirState {
             entry.insert(staged.hold_staging_parent()?);
         }
         Ok(())
+    }
+
+    /// An earlier publication we deduped against may have missed this
+    /// barrier. Include the current tmp/ once, even in a mixed batch.
+    #[cfg(target_os = "linux")]
+    pub(super) fn track_reused_staging_parent(
+        &mut self,
+        root: &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<(), CheckpointError> {
+        root.revalidate_binding()?;
+        match root.open_child_root("tmp") {
+            Ok(parent) => {
+                let id = parent.identity();
+                self.staging_parents
+                    .entry((id.device, id.inode))
+                    .or_insert(parent);
+                Ok(())
+            }
+            Err(error) if error.code == "ENOENT" => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -323,7 +344,7 @@ impl Publisher {
             crate::seam::crash_point("save:pack-written-unsynced");
         }
         pack.staged.sync_file()?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         state.track_staging_parent(&pack.staged)?;
         if seams {
             crate::seam::crash_point("save:pack-synced-unrenamed");
@@ -371,10 +392,11 @@ impl Publisher {
         Ok(())
     }
 
-    /// Sync the held staging parents on macOS and `objects/pack/` when used.
+    /// Sync the held staging parents on Linux and macOS, and
+    /// `objects/pack/` when used.
     /// A caller that may create `pack/` also syncs `objects/`.
     pub(super) fn sync_pack_dirs(&self, state: &PackDirState) -> Result<(), CheckpointError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         for parent in state.staging_parents.values() {
             parent.sync_held_directory()?;
         }

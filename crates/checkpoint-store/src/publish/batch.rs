@@ -1,8 +1,8 @@
 //! Batched object publication: the group-commit twin of
 //! [`Publisher::publish_bytes`].
 //!
-//! `publish_bytes` pays two serial fsyncs per object (staged file, shard
-//! directory). A save that mints thousands of new blobs spends nearly all of
+//! `publish_bytes` pays serial fsyncs for each staged file and its rename
+//! parents. A save that mints thousands of new blobs spends nearly all of
 //! its wall time waiting on them. [`PublishBatch`] keeps every per-object
 //! guarantee but moves the durability barriers to batch boundaries:
 //!
@@ -18,7 +18,8 @@
 //!    promoted into `objects/<hh>/<hash>` (same authority-held rename and
 //!    post-promote verification as `publish_bytes`), concurrently;
 //! 4. **dirs** - when the batch ends, every touched shard directory is
-//!    fsynced exactly once, concurrently.
+//!    fsynced exactly once, concurrently. On Linux and macOS the held
+//!    staging parents also get a barrier shared by loose objects and packs.
 //!
 //! # Crash-safety law
 //!
@@ -382,7 +383,7 @@ impl Publisher {
         crate::seam::crash_point("save:batch-synced-unrenamed");
         for p in &chunk {
             done.shards.insert(p.hash.shard().to_string());
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             done.pack_dir.track_staging_parent(&p.staged)?;
         }
         pool.run(chunk, |p| {
@@ -398,7 +399,7 @@ impl Publisher {
 
     /// Worker side, once the last unit is done: the directory barriers.
     /// Sync touched shard and pack directories, their containing `objects/`
-    /// directory, and (on macOS) the staging parents of the renames.
+    /// directory, and on Linux and macOS the staging parents of the renames.
     fn finish_dirs<'s>(
         &'s self,
         pool: &mut Pool<'s, '_>,
@@ -412,7 +413,7 @@ impl Publisher {
             return Ok(());
         }
         let root = &self.root;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let relied_on_existing = !done.dedup_shards.is_empty() || done.dedup_pack_dir;
         // A directory is fsynced once however many reasons it has.
         let renamed = std::mem::take(&mut done.shards);
@@ -433,6 +434,10 @@ impl Publisher {
             }
             root.sync_directory(&rel).map(|_| ())
         })?;
+        #[cfg(target_os = "linux")]
+        if relied_on_existing {
+            done.pack_dir.track_reused_staging_parent(root)?;
+        }
         self.sync_pack_dirs(&done.pack_dir)?;
         #[cfg(target_os = "macos")]
         if relied_on_existing {

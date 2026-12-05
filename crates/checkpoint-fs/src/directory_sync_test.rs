@@ -67,6 +67,7 @@ pub fn observe_file(
     FileSyncHook(hook)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn before_file_sync(file: &std::fs::File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
@@ -107,6 +108,7 @@ pub fn observe_open(probe: impl Fn(HandleIdentity, &OsStr) + Send + Sync + 'stat
     OpenHook(probe)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn before_subdir_open(parent: HandleIdentity, name: &OsStr) {
     let probes = OPEN_PROBES.lock().unwrap().clone();
     for probe in probes {
