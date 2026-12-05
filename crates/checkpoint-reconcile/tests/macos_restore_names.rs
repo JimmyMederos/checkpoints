@@ -59,33 +59,50 @@ struct Fixture {
     store: PathBuf,
     authority: LiveTreeAuthority,
     blobs: BlobReader,
+    owns_tree: bool,
 }
 
 impl Fixture {
     fn new(tag: &str) -> Self {
         let tree =
             std::env::temp_dir().join(format!("ckpt-apfs-restore-{tag}-{}", std::process::id()));
+        let fixture = Self::create(tree);
+        assert!(StdRootedDir::open(&fixture.tree)
+            .unwrap()
+            .apfs_name_policy()
+            .expect("test directory must be APFS")
+            .folds_case());
+        fixture
+    }
+
+    fn create(tree: PathBuf) -> Self {
         fs::create_dir_all(tree.parent().unwrap()).unwrap();
         fs::create_dir(&tree).unwrap();
         let store = tree.join(".checkpoints");
         fs::create_dir_all(store.join("heads")).unwrap();
         fs::write(store.join("heads/main.json"), b"store sentinel").unwrap();
         fs::write(tree.join("delete-me"), b"unsaved target data").unwrap();
-        let rooted = StdRootedDir::open(&tree).unwrap();
-        assert!(rooted
-            .apfs_name_policy()
-            .expect("test directory must be APFS")
-            .folds_case());
-        let authority = LiveTreeAuthority::from_rooted(rooted, &tree).unwrap();
-        let blobs = BlobReader::new(&layout(&store));
-        let blob_path = blobs.path_for(&ContentHash::new(sha256_hex(RESTORED)).unwrap());
+        let mut fixture = Self::open(tree);
+        fixture.owns_tree = true;
+        let blob_path = fixture
+            .blobs
+            .path_for(&ContentHash::new(sha256_hex(RESTORED)).unwrap());
         fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
         fs::write(blob_path, RESTORED).unwrap();
+        fixture
+    }
+
+    fn open(tree: PathBuf) -> Self {
+        let store = tree.join(".checkpoints");
+        let rooted = StdRootedDir::open(&tree).unwrap();
+        let authority = LiveTreeAuthority::from_rooted(rooted, &tree).unwrap();
+        let blobs = BlobReader::new(&layout(&store));
         Self {
             tree,
             store,
             authority,
             blobs,
+            owns_tree: false,
         }
     }
 
@@ -95,6 +112,7 @@ impl Fixture {
             store_prefix: Some(".checkpoints".into()),
             ..ReconcilePolicy::default()
         }
+        .for_destination(self.authority.name_semantics())
     }
 
     fn plan(&self, writes: Vec<Write>, deletes: &[&str]) -> RestorePlan {
@@ -137,7 +155,7 @@ impl Fixture {
         }
     }
 
-    fn execute(&self, plan: &RestorePlan) {
+    fn execute(&self, plan: &RestorePlan) -> checkpoint_reconcile::execute::ExecuteOutcome {
         let args = ExecuteArgs {
             control_dir: self.store.join("restore"),
             control: None,
@@ -172,12 +190,15 @@ impl Fixture {
         .unwrap();
         assert_eq!(outcome.rescue_head.as_deref(), Some("rescue-test"));
         assert!(self.store.join(RESCUE_HEAD).is_file());
+        outcome
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.tree);
+        if self.owns_tree {
+            let _ = fs::remove_dir_all(&self.tree);
+        }
     }
 }
 
@@ -488,4 +509,209 @@ fn an_unwritable_apfs_component_refuses_before_rescue() {
         fs::read(fixture.tree.join(replacement)).unwrap(),
         b"existing sibling"
     );
+}
+
+#[test]
+fn exfat_keeps_its_own_name_refusals_with_the_apfs_fallback() {
+    use std::process::Command;
+
+    fn image(args: &[&str]) {
+        let output = Command::new("hdiutil").args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "hdiutil {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct Mount(PathBuf);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.0)
+                .output();
+        }
+    }
+
+    let host = Fixture::new("exfat-image");
+    let disk = host.tree.join("names.dmg");
+    let mount = host.tree.join("volume");
+    fs::create_dir(&mount).unwrap();
+    image(&[
+        "create",
+        "-size",
+        "64m",
+        "-layout",
+        "NONE",
+        "-fs",
+        "ExFAT",
+        "-volname",
+        "CKPTNAMES",
+        disk.to_str().unwrap(),
+    ]);
+    image(&[
+        "attach",
+        "-nobrowse",
+        "-mountpoint",
+        mount.to_str().unwrap(),
+        disk.to_str().unwrap(),
+    ]);
+    let mount = Mount(mount);
+    let fixture = Fixture::create(mount.0.join("target"));
+    assert!(StdRootedDir::open(&fixture.tree)
+        .unwrap()
+        .apfs_name_policy()
+        .is_none());
+    assert!(fixture.authority.name_semantics().ntfs_names);
+    assert!(fixture.authority.apfs_names().unwrap().folds_case());
+
+    for (name, code) in [
+        ("new-dir/bad?.txt", "files/names-unwritable-on-windows"),
+        ("new-dir/GIT~1", "files/short-name-alias"),
+    ] {
+        let error = plan_reconcile(
+            &manifest(&[name]),
+            &TreeObservation::empty(),
+            &fixture.policy(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, code);
+        fixture.assert_refuses(
+            &fixture.plan(vec![write(name)], &["delete-me"]),
+            "restore/write-boundary-escape",
+        );
+        assert!(!fixture.tree.join("new-dir").exists());
+    }
+    let error = plan_reconcile(
+        &manifest(&["Café", "Cafe\u{301}"]),
+        &TreeObservation::empty(),
+        &fixture.policy(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "files/apfs-name-collision");
+}
+
+#[test]
+fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const ROOT: &str = "CKPT_APFS_RESTORE_RACE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let fixture = Fixture::open(PathBuf::from(root));
+        let plan = fixture.plan(vec![write("widget")], &["delete-me"]);
+        let token = confirm_plan(
+            &fixture.authority,
+            &plan,
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+            true,
+        )
+        .unwrap();
+        let error = execute_restore(
+            &fixture.authority,
+            &plan,
+            &ExecuteArgs {
+                control_dir: fixture.store.join("restore"),
+                control: None,
+                dry_run: false,
+            },
+            Some(&token),
+            Some(&fixture),
+            Some(&fixture.blobs),
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+        )
+        .expect_err("the write lost its APFS binding");
+        assert_eq!(error.code, "restore/apfs-name-unproven", "{error}");
+        return;
+    }
+
+    let fixture = Fixture::new("late-binding");
+    fs::write(fixture.tree.join("case-probe"), b"probe").unwrap();
+    let native_folds = fixture.tree.join("CASE-PROBE").is_file();
+    fs::remove_file(fixture.tree.join("case-probe")).unwrap();
+    if native_folds {
+        fs::write(fixture.tree.join("widget"), b"before").unwrap();
+    }
+    let signal = fixture.store.join("pause-signal");
+    let release = fixture.store.join("pause-release");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "late_exact_rename_or_vacant_collision_refuses_at_the_write",
+            "--nocapture",
+        ])
+        .env(ROOT, &fixture.tree)
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "restore:resolved-before-unlink")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fs::read_to_string(&signal)
+        .is_ok_and(|signal| signal.contains("restore:resolved-before-unlink"))
+    {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "restore exited before the pause"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "restore did not reach the unlink pause"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(fixture.store.join("restore/restore-intent.json").is_file());
+    // Avoid filesystems treating a case-only rename as a no-op.
+    if native_folds {
+        let inode = fs::metadata(fixture.tree.join("widget")).unwrap().ino();
+        fs::rename(fixture.tree.join("widget"), fixture.tree.join("swap-name")).unwrap();
+        fs::rename(fixture.tree.join("swap-name"), fixture.tree.join("Widget")).unwrap();
+        assert_eq!(
+            fs::metadata(fixture.tree.join("Widget")).unwrap().ino(),
+            inode
+        );
+    } else {
+        fs::write(fixture.tree.join("Widget"), b"before").unwrap();
+        assert!(!fixture.tree.join("widget").exists());
+    }
+    fs::write(&release, b"continue").unwrap();
+    assert!(child.wait().unwrap().success());
+    let nodes = snapshot(&fixture.tree);
+    assert_eq!(nodes.get("Widget"), Some(&Node::File(b"before".to_vec())));
+    assert!(!nodes.contains_key("widget"));
+    assert!(
+        !nodes.contains_key("delete-me"),
+        "the race was after the second preflight"
+    );
+    assert!(fixture.store.join(RESCUE_HEAD).is_file());
+}
+
+#[test]
+fn an_aliased_delete_removes_the_husk_under_its_listed_spelling() {
+    let fixture = Fixture::new("husk");
+    fs::create_dir(fixture.tree.join("Docés")).unwrap();
+    fs::write(fixture.tree.join("Docés/old"), b"old").unwrap();
+    let listed = fs::read_dir(&fixture.tree)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_str().is_some_and(|name| name.starts_with("Doc")))
+        .unwrap();
+    let listed = listed.to_str().unwrap();
+    let alternate = if listed == "Docés" {
+        "Doce\u{301}s"
+    } else {
+        "Docés"
+    };
+    let path = format!("{alternate}/old");
+    let plan = fixture.plan(Vec::new(), &[path.as_str()]);
+    let outcome = fixture.execute(&plan);
+    assert_eq!(outcome.announcement.emptied_dirs, [listed]);
+    assert_eq!(outcome.removed_dirs, [listed]);
+    assert!(!fixture.tree.join(listed).exists());
 }

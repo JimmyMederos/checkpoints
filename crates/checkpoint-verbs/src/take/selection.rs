@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_history::records::RecordStoreReader;
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 
 use crate::plan::{floors_inside_root_for, near_misses_for, state_floor_rows};
@@ -35,8 +36,9 @@ pub(super) fn normalize_selectors(
     store_root: &Path,
     floor_paths: &[PathBuf],
     fold_names: bool,
-    apfs: Option<ApfsNamePolicy>,
+    authority: Option<&LiveTreeAuthority>,
 ) -> Result<Vec<String>, checkpoint_format::CheckpointError> {
+    let apfs = authority.and_then(LiveTreeAuthority::apfs_names);
     let mut selectors: Vec<String> = Vec::new();
     for raw in paths {
         let text = raw.trim().trim_end_matches(['/', '\\']);
@@ -53,9 +55,21 @@ pub(super) fn normalize_selectors(
             let joined = format!("{}/{}", target_root.display(), text);
             checkpoint_capture::walk::lexical_resolve(Path::new(&joined))
         };
-        let rel = match resolved.strip_prefix(target_root) {
-            Ok(rel) => rel.to_string_lossy().to_string(),
-            Err(_) => return Err(refuse(
+        let relative = resolved.strip_prefix(target_root).ok().or_else(|| {
+            let held = authority?;
+            let policy = apfs?;
+            let rel = policy
+                .strip_boundary_prefix(target_root, &resolved)
+                .or_else(|| policy.strip_boundary_prefix(held.root_real(), &resolved))?;
+            // Only the root portion has to exist. Opening the selected file
+            // would reject a valid take that needs to create it.
+            let prefix = resolved.ancestors().nth(rel.components().count())?;
+            held.assert_root_path(prefix).ok()?;
+            Some(rel)
+        });
+        let rel = match relative {
+            Some(rel) => rel.to_string_lossy(),
+            None => return Err(refuse(
                 "take/path-outside-root",
                 format!(
                     "{raw} is not inside {}, so it is not a path this take could write",

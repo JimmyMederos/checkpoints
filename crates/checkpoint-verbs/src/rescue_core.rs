@@ -55,9 +55,26 @@ pub struct StoreRescue {
 
 impl checkpoint_reconcile::RescueSink for StoreRescue {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+        self.capture_with_required_paths(root, &[])
+    }
+
+    fn capture_with_required_paths(
+        &self,
+        root: &Path,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
         // The rescue captures the CURRENT tree with its own rooted handle.
         let rooted = PlatformRootedDir::open(root)?;
+        let ignore = if required.is_empty() {
+            self.ignore.clone()
+        } else {
+            let ignore = match &self.ignore {
+                Some(ignore) => ignore.clone(),
+                None => checkpoint_capture::ignore::read_ignore(&rooted)?,
+            };
+            Some(ignore.with_required_paths(required))
+        };
         let request = CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
             // (on Windows with a `\?` prefix): the store boundary must be spelled
@@ -68,7 +85,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 std::fs::canonicalize(&self.store_root).unwrap_or_else(|_| self.store_root.clone()),
             ),
             floor_paths: self.floor_paths.clone(),
-            ignore: self.ignore.clone(),
+            ignore,
             ..CaptureRequest::default()
         };
         // One durability batch: every captured blob is durable at its address

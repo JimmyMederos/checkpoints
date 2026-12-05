@@ -23,6 +23,7 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, RootedDir};
 
 use checkpoint_format::CheckpointError;
+use std::collections::HashSet;
 
 mod matcher;
 #[cfg(test)]
@@ -49,12 +50,16 @@ pub struct IgnoreSet {
     patterns: Vec<String>,
     compiled: Vec<Compiled>,
     apfs: Option<ApfsNamePolicy>,
+    required: HashSet<String>,
 }
 
 impl PartialEq for IgnoreSet {
     fn eq(&self, other: &Self) -> bool {
         // `compiled` is a pure function of the patterns and name policy.
-        self.source == other.source && self.patterns == other.patterns && self.apfs == other.apfs
+        self.source == other.source
+            && self.patterns == other.patterns
+            && self.apfs == other.apfs
+            && self.required == other.required
     }
 }
 
@@ -80,6 +85,7 @@ impl IgnoreSet {
             patterns,
             compiled,
             apfs: None,
+            required: HashSet::new(),
         }
     }
 
@@ -92,6 +98,19 @@ impl IgnoreSet {
             .map(|p| Compiled::for_apfs(p, policy))
             .collect();
         self.apfs = Some(policy);
+        self
+    }
+
+    /// Keep the restore's witnessed paths and their ancestors reachable in
+    /// a rescue walk. The original ignore patterns still apply to siblings
+    /// and are kept in the capture payload.
+    pub fn with_required_paths(mut self, paths: &[&str]) -> Self {
+        for path in paths {
+            self.required.insert((*path).to_string());
+            for (at, _) in path.match_indices('/') {
+                self.required.insert(path[..at].to_string());
+            }
+        }
         self
     }
 
@@ -172,7 +191,7 @@ pub fn exact_ignore_line(rel_path: &str) -> String {
 
 /// Is this path covered by the given ignore set?
 pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
-    if ignore.compiled.is_empty() {
+    if ignore.compiled.is_empty() || ignore.required.contains(rel_path) {
         return false;
     }
     let comparison;

@@ -267,10 +267,8 @@ pub(crate) fn known_refusal_error(rows: &[KnownRefusal]) -> CheckpointError {
 /// returns an error.
 pub(super) fn refuse_if_blocked(
     authority: &LiveTreeAuthority,
-    plan: &super::RestorePlan,
     announcement: &Announcement,
-) -> Result<Option<super::apfs::Bindings>, CheckpointError> {
-    let apfs = super::apfs::Bindings::probe(authority, plan)?;
+) -> Result<(), CheckpointError> {
     // Case-insensitive where the destination filesystem says so (NTFS on
     // Windows; FAT, exFAT, SMB, NTFS or a casefold root on Linux: W24).
     let known = known_refusals(
@@ -283,7 +281,7 @@ pub(super) fn refuse_if_blocked(
     }
     let blocked = blocked_files(authority, announcement)?;
     if blocked.is_empty() {
-        Ok(apfs)
+        Ok(())
     } else {
         Err(blocked_refusal(&blocked))
     }

@@ -292,7 +292,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: apfs
-      - run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-cli --tests
+      - run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-cli --tests
       - name: APFS volumes (case-insensitive, case-sensitive)
         run: |
           set -euo pipefail

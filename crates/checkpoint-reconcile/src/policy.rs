@@ -197,7 +197,8 @@ impl<'a> BoundaryPolicy<'a> {
             apfs: policy.apfs_names,
             store_prefix: policy.store_prefix.as_deref(),
             floor_prefixes: &policy.floor_prefixes,
-            fold: policy.fold_boundaries,
+            fold: policy.fold_boundaries
+                && (policy.apfs_names.is_none() || policy.refuse_aliases || policy.ntfs_names),
             folding_dirs: &policy.folding_dirs,
         }
     }
@@ -218,9 +219,9 @@ impl<'a> BoundaryPolicy<'a> {
             }
             .check(rel);
         }
-        let contains = |prefix| match self.apfs {
-            Some(apfs) => apfs.contains(prefix, rel),
-            None => prefix_contains(prefix, rel, self.fold),
+        let contains = |prefix| {
+            self.apfs.is_some_and(|apfs| apfs.contains(prefix, rel))
+                || prefix_contains(prefix, rel, self.fold)
         };
         if let Some(store) = self.store_prefix {
             if contains(store) {
@@ -234,13 +235,16 @@ impl<'a> BoundaryPolicy<'a> {
         }
         // PROTECTED_DIR_NAMES: any path segment equal to a protected name
         // (in any case, where the destination folds) protects the subtree.
-        let protected = if let Some(apfs) = self.apfs {
-            apfs.protected_metadata_name(rel)
-        } else if self.fold {
-            checkpoint_fs::ntfs::protected_metadata_name_any_case(rel)
-        } else {
-            checkpoint_format::layout::protected_metadata_name(rel)
-        };
+        let protected = self
+            .apfs
+            .and_then(|apfs| apfs.protected_metadata_name(rel))
+            .or_else(|| {
+                if self.fold {
+                    checkpoint_fs::ntfs::protected_metadata_name_any_case(rel)
+                } else {
+                    checkpoint_format::layout::protected_metadata_name(rel)
+                }
+            });
         if let Some(name) = protected {
             return Some(crate::plan::Boundary::ProtectedName(name.to_string()));
         }

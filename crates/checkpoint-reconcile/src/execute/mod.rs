@@ -246,7 +246,7 @@ pub fn confirm_plan(
 ) -> Result<ConsentToken, CheckpointError> {
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
-    let announcement = build_announcement(authority, plan)?;
+    let (announcement, _) = build_announcement(authority, plan)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     // THE CEREMONY'S DOOR: an unusual or unanswerable set refuses right
     // here unless the explicit second confirmation was given.
@@ -516,12 +516,12 @@ pub fn execute_restore_with<S: RescueSink>(
     // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
-    let announcement = build_announcement(authority, plan)?;
+    let (announcement, apfs) = build_announcement(authority, plan)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
 
     // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
     // found NOW, before consent, rescue or any change.
-    let apfs = preflight::refuse_if_blocked(authority, plan, &announcement)?;
+    preflight::refuse_if_blocked(authority, &announcement)?;
 
     // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
     // phase below ever re-checks for a missing token.
@@ -587,10 +587,24 @@ pub fn execute_restore_with<S: RescueSink>(
         // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
         // and no interrupted restore (nothing was changed, and nothing blocks).
         checkpoint_format::seam::pause_point("restore:rescued-before-intent");
-        if preflight::refuse_if_blocked(authority, plan, &announcement)? != apfs {
+        if apfs::Bindings::probe(authority, plan)? != apfs {
             return Err(crate::apfs::unproven(
                 "restore targets changed during rescue",
             ));
+        }
+        preflight::refuse_if_blocked(authority, &announcement)?;
+        if let Some(bindings) = site.apfs {
+            for path in bindings.required_rescue_paths() {
+                if witnessed.digests.get(path).is_none() {
+                    return Err(refuse(
+                        "restore/changed-after-rescue",
+                        format!(
+                            "the rescue did not capture {path:?}, so the restore cannot change it"
+                        ),
+                        JsonObject::from([("path", JsonValue::from(path))]),
+                    ));
+                }
+            }
         }
 
         // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.
@@ -622,18 +636,16 @@ pub fn execute_restore_with<S: RescueSink>(
         // re-derive the remaining husks — an interrupted husk pass would leak
         // empty directories forever. The derivation's own guards (surviving
         // manifest entries, unreadable directories, boundaries) are unchanged.
-        let (emptied_for_husks, _kept_derive) = crate::describe::derive_emptied_directories(
-            authority,
-            &plan.delete_paths,
-            &plan.entries,
-        )
-        .map_err(|e| {
-            refusal(
-                "restore/emptied-derive-failed",
-                e.to_string(),
-                JsonObject::new(),
-            )
-        })?;
+        let doomed = listed_deletes(site.apfs, &plan.delete_paths);
+        let (emptied_for_husks, _kept_derive) =
+            crate::describe::derive_emptied_directories(authority, &doomed, &plan.entries)
+                .map_err(|e| {
+                    refusal(
+                        "restore/emptied-derive-failed",
+                        e.to_string(),
+                        JsonObject::new(),
+                    )
+                })?;
         let husks = husk_finalize::phase_husk_pass(&site, &emptied_for_husks)?;
         crash_point("restore:husks-done-complete-pending");
 
@@ -728,10 +740,10 @@ fn phase_dry_run(
     // Returns before any requirement only a destructive run has — no
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
-    let announcement = build_announcement(authority, plan)?;
+    let (announcement, _) = build_announcement(authority, plan)?;
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
-    preflight::refuse_if_blocked(authority, plan, &announcement)?;
+    preflight::refuse_if_blocked(authority, &announcement)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     Ok(ExecuteOutcome {
         rescue_head: None,
@@ -791,10 +803,25 @@ fn open_control_dir(
 
 /// One derivation for dry run AND real run: what the user was shown and
 /// what will be refused-or-done are the same object.
+fn listed_deletes<'a>(
+    bindings: Option<&apfs::Bindings>,
+    paths: &'a [String],
+) -> std::borrow::Cow<'a, [String]> {
+    match bindings {
+        Some(apfs) => paths
+            .iter()
+            .map(|path| apfs.delete_spelling(path).to_string())
+            .collect::<Vec<_>>()
+            .into(),
+        None => paths.into(),
+    }
+}
+
 fn build_announcement(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
-) -> Result<Announcement, CheckpointError> {
+) -> Result<(Announcement, Option<apfs::Bindings>), CheckpointError> {
+    let apfs = apfs::Bindings::probe(authority, plan)?;
     let root_label = authority.root_real().to_string_lossy().to_string();
     let mut announcement = describe_delete_set(
         authority,
@@ -819,7 +846,8 @@ fn build_announcement(
         )
     })?;
     wd.apply_to(&mut announcement);
-    let doomed = announcement.delete_paths();
+    let planned_deletes = announcement.delete_paths();
+    let doomed = listed_deletes(apfs.as_ref(), &planned_deletes);
     let report = derive_emptied_directories(authority, &doomed, &plan.entries).map_err(|e| {
         refusal(
             "restore/emptied-derive-failed",
@@ -837,7 +865,7 @@ fn build_announcement(
                 expected_root_id: ro.expected_root_id.clone(),
                 actual_root_id: ro.actual_root_id.clone(),
             });
-    Ok(announcement)
+    Ok((announcement, apfs))
 }
 
 #[cfg(test)]

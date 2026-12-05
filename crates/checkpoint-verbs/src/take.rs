@@ -265,7 +265,7 @@ pub fn take_files_with(
                 &store_root,
                 &floor_paths,
                 fold_names,
-                apfs,
+                mac_authority.as_ref(),
             )
             .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
             if again != *recorded {
@@ -279,7 +279,7 @@ pub fn take_files_with(
             &store_root,
             &floor_paths,
             fold_names,
-            apfs,
+            mac_authority.as_ref(),
         )?,
     };
     let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
@@ -431,9 +431,9 @@ pub fn take_files_with(
     }
 
     // THE RESCUE COVERS EVERYTHING AT RISK, and its ignore set is the
-    // SOURCE checkpoint's rather than this tree's: the only paths a take
-    // can destroy are paths in the source manifest, and a path in that
-    // manifest was by construction not ignored when it was captured.
+    // SOURCE checkpoint's rather than this tree's. On macOS the executor
+    // also passes the listed spellings of the affected paths, which can
+    // match an ignore pattern the manifest spelling did not match.
     // ONE RESTORE AT A TIME: the guard is taken here, once the person has said
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the

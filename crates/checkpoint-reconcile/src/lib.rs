@@ -134,6 +134,16 @@ pub struct RescueRef {
 /// protects nobody.
 pub trait RescueSink {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
+
+    /// Capture with the listed paths a restore will need to find in the
+    /// rescue. Sinks that capture the whole tree can use the default.
+    fn capture_with_required_paths(
+        &self,
+        root: &Path,
+        _required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        self.capture(root)
+    }
 }
 
 /// The reference a [`RescueSink`] returns when the directory held nothing.
@@ -269,6 +279,11 @@ impl LiveTreeAuthority {
     /// Re-witness the root binding before each destructive phase.
     pub fn revalidate_binding(&self) -> Result<(), CheckpointError> {
         self.rooted.revalidate_binding()
+    }
+
+    /// Verify that another spelling of the root opens this held directory.
+    pub fn assert_root_path(&self, path: &Path) -> Result<(), CheckpointError> {
+        self.rooted.assert_path_binding(path)
     }
 
     /// The witnessed identity as a stable string for intent records.

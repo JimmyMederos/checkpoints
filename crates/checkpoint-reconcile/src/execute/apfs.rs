@@ -57,8 +57,8 @@ fn list(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Alias {
-    requested: String,
+struct ComponentBinding {
+    alias: Option<String>,
     listed: String,
     identity: Identity,
 }
@@ -66,7 +66,7 @@ struct Alias {
 #[derive(Debug, PartialEq, Eq)]
 struct Target {
     path: String,
-    aliases: Vec<Alias>,
+    components: Vec<ComponentBinding>,
     existing_leaf: Option<Identity>,
     /// First prefix that may be created in the write pass.
     vacant: Option<String>,
@@ -89,7 +89,12 @@ struct Probe<'a> {
 impl Probe<'_> {
     fn check_boundary(&self, path: &str, write: bool) -> Result<(), CheckpointError> {
         let root = self.authority.root_real();
-        let boundary = crate::resolve::boundary_for(
+        let check = if write {
+            crate::resolve::write_boundary_for
+        } else {
+            crate::resolve::boundary_for
+        };
+        let boundary = check(
             &root.join(path),
             root,
             self.plan.store_root_real.as_deref(),
@@ -123,7 +128,7 @@ impl Probe<'_> {
         let root = self.authority.rooted();
         let mut parent = String::new();
         let mut parts = path.split('/').peekable();
-        let mut aliases = Vec::new();
+        let mut components = Vec::new();
         let mut vacant = None;
         let mut existing_leaf = None;
         while let Some(name) = parts.next() {
@@ -161,9 +166,9 @@ impl Probe<'_> {
                 // binding before the write pass creates a new directory.
                 if write && doomed.contains(listed.as_str()) {
                     vacant = Some(listed.clone());
-                } else if requested != listed {
-                    aliases.push(Alias {
-                        requested,
+                } else {
+                    components.push(ComponentBinding {
+                        alias: (requested != listed).then_some(requested),
                         listed: listed.clone(),
                         identity: witness,
                     });
@@ -171,13 +176,11 @@ impl Probe<'_> {
                 parent = listed;
                 break;
             }
-            if requested != listed {
-                aliases.push(Alias {
-                    requested,
-                    listed: listed.clone(),
-                    identity: witness,
-                });
-            }
+            components.push(ComponentBinding {
+                alias: (requested != listed).then_some(requested),
+                listed: listed.clone(),
+                identity: witness,
+            });
             parent = listed;
         }
         for part in parts {
@@ -189,7 +192,7 @@ impl Probe<'_> {
         }
         Ok(Target {
             path: parent,
-            aliases,
+            components,
             existing_leaf,
             vacant,
         })
@@ -257,18 +260,20 @@ impl Bindings {
             self.deletes.get(path)
         }
         .ok_or_else(|| unproven(path))?;
-        if let Some(witness) = target.existing_leaf {
-            if identity(root, &target.path)? != Some(witness) {
-                return Err(unproven(path));
-            }
-        }
-        for alias in &target.aliases {
-            let (parent, name) = alias.listed.rsplit_once('/').unwrap_or(("", &alias.listed));
-            if identity(root, &alias.requested)? != Some(alias.identity)
-                || identity(root, &alias.listed)? != Some(alias.identity)
+        for binding in &target.components {
+            let (parent, name) = binding
+                .listed
+                .rsplit_once('/')
+                .unwrap_or(("", &binding.listed));
+            if identity(root, &binding.listed)? != Some(binding.identity)
                 || list(root, parent, self.policy)?.find(self.policy, name) != Ok(Some(name))
             {
-                return Err(unproven(&alias.requested));
+                return Err(unproven(&binding.listed));
+            }
+            if let Some(alias) = &binding.alias {
+                if identity(root, alias)? != Some(binding.identity) {
+                    return Err(unproven(alias));
+                }
             }
         }
         if let Some(vacant) = &target.vacant {
@@ -282,20 +287,54 @@ impl Bindings {
                 .chain(std::iter::once((target.path.len(), "")))
             {
                 let prefix = &target.path[..end];
-                let Some(found) = identity(root, prefix)? else {
-                    break;
-                };
                 let (parent, name) = prefix.rsplit_once('/').unwrap_or(("", prefix));
-                if list(root, parent, self.policy)?.find(self.policy, name) != Ok(Some(name))
-                    || !write
-                    || end == target.path.len()
-                    || found.kind != EntryKind::Dir
-                {
-                    return Err(unproven(prefix));
+                let names = list(root, parent, self.policy)?;
+                let found = names.find(self.policy, name);
+                match (identity(root, prefix)?, found) {
+                    (None, Ok(None)) => break,
+                    (Some(found), Ok(Some(listed)))
+                        if write
+                            && end != target.path.len()
+                            && found.kind == EntryKind::Dir
+                            && listed == name => {}
+                    (Some(directory), Ok(None))
+                        if write
+                            && end != target.path.len()
+                            && directory.kind == EntryKind::Dir
+                            // Another writer in this run can create a shared
+                            // parent between the listing and the lookup.
+                            && list(root, parent, self.policy)?.find(self.policy, name)
+                                == Ok(Some(name)) => {}
+                    _ => return Err(unproven(prefix)),
                 }
             }
         }
         Ok(&target.path)
+    }
+
+    /// Listed spelling from admission, usable even after the leaf is gone.
+    pub(super) fn delete_spelling<'a>(&'a self, path: &'a str) -> &'a str {
+        self.deletes
+            .get(path)
+            .map_or(path, |target| target.path.as_str())
+    }
+
+    /// Existing files and links exposed to the write and delete passes.
+    pub(super) fn required_rescue_paths(&self) -> Vec<&str> {
+        let mut paths: Vec<_> = self
+            .writes
+            .values()
+            .chain(self.deletes.values())
+            .filter(|target| {
+                target
+                    .existing_leaf
+                    .is_some_and(|leaf| matches!(leaf.kind, EntryKind::File | EntryKind::Symlink))
+            })
+            .map(|target| target.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
     }
 
     pub(super) fn check_husk(

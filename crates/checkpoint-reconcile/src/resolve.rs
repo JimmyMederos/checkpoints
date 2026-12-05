@@ -75,23 +75,14 @@ pub(crate) fn boundary_for(
         })
         .collect::<Vec<_>>()
         .join("/");
-    if let Some(apfs) = apfs {
-        let contains = |dir: &Path| apfs.strip_boundary_prefix(dir, resolved).is_some();
-        if store_root_real.is_some_and(contains) {
-            return Some("checkpoint-store".to_string());
-        }
-        if floor_paths.iter().any(|floor| contains(floor)) {
-            return Some("state-lane-floor".to_string());
-        }
-        return apfs.protected_metadata_name(&joined).map(str::to_string);
-    }
     let judge = |fold: bool| -> Option<String> {
         let inside = |dir: &Path| {
-            if fold {
-                is_inside_dir_any_case(dir, resolved)
-            } else {
-                is_inside_dir(dir, resolved)
-            }
+            apfs.is_some_and(|apfs| apfs.strip_boundary_prefix(dir, resolved).is_some())
+                || if fold {
+                    is_inside_dir_any_case(dir, resolved)
+                } else {
+                    is_inside_dir(dir, resolved)
+                }
         };
         if store_root_real.is_some_and(inside) {
             return Some("checkpoint-store".to_string());
@@ -99,13 +90,20 @@ pub(crate) fn boundary_for(
         if floor_paths.iter().any(|floor| inside(floor)) {
             return Some("state-lane-floor".to_string());
         }
-        let protected = if fold {
-            checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
-        } else {
-            checkpoint_format::layout::protected_metadata_name(&joined)
-        };
+        let protected = apfs
+            .and_then(|apfs| apfs.protected_metadata_name(&joined))
+            .or_else(|| {
+                if fold {
+                    checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
+                } else {
+                    checkpoint_format::layout::protected_metadata_name(&joined)
+                }
+            });
         protected.map(str::to_string)
     };
+    if apfs.is_some() {
+        return judge(names.refuses_aliases());
+    }
     if names.folds_boundaries() {
         return judge(true);
     }
@@ -144,7 +142,7 @@ pub(crate) fn write_boundary_for(
     ) {
         return Some(boundary);
     }
-    if apfs.is_some() || !names.refuses_aliases() {
+    if !names.refuses_aliases() {
         return None;
     }
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);

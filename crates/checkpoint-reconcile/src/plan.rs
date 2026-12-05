@@ -551,7 +551,7 @@ pub fn plan_reconcile(
     // anyway wrote part of the tree and then stopped on the first such name
     // (`UNKNOWN: rename failed`), leaving an interrupted restore behind
     // (docs/HAZARDS.md W5, W4).
-    if policy.apfs_names.is_none() && policy.ntfs_names {
+    if policy.ntfs_names {
         let mut unwritable: Vec<(&str, &'static str)> = source
             .entries()
             .iter()
@@ -606,7 +606,7 @@ pub fn plan_reconcile(
     // CVE-2014-9390 / CVE-2019-1353 class, docs/HAZARDS.md W23). Which long
     // name an alias stands for cannot be known from the manifest, so every
     // short-name-shaped component is refused, before the first effect.
-    if policy.apfs_names.is_none() && (policy.refuse_aliases || policy.ntfs_names) {
+    if policy.refuse_aliases || policy.ntfs_names {
         let mut aliases: Vec<&str> = source
             .entries()
             .iter()
@@ -655,7 +655,9 @@ pub fn plan_reconcile(
     // --- case-insensitive destinations cannot hold manifest paths that fold
     // to the same name. The fold is NTFS's, per code point (see
     // `checkpoint_fs::ntfs::fold_for_ntfs`): `str::to_lowercase` is not it.
-    if policy.apfs_names.is_none() && policy.case_insensitive {
+    if policy.case_insensitive
+        && (policy.apfs_names.is_none() || policy.ntfs_names || policy.refuse_aliases)
+    {
         let paths: Vec<&str> = source
             .entries()
             .iter()
