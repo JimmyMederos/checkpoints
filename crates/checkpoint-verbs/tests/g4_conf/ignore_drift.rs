@@ -6,7 +6,7 @@ use super::common::{
     capture_files, epoch_ms, name_head, open_store, rescue_heads, seed_tree, set_current,
     write_file, FileRow, TempDir,
 };
-use super::support::{args, authority, files_payload, FakeRescue, THRESHOLDS};
+use super::support::{authority, files_payload, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // IGNORE-SET DRIFT — restore torture law 1, split into its honest halves.
@@ -58,7 +58,7 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
     let refused = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -67,6 +67,15 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
     )
     .unwrap_err();
     assert_eq!(refused.code, "restore/changed-after-rescue");
+    #[cfg(target_os = "macos")]
+    assert!(
+        refused
+            .message
+            .contains("the rescue did not capture \"extra.txt\""),
+        "{}",
+        refused.message
+    );
+    #[cfg(not(target_os = "macos"))]
     assert!(
         refused.message.contains("extra.txt") && refused.message.contains(".ckptignore"),
         "{}",

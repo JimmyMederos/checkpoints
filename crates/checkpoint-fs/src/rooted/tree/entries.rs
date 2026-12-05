@@ -158,6 +158,16 @@ impl<D: DirHandle> RootedDir<D> {
     /// instead of chmodding the link's target (A3). `Ok(None)` = absent
     /// (C8); a non-regular file is `fs/type-mismatch`.
     pub fn chmod(&self, rel: &str, mode: u32) -> Result<Option<()>, CheckpointError> {
+        self.chmod_file(rel, mode, false)
+    }
+
+    /// Apply the mode and fsync the same no-follow regular file handle.
+    #[cfg(target_os = "macos")]
+    pub fn chmod_durable(&self, rel: &str, mode: u32) -> Result<Option<()>, CheckpointError> {
+        self.chmod_file(rel, mode, true)
+    }
+
+    fn chmod_file(&self, rel: &str, mode: u32, _sync: bool) -> Result<Option<()>, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (dir, last) = match self.walk_parent(&components, rel)? {
             Some(pair) => pair,
@@ -172,6 +182,29 @@ impl<D: DirHandle> RootedDir<D> {
             }
             Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        #[cfg(target_os = "macos")]
+        if _sync {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file = match dir.open_file(name) {
+                Ok(file) => file,
+                Err(e) if is_absent(&e) => return Ok(None),
+                Err(e) if nofollow_refused(&e) => {
+                    return Err(type_mismatch(rel, "regular file", "symlink"));
+                }
+                Err(e) => return Err(io_err(e, "open file for chmod", rel)),
+            };
+            let metadata = file
+                .metadata()
+                .map_err(|e| io_err(e, "inspect opened file", rel))?;
+            if !metadata.is_file() {
+                return Err(type_mismatch(rel, "regular file", "non-regular entry"));
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(mode & MODE_MASK))
+                .map_err(|e| io_err(e, "chmod", rel))?;
+            crate::sync_regular_file(&file).map_err(|e| io_err(e, "fsync file", rel))?;
+            return Ok(Some(()));
         }
         match dir.chmod(name, mode & MODE_MASK) {
             Ok(()) => Ok(Some(())),

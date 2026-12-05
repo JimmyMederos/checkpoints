@@ -18,6 +18,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
+pub use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::{
     inspect_intent_in_store, interrupted_restore_advice, release_record_by_hand,
     unreadable_intent_advice, Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
@@ -57,21 +58,9 @@ impl RestoreRun {
     pub fn is_resolution(&self) -> bool {
         self.supersede.is_some()
     }
-}
 
-/// Which resolution the person asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Resolution {
-    Continue,
-    Abort,
-}
-
-impl Resolution {
-    pub fn flag(self) -> &'static str {
-        match self {
-            Resolution::Continue => "--continue",
-            Resolution::Abort => "--abort",
-        }
+    pub(crate) fn is_abort(&self) -> bool {
+        self.basis == Some("abort")
     }
 }
 

@@ -720,11 +720,15 @@ impl Publisher {
             AddressVerdict::Verified => {
                 // The occupant is not ours: whoever wrote it may have died
                 // between its rename and the shard directory fsync, and the
-                // caller is about to name it in something durable. One
-                // fsync makes the entry we are relying on durable too.
+                // caller is about to name it in something durable.
+                #[cfg(not(target_os = "macos"))]
                 self.root
                     .sync_directory(&format!("objects/{}", hash.shard()))?;
+                #[cfg(target_os = "macos")]
+                self.sync_reused_publication(&format!("objects/{}", hash.shard()))?;
                 crate::seam::crash_point("save:dest-synced");
+                #[cfg(target_os = "macos")]
+                self.root.revalidate_binding()?;
                 return Ok(PublishedReceipt {
                     hash,
                     size,
@@ -779,6 +783,17 @@ impl Publisher {
             deduped: false,
             repaired,
         })
+    }
+
+    /// An earlier rename may be visible even though a directory barrier
+    /// failed. Recheck both rename parents and the destination ancestry
+    /// before issuing a receipt for an existing publication.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_reused_publication(&self, parent: &str) -> Result<(), CheckpointError> {
+        self.root.sync_directory(parent)?;
+        self.root.sync_directory_if_present("tmp")?;
+        self.root.sync_ancestor_directories(parent)?;
+        self.root.revalidate_binding()
     }
 }
 

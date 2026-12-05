@@ -26,7 +26,8 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, ExecuteOutcome, RestoreContext,
+    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, ExecuteOutcome,
+    RestoreContext,
 };
 use checkpoint_store::Publisher;
 
@@ -253,16 +254,15 @@ pub fn restore_files(
         floor_paths: planned.plan.floor_paths.clone(),
         ignore: Some(payload_ignore_set(&payload)?),
     };
-    let executed = execute_restore_with(
+    let execute = if request.run.is_abort() {
+        execute_restore_abort
+    } else {
+        execute_restore_with
+    };
+    let executed = execute(
         &authority,
         &planned.plan,
-        &ExecuteArgs {
-            control_dir,
-            // The executor reads and writes the record only through the
-            // `restore/` the guard was taken in (HAZARDS R19).
-            control: Some(guard.control()),
-            dry_run: false,
-        },
+        &ExecuteArgs::held(control_dir, guard.control()),
         Some(&token),
         Some(&rescue),
         Some(&blobs),

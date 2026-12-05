@@ -82,6 +82,17 @@ pub(crate) fn phase_write_pass(
         )
     })?;
     intent.phase = RestorePhase::Writing;
+    #[cfg(target_os = "macos")]
+    if let Some(lineage) = intent.lineage.as_mut().filter(|_| {
+        site.plan
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, ManifestEntry::File { mode: Some(_), .. }))
+    }) {
+        // If an in-place chmod reaches the inode but its fsync fails, a
+        // later attempt must not trust the mode it reads from cache.
+        lineage.durability_unconfirmed = true;
+    }
     crate::describe::record_intent_at(site.control, intent)?;
     crash_point("restore:deletes-done-writes-pending");
 

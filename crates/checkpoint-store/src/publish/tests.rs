@@ -5,14 +5,18 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 
-struct TempRoot(PathBuf);
+pub(super) struct TempRoot(pub(super) PathBuf);
 
 impl TempRoot {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
         let path = std::env::temp_dir().join(format!(
-            "ckpt-store-publish-{}-{}",
+            "ckpt-store-publish-{}-{}-{}",
             std::process::id(),
+            now.as_nanos(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&path).unwrap();

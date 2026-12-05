@@ -3,7 +3,7 @@ use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{write_file, TempDir};
-use super::support::{args, authority, FakeRescue, THRESHOLDS};
+use super::support::{authority, FakeRescue, FixtureControl, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // LINK ESCAPE — restore torture law 3 (TOCTOU). Two sides.
@@ -50,7 +50,7 @@ fn link_escape_refuses_at_effect_time() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -120,7 +120,7 @@ fn link_escape_delete_side_refuses_at_effect_time() {
     let err = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -188,7 +188,7 @@ fn doomed_link_unlinked_as_link_target_survives() {
     let outcome = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         None,
@@ -209,15 +209,15 @@ fn doomed_link_unlinked_as_link_target_survives() {
 
 /// CONTAINMENT BATTERY for the delete pass's remaining shapes:
 ///   (a) `..` TRAVERSAL: a planned delete of "../evil" can never reach the
-///       filesystem — the C5 gate refuses the shape (`fs/path-invalid`)
-///       through resolve-before-touch at effect time, before any unlink;
+///       filesystem — path admission or the delete resolver refuses it
+///       before any unlink;
 ///   (b) ABSENT PARENT: "ghost/f.txt" resolves as Gone (the parent chain
 ///       is absent, so the entry provably is too) and is SKIPPED, no error;
 ///   (c) SHARED-PREFIX TRAP: deleting "doomed.txt" must not touch
 ///       "doomed.txt.bak" — prefix sharing is not subtree deletion.
 #[test]
 fn containment_battery_dotdot_absent_prefix() {
-    // ---- (a) ../evil refuses at effect time, outside-root family ----
+    // ---- (a) ../evil refuses before unlink ----
     let a = TempDir::new("contain-dotdot");
     write_file(&a.0.join("precious.txt"), b"stay");
     let plan = RestorePlan {
@@ -233,23 +233,29 @@ fn containment_battery_dotdot_absent_prefix() {
     let auth = authority(&a.0);
     let control = a.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    // accept_unusual=true: the ONLY thing under test is the effect-time
-    // traversal refusal, not the cannot-assess escalation (which fires
-    // first, separately pinned by the ceremony rungs).
-    let token = confirm_plan(&auth, &plan, None, THRESHOLDS, true).unwrap();
-    let err = execute_restore::<FakeRescue>(
-        &auth,
-        &plan,
-        &args(&control),
-        Some(&token),
-        Some(&FakeRescue),
-        None,
-        None,
-        THRESHOLDS,
-    )
-    .unwrap_err();
+    // APFS checks the path shape during consent measurement. The other
+    // backends reach the same refusal through the delete resolver.
+    let err = confirm_plan(&auth, &plan, None, THRESHOLDS, true)
+        .and_then(|token| {
+            execute_restore::<FakeRescue>(
+                &auth,
+                &plan,
+                &FixtureControl::new(&control).args(false),
+                Some(&token),
+                Some(&FakeRescue),
+                None,
+                None,
+                THRESHOLDS,
+            )
+        })
+        .unwrap_err();
+    let expected = if auth.apfs_names().is_some() {
+        "fs/apfs-name-unwritable"
+    } else {
+        "fs/path-invalid"
+    };
     assert_eq!(
-        err.code, "fs/path-invalid",
+        err.code, expected,
         "the ..-shaped delete path must refuse before any syscall: {:?}",
         err.message
     );
@@ -275,7 +281,7 @@ fn containment_battery_dotdot_absent_prefix() {
     let outcome_b = execute_restore::<FakeRescue>(
         &auth_b,
         &plan_b,
-        &args(&control_b),
+        &FixtureControl::new(&control_b).args(false),
         Some(&token_b),
         Some(&FakeRescue),
         None,
@@ -308,7 +314,7 @@ fn containment_battery_dotdot_absent_prefix() {
     let outcome_c = execute_restore::<FakeRescue>(
         &auth_c,
         &plan_c,
-        &args(&control_c),
+        &FixtureControl::new(&control_c).args(false),
         Some(&token_c),
         Some(&FakeRescue),
         None,

@@ -62,6 +62,22 @@ pub const PACK_MERGE_BYTES_PER_SAVE: u64 = 64 * 1024 * 1024;
 /// loads every index), and one call may merge up to [`PACK_TARGET_BYTES`].
 pub const PACK_MERGE_HARD_LIMIT: usize = 4 * PACK_MERGE_TRIGGER;
 
+#[cfg(target_os = "macos")]
+const CONSOLIDATION_NOT_DURABLE: &str = "pack/consolidation-not-durable";
+
+#[cfg(target_os = "macos")]
+fn consolidation_not_durable(
+    error: CheckpointError,
+    operation: &str,
+    outcome: &str,
+) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        CONSOLIDATION_NOT_DURABLE,
+        format!("could not {operation} ({error}); {outcome}"),
+        JsonObject::from([("cause", JsonValue::from(error.code))]),
+    )
+}
+
 /// Milliseconds since the Unix epoch (0 if the clock is before it).
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -204,6 +220,25 @@ pub(super) struct PackDirState {
     pub(super) created: Option<bool>,
     /// A pack was renamed into place: the directory needs its fsync.
     pub(super) dirty: bool,
+    /// Held staging parents for deferred pack and loose-object renames.
+    #[cfg(target_os = "macos")]
+    staging_parents: std::collections::BTreeMap<(u64, u64), checkpoint_fs::PlatformRootedDir>,
+}
+
+#[cfg(target_os = "macos")]
+impl PackDirState {
+    pub(super) fn track_staging_parent(
+        &mut self,
+        staged: &StagedPublication<'_, PlatformDir>,
+    ) -> Result<(), CheckpointError> {
+        let id = staged.staging_parent_identity()?;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.staging_parents.entry((id.device, id.inode))
+        {
+            entry.insert(staged.hold_staging_parent()?);
+        }
+        Ok(())
+    }
 }
 
 /// What [`Publisher::consolidate_packs`] did.
@@ -277,7 +312,7 @@ impl Publisher {
     /// Make a finished pack durable and visible: fsync the file, then
     /// rename it no-replace into `objects/pack/`. `seams` selects the
     /// batch's crash seams (`save:pack-*`). The directory fsync is the
-    /// caller's, once per batch ([`Publisher::sync_pack_dir`]).
+    /// caller's, once per batch ([`Publisher::sync_pack_dirs`]).
     pub(super) fn finalize_pack(
         &self,
         pack: FinishedPack<'_>,
@@ -288,6 +323,8 @@ impl Publisher {
             crate::seam::crash_point("save:pack-written-unsynced");
         }
         pack.staged.sync_file()?;
+        #[cfg(target_os = "macos")]
+        state.track_staging_parent(&pack.staged)?;
         if seams {
             crate::seam::crash_point("save:pack-synced-unrenamed");
         }
@@ -295,20 +332,11 @@ impl Publisher {
             state.created = Some(self.root.metadata(PACK_DIR)?.is_none());
         }
         let file_name = format!("{}.pack", pack.name);
-        let rel = format!("{PACK_DIR}/{file_name}");
-        if self.root.metadata(&rel)?.is_some() {
-            // Same name = same index bytes = same content set: keep theirs.
-            pack.staged.discard();
-        } else if let Err(error) = pack.staged.promote_noreplace(
-            PACK_DIR,
+        self.promote_pack(
+            pack.staged,
             &file_name,
             checkpoint_fs::PublishOptions::ATOMIC_ONLY,
-        ) {
-            // Lost a race to an identical pack: also fine.
-            if self.root.metadata(&rel)?.is_none() {
-                return Err(error);
-            }
-        }
+        )?;
         state.dirty = true;
         if seams {
             crate::seam::crash_point("save:pack-renamed-dir-unsynced");
@@ -316,14 +344,43 @@ impl Publisher {
         Ok(pack.name)
     }
 
-    /// fsync `objects/pack/`, making every renamed pack durable. When
-    /// `state.created`, `objects/` gained the `pack/` entry and its own fsync
-    /// is the caller's (the batch always syncs `objects/` last).
-    pub(super) fn sync_pack_dir(&self, state: &PackDirState) -> Result<(), CheckpointError> {
-        if !state.dirty {
-            return Ok(());
+    fn promote_pack(
+        &self,
+        staged: StagedPublication<'_, PlatformDir>,
+        file_name: &str,
+        options: checkpoint_fs::PublishOptions<'_>,
+    ) -> Result<(), CheckpointError> {
+        let rel = format!("{PACK_DIR}/{file_name}");
+        if self.root.metadata(&rel)?.is_some() {
+            // Same name = same index bytes = same content set: keep theirs.
+            staged.discard();
+        } else if let Err(error) = staged.promote_noreplace(PACK_DIR, file_name, options) {
+            // Only a collision reported by the rename itself can be a
+            // lost race. Post-rename verification failures still refuse.
+            #[cfg(target_os = "macos")]
+            if error.kind != checkpoint_format::ErrorKind::Io
+                || error.code != "EEXIST"
+                || error.detail.get("op").and_then(JsonValue::as_str) != Some("promote")
+            {
+                return Err(error);
+            }
+            if self.root.metadata(&rel)?.is_none() {
+                return Err(error);
+            }
         }
-        self.root.sync_directory(PACK_DIR)?;
+        Ok(())
+    }
+
+    /// Sync the held staging parents on macOS and `objects/pack/` when used.
+    /// A caller that may create `pack/` also syncs `objects/`.
+    pub(super) fn sync_pack_dirs(&self, state: &PackDirState) -> Result<(), CheckpointError> {
+        #[cfg(target_os = "macos")]
+        for parent in state.staging_parents.values() {
+            parent.sync_held_directory()?;
+        }
+        if state.dirty {
+            self.root.sync_directory(PACK_DIR)?;
+        }
         Ok(())
     }
 
@@ -386,6 +443,20 @@ impl Publisher {
         Ok(report)
     }
 
+    /// Consolidation runs after the save already has a durable receipt.
+    pub(crate) fn consolidate_after_save(&self, lock: &crate::lock::StoreLock) {
+        let result = self.consolidate_packs(lock);
+        #[cfg(target_os = "macos")]
+        if let Err(error) = result {
+            if error.code == CONSOLIDATION_NOT_DURABLE {
+                use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
+                record_late_warning(LateWarning::Typed(error));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = result;
+    }
+
     fn merge_group(&self, set: &PackSet, group: &[usize]) -> Result<MergeStep, CheckpointError> {
         // One entry per distinct hash: the first copy, the OLDEST timestamp.
         let mut chosen: HashKeyed<(usize, IndexEntry, u64)> = HashKeyed::default();
@@ -421,8 +492,21 @@ impl Publisher {
             return Ok(MergeStep::Merged { removed: 0 });
         };
         let mut state = PackDirState::default();
-        let output = self.finalize_pack(finished, &mut state, false)?;
-        self.sync_pack_dir(&state)?;
+        let replacement = self
+            .finalize_pack(finished, &mut state, false)
+            .and_then(|output| {
+                self.sync_pack_dirs(&state)?;
+                Ok(output)
+            });
+        #[cfg(target_os = "macos")]
+        let replacement = replacement.map_err(|error| {
+            consolidation_not_durable(
+                error,
+                "make the replacement pack durable",
+                "the input packs were preserved",
+            )
+        });
+        let output = replacement?;
         crate::seam::crash_point("pack:merged-inputs-present");
         let mut removed = 0;
         for &pack_index in group {
@@ -441,6 +525,15 @@ impl Publisher {
             }
         }
         crate::seam::crash_point("pack:merged-inputs-removed-dir-unsynced");
+        #[cfg(target_os = "macos")]
+        self.root.sync_directory(PACK_DIR).map_err(|error| {
+            consolidation_not_durable(
+                error,
+                "sync the pack directory after removing the input packs",
+                "the replacement pack is durable and redundant input packs may reappear",
+            )
+        })?;
+        #[cfg(not(target_os = "macos"))]
         let _ = self.root.sync_directory(PACK_DIR);
         Ok(MergeStep::Merged { removed })
     }
@@ -493,7 +586,7 @@ impl Publisher {
         };
         let mut state = PackDirState::default();
         self.finalize_pack(finished, &mut state, false)?;
-        self.sync_pack_dir(&state)?;
+        self.sync_pack_dirs(&state)?;
         Ok(Rewrite::Replaced)
     }
 }
@@ -506,6 +599,9 @@ enum MergeStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    mod macos;
 
     #[test]
     fn plan_merges_the_two_smallest_then_geometric_peers() {

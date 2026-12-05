@@ -24,7 +24,8 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
+    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
+    RestorePlan,
 };
 use checkpoint_store::Publisher;
 
@@ -461,14 +462,13 @@ pub fn take_files_with(
             crate::payload::IgnoreContext::Take,
         )?),
     };
-    let real_args = ExecuteArgs {
-        control_dir: store_root.join("restore"),
-        // The executor reads and writes the record only through the
-        // `restore/` the guard was taken in (HAZARDS R19).
-        control: Some(guard.control()),
-        dry_run: false,
+    let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
+    let execute = if run.is_abort() {
+        execute_restore_abort
+    } else {
+        execute_restore_with
     };
-    let taken = execute_restore_with(
+    let taken = execute(
         &authority,
         plan,
         &real_args,

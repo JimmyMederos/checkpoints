@@ -1,6 +1,13 @@
 //! Durable restore-intent state, exact serialization, and inspection.
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::PlatformRootedDir;
+use std::path::Path;
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod control;
+#[cfg(target_os = "macos")]
+pub(crate) use control::{inspect_control_at, open_control_at};
 
 // THE DURABLE RESTORE INTENT — the FULL contract. These fields bind a
 // resume to the prior rescue, plan,
@@ -139,6 +146,10 @@ pub struct Lineage {
     /// read correctly (docs/HAZARDS.md H132). Carried by every pass until one
     /// completes. Written only when true (`durability_unconfirmed`).
     pub durability_unconfirmed: bool,
+    /// Namespace directory paths carried across interrupted macOS attempts.
+    /// Their ancestors are derived at the barrier. `None` means no set was
+    /// recorded; `Some([])` means the attempt has no directory work.
+    pub durability_dirs: Option<Vec<String>>,
 }
 
 impl Lineage {
@@ -184,6 +195,12 @@ impl Lineage {
         o.set("attempt", JsonValue::Int(attempt));
         if self.durability_unconfirmed {
             o.set("durability_unconfirmed", JsonValue::Bool(true));
+        }
+        if let Some(dirs) = &self.durability_dirs {
+            o.set(
+                "durability_dirs",
+                JsonValue::Array(dirs.iter().map(|p| jstr(p)).collect()),
+            );
         }
         Ok(JsonValue::Object(o))
     }
@@ -272,6 +289,24 @@ impl Lineage {
                 Some(_) => {
                     return Err("intent.lineage.durability_unconfirmed is not a boolean".to_string())
                 }
+            },
+            durability_dirs: match obj.get("durability_dirs") {
+                None => None,
+                Some(JsonValue::Array(dirs)) => Some(
+                    dirs.iter()
+                        .map(|dir| {
+                            let dir = dir
+                                .as_str()
+                                .ok_or("intent.lineage.durability_dirs entry is not a string")?;
+                            if !dir.is_empty() {
+                                checkpoint_fs::validate_rel_path(dir)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            Ok(dir.to_string())
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                ),
+                Some(_) => return Err("intent.lineage.durability_dirs is not an array".into()),
             },
         })
     }
@@ -494,8 +529,9 @@ impl RestoreInspection {
     }
 }
 
-/// Record an intent phase durably (control dir created recursively; two-
-/// space JSON + trailing newline). REFUSES to write
+/// Record an intent phase durably (two-space JSON + trailing newline).
+/// On macOS the parent is the existing store root, and the control
+/// directory is opened or created relative to that root. REFUSES to write
 /// internally inconsistent evidence: the strict reader must
 /// never be the only line of defense against a caller constructing
 /// Complete-without-finished_at or Rescued-with-finished_at.
@@ -520,21 +556,46 @@ pub fn record_intent(
             checkpoint_format::JsonObject::new(),
         ));
     }
-    std::fs::create_dir_all(control_dir).map_err(|e| {
-        fmt_refusal(
-            "restore/intent-record-failed",
-            e.to_string(),
-            checkpoint_format::JsonObject::new(),
-        )
-    })?;
-    let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir).map_err(|e| {
-        fmt_refusal(
-            "restore/intent-record-failed",
-            e.to_string(),
-            checkpoint_format::JsonObject::new(),
-        )
-    })?;
+    let rooted = open_control_dir(control_dir)?;
     record_intent_at(&rooted, intent)
+}
+
+/// Open the control directory for a caller that didn't supply a held guard.
+pub(crate) fn open_control_dir(path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
+    #[cfg(target_os = "macos")]
+    {
+        (|| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    checkpoint_fs::error::path_invalid(
+                        &path.to_string_lossy(),
+                        "expected a control directory name",
+                    )
+                })?;
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let store = PlatformRootedDir::open(parent)?;
+            open_control_at(&store, name)
+        })()
+        .map_err(intent_record_failed)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::create_dir_all(path).map_err(intent_record_failed)?;
+        PlatformRootedDir::open(path).map_err(intent_record_failed)
+    }
+}
+
+pub(crate) fn intent_record_failed(error: impl std::fmt::Display) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "restore/intent-record-failed",
+        error.to_string(),
+        JsonObject::new(),
+    )
 }
 
 /// [`record_intent`] through an already held control directory: the record
@@ -543,9 +604,66 @@ pub fn record_intent(
 /// writes every phase of its record this way, through the `restore/` its
 /// caller's exclusive guard was taken in (docs/HAZARDS.md R19).
 pub fn record_intent_at(
-    control: &checkpoint_fs::PlatformRootedDir,
+    control: &PlatformRootedDir,
     intent: &RestoreIntent,
-) -> Result<(), checkpoint_format::CheckpointError> {
+) -> Result<(), CheckpointError> {
+    use checkpoint_fs::PublishOptions;
+
+    write_intent(intent, |text| {
+        control.durable_write(RESTORE_INTENT_FILE, text, PublishOptions::DURABLE)?;
+        Ok(())
+    })
+}
+
+/// Publish Complete after the live-tree barrier has succeeded. A failure
+/// after the rename can roll the record back to the durable Writing phase
+/// on crash, so the caller reports success with a warning in that case.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_completed_intent(
+    control: &PlatformRootedDir,
+    intent: &RestoreIntent,
+    aborting: bool,
+) -> Result<(), CheckpointError> {
+    use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
+
+    write_intent(intent, |text| {
+        control.publish_synced_file_at_root(RESTORE_INTENT_FILE, text)
+    })?;
+    if let Err(error) = control.sync_held_directory() {
+        let resolution = if aborting {
+            Resolution::Abort
+        } else {
+            Resolution::Continue
+        };
+        let mut detail = JsonObject::from([("cause", JsonValue::from(error.code))]);
+        let recovery = match &intent.lineage {
+            Some(lineage)
+                if [VERB_LOAD, VERB_TAKE, VERB_RESTORE_FILES]
+                    .contains(&lineage.target.verb.as_str()) =>
+            {
+                let command = resolution.confirmed_command(&lineage.target.verb);
+                detail.set("recover_flag", JsonValue::from(resolution.flag()));
+                detail.set("recover", JsonValue::from(command.as_str()));
+                format!("run `{command}` to finish it")
+            }
+            _ => "see the interrupted-restore advice for manual recovery".to_string(),
+        };
+        record_late_warning(LateWarning::Typed(checkpoint_format::error::refusal(
+            "restore/intent-not-durable",
+            format!(
+                "the restore is durable, but its completion record may not survive a crash \
+                 ({error}). If a crash brings back an interrupted restore, {recovery}"
+            ),
+            detail,
+        )));
+    }
+    Ok(())
+}
+
+fn write_intent(
+    intent: &RestoreIntent,
+    publish: impl FnOnce(&[u8]) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
     use checkpoint_format::error::refusal as fmt_refusal;
     if let Err(why) = intent.validate() {
         return Err(fmt_refusal(
@@ -554,24 +672,84 @@ pub fn record_intent_at(
             checkpoint_format::JsonObject::new(),
         ));
     }
-    let rooted = control;
     let rendered = intent.to_json()?;
     let text = format!("{}\n", render_two_space(&rendered, 0));
-    use checkpoint_fs::PublishOptions;
-    rooted
-        .durable_write(
-            RESTORE_INTENT_FILE,
-            text.as_bytes(),
-            PublishOptions::DURABLE,
-        )
-        .map(|_| ())
-        .map_err(|e| {
-            fmt_refusal(
-                "restore/intent-record-failed",
-                e.to_string(),
-                checkpoint_format::JsonObject::new(),
-            )
-        })
+    #[cfg(target_os = "macos")]
+    check_intent_size(intent, text.len())?;
+    publish(text.as_bytes()).map_err(intent_record_failed)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn preflight_intent_size(
+    intent: &RestoreIntent,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    let rendered = intent.to_json()?;
+    // The record writer appends one trailing newline.
+    check_intent_size(intent, render_two_space(&rendered, 0).len() + 1)
+}
+
+#[cfg(target_os = "macos")]
+fn check_intent_size(
+    intent: &RestoreIntent,
+    encoded_bytes: usize,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    use checkpoint_fs::ByteBudget;
+
+    let limit = ByteBudget::RESTORE_INTENT.bytes as usize;
+    let mut largest = encoded_bytes;
+    if intent.phase == RestorePhase::Rescued && encoded_bytes <= limit {
+        // Check the later phases before the first live effect. Deleting and
+        // Complete each grow the phase name by one byte. Writing may add
+        // the pending flag, while Complete adds a timestamp and clears
+        // both durability fields.
+        let row_bytes = |key: &str, value: &JsonValue, depth: usize| {
+            let indent = (depth + 1) * 2;
+            indent
+                + format!("\"{key}\": ").len()
+                + render_two_space(value, depth + 1).len()
+                + ",\n".len()
+        };
+        let pending = row_bytes("durability_unconfirmed", &JsonValue::Bool(true), 1);
+        let mut complete = encoded_bytes
+            + 1
+            + row_bytes(
+                "finished_at",
+                &JsonValue::from(crate::execute::now_iso()),
+                0,
+            );
+        largest += 1; // Deleting
+        if let Some(lineage) = &intent.lineage {
+            if lineage.durability_unconfirmed {
+                complete -= pending;
+            } else {
+                largest = largest.max(encoded_bytes + pending);
+            }
+            // Only measure the omitted directory array when its removal
+            // could make a near-limit completion record fit.
+            if complete > limit {
+                if let Some(dirs) = &lineage.durability_dirs {
+                    let dirs = JsonValue::Array(
+                        dirs.iter()
+                            .map(|dir| JsonValue::from(dir.as_str()))
+                            .collect(),
+                    );
+                    complete -= row_bytes("durability_dirs", &dirs, 1);
+                }
+            }
+        }
+        largest = largest.max(complete);
+    }
+    if largest > limit {
+        return Err(checkpoint_format::error::refusal(
+            "restore/intent-too-large",
+            format!("the restore intent requires {largest} bytes, exceeding the {limit}-byte read limit"),
+            checkpoint_format::JsonObject::from([
+                ("bytes", JsonValue::Int(largest as i64)),
+                ("limit", JsonValue::Int(limit as i64)),
+            ]),
+        ));
+    }
+    Ok(())
 }
 
 /// Inspect the control directory's intent state. ENOENT reads as none; a
@@ -735,4 +913,5 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 mod advice;
 pub use advice::{
     interrupted_restore_advice, release_record_by_hand, unreadable_intent_advice, BlockedAdvice,
+    Resolution,
 };

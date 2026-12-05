@@ -2,6 +2,31 @@
 
 use super::{RestoreIntent, RestorePhase, RestoreTarget, RESTORE_INTENT_FILE};
 
+/// How to resolve an interrupted restore in the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Continue,
+    Abort,
+}
+
+impl Resolution {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Continue => "--continue",
+            Self::Abort => "--abort",
+        }
+    }
+
+    pub fn command(self, verb: &str) -> String {
+        format!("ckpt {verb} {}", self.flag())
+    }
+
+    /// The record supplies the ref, selection, and destination.
+    pub fn confirmed_command(self, verb: &str) -> String {
+        format!("{} --yes", self.command(verb))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What a person is told when an interrupted restore blocks the store.
 // ---------------------------------------------------------------------------
@@ -208,6 +233,10 @@ pub fn interrupted_restore_advice(
                           cannot write)";
     let recover = match &prior.lineage {
         Some(lineage) => {
+            let finish = Resolution::Continue.command(verb);
+            let undo = Resolution::Abort.command(verb);
+            let finish_confirmed = Resolution::Continue.confirmed_command(verb);
+            let undo_confirmed = Resolution::Abort.confirmed_command(verb);
             let scope_words = match &lineage.target.scope {
                 Some(paths) => format!("the {} path(s) it was taking", paths.len()),
                 None => "the tree".to_string(),
@@ -225,9 +254,9 @@ pub fn interrupted_restore_advice(
                 )
             };
             format!(
-                "\n  finish it: `ckpt {verb} --continue --dry-run` shows what moving to {} would \
-                 do now; `ckpt {verb} --continue --yes` does it.\n\
-                 \x20 undo it:   `ckpt {verb} --abort --dry-run`, then `ckpt {verb} --abort --yes`, \
+                "\n  finish it: `{finish} --dry-run` shows what moving to {} would \
+                 do now; `{finish_confirmed}` does it.\n\
+                 \x20 undo it:   `{undo} --dry-run`, then `{undo_confirmed}`, \
                  {back}.\n\
                  \x20 Either plans again from the files as they are now and first saves what it \
                  would replace or delete on a new rescue head, so edits made since the stop are \
@@ -315,6 +344,7 @@ mod by_hand_advice_tests {
                 later_rescues: Vec::new(),
                 attempt: 1,
                 durability_unconfirmed: false,
+                durability_dirs: None,
             }),
         }
     }

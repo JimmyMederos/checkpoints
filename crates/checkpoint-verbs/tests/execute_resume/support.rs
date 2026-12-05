@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub(super) use crate::common::FixtureControl;
 use checkpoint_format::CheckpointError;
 use checkpoint_reconcile::announce::CapturedPaths;
 use checkpoint_reconcile::execute::{execute_restore, ExecuteArgs, RestorePlan};
@@ -13,10 +14,7 @@ use checkpoint_verbs::{RescueRef, RescueSink};
 pub(super) struct TempRoot(pub(super) PathBuf);
 impl TempRoot {
     pub(super) fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ckpt-exec-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        TempRoot(p)
+        Self(crate::common::unique_temp(&format!("exec-{tag}")))
     }
 }
 impl Drop for TempRoot {
@@ -51,14 +49,6 @@ impl RescueSink for FakeRescue {
             id: None,
             digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
-    }
-}
-
-pub(super) fn args(control: &Path) -> ExecuteArgs<'static> {
-    ExecuteArgs {
-        control_dir: control.to_path_buf(),
-        control: None,
-        dry_run: false,
     }
 }
 

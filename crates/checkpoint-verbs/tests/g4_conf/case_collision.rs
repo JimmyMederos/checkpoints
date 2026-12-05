@@ -185,7 +185,7 @@ fn case_collision_stays_distinct_on_case_sensitive_platforms() {
     use checkpoint_reconcile::execute::{confirm_plan, execute_restore, RestorePlan};
 
     use super::common::TempDir;
-    use super::support::{args, authority, put_blob, FakeRescue, THRESHOLDS};
+    use super::support::{authority, put_blob, FakeRescue, FixtureControl, THRESHOLDS};
 
     let upper = b"FLAG UPPER BYTES";
     let lower = b"flag lower bytes";
@@ -227,7 +227,7 @@ fn case_collision_stays_distinct_on_case_sensitive_platforms() {
     let outcome = execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control),
+        &FixtureControl::new(&control).args(false),
         Some(&token),
         Some(&FakeRescue),
         Some(&blobs),

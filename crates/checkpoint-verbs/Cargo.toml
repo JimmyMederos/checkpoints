@@ -60,6 +60,9 @@ harness = false
 [dev-dependencies]
 sha2.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync"] }
+
 # A test makes a FIFO without spawning `mkfifo`: a forked child holds a copy of
 # every descriptor until it execs, which keeps another test's flock held.
 [target.'cfg(unix)'.dev-dependencies]

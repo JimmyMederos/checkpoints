@@ -177,10 +177,13 @@ fn control_dir(
     let path = guard_path(store_root);
     let entry = store_root.join(CONTROL_DIR);
     let at_entry = |e: &dyn std::fmt::Display| unusable(&path, &entry, e);
-    match root.metadata(CONTROL_DIR) {
+    let _was_missing = match root.metadata(CONTROL_DIR) {
         Ok(None) if missing == Missing::NothingRuns => return Ok(None),
-        Ok(None) => root.ensure_dir_all(CONTROL_DIR).map_err(|e| at_entry(&e))?,
-        Ok(Some(meta)) if meta.kind == EntryKind::Dir => {}
+        Ok(None) => {
+            root.ensure_dir_all(CONTROL_DIR).map_err(|e| at_entry(&e))?;
+            true
+        }
+        Ok(Some(meta)) if meta.kind == EntryKind::Dir => false,
         Ok(Some(meta)) => {
             return Err(at_entry(&format!(
                 "{} is a {}, not a directory; it is not followed",
@@ -189,8 +192,14 @@ fn control_dir(
             )))
         }
         Err(e) => return Err(at_entry(&e)),
-    }
+    };
     let dir = open_child(root, hold).map_err(|e| at_entry(&e))?;
+    #[cfg(target_os = "macos")]
+    if _was_missing || hold == Hold::Exclusive {
+        // An existing name can come from a first guard whose parent sync
+        // failed. Recheck it before any exclusive holder relies on it.
+        root.sync_held_directory().map_err(|e| at_entry(&e))?;
+    }
     Ok(Some(Control { dir }))
 }
 

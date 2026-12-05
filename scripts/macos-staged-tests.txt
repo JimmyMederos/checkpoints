@@ -27,15 +27,21 @@ checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5
 # Native exFAT checks in the name suites plan or preview only.
 checkpoint-reconcile macos_restore_names 9
-checkpoint-verbs macos_take_names 3
+checkpoint-reconcile macos_restore_durability 14
+checkpoint-verbs macos_take_names 5
 checkpoint-verbs restore_floors 14
+checkpoint-verbs shared_core_proof 4
+checkpoint-verbs crash_seams_restore 9 cases
+checkpoint-verbs execute_resume 29
+checkpoint-verbs g4_conf 26
+checkpoint-verbs load_verb 17
 checkpoint-capture lib 31
 checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10
 checkpoint-cas packs 8
-checkpoint-store lib 92
+checkpoint-store lib 95
 checkpoint-store lock 11
 checkpoint-store lock_guard 4
 checkpoint-store read_back 6
@@ -43,7 +49,7 @@ checkpoint-store save_journey 7
 checkpoint-store heads_write 14
 checkpoint-store journal_write 17
 checkpoint-store batched_publish 5
-checkpoint-store packed_publish 9
+checkpoint-store packed_publish 12
 checkpoint-store dedup_receipt_guards 11
 checkpoint-store idempotency_above_cap 3
 checkpoint-store broker_pin_admission 3

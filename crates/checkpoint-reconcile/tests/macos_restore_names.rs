@@ -59,6 +59,7 @@ const RESTORED: &[u8] = b"bytes from the checkpoint\n";
 struct Fixture {
     tree: PathBuf,
     store: PathBuf,
+    store_root: StdRootedDir,
     authority: LiveTreeAuthority,
     blobs: BlobReader,
     owns_tree: bool,
@@ -103,9 +104,11 @@ impl Fixture {
         let rooted = StdRootedDir::open(&tree).unwrap();
         let authority = LiveTreeAuthority::from_rooted(rooted, &tree).unwrap();
         let blobs = BlobReader::new(&layout(&store));
+        let store_root = StdRootedDir::open(&store).unwrap();
         Self {
             tree,
             store,
+            store_root,
             authority,
             blobs,
             owns_tree: false,
@@ -149,11 +152,12 @@ impl Fixture {
             let err = execute_restore(
                 &self.authority,
                 plan,
-                &ExecuteArgs {
-                    control_dir: self.store.join("restore"),
-                    control: None,
+                &ExecuteArgs::in_store(
+                    &self.store_root,
+                    "restore",
+                    self.store.join("restore"),
                     dry_run,
-                },
+                ),
                 None,
                 Some(self),
                 Some(&self.blobs),
@@ -170,11 +174,12 @@ impl Fixture {
     }
 
     fn execute(&self, plan: &RestorePlan) -> checkpoint_reconcile::execute::ExecuteOutcome {
-        let args = ExecuteArgs {
-            control_dir: self.store.join("restore"),
-            control: None,
-            dry_run: true,
-        };
+        let args = ExecuteArgs::in_store(
+            &self.store_root,
+            "restore",
+            self.store.join("restore"),
+            true,
+        );
         execute_restore(
             &self.authority,
             plan,
@@ -481,11 +486,12 @@ fn selectors_and_execution_use_the_same_equivalence() {
     let error = execute_restore(
         &race.authority,
         &plan,
-        &ExecuteArgs {
-            control_dir: race.store.join("restore"),
-            control: None,
-            dry_run: false,
-        },
+        &ExecuteArgs::in_store(
+            &race.store_root,
+            "restore",
+            race.store.join("restore"),
+            false,
+        ),
         Some(&token),
         Some(&Rebind(&race)),
         Some(&race.blobs),
@@ -675,11 +681,12 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
         let error = execute_restore(
             &fixture.authority,
             &plan,
-            &ExecuteArgs {
-                control_dir: fixture.store.join("restore"),
-                control: None,
-                dry_run: false,
-            },
+            &ExecuteArgs::in_store(
+                &fixture.store_root,
+                "restore",
+                fixture.store.join("restore"),
+                false,
+            ),
             Some(&token),
             Some(&fixture),
             Some(&fixture.blobs),
@@ -768,11 +775,12 @@ fn a_rename_during_staging_preserves_the_new_spelling() {
         let error = execute_restore(
             &fixture.authority,
             &plan,
-            &ExecuteArgs {
-                control_dir: fixture.store.join("restore"),
-                control: None,
-                dry_run: false,
-            },
+            &ExecuteArgs::in_store(
+                &fixture.store_root,
+                "restore",
+                fixture.store.join("restore"),
+                false,
+            ),
             Some(&token),
             Some(&fixture),
             Some(&fixture.blobs),

@@ -16,7 +16,9 @@
 
 mod admission;
 mod apfs;
+mod control;
 mod delete_pass;
+mod entry;
 mod husk_finalize;
 mod preflight;
 mod rescue_check;
@@ -24,6 +26,8 @@ mod rescue_intent;
 mod verify;
 mod write_pass;
 
+pub use control::{ExecuteArgs, RestoreControl};
+pub use entry::{execute_restore, execute_restore_abort, execute_restore_with};
 pub use husk_finalize::tree_durability_barriers;
 
 #[cfg(test)]
@@ -44,7 +48,7 @@ use crate::announce::{
 };
 use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent_at, inspect_intent_no_follow, record_intent_at, RestoreIntent, RestoreTarget,
+    inspect_intent_at, record_intent_at, RestoreIntent, RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -272,30 +276,6 @@ pub fn confirm_plan(
     })
 }
 
-/// Executor inputs beyond the plan.
-pub struct ExecuteArgs<'a> {
-    /// The store's `restore/` directory, by path: what the advice and the
-    /// refusals name.
-    pub control_dir: PathBuf,
-    /// THE HELD `restore/` (docs/HAZARDS.md R19): the directory the caller's
-    /// restore guard was taken in. Given, the executor reads the record for
-    /// admission and writes every phase of it (the intent, each pass, the
-    /// barrier-pending record and `complete`) through this handle and never
-    /// opens `control_dir`: a `restore/` renamed or replaced by a link while
-    /// the restore runs cannot move the record out of the directory the lock
-    /// stands in. Every destructive run of a verb passes it. `None`: a dry
-    /// run (the verbs' previews, which hold no guard) looks the record up
-    /// with `control_dir`'s last component opened no-follow, read rights
-    /// only (`inspect_intent_no_follow`), so a link there is refused; a
-    /// destructive run without one (tests that hold no guard) opens
-    /// `control_dir` once, at the start, and uses that one handle throughout.
-    pub control: Option<&'a checkpoint_fs::PlatformRootedDir>,
-    /// There is no `resume`: an interrupted record is superseded by a fresh
-    /// run with its own rescue (`RestoreContext::supersede`), never resumed
-    /// on an earlier process's rescue (docs/HAZARDS.md H133).
-    pub dry_run: bool,
-}
-
 #[derive(Debug)]
 pub struct ExecuteOutcome {
     pub announcement: Announcement,
@@ -402,39 +382,8 @@ pub struct RestoreContext {
     pub supersede: Option<RestoreIntent>,
 }
 
-/// Perform the destructive restore (an ordinary run: see [`RestoreContext`]).
-///
-/// The eight-parameter signature is the PUBLIC API (pinned by every
-/// caller); the allow applies to this
-/// entry point only — every INTERNAL phase function takes a Site or a
-/// typed outcome struct.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_restore<S: RescueSink>(
-    authority: &crate::LiveTreeAuthority,
-    plan: &RestorePlan,
-    args: &ExecuteArgs<'_>,
-    confirmation: Option<&ConsentToken>,
-    rescue: Option<&S>,
-    blobs: Option<&BlobReader>,
-    captured_paths: Option<&CapturedPaths>,
-    thresholds: DeleteThresholds,
-) -> Result<ExecuteOutcome, CheckpointError> {
-    execute_restore_with(
-        authority,
-        plan,
-        args,
-        confirmation,
-        rescue,
-        blobs,
-        captured_paths,
-        thresholds,
-        &RestoreContext::default(),
-    )
-}
-
-/// [`execute_restore`] with a [`RestoreContext`].
-#[allow(clippy::too_many_arguments)]
-pub fn execute_restore_with<S: RescueSink>(
+fn execute_restore_impl<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
     args: &ExecuteArgs<'_>,
@@ -444,7 +393,11 @@ pub fn execute_restore_with<S: RescueSink>(
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
     ctx: &RestoreContext,
+    aborting: bool,
 ) -> Result<ExecuteOutcome, CheckpointError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = aborting;
+
     // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved
     // verbatim — the order of effects, refusals, intent states, consent
@@ -459,11 +412,7 @@ pub fn execute_restore_with<S: RescueSink>(
         // record is looked up WITHOUT FOLLOWING `control_dir`'s last
         // component: a link put at `<store>/restore` after the guard probe is
         // refused, never followed to a record somewhere else (R19).
-        let existing = match args.control {
-            Some(control) => inspect_intent_at(control),
-            None => inspect_intent_no_follow(&args.control_dir),
-        }
-        .map_err(|e| {
+        let existing = args.inspect().map_err(|e| {
             refusal(
                 "restore/intent-inspect-failed",
                 e.to_string(),
@@ -481,20 +430,20 @@ pub fn execute_restore_with<S: RescueSink>(
     // THE CONTROL DIRECTORY, HELD ONCE: admission reads the record through
     // it and every phase below writes the record through it (R19).
     let opened;
-    let control = match args.control {
+    let control = match args.held_control() {
         Some(control) => Some(control),
         // Keep a direct library caller's unopened control directory
         // untouched if APFS preflight refuses the plan.
         None if authority.apfs_names().is_some() => None,
         None => {
-            opened = open_control_dir(&args.control_dir)?;
+            opened = args.open()?;
             Some(&opened)
         }
     };
     checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
     let existing = match control {
         Some(control) => inspect_intent_at(control),
-        None => inspect_intent_no_follow(&args.control_dir),
+        None => args.inspect(),
     }
     .map_err(|e| {
         refusal(
@@ -524,11 +473,40 @@ pub fn execute_restore_with<S: RescueSink>(
     let verified =
         admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
 
+    #[cfg(target_os = "macos")]
+    let durability_dirs = husk_finalize::durability_dirs(
+        authority,
+        plan,
+        &skipped_writes,
+        apfs.as_ref(),
+        ctx.supersede.as_ref(),
+    )?;
+    #[cfg(target_os = "macos")]
+    let identity_budget = rescue
+        .map(RescueSink::intent_identity_budget)
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        let mut largest = rescue_intent::mint_intent(
+            &verified,
+            authority,
+            plan,
+            &identity_budget.largest_note(),
+            &announcement,
+            &assessment,
+            ctx,
+        )?;
+        if let Some(lineage) = largest.lineage.as_mut() {
+            lineage.durability_dirs = Some(durability_dirs.clone());
+        }
+        crate::describe::preflight_intent_size(&largest)?;
+    }
+
     let opened_after_preflight;
     let control = match control {
         Some(control) => control,
         None => {
-            opened_after_preflight = open_control_dir(&args.control_dir)?;
+            opened_after_preflight = args.open()?;
             let existing = inspect_intent_at(&opened_after_preflight).map_err(|e| {
                 refusal(
                     "restore/intent-inspect-failed",
@@ -605,14 +583,27 @@ pub fn execute_restore_with<S: RescueSink>(
         }
 
         // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.
+        let note = crate::describe::RescueNote {
+            rescue_ref: witnessed.ref_.clone(),
+            rescue_head: witnessed.head.clone(),
+            rescue_id: witnessed.id.clone(),
+        };
+        #[cfg(target_os = "macos")]
+        identity_budget.check_note(&note)?;
         let mut intent = rescue_intent::mint_intent(
             &verified,
-            &site,
-            &witnessed,
+            authority,
+            plan,
+            &note,
             &announcement,
             &assessment,
             ctx,
         )?;
+
+        #[cfg(target_os = "macos")]
+        if let Some(lineage) = intent.lineage.as_mut() {
+            lineage.durability_dirs = Some(durability_dirs.clone());
+        }
 
         // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
         record_intent_at(site.control, &intent)?;
@@ -654,13 +645,19 @@ pub fn execute_restore_with<S: RescueSink>(
         }
 
         // ---- 7. DONE, once what was written is durable (H132).
-        let written_paths: Vec<String> = plan
+        #[cfg(not(target_os = "macos"))]
+        let durability_dirs: Vec<String> = plan
             .entries
             .iter()
             .map(|entry| entry.path().to_string())
             .collect();
-        husk_finalize::finalize_intent(site.control, &mut intent, || {
-            husk_finalize::make_tree_durable(site.rooted, &written_paths)
+        husk_finalize::finalize_intent(site.control, &mut intent, aborting, || {
+            #[cfg(target_os = "macos")]
+            if superseding && aborting {
+                let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
+                return husk_finalize::make_tree_durable(site.rooted, &dirs);
+            }
+            husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
         })?;
 
         let lines = render_announcement(&announcement, &assessment);
@@ -785,17 +782,11 @@ fn preflight_guard<S: RescueSink>(
             )]),
         ));
     }
+    #[cfg(target_os = "macos")]
+    if args.control.is_none() {
+        return Err(control::missing_control());
+    }
     Ok(())
-}
-
-/// The control directory of a run given none held: created if missing and
-/// opened once, by path (test callers only; every verb passes its guard's).
-fn open_control_dir(
-    control_dir: &std::path::Path,
-) -> Result<checkpoint_fs::PlatformRootedDir, CheckpointError> {
-    let failed = |e: String| refusal("restore/intent-record-failed", e, JsonObject::new());
-    std::fs::create_dir_all(control_dir).map_err(|e| failed(e.to_string()))?;
-    checkpoint_fs::PlatformRootedDir::open(control_dir).map_err(|e| failed(e.to_string()))
 }
 
 /// One derivation for dry run AND real run: what the user was shown and

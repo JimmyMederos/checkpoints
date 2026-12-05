@@ -26,10 +26,13 @@ use checkpoint_reconcile::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::describe::{inspect_intent, RestoreInspection};
 use checkpoint_reconcile::describe::{RestoreTarget, VERB_RESTORE_FILES};
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
+    confirm_plan, execute_restore_with, RestoreContext, RestorePlan,
 };
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_verbs::{RescueRef, RescueSink};
+
+mod common;
+use common::FixtureControl;
 
 const RESCUE_REF: &str = "restore-rescue@deadbeef";
 /// The rescue the RECOVERY run takes of the tree as it found it.
@@ -64,11 +67,7 @@ impl RescueSink for FakeRescue {
 struct TempRoot(PathBuf);
 impl TempRoot {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("ckpt-rkill-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        let _ = std::fs::remove_dir_all(blob_store(&p));
-        std::fs::create_dir_all(&p).unwrap();
-        TempRoot(p)
+        Self(common::unique_temp(&format!("rkill-{tag}")))
     }
 }
 impl Drop for TempRoot {
@@ -286,6 +285,11 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
 /// taking a rescue of its own.
 fn nothing_to_rescue_survives_a_kill_and_a_recovery() -> Result<(), String> {
     let (t, control) = scenario("nothing-to-rescue");
+    // APFS checks its existing target bindings against the rescue table
+    // before recording the intent. Start empty, then edit the tree while
+    // the restore is interrupted so recovery must capture the new bytes.
+    #[cfg(target_os = "macos")]
+    std::fs::remove_file(t.0.join("doomed.txt")).unwrap();
     assert_eq!(
         spawn(
             "--restore-crash-probe-nothing",
@@ -311,6 +315,8 @@ fn nothing_to_rescue_survives_a_kill_and_a_recovery() -> Result<(), String> {
     if !inspect_intent(&control).unwrap().blocks_fresh_restore() {
         return Err("incomplete intent must block a fresh restore".into());
     }
+    #[cfg(target_os = "macos")]
+    std::fs::write(t.0.join("doomed.txt"), b"edited after the interruption").unwrap();
     // The recovery child exits 3 unless it took its own rescue.
     assert_eq!(
         spawn("--restore-recover-probe-nothing", &t.0, &control, None),
@@ -660,14 +666,6 @@ type CrashCase = (&'static str, fn() -> Result<(), String>);
 
 // ---- crash-child entry points ----------------------------------------------
 
-fn build_args(control: &Path) -> ExecuteArgs<'static> {
-    ExecuteArgs {
-        control_dir: control.to_path_buf(),
-        control: None,
-        dry_run: false,
-    }
-}
-
 fn run_executor(root: &Path, control: &Path, kind: PlanKind, recover: bool) {
     run_executor_as(root, control, kind, recover, false)
 }
@@ -709,7 +707,8 @@ fn run_executor_as(
             supersede: None,
         }
     };
-    let args = build_args(control);
+    let access = FixtureControl::new(control);
+    let args = access.args(false);
     let sink = FakeRescue {
         ref_: if recover {
             RECOVERY_RESCUE_REF
@@ -818,6 +817,9 @@ fn main() {
     let mut failed = 0;
     for (name, case) in &cases {
         match case() {
+            #[cfg(target_os = "macos")]
+            Ok(()) => println!("{name}: ok"),
+            #[cfg(not(target_os = "macos"))]
             Ok(()) => println!("ok - {name}"),
             Err(why) => {
                 failed += 1;

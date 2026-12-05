@@ -161,9 +161,11 @@ impl<D: DirHandle> StagedTree<'_, D> {
     /// between the held container and parent handles: whatever took the
     /// name since [`stage_new_tree`] looked wins (`materialize/target-appeared`,
     /// nothing at it touched, the staging removed). A parent opened by path
-    /// whose path no longer names it refuses `materialize/parent-moved` first. Durable: the parent is
-    /// synced after the rename. Then the empty container is removed (a
-    /// failure there is [`FreshReport::staging_left`], not an error).
+    /// whose path no longer names it refuses `materialize/parent-moved` first.
+    /// Durable: the destination parent is synced after the rename, as is
+    /// the source container on macOS. Then the empty container is removed
+    /// and macOS syncs the destination parent again to persist that removal.
+    /// A failed removal is reported in [`FreshReport::staging_left`].
     pub fn place(mut self) -> Result<FreshReport, CheckpointError> {
         // Every handle below the tree is closed before it moves (Windows
         // will not rename a directory with open handles inside it).
@@ -211,20 +213,9 @@ impl<D: DirHandle> StagedTree<'_, D> {
             return Err(with_leftover(err, cleaned.err(), &self.container_name));
         }
         let mut report = std::mem::take(&mut self.report);
-        // Through the held handle: the rename was into THIS directory.
+        // Through the held handles: the rename changed these directories.
         let parent_synced = if self.durable {
-            #[cfg(test)]
-            if FAIL_PARENT_SYNC.load(Ordering::SeqCst) {
-                Some(Err(error::refusal(
-                    "fs/io",
-                    "injected sync failure",
-                    JsonObject::new(),
-                )))
-            } else {
-                Some(self.parent.sync_held_directory())
-            }
-            #[cfg(not(test))]
-            Some(self.parent.sync_held_directory())
+            Some(self.sync_placement(&container))
         } else {
             None
         };
@@ -233,12 +224,24 @@ impl<D: DirHandle> StagedTree<'_, D> {
         if self.parent.remove_empty_dir(&self.container_name).is_err() {
             report.staging_left = Some(self.container_name.clone());
         }
+        #[cfg(target_os = "macos")]
+        let parent_synced = parent_synced.map(|result| {
+            result.and_then(|synced| {
+                if report.staging_left.is_some() {
+                    return Ok(synced);
+                }
+                self.parent
+                    .sync_held_directory()
+                    .map(|removed| synced && removed)
+                    .map_err(|err| ("directory holding it after staging cleanup", err))
+            })
+        });
         match parent_synced {
             None => {}
             Some(Ok(synced)) => report.synced &= synced,
             // Placed, but the rename may not survive a power loss: the
             // caller asked for a durable tree and is told it is not one.
-            Some(Err(err)) => {
+            Some(Err((parent, err))) => {
                 let mut detail = JsonObject::from([
                     ("target", JsonValue::from(self.target.as_str())),
                     ("placed", JsonValue::Bool(true)),
@@ -263,7 +266,7 @@ impl<D: DirHandle> StagedTree<'_, D> {
                     "materialize/placed-not-durable",
                     format!(
                         "the new tree was placed at {:?}, complete and verified, but the \
-                         directory holding it could not be synced ({}), so the rename may not \
+                         {parent} could not be synced ({}), so the rename may not \
                          survive a power loss.{left}",
                         self.target, err.message
                     ),
@@ -272,6 +275,34 @@ impl<D: DirHandle> StagedTree<'_, D> {
             }
         }
         Ok(report)
+    }
+
+    fn sync_placement(
+        &self,
+        container: &RootedDir<D>,
+    ) -> Result<bool, (&'static str, CheckpointError)> {
+        let destination = "directory holding it";
+        #[cfg(target_os = "macos")]
+        let source_synced = container
+            .sync_held_directory()
+            .map_err(|err| ("staging directory it moved from", err))?;
+        #[cfg(not(target_os = "macos"))]
+        let source_synced = {
+            let _ = container;
+            true
+        };
+        #[cfg(test)]
+        if FAIL_PARENT_SYNC.load(Ordering::SeqCst) {
+            return Err((
+                destination,
+                error::refusal("fs/io", "injected sync failure", JsonObject::new()),
+            ));
+        }
+        let dest_synced = self
+            .parent
+            .sync_held_directory()
+            .map_err(|err| (destination, err))?;
+        Ok(source_synced && dest_synced)
     }
 
     /// Remove the staged tree and its container without placing it.

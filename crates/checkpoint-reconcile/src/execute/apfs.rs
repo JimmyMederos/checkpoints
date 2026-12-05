@@ -267,6 +267,13 @@ impl Bindings {
             .map_or(path, |target| target.path.as_str())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn write_spelling<'a>(&'a self, path: &'a str) -> &'a str {
+        self.writes
+            .get(path)
+            .map_or(path, |target| target.path.as_str())
+    }
+
     /// Existing files and links exposed to the write and delete passes.
     pub(super) fn required_rescue_paths(&self) -> Vec<&str> {
         let mut paths: Vec<_> = self
@@ -821,6 +828,7 @@ mod tests {
                     later_rescues: Vec::new(),
                     attempt: 1,
                     durability_unconfirmed: false,
+                    durability_dirs: None,
                 }),
             };
             record_intent(&control, &prior).unwrap();
@@ -828,14 +836,20 @@ mod tests {
         });
         let scans = Arc::new(AtomicUsize::new(0));
         SIBLING_SCAN_COUNTER.with(|counter| *counter.borrow_mut() = Some(scans.clone()));
+        #[cfg(target_os = "macos")]
+        let store_root = PlatformRootedDir::open(&store).unwrap();
+        #[cfg(target_os = "macos")]
+        let args = ExecuteArgs::in_store(&store_root, "restore", control, false);
+        #[cfg(not(target_os = "macos"))]
+        let args = ExecuteArgs {
+            control_dir: control,
+            control: None,
+            dry_run: false,
+        };
         let outcome = execute_restore_with(
             authority,
             &plan,
-            &ExecuteArgs {
-                control_dir: control,
-                control: None,
-                dry_run: false,
-            },
+            &args,
             Some(&consent),
             Some(&ScanRescue),
             Some(&blobs),

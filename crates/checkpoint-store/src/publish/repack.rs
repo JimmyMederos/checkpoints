@@ -210,9 +210,11 @@ impl Publisher {
         if let Some(last) = writer.finish()? {
             pack_names.insert(self.finalize_pack(last, &mut state, true)?);
         }
-        self.sync_pack_dir(&state)?;
+        self.sync_pack_dirs(&state)?;
         if !pack_names.is_empty() {
             self.root.sync_directory("objects")?;
+            #[cfg(target_os = "macos")]
+            self.root.sync_directory("")?;
         }
         crate::seam::crash_point("upgrade:packs-durable-loose-present");
 

@@ -64,8 +64,8 @@ use crate::publish::Publisher;
 
 /// Write-or-nothing publication of a small entity WITH a content
 /// expectation: tmp/-staged,
-/// exclusive create, fsync, cross-directory promote, dest-dir sync — all
-/// through the rooted authority), plus `expected_content` carrying the
+/// exclusive create, fsync, cross-directory promote and directory sync
+/// through the rooted authority, plus `expected_content` carrying the
 /// sha256 of the bytes computed BEFORE staging under the caller's role
 /// budget. The post-promote verification therefore refuses typed
 /// (`fs/promote-unverified`) if anything but exactly these bytes is visible
@@ -256,6 +256,9 @@ impl<'a> RecordWriter<'a> {
         // Identical content, identical address: the stored read comes back.
         if self.reader.has(&id).map_err(flatten)? {
             let record = self.reader.read(&id).map_err(flatten)?;
+            #[cfg(target_os = "macos")]
+            self.publisher
+                .sync_reused_publication(&format!("records/{}", id.shard()))?;
             return Ok(MintedRecord {
                 record,
                 created: false,

@@ -10,19 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_format::JsonValue;
+use checkpoint_reconcile::execute::ExecuteArgs;
 use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
 use checkpoint_store::{init_store, Publisher};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn unique_temp(label: &str) -> PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let path = std::env::temp_dir().join(format!(
-        "ckpt-verbtest-{label}-{}-{}",
+        "ckpt-verbtest-{label}-{}-{}-{}",
         std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
     path
 }
 
@@ -37,6 +43,40 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A fixture's control path is one child of its store or scratch root.
+pub struct FixtureControl {
+    path: PathBuf,
+    #[cfg(target_os = "macos")]
+    parent: checkpoint_fs::PlatformRootedDir,
+}
+
+impl FixtureControl {
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        Self {
+            path: path.to_path_buf(),
+            #[cfg(target_os = "macos")]
+            parent: checkpoint_fs::PlatformRootedDir::open(path.parent().unwrap()).unwrap(),
+        }
+    }
+
+    pub fn args(&self, dry_run: bool) -> ExecuteArgs<'_> {
+        #[cfg(target_os = "macos")]
+        return ExecuteArgs::in_store(
+            &self.parent,
+            self.path.file_name().unwrap().to_str().unwrap(),
+            self.path.clone(),
+            dry_run,
+        );
+        #[cfg(not(target_os = "macos"))]
+        ExecuteArgs {
+            control_dir: self.path.clone(),
+            control: None,
+            dry_run,
+        }
     }
 }
 

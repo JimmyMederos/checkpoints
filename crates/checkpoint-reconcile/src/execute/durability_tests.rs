@@ -76,6 +76,11 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
     };
+    #[cfg(target_os = "macos")]
+    let store_root = checkpoint_fs::PlatformRootedDir::open(&store).unwrap();
+    #[cfg(target_os = "macos")]
+    let args = ExecuteArgs::in_store(&store_root, "restore", control.clone(), false);
+    #[cfg(not(target_os = "macos"))]
     let args = ExecuteArgs {
         control_dir: control.clone(),
         control: None,

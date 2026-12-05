@@ -308,7 +308,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     // THE DETERMINISTIC SWAP PIN: exact refusal, no
     // rescue minted, no intent written, BOTH trees byte-unchanged.
     use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-    use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs};
+    use checkpoint_reconcile::execute::{confirm_plan, execute_restore};
     let base = TempDir::new("swap");
     let project = base.0.join("project");
     seed_tree(
@@ -366,11 +366,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     let err = execute_restore(
         &authority,
         &planned.plan,
-        &ExecuteArgs {
-            control_dir: store.store_root.join("restore"),
-            control: None,
-            dry_run: false,
-        },
+        &FixtureControl::new(store.store_root.join("restore")).args(false),
         Some(&token),
         Some(&checkpoint_verbs::StoreRescue {
             store_root: store.store_root.clone(),

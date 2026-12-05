@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::execute::RestorePlan;
 
-use super::support::{args, authority, sha, FakeRescue, TempRoot};
+use super::support::{authority, sha, FakeRescue, FixtureControl, TempRoot};
 
 #[test]
 fn consent_matrix_every_binding_field_stales_independently() {
@@ -182,7 +182,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
             &auth,
             &mutated,
-            &args(&control),
+            &FixtureControl::new(&control).args(false),
             Some(&token),
             Some(&FakeRescue {
                 panic_if_called: true,
@@ -224,7 +224,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
             &auth,
             &base_plan(),
-            &args(&control),
+            &FixtureControl::new(&control).args(false),
             Some(&token),
             Some(&FakeRescue {
                 panic_if_called: true,

@@ -1,5 +1,5 @@
 //! PR #26 review 2, item 3: a preview (a dry run of the executor, which the
-//! verbs run holding no guard: `ExecuteArgs::control` is `None`) looks the
+//! verbs run holding no guard) looks the
 //! record up with the control directory's last component opened no-follow,
 //! never by a path that follows a link put at `<store>/restore` after the
 //! guard probe (docs/HAZARDS.md R19).
@@ -47,6 +47,21 @@ fn preview(tree: &Path, control_dir: &Path) -> Result<(), checkpoint_format::Che
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
     };
+    #[cfg(target_os = "macos")]
+    let parent = checkpoint_fs::PlatformRootedDir::open(
+        control_dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?;
+    #[cfg(target_os = "macos")]
+    let args = ExecuteArgs::in_store(
+        &parent,
+        control_dir.file_name().unwrap().to_str().unwrap(),
+        control_dir.to_path_buf(),
+        true,
+    );
+    #[cfg(not(target_os = "macos"))]
     let args = ExecuteArgs {
         control_dir: control_dir.to_path_buf(),
         control: None,
@@ -97,7 +112,7 @@ fn a_preview_does_not_follow_a_link_at_the_control_directory() {
         refused.message
     );
     assert!(
-        refused.message.contains("not followed"),
+        refused.message.contains("not followed") || refused.message.contains("symlink component"),
         "{}",
         refused.message
     );

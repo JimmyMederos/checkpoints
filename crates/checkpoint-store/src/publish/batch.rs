@@ -355,7 +355,7 @@ impl Publisher {
         done: &mut WorkerDone,
     ) -> Result<(), CheckpointError> {
         match work {
-            Work::Loose(chunk) => self.process_chunk(chunk, pool, &mut done.shards),
+            Work::Loose(chunk) => self.process_chunk(chunk, pool, done),
             Work::Pack(pack) => self
                 .finalize_pack(pack, &mut done.pack_dir, true)
                 .map(|_| ()),
@@ -372,7 +372,7 @@ impl Publisher {
         &self,
         chunk: Vec<Pending<'s>>,
         pool: &mut Pool<'s, '_>,
-        shards: &mut BTreeSet<String>,
+        done: &mut WorkerDone,
     ) -> Result<(), CheckpointError> {
         if chunk.is_empty() {
             return Ok(());
@@ -381,7 +381,9 @@ impl Publisher {
         let chunk = pool.run(chunk, |p| p.staged.sync_file().map(|()| p))?;
         crate::seam::crash_point("save:batch-synced-unrenamed");
         for p in &chunk {
-            shards.insert(p.hash.shard().to_string());
+            done.shards.insert(p.hash.shard().to_string());
+            #[cfg(target_os = "macos")]
+            done.pack_dir.track_staging_parent(&p.staged)?;
         }
         pool.run(chunk, |p| {
             let options = batch_options(p.hash.as_str(), p.size);
@@ -395,9 +397,8 @@ impl Publisher {
     }
 
     /// Worker side, once the last unit is done: the directory barriers.
-    /// Each touched shard directory is fsynced exactly once; `objects/pack`
-    /// once; `objects/` once (it gained the shard directories and/or
-    /// `pack/` entries created during this batch).
+    /// Sync touched shard and pack directories, their containing `objects/`
+    /// directory, and (on macOS) the staging parents of the renames.
     fn finish_dirs<'s>(
         &'s self,
         pool: &mut Pool<'s, '_>,
@@ -411,6 +412,8 @@ impl Publisher {
             return Ok(());
         }
         let root = &self.root;
+        #[cfg(target_os = "macos")]
+        let relied_on_existing = !done.dedup_shards.is_empty() || done.dedup_pack_dir;
         // A directory is fsynced once however many reasons it has.
         let renamed = std::mem::take(&mut done.shards);
         let relied: Vec<String> = std::mem::take(&mut done.dedup_shards)
@@ -430,14 +433,18 @@ impl Publisher {
             }
             root.sync_directory(&rel).map(|_| ())
         })?;
-        if done.dedup_pack_dir && !done.pack_dir.dirty {
-            if root.metadata(PACK_DIR)?.is_some() {
-                root.sync_directory(PACK_DIR)?;
-            }
-        } else {
-            self.sync_pack_dir(&done.pack_dir)?;
+        self.sync_pack_dirs(&done.pack_dir)?;
+        #[cfg(target_os = "macos")]
+        if relied_on_existing {
+            // A previous publication may have stopped before syncing tmp/.
+            root.sync_directory_if_present("tmp")?;
+        }
+        if done.dedup_pack_dir && !done.pack_dir.dirty && root.metadata(PACK_DIR)?.is_some() {
+            root.sync_directory(PACK_DIR)?;
         }
         root.sync_directory("objects")?;
+        #[cfg(target_os = "macos")]
+        root.sync_directory("")?;
         Ok(())
     }
 }

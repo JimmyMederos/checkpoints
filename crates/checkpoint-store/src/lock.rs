@@ -120,11 +120,11 @@
 //!   released by the `CHECKPOINT_PAUSE_RELEASE` file, announced through
 //!   `CHECKPOINT_PAUSE_SIGNAL`, bounded-wait, loud timeout.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
+use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
 #[cfg(test)]
 use checkpoint_format::{canonical_bytes, parse_json};
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject, JsonValue};
@@ -168,18 +168,15 @@ const RELEASE_GUARD_WAIT: Duration = Duration::from_secs(2);
 /// the `ckpt` default (`--lock-timeout`, `CKPT_LOCK_TIMEOUT`).
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(30);
 
-thread_local! {
-    /// Warnings raised after a verb's work was already done (a release that
-    /// could not take the guard); the caller prints them. See
-    /// [`take_late_warnings`].
-    static LATE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Drain the warnings this thread's lock releases raised after the work they
-/// bracketed had succeeded, so the work's result stays the result and the
-/// caller can still say what happened.
+/// Drain this thread's warnings about work that followed a successful verb.
 pub fn take_late_warnings() -> Vec<String> {
-    LATE_WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut()))
+    checkpoint_format::late_warnings::take_late_warnings()
+        .into_iter()
+        .map(|warning| match warning {
+            LateWarning::Text(message) => message,
+            LateWarning::Typed(warning) => warning.to_string(),
+        })
+        .collect()
 }
 
 /// Pause-point vocabulary declared by THIS module (see the module doc).
@@ -559,7 +556,7 @@ impl StoreLock {
             error.message,
             std::process::id()
         );
-        LATE_WARNINGS.with(|warnings| warnings.borrow_mut().push(message));
+        record_late_warning(LateWarning::Text(message));
     }
 
     /// The `lock-not-ours-at-release` notice datum (`detail.owner` = who is

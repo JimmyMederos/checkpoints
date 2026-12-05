@@ -90,9 +90,11 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   may be published AND durable in a tree the root's name no longer
     ///   names — durable truth that is unreachable through the operator's
     ///   store path still refuses the RECEIPT (`fs/root-identity-changed`).
-    /// - **e) destination-directory fsync** (R5): real fsync on POSIX;
-    ///   win32 answers the honest `dir_synced: false` (the platform
-    ///   backend's documented no-op) — no cfg here, the backend owns it.
+    /// - **e) directory fsync** (R5): real fsync on POSIX. On macOS the
+    ///   held source parent is also synced when it differs from the
+    ///   destination, along with the destination's directory chain if
+    ///   newly created or left unconfirmed by another publication. Win32
+    ///   answers the honest `dir_synced: false`.
     ///
     /// On ANY error the staged file is swept through authority (Drop) and
     /// the refusal propagates.
@@ -147,6 +149,10 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             validate_rel_path(dest_parent_rel)?
         };
         validate_rel_path(final_name)?;
+        #[cfg(target_os = "macos")]
+        if final_name.contains('/') {
+            return Err(crate::error::path_invalid(final_name, "expected one name"));
+        }
 
         // R2: revalidate the ROOT BINDING before the effect. Everything
         // below resolves through handles pinned at/below this root, so a
@@ -300,14 +306,28 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // pins the inode regardless of later name games). POSIX: a real
         // barrier; win32: the backend returns the honest `false`.
         let dir_synced = if options.fsync {
+            #[cfg(target_os = "macos")]
+            let source_synced = if self.staging_parent_identity()? == dest_identity {
+                true
+            } else {
+                self.tmp_dir
+                    .sync_dir()
+                    .map_err(|e| io_err(e, "sync staging directory", &self.tmp_rel))?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let source_synced = true;
             let synced = dest_dir
                 .sync_dir()
                 .map_err(|e| io_err(e, "sync dir", dest_parent_rel))?;
-            // The destination-directory barrier has run (POSIX): a death at
+            #[cfg(target_os = "macos")]
+            let ancestors_synced = self.root.sync_ancestor_directories(dest_parent_rel)?;
+            #[cfg(not(target_os = "macos"))]
+            let ancestors_synced = true;
+            // The publication's directory barriers have run: a death at
             // this boundary is durability-equivalent to full success — only
             // the receipt never reached the caller.
             options.announce("save:dest-synced");
-            synced
+            source_synced && synced && ancestors_synced
         } else {
             false
         };
@@ -326,6 +346,31 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // inside the detached tree. The refusal propagates as-is.
         self.root.revalidate_binding()?;
         Ok(PublishOutcome { dir_synced })
+    }
+
+    /// Identity of the held source parent for deferred group commit.
+    #[cfg(target_os = "macos")]
+    pub fn staging_parent_identity(&self) -> Result<crate::HandleIdentity, CheckpointError> {
+        self.tmp_dir
+            .identity()
+            .map_err(|e| io_err(e, "witness staging directory", &self.tmp_rel))
+    }
+
+    /// Retain the source parent for a later directory barrier. A new walk
+    /// of `tmp/` would not necessarily reach the directory the rename used.
+    #[cfg(target_os = "macos")]
+    pub fn hold_staging_parent(&self) -> Result<RootedDir<D>, CheckpointError> {
+        let identity = self.staging_parent_identity()?;
+        Ok(RootedDir {
+            root: self
+                .tmp_dir
+                .try_clone()
+                .map_err(|e| io_err(e, "retain staging directory", &self.tmp_rel))?,
+            identity,
+            forbidden: self.root.forbidden.clone(),
+            no_cross_mounts: self.root.no_cross_mounts,
+            acquired_from: None,
+        })
     }
 
     /// The staging file's write handle, for streaming a large publication
@@ -370,7 +415,29 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, None, options, WritePlacement::Replace)
+        self.durable_write_inner(rel, bytes, None, options, WritePlacement::Replace, true)
+    }
+
+    /// Sync a file before renaming it into the held root. The caller must
+    /// sync the held directory separately to make the rename durable.
+    #[cfg(target_os = "macos")]
+    pub fn publish_synced_file_at_root(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), CheckpointError> {
+        if name.contains('/') {
+            return Err(crate::error::path_invalid(name, "expected one name"));
+        }
+        self.durable_write_inner(
+            name,
+            bytes,
+            None,
+            PublishOptions::DURABLE,
+            WritePlacement::Replace,
+            false,
+        )?;
+        Ok(())
     }
 
     /// [`durable_write`](Self::durable_write) carrying the published file's
@@ -389,7 +456,14 @@ impl<D: DirHandle> RootedDir<D> {
         mode: u32,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, Some(mode), options, WritePlacement::Replace)
+        self.durable_write_inner(
+            rel,
+            bytes,
+            Some(mode),
+            options,
+            WritePlacement::Replace,
+            true,
+        )
     }
 
     /// [`durable_write`](Self::durable_write) /
@@ -417,6 +491,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode,
             options,
             WritePlacement::Guarded(guard, None),
+            true,
         )
     }
 
@@ -438,6 +513,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode,
             options,
             WritePlacement::Guarded(guard, Some(staging_check)),
+            true,
         )
     }
 
@@ -453,7 +529,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: Option<u32>,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, mode, options, WritePlacement::NoReplace)
+        self.durable_write_inner(rel, bytes, mode, options, WritePlacement::NoReplace, true)
     }
 
     fn durable_write_inner(
@@ -463,6 +539,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: Option<u32>,
         options: PublishOptions,
         placement: WritePlacement<'_, D>,
+        sync_parent: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
@@ -503,6 +580,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode.map(|mode| mode & MODE_MASK),
             rel,
             placement,
+            sync_parent,
         );
         // The staging file is swept on any failure but one: when the old file
         // is already gone and the new one could not be put at its name, the
@@ -514,7 +592,7 @@ impl<D: DirHandle> RootedDir<D> {
         result
     }
 
-    /// Promote an already-staged, already-fsynced file into place
+    /// Promote an already-staged, already-fsynced file within one parent.
     pub fn durable_promote(
         &self,
         parent_rel: &str,
@@ -535,6 +613,12 @@ impl<D: DirHandle> RootedDir<D> {
         };
         validate_rel_path(staging_name)?;
         validate_rel_path(final_name)?;
+        #[cfg(target_os = "macos")]
+        for name in [staging_name, final_name] {
+            if name.contains('/') {
+                return Err(crate::error::path_invalid(name, "expected one name"));
+            }
+        }
         dir.rename(OsStr::new(staging_name), &dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename", parent_rel))?;
         let dir_synced = if options.fsync {
@@ -553,6 +637,18 @@ impl<D: DirHandle> RootedDir<D> {
     /// Returns the backend's honest answer (`false` where directory fsync
     /// is a no-op, i.e. win32). Errors if the directory is absent.
     pub fn sync_directory(&self, rel: &str) -> Result<bool, CheckpointError> {
+        self.sync_directory_if_present(rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open directory to sync",
+                rel,
+            )
+        })
+    }
+
+    /// Sync a directory through the authority's guarded walk. A missing
+    /// directory returns `None`; other lookup and sync failures propagate.
+    pub fn sync_directory_if_present(&self, rel: &str) -> Result<Option<bool>, CheckpointError> {
         let components = if rel.is_empty() {
             Vec::new()
         } else {
@@ -562,15 +658,14 @@ impl<D: DirHandle> RootedDir<D> {
         let dir = if components.is_empty() {
             self.root_handle_clone()?
         } else {
-            self.walk(&components, rel)?.ok_or_else(|| {
-                io_err(
-                    io::Error::from(io::ErrorKind::NotFound),
-                    "open directory to sync",
-                    rel,
-                )
-            })?
+            let Some(dir) = self.walk(&components, rel)? else {
+                return Ok(None);
+            };
+            dir
         };
-        dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))
+        dir.sync_dir()
+            .map(Some)
+            .map_err(|e| io_err(e, "sync dir", rel))
     }
 
     /// How the filesystem holding this root compares and accepts names
@@ -727,6 +822,8 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(StagedPublication {
             root: self,
             tmp_dir,
+            #[cfg(target_os = "macos")]
+            tmp_rel: tmp_rel.to_string(),
             staging: staging.to_string(),
             live: true,
             staged_file: staged,
@@ -750,6 +847,7 @@ fn finish_write<D: DirHandle>(
     mode: Option<u32>,
     rel: &str,
     mut placement: WritePlacement<'_, D>,
+    sync_parent: bool,
 ) -> Result<PublishOutcome, CheckpointError> {
     if let WritePlacement::Guarded(_, Some(check)) = &mut placement {
         check(dir, staging, WriteStagingPhase::Created)?;
@@ -757,11 +855,14 @@ fn finish_write<D: DirHandle>(
     staged
         .write_all(bytes)
         .map_err(|e| io_err(e, "write staging", rel))?;
-    if options.fsync {
-        staged
-            .sync_all()
-            .map_err(|e| io_err(e, "fsync file", rel))?;
+    #[cfg(target_os = "macos")]
+    if let Some(mode) = mode {
+        chmod_staged_file(&staged, mode, rel)?;
     }
+    if options.fsync {
+        crate::sync_regular_file(&staged).map_err(|e| io_err(e, "fsync file", rel))?;
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(mode) = mode {
         chmod_staged_file(&staged, mode, rel)?;
     }
@@ -781,7 +882,7 @@ fn finish_write<D: DirHandle>(
             replace_checked(dir, staging, final_name, rel, guard)?;
         }
     }
-    let dir_synced = if options.fsync {
+    let dir_synced = if options.fsync && sync_parent {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))?
     } else {
         false

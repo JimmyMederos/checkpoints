@@ -213,8 +213,7 @@ pub(crate) fn cmd_resolve(
         Resolution::Abort => abort_run(&publisher, &open)?,
     };
     let root = open.root();
-    let flag = resolution.flag();
-    let command = format!("ckpt {verb} {flag}");
+    let command = resolution.command(verb);
     let name = match resolution {
         Resolution::Continue => "continue",
         Resolution::Abort => "abort",
@@ -309,5 +308,33 @@ pub(crate) fn cmd_resolve(
                 stdout,
             )
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_recovery_commands_pass_cli_resolution_validation() {
+    for (verb, resolution, expected) in [
+        ("take", Resolution::Continue, "ckpt take --continue --yes"),
+        (
+            "restore-files",
+            Resolution::Continue,
+            "ckpt restore-files --continue --yes",
+        ),
+        ("take", Resolution::Abort, "ckpt take --abort --yes"),
+    ] {
+        let command = resolution.confirmed_command(verb);
+        assert_eq!(command, expected);
+        let argv = command
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let parsed = crate::args::parse_args(&argv).unwrap();
+        crate::args::reject_unknown_flags(&parsed).unwrap();
+        crate::help::reject_flags_the_command_does_not_take(&parsed).unwrap();
+        assert_eq!(parsed.command, verb);
+        assert!(parsed.flag_bool("yes"));
+        assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
     }
 }

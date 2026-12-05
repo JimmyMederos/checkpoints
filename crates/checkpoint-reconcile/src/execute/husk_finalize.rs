@@ -85,6 +85,7 @@ pub(crate) fn phase_husk_pass(
 pub(crate) fn finalize_intent(
     control: &checkpoint_fs::PlatformRootedDir,
     intent: &mut RestoreIntent,
+    _aborting: bool,
     make_durable: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
     // BARRIER PENDING, recorded durably BEFORE the barrier runs (H132): a
@@ -116,9 +117,13 @@ pub(crate) fn finalize_intent(
     make_durable()?;
     if let Some(lineage) = intent.lineage.as_mut() {
         lineage.durability_unconfirmed = false;
+        lineage.durability_dirs = None;
     }
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
+    #[cfg(target_os = "macos")]
+    return crate::describe::record_completed_intent(control, intent, _aborting);
+    #[cfg(not(target_os = "macos"))]
     crate::describe::record_intent_at(control, intent)
 }
 
@@ -158,14 +163,160 @@ pub fn tree_durability_barriers() -> u64 {
     TREE_DURABILITY_BARRIERS.load(Ordering::SeqCst)
 }
 
+/// Record the deepest affected directory paths before either pass starts.
+/// The barrier expands them to cover mkdirs and any ancestors emptied by
+/// the husk pass, even when a replan sees the affected paths already gone.
+#[cfg(target_os = "macos")]
+pub(super) fn durability_dirs(
+    authority: &crate::LiveTreeAuthority,
+    plan: &super::RestorePlan,
+    skipped_writes: &std::collections::HashSet<&str>,
+    bindings: Option<&super::apfs::Bindings>,
+    prior: Option<&RestoreIntent>,
+) -> Result<Vec<String>, CheckpointError> {
+    let writes = plan
+        .entries
+        .iter()
+        .map(|entry| entry.path())
+        .filter(|path| !skipped_writes.contains(path))
+        .map(|path| bindings.map_or(path, |apfs| apfs.write_spelling(path)));
+    let deletes = super::listed_deletes(bindings, &plan.delete_paths);
+    let mut dirs = Vec::new();
+    for path in writes.chain(deletes.iter().map(String::as_str)) {
+        checkpoint_fs::validate_rel_path(path)?;
+        dirs.push(parent(path));
+    }
+    if let Some(prior) = prior {
+        if let Some(recorded) = prior
+            .lineage
+            .as_ref()
+            .and_then(|l| l.durability_dirs.as_ref())
+        {
+            dirs.extend(recorded.iter().map(String::as_str));
+        } else {
+            // A legacy intent has no record of its skipped writes. Apply the
+            // current skip list and the same protection rules to its paths
+            // before inferring directory work from them.
+            for (path, write) in prior
+                .planned_writes
+                .iter()
+                .map(|path| (path, true))
+                .chain(prior.planned_deletes.iter().map(|path| (path, false)))
+            {
+                if write && skipped_writes.contains(path.as_str()) {
+                    continue;
+                }
+                checkpoint_fs::validate_rel_path(path)?;
+                let boundary = if write {
+                    crate::resolve::write_boundary_for
+                } else {
+                    crate::resolve::boundary_for
+                };
+                if boundary(
+                    &authority.root_real().join(path),
+                    authority.root_real(),
+                    plan.store_root_real.as_deref(),
+                    &plan.floor_paths,
+                    authority.name_semantics(),
+                    authority.apfs_boundary_names(),
+                    &|rel| authority.folds_under(rel),
+                )
+                .is_none()
+                {
+                    dirs.push(parent(path));
+                }
+            }
+        }
+    }
+    Ok(deepest_directories(dirs))
+}
+
+#[cfg(target_os = "macos")]
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/// An abort can legitimately restore a leaf at a name the interrupted
+/// restore had reserved for a directory. Only a leaf verified against the
+/// abort plan can stand in for that part of the old directory set.
+#[cfg(target_os = "macos")]
+pub(super) fn abort_durability_dirs(
+    site: &Site<'_>,
+    dirs: &[String],
+) -> Result<Vec<String>, CheckpointError> {
+    let entries: std::collections::HashMap<_, _> = site
+        .plan
+        .entries
+        .iter()
+        .filter(|entry| !site.skipped_writes.contains(entry.path()))
+        .map(|entry| (entry.path(), entry))
+        .collect();
+    let names = site
+        .authority
+        .apfs_names()
+        .map(|policy| crate::apfs::ObservedPaths::new(policy, entries.keys().copied()));
+    dirs.iter()
+        .map(|dir| {
+            if dir.is_empty() {
+                return Ok(String::new());
+            }
+            for (end, _) in dir
+                .match_indices('/')
+                .chain(std::iter::once((dir.len(), "")))
+            {
+                let candidate = &dir[..end];
+                let listed = names
+                    .as_ref()
+                    .map(|names| names.find(candidate))
+                    .transpose()?
+                    .flatten();
+                if let Some(entry) = entries.get(listed.as_deref().unwrap_or(candidate)) {
+                    if site
+                        .rooted
+                        .metadata(candidate)?
+                        .is_some_and(|meta| meta.kind != checkpoint_fs::EntryKind::Dir)
+                    {
+                        // Verify this spelling, so neither a changed leaf nor
+                        // an alias on a case-sensitive volume is trusted blindly.
+                        super::verify::verify_entry(site.rooted, entry, candidate)?;
+                        return Ok(parent(candidate).to_string());
+                    }
+                }
+            }
+            Ok(dir.clone())
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn deepest_directories(mut dirs: Vec<&str>) -> Vec<String> {
+    // Component ordering makes every descendant adjacent to its ancestors,
+    // even when neighboring directory names contain punctuation.
+    dirs.sort_unstable_by(|a, b| a.split('/').cmp(b.split('/')));
+    dirs.dedup();
+    dirs.iter()
+        .enumerate()
+        .filter_map(|(index, &dir)| {
+            let covered = dirs.get(index + 1).is_some_and(|next| {
+                dir.is_empty()
+                    || next
+                        .strip_prefix(dir)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            });
+            (!covered).then(|| dir.to_owned())
+        })
+        .collect()
+}
+
 /// The barrier [`finalize_intent`] runs on a live restore: everything the
 /// restore wrote reaches stable storage. Linux: one `syncfs` on the root's
 /// own handle. Elsewhere (no such call): every file was synced before the
 /// rename that published it (`CoreOptions::content_fsync`), so what is left
-/// is each directory the restore wrote into (a no-op on Windows, W13).
+/// on macOS is the namespace barrier for planned and previously interrupted
+/// effects. On Windows directory sync is a no-op (W13).
 pub(crate) fn make_tree_durable(
     rooted: &checkpoint_fs::PlatformRootedDir,
-    written: &[String],
+    paths: &[String],
 ) -> Result<(), CheckpointError> {
     let not_durable = |e: CheckpointError| {
         refuse(
@@ -193,19 +344,35 @@ pub(crate) fn make_tree_durable(
     if rooted.sync_filesystem().map_err(not_durable)? {
         return Ok(());
     }
-    let mut dirs: Vec<&str> = written
-        .iter()
-        .map(|path| path.rsplit_once('/').map_or("", |(dir, _)| dir))
-        .collect();
-    dirs.sort_unstable();
-    dirs.dedup();
-    for dir in dirs {
-        // A directory that is not there holds nothing this restore wrote
-        // (an entry it only verified, under a parent removed since).
-        let is_dir = dir.is_empty()
-            || matches!(rooted.metadata(dir), Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir);
-        if is_dir {
-            rooted.sync_directory(dir).map_err(not_durable)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = std::collections::BTreeSet::new();
+        for path in paths {
+            let mut dir = path.as_str();
+            while dirs.insert(dir) && !dir.is_empty() {
+                dir = parent(dir);
+            }
+        }
+        // Descendants precede ancestors. An absent husk is covered by its
+        // nearest surviving ancestor; a refused open still fails the barrier.
+        for dir in dirs.into_iter().rev() {
+            rooted.sync_directory_if_present(dir).map_err(not_durable)?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut dirs: Vec<&str> = paths
+            .iter()
+            .map(|path| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+            .collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        for dir in dirs {
+            let is_dir = dir.is_empty()
+                || matches!(rooted.metadata(dir), Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir);
+            if is_dir {
+                rooted.sync_directory(dir).map_err(not_durable)?;
+            }
         }
     }
     Ok(())
@@ -259,7 +426,7 @@ mod tests {
         let mut intent = writing_intent();
         crate::describe::record_intent(&control, &intent).unwrap();
         let mut barrier_saw = None;
-        finalize_intent(&held(&control), &mut intent, || {
+        finalize_intent(&held(&control), &mut intent, false, || {
             barrier_saw = Some(inspect_intent(&control).unwrap().phase());
             Ok(())
         })
@@ -276,7 +443,7 @@ mod tests {
 
         let mut intent = writing_intent();
         crate::describe::record_intent(&control, &intent).unwrap();
-        let err = finalize_intent(&held(&control), &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, false, || {
             Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
         })
         .unwrap_err();
@@ -302,6 +469,7 @@ mod tests {
                 later_rescues: Vec::new(),
                 attempt: 1,
                 durability_unconfirmed: false,
+                durability_dirs: None,
             }),
             ..writing_intent()
         }
@@ -327,7 +495,7 @@ mod tests {
         let mut intent = with_lineage();
         crate::describe::record_intent(&control, &intent).unwrap();
         let mut seen = None;
-        finalize_intent(&held(&control), &mut intent, || {
+        finalize_intent(&held(&control), &mut intent, false, || {
             seen = unconfirmed_on_disk(&control);
             Ok(())
         })
@@ -342,7 +510,7 @@ mod tests {
         // The barrier fails (or the process dies in it): the mark stays.
         let mut intent = with_lineage();
         crate::describe::record_intent(&control, &intent).unwrap();
-        let err = finalize_intent(&held(&control), &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, false, || {
             Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
         })
         .unwrap_err();
@@ -360,7 +528,7 @@ mod tests {
         crate::describe::record_intent(&control, &intent).unwrap();
         FAIL_NEXT_PENDING_RECORD.with(|fail| fail.set(true));
         let mut ran = false;
-        let err = finalize_intent(&held(&control), &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, false, || {
             ran = true;
             Ok(())
         })
@@ -390,7 +558,11 @@ mod tests {
         std::fs::write(root.join("sub/a.txt"), b"a").unwrap();
         let rooted = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
         let before = tree_durability_barriers();
-        make_tree_durable(&rooted, &["sub/a.txt".to_string(), "b.txt".to_string()]).unwrap();
+        #[cfg(target_os = "macos")]
+        let paths = ["sub".to_string(), String::new()];
+        #[cfg(not(target_os = "macos"))]
+        let paths = ["sub/a.txt".to_string(), "b.txt".to_string()];
+        make_tree_durable(&rooted, &paths).unwrap();
         assert!(tree_durability_barriers() > before);
         if checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE {
             assert!(rooted.sync_filesystem().unwrap(), "syncfs ran");
