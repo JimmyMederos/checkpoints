@@ -344,9 +344,6 @@ impl StdDir {
     }
 }
 
-#[path = "std_impl/case_probe.rs"]
-mod case_probe;
-
 #[cfg(target_os = "macos")]
 #[path = "std_impl/apfs_case.rs"]
 mod apfs_case;
@@ -355,40 +352,52 @@ impl StdDir {
     /// Does this directory open a name spelled in another case? Asked of
     /// existing entries whose names have an ASCII letter: look the name up
     /// with every ASCII letter's case flipped. The same file: yes. Another
-    /// file or absent, with a stable original, says no. Inconclusive samples
-    /// are passed over (a few are tried). Nothing conclusive (no such entry, an empty
+    /// file, or absent while the original is still there: no. An entry that
+    /// vanished between the listing and the lookup is passed over for the
+    /// next (a few are tried). Nothing conclusive (no such entry, an empty
     /// directory, an error, every candidate vanishing): `None`, never "no".
     /// Read-only: one directory listing and a few lookups, nothing written.
     fn case_probe(&self) -> Option<bool> {
         const TRIES: usize = 8;
         let entries = self.entries().ok()?;
-        entries
-            .iter()
-            .filter_map(|entry| {
-                let name = entry.name.to_str()?;
-                let flipped = flip_ascii_case(name);
-                (flipped != name).then_some((name, flipped))
-            })
-            .take(TRIES)
-            .find_map(|(name, flipped)| {
-                case_probe::probe_case(
-                    || self.case_entry_identity(OsStr::new(name)),
-                    || self.case_entry_identity(OsStr::new(&flipped)),
-                )
-            })
-    }
-}
-
-fn flip_ascii_case(name: &str) -> String {
-    name.chars()
-        .map(|ch| {
-            if ch.is_ascii_lowercase() {
-                ch.to_ascii_uppercase()
-            } else {
-                ch.to_ascii_lowercase()
+        let inode = |n: &str| {
+            self.symlink_metadata(std::ffi::OsStr::new(n))
+                .map(|meta| meta.facts.and_then(|facts| facts.inode))
+        };
+        let candidates = entries.iter().filter_map(|entry| {
+            let name = entry.name.to_str()?;
+            let flipped: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_lowercase() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            (flipped != name).then(|| (name.to_string(), flipped))
+        });
+        for (name, flipped) in candidates.take(TRIES) {
+            match inode(&flipped) {
+                Ok(other) => {
+                    return match (inode(&name).ok()?, other) {
+                        (Some(a), Some(b)) => Some(a == b),
+                        _ => None,
+                    };
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match inode(&name) {
+                    // The original is there and its other spelling is not.
+                    Ok(_) => return Some(false),
+                    // Vanished since the listing: ask the next one.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                },
+                Err(_) => return None,
             }
-        })
-        .collect()
+        }
+        None
+    }
 }
 
 impl DirHandle for StdDir {

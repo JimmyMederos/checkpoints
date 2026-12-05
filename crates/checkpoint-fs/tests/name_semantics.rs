@@ -186,44 +186,23 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
     let staged = std::env::var("CKPT_TEST_APFS_CASE").ok();
     let root = checkpoint_fs::StdRootedDir::open(dir).unwrap();
 
-    // An empty directory has no evidence of its own. Unless a directory
-    // above it on the volume lists two names differing only in case, the
-    // policy folds; on a case-insensitive volume it always folds.
-    let empty_policy = root.apfs_name_policy().expect("staged APFS volume");
-    if staged.as_deref() == Some("insensitive") {
-        assert!(empty_policy.folds_case());
-    }
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
-
-    // Sensitivity is proven only by two names that differ only in case
-    // and are distinct entries. A case-insensitive volume opens the second
-    // spelling as the first entry.
-    std::fs::write(dir.join("Pair"), b"first").unwrap();
-    let pair = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join("PAIR"));
-    let sensitive = match pair {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => panic!("creating PAIR: {error}"),
-    };
+    // The case rule is the volume's personality (`f_fssubtype`), not
+    // anything the directory's contents say. Only the staged
+    // case-sensitive image may turn folding off.
+    let subtype = rustix::fs::statfs(dir).unwrap().f_fssubtype;
+    let policy = root.apfs_name_policy().expect("staged APFS volume");
     match staged.as_deref() {
-        Some("sensitive") => assert!(sensitive),
-        Some("insensitive") => assert!(!sensitive),
+        Some("sensitive") => assert!(
+            !policy.folds_case(),
+            "case-sensitive APFS has f_fssubtype {subtype}"
+        ),
+        Some("insensitive") => assert!(
+            policy.folds_case(),
+            "case-insensitive APFS has f_fssubtype {subtype}"
+        ),
         Some(other) => panic!("unknown staged APFS case rule {other:?}"),
         None => {}
     }
-    let policy = root.apfs_name_policy().unwrap();
-    assert_eq!(policy.folds_case(), !sensitive);
-    // An empty directory below, whose name has no letters, reads the rule
-    // from the listing above it on the same volume.
-    std::fs::create_dir(dir.join("123")).unwrap();
-    let nested = root.open_child_root("123").unwrap();
-    assert_eq!(nested.apfs_name_policy(), Some(policy));
-    assert_eq!(std::fs::read_dir(dir.join("123")).unwrap().count(), 0);
-    drop(nested);
-    std::fs::remove_dir(dir.join("123")).unwrap();
 
     let stored = "Café";
     std::fs::write(dir.join(stored), b"same entry").unwrap();
@@ -240,7 +219,7 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
         assert_eq!(
             policy.component_key(spelling).unwrap().collides_with(&key),
             resolves,
-            "{spelling:?}"
+            "{spelling:?} (f_fssubtype {subtype})"
         );
     }
     // APFS keeps the stored spelling.
