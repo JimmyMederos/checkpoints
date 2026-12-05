@@ -274,6 +274,56 @@ fn an_interrupted_load_accepts_the_printed_continue_and_abort() {
     }
 }
 
+#[test]
+fn an_interrupted_take_has_manual_recovery_on_macos() {
+    let project = Project::new("transferred-take");
+    fs::write(project.tree.join("src/file"), b"working bytes").unwrap();
+    crash(&project, "load", "main", "restore:mid-write");
+    let RestoreInspection::Incomplete(mut intent) = project.intent() else {
+        panic!("the interrupted restore must have an intent");
+    };
+    // Simulate the lineage of a take brought over from Linux.
+    let target = &mut intent.lineage.as_mut().unwrap().target;
+    target.verb = "take".into();
+    target.scope = Some(vec!["src/file".into()]);
+    checkpoint_reconcile::record_intent(&project.store.join("restore"), &intent).unwrap();
+    let before = listing(&project.tree);
+
+    for args in [
+        &["restore-files", "main", "--dry-run", "--json"][..],
+        &["load", "--continue", "--json"],
+    ] {
+        let outcome = ckpt(&project.tree, args);
+        assert_eq!(outcome.code, 1, "{}{}", outcome.stdout, outcome.stderr);
+        let envelope = checkpoint_format::parse_json(&outcome.stdout).unwrap();
+        let details = envelope
+            .as_object()
+            .unwrap()
+            .get("details")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let advice = details.get("recover").and_then(JsonValue::as_str).unwrap();
+        assert!(
+            advice.contains(
+                "On Linux, you can finish the interrupted take with `ckpt take --continue`"
+            ),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("restore-intent.json.kept")
+                && advice.contains("move it aside and keep it"),
+            "{advice}"
+        );
+        assert!(
+            advice.contains("ckpt restore-files")
+                && advice.contains(intent.rescue_head.as_deref().unwrap()),
+            "{advice}"
+        );
+        assert_eq!(listing(&project.tree), before);
+    }
+}
+
 fn image_tests_enabled(test: &str) -> bool {
     if std::env::var_os("CKPT_TEST_HDIUTIL").is_some_and(|v| v == "1") {
         return true;
@@ -389,7 +439,7 @@ fn a_non_apfs_destination_refuses_before_rescue() {
 
     for verb in VERBS {
         for flag in ["--dry-run", "--yes"] {
-            let args = [
+            let mut args = vec![
                 verb,
                 "main",
                 "--root",
@@ -408,6 +458,20 @@ fn a_non_apfs_destination_refuses_before_rescue() {
                 outcome.stderr.contains("exfat") && outcome.stderr.contains("Nothing was changed"),
                 "{}",
                 outcome.stderr
+            );
+            args.push("--json");
+            let json = ckpt(&project.tree, &args);
+            assert_eq!(json.code, 1, "{args:?}: {}", json.stderr);
+            let envelope = checkpoint_format::parse_json(&json.stdout).unwrap();
+            let envelope = envelope.as_object().unwrap();
+            assert_eq!(
+                envelope.get("code").and_then(JsonValue::as_str),
+                Some("restore/unsupported-filesystem"),
+            );
+            let details = envelope.get("details").unwrap().as_object().unwrap();
+            assert_eq!(
+                details.get("filesystem").and_then(JsonValue::as_str),
+                Some("exfat")
             );
             assert_eq!(listing(&target), dest_before);
             assert_eq!(listing(&project.store), store_before);

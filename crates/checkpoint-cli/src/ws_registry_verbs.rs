@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
     Record, Registry, MARKER_FILE, STATE_DAMAGED, STATE_PRESERVED, STATE_READY, STATE_RECLAIMED,
@@ -714,10 +714,4 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         VerifyAction::Differs => 1,
         VerifyAction::Changed => 3,
     })
-}
-
-/// `text` quoted for a POSIX shell (single quotes; a single quote inside is
-/// written `'\''`).
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
