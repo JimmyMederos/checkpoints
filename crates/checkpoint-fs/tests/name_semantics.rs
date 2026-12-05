@@ -183,24 +183,51 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
     }
     let scratch = Scratch(dir);
     let dir = &scratch.0;
+    let staged = std::env::var("CKPT_TEST_APFS_CASE").ok();
     let root = checkpoint_fs::StdRootedDir::open(dir).unwrap();
-    // The root has no children. Read its case rule via the name in its parent.
+
+    // An empty directory has no evidence of its own. Unless a directory
+    // above it on the volume lists two names differing only in case, the
+    // policy folds; on a case-insensitive volume it always folds.
     let empty_policy = root.apfs_name_policy().expect("staged APFS volume");
+    if staged.as_deref() == Some("insensitive") {
+        assert!(empty_policy.folds_case());
+    }
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
-    // This basename has no letters. The probe has to go up another level.
+
+    // Sensitivity is proven only by two names that differ only in case
+    // and are distinct entries. A case-insensitive volume opens the second
+    // spelling as the first entry.
+    std::fs::write(dir.join("Pair"), b"first").unwrap();
+    let pair = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("PAIR"));
+    let sensitive = match pair {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => panic!("creating PAIR: {error}"),
+    };
+    match staged.as_deref() {
+        Some("sensitive") => assert!(sensitive),
+        Some("insensitive") => assert!(!sensitive),
+        Some(other) => panic!("unknown staged APFS case rule {other:?}"),
+        None => {}
+    }
+    let policy = root.apfs_name_policy().unwrap();
+    assert_eq!(policy.folds_case(), !sensitive);
+    // An empty directory below, whose name has no letters, reads the rule
+    // from the listing above it on the same volume.
     std::fs::create_dir(dir.join("123")).unwrap();
     let nested = root.open_child_root("123").unwrap();
-    assert_eq!(nested.apfs_name_policy(), Some(empty_policy));
+    assert_eq!(nested.apfs_name_policy(), Some(policy));
     assert_eq!(std::fs::read_dir(dir.join("123")).unwrap().count(), 0);
     drop(nested);
     std::fs::remove_dir(dir.join("123")).unwrap();
 
     let stored = "Café";
     std::fs::write(dir.join(stored), b"same entry").unwrap();
-    let policy = root.apfs_name_policy().unwrap();
-    assert_eq!(empty_policy.folds_case(), policy.folds_case());
     let key = policy.component_key(stored).unwrap();
-
     for spelling in ["Cafe\u{301}", "CAFÉ", "CAFE\u{301}", "Different"] {
         let resolves = match std::fs::read(dir.join(spelling)) {
             Ok(bytes) => {
@@ -216,17 +243,11 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
             "{spelling:?}"
         );
     }
-    assert_eq!(
-        std::fs::read(dir.join("Cafe\u{301}")).unwrap(),
-        b"same entry"
-    );
-    let mut names = std::fs::read_dir(dir).unwrap();
-    assert_eq!(names.next().unwrap().unwrap().file_name(), stored);
-    assert!(names.next().is_none());
-    match std::env::var("CKPT_TEST_APFS_CASE").as_deref() {
-        Ok("sensitive") => assert!(!policy.folds_case()),
-        Ok("insensitive") => assert!(policy.folds_case()),
-        Ok(other) => panic!("unknown staged APFS case rule {other:?}"),
-        Err(_) => {}
-    }
+    // APFS keeps the stored spelling.
+    let names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(names.iter().any(|name| name == stored), "{names:?}");
+    assert!(!names.iter().any(|name| name == "Cafe\u{301}"), "{names:?}");
 }

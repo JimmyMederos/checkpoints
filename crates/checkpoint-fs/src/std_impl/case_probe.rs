@@ -38,6 +38,26 @@ pub(super) fn probe_case(
     (original().ok()? == before).then_some(false)
 }
 
+/// The APFS variant: only positive evidence proves case sensitivity. Two
+/// listed names that differ only in case must be distinct entries, and the
+/// first must name the same entry before and after the second is observed.
+/// An absent spelling is not evidence (another process may have renamed the
+/// entry away and back), so it is inconclusive and the caller assumes the
+/// volume folds. A lookup of the other spelling that opens the same entry
+/// shows folding.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn probe_case_positive(
+    mut original: impl FnMut() -> io::Result<HandleIdentity>,
+    other: impl FnOnce() -> io::Result<HandleIdentity>,
+) -> Option<bool> {
+    let before = original().ok()?;
+    match other() {
+        Ok(alternate) if alternate == before => Some(true),
+        Ok(_) => (original().ok()? == before).then_some(false),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +110,37 @@ mod tests {
     #[test]
     fn a_stable_original_with_a_distinct_flipped_entry_proves_sensitivity() {
         assert_eq!(observe(A, Some(B), Some(A)), Some(false));
+    }
+
+    fn observe_positive(
+        before: HandleIdentity,
+        other: Option<HandleIdentity>,
+        after: Option<HandleIdentity>,
+    ) -> Option<bool> {
+        let observation = |entry: Option<HandleIdentity>| {
+            entry.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        };
+        let mut originals = [Some(before), after].into_iter();
+        probe_case_positive(
+            || observation(originals.next().unwrap()),
+            || observation(other),
+        )
+    }
+
+    #[test]
+    fn apfs_an_absent_spelling_never_proves_sensitivity() {
+        // Renamed away and back between the reads: the same entry before
+        // and after, the other spelling absent in between.
+        assert_eq!(observe_positive(A, None, Some(A)), None);
+        assert_eq!(observe_positive(A, None, None), None);
+    }
+
+    #[test]
+    fn apfs_two_distinct_stable_spellings_prove_sensitivity() {
+        assert_eq!(observe_positive(A, Some(B), Some(A)), Some(false));
+        assert_eq!(observe_positive(A, Some(B), Some(B)), None);
+        assert_eq!(observe_positive(A, Some(B), None), None);
+        assert_eq!(observe_positive(A, Some(A), None), Some(true));
     }
 
     #[test]

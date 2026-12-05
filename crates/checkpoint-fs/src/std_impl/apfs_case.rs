@@ -1,9 +1,7 @@
 //! Read-only case probing for an APFS volume without a usable local entry.
 
+use std::collections::hash_map::{Entry, HashMap};
 use std::ffi::OsStr;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 use super::StdDir;
 use crate::apfs::ApfsNamePolicy;
@@ -19,8 +17,54 @@ impl StdDir {
         {
             return None;
         }
-        let folds = self.case_probe().or_else(|| self.apfs_case_from_parents());
+        let folds = self
+            .apfs_case_probe()
+            .or_else(|| self.apfs_case_from_parents());
         Some(ApfsNamePolicy::new(folds == Some(false)))
+    }
+
+    /// Case sensitivity is a property of the APFS volume, so the listing of
+    /// any directory on it can answer. Sensitive only on positive evidence:
+    /// two listed names that differ only in ASCII case and are distinct,
+    /// stable entries. Folding when a name's other spelling opens the same
+    /// entry. Otherwise `None`, and the caller assumes folding.
+    fn apfs_case_probe(&self) -> Option<bool> {
+        const TRIES: usize = 8;
+        let entries = self.entries().ok()?;
+        let names: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.name.to_str())
+            .collect();
+        let mut by_lower: HashMap<String, &str> = HashMap::new();
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for &name in &names {
+            match by_lower.entry(name.to_ascii_lowercase()) {
+                Entry::Occupied(seen) if *seen.get() != name => pairs.push((*seen.get(), name)),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    slot.insert(name);
+                }
+            }
+        }
+        let flipped: Vec<(&str, String)> = names
+            .iter()
+            .filter_map(|&name| {
+                let other = super::flip_ascii_case(name);
+                (other != name).then_some((name, other))
+            })
+            .take(TRIES)
+            .collect();
+        pairs
+            .iter()
+            .take(TRIES)
+            .map(|&(name, other)| (name, other.to_string()))
+            .chain(flipped)
+            .find_map(|(name, other)| {
+                super::case_probe::probe_case_positive(
+                    || self.case_entry_identity(OsStr::new(name)),
+                    || self.case_entry_identity(OsStr::new(&other)),
+                )
+            })
     }
 
     fn apfs_case_from_parents(&self) -> Option<bool> {
@@ -37,38 +81,13 @@ impl StdDir {
             {
                 break;
             }
-            // F_GETPATH supplies only a basename candidate. The comparison
-            // uses the opened parent, and witnesses the candidate before and
-            // after probing. No ambient path is opened.
-            if let Some(folds) = probe_child_name(&parent, &child) {
+            // The parent's own listing (which holds the child's name) is on
+            // the same volume, so it answers for the volume.
+            if let Some(folds) = parent.apfs_case_probe() {
                 return Some(folds);
             }
             child = parent;
         }
         None
     }
-}
-
-fn probe_child_name(parent: &StdDir, child: &StdDir) -> Option<bool> {
-    let path = rustix::fs::getpath(&child.file).ok()?;
-    let name = Path::new(OsStr::from_bytes(path.to_bytes())).file_name()?;
-    let text = name.to_str()?;
-    let flipped = super::flip_ascii_case(text);
-    if flipped == text {
-        return None;
-    }
-    let child_id = child.identity().ok()?;
-    super::case_probe::probe_case(
-        || {
-            let observed = parent.open_subdir(name)?.identity()?;
-            if observed == child_id {
-                Ok(observed)
-            } else {
-                Err(io::Error::other(
-                    "the basename no longer names the held child",
-                ))
-            }
-        },
-        || parent.case_entry_identity(OsStr::new(&flipped)),
-    )
 }
