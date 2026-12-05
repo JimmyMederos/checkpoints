@@ -23,6 +23,8 @@ use checkpoint_verbs::load::load_save_file;
 use checkpoint_verbs::plan::build_restore_plan;
 #[cfg(target_os = "macos")]
 use common::{capture_files, epoch_ms};
+#[cfg(target_os = "macos")]
+use std::collections::BTreeMap;
 
 use std::{
     fs,
@@ -112,11 +114,56 @@ fn a_declared_floor_symlink_survives_restore_when_absent_from_the_checkpoint() {
         fs::read(fixture.root.join("ordinary")).unwrap(),
         b"saved ordinary"
     );
+    assert_symlink_floor_contents(&fixture.root);
+}
+
+#[test]
+fn a_declared_floor_resolves_through_two_symlinks() {
+    let fixture = Fixture::with_floor("restore-floor-chain", |_, root| {
+        let link = root.join("floor");
+        symlink("./relay", &link).unwrap();
+        symlink("./state", root.join("relay")).unwrap();
+        link
+    });
+    fixture.restore().unwrap();
+    let target = fs::read_link(fixture.root.join("floor")).unwrap();
+    assert_eq!(target.as_os_str().as_encoded_bytes(), b"./relay");
+
     #[cfg(target_os = "macos")]
+    {
+        let relay = fs::read_link(fixture.root.join("relay")).unwrap();
+        assert_eq!(relay.as_os_str().as_encoded_bytes(), b"./state");
+    }
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        fs::read(fixture.root.join("state/floor")).unwrap(),
-        b"live floor"
+        fs::symlink_metadata(fixture.root.join("relay"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
     );
+    assert_eq!(
+        fs::read(fixture.root.join("ordinary")).unwrap(),
+        b"saved ordinary"
+    );
+    assert_symlink_floor_contents(&fixture.root);
+}
+
+fn assert_symlink_floor_contents(root: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(fs::read(root.join("state/floor")).unwrap(), b"live floor");
+        assert_eq!(fs::read(root.join("state/stray")).unwrap(), b"floor stray");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(fs::read(root.join("state/floor")).unwrap(), b"saved floor");
+        assert_eq!(
+            fs::symlink_metadata(root.join("state/stray"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -201,32 +248,32 @@ fn library_restore_files_protects_the_real_floor_behind_a_root_spelled_symlink()
 #[test]
 fn an_unresolvable_floor_refuses_before_rescue() {
     let fixture = Fixture::with_floor("mac-restore-dangling-floor", |base, root| {
+        fs::create_dir(root.join("empty")).unwrap();
+        symlink("./ordinary", root.join("shortcut")).unwrap();
         let link = base.join("state-link");
         symlink(root.join("uncreated"), &link).unwrap();
         link.join("floor")
     });
     let paths = fixture.store.publisher.paths();
-    let heads = snapshot_files(&paths.heads_dir);
-    let records = snapshot_files(&paths.records_dir);
+    let heads = snapshot(&paths.heads_dir);
+    let records = snapshot(&paths.records_dir);
+    let objects = snapshot(&paths.objects_dir);
     let current = fs::read(&paths.current_file).unwrap();
-    let target = snapshot_files(&fixture.root);
+    let target = snapshot(&fixture.root);
     let error = match fixture.restore() {
         Ok(_) => panic!("restore discarded a floor behind a dangling link"),
         Err(error) => error,
     };
     assert_eq!(error.code, "verbs/floor-unproven");
+    assert_eq!(snapshot(&paths.heads_dir), heads, "published a rescue head");
     assert_eq!(
-        snapshot_files(&paths.heads_dir),
-        heads,
-        "published a rescue head"
-    );
-    assert_eq!(
-        snapshot_files(&paths.records_dir),
+        snapshot(&paths.records_dir),
         records,
         "published a rescue record"
     );
+    assert_eq!(snapshot(&paths.objects_dir), objects, "changed CAS objects");
     assert_eq!(fs::read(&paths.current_file).unwrap(), current);
-    assert_eq!(snapshot_files(&fixture.root), target);
+    assert_eq!(snapshot(&fixture.root), target);
     assert!(!fixture
         .store
         .store_root
@@ -235,19 +282,35 @@ fn an_unresolvable_floor_refuses_before_rescue() {
 }
 
 #[cfg(target_os = "macos")]
-fn snapshot_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(root).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if entry.file_type().unwrap().is_dir() {
-            files.extend(snapshot_files(&path));
-        } else {
-            files.push((path.clone(), fs::read(path).unwrap()));
+#[derive(Debug, PartialEq, Eq)]
+enum Node {
+    Directory,
+    File(Vec<u8>),
+    Link(std::ffi::OsString),
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Node> {
+    fn walk(root: &Path, dir: &Path, nodes: &mut BTreeMap<PathBuf, Node>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            let node = if kind.is_dir() {
+                walk(root, &path, nodes);
+                Node::Directory
+            } else if kind.is_symlink() {
+                Node::Link(fs::read_link(&path).unwrap().into_os_string())
+            } else {
+                assert!(kind.is_file(), "unexpected entry type at {path:?}");
+                Node::File(fs::read(&path).unwrap())
+            };
+            nodes.insert(path.strip_prefix(root).unwrap().to_path_buf(), node);
         }
     }
-    files.sort_unstable();
-    files
+    let mut nodes = BTreeMap::new();
+    walk(root, root, &mut nodes);
+    nodes
 }
 
 #[cfg(target_os = "macos")]
