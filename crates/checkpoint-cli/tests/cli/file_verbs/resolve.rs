@@ -23,6 +23,7 @@ const RECORD: &str = ".checkpoints/restore/restore-intent.json";
 
 #[path = "resolve/content_guard.rs"]
 mod content_guard;
+#[cfg(not(target_os = "macos"))]
 #[path = "resolve/guard.rs"]
 mod guard;
 #[path = "resolve/lifecycle.rs"]

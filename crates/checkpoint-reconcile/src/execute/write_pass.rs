@@ -82,7 +82,7 @@ pub(crate) fn phase_write_pass(
         )
     })?;
     intent.phase = RestorePhase::Writing;
-    crate::describe::record_intent(site.control_dir, intent)?;
+    crate::describe::record_intent_at(site.control, intent)?;
     crash_point("restore:deletes-done-writes-pending");
 
     let mut written = Vec::new();

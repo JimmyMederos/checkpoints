@@ -233,6 +233,7 @@ fn live_leg(fx: &Fixture, into: &Path) {
         &plan,
         &ExecuteArgs {
             control_dir: control,
+            control: None,
             dry_run: false,
         },
         Some(&token),
@@ -382,6 +383,7 @@ fn prove_and_live_restore_enter_the_same_effect_engine() {
         &plan,
         &ExecuteArgs {
             control_dir: unique_temp("dry-control"),
+            control: None,
             dry_run: true,
         },
         None,
@@ -596,6 +598,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         &live_plan,
         &ExecuteArgs {
             control_dir: unique_temp("corrupt-control"),
+            control: None,
             dry_run: false,
         },
         Some(&token),

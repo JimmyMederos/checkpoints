@@ -93,6 +93,7 @@ fn exec(
         &plan,
         &ExecuteArgs {
             control_dir: control.to_path_buf(),
+            control: None,
             dry_run,
         },
         consent.then_some(&token),

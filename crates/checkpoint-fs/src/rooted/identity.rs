@@ -228,6 +228,38 @@ impl<D: DirHandle> RootedDir<D> {
     /// as an `ENOENT`-coded error (C8), for callers that distinguish
     /// vanished from hostile.
     pub fn open_child_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        self.open_child_root_via(name, D::open_subdir)
+    }
+
+    /// [`Self::open_child_root`] asking only for the rights to list, traverse
+    /// and read (never to add an entry: [`DirHandle::open_subdir_read`]), for
+    /// a caller that only reads, or locks a file that already exists, in the
+    /// child. Creating an entry through the result may be refused where the
+    /// platform checks rights per handle.
+    pub fn open_child_root_read(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        self.open_child_root_via(name, D::open_subdir_read)
+    }
+
+    /// Do `self` and `other` hold the SAME directory? Compared by the strong
+    /// identity of the two handles ([`DirHandle::file_id`]: device and inode,
+    /// the full 128-bit file id on Windows), read now.
+    pub fn is_same_directory(&self, other: &RootedDir<D>) -> Result<bool, CheckpointError> {
+        let mine = self
+            .root
+            .file_id()
+            .map_err(|e| io_err(e, "witness directory identity", "."))?;
+        let theirs = other
+            .root
+            .file_id()
+            .map_err(|e| io_err(e, "witness directory identity", "."))?;
+        Ok(mine == theirs)
+    }
+
+    fn open_child_root_via(
+        &self,
+        name: &str,
+        open: fn(&D, &OsStr) -> std::io::Result<D>,
+    ) -> Result<RootedDir<D>, CheckpointError> {
         let components = validate_rel_path(name)?;
         if components.len() != 1 {
             return Err(checkpoint_format::error::refusal(
@@ -241,9 +273,7 @@ impl<D: DirHandle> RootedDir<D> {
                 .open_subdir_no_xdev(OsStr::new(&components[0]))
                 .map_err(|e| no_xdev_err(e, name))?
         } else {
-            self.root
-                .open_subdir(OsStr::new(&components[0]))
-                .map_err(|e| open_subdir_err(e, name))?
+            open(&self.root, OsStr::new(&components[0])).map_err(|e| open_subdir_err(e, name))?
         };
         let identity = root
             .identity()

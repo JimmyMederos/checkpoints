@@ -25,7 +25,7 @@ pub(crate) fn phase_delete_pass(
         )
     })?;
     intent.phase = RestorePhase::Deleting;
-    crate::describe::record_intent(site.control_dir, intent)?;
+    crate::describe::record_intent_at(site.control, intent)?;
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
     for path in &site.plan.delete_paths {

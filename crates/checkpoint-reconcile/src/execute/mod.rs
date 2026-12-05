@@ -27,6 +27,8 @@ pub use husk_finalize::tree_durability_barriers;
 
 #[cfg(test)]
 mod durability_tests;
+#[cfg(all(test, unix))]
+mod preview_tests;
 pub use rescue_check::hash_open_file;
 
 use std::path::PathBuf;
@@ -41,7 +43,7 @@ use crate::announce::{
 };
 use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent, record_intent, RestoreIntent, RestoreTarget,
+    inspect_intent_at, inspect_intent_no_follow, record_intent_at, RestoreIntent, RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -266,8 +268,23 @@ pub fn confirm_plan(
 }
 
 /// Executor inputs beyond the plan.
-pub struct ExecuteArgs {
+pub struct ExecuteArgs<'a> {
+    /// The store's `restore/` directory, by path: what the advice and the
+    /// refusals name.
     pub control_dir: PathBuf,
+    /// THE HELD `restore/` (docs/HAZARDS.md R19): the directory the caller's
+    /// restore guard was taken in. Given, the executor reads the record for
+    /// admission and writes every phase of it (the intent, each pass, the
+    /// barrier-pending record and `complete`) through this handle and never
+    /// opens `control_dir`: a `restore/` renamed or replaced by a link while
+    /// the restore runs cannot move the record out of the directory the lock
+    /// stands in. Every destructive run of a verb passes it. `None`: a dry
+    /// run (the verbs' previews, which hold no guard) looks the record up
+    /// with `control_dir`'s last component opened no-follow, read rights
+    /// only (`inspect_intent_no_follow`), so a link there is refused; a
+    /// destructive run without one (tests that hold no guard) opens
+    /// `control_dir` once, at the start, and uses that one handle throughout.
+    pub control: Option<&'a checkpoint_fs::PlatformRootedDir>,
     /// There is no `resume`: an interrupted record is superseded by a fresh
     /// run with its own rescue (`RestoreContext::supersede`), never resumed
     /// on an earlier process's rescue (docs/HAZARDS.md H133).
@@ -337,7 +354,8 @@ pub(crate) struct Site<'a> {
     pub(crate) authority: &'a crate::LiveTreeAuthority,
     pub(crate) rooted: &'a checkpoint_fs::PlatformRootedDir,
     pub(crate) plan: &'a RestorePlan,
-    pub(crate) control_dir: &'a std::path::Path,
+    /// The held `restore/` every record of this run is written through.
+    pub(crate) control: &'a checkpoint_fs::PlatformRootedDir,
     pub(crate) root_real: std::path::PathBuf,
     /// What the rescue holds, path by path: a file is deleted or replaced only
     /// if its bytes are the ones recorded here (`rescue_check.rs`). `None`
@@ -381,7 +399,7 @@ pub struct RestoreContext {
 pub fn execute_restore<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
-    args: &ExecuteArgs,
+    args: &ExecuteArgs<'_>,
     confirmation: Option<&ConsentToken>,
     rescue: Option<&S>,
     blobs: Option<&BlobReader>,
@@ -406,7 +424,7 @@ pub fn execute_restore<S: RescueSink>(
 pub fn execute_restore_with<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
-    args: &ExecuteArgs,
+    args: &ExecuteArgs<'_>,
     confirmation: Option<&ConsentToken>,
     rescue: Option<&S>,
     blobs: Option<&BlobReader>,
@@ -424,7 +442,15 @@ pub fn execute_restore_with<S: RescueSink>(
         // A rehearsal must not promise what the real run will refuse: an
         // interrupted earlier restore blocks both, and the dry run says so
         // (with the same steps) instead of printing a plan nobody can run.
-        let existing = inspect_intent(&args.control_dir).map_err(|e| {
+        // Given no held `restore/` (the verbs' previews hold no guard), the
+        // record is looked up WITHOUT FOLLOWING `control_dir`'s last
+        // component: a link put at `<store>/restore` after the guard probe is
+        // refused, never followed to a record somewhere else (R19).
+        let existing = match args.control {
+            Some(control) => inspect_intent_at(control),
+            None => inspect_intent_no_follow(&args.control_dir),
+        }
+        .map_err(|e| {
             refusal(
                 "restore/intent-inspect-failed",
                 e.to_string(),
@@ -439,7 +465,18 @@ pub fn execute_restore_with<S: RescueSink>(
 
     preflight_guard(args, rescue)?;
 
-    let existing = inspect_intent(&args.control_dir).map_err(|e| {
+    // THE CONTROL DIRECTORY, HELD ONCE: admission reads the record through
+    // it and every phase below writes the record through it (R19).
+    let opened;
+    let control = match args.control {
+        Some(control) => control,
+        None => {
+            opened = open_control_dir(&args.control_dir)?;
+            &opened
+        }
+    };
+    checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
+    let existing = inspect_intent_at(control).map_err(|e| {
         refusal(
             "restore/intent-inspect-failed",
             e.to_string(),
@@ -475,7 +512,7 @@ pub fn execute_restore_with<S: RescueSink>(
         authority,
         rooted: authority.rooted(),
         plan,
-        control_dir: &args.control_dir,
+        control,
         root_real: authority.root_real().to_path_buf(),
         rescued: None,
         // A pass after a failed durability barrier rewrites every file
@@ -521,7 +558,7 @@ pub fn execute_restore_with<S: RescueSink>(
         )?;
 
         // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
-        record_intent(site.control_dir, &intent)?;
+        record_intent_at(site.control, &intent)?;
         crash_point("restore:rescued-nothing-deleted");
 
         // ---- 4. DELETE PASS
@@ -567,7 +604,7 @@ pub fn execute_restore_with<S: RescueSink>(
             .iter()
             .map(|entry| entry.path().to_string())
             .collect();
-        husk_finalize::finalize_intent(site.control_dir, &mut intent, || {
+        husk_finalize::finalize_intent(site.control, &mut intent, || {
             husk_finalize::make_tree_durable(site.rooted, &written_paths)
         })?;
 
@@ -694,6 +731,16 @@ fn preflight_guard<S: RescueSink>(
         ));
     }
     Ok(())
+}
+
+/// The control directory of a run given none held: created if missing and
+/// opened once, by path (test callers only; every verb passes its guard's).
+fn open_control_dir(
+    control_dir: &std::path::Path,
+) -> Result<checkpoint_fs::PlatformRootedDir, CheckpointError> {
+    let failed = |e: String| refusal("restore/intent-record-failed", e, JsonObject::new());
+    std::fs::create_dir_all(control_dir).map_err(|e| failed(e.to_string()))?;
+    checkpoint_fs::PlatformRootedDir::open(control_dir).map_err(|e| failed(e.to_string()))
 }
 
 /// One derivation for dry run AND real run: what the user was shown and

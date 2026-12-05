@@ -481,3 +481,221 @@ fn a_restore_cannot_begin_while_a_pointer_only_load_moves_the_head() {
         Some((1, "restore/another-restore-running".to_string()))
     );
 }
+
+// ---------------------------------------------------------------------------
+// R19: the guard and the record are reached through held handles
+// ---------------------------------------------------------------------------
+
+/// `<store>/restore` is a symbolic link into another directory: `save` refuses
+/// (the restore guard cannot be taken through it) and creates nothing behind
+/// the link, the tree is not saved, and the target directory stays untouched.
+#[cfg(unix)]
+#[test]
+fn a_save_refuses_a_linked_restore_directory_and_creates_nothing_behind_it() {
+    let temp = project("r19-linked-control");
+    let control = temp.0.join(".checkpoints/restore");
+    std::fs::remove_dir_all(&control).unwrap();
+    let elsewhere = temp.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("keep.txt"), b"precious").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &control).unwrap();
+    edit_all(&temp);
+    let out = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(code_of(&out), "restore/guard-unusable", "{}", out.stderr);
+    let names: Vec<_> = std::fs::read_dir(&elsewhere)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("keep.txt")]);
+    assert_eq!(
+        std::fs::read(elsewhere.join("keep.txt")).unwrap(),
+        b"precious"
+    );
+    assert!(std::fs::symlink_metadata(&control)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// The record a save checks is read through the `restore/` it took the guard
+/// in. Paused with the guard held and the record not yet read, `restore/` is
+/// moved away and a new one, holding a torn record, put at its path: the save
+/// reads the record beside its lock (there is none) and saves; a read by path
+/// would have found the torn record somewhere the lock is not.
+#[cfg(unix)]
+#[test]
+fn a_save_reads_the_record_beside_the_guard_it_holds() {
+    let temp = project("r19-record-beside");
+    edit_all(&temp);
+    let control = temp.0.join(".checkpoints/restore");
+    let moved = temp.0.join(".checkpoints/restore-moved");
+    let out = run_paused(
+        &temp.0,
+        "restore:guard-held-before-record-read",
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+        || {
+            std::fs::rename(&control, &moved).unwrap();
+            std::fs::create_dir(&control).unwrap();
+            std::fs::write(control.join("restore-intent.json"), b"{ torn").unwrap();
+        },
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!moved.join("restore-intent.json").exists());
+}
+
+/// R19 (PR #26 review 1, item 1). A restore hands the executor the `restore/`
+/// its exclusive guard was taken in, and the executor reads and writes every
+/// phase of the record through it. Paused after the rescue and before the
+/// record is first written, `restore/` is moved away and a symbolic link to a
+/// directory outside the store is put at its path: the record is written into
+/// the held directory, wherever it now is, and nothing into the directory the
+/// link names. (By path, the record went through the link, outside the store.)
+#[cfg(unix)]
+#[test]
+fn a_restore_writes_its_record_only_into_the_directory_its_guard_holds() {
+    let runs: [&[&str]; 3] = [
+        &LOAD_YES,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "a.txt",
+        ],
+    ];
+    for running in runs {
+        let temp = project("r19-executor-held");
+        edit_all(&temp);
+        let control = temp.0.join(".checkpoints/restore");
+        let held = temp.0.join(".checkpoints/restore-held");
+        let outside = temp.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let out = run_paused(&temp.0, "restore:rescued-before-intent", running, || {
+            std::fs::rename(&control, &held).unwrap();
+            std::os::unix::fs::symlink(&outside, &control).unwrap();
+        });
+        let names: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.is_empty(), "{running:?}: written outside: {names:?}");
+        assert_eq!(out.code, 0, "{running:?}: {}{}", out.stdout, out.stderr);
+        let record = std::fs::read_to_string(held.join("restore-intent.json")).unwrap();
+        assert!(
+            record.contains("\"phase\": \"complete\""),
+            "{running:?}: {record}"
+        );
+    }
+}
+
+/// R19 (PR #26 review 2, item 4b). Admission reads the record through the
+/// `restore/` the exclusive guard was taken in, too, not only the writes after
+/// it. Paused with the guard held and admission not yet made, `restore/` is
+/// moved away and a new one holding a torn record put at its path: the
+/// restore admits on the held directory (no record there), completes its
+/// record in it, and never reads or touches the torn one. (By path, admission
+/// would have refused the torn record.)
+#[cfg(unix)]
+#[test]
+fn a_restore_admits_on_the_record_in_the_directory_its_guard_holds() {
+    let runs: [&[&str]; 3] = [
+        &LOAD_YES,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "a.txt",
+        ],
+    ];
+    for running in runs {
+        let temp = project("r19-admission-held");
+        edit_all(&temp);
+        let control = temp.0.join(".checkpoints/restore");
+        let held = temp.0.join(".checkpoints/restore-held");
+        let torn = control.join("restore-intent.json");
+        let out = run_paused(
+            &temp.0,
+            "restore:guard-held-before-admission",
+            running,
+            || {
+                std::fs::rename(&control, &held).unwrap();
+                std::fs::create_dir(&control).unwrap();
+                std::fs::write(&torn, b"{ torn").unwrap();
+            },
+        );
+        assert_eq!(out.code, 0, "{running:?}: {}{}", out.stdout, out.stderr);
+        let record = std::fs::read_to_string(held.join("restore-intent.json")).unwrap();
+        assert!(
+            record.contains("\"phase\": \"complete\""),
+            "{running:?}: {record}"
+        );
+        assert_eq!(std::fs::read(&torn).unwrap(), b"{ torn", "{running:?}");
+    }
+}
+
+/// R19 (PR #26 review 1, item 5). `--continue` and `--abort` read the record
+/// before they take any guard; that read looks it up from the store root
+/// without following anything, so a `restore/` that is a link to a directory
+/// holding a record is refused, never read through, and nothing is changed.
+#[cfg(unix)]
+#[test]
+fn continue_and_abort_do_not_read_a_record_through_a_linked_restore_directory() {
+    let temp = interrupted_load("r19-open-linked");
+    let control = temp.0.join(".checkpoints/restore");
+    let elsewhere = temp.0.join("elsewhere");
+    std::fs::rename(&control, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &control).unwrap();
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&elsewhere)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let tree = files(&temp);
+    for args in [
+        vec!["load", "--continue", "--dry-run"],
+        vec!["load", "--abort", "--dry-run"],
+        vec!["load", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(
+            code_of(&out),
+            "restore/intent-inspect-failed",
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert_eq!(files(&temp), tree, "{args:?}");
+    }
+    assert_eq!(listing(), before, "nothing changed behind the link");
+}

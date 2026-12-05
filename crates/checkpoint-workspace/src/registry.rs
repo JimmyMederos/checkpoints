@@ -757,6 +757,10 @@ pub struct AdoptRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct Registry {
     store: PathBuf,
+    /// How a reclaim reads the store's restore record: through the restore
+    /// guard the caller holds (`Registry::with_restore_record`), or, given
+    /// none, looked up from the store root without following anything.
+    pub(crate) restore_record: Option<crate::reclaim::RestoreRecordReader>,
 }
 
 fn detail(pairs: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonObject {

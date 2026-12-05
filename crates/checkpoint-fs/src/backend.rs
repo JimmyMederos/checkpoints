@@ -475,6 +475,15 @@ pub trait DirHandle: Sized {
     /// Open a direct child directory, no-follow on the named component.
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self>;
 
+    /// [`Self::open_subdir`] asking only for the rights to list, traverse and
+    /// read attributes: never the right to add an entry, so a directory whose
+    /// ACL denies creation still opens. Only Windows asks for rights per
+    /// handle (`open_subdir` requests `FILE_ADD_FILE` there); elsewhere the
+    /// two are the same open.
+    fn open_subdir_read(&self, name: &OsStr) -> io::Result<Self> {
+        self.open_subdir(name)
+    }
+
     /// A fresh handle to THIS directory (the same object, no path resolved).
     /// The default asks the backend's own `open_subdir(".")`; a backend that
     /// refuses `.` as a name (the Windows one) overrides it with a duplicated
@@ -789,6 +798,20 @@ pub trait DirHandle: Sized {
 
     /// Witness the identity of this handle (R2).
     fn identity(&self) -> io::Result<HandleIdentity>;
+
+    /// The STRONG identity of this directory, comparable with [`file_id`] of
+    /// another handle: device and inode where [`Self::identity`] already is
+    /// that, the volume and full 128-bit `FILE_ID_INFO` on Windows (whose
+    /// [`Self::identity`] is the legacy 64-bit index, not unique on ReFS).
+    fn file_id(&self) -> io::Result<FileId> {
+        let identity = self.identity()?;
+        let mut file_id = [0_u8; 16];
+        file_id[..8].copy_from_slice(&identity.inode.to_ne_bytes());
+        Ok(FileId(PublicationIdentity {
+            volume: identity.device,
+            file_id,
+        }))
+    }
 }
 
 /// A DISTINGUISHED marker error type: ONLY the fallback backend's refusals

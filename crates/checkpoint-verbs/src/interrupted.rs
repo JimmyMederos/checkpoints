@@ -19,8 +19,8 @@ use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_reconcile::{
-    inspect_intent, interrupted_restore_advice, release_record_by_hand, unreadable_intent_advice,
-    Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
+    inspect_intent_in_store, interrupted_restore_advice, release_record_by_hand,
+    unreadable_intent_advice, Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
 };
 use checkpoint_store::Publisher;
 
@@ -104,8 +104,27 @@ fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// Read the record for a caller that holds no guard (`open_restore`, before
+/// any guard is taken; a caller that has just probed the guard; or one that
+/// only reads to report): an unguarded observation, looked up from the store
+/// root WITHOUT FOLLOWING anything (`inspect_intent_in_store`), so a link at
+/// `<store>/restore` is an error, never a record read from where it points.
+/// A caller that holds the guard reads through it instead ([`inspect_held`]).
 fn inspect(store_root: &Path) -> Result<RestoreInspection, CheckpointError> {
-    inspect_intent(&control_dir(store_root)).map_err(|e| {
+    inspect_failed(inspect_intent_in_store(store_root))
+}
+
+/// Read the record through the `restore/` directory `hold` was taken in, so
+/// that the record read and the lock held are in one directory, whatever is
+/// renamed over `<store>/restore` between the two (docs/HAZARDS.md R19).
+fn inspect_held(hold: &SharedRestoreGuard) -> Result<RestoreInspection, CheckpointError> {
+    inspect_failed(hold.inspect_intent())
+}
+
+fn inspect_failed(
+    read: std::io::Result<RestoreInspection>,
+) -> Result<RestoreInspection, CheckpointError> {
+    read.map_err(|e| {
         refusal(
             "restore/intent-inspect-failed",
             e.to_string(),
@@ -165,7 +184,7 @@ pub fn refuse_while_restore_open(
     let hold = RestoreGuard::acquire_shared(store_root)?;
     // A harness starts a restore here: it must be refused, the guard being held.
     checkpoint_format::seam::pause_point("restore:guard-held-before-record-read");
-    refuse_if_restore_record_open(store_root, code)?;
+    refuse_if_held_record_open(&hold, store_root, code)?;
     Ok(hold)
 }
 
@@ -188,12 +207,15 @@ pub fn refuse_while_restore_open_unless_beside(
 ) -> Result<SharedRestoreGuard, CheckpointError> {
     let hold = RestoreGuard::acquire_shared(store_root)?;
     checkpoint_format::seam::pause_point("restore:guard-held-before-record-read");
-    if let RestoreInspection::Incomplete(prior) = inspect(store_root)? {
-        if saves_beside(&prior, tree, head) {
+    // ONE read, through the held guard's directory: the record judged beside
+    // this save is the record refused on.
+    let inspection = inspect_held(&hold)?;
+    if let RestoreInspection::Incomplete(prior) = &inspection {
+        if saves_beside(prior, tree, head) {
             return Ok(hold);
         }
     }
-    refuse_if_restore_record_open(store_root, code)?;
+    refuse_if_open(inspection, store_root, code)?;
     Ok(hold)
 }
 
@@ -264,13 +286,36 @@ fn saves_beside(prior: &RestoreIntent, tree: &Path, head: &str) -> bool {
     !holds(tree_id, restored) && !holds(restored_id, &tree)
 }
 
-/// The record half of [`refuse_while_restore_open`], for a caller that holds or
-/// has just probed the restore guard itself.
+/// The record half of [`refuse_while_restore_open`], for a caller that has just
+/// probed the restore guard itself (it holds no guard, so the record is looked
+/// up from the store root without following anything, [`inspect`]). A caller
+/// that HOLDS the shared guard uses
+/// [`refuse_if_held_record_open`].
 pub fn refuse_if_restore_record_open(
     store_root: &Path,
     code: &'static str,
 ) -> Result<(), CheckpointError> {
-    match inspect(store_root)? {
+    refuse_if_open(inspect(store_root)?, store_root, code)
+}
+
+/// The record half of [`refuse_while_restore_open`] for a caller that holds
+/// the shared guard `hold`: the record is read through the `restore/`
+/// directory the guard was taken in, never by path. `store_root` only names
+/// paths in the advice.
+pub fn refuse_if_held_record_open(
+    hold: &SharedRestoreGuard,
+    store_root: &Path,
+    code: &'static str,
+) -> Result<(), CheckpointError> {
+    refuse_if_open(inspect_held(hold)?, store_root, code)
+}
+
+fn refuse_if_open(
+    inspection: RestoreInspection,
+    store_root: &Path,
+    code: &'static str,
+) -> Result<(), CheckpointError> {
+    match inspection {
         RestoreInspection::Incomplete(prior) => Err(blocked(code, "", &prior, store_root)),
         RestoreInspection::Unreadable { reason } => {
             let advice = unreadable_intent_advice(&reason, &control_dir(store_root));

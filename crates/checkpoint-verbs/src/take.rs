@@ -315,6 +315,7 @@ pub fn take_files_with(
     let captured = captured_paths(publisher)?;
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
+        control: None,
         dry_run: true,
     };
     let preview = execute_restore_with(
@@ -412,7 +413,7 @@ pub fn take_files_with(
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
-    let _guard = RestoreGuard::acquire(&store_root)?;
+    let guard = RestoreGuard::acquire(&store_root)?;
     let token = confirm_plan(
         &authority,
         plan,
@@ -431,6 +432,9 @@ pub fn take_files_with(
     };
     let real_args = ExecuteArgs {
         control_dir: store_root.join("restore"),
+        // The executor reads and writes the record only through the
+        // `restore/` the guard was taken in (HAZARDS R19).
+        control: Some(guard.control()),
         dry_run: false,
     };
     let taken = execute_restore_with(

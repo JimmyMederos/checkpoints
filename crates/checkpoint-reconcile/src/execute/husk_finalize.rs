@@ -1,7 +1,6 @@
 //! Phases 6 and 7 — THE HUSKS (after writes, never before) and FINALIZE
 //! (the intent reaches Complete with its finish time).
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::{CheckpointError, JsonObject};
@@ -77,7 +76,7 @@ pub(crate) fn phase_husk_pass(
 /// stays in its writing phase: an interrupted restore, resolved with
 /// `--continue` or `--abort`.
 pub(crate) fn finalize_intent(
-    control_dir: &Path,
+    control: &checkpoint_fs::PlatformRootedDir,
     intent: &mut RestoreIntent,
     make_durable: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
@@ -91,7 +90,7 @@ pub(crate) fn finalize_intent(
     // written after it too.
     if let Some(lineage) = intent.lineage.as_mut() {
         lineage.durability_unconfirmed = true;
-        if let Err(error) = record_pending(control_dir, intent) {
+        if let Err(error) = record_pending(control, intent) {
             return Err(refuse(
                 "restore/not-durable",
                 format!(
@@ -113,7 +112,7 @@ pub(crate) fn finalize_intent(
     }
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
-    crate::describe::record_intent(control_dir, intent)
+    crate::describe::record_intent_at(control, intent)
 }
 
 #[cfg(test)]
@@ -127,7 +126,10 @@ thread_local! {
 }
 
 /// Write the barrier-pending record (through the test seam).
-fn record_pending(control_dir: &Path, intent: &RestoreIntent) -> Result<(), CheckpointError> {
+fn record_pending(
+    control: &checkpoint_fs::PlatformRootedDir,
+    intent: &RestoreIntent,
+) -> Result<(), CheckpointError> {
     #[cfg(test)]
     if FAIL_NEXT_PENDING_RECORD.with(|fail| fail.replace(false)) {
         return Err(refuse(
@@ -136,7 +138,7 @@ fn record_pending(control_dir: &Path, intent: &RestoreIntent) -> Result<(), Chec
             JsonObject::new(),
         ));
     }
-    crate::describe::record_intent(control_dir, intent)
+    crate::describe::record_intent_at(control, intent)
 }
 
 /// How many times a restore has made its tree durable (the barrier before
@@ -206,6 +208,7 @@ pub(crate) fn make_tree_durable(
 mod tests {
     use super::*;
     use crate::describe::{inspect_intent, AnnouncedTotals, RestoreInspection};
+    use std::path::Path;
 
     fn writing_intent() -> RestoreIntent {
         RestoreIntent {
@@ -224,6 +227,10 @@ mod tests {
             finished_at: None,
             lineage: None,
         }
+    }
+
+    fn held(control: &Path) -> checkpoint_fs::PlatformRootedDir {
+        checkpoint_fs::PlatformRootedDir::open(control).unwrap()
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -245,7 +252,7 @@ mod tests {
         let mut intent = writing_intent();
         crate::describe::record_intent(&control, &intent).unwrap();
         let mut barrier_saw = None;
-        finalize_intent(&control, &mut intent, || {
+        finalize_intent(&held(&control), &mut intent, || {
             barrier_saw = Some(inspect_intent(&control).unwrap().phase());
             Ok(())
         })
@@ -262,7 +269,7 @@ mod tests {
 
         let mut intent = writing_intent();
         crate::describe::record_intent(&control, &intent).unwrap();
-        let err = finalize_intent(&control, &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, || {
             Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
         })
         .unwrap_err();
@@ -313,7 +320,7 @@ mod tests {
         let mut intent = with_lineage();
         crate::describe::record_intent(&control, &intent).unwrap();
         let mut seen = None;
-        finalize_intent(&control, &mut intent, || {
+        finalize_intent(&held(&control), &mut intent, || {
             seen = unconfirmed_on_disk(&control);
             Ok(())
         })
@@ -328,7 +335,7 @@ mod tests {
         // The barrier fails (or the process dies in it): the mark stays.
         let mut intent = with_lineage();
         crate::describe::record_intent(&control, &intent).unwrap();
-        let err = finalize_intent(&control, &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, || {
             Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
         })
         .unwrap_err();
@@ -346,7 +353,7 @@ mod tests {
         crate::describe::record_intent(&control, &intent).unwrap();
         FAIL_NEXT_PENDING_RECORD.with(|fail| fail.set(true));
         let mut ran = false;
-        let err = finalize_intent(&control, &mut intent, || {
+        let err = finalize_intent(&held(&control), &mut intent, || {
             ran = true;
             Ok(())
         })

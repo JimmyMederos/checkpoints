@@ -534,6 +534,27 @@ pub fn record_intent(
             checkpoint_format::JsonObject::new(),
         )
     })?;
+    record_intent_at(&rooted, intent)
+}
+
+/// [`record_intent`] through an already held control directory: the record
+/// is published relative to `control` (staged and renamed inside it), never
+/// through a path that could now lead somewhere else. The restore executor
+/// writes every phase of its record this way, through the `restore/` its
+/// caller's exclusive guard was taken in (docs/HAZARDS.md R19).
+pub fn record_intent_at(
+    control: &checkpoint_fs::PlatformRootedDir,
+    intent: &RestoreIntent,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    use checkpoint_format::error::refusal as fmt_refusal;
+    if let Err(why) = intent.validate() {
+        return Err(fmt_refusal(
+            "restore/intent-inconsistent",
+            format!("refusing to record inconsistent restore intent: {why}"),
+            checkpoint_format::JsonObject::new(),
+        ));
+    }
+    let rooted = control;
     let rendered = intent.to_json()?;
     let text = format!("{}\n", render_two_space(&rendered, 0));
     use checkpoint_fs::PublishOptions;
@@ -555,6 +576,11 @@ pub fn record_intent(
 
 /// Inspect the control directory's intent state. ENOENT reads as none; a
 /// torn or malformed record reads UNREADABLE, never as "nothing happening".
+///
+/// This opens `control_dir` BY PATH. A caller that holds the restore guard
+/// reads through the guard's own held directory instead
+/// ([`inspect_intent_at`]), so that the lock and the record it stands for
+/// are always in one directory, whatever is renamed over the path between.
 pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreInspection> {
     // An absent control directory is a real None, not an error.
     if !control_dir.exists() {
@@ -562,10 +588,87 @@ pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreI
     }
     let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    match rooted.read_file_bounded(
-        RESTORE_INTENT_FILE,
-        checkpoint_fs::budget::ByteBudget::RESTORE_INTENT,
-    ) {
+    inspect_intent_at(&rooted)
+}
+
+/// [`inspect_intent`] for the store at `store_root`, looked up WITHOUT
+/// FOLLOWING ANYTHING below it: [`inspect_intent_no_follow`] of
+/// `<store_root>/restore`. A symbolic link (or anything but a directory) at
+/// `restore`, or anything but a regular file at the record's name, is an
+/// error, never a record read from somewhere else. An absent store,
+/// `restore/` or record is [`RestoreInspection::None`]. For a caller that
+/// holds no guard; a guard holder reads through the guard's own directory
+/// ([`inspect_intent_at`]).
+pub fn inspect_intent_in_store(store_root: &std::path::Path) -> std::io::Result<RestoreInspection> {
+    inspect_intent_no_follow(&store_root.join("restore"))
+}
+
+/// [`inspect_intent`] for the control directory `control_dir`, with its last
+/// component looked up WITHOUT FOLLOWING: its parent is opened (the
+/// authority, by path), the control directory is opened as a child of that
+/// handle, no-follow, asking only for the rights to list, traverse and read
+/// (`open_child_root_read`: on Windows never the right to add a file, so a
+/// `restore/` whose ACL denies creation can still be read), and the record
+/// is read relative to that handle. A link, a file or anything else at the
+/// control directory's name is an error; an absent parent, control
+/// directory or record is [`RestoreInspection::None`]. The restore previews
+/// read the record this way (docs/HAZARDS.md R19).
+pub fn inspect_intent_no_follow(
+    control_dir: &std::path::Path,
+) -> std::io::Result<RestoreInspection> {
+    let other = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+    let (Some(parent), Some(name)) = (
+        control_dir.parent(),
+        control_dir.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Err(std::io::Error::other(format!(
+            "{} does not name a directory inside another",
+            control_dir.display()
+        )));
+    };
+    // A one-component path (`restore`) has an EMPTY parent, which names no
+    // directory (`"".exists()` is false): it is the current directory, and
+    // a record there must not read as none (PR #26 review 3, item 2).
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    if !parent.exists() {
+        return Ok(RestoreInspection::None);
+    }
+    let parent_dir = checkpoint_fs::PlatformRootedDir::open(parent).map_err(|e| other(&e))?;
+    match parent_dir.metadata(name).map_err(|e| other(&e))? {
+        None => return Ok(RestoreInspection::None),
+        Some(meta) if meta.kind == checkpoint_fs::EntryKind::Dir => {}
+        Some(meta) => {
+            return Err(std::io::Error::other(format!(
+                "{} is a {}, not a directory; it is not followed",
+                control_dir.display(),
+                meta.kind.describe()
+            )))
+        }
+    }
+    let control = parent_dir
+        .open_child_root_read(name)
+        .map_err(|e| other(&e))?;
+    read_record(&control, RESTORE_INTENT_FILE)
+}
+
+/// [`inspect_intent`] through an already held control directory: the record
+/// is read relative to `control` (no-follow at the name), never by a path
+/// that could now lead somewhere else.
+pub fn inspect_intent_at(
+    control: &checkpoint_fs::PlatformRootedDir,
+) -> std::io::Result<RestoreInspection> {
+    read_record(control, RESTORE_INTENT_FILE)
+}
+
+fn read_record(
+    dir: &checkpoint_fs::PlatformRootedDir,
+    rel: &str,
+) -> std::io::Result<RestoreInspection> {
+    match dir.read_file_bounded(rel, checkpoint_fs::budget::ByteBudget::RESTORE_INTENT) {
         Ok(None) => Ok(RestoreInspection::None),
         Ok(Some(bytes)) => {
             // STRICT DECODING: from_utf8_lossy turns corrupt
