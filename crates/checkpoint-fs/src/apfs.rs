@@ -21,7 +21,7 @@ pub fn measure_comparison_keys<T>(operation: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// APFS name rules witnessed from a directory handle. An inconclusive case
-/// probe uses the case-insensitive comparison.
+/// query uses the case-insensitive comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApfsNamePolicy {
     case_sensitive: bool,
@@ -171,8 +171,8 @@ impl ApfsNamePolicy {
         case_sensitive: false,
     };
 
-    #[cfg(test)]
-    fn new(case_sensitive: bool) -> Self {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn new(case_sensitive: bool) -> Self {
         Self { case_sensitive }
     }
 

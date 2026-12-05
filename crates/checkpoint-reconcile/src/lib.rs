@@ -340,8 +340,8 @@ impl LiveTreeAuthority {
         self.names
     }
 
-    /// The macOS restore comparison, conservatively folding even when the
-    /// filesystem cannot be identified as APFS.
+    /// The macOS restore comparison. It uses the held APFS volume's case
+    /// rule and folds conservatively if the probe cannot establish it.
     pub fn apfs_names(&self) -> Option<checkpoint_fs::apfs::ApfsNamePolicy> {
         self.apfs_names
     }

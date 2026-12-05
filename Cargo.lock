@@ -199,6 +199,7 @@ dependencies = [
  "cap-std",
  "checkpoint-format",
  "getrandom",
+ "libc",
  "nix",
  "rustix",
  "sha2",

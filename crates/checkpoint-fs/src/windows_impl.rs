@@ -1,7 +1,7 @@
 //! Windows containment backend: handle-relative opens via `NtCreateFile`
 //! with `OBJ_DONT_REPARSE`, over `windows-sys`.
 //!
-//! THIS MODULE IS THE CRATE'S SINGLE U2 UNSAFE SITE. Per FS-THREAT-MODEL §6
+//! THIS MODULE IS THE WINDOWS U2 EXCEPTION. Per FS-THREAT-MODEL §6
 //! (unsafe honesty): the crate root is `#![deny(unsafe_code)]`; the
 //! `#[allow(unsafe_code)]` below is scoped to this module only, because
 //! handle-relative opens on Windows genuinely cannot be expressed through
@@ -67,7 +67,7 @@
 //! Executed by `tests/windows_leg.rs` on the Windows leg; the transcript
 //! is recorded in the lane report.
 
-// U2: the one allowed unsafe scope in the crate. See module docs.
+// U2: the Windows backend's scoped exception. See module docs.
 #![allow(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};

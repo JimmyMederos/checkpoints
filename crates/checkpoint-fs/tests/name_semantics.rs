@@ -183,21 +183,15 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
     }
     let scratch = Scratch(dir);
     let dir = &scratch.0;
-    let staged = std::env::var("CKPT_TEST_APFS_CASE").ok();
     let root = checkpoint_fs::StdRootedDir::open(dir).unwrap();
 
-    // Every APFS volume folds case: nothing race-free and unsafe-free
-    // proves a volume case-sensitive (`std_impl/apfs_case.rs`). On the
-    // case-sensitive image that is conservative: every spelling the volume
-    // resolves must collide, though some that collide do not resolve.
     let policy = root.apfs_name_policy().expect("staged APFS volume");
-    assert!(policy.folds_case());
-    let exact = match staged.as_deref() {
-        // Unstaged, the volume's rule is unknown: only the one-way check holds.
-        Some("sensitive") | None => true,
-        Some("insensitive") => false,
-        Some(other) => panic!("unknown staged APFS case rule {other:?}"),
-    };
+    match std::env::var("CKPT_TEST_APFS_CASE").as_deref() {
+        Ok("sensitive") => assert!(!policy.folds_case()),
+        Ok("insensitive") => assert!(policy.folds_case()),
+        Ok(other) => panic!("unknown staged APFS case rule {other:?}"),
+        Err(_) => {}
+    }
 
     let stored = "Café";
     std::fs::write(dir.join(stored), b"same entry").unwrap();
@@ -212,14 +206,7 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
             Err(error) => panic!("looking up {spelling:?}: {error}"),
         };
         let collides = policy.component_key(spelling).unwrap().collides_with(&key);
-        if exact {
-            assert!(
-                collides || !resolves,
-                "{spelling:?} resolves but does not collide"
-            );
-        } else {
-            assert_eq!(collides, resolves, "{spelling:?}");
-        }
+        assert_eq!(collides, resolves, "{spelling:?}");
     }
     // APFS keeps the stored spelling.
     let names: Vec<_> = std::fs::read_dir(dir)

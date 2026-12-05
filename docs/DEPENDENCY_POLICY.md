@@ -41,6 +41,7 @@ record here.
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
 | `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
 | `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
+| `libc` 0.2.189 (macOS only as a direct dependency) | The held APFS directory's `_PC_CASE_SENSITIVE` value comes from `fpathconf`. The existing safe bindings do not expose this selector. | `checkpoint-fs/tests/name_semantics.rs` and `checkpoint-reconcile/tests/macos_restore_names.rs` on both APFS images |
 | `unicode-normalization` 0.1 (no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
 | `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
@@ -53,7 +54,7 @@ record here.
 
 Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 0.12.4, scrypt 0.11.0, base64 0.22.1, getrandom 0.2.17, zeroize 1.9.0, subtle
-2.6.1, rustix 1.1.4, nix 0.32.0, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
+2.6.1, rustix 1.1.4, nix 0.32.0, libc 0.2.189, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
 (subtle: BSD-3-Clause).
 
 ### Per-dependency notes
@@ -397,8 +398,8 @@ cross-check against the crate (the "legacy" implementations in the test names).
   the constant-time primitives.
 
 **`windows-sys`** is the FFI surface itself. It is consumed only inside
-`checkpoint-fs/src/windows_impl.rs`, which is the crate's single scoped-unsafe
-module ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
+`checkpoint-fs/src/windows_impl.rs`, the Windows unsafe exception
+([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
 `Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
 `Win32_System_Kernel`, `Win32_System_Threading`, `Wdk_Foundation`,
 `Wdk_Storage_FileSystem`. Transitives: `windows-targets` and the per-architecture
@@ -415,7 +416,7 @@ that the CLI uses to find the account's home directory in the passwd database
 (store discovery must not trust `$HOME` alone; see `docs/CLI.md`), and for the
 SIGKILL that `ckpt` sends itself at an armed test crash point
 (`checkpoint_fs::process::die_without_core`, so no core dump starts a crash
-reporter). It adds no new package. `checkpoint-fs` stays unsafe-free on Unix.
+reporter). It adds no new package. All `rustix` calls here use its safe API.
 
 **`nix`** is maintained by [nix-rust](https://github.com/nix-rust/nix).
 The macOS-only `user` feature exposes the safe `User::from_uid` wrapper.
@@ -426,6 +427,16 @@ The already locked `bitflags`, `cfg-if` and `libc` are MIT OR Apache-2.0.
 concerns `getgrouplist` and is fixed in the selected version. The removal
 boundary is `checkpoint-fs/src/account.rs::home_from_directory_service`,
 its CLI caller, and the macOS dependency declaration.
+
+**`libc`** is maintained by [rust-lang](https://github.com/rust-lang/libc)
+and is MIT OR Apache-2.0. `checkpoint-fs` uses the existing locked 0.2.189 as
+a direct dependency on macOS only. This adds no package or version to the
+lockfile. Its sole direct use is the `fpathconf` declaration and
+`_PC_CASE_SENSITIVE` constant in `checkpoint-fs/src/std_impl/apfs_case.rs`, in
+`StdDir::apfs_name_policy`. The single unsafe statement is the macOS exception
+in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md). The descriptor query
+uses the opened directory's filesystem. Removal requires replacing that query
+with an equivalent safe binding or returning to conservative case folding.
 
 **`unicode-normalization`** 0.1.26 is maintained by
 [unicode-rs](https://github.com/unicode-rs/unicode-normalization). The license
@@ -490,8 +501,8 @@ allowed to choose hash-authoritative bytes implicitly**.
   `checkpoint-format` is the only producer of identity-participating bytes,
   whatever parser feeds it. A change here is a format change
   ([`STORE-FORMAT.md`](STORE-FORMAT.md) §4).
-- **Unsafe is accounted for.** Workspace crates are `#![forbid(unsafe_code)]`
-  except `checkpoint-fs`, which is `deny` with one scoped exception
+- **Unsafe is accounted for.** Workspace crates use `#![forbid(unsafe_code)]`.
+  `checkpoint-fs` uses `#![deny(unsafe_code)]` with two platform-scoped exceptions
   ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Unsafe in a third-party
   dependency is recorded in that dependency's note above.
 - **A new parser must accept every valid store.** The lone-surrogate, depth and

@@ -77,10 +77,7 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
         &root.join(live).join("ignored-sibling"),
         b"leave out of rescue",
     );
-    write_file(
-        &root.join("PRIVATE/notes"),
-        b"leave private notes out of rescue",
-    );
+    write_file(&root.join("PRIVATE/notes"), b"case-variant private notes");
     let preview = take(&store, &root, &entry, true).unwrap();
     assert_eq!(preview.taking, [entry.as_str()]);
 
@@ -113,10 +110,10 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
     }));
     assert!(manifest.contains("another-file"));
     assert!(!manifest.contains(&format!("{live}/ignored-sibling")));
-    assert!(!manifest.contains("PRIVATE/notes"));
+    assert_eq!(manifest.contains("PRIVATE/notes"), !folds);
     assert_eq!(
         fs::read(root.join("PRIVATE/notes")).unwrap(),
-        b"leave private notes out of rescue"
+        b"case-variant private notes"
     );
     assert_eq!(
         manifest.ignore_patterns(),

@@ -630,17 +630,22 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `-verbs`, `-workspace`, `-salvage`, `-recover`, `-cli` and
   `checkpoint-conformance`. A change that needs unsafe in one of them does not
   compile.
-- U2. `checkpoint-fs` is `#![deny(unsafe_code)]`, with a single scoped
-  `#[allow(unsafe_code)]` on the Windows backend module (`windows_impl`), where
-  direct Win32 integration genuinely requires it. On Linux that module is not
-  compiled, so the effective rule there is "no unsafe anywhere in this
-  workspace's own code".
-- U3. A blanket promise that simultaneously requires `windows-sys` and forbids
-  all unsafe code would not be honest, so the exception is named, isolated and
-  exercised by the hostile suite. Unsafe in third-party dependencies is recorded
-  per dependency in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).
+- U2. `checkpoint-fs` is `#![deny(unsafe_code)]` with two scoped exceptions.
+  Both are compiled out on Linux.
+  - **Windows backend.** `checkpoint-fs/src/windows_impl.rs` allows unsafe
+    within the module for direct Win32 integration.
+  - **macOS APFS case query.** In `checkpoint-fs/src/std_impl/apfs_case.rs`,
+    `StdDir::apfs_name_policy` allows unsafe on the single statement calling
+    `libc::fpathconf(fd, _PC_CASE_SENSITIVE)` after `fstatfs` identifies APFS.
+    The call borrows a live directory descriptor and passes integer arguments.
+    Only an answer of `1` establishes case sensitivity.
+- U3. Each exception is named, isolated and exercised by the corresponding
+  platform tests. Unsafe in third-party dependencies is recorded per dependency
+  in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).
 
-U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (the "unsafe-code policy" CI job) asserts that each crate listed above carries the attribute and that the one `allow(unsafe_code)` is the Windows backend, so this section cannot drift from the code.
+The compiler enforces U1 and U2. The `unsafe-code policy` CI job runs
+`scripts/check-unsafe-policy.sh` to check the crate attributes and the placement
+of both exceptions.
 
 ## 7. Crash and persistence boundary inventory
 

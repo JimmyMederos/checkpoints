@@ -1,14 +1,11 @@
 //! checkpoint-fs — rooted filesystem authority.
 //!
 //! Built against `docs/FS-THREAT-MODEL.md`. Ordinary code
-//! in this workspace is unsafe-free (§6 U1); where direct OS integration
-//! genuinely requires unsafe (U2/U3 — the Windows backend is the expected
-//! case), it is isolated in ONE platform module. The enforceable shape of
-//! that rule: this crate is `#![deny(unsafe_code)]` everywhere, with a
-//! single `#[allow(unsafe_code)]` scoped to `backend::windows_impl` and
-//! documented there. `deny` + a targeted module `allow` is used because a
-//! crate-level `forbid` cannot be scoped — on Linux (where the module is
-//! cfg'd out) the effective rule is still "no unsafe anywhere".
+//! in this workspace is unsafe-free (§6 U1). This crate is
+//! `#![deny(unsafe_code)]` with two platform-scoped exceptions (§6 U2/U3):
+//! the Windows backend (`backend::windows_impl`) and the single macOS
+//! `fpathconf` call in `std_impl/apfs_case.rs::StdDir::apfs_name_policy`.
+//! On Linux both exceptions are compiled out.
 //!
 //! What this crate guarantees (the tests under `tests/` are the evidence;
 //! see `docs/FS-THREAT-MODEL.md`):
@@ -101,7 +98,7 @@ pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
     }
 }
 
-/// The descriptor backend (rustix `*at` syscalls, no unsafe): the
+/// The descriptor backend (rustix `*at` syscalls): the
 /// production backend on Linux and macOS. On macOS the CLI runs only the
 /// verbs its safety case covers so far (`checkpoint-cli`'s `platform_scope`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -112,7 +109,7 @@ pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 
 /// The Windows process probe (`OpenProcess` / `GetProcessTimes`), for the
-/// store lock's liveness check; it lives in the one scoped-unsafe module.
+/// store lock's liveness check. It lives in the Windows backend.
 #[cfg(windows)]
 pub use backend::windows_impl::{process_probe as windows_process_probe, ProcessProbe};
 

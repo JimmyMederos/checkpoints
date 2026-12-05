@@ -1,23 +1,15 @@
 //! The case rule of an APFS volume.
-//!
-//! Looking names up cannot prove that a volume distinguishes case: any
-//! sequence of lookups can be matched by ordinary concurrent activity (an
-//! atomic save, an entry renamed away and back, an update rolled back).
-//! `fstatfs().f_fssubtype` is not proof either: case-sensitive APFS reports
-//! 0, but XNU zero-fills the statistics and leaves 0 whenever a mount does
-//! not supply a subtype, so a folding volume can read 0 too. The documented
-//! answer (`VOL_CAP_FMT_CASE_SENSITIVE`, `_PC_CASE_SENSITIVE`) needs a raw
-//! libc call, which this crate's unsafe policy (FS-THREAT-MODEL §6 U2) does
-//! not admit outside the Windows backend. Until it does, every APFS volume
-//! folds case: on a case-sensitive volume that refuses names differing
-//! only in case rather than risking a collision on a folding one.
 
 use super::StdDir;
 use crate::apfs::ApfsNamePolicy;
+use std::os::fd::AsRawFd;
 
 impl StdDir {
-    /// The APFS comparison policy for this held directory, or `None` when
-    /// the directory is not on APFS.
+    /// The APFS comparison policy for this held directory. `fstatfs` must
+    /// identify APFS or this returns `None`. Darwin's `_PC_CASE_SENSITIVE`
+    /// answer on the same descriptor supplies the case rule. Only `1`
+    /// proves sensitivity. A folding answer, error, or unexpected value
+    /// uses the conservative folding policy.
     pub(crate) fn apfs_name_policy(&self) -> Option<ApfsNamePolicy> {
         let stat = rustix::fs::fstatfs(&self.file).ok()?;
         if !stat
@@ -26,6 +18,12 @@ impl StdDir {
         {
             return None;
         }
-        Some(ApfsNamePolicy::CONSERVATIVE)
+        // U2: the macOS APFS case query (FS-THREAT-MODEL §6).
+        // SAFETY: The fd is borrowed from the held File and live for the call.
+        // Both arguments are integers and nothing is dereferenced.
+        #[allow(unsafe_code)]
+        let case_sensitive =
+            unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
+        Some(ApfsNamePolicy::new(case_sensitive))
     }
 }

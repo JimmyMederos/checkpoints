@@ -22,8 +22,7 @@
 //!   AT_SYMLINK_NOFOLLOW)`: type, size, mode and the stat-cache tuple in one
 //!   syscall, relative to the handle.
 //!
-//! Limits (unsafe honesty rule U1–U3): no unsafe and no libc here; the flag
-//! values come from rustix's own audited tables. Directory enumeration is
+//! The flag values come from rustix's own audited tables. Directory enumeration is
 //! `getdents` on a fresh `openat(dirfd, ".")` of the held handle (rustix's
 //! `Dir`), never a path string.
 //!
@@ -43,7 +42,8 @@
 //! - name semantics: APFS and HFS+ exist case-sensitive and case-insensitive;
 //!   the directory is asked (`case_probe`), and an inconclusive answer
 //!   folds the boundaries. Any other filesystem type is judged by the
-//!   strictest rules.
+//!   strictest rules. Restore uses the APFS-specific `fpathconf` query in
+//!   `apfs_case.rs` (the macOS U2 exception).
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
