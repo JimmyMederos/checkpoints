@@ -647,7 +647,7 @@ impl StoreRoot {
                         err.message
                     ))
                 })?;
-                if candidate.shard != &candidate.id[..2] {
+                if candidate.shard != candidate.id[..2] {
                     warnings.push(wrong_shard_warning(
                         &candidate.id,
                         &candidate.shard,
