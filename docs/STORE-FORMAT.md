@@ -355,9 +355,9 @@ retired ones.
   (dropped), and a torn **last** line (tolerated, reported as `torn`, healed on
   the next append). The rule reads raw bytes: an unterminated last line that is
   not valid UTF-8 (an append cut inside a character) is the torn line too;
-  invalid UTF-8 in a terminated line is `json/invalid-utf8`. If the final row
-  parses but lacks its newline, the writer preserves it and durably adds
-  the newline before appending on Linux, macOS and Windows. A torn **interior**
+  invalid UTF-8 in a terminated line is `json/invalid-utf8`. If the final line
+  parses or is blank but lacks its newline, the writer preserves it and durably
+  adds the newline before appending on Linux, macOS and Windows. A torn **interior**
   line is DAMAGED, `journal/torn-interior`.
   Undo and redo consult only `kind` and `target_seq`, so unknown kinds pass
   through. **Format-locked acceptance.** Tests: `store/tests/journal_write.rs ::

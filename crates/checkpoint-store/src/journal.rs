@@ -212,9 +212,10 @@ impl CommandJournal {
             authority.append_regular_file(JOURNAL_FILE, b"\n", true)?;
         }
 
-        // Kill window: tail repair LANDED but the new
-        // row is not yet appended. Post-mortem law: the journal is exactly
-        // the intact prefix — parseable, torn line gone, no half state.
+        // Kill window: tail repair (or the separator) LANDED but the new
+        // row is not yet appended. Post-mortem law: the journal is the
+        // intact prefix, every line terminated — parseable, a torn line gone,
+        // a blank tail kept as blank lines, no half state.
         crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);
 
         // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT: max existing
