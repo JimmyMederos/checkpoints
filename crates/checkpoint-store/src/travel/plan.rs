@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use checkpoint_format::error::refusal;
@@ -88,6 +89,31 @@ pub fn plan_head_state(
         .get("heads")
         .and_then(JsonValue::as_object)
         .unwrap_or(&empty);
+    if heads.folds_head_case() {
+        // A lookup cannot detect two aliases if both names are absent. The
+        // head schema is ASCII, so compare the spellings that will be live,
+        // including the current pointer. A null entry removes that name
+        // and cannot collide with a surviving name.
+        let mut spellings = HashMap::new();
+        let current = snapshot_current(state);
+        let live = wanted_heads
+            .iter()
+            .filter_map(|(name, wanted)| wanted.as_object().map(|_| name));
+        for name in live.chain(current) {
+            if let Some(other) = spellings.insert(name.to_ascii_lowercase(), name) {
+                if other != name {
+                    return Err(refusal(
+                        "head/name-alias",
+                        format!("snapshot head {name:?} aliases {other:?} on this filesystem"),
+                        JsonObject::from([
+                            ("name", JsonValue::from(name)),
+                            ("alias_of", JsonValue::from(other)),
+                        ]),
+                    ));
+                }
+            }
+        }
+    }
     for (name, wanted) in wanted_heads.iter() {
         let exists = heads.exists(name)?;
         match wanted {
@@ -156,6 +182,13 @@ pub fn plan_head_state(
         }
     }
     Ok(steps)
+}
+
+pub(super) fn snapshot_current(state: &JsonObject) -> Option<&str> {
+    state
+        .get("current")
+        .and_then(JsonValue::as_str)
+        .filter(|name| !name.is_empty())
 }
 
 /// A create/move cannot enter the plan without a canonical record identity.
@@ -235,11 +268,9 @@ pub fn assert_targets_survive(
                 (
                     "recover",
                     JsonValue::from(
-                        "the heavy surface is the one that navigates: `ckpt heads` lists \
-                         every save file that still exists and `ckpt journal --all` shows \
-                         the whole history. Retired undo history cannot be re-entered — what a \
-                         head still names is kept forever, and that is what is left to choose \
-                         from.",
+                        "Inspect this store's heads and full journal to choose a checkpoint \
+                         that a head still reaches. Retired undo history cannot be recovered \
+                         from this store.",
                     ),
                 ),
             ]),

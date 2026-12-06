@@ -47,7 +47,8 @@ lock or reads a tree. `ws new` there always checks out with git (the slower
 path), and a run that stops part way stays `creating` until it can be
 resumed on Windows.
 
-On macOS, `init`, `save`, `load`, `restore-files` and the reading commands (`heads`,
+On macOS, `init`, `save`, `load`, `restore-files`, the history commands
+(`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes plain `ws list`, `ws path
 <name|id>` and `ws release <name|id|path>` with optional `--undo`. Other
@@ -77,8 +78,8 @@ network filesystems (NFS, SMB, some FUSE mounts): they may silently fail to
 exclude another writer. Keep a store on a local disk; to work on one tree from
 several machines, give each machine its own store.
 
-On macOS, store writes require an APFS volume. `init`, `save` and other
-operations that write to the store refuse with
+On macOS, store writes require an APFS volume. `init`, `save`, the history
+commands and other store writers refuse with
 `store/unsupported-filesystem` (exit 1) before changing anything if the held
 directory reports another filesystem or its type cannot be read. With
 `--json`, `details.filesystem` contains the reported type or `null` when
@@ -230,6 +231,7 @@ and `ckpt show`.
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
+  `--dry-run` explicitly requests that preview.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
   directory held nothing to rescue. The refusal for an unfinished earlier restore
   (`restore/incomplete-restore-present`, from `load`, `take`, `restore-files`,
@@ -242,8 +244,15 @@ and `ckpt show`.
   another directory beside it runs), and `fork`, `overwrite`, `delete`, `undo`, `redo` and a
   pointer-only `load`: `ws/interrupted-restore-present`,
   `head/interrupted-restore-present`, `restore/incomplete-restore-present`), until resolved with `--continue` or `--abort`
-  (next section). A restore record that cannot be read blocks the same way
-  (`restore/intent-unreadable`) and is never overwritten.
+  (next section). A restore record that cannot be read — including one larger
+  than the 64 MiB `restore-intent` read budget — blocks the same way
+  (`restore/intent-unreadable`) with the move-aside steps and is never
+  overwritten; raising that role with
+  `CHECKPOINT_RS_BUDGET_OVERRIDES="restore-intent=<bytes>"` (see
+  [`STORE-FORMAT.md`](STORE-FORMAT.md) §10) lets an existing oversized record
+  be read. A restore whose planned record would exceed that 64 MiB limit
+  refuses before taking a rescue (`restore/intent-too-large`, `details.bytes`,
+  `details.limit`) and changes nothing.
 - **A restore that would refuse part way refuses first.** On every platform, a
   `load`, `take` or `restore-files` whose plan already holds a refusal changes
   nothing, `--dry-run` included: it deletes no file, writes none and makes no
@@ -555,6 +564,11 @@ command does not take (`ckpt heads --state x`; `--head` and `--state` no longer
 exist anywhere) is `cli/unknown-flag`, exit 2. An argument that is not valid
 UTF-8 is `cli/argument-not-utf8`, exit 2: ckpt takes text arguments only, and
 nothing is done.
+
+Write boolean flags on their own (`--yes`, `--dry-run`). An inline value such
+as `--yes=false` or `--dry-run=` is `cli/usage`, exit 2. Value-taking flags keep
+everything after the first `=` (`--message=a=b` supplies `a=b`). On commands
+that take both `--dry-run` and `--yes`, choose one.
 
 ```
 $ ckpt bogus
@@ -903,8 +917,8 @@ rescue: there is nothing to rescue.
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
                    [--path <dir>] [--sync] [--threads <n>] [--dry-run]
                    [--store <dir>] [--json]
-ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [--no-sync] [the flags above but --path]
-ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]
+ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]
+ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]
 ckpt ws new <name> --continue | --abandon
 ckpt ws path <name|id> [--json]
 ```
@@ -1117,8 +1131,12 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `checkpoint`, `imported`, `files`, `links`, `bytes`, `synced`, `resumed`,
   `index_prepared`, `git` (`{kind, detail, commands}`), `elapsed_ms` (an
   object of steps, `total` included) and `notes`. `--dry-run` prints the
-  plan (`target`, `rev`, `commit`, `branch`, `method`, `cached_checkpoint`)
-  and writes nothing.
+  plan for fresh creation (`target`, `rev`, `commit`, `branch`, `method`,
+  `cached_checkpoint`) or recycling. Git 2.40 and newer inspect checkout
+  attributes directly in the selected tree. Older Git uses a private index
+  in the system temp directory. A recycle preview also uses private system
+  temp space for Git's ignore checks. The project, workspace, Git directory
+  and store are left as they were. Interrupted-run recovery refuses `--dry-run`.
 
 ## Possibly torn workspaces: `ws verify`
 
@@ -1403,7 +1421,7 @@ path, or a slot folder of `<project>.ws`).
 
 ## Bringing a workspace back: `ws restore`
 
-`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]`
+`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--files-only] [--dry-run | --yes]`
 is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 --stale`): park, then unpark. The protocol and its crash seams are in
 `checkpoint_workspace::restore`; the hazards are H139-H143 in

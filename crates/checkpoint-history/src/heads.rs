@@ -94,10 +94,11 @@ impl HeadStoreReader {
     /// (`checkpoint-store`'s `HeadStore::refuse_alias`, docs/HAZARDS.md W8,
     /// M3): where the heads directory may fold case, `heads/MAIN.json`
     /// opens `heads/main.json`, and a reader would then report head `main`
-    /// as `MAIN`. A file found by its name counts only if that spelling is
+    /// as `MAIN`. macOS also checks normalized aliases on case-sensitive
+    /// volumes. A file found by its name counts only if that spelling is
     /// among the directory's entries; otherwise `head/name-alias`.
     fn refuse_alias(&self, name: &str, rel: &str) -> Result<(), Error> {
-        if !self.fs.dir_folds(&self.prefix) {
+        if !cfg!(target_os = "macos") && !self.fs.dir_folds(&self.prefix) {
             return Ok(());
         }
         let file = rel
@@ -114,9 +115,8 @@ impl HeadStoreReader {
         Err(refusal(
             "head/name-alias",
             format!(
-                "head {name} would be the file of another head whose name differs only in \
-                 case: this filesystem treats the two names as one. Choose a name that \
-                 differs in more than case."
+                "head {name} resolves to a file with a different spelling on this filesystem. \
+                 Choose a name the filesystem treats as distinct."
             ),
             JsonObject::from([
                 ("name", JsonValue::from(name)),

@@ -22,12 +22,14 @@
 //! and `--sync` (Windows has no filesystem barrier to give it).
 //!
 //! On macOS the descriptor backend is new, and the gate allows
-//! `init`, `save`, `load`, `restore-files` and the verbs that
+//! `init`, `save`, `load`, `restore-files`, the history verbs (`undo`, `redo`,
+//! `fork`, `delete`, `overwrite`) and the verbs that
 //! only read the store or the tree (`heads`, `log`, `journal`, `show`,
 //! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
 //! and `restore-files` require an APFS destination and admit previews and
-//! recovery. Workspaces admit registry-only `list`, `path` and `release`.
-//! Every other verb or workspace mode refuses until its macOS review lands.
+//! recovery. Store writes require APFS. Workspaces admit registry-only `list`,
+//! `path` and `release`. Every other verb or workspace mode refuses until its
+//! macOS review lands.
 //!
 //! The refusal is decided from the command line alone, ahead of store
 //! discovery, so it cannot be skipped by a store that has workspaces in it or
@@ -72,6 +74,11 @@ const MACOS_VERBS: &[&str] = &[
     "save",
     "load",
     "restore-files",
+    "undo",
+    "redo",
+    "fork",
+    "delete",
+    "overwrite",
     "heads",
     "log",
     "journal",
@@ -101,11 +108,6 @@ const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
         "ws",
         "this workspace subcommand has not been reviewed for macOS",
     ),
-    ("fork", MACOS_CHANGES_STORE),
-    ("delete", MACOS_CHANGES_STORE),
-    ("overwrite", MACOS_CHANGES_STORE),
-    ("undo", MACOS_CHANGES_STORE),
-    ("redo", MACOS_CHANGES_STORE),
     ("gc", MACOS_CHANGES_STORE),
     ("upgrade", MACOS_CHANGES_STORE),
 ];
@@ -114,7 +116,7 @@ const MACOS_WRITES_TREES: &str =
     "its file selection or publication path has not been reviewed for macOS";
 
 const MACOS_CHANGES_STORE: &str =
-    "changing heads, the journal or the store's objects on macOS is not reviewed yet";
+    "store-wide collection and migration have not been reviewed for macOS";
 
 const MACOS_GENERAL_WHY: &str = "it is not reviewed for macOS yet";
 
@@ -212,10 +214,12 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on macOS, `ckpt init`, `ckpt save`, `ckpt load`, `ckpt restore-files` and \
+                    "on macOS, `ckpt init`, `ckpt save`, `ckpt load`, `ckpt restore-files`, \
+                     `ckpt undo`, `ckpt redo`, `ckpt fork`, `ckpt delete`, `ckpt overwrite` and \
                      the verbs that only read (heads, log, journal, show, graph, diff, \
                      size-report, verify, ids, reachability) run. Workspace support includes plain \
-                     list, path and release with optional --undo. Restore destinations must be APFS",
+                     list, path and release with optional --undo. Store writes and restore \
+                     destinations require APFS",
                 ),
             ),
         ]),
@@ -389,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_runs_init_save_the_reading_verbs_and_apfs_restore_verbs() {
+    fn macos_runs_init_save_history_reading_and_apfs_restore_verbs() {
         for words in [
             &["init"][..],
             &["init", "--project", "webapp"],
@@ -399,6 +403,11 @@ mod tests {
             &["load", "main", "--dry-run"],
             &["restore-files", "main", "--yes"],
             &["restore-files", "main", "--dry-run"],
+            &["undo", "--escalate"],
+            &["redo"],
+            &["fork", "main", "side", "--load", "--yes"],
+            &["delete", "side", "--force"],
+            &["overwrite", "side", "main", "--yes"],
             &["heads"],
             &["log"],
             &["journal"],
@@ -426,11 +435,6 @@ mod tests {
             &["restore", "main"],
             &["materialize", "main", "--into", "x"],
             &["prove"],
-            &["fork", "x"],
-            &["delete", "x"],
-            &["overwrite", "x"],
-            &["undo"],
-            &["redo"],
             &["gc"],
             &["upgrade"],
             &["ws"],
@@ -472,7 +476,12 @@ mod tests {
             assert!(refuse_on_macos(&parsed(words)).is_ok(), "{words:?}");
         }
         for option in ["--status", "--status="] {
-            let error = refuse_on_macos(&parsed(&["ws", "list", option])).unwrap_err();
+            // Dispatch retains the mode for platform admission even when
+            // the same option has invalid boolean syntax.
+            let argv = ["ws", "list", option].map(str::to_string);
+            let (parsed, boolean_error) = crate::args::parse_for_dispatch(&argv).unwrap();
+            assert_eq!(boolean_error.is_some(), option.ends_with('='));
+            let error = refuse_on_macos(&parsed).unwrap_err();
             assert_eq!(error.code, UNSUPPORTED_ON_MACOS);
             assert_eq!(error.detail.get("flag"), Some(&JsonValue::from("status")));
         }

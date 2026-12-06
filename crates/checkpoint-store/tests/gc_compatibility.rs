@@ -30,7 +30,7 @@ fn refuses(issue: Issue) {
             issue.code(false),
             "{issue:?}, consented={consented}"
         );
-        fixture.assert_unchanged(&before, consented.then_some(std::process::id()));
+        fixture.assert_unchanged(&before);
     }
 }
 #[test]
@@ -75,7 +75,7 @@ fn unsupported_schema_refuses_before_decoding_pending_receipts() {
         invoke(&fixture, true, PROJECT).unwrap_err().code,
         Issue::Unsupported.code(false)
     );
-    fixture.assert_unchanged(&before, Some(std::process::id()));
+    fixture.assert_unchanged(&before);
 }
 #[test]
 fn supported_store_recovers_record_blob_and_pack_before_marking() {
@@ -93,11 +93,11 @@ fn supported_preview_preserves_pending_recovery() {
         invoke(&fixture, false, PROJECT).unwrap_err().code,
         "gc/cannot-assess"
     );
-    fixture.assert_unchanged(&before, None);
+    fixture.assert_unchanged(&before);
 }
 
 #[test]
-fn finished_run_refusal_preserves_content_with_only_lock_housekeeping() {
+fn finished_run_refusal_preserves_the_store_inventory() {
     let fixture = Fixture::new();
     // A readable done marker excludes this run from pending recovery even on
     // the old collector. This isolates lock bookkeeping for a base witness.
@@ -108,10 +108,5 @@ fn finished_run_refusal_preserves_content_with_only_lock_housekeeping() {
         invoke(&fixture, true, PROJECT).unwrap_err().code,
         Issue::Unsupported.code(false)
     );
-    fixture.assert_unchanged(&before, Some(std::process::id()));
-    let after = fixture.inventory();
-    println!(
-        "LOCK HOUSEKEEPING: {} new permitted empty release marker(s)",
-        after.len() - before.len()
-    );
+    fixture.assert_unchanged(&before);
 }

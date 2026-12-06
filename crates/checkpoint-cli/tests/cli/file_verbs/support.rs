@@ -60,6 +60,24 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
     command(Path::new(BIN), cwd, args)
 }
 
+pub(super) fn run_with_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Outcome {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES");
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().unwrap();
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 pub(super) fn assert_short_restore_advice(text: &str) -> Vec<&str> {
     let mut commands = Vec::new();
     for line in text.lines() {

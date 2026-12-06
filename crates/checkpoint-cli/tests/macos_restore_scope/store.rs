@@ -145,6 +145,19 @@ fn save_and_restore_leave_a_store_moved_to_exfat_untouched() {
             &[verb, "main", "--yes", "--root", root, "--store", store_text],
         );
     }
+    for args in [
+        &["undo"][..],
+        &["redo"],
+        &["fork", "main", "side", "--load", "--yes"],
+        &["delete", "main", "--force"],
+        &["overwrite", "main", "main", "--yes"],
+    ] {
+        let mut args = args.to_vec();
+        args.extend(["--store", store_text]);
+        assert_refusal(&project.tree, &args);
+        assert_eq!(listing(&store), before, "{args:?}");
+        assert_eq!(listing(&project.tree), tree_before, "{args:?}");
+    }
     let workspaces = ok(&project.tree, &["ws", "list", "--store", store_text]);
     assert!(
         workspaces.stdout.contains(&record.name),

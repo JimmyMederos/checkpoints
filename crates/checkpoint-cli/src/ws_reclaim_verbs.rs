@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ckpt ws save    <name|id|path> [--store <dir>] [--json]
-//! ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]
+//! ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]
 //!                                [--store <dir>] [--json]
 //! ```
 //!
@@ -250,21 +250,37 @@ pub(crate) fn cmd_ws_reclaim(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    if parsed.flag_bool("stale") {
-        return crate::ws_stale_verbs::cmd_ws_reclaim_stale(parsed, stdout);
-    }
-    let selector = one_selector(parsed, "reclaim")?;
-    if parsed.flag_bool("move-back") {
-        return crate::ws_stale_verbs::cmd_ws_move_back(parsed, selector, stdout);
-    }
-    let dry_run = parsed.flag_bool("dry-run");
-    let yes = parsed.flag_bool("yes");
-    if dry_run && yes {
+    let stale = parsed.flag_bool("stale");
+    let move_back = parsed.flag_bool("move-back");
+    if stale && move_back {
         return Err(usage(
-            "--dry-run and --yes contradict each other: --dry-run changes nothing",
-            "--dry-run --yes".to_string(),
+            "--stale and --move-back contradict each other",
+            "--stale --move-back".to_string(),
         ));
     }
+    if stale {
+        return crate::ws_stale_verbs::cmd_ws_reclaim_stale(parsed, stdout);
+    }
+    for flag in ["idle", "grace", "released-only", "sudo-scan", "purge-only"] {
+        if parsed.flag(flag).is_some() || parsed.flag_bool(flag) {
+            return Err(usage(
+                &format!("--{flag} goes with --stale"),
+                format!("--{flag}"),
+            ));
+        }
+    }
+    let selector = one_selector(parsed, "reclaim")?;
+    let dry_run = parsed.flag_bool("dry-run");
+    if move_back {
+        if dry_run {
+            return Err(usage(
+                "--move-back takes no --dry-run: it moves the workspace back",
+                "--move-back --dry-run".to_string(),
+            ));
+        }
+        return crate::ws_stale_verbs::cmd_ws_move_back(parsed, selector, stdout);
+    }
+    let yes = parsed.flag_bool("yes");
     let opened = resolve_store(parsed)?;
     checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
         reclaim_in_store(parsed, selector, dry_run, yes, &opened, stdout)

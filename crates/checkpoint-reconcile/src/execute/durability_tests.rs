@@ -159,3 +159,267 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
     assert_eq!(outcome.verified, vec!["a.txt".to_string()]);
     drop(scratch);
 }
+
+#[test]
+fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use checkpoint_format::JsonValue;
+    use checkpoint_fs::ByteBudget;
+
+    struct CountingRescue<'a> {
+        called: &'a AtomicBool,
+    }
+
+    impl RescueSink for CountingRescue<'_> {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            self.called.store(true, Ordering::SeqCst);
+            ScanRescue.capture(root)
+        }
+
+        fn intent_identity_budget(&self) -> crate::RescueIdentityBudget {
+            crate::RescueIdentityBudget {
+                reference: "pre-restore@1".len() + 2,
+                head: "pre-restore".len() + 2,
+                id: 4,
+            }
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("ckpt-intent-preflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let scratch = Scratch(base.clone());
+    let tree = base.join("tree");
+    let store = base.join("store");
+    let control = store.join("restore");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(tree.join("live.txt"), b"keep untouched\n").unwrap();
+
+    let bytes = b"restored\n";
+    let digest = checkpoint_format::sha256_hex(bytes);
+    let shard = store.join("objects").join(&digest[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&digest), bytes).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
+
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["live.txt".into()],
+        entries: vec![ManifestEntry::File {
+            path: "a.txt".into(),
+            digest,
+            size: bytes.len() as u64,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+
+    #[cfg(target_os = "macos")]
+    let store_root = checkpoint_fs::PlatformRootedDir::open(&store).unwrap();
+    #[cfg(target_os = "macos")]
+    let args = ExecuteArgs::in_store(&store_root, "restore", control.clone(), false);
+    #[cfg(not(target_os = "macos"))]
+    let args = ExecuteArgs {
+        control_dir: control.clone(),
+        control: None,
+        dry_run: false,
+    };
+
+    let limit = ByteBudget::RESTORE_INTENT.bytes as usize;
+    let auth = authority(&tree);
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+
+    // Case 1: Rescued itself fits just below the 64 MiB limit, while Complete
+    // (or Writing+pending) exceeds it. Must still refuse before rescue.
+    // Measure an unpadded Rescued intent for this exact plan so we pad right to
+    // the boundary.
+    let base_ref = "main".to_string();
+    let sample_ctx = RestoreContext {
+        target: Some(RestoreTarget {
+            verb: VERB_RESTORE_FILES.to_string(),
+            target_id: "1".repeat(64),
+            target_head: None,
+            target_ref: base_ref.clone(),
+            scope: None,
+        }),
+        supersede: None,
+    };
+    let sample_len = {
+        let skipped = plan.skipped_writes();
+        let (announcement, _apfs) = super::build_announcement(&auth, &plan, &skipped).unwrap();
+        let assessment =
+            crate::announce::assess_delete_set(&announcement, None, DEFAULT_DELETE_THRESHOLDS);
+        let verified = super::admission::verify_consent(
+            &auth,
+            &plan,
+            Some(&token),
+            &announcement,
+            &assessment,
+        )
+        .unwrap();
+        let rescue_called = AtomicBool::new(false);
+        let sink = CountingRescue {
+            called: &rescue_called,
+        };
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut intent = super::rescue_intent::mint_intent(
+            &verified,
+            &auth,
+            &plan,
+            &sink.intent_identity_budget().largest_note(),
+            &announcement,
+            &assessment,
+            &sample_ctx,
+        )
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(lineage) = intent.lineage.as_mut() {
+            let dirs =
+                super::husk_finalize::durability_dirs(&auth, &plan, &skipped, _apfs.as_ref(), None)
+                    .unwrap();
+            lineage.durability_dirs = Some(dirs);
+        }
+        let measure_dir = base.join("measure");
+        crate::describe::record_intent(&measure_dir, &intent).unwrap();
+        let len = std::fs::metadata(measure_dir.join(crate::describe::RESTORE_INTENT_FILE))
+            .unwrap()
+            .len() as usize;
+        std::fs::remove_dir_all(&measure_dir).unwrap();
+        len
+    };
+
+    for padding in [limit - sample_len - 10, limit - sample_len + 1024] {
+        let called = AtomicBool::new(false);
+        let rescue = CountingRescue { called: &called };
+        let ctx = RestoreContext {
+            target: Some(RestoreTarget {
+                verb: VERB_RESTORE_FILES.to_string(),
+                target_id: "1".repeat(64),
+                target_head: None,
+                target_ref: format!("{base_ref}{}", "x".repeat(padding)),
+                scope: None,
+            }),
+            supersede: None,
+        };
+        let err = execute_restore_with(
+            &auth,
+            &plan,
+            &args,
+            Some(&token),
+            Some(&rescue),
+            Some(&blobs),
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+            &ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "restore/intent-too-large", "{err}");
+        assert_eq!(err.detail.get("limit"), Some(&JsonValue::Int(limit as i64)));
+        let reported = err
+            .detail
+            .get("bytes")
+            .and_then(JsonValue::as_int)
+            .expect("bytes detail");
+        assert!(reported > limit as i64, "reported {reported} <= {limit}");
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "oversized restore must refuse BEFORE calling rescue"
+        );
+        assert!(
+            !control.exists(),
+            "oversized restore must not create control dir or write an intent"
+        );
+        assert_eq!(
+            std::fs::read(tree.join("live.txt")).unwrap(),
+            b"keep untouched\n"
+        );
+        assert!(!tree.join("a.txt").exists());
+    }
+
+    drop(scratch);
+}
+
+#[test]
+fn a_rescue_sink_exceeding_its_declared_identity_budget_refuses_before_writing_intent() {
+    struct OvershootingRescue;
+
+    impl RescueSink for OvershootingRescue {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            Ok(RescueRef {
+                ref_: "much-longer-than-declared@12345678".to_string(),
+                head: Some("pre-restore".to_string()),
+                id: None,
+                digests: Some(RescueDigests::scan(root)?),
+            })
+        }
+
+        fn intent_identity_budget(&self) -> crate::RescueIdentityBudget {
+            crate::RescueIdentityBudget {
+                reference: 10,
+                head: 4,
+                id: 4,
+            }
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "ckpt-rescue-identity-budget-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let scratch = Scratch(base.clone());
+    let tree = base.join("tree");
+    let store = base.join("store");
+    let control = store.join("restore");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(tree.join("live.txt"), b"keep\n").unwrap();
+
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["live.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    #[cfg(target_os = "macos")]
+    let store_root = checkpoint_fs::PlatformRootedDir::open(&store).unwrap();
+    #[cfg(target_os = "macos")]
+    let args = ExecuteArgs::in_store(&store_root, "restore", control.clone(), false);
+    #[cfg(not(target_os = "macos"))]
+    let args = ExecuteArgs {
+        control_dir: control.clone(),
+        control: None,
+        dry_run: false,
+    };
+
+    let auth = authority(&tree);
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let err = execute_restore_with(
+        &auth,
+        &plan,
+        &args,
+        Some(&token),
+        Some(&OvershootingRescue),
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/rescue-identity-out-of-budget", "{err}");
+    assert!(
+        !control.join(crate::describe::RESTORE_INTENT_FILE).exists(),
+        "intent must not be written when rescue identity overflows its bound"
+    );
+    assert_eq!(std::fs::read(tree.join("live.txt")).unwrap(), b"keep\n");
+    drop(scratch);
+}

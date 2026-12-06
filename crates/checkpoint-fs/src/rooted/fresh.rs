@@ -183,6 +183,49 @@ impl<D: DirHandle> RootedDir<D> {
         }
         Ok(synced)
     }
+
+    /// Ensure `rel` exists for a durable publication, fsyncing each created
+    /// directory's held parent immediately after `mkdir` succeeds (and after
+    /// verifying a directory created concurrently by an `AlreadyExists` race),
+    /// before descending into or placing anything in the new directory.
+    ///
+    /// If the parent fsync fails after this call created the directory, the
+    /// empty directory is removed via `rmdir` so a retry re-runs `mkdir` and
+    /// its parent barrier rather than skipping it. Existing directories incur
+    /// zero extra fsyncs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn ensure_dir_all_for_publish(&self, rel: &str) -> Result<bool, CheckpointError> {
+        let mut synced = true;
+        self.ensure_dir_all_inner(
+            rel,
+            |_, _| Ok(()),
+            |parent, path, created| {
+                let (name, ancestors) = path.split_last().expect("mkdir has a child name");
+                let parent_rel = ancestors.join("/");
+                let label = if parent_rel.is_empty() {
+                    "<root>"
+                } else {
+                    parent_rel.as_str()
+                };
+                match parent.sync_dir() {
+                    Ok(did_sync) => {
+                        synced &= did_sync;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if created {
+                            // Remove the empty directory this call just created
+                            // so a retry does not treat an unsynced shard as
+                            // already durable. rmdir only removes empty dirs.
+                            let _ = parent.remove_dir(OsStr::new(name));
+                        }
+                        Err(io_err(err, "sync dir", label))
+                    }
+                }
+            },
+        )?;
+        Ok(synced)
+    }
 }
 
 fn parent_and_name(rel: &str) -> (&str, &str) {

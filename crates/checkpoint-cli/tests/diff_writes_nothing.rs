@@ -83,3 +83,85 @@ fn a_diff_of_a_changed_tree_leaves_the_store_untouched() {
         "diff changed the tree or the store"
     );
 }
+
+#[cfg(not(target_os = "macos"))] // The setup needs the mutating fork verb.
+#[test]
+fn since_fork_renders_identical_edits_additions_and_deletions() {
+    use checkpoint_format::{parse_json, JsonValue};
+
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("ckpt-identical-fork-{}", std::process::id())));
+    std::fs::create_dir_all(&scratch.0).unwrap();
+    let ok = |args: &[&str]| {
+        let (code, out) = ckpt(&scratch.0, args);
+        assert_eq!(code, 0, "{args:?}: {out}");
+        out
+    };
+
+    std::fs::write(scratch.0.join("changed.txt"), "before\n").unwrap();
+    std::fs::write(scratch.0.join("removed.txt"), "remove me\n").unwrap();
+    ok(&["init"]);
+    ok(&["save", "-m", "common base"]);
+    std::fs::write(scratch.0.join("changed.txt"), "after\n").unwrap();
+    std::fs::write(scratch.0.join("added.txt"), "new file\n").unwrap();
+    std::fs::remove_file(scratch.0.join("removed.txt")).unwrap();
+
+    for branch in ["left", "right"] {
+        ok(&["fork", "main", branch, "--load", "--yes"]);
+        ok(&["save", "-m", branch]);
+    }
+
+    let args = ["diff", "left", "right", "--since-fork"];
+    let human = ok(&args);
+    for line in ["+new file", "-before", "+after", "-remove me"] {
+        assert!(human.contains(line), "{line:?}: {human}");
+    }
+
+    let raw = ok(&[&args[..], &["--json"]].concat());
+    let document = parse_json(&raw).unwrap();
+    let document = document.as_object().unwrap();
+    let summary = document.get("summary").unwrap().as_object().unwrap();
+    assert_eq!(summary.get("same_change"), Some(&JsonValue::Int(3)));
+    assert_eq!(summary.get("diverged"), Some(&JsonValue::Int(0)));
+    let files = document.get("files").unwrap().as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    for (row, (path, status, expected)) in files.iter().zip([
+        ("added.txt", "added", &[("add", "new file")][..]),
+        (
+            "changed.txt",
+            "changed",
+            &[("del", "before"), ("add", "after")],
+        ),
+        ("removed.txt", "removed", &[("del", "remove me")]),
+    ]) {
+        let row = row.as_object().unwrap();
+        assert_eq!(row.get("path"), Some(&JsonValue::from(path)));
+        assert_eq!(row.get("identical_change"), Some(&JsonValue::Bool(true)));
+        assert_eq!(row.get("diverged"), Some(&JsonValue::Bool(false)));
+        for key in ["a", "b"] {
+            let side = row.get(key).unwrap().as_object().unwrap();
+            assert_eq!(side.get("status"), Some(&JsonValue::from(status)));
+            assert_eq!(side.get("hunks_state"), Some(&JsonValue::from("complete")));
+            let hunks = side.get("hunks").unwrap().as_array().unwrap();
+            assert_eq!(hunks.len(), 1);
+            let lines = hunks[0]
+                .as_object()
+                .unwrap()
+                .get("lines")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            let actual: Vec<_> = lines
+                .iter()
+                .map(|line| {
+                    let line = line.as_object().unwrap();
+                    (
+                        line.get("t").unwrap().as_str().unwrap(),
+                        line.get("text").unwrap().as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{path} side {key}");
+        }
+    }
+}

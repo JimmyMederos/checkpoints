@@ -89,6 +89,20 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     };
     let recycle_from = parsed.flag("recycle-from").map(str::to_string);
     let recycle = parsed.flag_bool("recycle") || recycle_from.is_some();
+    let dry_run = parsed.flag_bool("dry-run");
+    if dry_run {
+        let mode = match resume {
+            Resume::Continue => Some("--continue"),
+            Resume::Abandon => Some("--abandon"),
+            Resume::No => None,
+        };
+        if let Some(mode) = mode {
+            return Err(usage(
+                format!("{mode} takes no --dry-run: it resolves an interrupted ws new"),
+                format!("{mode} --dry-run"),
+            ));
+        }
+    }
     if resume != Resume::No
         && (parsed.flag("rev").is_some()
             || parsed.flag("branch").is_some()
@@ -215,17 +229,19 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             Some(from) => recycle::Choice::Named(from.clone()),
             None => recycle::Choice::Auto,
         };
-        let planned = recycle::plan(
-            &registry,
-            recycle::RecycleRequest {
-                new: request.clone(),
-                choice,
-                sudo_scan,
-            },
-        )?;
+        let request = recycle::RecycleRequest {
+            new: request.clone(),
+            choice,
+            sudo_scan,
+        };
+        let planned = if dry_run {
+            recycle::preview(&registry, request)?
+        } else {
+            recycle::plan(&registry, request)?
+        };
         match planned {
             recycle::Planned::Recycle(plan) => {
-                if parsed.flag_bool("dry-run") {
+                if dry_run {
                     emit(parsed, &plan.to_json(), &recycle_plan_lines(&plan), stdout)?;
                     return Ok(0);
                 }
@@ -250,8 +266,8 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     }
     request.durability = fresh_durability;
     let retry_request = request.clone();
-    let plan = create::plan(&registry, request)?;
-    if parsed.flag_bool("dry-run") {
+    if dry_run {
+        let plan = create::preview(&registry, request)?;
         let mut lines = vec![format!(
             "would create workspace {} at {}",
             plan.request.name,
@@ -283,6 +299,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         emit(parsed, &doc, &lines, stdout)?;
         return Ok(0);
     }
+    let plan = create::plan(&registry, request)?;
     // Two `ws new` started together pick the same lowest free slot; the one
     // that finds it claimed (nothing of it was written) takes the next.
     let mut attempt = create::execute(&registry, plan);

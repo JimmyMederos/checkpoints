@@ -431,17 +431,9 @@ fn execute_restore_impl<S: RescueSink>(
 
     // THE CONTROL DIRECTORY, HELD ONCE: admission reads the record through
     // it and every phase below writes the record through it (R19).
-    let opened;
-    let control = match args.held_control() {
-        Some(control) => Some(control),
-        // Keep a direct library caller's unopened control directory
-        // untouched if APFS preflight refuses the plan.
-        None if authority.apfs_names().is_some() => None,
-        None => {
-            opened = args.open()?;
-            Some(&opened)
-        }
-    };
+    // Keep a direct library caller's unopened control directory untouched if
+    // preflight refuses the plan.
+    let control = args.held_control();
     checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
     let existing = match control {
         Some(control) => inspect_intent_at(control),
@@ -483,13 +475,11 @@ fn execute_restore_impl<S: RescueSink>(
         apfs.as_ref(),
         ctx.supersede.as_ref(),
     )?;
-    #[cfg(target_os = "macos")]
     let identity_budget = rescue
         .map(RescueSink::intent_identity_budget)
         .unwrap_or_default();
-    #[cfg(target_os = "macos")]
     {
-        let mut largest = rescue_intent::mint_intent(
+        let largest = rescue_intent::mint_intent(
             &verified,
             authority,
             plan,
@@ -498,10 +488,25 @@ fn execute_restore_impl<S: RescueSink>(
             &assessment,
             ctx,
         )?;
-        if let Some(lineage) = largest.lineage.as_mut() {
-            lineage.durability_dirs = Some(durability_dirs.clone());
-        }
-        crate::describe::preflight_intent_size(&largest)?;
+        #[cfg(target_os = "macos")]
+        let largest = {
+            let mut largest = largest;
+            if let Some(lineage) = largest.lineage.as_mut() {
+                lineage.durability_dirs = Some(durability_dirs.clone());
+            }
+            largest
+        };
+        crate::describe::preflight_intent_size(&largest).map_err(|mut e| {
+            // A `--continue` / `--abort` that would outgrow the limit cannot be
+            // helped by the read override (the write side keeps the fixed
+            // limit), so it names the way out by hand.
+            if let Some(prior) = ctx.supersede.as_ref() {
+                let by_hand = crate::describe::release_record_by_hand(prior, &args.control_dir);
+                e.message = format!("{}. {by_hand}. Nothing was changed", e.message);
+                e.detail.set("recover", JsonValue::from(by_hand));
+            }
+            e
+        })?;
     }
 
     let opened_after_preflight;
@@ -602,7 +607,6 @@ fn execute_restore_impl<S: RescueSink>(
             rescue_head: witnessed.head.clone(),
             rescue_id: witnessed.id.clone(),
         };
-        #[cfg(target_os = "macos")]
         identity_budget.check_note(&note)?;
         let mut intent = rescue_intent::mint_intent(
             &verified,

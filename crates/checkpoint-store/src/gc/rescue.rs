@@ -140,7 +140,10 @@ fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// that exists and cannot be read propagates: `roots` would refuse the same
 /// store, and a plan made blind to it could close the restore's way back.
 fn intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, CheckpointError> {
-    let Some(bytes) = authority.read_file_bounded(INTENT_FILE, ByteBudget::RESTORE_INTENT)? else {
+    // The same read limit `roots` and the restore verbs apply, so a raised
+    // `CHECKPOINT_RS_BUDGET_OVERRIDES` reaches this read too.
+    let budget = checkpoint_fs::budget::BudgetPolicy::from_env()?.apply(ByteBudget::RESTORE_INTENT);
+    let Some(bytes) = authority.read_file_bounded(INTENT_FILE, budget)? else {
         return Ok(Vec::new());
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| {
