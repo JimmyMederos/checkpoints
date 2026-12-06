@@ -645,7 +645,9 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 
 The compiler enforces U1 and U2. The `unsafe-code policy` CI job runs
 `scripts/check-unsafe-policy.sh` to check the crate attributes and the placement
-of both exceptions.
+of both exceptions across Rust tokens, including multiline attributes. It also
+checks the approved unsafe count in each workspace file, including the existing
+test and example sites, with comments and string literals skipped.
 
 ## 7. Crash and persistence boundary inventory
 

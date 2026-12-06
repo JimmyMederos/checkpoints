@@ -66,16 +66,8 @@ pub(super) fn normalize_selectors(
             checkpoint_capture::walk::lexical_resolve(Path::new(&joined))
         };
         let relative = resolved.strip_prefix(target_root).ok().or_else(|| {
-            let held = authority?;
-            let policy = apfs?;
-            let rel = policy
-                .strip_boundary_prefix(target_root, &resolved)
-                .or_else(|| policy.strip_boundary_prefix(held.root_real(), &resolved))?;
-            // Only the root portion has to exist. Opening the selected file
-            // would reject a valid take that needs to create it.
-            let prefix = resolved.ancestors().nth(rel.components().count())?;
-            held.assert_root_path(prefix).ok()?;
-            Some(rel)
+            apfs?;
+            relative_to_held_root(&resolved, authority?)
         });
         let rel = match relative {
             Some(rel) => rel.to_string_lossy(),
@@ -135,6 +127,16 @@ pub(super) fn normalize_selectors(
         ));
     }
     Ok(selectors)
+}
+
+/// An absolute selector can reach the root through ancestors with different
+/// name rules or through a symlink. Find the prefix by identity and keep the
+/// suffix as typed. The selected entry itself may still need to be created.
+fn relative_to_held_root<'a>(path: &'a Path, held: &LiveTreeAuthority) -> Option<&'a Path> {
+    let prefix = path
+        .ancestors()
+        .find(|prefix| held.assert_root_path(prefix).is_ok())?;
+    path.strip_prefix(prefix).ok()
 }
 
 /// Lexical protected-place verdict over the resolved candidate (store root
@@ -379,5 +381,46 @@ fn json_field_str(value: &JsonValue, key: &str) -> Option<String> {
     match value.as_object()?.get(key) {
         Some(JsonValue::Str(s)) => Some(s.clone()),
         _ => None,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn an_alternate_ancestor_can_open_the_held_root_for_a_missing_leaf() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = std::env::temp_dir().join(format!("ckpt-take-prefix-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let scratch = Scratch(temp);
+        let host = scratch.0.join("HostDir");
+        let root = host.join("Mount/Project");
+        fs::create_dir_all(&root).unwrap();
+        let held = LiveTreeAuthority::from_rooted(
+            checkpoint_fs::StdRootedDir::open(&root).unwrap(),
+            &root,
+        )
+        .unwrap();
+        let alternate = scratch.0.join("other/HOSTDIR");
+        fs::create_dir(alternate.parent().unwrap()).unwrap();
+        symlink(&host, &alternate).unwrap();
+        let selected = alternate.join("Mount/Project/README");
+        assert!(!selected.exists());
+        assert_eq!(
+            relative_to_held_root(&selected, &held),
+            Some(Path::new("README"))
+        );
+
+        let different = scratch.0.join("elsewhere/Mount/Project");
+        fs::create_dir_all(&different).unwrap();
+        assert!(relative_to_held_root(&different.join("README"), &held).is_none());
     }
 }

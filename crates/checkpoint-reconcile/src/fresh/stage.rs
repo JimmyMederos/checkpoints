@@ -1,8 +1,8 @@
 //! Build beside the destination, then place without replacement.
 
 use super::{
-    fresh_plan, write_fresh_tree, Durability, FreshOptions, FreshReport, VerifiedBlobs,
-    STAGING_PREFIX,
+    fresh_plan_for_destination, write_fresh_tree, Durability, FreshOptions, FreshReport,
+    VerifiedBlobs, STAGING_PREFIX,
 };
 use crate::manifest::TreeManifest;
 use checkpoint_format::seam::crash_point;
@@ -104,7 +104,12 @@ where
     let barrier = checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE;
     let sync_each = durable && !barrier;
     let tree = staged.tree.as_mut().expect("just set");
-    let built = fresh_plan(manifest, tree.name_semantics()).and_then(|plan| {
+    let plan = fresh_plan_for_destination(
+        manifest,
+        tree.name_semantics(),
+        tree.root().apfs_name_policy(),
+    );
+    let built = plan.and_then(|plan| {
         let mut report = write_fresh_tree(tree, &plan, blobs, options, sync_each)?;
         if durable {
             // Without a filesystem barrier every file was synced as it was

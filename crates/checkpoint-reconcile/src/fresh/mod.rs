@@ -221,7 +221,15 @@ pub fn fresh_plan(
     manifest: &TreeManifest,
     names: NameSemantics,
 ) -> Result<ReconcilePlan, CheckpointError> {
-    let policy = ReconcilePolicy {
+    fresh_plan_for_destination(manifest, names, None)
+}
+
+fn fresh_plan_for_destination(
+    manifest: &TreeManifest,
+    names: NameSemantics,
+    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+) -> Result<ReconcilePlan, CheckpointError> {
+    let mut policy = ReconcilePolicy {
         // A new directory has no root identity to match: writing elsewhere
         // is what this is for.
         accept_different_root: true,
@@ -229,6 +237,11 @@ pub fn fresh_plan(
         ..ReconcilePolicy::default()
     }
     .for_destination(names);
+    if let Some(apfs) = apfs {
+        // Native APFS supplies the whole comparison for protected paths.
+        policy.apfs_names = Some(apfs);
+        policy.fold_boundaries = false;
+    }
     let plan = plan_reconcile(manifest, &TreeObservation::empty(), &policy)?;
     if let Some(other) = plan
         .effects

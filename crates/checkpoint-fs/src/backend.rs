@@ -796,6 +796,11 @@ pub trait DirHandle: Sized {
         NameSemantics::PLATFORM
     }
 
+    /// The APFS name policy identified from this held directory, if available.
+    fn apfs_name_policy(&self) -> Option<crate::apfs::ApfsNamePolicy> {
+        None
+    }
+
     /// Witness the identity of this handle (R2).
     fn identity(&self) -> io::Result<HandleIdentity>;
 

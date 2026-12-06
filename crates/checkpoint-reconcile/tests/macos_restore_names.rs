@@ -14,8 +14,9 @@ use checkpoint_fs::StdRootedDir;
 use checkpoint_reconcile::announce::{ManifestEntry as Write, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_reconcile::{
-    plan_reconcile, Conflict, Effect, LiveTreeAuthority, ManifestEntry, ObservedEntry,
-    ReconcilePolicy, RescueDigests, RescueRef, RescueSink, TreeManifest, TreeObservation,
+    materialize_new_tree, plan_reconcile, Conflict, Effect, FreshOptions, LiveTreeAuthority,
+    ManifestEntry, ObservedEntry, ReconcilePolicy, RescueDigests, RescueRef, RescueSink,
+    TreeManifest, TreeObservation,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -293,6 +294,39 @@ fn manifest_with_bytes<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>)
             .collect(),
     )
     .unwrap()
+}
+
+#[test]
+fn fresh_tree_case_pairs_follow_the_staging_volume() {
+    let fixture = Fixture::new("fresh-case");
+    fs::write(fixture.tree.join("Case-Probe"), b"probe").unwrap();
+    let native_folds = fixture.tree.join("case-probe").is_file();
+    let files = [
+        ("README", RESTORED),
+        ("readme", b"different bytes\0".as_slice()),
+    ];
+    fixture.add_blob(files[1].1);
+    let before = snapshot(&fixture.tree);
+    let parent = StdRootedDir::open(&fixture.tree).unwrap();
+    let result = materialize_new_tree(
+        &parent,
+        "destination",
+        &manifest_with_bytes(files),
+        &fixture.blobs,
+        &FreshOptions::default(),
+    );
+    let destination = fixture.tree.join("destination");
+    if native_folds {
+        assert_eq!(result.unwrap_err().code, "files/apfs-name-collision");
+        assert_eq!(snapshot(&fixture.tree), before);
+    } else {
+        let report = result.unwrap();
+        assert_eq!(report.files, 2);
+        assert!(report.staging_left.is_none());
+        for (path, bytes) in files {
+            assert_eq!(fs::read(destination.join(path)).unwrap(), bytes);
+        }
+    }
 }
 
 #[test]

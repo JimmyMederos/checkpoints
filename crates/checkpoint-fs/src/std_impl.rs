@@ -806,6 +806,11 @@ impl DirHandle for StdDir {
     }
 
     #[cfg(target_os = "macos")]
+    fn apfs_name_policy(&self) -> Option<crate::apfs::ApfsNamePolicy> {
+        StdDir::apfs_name_policy(self)
+    }
+
+    #[cfg(target_os = "macos")]
     fn name_semantics(&self) -> crate::backend::NameSemantics {
         use crate::backend::NameSemantics;
         let Ok(stat) = rustix::fs::fstatfs(&self.file) else {

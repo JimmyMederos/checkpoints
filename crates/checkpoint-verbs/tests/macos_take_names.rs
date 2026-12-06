@@ -136,6 +136,14 @@ fn absolute_selectors_accept_only_a_prefix_that_opens_the_held_root() {
     let preview = take(&store, &root, canonical_alias.to_str().unwrap(), true).unwrap();
     assert_eq!(preview.taking, ["selected"]);
 
+    let outer = base.0.join("outer");
+    fs::create_dir(&outer).unwrap();
+    let alias = outer.join("alternate-ancestor");
+    std::os::unix::fs::symlink(&base.0, &alias).unwrap();
+    let selector = alias.join("Café/selected");
+    let preview = take(&store, &root, selector.to_str().unwrap(), true).unwrap();
+    assert_eq!(preview.taking, ["selected"]);
+
     let upper = base.0.join("CAFÉ");
     let selector = upper.join("selected");
     if upper.is_dir() {
