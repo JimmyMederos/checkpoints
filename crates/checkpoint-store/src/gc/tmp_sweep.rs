@@ -211,6 +211,9 @@ pub(crate) fn sweep(
         match remove_one(authority, &row, &transition) {
             Ok(true) => removed.push(row),
             Ok(false) => {}
+            Err(error) if error.code == "fs/removal-recovery-failed" => {
+                report.skipped.push((row.name, error.to_string()));
+            }
             Err(error) => report
                 .skipped
                 .push((row.name, format!("not removed: {}", error.code))),

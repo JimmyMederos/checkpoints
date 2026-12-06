@@ -165,6 +165,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         // matched (not raised) by lock reclaim/release and CAS repair when a
         // witnessed rename finds a different inode at the name
         "fs/file-identity-changed",
+        "fs/removal-recovery-failed",
         "fs/root-identity-changed",
         "fs/type-mismatch",
         "gc/bad-run-id",

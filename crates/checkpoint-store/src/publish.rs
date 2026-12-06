@@ -80,10 +80,10 @@
 //! 4. report `repaired: Some({quarantined: "<relative path>"})` on the
 //!    receipt.
 //!
-//! FAIL CLOSED: if the quarantine rename (or creating `quarantine/`) fails,
-//! the damaged bytes are untouched and the publish refuses with the error —
-//! overwriting damaged bytes we could not preserve would destroy the only
-//! forensic evidence. If the republish fails AFTER the quarantine, the
+//! A failure before the quarantine rename leaves the damaged bytes at their
+//! address. If staging fails after the rename, the filesystem restores the
+//! witnessed file or reports the quarantine path for recovery.
+//! If the republish fails AFTER the quarantine, the
 //! damaged bytes are renamed BACK (`restore_staged_removal`) so the address
 //! is never left empty by a failed call and the original refusal stands.
 //! The one `quarantined: None` repair is the benign race where the damaged
@@ -571,9 +571,9 @@ impl Publisher {
 
     /// Move the damaged regular file at `rel` aside into `quarantine/` and
     /// hand back the undo token (see the module doc's repair protocol).
-    /// `Quarantined::default()` = the damaged entry vanished first. Any failure
-    /// leaves the damaged bytes where they were (the witnessed rename rolls
-    /// itself back on an identity mismatch) and refuses.
+    /// `Quarantined::default()` means the damaged entry vanished first. The
+    /// witnessed removal rolls back a failed quarantine or reports the staged
+    /// path if rollback fails.
     fn quarantine_damaged(
         &self,
         hash: &ContentHash,

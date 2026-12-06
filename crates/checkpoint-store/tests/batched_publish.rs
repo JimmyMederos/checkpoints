@@ -254,6 +254,64 @@ fn corrupt_occupant_is_quarantined_and_republished_through_a_batch() {
     assert_eq!(tmp_entries(&root), 0);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn failed_quarantine_restores_the_corrupt_loose_object_in_a_batch() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let root = temp_store("failed-quarantine");
+    let _cleanup = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let good = payload(7);
+    let damaged = b"corrupt";
+    publisher.publish_bytes("files", &good).unwrap();
+    let target = address(&root, &good);
+    std::fs::write(&target, damaged).unwrap();
+
+    let shard = StdRootedDir::open(target.parent().unwrap())
+        .unwrap()
+        .identity();
+    let quarantine = root.join("quarantine");
+    let staged = quarantine.join(format!(
+        "{}.{}.bin",
+        sha256_hex(&good),
+        &sha256_hex(damaged)[..8]
+    ));
+    let object = target.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&fired);
+    let hook = observe(move |dir| {
+        if dir == shard && !observed.swap(true, Ordering::Relaxed) {
+            assert!(!object.exists());
+            assert_eq!(std::fs::read(&staged).unwrap(), damaged);
+            return Err(std::io::Error::from_raw_os_error(5)); // EIO on Linux and macOS
+        }
+        Ok(())
+    });
+    let result = publisher.with_batch(|batch| batch.publish_bytes("files", &good));
+    drop(hook);
+
+    assert!(fired.load(Ordering::Relaxed));
+    let error = result.unwrap_err();
+    assert_eq!(error.code, "EIO", "{error}");
+    assert!(
+        error.message.contains("sync removal source parent"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), damaged);
+    assert_eq!(std::fs::read_dir(quarantine).unwrap().count(), 0);
+    assert_eq!(tmp_entries(&root), 0);
+
+    let receipt = publisher
+        .with_batch(|batch| batch.publish_bytes("files", &good))
+        .unwrap();
+    assert!(receipt.repaired.is_some());
+    assert_eq!(std::fs::read(target).unwrap(), good);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn aborting_a_batch_leaves_its_completed_repair_in_place() {
