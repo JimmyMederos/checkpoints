@@ -687,9 +687,12 @@ lines and lines starting with `#` are skipped. **It is not gitignore:**
 - A leading `/` anchors the pattern to the project root: `/build` matches
   `build` but not `src/build`.
 - A trailing `/` changes nothing: `logs/` also matches a *file* named `logs`.
-- `*` matches any run of characters within one name (`*.log`, `src/*.rs`).
-  `**` matches across `/` as well, even inside a name: `a**b` matches `a/x/b`.
-  `**/tmp` does not match a `tmp` at the root.
+- `*` matches any run of characters within one name (`*.log`, `src/*.rs`),
+  never crossing `/`. `**` matches across `/` as well, even inside a name:
+  `a**b` matches `a/x/b`. `**/tmp` does not match a `tmp` at the root.
+- `*`, `**`, unanchored prefixes and descendant matching all cross line
+  terminators (`\n`, `\r`, U+2028, U+2029) in file and directory names, so a
+  directory pruned on capture and a path checked on restore always agree.
 - Every other character is literal, so `?`, `[...]` and `\` are not wildcards
   or escapes; `x[1]` matches only a name spelled `x[1]`.
 - There is no negation: `!keep` matches a path named `!keep`, and nothing can

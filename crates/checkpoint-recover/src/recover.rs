@@ -18,7 +18,7 @@ use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::{validate_rel_path, ByteBudget, PlatformRootedDir, PublishOptions};
 
 use crate::receipt::{render_receipt, BadEntry, Receipt};
-use crate::store::{find_record, js_display, StoreRoot};
+use crate::store::{js_display, RecordRow, StoreRoot};
 use crate::{slice12, RecoverError};
 
 // Unit tests can force a namespace swap after acquiring the output handle,
@@ -31,12 +31,14 @@ thread_local! {
 }
 
 /// What a recovery run produced: the receipt, its exact stdout rendering,
-/// and the process exit code (`bad` non-empty → 1).
+/// any non-fatal stderr warnings emitted during prefix resolution, and the
+/// process exit code (`bad` non-empty → 1).
 #[derive(Debug, Clone)]
 pub struct Outcome {
     pub receipt: Receipt,
     pub receipt_json: String,
     pub exit_code: i32,
+    pub warnings: Vec<String>,
 }
 
 /// The Windows-hint failure message the script counts for a link that could
@@ -87,8 +89,30 @@ pub fn recover(
     allow_privileged_modes: bool,
 ) -> Result<Outcome, RecoverError> {
     let store_root = StoreRoot::open(store)?;
-    let rows = store_root.list_records(policy)?;
-    let found = find_record(&rows, reference)?;
+    let resolved = store_root.resolve_record(policy, reference)?;
+    let warnings = resolved.warnings;
+    recover_resolved(
+        &store_root,
+        &resolved.row,
+        out,
+        verify_only,
+        policy,
+        allow_privileged_modes,
+        warnings.clone(),
+    )
+    .map_err(|err| err.with_warnings(warnings))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_resolved(
+    store_root: &StoreRoot,
+    found: &RecordRow,
+    out: Option<&Path>,
+    verify_only: bool,
+    policy: &BudgetPolicy,
+    allow_privileged_modes: bool,
+    warnings: Vec<String>,
+) -> Result<Outcome, RecoverError> {
     let record = &found.record;
 
     let lanes = record.get("lanes").and_then(JsonValue::as_object);
@@ -428,6 +452,7 @@ pub fn recover(
         receipt,
         receipt_json,
         exit_code,
+        warnings,
     })
 }
 
@@ -717,14 +742,41 @@ mod tests {
         let manifest = put_blob(format!(
             r#"{{"payload":{{"entries":[{{"path":"saved","kind":"file","size":17,"hash":"{content}"}},{{"path":"latest","kind":"link","target":"saved"}}]}}}}"#
         ).as_bytes());
-        let id = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
-        let record = store.join("records/aa").join(format!("{id}.json"));
+        let mut rec = checkpoint_format::JsonObject::from([
+            (
+                "schema_version",
+                JsonValue::from(checkpoint_format::records::SCHEMA_VERSION),
+            ),
+            (
+                "lanes",
+                JsonValue::Object(checkpoint_format::JsonObject::from([(
+                    "files",
+                    JsonValue::Object(checkpoint_format::JsonObject::from([(
+                        "manifest_hash",
+                        JsonValue::from(manifest.as_str()),
+                    )])),
+                )])),
+            ),
+        ]);
+        let id = checkpoint_format::records::compute_id(&rec)
+            .unwrap()
+            .as_str()
+            .to_string();
+        rec.set("id", JsonValue::from(id.as_str()));
+        rec.set("short_serial", JsonValue::from(&id[..8]));
+        let integrity = checkpoint_format::records::compute_integrity(&rec)
+            .unwrap()
+            .as_str()
+            .to_string();
+        rec.set("integrity", JsonValue::from(integrity.as_str()));
+        let record = store
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"));
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(
             record,
-            format!(
-                r#"{{"schema_version":1,"lanes":{{"files":{{"manifest_hash":"{manifest}"}}}}}}"#
-            ),
+            checkpoint_format::canonicalize(&JsonValue::Object(rec)).unwrap(),
         )
         .unwrap();
         let out = fixture.0.join("output");
@@ -744,7 +796,7 @@ mod tests {
                 reached.store(true, Ordering::Relaxed);
             }));
         });
-        let result = recover(&store, id, Some(&out), false, &BudgetPolicy::new(), false);
+        let result = recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false);
         assert!(
             swapped.load(Ordering::Relaxed),
             "the post-acquisition swap must fire"

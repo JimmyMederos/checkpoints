@@ -1,27 +1,40 @@
 use std::path::PathBuf;
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::recover::recover;
 use checkpoint_recover::store::StoreRoot;
 
-use super::common::{put_blob, put_manifest, put_record, record_json, TempDir};
-use super::support::{run_bin, store_args, CONTENT_BUDGET, ID, MANIFEST_BUDGET, RECORD_BUDGET};
+use super::common::{build_valid_record, mint_record, put_blob, put_manifest, put_record, TempDir};
+use super::support::{run_bin, store_args, CONTENT_BUDGET, MANIFEST_BUDGET, RECORD_BUDGET};
 
 // ---------------------------------------------------------------------------
 // Calibrated role budgets: below and AT pass, ABOVE refuses typed and names
 // the operator override.
 // ---------------------------------------------------------------------------
 
-/// A record JSON of EXACTLY `exact` bytes (the pad rides in an unknown key;
-/// `--list` needs only `ts`/`lanes`).
-pub(super) fn sized_record_json(exact: usize) -> String {
-    let prefix = "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{},\"pad\":\"";
-    let suffix = "\"}";
-    let pad = exact
-        .checked_sub(prefix.len() + suffix.len())
+/// A cryptographically valid canonical record of EXACTLY `exact` bytes (the
+/// pad rides in an unknown key). Returns `(id, canonical_json)`.
+pub(super) fn sized_valid_record(exact: usize, seed: &str) -> (String, String) {
+    let (_, base) = build_valid_record(
+        "2026-08-21T02:00:01.000Z",
+        JsonObject::new(),
+        None,
+        &[("pad", JsonValue::from(""))],
+    );
+    let pad_len = exact
+        .checked_sub(base.len())
         .expect("size above the skeleton");
-    format!("{prefix}{}{suffix}", "r".repeat(pad))
+    assert!(seed.len() <= pad_len, "seed longer than pad");
+    let pad = format!("{seed}{}", "r".repeat(pad_len - seed.len()));
+    let (id, json) = build_valid_record(
+        "2026-08-21T02:00:01.000Z",
+        JsonObject::new(),
+        None,
+        &[("pad", JsonValue::from(pad))],
+    );
+    assert_eq!(json.len(), exact, "exact byte length");
+    (id, json)
 }
 
 /// A files-lane manifest of EXACTLY `exact` bytes wrapping `entries_json`.
@@ -39,8 +52,8 @@ fn sized_manifest(entries_json: &str, exact: usize) -> Vec<u8> {
 fn list_with_record(bytes: usize) -> (TempDir, PathBuf, String) {
     let dir = TempDir::new("budget-record");
     let store = dir.path().join(".checkpoints");
-    let id = "d".repeat(64);
-    put_record(&store, &id, &sized_record_json(bytes));
+    let (id, json) = sized_valid_record(bytes, "b");
+    put_record(&store, &id, &json);
     (dir, store, id)
 }
 
@@ -70,7 +83,7 @@ fn record_budget_below_and_at_pass_above_refuses_naming_the_override() {
 
 /// A store whose manifest blob is EXACTLY `manifest_bytes` long, referencing
 /// one small real entry.
-fn store_with_sized_manifest(manifest_bytes: usize) -> (TempDir, PathBuf) {
+fn store_with_sized_manifest(manifest_bytes: usize) -> (TempDir, PathBuf, String) {
     let dir = TempDir::new("budget-manifest");
     let store = dir.path().join(".checkpoints");
     let readme = put_blob(&store, b"top level\n");
@@ -81,8 +94,8 @@ fn store_with_sized_manifest(manifest_bytes: usize) -> (TempDir, PathBuf) {
         manifest_bytes,
     );
     let manifest_hash = put_blob(&store, &manifest);
-    put_record(&store, ID, &record_json(&manifest_hash));
-    (dir, store)
+    let id = mint_record(&store, &manifest_hash);
+    (dir, store, id)
 }
 
 #[test]
@@ -91,7 +104,7 @@ fn manifest_budget_below_and_at_pass_above_refuses_naming_the_override() {
     // succeeds (the read layer is the budget's boundary; parse of a small
     // manifest through the full pipeline is covered everywhere else).
     for size in [MANIFEST_BUDGET - 1, MANIFEST_BUDGET] {
-        let (_dir, store) = store_with_sized_manifest(size);
+        let (_dir, store, _id) = store_with_sized_manifest(size);
         let root = StoreRoot::open(&store).expect("open store");
         // The manifest hash for a padded manifest must be recomputed: the
         // store helper wrote the blob under its real address, so look the
@@ -114,8 +127,8 @@ fn manifest_budget_below_and_at_pass_above_refuses_naming_the_override() {
     }
     // ABOVE: typed refusal naming the operator override — the fstat
     // gate refuses before a byte moves.
-    let (_dir, store) = store_with_sized_manifest(MANIFEST_BUDGET + 1);
-    let err = recover(&store, ID, None, false, &BudgetPolicy::new(), false).unwrap_err();
+    let (_dir, store, id) = store_with_sized_manifest(MANIFEST_BUDGET + 1);
+    let err = recover(&store, &id, None, false, &BudgetPolicy::new(), false).unwrap_err();
     assert!(
         err.message.contains("fs/budget-exceeded"),
         "{}",
@@ -135,7 +148,7 @@ fn manifest_budget_below_and_at_pass_above_refuses_naming_the_override() {
 }
 
 /// A store whose one content blob is EXACTLY `content_bytes` long.
-fn store_with_sized_blob(content_bytes: usize) -> (TempDir, PathBuf) {
+fn store_with_sized_blob(content_bytes: usize) -> (TempDir, PathBuf, String) {
     let dir = TempDir::new("budget-blob");
     let store = dir.path().join(".checkpoints");
     let content = vec![b'x'; content_bytes];
@@ -146,8 +159,8 @@ fn store_with_sized_blob(content_bytes: usize) -> (TempDir, PathBuf) {
             "[{{\"path\":\"big.bin\",\"kind\":\"file\",\"size\":{content_bytes},\"hash\":\"{hash}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
-    (dir, store)
+    let id = mint_record(&store, &manifest);
+    (dir, store, id)
 }
 
 #[test]
@@ -158,7 +171,7 @@ fn content_blob_budget_below_and_at_pass_above_refuses_naming_the_override() {
     // Below and AT the calibrated files-content budget, the bounded
     // streaming read serves and verifies the bytes.
     for size in [CONTENT_BUDGET - 1, CONTENT_BUDGET] {
-        let (_dir, store) = store_with_sized_blob(size);
+        let (_dir, store, _id) = store_with_sized_blob(size);
         let root = StoreRoot::open(&store).expect("open store");
         let hash = content_hash(size);
         let bytes = root
@@ -169,8 +182,8 @@ fn content_blob_budget_below_and_at_pass_above_refuses_naming_the_override() {
     // ABOVE: per-entry isolation counts the typed refusal (exit 1), naming
     // the files-content override path — the fstat gate refuses before a
     // byte moves.
-    let (_dir, store) = store_with_sized_blob(CONTENT_BUDGET + 1);
-    let outcome = recover(&store, ID, None, false, &BudgetPolicy::new(), false).unwrap();
+    let (_dir, store, id) = store_with_sized_blob(CONTENT_BUDGET + 1);
+    let outcome = recover(&store, &id, None, false, &BudgetPolicy::new(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.corrupt(), 1);
     let error = &outcome.receipt.bad[0].error;

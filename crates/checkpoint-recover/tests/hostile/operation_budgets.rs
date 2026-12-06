@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::store::StoreRoot;
 
-use super::budgets::sized_record_json;
-use super::common::TempDir;
+use super::budgets::sized_valid_record;
+use super::common::{put_record, TempDir};
 use super::output_authority::run_recover;
 use super::support::build_store;
 
@@ -64,7 +64,7 @@ fn walk_records_budget_is_operation_wide_not_per_shard() {
 
     let root = StoreRoot::open(&store).expect("open store");
     let err = root
-        .list_records(&BudgetPolicy::new())
+        .scan_records(&BudgetPolicy::new())
         .expect_err("over the global cap");
     assert!(
         err.message.contains("fs/budget-exceeded"),
@@ -85,34 +85,31 @@ fn walk_records_budget_is_operation_wide_not_per_shard() {
 
     // Raising the GLOBAL role admits the same store.
     let policy = BudgetPolicy::new().with_override("walk-records", 131072);
-    let rows = root.list_records(&policy).expect("raised admits");
-    assert_eq!(rows.len() as u64, 3 * PER_SHARD);
+    let listing = root.scan_records(&policy).expect("raised admits");
+    assert_eq!(
+        (listing.rows.len() + listing.damaged.len()) as u64,
+        3 * PER_SHARD
+    );
 }
 
 #[test]
 fn walk_record_bytes_budget_is_operation_wide_not_per_shard() {
-    // 9 records of EXACTLY the per-record 4 MiB `record` budget (each
-    // passes individually): 8 × 4 MiB == the 32 MiB global cap exactly, the
-    // 9th crosses it.
+    // 9 cryptographically valid records of EXACTLY the per-record 4 MiB
+    // `record` budget (each passes individually): 8 × 4 MiB == the 32 MiB
+    // global cap exactly, the 9th crosses it.
     const RECORD_SIZE: usize = 4 * 1024 * 1024;
     let dir = TempDir::new("walk-bytes-global");
     let store = dir.path().join(".checkpoints");
-    let templates = templates(
-        dir.path(),
-        "big-record-template",
-        sized_record_json(RECORD_SIZE).as_bytes(),
-    );
-    for (shard, range) in [("aa", 0..3u64), ("bb", 3..6u64), ("cc", 6..9u64)] {
-        let shard_dir = store.join("records").join(shard);
-        std::fs::create_dir_all(&shard_dir).unwrap();
-        for index in range {
-            std::fs::hard_link(
-                &templates[(index as usize) % templates.len()],
-                shard_dir.join(format!("{shard}{index:062x}.json")),
-            )
-            .unwrap();
-        }
+    let mut shards = std::collections::BTreeSet::new();
+    for index in 0..9u64 {
+        let (id, json) = sized_valid_record(RECORD_SIZE, &format!("rec-{index}"));
+        shards.insert(id[..2].to_string());
+        put_record(&store, &id, &json);
     }
+    assert!(
+        shards.len() >= 2,
+        "records must span multiple shards to prove operation-wide bound: {shards:?}"
+    );
 
     let root = StoreRoot::open(&store).expect("open store");
     let err = root
@@ -180,9 +177,9 @@ fn walk_entries_budget_is_operation_wide_not_per_shard() {
 
 #[test]
 fn armed_walk_override_is_recorded_on_the_receipt() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let out = dir.path().join("rebuilt");
-    let (code, stdout, stderr) = run_recover(&dir, &out, &["--budget", "walk-records=131072"]);
+    let (code, stdout, stderr) = run_recover(&dir, &id, &out, &["--budget", "walk-records=131072"]);
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
     assert!(
         stdout.contains("\"budget_overrides\": {\n  \"walk-records\": 131072\n }"),
@@ -191,7 +188,7 @@ fn armed_walk_override_is_recorded_on_the_receipt() {
     // The default run (every other test, and the parity harness) carries no
     // such member.
     let out2 = dir.path().join("rebuilt-2");
-    let (code, stdout, _) = run_recover(&dir, &out2, &[]);
+    let (code, stdout, _) = run_recover(&dir, &id, &out2, &[]);
     assert_eq!(code, 0);
     assert!(!stdout.contains("budget_overrides"), "{stdout}");
 }

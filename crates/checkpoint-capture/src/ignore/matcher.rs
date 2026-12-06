@@ -18,7 +18,6 @@ enum Tok {
 #[derive(Debug, Clone)]
 pub(super) struct Compiled {
     anchored: bool,
-    all_descendants: bool,
     kind: Kind,
 }
 
@@ -110,21 +109,13 @@ impl Compiled {
                 needle: best,
             }
         };
-        // In restore mode a matched directory protects its entire subtree.
-        // Exact capture keeps the legacy regexp descendant tail.
-        Compiled {
-            anchored,
-            all_descendants: apfs.is_some(),
-            kind,
-        }
+        Compiled { anchored, kind }
     }
 
     pub(super) fn matches(&self, rel_path: &str) -> bool {
         match &self.kind {
             Kind::Never => false,
-            Kind::Literal(lit) => {
-                literal_matches(rel_path, lit, self.anchored, self.all_descendants)
-            }
+            Kind::Literal(lit) => literal_matches(rel_path, lit, self.anchored),
             Kind::Wild {
                 toks,
                 lit_count,
@@ -142,22 +133,13 @@ impl Compiled {
                             *lit_count,
                             rel_path.as_bytes(),
                             self.anchored,
-                            self.all_descendants,
                             cur,
                             next,
                         )
                     } else {
                         chars.clear();
                         chars.extend(rel_path.chars());
-                        wild_matches(
-                            toks,
-                            *lit_count,
-                            chars,
-                            self.anchored,
-                            self.all_descendants,
-                            cur,
-                            next,
-                        )
+                        wild_matches(toks, *lit_count, chars, self.anchored, cur, next)
                     }
                 })
             }
@@ -178,32 +160,14 @@ thread_local! {
     static WILD_SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
 }
 
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-/// Does a line terminator START at byte `i`? `bytes` begins on a char
-/// boundary, so an `0xE2` is always a lead byte: U+2028/U+2029 are exactly
-/// `E2 80 A8` / `E2 80 A9`.
-fn line_terminator_at(bytes: &[u8], i: usize) -> bool {
-    match bytes[i] {
-        b'\n' | b'\r' => true,
-        0xE2 => bytes.get(i + 1) == Some(&0x80) && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9)),
-        _ => false,
-    }
-}
-
-fn has_line_terminator(bytes: &[u8]) -> bool {
-    (0..bytes.len()).any(|i| line_terminator_at(bytes, i))
-}
-
-/// A pattern with no `*`: the thing named by `lit` (plus everything below
-/// it). Unanchored, it may begin at the start of the path or after any `/`
-/// that is not preceded by a line terminator (the `(?:.*/)?` prefix
-/// cannot cross one). It must end at the end of the path or at a `/`.
-/// APFS restore's walker prunes the whole matched subtree, so its full-path
-/// matcher accepts every descendant. Exact mode keeps the `(?:/.*)?` tail.
-fn literal_matches(path: &str, lit: &str, anchored: bool, all_descendants: bool) -> bool {
+/// A pattern with no `*`: the thing named by `lit` plus everything below it.
+/// Unanchored, it may begin at the start of the path or after any `/` (dotAll
+/// `(?:.*/)?`, crossing line terminators). It must end at the end of the path
+/// or at a `/` (dotAll `(?:/.*)?`, covering every descendant regardless of
+/// line terminators). Matching bytes is matching code points: UTF-8 is
+/// self-synchronizing, `b'/'` never appears inside a multibyte character, and
+/// every start tried is a char boundary.
+fn literal_matches(path: &str, lit: &str, anchored: bool) -> bool {
     let (p, l) = (path.as_bytes(), lit.as_bytes());
     if l.len() > p.len() {
         return false;
@@ -212,30 +176,18 @@ fn literal_matches(path: &str, lit: &str, anchored: bool, all_descendants: bool)
     loop {
         if p[start..].starts_with(l) {
             let end = start + l.len();
-            if end == p.len()
-                || (p[end] == b'/' && (all_descendants || !has_line_terminator(&p[end + 1..])))
-            {
+            if end == p.len() || p[end] == b'/' {
                 return true;
             }
         }
         if anchored {
             return false;
         }
-        // Next legal start: just after the next `/`, unless a line
-        // terminator comes first (then no later start is legal).
-        let mut i = start;
-        start = loop {
-            if i >= p.len() {
-                return false;
-            }
-            if p[i] == b'/' {
-                break i + 1;
-            }
-            if line_terminator_at(p, i) {
-                return false;
-            }
-            i += 1;
-        };
+        // Next legal start: just after the next `/`.
+        match p[start..].iter().position(|&b| b == b'/') {
+            Some(rel_slash) => start += rel_slash + 1,
+            None => return false,
+        }
         if l.len() > p.len() - start {
             return false;
         }
@@ -255,13 +207,9 @@ fn compile_body(body: &str) -> Vec<Tok> {
             if run == 1 {
                 toks.push(Tok::Star);
             } else {
-                // Pairs tokenize as `.*`; adjacent `.*` pieces are
-                // identical to one. An odd run leaves one final `[^/]*`,
-                // whose line-terminator behavior remains significant.
+                // Any run of two or more stars matches any run of characters
+                // (dotAll `.*`), which subsumes a trailing `[^/]*`.
                 toks.push(Tok::Globstar);
-                if run % 2 == 1 {
-                    toks.push(Tok::Star);
-                }
             }
         } else {
             toks.push(Tok::Lit(c));
@@ -273,16 +221,12 @@ fn compile_body(body: &str) -> Vec<Tok> {
 /// One subject unit: a byte (ASCII path) or a char (anything else).
 trait Unit: Copy {
     fn is_slash(self) -> bool;
-    fn is_terminator(self) -> bool;
     fn is_char(self, c: char) -> bool;
 }
 
 impl Unit for u8 {
     fn is_slash(self) -> bool {
         self == b'/'
-    }
-    fn is_terminator(self) -> bool {
-        matches!(self, b'\n' | b'\r')
     }
     fn is_char(self, c: char) -> bool {
         u32::from(self) == u32::from(c)
@@ -293,24 +237,20 @@ impl Unit for char {
     fn is_slash(self) -> bool {
         self == '/'
     }
-    fn is_terminator(self) -> bool {
-        is_line_terminator(self)
-    }
     fn is_char(self, c: char) -> bool {
         self == c
     }
 }
 
-/// The NFA over the canonical tokens, exactly as before but over reusable
-/// buffers. Every literal consumes one unit, so a path shorter than the
-/// literal count cannot match; after star-run canonicalization the work is
-/// `tokens * len`, independent of the accepted ignore-file byte ceiling.
+/// The NFA over the canonical tokens, over reusable buffers. Every literal
+/// consumes one unit, so a path shorter than the literal count cannot match;
+/// after star-run canonicalization the work is `tokens * len`, independent of
+/// the accepted ignore-file byte ceiling.
 fn wild_matches<U: Unit>(
     toks: &[Tok],
     lit_count: usize,
     text: &[U],
     anchored: bool,
-    all_descendants: bool,
     cur: &mut Vec<bool>,
     next: &mut Vec<bool>,
 ) -> bool {
@@ -318,19 +258,15 @@ fn wild_matches<U: Unit>(
     if lit_count > len {
         return false;
     }
-    // Unanchored patterns get the `(?:.*/)?` prefix: they may start after any
-    // `/` that no line terminator precedes. Anchored ones start at the root.
-    // The union of all legal starts is one NFA initial state.
+    // Unanchored patterns get the dotAll `(?:.*/)?` prefix: they may start at
+    // index 0 or after any `/`, crossing line terminators. Anchored ones start
+    // at the root. The union of all legal starts is one NFA initial state.
     cur.clear();
     cur.resize(len + 1, false);
     cur[0] = true;
     if !anchored {
         for j in 1..=len {
-            let prev = text[j - 1];
-            if prev.is_terminator() {
-                break;
-            }
-            if prev.is_slash() {
+            if text[j - 1].is_slash() {
                 cur[j] = true;
             }
         }
@@ -346,8 +282,9 @@ fn wild_matches<U: Unit>(
                     }
                 }
             }
-            Tok::Star | Tok::Globstar => {
-                let star = matches!(token, Tok::Star);
+            Tok::Star => {
+                // Single-segment wildcard `[^/]*`: stops at `/`, crosses line
+                // terminators.
                 let mut open = false;
                 for index in 0..=len {
                     if cur[index] {
@@ -356,12 +293,16 @@ fn wild_matches<U: Unit>(
                     if open {
                         next[index] = true;
                     }
-                    if index < len {
-                        let c = text[index];
-                        if (star && c.is_slash()) || (!star && c.is_terminator()) {
-                            open = false;
-                        }
+                    if index < len && text[index].is_slash() {
+                        open = false;
                     }
+                }
+            }
+            Tok::Globstar => {
+                // Cross-segment wildcard (dotAll `.*`): matches any character,
+                // including `/` and line terminators.
+                if let Some(first) = cur.iter().position(|&reachable| reachable) {
+                    next[first..=len].fill(true);
                 }
             }
         }
@@ -370,15 +311,7 @@ fn wild_matches<U: Unit>(
             return false;
         }
     }
-    // In exact capture the legacy `(?:/.*)?` tail stops at a line terminator.
-    let last_terminator = if all_descendants {
-        None
-    } else {
-        text.iter().rposition(|c| c.is_terminator())
-    };
-    (0..=len).any(|end| {
-        cur[end]
-            && (end == len
-                || (text[end].is_slash() && last_terminator.is_none_or(|last| last <= end)))
-    })
+    // DotAll `(?:/.*)?` tail: every match covers the named path and every
+    // descendant beneath it, regardless of line terminators.
+    (0..=len).any(|end| cur[end] && (end == len || text[end].is_slash()))
 }
