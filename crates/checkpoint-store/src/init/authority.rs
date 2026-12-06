@@ -72,12 +72,11 @@ pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, Checkpo
 
 /// Acquire authority over the store root through its PINNED PARENT (see the
 /// module docs, "pinned parent authority"). Returns the child-root authority
-/// on the store root itself for the caller's identity cross-check, along
-/// with the held ancestors on its filesystem for a bootstrap barrier.
+/// on the store root itself for the caller's identity cross-check.
 pub(super) fn acquire_store_root(
     root: &Path,
     probe: &impl InitAuthorityProbe,
-) -> Result<(PlatformRootedDir, Vec<PlatformRootedDir>), CheckpointError> {
+) -> Result<PlatformRootedDir, CheckpointError> {
     // Normalize the requested store-root path
     // into a normalized ABSOLUTE LEXICAL path BEFORE anything derives from
     // it. Without this, `../store` lost its ParentDir component in the
@@ -95,7 +94,7 @@ pub(super) fn acquire_store_root(
         _ => PathBuf::from("."), // a bare relative store name sits in cwd
     };
 
-    let (parent, mut ancestors) = acquire_parent_authority(&parent_path)?;
+    let parent = acquire_parent_authority(&parent_path)?;
     let pinned_identity = parent.identity();
 
     // The acquisition window: a racing attacker swaps directories HERE.
@@ -152,8 +151,13 @@ pub(super) fn acquire_store_root(
     // witnessed exactly like any authority acquisition (R2). See `enter`
     // for the mount rule.
     let store = enter(&parent, name, seen.as_ref())?;
-    retain_ancestor(&mut ancestors, parent, &store);
-    Ok((store, ancestors))
+    #[cfg(unix)]
+    if parent.identity().device == store.identity().device {
+        // A retry can see the store even when its previous parent sync
+        // failed. An existing volume has its root on another filesystem.
+        parent.sync_held_directory()?;
+    }
+    Ok(store)
 }
 
 /// Open `name` beneath `parent` as a child root. Where any user can mount
@@ -205,11 +209,9 @@ fn enter(
 ///    pinned parent, no-follow reopen that type-checks whatever won any
 ///    creation race) and the child is re-opened as the next authority
 ///    ([`PlatformRootedDir::open_child_root`]: no-follow on the name, identity
-///    witnessed) before descending — so a symlink swapped in at ANY missing
-///    position between check and create fails typed instead of being
-///    followed;
-/// 3. the resulting DIRECT-parent authority is returned along with its
-///    held ancestors on the same filesystem. The caller's
+///    witnessed). Sync the held parent of each newly created component
+///    before descending and dropping that handle;
+/// 3. the resulting DIRECT-parent authority is returned. The caller's
 ///    post-pin re-witness (ambient lstat of the parent NAME against the
 ///    pinned identity) then covers swaps at ANY ancestor position, because
 ///    the pinned identity is the deepest chain component resolved THROUGH
@@ -221,9 +223,7 @@ fn enter(
 /// redundant separators. The Normal-only filter below therefore drops
 /// NOTHING meaningful; it survives only as defense in depth for the
 /// non-UTF-8 refusal.
-fn acquire_parent_authority(
-    parent_path: &Path,
-) -> Result<(PlatformRootedDir, Vec<PlatformRootedDir>), CheckpointError> {
+fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
         if let std::path::Component::Normal(part) = component {
@@ -237,7 +237,7 @@ fn acquire_parent_authority(
     if components.is_empty() {
         // The parent IS its own anchor (the filesystem root itself, `.`, or
         // a drive root): nothing above it can be created or misdirected.
-        return Ok((PlatformRootedDir::open(parent_path)?, Vec::new()));
+        return PlatformRootedDir::open(parent_path);
     }
 
     // Anchor at the filesystem-root side: the root prefix for absolute
@@ -248,11 +248,10 @@ fn acquire_parent_authority(
         PathBuf::from(".")
     };
     let mut authority = PlatformRootedDir::open(&anchor_path)?;
-    let mut ancestors = Vec::new();
     for component in &components {
-        let seen = match authority.metadata(component)? {
+        authority = match authority.metadata(component)? {
             Some(meta) => match meta.kind {
-                EntryKind::Dir => Some(meta),
+                EntryKind::Dir => enter(&authority, component, Some(&meta))?,
                 EntryKind::Symlink => return Err(store_parent_symlink(parent_path)),
                 other => {
                     return Err(checkpoint_fs::error::type_mismatch(
@@ -262,31 +261,30 @@ fn acquire_parent_authority(
                     ))
                 }
             },
-            None => {
-                // Create ONE level, through the held handle — never an
-                // ambient recursive ensure. The reopen inside type-checks
-                // whatever won a creation race.
-                authority.ensure_dir_all(component)?;
-                None
-            }
+            None => create_ancestor(&authority, component)?,
         };
-        let child = enter(&authority, component, seen.as_ref())?;
-        retain_ancestor(&mut ancestors, authority, &child);
-        authority = child;
     }
-    Ok((authority, ancestors))
+    Ok(authority)
 }
 
-fn retain_ancestor(
-    ancestors: &mut Vec<PlatformRootedDir>,
-    parent: PlatformRootedDir,
-    child: &PlatformRootedDir,
-) {
-    if cfg!(unix) && parent.identity().device == child.identity().device {
-        ancestors.push(parent);
-    } else {
-        // An existing mount starts a new chain. Init did not create the
-        // mounted directory's entry on the containing filesystem.
-        ancestors.clear();
+fn create_ancestor(
+    parent: &PlatformRootedDir,
+    name: &str,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    let mut created = false;
+    parent.ensure_dir_all_with(name, |_, _| Ok(()), |_, _| created = true)?;
+    let child = enter(parent, name, None)?;
+    if let Err(error) = parent.sync_held_directory() {
+        // Leave a retry an absent component to create and sync again. Only
+        // try to remove our own empty directory if its name still matches.
+        if created
+            && parent
+                .open_child_root(name)
+                .is_ok_and(|current| current.identity() == child.identity())
+        {
+            let _ = parent.remove_empty_dir(name);
+        }
+        return Err(error);
     }
+    Ok(child)
 }

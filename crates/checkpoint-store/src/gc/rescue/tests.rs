@@ -370,3 +370,52 @@ fn reconcile_settles_decisions_an_interrupted_run_never_recorded() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_to_update_pending_head_receipts_until_gc_syncs() {
+    use crate::gc::{garbage_collect, GcRequest};
+    use checkpoint_fs::directory_sync_test::observe;
+
+    let root = store("recovery-parent-sync");
+    let authority = PlatformRootedDir::open(&root).unwrap();
+    let reader = StoreReader::from_authority(&root, &authority).unwrap();
+    let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
+    authority.ensure_dir_all("gc/old-run").unwrap();
+    let rel = "gc/old-run/heads.jsonl";
+    write_rows(
+        &authority,
+        rel,
+        &[decision_row("old-run", &planned, 0, &planned.close[0])],
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("heads/pre-main-00.json")).unwrap();
+    let receipt = root.join(rel);
+    let before = std::fs::read(&receipt).unwrap();
+
+    let gc_id = PlatformRootedDir::open(&root.join("gc"))
+        .unwrap()
+        .identity();
+    let hook = observe(move |dir| {
+        if dir == gc_id {
+            return Err(std::io::Error::from_raw_os_error(5)); // EIO
+        }
+        Ok(())
+    });
+    let collect = || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+    };
+    assert_eq!(collect().unwrap_err().code, "EIO");
+    assert_eq!(std::fs::read(&receipt).unwrap(), before);
+    drop(hook);
+
+    collect().unwrap();
+    let after = std::fs::read_to_string(receipt).unwrap();
+    assert!(after.as_bytes().starts_with(&before));
+    assert!(after.contains("removed-by-interrupted-run"));
+    std::fs::remove_dir_all(root).unwrap();
+}

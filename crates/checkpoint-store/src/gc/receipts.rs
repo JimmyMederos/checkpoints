@@ -104,14 +104,17 @@ pub(super) fn ensure_run_dir(
     run_dir: &str,
 ) -> Result<(), CheckpointError> {
     authority.ensure_dir_all(run_dir)?;
-    // Make the run discoverable after a crash before publishing any
-    // decisions. The first run may have created gc/ itself, and a failed
-    // attempt can leave it visible without a durable entry in the root.
     #[cfg(unix)]
-    {
-        authority.sync_directory("gc")?;
-        authority.sync_directory("")?;
-    }
+    sync_receipt_parents(authority)?;
+    Ok(())
+}
+
+/// Make runs discoverable after a crash. A previous attempt may have left
+/// either the run or gc/ itself visible before its entry reached disk.
+#[cfg(unix)]
+pub(super) fn sync_receipt_parents(authority: &PlatformRootedDir) -> Result<(), CheckpointError> {
+    authority.sync_directory("gc")?;
+    authority.sync_directory("")?;
     Ok(())
 }
 

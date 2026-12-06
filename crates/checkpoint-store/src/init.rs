@@ -238,7 +238,7 @@ pub fn init_store_with_probe(
     // PINNED PARENT AUTHORITY FIRST: no ambient mutation
     // happens before a rooted handle pins the parent of the store root.
     let normalized = normalize_absolute_lexical(root)?;
-    let (store_rooted, ancestors) = acquire_store_root(&normalized, probe)?;
+    let store_rooted = acquire_store_root(&normalized, probe)?;
     // The publisher opens the NORMALIZED path: a raw traversal form
     // ("a/../store") would fail its ambient open on components the
     // normalization legitimately erased. The identity cross-check below
@@ -286,15 +286,6 @@ pub fn init_store_with_probe(
     // goes wrong in the window that opens here, so the window has a NAME
     // (see crate::lock::pause_point; the seam name is registered there).
     crate::lock::pause_point("open-store:pre-lock-read");
-
-    if current.is_none() {
-        // Confirm the store path before publishing its first config. A
-        // failed init can leave visible directories, so include the held
-        // ancestors even when this attempt found them already present.
-        for parent in ancestors.into_iter().rev() {
-            parent.sync_held_directory()?;
-        }
-    }
 
     if needs_bootstrap(current.as_ref()) {
         // THE LOSER WAITS FOR THE WINNER RATHER THAN FAILING
@@ -399,6 +390,12 @@ pub fn init_store_with_probe(
     // we just wrote decodes clean).
     let text = canonicalize(&JsonValue::Object(config_value))?;
     let config = decode_config(&text, &root_str)?;
+    #[cfg(unix)]
+    if !created {
+        // A visible config may be the result of a failed post-rename sync.
+        // Fresh and repaired configs already sync the root at publication.
+        publisher.rooted().sync_directory("")?;
+    }
     Ok(InitOutcome {
         store: InitializedStore { publisher, config },
         created,

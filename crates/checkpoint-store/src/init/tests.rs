@@ -73,8 +73,16 @@ fn fresh_init_requires_every_new_path_entry_to_sync_even_on_retry() {
     let store = inner.join("store");
     let init = || init_store(&store, "proj", "root", || FIXED_MS);
     assert!(!outer.exists());
-    let parents = [inner, outer, base.path().to_path_buf()];
-    for failure in [Some(0), Some(1), Some(2), Some(2), None] {
+    let parents = [base.path().to_path_buf(), outer, inner];
+    for (failure, expected) in [
+        (Some(0), &[0][..]),
+        (Some(0), &[0]),
+        (Some(1), &[0, 1]),
+        (Some(1), &[1]),
+        (Some(2), &[1, 2]),
+        (Some(2), &[2]),
+        (None, &[2]),
+    ] {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let hook = {
             let observed = Arc::clone(&observed);
@@ -103,16 +111,103 @@ fn fresh_init_requires_every_new_path_entry_to_sync_even_on_retry() {
         };
         let result = init();
         drop(hook);
+        assert_eq!(*observed.lock().unwrap(), expected);
         if let Some(index) = failure {
             assert_eq!(result.err().unwrap().code, "EIO");
-            assert_eq!(*observed.lock().unwrap(), (0..=index).collect::<Vec<_>>());
-            assert!(store.is_dir(), "the retry sees the newly made path");
+            assert_eq!(store.is_dir(), index == 2);
             assert!(!store.join(STORE_FILE).exists());
         } else {
             assert!(result.unwrap().created);
-            assert_eq!(*observed.lock().unwrap(), [0, 1, 2]);
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn init_retries_the_store_root_barrier_for_a_visible_config() {
+    use checkpoint_fs::{directory_sync_test::observe, HandleIdentity, PlatformRootedDir};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+
+    let base = TempRoot::new("config-sync");
+    std::fs::create_dir(base.path()).unwrap();
+    let store = base.path().join("store");
+    let config = store.join(STORE_FILE);
+    let init = || init_store(&store, "proj", "root", || FIXED_MS);
+    let attempts = Arc::new(AtomicU64::new(0));
+    let hook = {
+        let attempts = Arc::clone(&attempts);
+        let store = store.clone();
+        let config = config.clone();
+        observe(move |dir| {
+            if config.is_file() {
+                let meta = std::fs::metadata(&store).unwrap();
+                let root = HandleIdentity {
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                };
+                if dir == root {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    return Err(std::io::Error::from_raw_os_error(5)); // EIO
+                }
+            }
+            Ok(())
+        })
+    };
+
+    assert_eq!(init().err().unwrap().code, "EIO");
+    let bytes = std::fs::read(&config).unwrap();
+    let first_attempts = attempts.load(Ordering::SeqCst);
+    assert!(first_attempts > 0);
+    assert_eq!(init().err().unwrap().code, "EIO");
+    assert_eq!(attempts.load(Ordering::SeqCst), first_attempts + 1);
+    drop(hook);
+
+    let parent_id = PlatformRootedDir::open(base.path()).unwrap().identity();
+    let hook = observe(move |dir| {
+        if dir == parent_id {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    });
+    assert_eq!(init().err().unwrap().code, "EIO");
+    drop(hook);
+
+    assert!(!init().unwrap().created);
+    assert_eq!(std::fs::read(&config).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn deep_init_succeeds_with_a_64_descriptor_limit() {
+    const TEST: &str = "init::tests::deep_init_succeeds_with_a_64_descriptor_limit";
+    const CHILD_ROOT: &str = "CKPT_TEST_LOW_FD_INIT_ROOT";
+    if let Some(path) = std::env::var_os(CHILD_ROOT) {
+        let path = PathBuf::from(path);
+        assert!(init_at(&path).created);
+        assert!(!init_at(&path).created);
+        return;
+    }
+
+    let base = TempRoot::new("low-fd");
+    let deep = (0..96).fold(base.path().to_path_buf(), |path, _| path.join("d"));
+    std::fs::create_dir_all(&deep).unwrap();
+    let root = deep.join("store");
+    let output = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--test-threads", "4"])
+        .env(CHILD_ROOT, &root)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "init probe failed: {}\n{}",
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(root.join(STORE_FILE).is_file());
 }
 
 /// Persisted-bytes claim: the config on disk is the canonical form of the
