@@ -189,6 +189,88 @@ fn init_retries_the_store_root_barrier_for_a_visible_config() {
 
 #[cfg(unix)]
 #[test]
+fn init_syncs_config_published_after_the_initial_barriers() {
+    use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    struct PublishConfig<'a> {
+        root: &'a Path,
+        bytes: &'a [u8],
+    }
+
+    impl InitAuthorityProbe for PublishConfig<'_> {
+        fn on_layout_synced(&self) {
+            // Model the other initializer at its rename, before it syncs
+            // the destination directory.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let staging = self.root.join("tmp/other-config");
+                        let mut file = std::fs::File::create(&staging).unwrap();
+                        file.write_all(self.bytes).unwrap();
+                        file.sync_all().unwrap();
+                        std::fs::rename(staging, self.root.join(STORE_FILE)).unwrap();
+                    })
+                    .join()
+                    .unwrap();
+            });
+        }
+    }
+
+    for (project, fail_late_sync, error_code) in [
+        ("proj", false, None),
+        ("proj", true, Some("EIO")),
+        ("foreign", false, Some("store/foreign-store")),
+    ] {
+        let base = TempRoot::new("publish-after-layout-sync");
+        let store = base.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let parent_id = PlatformRootedDir::open(base.path()).unwrap().identity();
+        let store_id = PlatformRootedDir::open(&store).unwrap().identity();
+        let config = store.join(STORE_FILE);
+        let syncs = Arc::new(Mutex::new(Vec::new()));
+        let hook = {
+            let config = config.clone();
+            let syncs = Arc::clone(&syncs);
+            observe(move |dir| {
+                if dir == parent_id || dir == store_id {
+                    let visible = config.is_file();
+                    syncs.lock().unwrap().push((dir, visible));
+                    if fail_late_sync && dir == store_id && visible {
+                        return Err(std::io::Error::from_raw_os_error(5)); // EIO
+                    }
+                }
+                Ok(())
+            })
+        };
+        let stamped = stamp_config(&fresh_config(project, "root", FIXED_MS).unwrap()).unwrap();
+        let bytes = canonical_bytes(&JsonValue::Object(stamped)).unwrap();
+        let published = PublishConfig {
+            root: &store,
+            bytes: &bytes,
+        };
+        let result = init_store_with_probe(&store, "proj", "root", || FIXED_MS, &published);
+        drop(hook);
+
+        if let Some(code) = error_code {
+            assert_eq!(result.err().unwrap().code, code);
+        } else {
+            let outcome = result.unwrap();
+            assert!(!outcome.created);
+            assert_eq!(outcome.store.project_id(), Some("proj"));
+        }
+        let mut expected = vec![(parent_id, false), (store_id, false)];
+        if project == "proj" {
+            expected.extend([(parent_id, true), (store_id, true)]);
+        }
+        assert_eq!(*syncs.lock().unwrap(), expected);
+        assert_eq!(std::fs::read(config).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn deep_init_succeeds_with_a_64_descriptor_limit() {
     const TEST: &str = "init::tests::deep_init_succeeds_with_a_64_descriptor_limit";
     const CHILD_ROOT: &str = "CKPT_TEST_LOW_FD_INIT_ROOT";

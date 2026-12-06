@@ -98,6 +98,8 @@
 //! attempts so the loser adopts the winner's bytes rather than minting a
 //! second identity. The pre-lock-read window keeps its NAME through the
 //! `open-store:pre-lock-read` pause point ([`crate::lock::pause_point`]).
+//! When init adopts a config it did not write, it repeats the path and
+//! store-root barriers after reading and validating the visible config.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -171,6 +173,9 @@ pub trait InitAuthorityProbe {
     /// witnessed, BEFORE the parent name is re-witnessed and the store-root
     /// component is validated/created.
     fn on_parent_pinned(&self, _parent: &Path) {}
+
+    #[cfg(test)]
+    fn on_layout_synced(&self) {}
 }
 
 impl InitAuthorityProbe for () {}
@@ -241,7 +246,7 @@ pub fn init_store_with_probe(
     // PINNED PARENT AUTHORITY FIRST: no ambient mutation
     // happens before a rooted handle pins the parent of the store root.
     let normalized = normalize_absolute_lexical(root)?;
-    let store_rooted = acquire_store_root(&normalized, probe)?;
+    let store_rooted = acquire_store_root(&normalized, probe, None)?;
     // The publisher opens the NORMALIZED path: a raw traversal form
     // ("a/../store") would fail its ambient open on components the
     // normalization legitimately erased. The identity cross-check below
@@ -251,7 +256,10 @@ pub fn init_store_with_probe(
     // through the parent authority and the publisher's own root open (§4):
     // a name swapped in between must not redirect publication.
     if publisher.rooted().identity() != store_rooted.identity() {
-        return Err(root_identity_changed(root));
+        return Err(root_identity_changed(
+            root,
+            "between authority acquisition and publisher open",
+        ));
     }
     drop(store_rooted);
     let paths = publisher.paths().clone();
@@ -268,6 +276,8 @@ pub fn init_store_with_probe(
         #[cfg(unix)]
         rooted.sync_directory("")?;
     }
+    #[cfg(test)]
+    probe.on_layout_synced();
 
     let root_str = root.display().to_string();
     let load = |publisher: &Publisher| -> Result<Option<JsonObject>, CheckpointError> {
@@ -397,6 +407,15 @@ pub fn init_store_with_probe(
     // we just wrote decodes clean).
     let text = canonicalize(&JsonValue::Object(config_value))?;
     let config = decode_config(&text, &root_str)?;
+    #[cfg(unix)]
+    if !created {
+        // A concurrent writer can rename the config after our initial
+        // barriers. Confirm its directory entry after observing the config.
+        // write_config already synced the directory for our own renames.
+        let rooted = publisher.rooted();
+        acquire_store_root(&normalized, &(), Some(rooted.identity()))?;
+        rooted.sync_directory("")?;
+    }
     Ok(InitOutcome {
         store: InitializedStore { publisher, config },
         created,

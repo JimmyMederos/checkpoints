@@ -6,7 +6,8 @@ use checkpoint_fs::{EntryKind, EntryMeta, HandleIdentity, PlatformRootedDir};
 #[cfg(unix)]
 use super::errors::parent_swapped;
 use super::errors::{
-    path_invalid_component, path_invalid_root, store_parent_symlink, store_root_symlink,
+    path_invalid_component, path_invalid_root, root_identity_changed, store_parent_symlink,
+    store_root_symlink,
 };
 use super::InitAuthorityProbe;
 
@@ -72,10 +73,12 @@ pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, Checkpo
 
 /// Acquire authority over the store root through its PINNED PARENT (see the
 /// module docs, "pinned parent authority"). Returns the child-root authority
-/// on the store root itself for the caller's identity cross-check.
+/// on the store root itself for the caller's identity cross-check. A repeat
+/// walk with an expected identity only opens directories that already exist.
 pub(super) fn acquire_store_root(
     root: &Path,
     probe: &impl InitAuthorityProbe,
+    expected: Option<HandleIdentity>,
 ) -> Result<PlatformRootedDir, CheckpointError> {
     // Normalize the requested store-root path
     // into a normalized ABSOLUTE LEXICAL path BEFORE anything derives from
@@ -94,7 +97,7 @@ pub(super) fn acquire_store_root(
         _ => PathBuf::from("."), // a bare relative store name sits in cwd
     };
 
-    let parent = acquire_parent_authority(&parent_path)?;
+    let parent = acquire_parent_authority(&parent_path, expected.is_none())?;
     let pinned_identity = parent.identity();
 
     // The acquisition window: a racing attacker swaps directories HERE.
@@ -139,10 +142,11 @@ pub(super) fn acquire_store_root(
                 ))
             }
         },
-        None => {
+        None if expected.is_none() => {
             parent.ensure_dir_all(name)?;
             None
         }
+        None => return Err(root_identity_changed(root, "after reading the config")),
     };
 
     // Open the created/existing store root as a rooted authority THROUGH the
@@ -151,6 +155,9 @@ pub(super) fn acquire_store_root(
     // witnessed exactly like any authority acquisition (R2). See `enter`
     // for the mount rule.
     let store = enter(&parent, name, seen.as_ref())?;
+    if expected.is_some_and(|identity| identity != store.identity()) {
+        return Err(root_identity_changed(root, "after reading the config"));
+    }
     #[cfg(unix)]
     parent.sync_held_directory()?;
     Ok(store)
@@ -220,7 +227,10 @@ fn enter(
 /// redundant separators. The Normal-only filter below therefore drops
 /// NOTHING meaningful; it survives only as defense in depth for the
 /// non-UTF-8 refusal.
-fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
+fn acquire_parent_authority(
+    parent_path: &Path,
+    create_missing: bool,
+) -> Result<PlatformRootedDir, CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
         if let std::path::Component::Normal(part) = component {
@@ -258,9 +268,16 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
                     ))
                 }
             },
-            None => {
+            None if create_missing => {
                 authority.ensure_dir_all(component)?;
                 enter(&authority, component, None)?
+            }
+            None => {
+                return Err(checkpoint_fs::error::io(
+                    std::io::ErrorKind::NotFound.into(),
+                    "open existing store ancestor",
+                    component,
+                ));
             }
         };
         #[cfg(unix)]
