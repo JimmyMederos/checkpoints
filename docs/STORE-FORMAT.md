@@ -406,12 +406,30 @@ retired ones.
 - W1. No multiple parents, no unknown parents, no timeline other than `default`.
 - W2. No `settings.chunking` in new configs.
 - W3. No knowingly stale FILES size metadata (V4).
-- W4. Every persisted write stages in `tmp/`, writes, fsyncs, renames, then
-  fsyncs the parent directory (POSIX; the directory fsync is a documented no-op
-  on Windows). Restore content writes are rename-only by design. Tests:
+- W4. Every persisted write stages in `tmp/`, writes, fsyncs, creates any
+  missing destination directory (fsyncing its held parent — such as `objects/`
+  or `records/` — immediately after `mkdir` on Linux and in `durable_write` on
+  macOS before anything is placed inside it, removing the empty directory if
+  that parent fsync fails), renames, then fsyncs the destination directory and
+  `tmp/` (POSIX; macOS promotions also sync destination ancestors; directory
+  fsync is a documented no-op on Windows). Once a shard directory exists,
+  subsequent new and reused publications (and interrupted-GC recovery retries)
+  sync only the destination directory and `tmp/` on Linux (plus destination
+  ancestors on macOS). **Residual window (Linux):** a shard whose creator
+  has not completed its parent fsync (killed, still in flight, or failed and
+  unable to remove the empty directory), followed by another process
+  publishing into that shard in the same boot and a power loss before anything
+  syncs `records/` or `objects/`, can lose that shard entry.
+  Restore content writes are rename-only by design. Tests:
   `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics`,
   `durable_promote_renames_staged_file_and_syncs`;
   `fs/tests/promote_sync_failure.rs :: destination_sync_failure_propagates_typed_after_the_rename_completed`;
+  `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`,
+  `publish_bytes_into_new_shard_syncs_objects_parent`,
+  `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`,
+  `interrupted_creation_after_mkdir_has_already_synced_shard_parent`,
+  `failed_parent_sync_at_mkdir_refuses_before_rename_and_retries_cleanly`;
+  `store/tests/gc/receipts.rs :: salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry`;
   `store/tests/crash_seams.rs` (kills at every seam).
 - W5. Journal rows are canonical, one per line, `seq = max(existing) + 1`
   seeded at 1. Tests: `store/tests/journal_write.rs ::

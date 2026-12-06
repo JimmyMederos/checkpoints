@@ -300,6 +300,25 @@ never a crossing missed).
   bytes_in_flight_stay_bounded`; `cas/tests/blob_reader.rs ::
   oversized_object_is_refused_not_read`.
 - R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX.
+  When a durable publication creates missing destination directories (such as a
+  new `objects/<hh>`, `records/<hh>`, or `objects/pack/` directory), Linux (and
+  `durable_write` on macOS) fsyncs each created directory's held parent
+  immediately after `mkdir` succeeds, before placing anything in the new
+  directory (removing the empty directory via `rmdir` if an in-process parent
+  fsync fails so retries do not skip the barrier; macOS promotions continue to
+  sync all proper destination ancestors after the rename). Once a shard
+  directory exists, subsequent new and reused publications on Linux sync only
+  the destination shard and `tmp/` (reused publications and interrupted-GC
+  recovery retries sync the destination directory and `tmp/` on Linux, plus
+  destination ancestors on macOS). **Residual window (Linux):** a shard whose creator
+  has not completed its parent fsync (killed, still in flight, or failed and
+  unable to remove the empty directory) can be published into by another
+  process in the same boot; a power loss before anything else syncs `records/`
+  or `objects/` can then lose the shard directory entry (after a reboot, any
+  visible shard was read back from disk). The cleanup `rmdir` after a failed
+  parent fsync removes only an empty directory, by name through the held
+  parent; if it fails too, the directory stays and later publications take
+  the fast path, the same window.
   On Linux and macOS, a store promotion also syncs the held source parent.
   A same-directory rename needs one parent barrier. A batch shares each
   staging-parent barrier across loose objects and packs and waits for it
@@ -314,7 +333,15 @@ never a crossing missed).
   file is synced before its publishing rename instead (HAZARDS H132; test
   `reconcile/src/execute/husk_finalize.rs :: complete_is_recorded_only_after_the_tree_is_durable`). Tests:
   `fs/tests/torture.rs :: durable_promote_renames_staged_file_and_syncs`;
-  `fs/tests/promote_sync_failure.rs`; `store/tests/dedup_receipt_guards.rs`; and
+  `fs/tests/promote_sync_failure.rs`;
+  `fs/src/rooted/tests.rs :: durable_write_and_promote_sync_only_newly_created_parents`;
+  `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`,
+  `publish_bytes_into_new_shard_syncs_objects_parent`,
+  `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`,
+  `interrupted_creation_after_mkdir_has_already_synced_shard_parent`,
+  `failed_parent_sync_at_mkdir_refuses_before_rename_and_retries_cleanly`;
+  `store/tests/gc/receipts.rs :: salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry`;
+  `store/tests/dedup_receipt_guards.rs`; and
   for the dedup path `store` tests named `dedup_only_save_syncs_the_directories_it_relies_on`,
   `dedup_publish_crosses_the_directory_barrier` (H21). The Windows no-op itself
   is **[no test]**.
@@ -664,9 +691,9 @@ test and example sites, with comments and string literals skipped.
 
 | boundary | protocol | evidence |
 |---|---|---|
-| record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync directory | `store/tests/crash_seams.rs`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
-| loose object publish | stage exclusively, fsync, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
-| pack publish | stage in `tmp/`, fsync, no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
+| record, head, config, manifest write | stage in `tmp/`, write, fsync, create any missing destination directory and fsync its parent immediately after `mkdir` (e.g. `records/` or `objects/`; Linux residual window: hard kill between `mkdir` and parent fsync, same-boot reuse by another process, then power loss before that parent syncs), rename, fsync destination and `tmp/` (R5; macOS promotions also sync destination ancestors) | `store/tests/crash_seams.rs`, `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`, `publish_bytes_into_new_shard_syncs_objects_parent`, `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`, `interrupted_creation_after_mkdir_has_already_synced_shard_parent`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
+| loose object publish | stage exclusively, fsync, sync `objects/` immediately after `mkdir` when creating a new shard (Linux; macOS syncs ancestors after the rename), promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
+| pack publish | stage in `tmp/`, fsync, sync `objects/` immediately after `mkdir` when creating `objects/pack/` (Linux), no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
 | journal append | append through the held root after the head directory barriers for history commands, including retries. The journal file and its parent sync on macOS. A torn **last** line is healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus a rooted no-replace rename for history, exclusive rooted claim for GC, staging plus `link()` for other callers. The guard serializes changes to the lock name. Reclaim and release move and unlink the witnessed entry without changing the inode contents | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |

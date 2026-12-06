@@ -349,8 +349,9 @@ impl Publisher {
 
     /// Make a finished pack durable and visible: fsync the file, then
     /// rename it no-replace into `objects/pack/`. `seams` selects the
-    /// batch's crash seams (`save:pack-*`). The directory fsync is the
-    /// caller's, once per batch ([`Publisher::sync_pack_dirs`]).
+    /// batch's crash seams (`save:pack-*`). The rename parents' fsync is the
+    /// caller's, once per batch ([`Publisher::sync_pack_dirs`]); on Linux,
+    /// creating `objects/pack/` here syncs `objects/` at `mkdir` time.
     pub(super) fn finalize_pack(
         &self,
         pack: FinishedPack<'_>,
@@ -367,7 +368,12 @@ impl Publisher {
             crate::seam::crash_point("save:pack-synced-unrenamed");
         }
         if state.created.is_none() {
-            state.created = Some(self.root.metadata(PACK_DIR)?.is_none());
+            let absent = self.root.metadata(PACK_DIR)?.is_none();
+            #[cfg(target_os = "linux")]
+            if absent {
+                self.root.ensure_dir_all_for_publish(PACK_DIR)?;
+            }
+            state.created = Some(absent);
         }
         let file_name = format!("{}.pack", pack.name);
         self.promote_pack(
