@@ -23,9 +23,11 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
     DeleteThresholds,
 };
+use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
 };
+use checkpoint_reconcile::restore_command::{preview_hint, Destination};
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
@@ -324,13 +326,16 @@ where
     // recorded; a head that names another one now is refused, never followed.
     if let Some(source) = &run.source_id {
         if *source != pinned_tip {
+            let abort = Resolution::Abort.render("load", &[], accept_different_root);
             return Err(refuse(
                 "restore/target-moved",
                 format!(
                     "head \"{name}\" now names {}, not {} which the interrupted load was moving \
-                     to; nothing was changed. `ckpt load --abort` puts the tree back",
+                     to; nothing was changed. {} puts the tree back.{}",
                     pinned_tip.chars().take(8).collect::<String>(),
-                    source.chars().take(8).collect::<String>()
+                    source.chars().take(8).collect::<String>(),
+                    abort.code(),
+                    abort.guidance()
                 ),
                 JsonObject::new(),
             ));
@@ -380,11 +385,12 @@ where
         // And a `--continue` has files to put back or it has nothing to do.
         refuse_if_restore_record_open(&store_root, "restore/incomplete-restore-present")?;
         if run.is_resolution() {
+            let abort = Resolution::Abort.render("load", &[], accept_different_root);
             return Err(refuse(
                 "restore/target-damaged",
-                "the checkpoint the interrupted load was moving to no longer carries files that \
-                 can be put back, so there is nothing to continue; `ckpt load --abort` puts the \
-                 tree back from the rescue copy. Nothing was changed",
+                format!("the checkpoint the interrupted load was moving to no longer carries files that \
+                 can be put back, so there is nothing to continue; {} puts the \
+                 tree back from the rescue copy. Nothing was changed.{}", abort.code(), abort.guidance()),
                 JsonObject::new(),
             ));
         }
@@ -566,13 +572,15 @@ where
                 target_root,
                 &announcement,
                 &assessment,
-                &restore_preview_hint(
+                &preview_hint(
                     "load",
-                    Some(name),
-                    root,
-                    None,
-                    expect_tip,
-                    accept_different_root,
+                    (!run.is_resolution()).then_some(name),
+                    run.is_resolution().then_some(Resolution::Continue.flag()),
+                    Destination {
+                        root: root.filter(|_| !run.is_resolution()),
+                        at: expect_tip,
+                        accept_different_root,
+                    },
                 ),
             )?,
         ));
@@ -893,42 +901,4 @@ fn ceremony_detail(
         ("confirm_with", str("confirm: true (CLI: --yes)")),
         ("recover", str(preview_hint)),
     ]))
-}
-
-/// A preview of the same restore, with the destination and source pin carried over.
-pub fn restore_preview_hint(
-    verb: &str,
-    reference: Option<&str>,
-    root: Option<&Path>,
-    store: Option<&str>,
-    expect_tip: Option<&str>,
-    accept_different_root: bool,
-) -> String {
-    let mut command = format!("ckpt {verb}");
-    if let Some(reference) = reference {
-        command.push(' ');
-        command.push_str(reference);
-    }
-    let mut guidance = String::new();
-    for (flag, path) in [("store", store.map(Path::new)), ("root", root)] {
-        if let Some(path) = path {
-            if let Some(value) = path.to_str().filter(|value| !value.contains('\u{fffd}')) {
-                command.push_str(&format!(
-                    " --{flag}={}",
-                    checkpoint_format::shell_quote(value)
-                ));
-            } else {
-                guidance.push_str(&format!(" Pass the same --{flag} path you used."));
-            }
-        }
-    }
-    if let Some(tip) = expect_tip.filter(|tip| !tip.is_empty()) {
-        command.push_str(" --at ");
-        command.push_str(&checkpoint_format::shell_quote(tip));
-    }
-    if accept_different_root {
-        command.push_str(" --accept-different-root");
-    }
-    command.push_str(" --dry-run");
-    format!("run `{command}` first — it prints the whole plan and touches nothing.{guidance}")
 }

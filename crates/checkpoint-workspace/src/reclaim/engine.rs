@@ -392,8 +392,7 @@ impl<'a> Run<'a> {
             .as_ref()
             .and_then(|info| info.ignore_digest.as_deref());
         if want.is_none() {
-            // A record written before the digest existed cannot be checked
-            // against its rescue: that is "cannot tell", never "fine".
+            // A record without its policy digest cannot be checked against the rescue.
             let trash = self
                 .record
                 .reclaim
@@ -405,10 +404,11 @@ impl<'a> Run<'a> {
                     "the record of {} predates the ignore-policy digest, so the policy the \
                      rescue was made under cannot be checked against it; nothing more was \
                      deleted. To finish by hand: confirm the rescue restores \
-                     (`ckpt restore-files {} --root <empty dir> --accept-different-root \
-                     --dry-run`), then remove `{trash}` yourself",
+                     ({}), then remove `{trash}` yourself",
                     self.record.name,
-                    self.record.rescue_head.as_deref().unwrap_or("<head>")
+                    checkpoint_reconcile::restore_command::preview_in_empty_dir(
+                        self.record.rescue_head.as_deref().unwrap_or("<head>")
+                    )
                 ),
                 JsonObject::new(),
             ));

@@ -59,16 +59,20 @@ pub(crate) fn resolution_flag(
         (true, false) => Resolution::Continue,
         (false, true) => Resolution::Abort,
     };
-    let flag = resolution.flag();
     if !parsed.positional.is_empty()
         || !parsed.rest.is_empty()
         || parsed.flag("root").is_some()
         || parsed.flag("at").is_some()
     {
+        let command = resolution.render(verb, &[], false);
+        let preview = resolution.render(verb, &["--dry-run"], false);
         return Err(usage(format!(
-            "`ckpt {verb} {flag}` takes no <ref>, paths, --root or --at: the record of the \
+            "{} takes no <ref>, paths, --root or --at: the record of the \
              interrupted restore says what it was moving to and into which directory. \
-             `ckpt {verb} {flag} --dry-run` shows what it would do"
+             {} shows what it would do{}",
+            command.code(),
+            preview.code(),
+            preview.guidance()
         )));
     }
     Ok(Some(resolution))
@@ -207,7 +211,8 @@ pub(crate) fn cmd_resolve(
         Resolution::Abort => abort_run(&publisher, &open)?,
     };
     let root = open.root();
-    let command = super::restore_store_in_recovery(&resolution.command(verb), parsed.flag("store"));
+    let accept_different_root = parsed.flag_bool("accept-different-root");
+    let command = resolution.render(verb, &[], accept_different_root).plain();
     let name = match resolution {
         Resolution::Continue => "continue",
         Resolution::Abort => "abort",
@@ -216,15 +221,15 @@ pub(crate) fn cmd_resolve(
     let target = &open.lineage.target;
     let yes = parsed.flag_bool("yes");
     let confirm_unusual = parsed.flag_bool("confirm-unusual");
-    let accept_different_root = parsed.flag_bool("accept-different-root");
     let dry_run = parsed.flag_bool("dry-run");
-    let preview_hint = checkpoint_verbs::load::restore_preview_hint(
+    let preview_hint = checkpoint_reconcile::restore_command::preview_hint(
         verb,
+        None,
         Some(resolution.flag()),
-        None,
-        parsed.flag("store"),
-        None,
-        accept_different_root,
+        checkpoint_reconcile::restore_command::Destination {
+            accept_different_root,
+            ..Default::default()
+        },
     );
 
     match (verb, resolution) {

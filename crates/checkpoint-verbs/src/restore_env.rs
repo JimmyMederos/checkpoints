@@ -148,12 +148,36 @@ pub fn restore_env(
         .map(|row| {
             JsonValue::Object(JsonObject::from([
                 ("lane", JsonValue::from(row.lane.as_str())),
-                ("reason", JsonValue::from("`restore` applies the ENV lane only")),
-                ("remedy", if row.lane == "files" {
-                    JsonValue::from("ckpt restore-files <ref> --root <dir> --dry-run   (or `ckpt load <head>`, which restores files as part of loading a save file)")
-                } else {
-                    JsonValue::Null
-                }),
+                (
+                    "reason",
+                    JsonValue::from("`restore` applies the ENV lane only"),
+                ),
+                (
+                    "remedy",
+                    if row.lane == "files" {
+                        use checkpoint_reconcile::restore_command::{render, Destination};
+                        let files = render(
+                            "restore-files",
+                            Some("<ref>"),
+                            None,
+                            &["--dry-run"],
+                            Destination {
+                                root: Some(std::path::Path::new("<dir>")),
+                                ..Default::default()
+                            },
+                        );
+                        let load =
+                            render("load", Some("<head>"), None, &[], Destination::default());
+                        JsonValue::from(format!(
+                            "{} or {}, which restores files as part of loading a save file.{}",
+                            files.code(),
+                            load.code(),
+                            files.guidance()
+                        ))
+                    } else {
+                        JsonValue::Null
+                    },
+                ),
             ]))
         })
         .collect();

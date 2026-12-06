@@ -56,6 +56,7 @@ pub mod plan;
 pub mod policy;
 pub mod rescued;
 pub mod resolve;
+pub mod restore_command;
 mod text;
 pub mod write;
 

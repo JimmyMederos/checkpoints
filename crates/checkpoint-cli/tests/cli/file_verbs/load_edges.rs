@@ -134,6 +134,295 @@ fn run_printed_command(cwd: &std::path::Path, command: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn printed_restore_commands_round_trip_the_same_table_of_targets() {
+    use checkpoint_reconcile::describe::{
+        interrupted_restore_advice, unreadable_intent_advice, AnnouncedTotals, Lineage, Resolution,
+        RestoreIntent, RestorePhase, RestoreTarget,
+    };
+    use checkpoint_reconcile::restore_command::{
+        preview_hint, preview_in_empty_dir, with_invocation, Destination,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn commands(text: &str) -> Vec<&str> {
+        text.match_indices("ckpt ")
+            .filter_map(|(offset, _)| {
+                let prefix = &text[..offset];
+                let prefix = prefix.strip_suffix("sh\n").unwrap_or(prefix);
+                let len = prefix
+                    .bytes()
+                    .rev()
+                    .take_while(|byte| *byte == b'`')
+                    .count();
+                if len == 0 {
+                    return None;
+                }
+                let delimiter = "`".repeat(len);
+                let (command, _) = text[offset..].split_once(&delimiter).unwrap();
+                let command = command.trim_end_matches('\n');
+                (command != "ckpt save").then_some(command)
+            })
+            .collect()
+    }
+
+    fn parse_shell(command: &str) -> checkpoint_cli::args::ParsedArgs {
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("set -- {command}\nprintf '%s\\000' \"$@\"")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        let words = String::from_utf8(output.stdout).unwrap();
+        let args: Vec<_> = words
+            .trim_end_matches('\0')
+            .split('\0')
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        checkpoint_cli::args::parse_args(&args).unwrap()
+    }
+
+    let paths: &[&[u8]] = &[
+        b"has space",
+        b"apostrophe's",
+        b"double\"quote",
+        b"one=equals",
+        b"many=a=b",
+        b"--dash",
+        b"-dash",
+        "literal �".as_bytes(),
+        b"$HOME",
+        b"back`tick",
+        b"two\nlines",
+        b"invalid-\xff",
+    ];
+    let temp = TempDir::new("restore-command-path-table");
+    initialize(&temp.0);
+    for bytes in paths {
+        let value = OsStr::from_bytes(bytes);
+        let valid = value.to_str();
+        let destination = || Destination {
+            root: Some(Path::new(value)),
+            at: Some("01234567"),
+            accept_different_root: true,
+        };
+        let assert_command = |command: &str, root: Option<&str>, verb: &str| {
+            let parsed = parse_shell(command);
+            assert_eq!(parsed.command, verb, "{command:?}");
+            assert_eq!(parsed.flag("store"), valid, "{command:?}");
+            assert_eq!(parsed.flag("root"), root, "{command:?}");
+            assert_eq!(
+                parsed.flag_bool("accept-different-root"),
+                verb != "heads",
+                "{command:?}"
+            );
+            parsed
+        };
+        with_invocation(Some(value), true, || {
+            let workspace_preview = preview_in_empty_dir("rescue-head");
+            assert!(assert_command(
+                commands(&workspace_preview)[0],
+                Some("<empty dir>"),
+                "restore-files"
+            )
+            .flag_bool("dry-run"));
+            for verb in ["load", "restore-files"] {
+                let hint = preview_hint(verb, Some("main"), None, destination());
+                let command = commands(&hint)[0];
+                let parsed = assert_command(command, valid, verb);
+                assert_eq!(parsed.flag("at"), Some("01234567"));
+                assert!(parsed.flag_bool("dry-run") && parsed.flag_bool("accept-different-root"));
+                if valid.is_none() {
+                    assert!(hint.contains("Pass the same --root path you used."));
+                    assert!(hint.contains("Pass the same --store path you used."));
+                }
+
+                for resolution in [Resolution::Continue, Resolution::Abort] {
+                    for flags in [&[][..], &["--dry-run"], &["--yes"]] {
+                        let command = resolution.render(verb, flags, true);
+                        let marked = command.code();
+                        let parsed = assert_command(commands(&marked)[0], None, verb);
+                        assert!(parsed.flag_bool(&resolution.flag()[2..]));
+                        for flag in flags {
+                            assert!(parsed.flag_bool(&flag[2..]));
+                        }
+                        if valid.is_none() {
+                            assert!(command
+                                .guidance()
+                                .contains("Pass the same --store path you used."));
+                        }
+                    }
+                }
+
+                let recorded_root = valid.unwrap_or("/original destination");
+                let mut intent = RestoreIntent {
+                    phase: RestorePhase::Writing,
+                    root: recorded_root.into(),
+                    root_id: "1:2".into(),
+                    rescue_ref: "pre-load-1206@1234abcd".into(),
+                    rescue_head: Some("pre-load-1206".into()),
+                    announced: AnnouncedTotals {
+                        count: 0,
+                        total_bytes: 0,
+                        overwrite_count: 0,
+                        overwrite_bytes: 0,
+                    },
+                    confirmed_unusual: false,
+                    unusual_reasons: vec![],
+                    planned_deletes: vec![],
+                    planned_writes: vec![],
+                    plan_digest: None,
+                    started_at: "2026-12-06T00:00:00.000Z".into(),
+                    finished_at: None,
+                    lineage: Some(Lineage {
+                        target: RestoreTarget {
+                            verb: verb.into(),
+                            target_id: "1".repeat(64),
+                            target_head: Some("main".into()),
+                            target_ref: "main".into(),
+                            scope: None,
+                        },
+                        rescue_id: Some("2".repeat(64)),
+                        later_rescues: vec![],
+                        attempt: 1,
+                        durability_unconfirmed: false,
+                        durability_dirs: None,
+                    }),
+                };
+                let control = Path::new("/store/restore");
+                let typed = interrupted_restore_advice(&intent, control).recover;
+                let typed_commands = commands(&typed);
+                assert_eq!(typed_commands.len(), 5, "{typed}");
+                for command in &typed_commands[..4] {
+                    assert_command(command, None, verb);
+                }
+                assert_command(
+                    typed_commands[4],
+                    Some("<where the directory is now>"),
+                    "restore-files",
+                );
+
+                intent.lineage = None;
+                let legacy = interrupted_restore_advice(&intent, control).recover;
+                let legacy_commands = commands(&legacy);
+                assert_eq!(legacy_commands.len(), 2, "{legacy}");
+                assert_command(
+                    legacy_commands[0],
+                    Some("<where the directory is now>"),
+                    "restore-files",
+                );
+                let parsed = assert_command(legacy_commands[1], Some(recorded_root), "load");
+                assert_eq!(parsed.positional, ["pre-load-1206"]);
+                assert!(parsed.flag_bool("yes"));
+
+                let unreadable = unreadable_intent_advice("test record", control).recover;
+                let unreadable_commands = commands(&unreadable);
+                assert_eq!(unreadable_commands.len(), 2, "{unreadable}");
+                assert_command(unreadable_commands[0], None, "heads");
+                assert_command(
+                    unreadable_commands[1],
+                    Some("<original destination>"),
+                    "load",
+                );
+                if valid.is_none() {
+                    for hint in [typed, legacy, unreadable] {
+                        assert!(
+                            hint.contains("Pass the same --store path you used."),
+                            "{hint}"
+                        );
+                    }
+                }
+            }
+        });
+
+        if let Some(value) = valid {
+            let store_dir = format!("./stores/{value}");
+            initialize(&temp.0.join(&store_dir));
+            let store = format!("{store_dir}/.checkpoints");
+            std::fs::create_dir(temp.0.join(value)).unwrap();
+            for verb in ["load", "restore-files"] {
+                let hint = recover(&run(
+                    &temp.0,
+                    &[
+                        verb,
+                        "main",
+                        "--store",
+                        &store,
+                        &format!("--root={value}"),
+                        "--accept-different-root",
+                        "--json",
+                    ],
+                ));
+                let command = commands(&hint)[0];
+                let parsed = parse_shell(command);
+                assert_eq!(parsed.flag("store"), Some(store.as_str()), "{command:?}");
+                assert_eq!(parsed.flag("root"), Some(value), "{command:?}");
+                assert!(parsed.flag_bool("dry-run") && parsed.flag_bool("accept-different-root"));
+                run_printed_command(&temp.0, command);
+            }
+        }
+    }
+
+    // Replay the actual legacy refusal after moving its record aside. The
+    // working directory locates another store and is not the restore root.
+    let temp = TempDir::new("legacy-command-store");
+    initialize(&temp.0);
+    let second = temp.0.join("store=� legacy");
+    initialize(&second);
+    let store = "./store=� legacy/.checkpoints";
+    let root = "./store=� legacy/work";
+    std::fs::write(second.join("work/one.txt"), b"before the interrupted load").unwrap();
+    let crashed = super::support::run_crash(
+        &temp.0,
+        "restore:mid-write",
+        &[
+            "load",
+            "main",
+            "--store",
+            store,
+            "--root",
+            root,
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert!(
+        crashed.stdout.contains("CRASH-POINT restore:mid-write"),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
+    let control = second.join(".checkpoints/restore");
+    let checkpoint_reconcile::RestoreInspection::Incomplete(mut legacy) =
+        checkpoint_reconcile::inspect_intent(&control).unwrap()
+    else {
+        panic!("the interrupted load must have an intent");
+    };
+    legacy.lineage = None;
+    checkpoint_reconcile::record_intent(&control, &legacy).unwrap();
+    let output = run(&temp.0, &["load", "--continue", "--store", store, "--json"]);
+    let advice = recover(&output);
+    let command = commands(&advice)
+        .into_iter()
+        .find(|command| command.starts_with("ckpt load pre-load-"))
+        .unwrap();
+    let default_before = tree_bytes(&temp.0.join(".checkpoints"));
+    std::fs::rename(
+        control.join("restore-intent.json"),
+        control.join("restore-intent.json.kept"),
+    )
+    .unwrap();
+    run_printed_command(&temp.0, command);
+    assert_eq!(
+        std::fs::read(second.join("work/one.txt")).unwrap(),
+        b"before the interrupted load"
+    );
+    assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), default_before);
+}
+
 #[test]
 fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
     let temp = TempDir::new("restore-confirmation-root");
@@ -216,11 +505,11 @@ fn recovery_hints_keep_the_explicit_store_for_both_actions() {
         for flag in ["--continue", "--abort"] {
             let temp = TempDir::new(&format!("explicit-store-{verb}-recovery"));
             initialize(&temp.0);
-            let second = temp.0.join("store=other project");
+            let second = temp.0.join("store=� other project");
             initialize(&second);
             std::fs::write(second.join("work/one.txt"), b"working bytes").unwrap();
-            let store = "./store=other project/.checkpoints";
-            let root = "./store=other project/work";
+            let store = "./store=� other project/.checkpoints";
+            let root = "./store=� other project/work";
             let default_before = tree_bytes(&temp.0.join(".checkpoints"));
             let crashed = super::support::run_crash(
                 &temp.0,

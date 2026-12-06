@@ -620,6 +620,7 @@ fn restore_lines(record: &Record) -> Vec<String> {
     let Some(head) = record.rescue_head.as_deref() else {
         return Vec::new();
     };
+    let files = checkpoint_reconcile::restore_command::preview_in_empty_dir(head);
     vec![
         row("rescue head", head.to_string()),
         row(
@@ -630,13 +631,7 @@ fn restore_lines(record: &Record) -> Vec<String> {
                 record.name
             ),
         ),
-        row(
-            "",
-            format!(
-                "or the files alone: ckpt restore-files {head} --root <empty dir> \
-                 --accept-different-root --dry-run"
-            ),
-        ),
+        row("", format!("or the files alone: {files}")),
     ]
 }
 

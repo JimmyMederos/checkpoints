@@ -169,35 +169,43 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     // policy is the calling thread's, for the length of the command.
     let _lock_wait = checkpoint_store::set_lock_wait(Some(lock_timeout(&parsed)?));
 
-    let result = match parsed.command.as_str() {
-        "init" => mutations::cmd_init(&parsed, stdout),
-        "save" => mutations::cmd_save(&parsed, stdout),
-        "fork" => head_verbs::cmd_fork(&parsed, stdout),
-        "delete" => head_verbs::cmd_delete(&parsed, stdout),
-        "overwrite" => head_verbs::cmd_overwrite(&parsed, stdout),
-        "undo" => travel_verbs::cmd_undo(&parsed, stdout),
-        "redo" => travel_verbs::cmd_redo(&parsed, stdout),
-        "load" => file_verbs::cmd_load(&parsed, stdout),
-        "take" => file_verbs::cmd_take(&parsed, stdout),
-        "size-report" => report_verbs::cmd_size_report(&parsed, stdout),
-        "diff" => diff_verb::cmd_diff(&parsed, stdout),
-        "restore" => restore_verb::cmd_restore(&parsed, stdout),
-        "gc" => gc_verb::cmd_gc(&parsed, stdout),
-        "upgrade" => upgrade_verb::cmd_upgrade(&parsed, stdout),
-        "ws" => ws_verbs::cmd_ws(&parsed, stdout),
-        "restore-files" => restore_files_verb::cmd_restore_files(&parsed, stdout),
-        "materialize" => materialize_verb::cmd_materialize(&parsed, stdout),
+    checkpoint_reconcile::restore_command::with_invocation(
+        parsed.flag("store").map(std::ffi::OsStr::new),
+        parsed.flag_bool("accept-different-root"),
+        || dispatch_parsed(&parsed, stdout),
+    )
+}
+
+fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    match parsed.command.as_str() {
+        "init" => mutations::cmd_init(parsed, stdout),
+        "save" => mutations::cmd_save(parsed, stdout),
+        "fork" => head_verbs::cmd_fork(parsed, stdout),
+        "delete" => head_verbs::cmd_delete(parsed, stdout),
+        "overwrite" => head_verbs::cmd_overwrite(parsed, stdout),
+        "undo" => travel_verbs::cmd_undo(parsed, stdout),
+        "redo" => travel_verbs::cmd_redo(parsed, stdout),
+        "load" => file_verbs::cmd_load(parsed, stdout),
+        "take" => file_verbs::cmd_take(parsed, stdout),
+        "size-report" => report_verbs::cmd_size_report(parsed, stdout),
+        "diff" => diff_verb::cmd_diff(parsed, stdout),
+        "restore" => restore_verb::cmd_restore(parsed, stdout),
+        "gc" => gc_verb::cmd_gc(parsed, stdout),
+        "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
+        "ws" => ws_verbs::cmd_ws(parsed, stdout),
+        "restore-files" => restore_files_verb::cmd_restore_files(parsed, stdout),
+        "materialize" => materialize_verb::cmd_materialize(parsed, stdout),
         "heads" => {
-            let (opened, _) = open(&parsed)?;
+            let (opened, _) = open(parsed)?;
             let against = parsed.flag("against").unwrap_or("main");
             let listing = answers::list_heads_answer(&opened.store, against)?;
             let lines = heads_view::heads_lines(&opened, &listing, parsed.flag_bool("all"));
-            emit(&parsed, &listing, &lines, stdout)?;
+            emit(parsed, &listing, &lines, stdout)?;
             Ok(0)
         }
         "log" => {
-            let (opened, _) = open(&parsed)?;
-            let limit = parse_limit(&parsed)?;
+            let (opened, _) = open(parsed)?;
+            let limit = parse_limit(parsed)?;
             let result = opened.store.log(
                 parsed.positional.first().map(String::as_str),
                 limit,
@@ -205,12 +213,12 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 now_ms(),
             )?;
             let lines = log_view::log_lines(&opened.store, &result, now_ms());
-            emit(&parsed, &result, &lines, stdout)?;
+            emit(parsed, &result, &lines, stdout)?;
             Ok(0)
         }
         "journal" => {
-            let (opened, _) = open(&parsed)?;
-            let limit = parse_limit(&parsed)?;
+            let (opened, _) = open(parsed)?;
+            let limit = parse_limit(parsed)?;
             let view = opened
                 .store
                 .journal
@@ -222,18 +230,18 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 ("history", JsonValue::Array(view.entries)),
                 ("window", view.window.to_json()),
             ]));
-            emit(&parsed, &payload, &render::journal_lines(&payload), stdout)?;
+            emit(parsed, &payload, &render::journal_lines(&payload), stdout)?;
             Ok(0)
         }
         "show" => {
-            let (opened, _) = open(&parsed)?;
+            let (opened, _) = open(parsed)?;
             let result =
                 answers::show_answer(&opened.store, parsed.positional.first().map(String::as_str))?;
-            emit(&parsed, &result, &render::show_lines(&result), stdout)?;
+            emit(parsed, &result, &render::show_lines(&result), stdout)?;
             Ok(0)
         }
         "graph" => {
-            let (opened, _) = open(&parsed)?;
+            let (opened, _) = open(parsed)?;
             let detail = parsed.flag("detail").unwrap_or("full");
             let budget = match parsed.flag("budget") {
                 None => DEFAULT_GRAPH_BUDGET_BYTES,
@@ -258,11 +266,11 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 }
             };
             let result = opened.store.graph(now_ms(), detail, budget)?;
-            emit(&parsed, &result, &render::render_graph(&result), stdout)?;
+            emit(parsed, &result, &render::render_graph(&result), stdout)?;
             Ok(0)
         }
         "verify" => {
-            let (opened, key) = open(&parsed)?;
+            let (opened, key) = open(parsed)?;
             // THE TRUST VERB. It writes nothing, and its EXIT CODE is the
             // answer: 0 intact, 1 damaged, 3 cannot-tell. Three answers need
             // three codes; folding cannot-tell into either of the others is
@@ -273,7 +281,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 !parsed.flag_bool("quick"), // MUTANT:cli-verify-ignores-quick
                 now_ms,
             )?;
-            emit(&parsed, &verdict, &render_verify(&verdict), stdout)?;
+            emit(parsed, &verdict, &render_verify(&verdict), stdout)?;
             let state = verdict
                 .as_object()
                 .and_then(|v| v.get("state"))
@@ -288,7 +296,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             Ok(0)
         }
         "prove" => {
-            let (opened, _) = open(&parsed)?;
+            let (opened, _) = open(parsed)?;
             // DOES THIS CHECKPOINT ACTUALLY COME BACK — the rehearsal. It
             // writes only the scratch it restores into (never the store,
             // never your tree), and its EXIT CODE is the answer: 0 proved,
@@ -300,7 +308,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             } else {
                 match parsed.flag("root") {
                     Some(raw) => Some(std::path::PathBuf::from(raw)),
-                    None => Some(store::default_tree_root(&parsed)?),
+                    None => Some(store::default_tree_root(parsed)?),
                 }
             };
             let result = prove_checkpoint(
@@ -311,7 +319,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 root.as_deref(),
                 now_ms,
             )?;
-            emit(&parsed, &result, &render_prove(&result), stdout)?;
+            emit(parsed, &result, &render_prove(&result), stdout)?;
             let state = result
                 .as_object()
                 .and_then(|v| v.get("state"))
@@ -326,7 +334,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             Ok(0)
         }
         "ids" => {
-            let (opened, _) = open(&parsed)?;
+            let (opened, _) = open(parsed)?;
             let result = answers::ids_answer(&opened.store)?;
             let mut lines = Vec::new();
             for row in result.as_array().unwrap_or(&[]) {
@@ -363,11 +371,11 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                     )),
                 }
             }
-            emit(&parsed, &result, &lines, stdout)?;
+            emit(parsed, &result, &lines, stdout)?;
             Ok(0)
         }
         "reachability" => {
-            let (opened, _) = open(&parsed)?;
+            let (opened, _) = open(parsed)?;
             let result = answers::reachability_answer(&opened.store, now_ms())?;
             let mut lines = Vec::new();
             let roots = result.as_object().and_then(|r| r.get("roots"));
@@ -429,7 +437,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 )),
                 None => {}
             }
-            emit(&parsed, &result, &lines, stdout)?;
+            emit(parsed, &result, &lines, stdout)?;
             Ok(0)
         }
         other => Err(refusal(
@@ -444,8 +452,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             ]),
         )
         .into()),
-    };
-    result.map_err(|error| file_verbs::restore_error_with_store(error, &parsed))
+    }
 }
 
 fn into_io(err: std::io::Error) -> CliError {
@@ -462,14 +469,8 @@ pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
     let code = run_verb(argv, stdout, stderr);
     // Warnings raised after a verb's work was done (a lock release that could
     // not take its guard) never change the result, but they are not silent.
-    let warnings = checkpoint_store::take_late_warnings();
-    if !warnings.is_empty() {
-        let parsed = parse_args(argv).ok();
-        let store = parsed.as_ref().and_then(|args| args.flag("store"));
-        for warning in warnings {
-            let text = file_verbs::restore_store_in_recovery(&warning.to_string(), store);
-            let _ = writeln!(stderr, "warning: {text}");
-        }
+    for warning in checkpoint_store::take_late_warnings() {
+        let _ = writeln!(stderr, "warning: {warning}");
     }
     code
 }

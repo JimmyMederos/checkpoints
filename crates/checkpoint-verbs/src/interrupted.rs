@@ -326,23 +326,27 @@ pub fn open_restore(
     verb: &str,
     resolution: Resolution,
 ) -> Result<OpenRestore, CheckpointError> {
-    let flag = resolution.flag();
+    let command = resolution.render(verb, &[], false);
     match inspect(store_root)? {
         RestoreInspection::None => Err(refusal(
             "restore/nothing-to-resolve",
             format!(
-                "`ckpt {verb} {flag}` finishes or undoes a restore that was interrupted, and \
-                 there is no interrupted restore in this store. Nothing was changed"
+                "{} finishes or undoes a restore that was interrupted, and \
+                 there is no interrupted restore in this store. Nothing was changed{}",
+                command.code(),
+                command.guidance()
             ),
             JsonObject::new(),
         )),
         RestoreInspection::Complete(done) => Err(refusal(
             "restore/nothing-to-resolve",
             format!(
-                "`ckpt {verb} {flag}` finishes or undoes a restore that was interrupted, and the \
-                 last restore into {} finished at {}. Nothing was changed",
+                "{} finishes or undoes a restore that was interrupted, and the \
+                 last restore into {} finished at {}. Nothing was changed{}",
+                command.code(),
                 display_root(&done.root),
                 done.finished_at.as_deref().unwrap_or("an unrecorded time"),
+                command.guidance(),
             ),
             JsonObject::new(),
         )),
@@ -358,7 +362,11 @@ pub fn open_restore(
             let Some(lineage) = prior.lineage.clone() else {
                 return Err(blocked(
                     "restore/record-cannot-be-resolved",
-                    &format!("`ckpt {verb} {flag}` cannot act on this record: "),
+                    &format!(
+                        "{} cannot act on this record.{} ",
+                        command.code(),
+                        command.guidance()
+                    ),
                     &prior,
                     store_root,
                 ));
@@ -373,18 +381,20 @@ pub fn open_restore(
                         store_root,
                     ));
                 }
+                let correct = resolution.render(other, &[], false);
                 return Err(refusal(
                     "restore/wrong-verb-for-record",
                     format!(
                         "the interrupted restore in this store was a `{other}` (into {}, moving \
-                         to \"{}\"); resolve it with `ckpt {other} {flag}`, not `ckpt {verb} \
-                         {flag}`. Nothing was changed",
+                         to \"{}\"); resolve it with {}. Nothing was changed{}",
                         display_root(&prior.root),
                         lineage.target.target_ref,
+                        correct.code(),
+                        correct.guidance(),
                     ),
                     JsonObject::from([
                         ("verb", JsonValue::from(other.as_str())),
-                        ("recover", JsonValue::from(format!("ckpt {other} {flag}"))),
+                        ("recover", JsonValue::from(correct.plain())),
                     ]),
                 ));
             }
@@ -408,7 +418,7 @@ pub fn check_root_exists(
 ) -> Result<(), CheckpointError> {
     let root = open.root();
     let verb = &open.lineage.target.verb;
-    let flag = resolution.flag();
+    let command = resolution.render(verb, &[], false);
     let problem = match std::fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => "is not a directory now",
@@ -420,13 +430,15 @@ pub fn check_root_exists(
     Err(refusal(
         "restore/root-missing",
         format!(
-            "`ckpt {verb} {flag}` acts on the directory the interrupted restore was into, {}, \
+            "{} acts on the directory the interrupted restore was into, {}, \
              and it {problem} (it was moved, renamed or deleted). If it was moved, put it back \
              at that path and run the command again. If it is gone for good, the record cannot \
              be resolved and keeps blocking `ckpt save` and every restore until it is moved \
-             aside. {}. Nothing was changed",
+             aside. {}. Nothing was changed{}",
+            command.code(),
             root.display(),
             open.by_hand,
+            command.guidance(),
         ),
         JsonObject::from([
             ("root", JsonValue::from(open.intent.root.as_str())),
@@ -569,24 +581,26 @@ pub fn continue_run(
     let target = &open.lineage.target;
     let verb = &target.verb;
     let id = &target.target_id;
-    let flag = Resolution::Continue.flag();
+    let command = Resolution::Continue.render(verb, &[], false).code();
+    let abort = Resolution::Abort.render(verb, &[], false);
     let abort_hint = format!(
-        "`ckpt {verb} --abort` puts the tree back from the rescue copy without needing the \
-         target"
+        "{} puts the tree back from the rescue copy without needing the target.{}",
+        abort.code(),
+        abort.guidance()
     );
     let damaged = |error: &CheckpointError| {
         refusal(
             "restore/target-damaged",
             format!(
-                "`ckpt {verb} {flag}` finishes the move to checkpoint {}, whose files cannot be \
-                 read ({}: {}). {abort_hint}. Nothing was changed",
+                "{command} finishes the move to checkpoint {}, whose files cannot be \
+                 read ({}: {}). {abort_hint} Nothing was changed",
                 short(id),
                 error.code,
                 error.message
             ),
             JsonObject::from([
                 ("target", JsonValue::from(id.as_str())),
-                ("recover", JsonValue::from(format!("ckpt {verb} --abort"))),
+                ("recover", JsonValue::from(abort.plain())),
             ]),
         )
     };
@@ -596,13 +610,13 @@ pub fn continue_run(
             return Err(refusal(
                 "restore/target-missing",
                 format!(
-                    "`ckpt {verb} {flag}` finishes the move to checkpoint {}, and that \
-                     checkpoint is no longer in the store. {abort_hint}. Nothing was changed",
+                    "{command} finishes the move to checkpoint {}, and that \
+                     checkpoint is no longer in the store. {abort_hint} Nothing was changed",
                     short(id)
                 ),
                 JsonObject::from([
                     ("target", JsonValue::from(id.as_str())),
-                    ("recover", JsonValue::from(format!("ckpt {verb} --abort"))),
+                    ("recover", JsonValue::from(abort.plain())),
                 ]),
             ))
         }
@@ -643,9 +657,9 @@ pub fn continue_run(
             return Err(refusal(
                 "restore/target-moved",
                 format!(
-                    "`ckpt load {flag}` finishes loading head \"{head}\" at {}, and \"{head}\" \
+                    "{command} finishes loading head \"{head}\" at {}, and \"{head}\" \
                      {said}. It will not load a different checkpoint than the one the \
-                     interrupted load was moving to. {abort_hint}. Nothing was changed",
+                     interrupted load was moving to. {abort_hint} Nothing was changed",
                     short(id)
                 ),
                 JsonObject::from([
@@ -655,7 +669,7 @@ pub fn continue_run(
                         "now",
                         now.as_deref().map_or(JsonValue::Null, JsonValue::from),
                     ),
-                    ("recover", JsonValue::from("ckpt load --abort")),
+                    ("recover", JsonValue::from(abort.plain())),
                 ]),
             ));
         }
@@ -681,8 +695,11 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
     let target = &open.lineage.target;
     let verb = &target.verb;
     let blobs = BlobReader::new(publisher.paths());
+    let finish = Resolution::Continue.render(verb, &[], false);
     let by_hand = format!(
-        "Instead, look at the tree and `ckpt {verb} --continue` finishes the move. {}",
+        "Instead, look at the tree and {} finishes the move.{} {}",
+        finish.code(),
+        finish.guidance(),
         open.by_hand
     );
     let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {

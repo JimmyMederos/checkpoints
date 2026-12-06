@@ -123,21 +123,7 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         parsed.flag_bool("accept-different-root"),
         parsed.flag_bool("dry-run"),
         DEFAULT_DELETE_THRESHOLDS,
-    )
-    .map_err(|mut error| {
-        if error.code == "ceremony/confirmation-required" && error.detail.get("recover").is_some() {
-            let hint = checkpoint_verbs::load::restore_preview_hint(
-                "load",
-                Some(head),
-                Some(&root),
-                parsed.flag("store"),
-                parsed.flag("at"),
-                parsed.flag_bool("accept-different-root"),
-            );
-            error.detail.set("recover", JsonValue::from(hint));
-        }
-        error
-    })?;
+    )?;
     render_load(parsed, &outcome, None, stdout)
 }
 

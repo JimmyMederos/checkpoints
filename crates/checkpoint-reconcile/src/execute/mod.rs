@@ -542,7 +542,17 @@ fn execute_restore_impl<S: RescueSink>(
             .and_then(|prior| prior.lineage.as_ref())
             .is_some_and(|lineage| lineage.durability_unconfirmed),
         resolve_with: match verb {
-            Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
+            Some(verb) => {
+                use crate::describe::Resolution;
+                let finish = Resolution::Continue.render(verb, &[], false);
+                let abort = Resolution::Abort.render(verb, &[], false);
+                format!(
+                    "{} (or {}){}",
+                    finish.code(),
+                    abort.code(),
+                    finish.guidance()
+                )
+            }
             None => "`--continue` (or `--abort`) of the same command".to_string(),
         },
     };
