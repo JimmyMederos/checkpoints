@@ -154,7 +154,6 @@ pub(crate) fn mint_intent(
     Ok(intent)
 }
 
-#[cfg(target_os = "macos")]
 impl crate::RescueIdentityBudget {
     /// Placeholders whose encoded lengths cover the longest possible values.
     /// The nullable fields reserve at least the width of `null`, and the

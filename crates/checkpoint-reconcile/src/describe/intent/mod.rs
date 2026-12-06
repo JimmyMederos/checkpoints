@@ -681,12 +681,10 @@ fn write_intent(
     }
     let rendered = intent.to_json()?;
     let text = format!("{}\n", render_two_space(&rendered, 0));
-    #[cfg(target_os = "macos")]
     check_intent_size(intent, text.len())?;
     publish(text.as_bytes()).map_err(intent_record_failed)
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn preflight_intent_size(
     intent: &RestoreIntent,
 ) -> Result<(), checkpoint_format::CheckpointError> {
@@ -695,14 +693,22 @@ pub(crate) fn preflight_intent_size(
     check_intent_size(intent, render_two_space(&rendered, 0).len() + 1)
 }
 
-#[cfg(target_os = "macos")]
 fn check_intent_size(
     intent: &RestoreIntent,
     encoded_bytes: usize,
 ) -> Result<(), checkpoint_format::CheckpointError> {
-    use checkpoint_fs::ByteBudget;
+    check_intent_size_with_limit(
+        intent,
+        encoded_bytes,
+        checkpoint_fs::ByteBudget::RESTORE_INTENT.bytes as usize,
+    )
+}
 
-    let limit = ByteBudget::RESTORE_INTENT.bytes as usize;
+fn check_intent_size_with_limit(
+    intent: &RestoreIntent,
+    encoded_bytes: usize,
+    limit: usize,
+) -> Result<(), checkpoint_format::CheckpointError> {
     let mut largest = encoded_bytes;
     if intent.phase == RestorePhase::Rescued && encoded_bytes <= limit {
         // Check the later phases before the first live effect. Deleting and
@@ -853,7 +859,18 @@ fn read_record(
     dir: &checkpoint_fs::PlatformRootedDir,
     rel: &str,
 ) -> std::io::Result<RestoreInspection> {
-    match dir.read_file_bounded(rel, checkpoint_fs::budget::ByteBudget::RESTORE_INTENT) {
+    let policy = checkpoint_fs::budget::BudgetPolicy::from_env()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    read_record_with_policy(dir, rel, &policy)
+}
+
+fn read_record_with_policy(
+    dir: &checkpoint_fs::PlatformRootedDir,
+    rel: &str,
+    policy: &checkpoint_fs::budget::BudgetPolicy,
+) -> std::io::Result<RestoreInspection> {
+    let budget = policy.apply(checkpoint_fs::budget::ByteBudget::RESTORE_INTENT);
+    match dir.read_file_bounded(rel, budget) {
         Ok(None) => Ok(RestoreInspection::None),
         Ok(Some(bytes)) => {
             // STRICT DECODING: from_utf8_lossy turns corrupt
@@ -880,6 +897,12 @@ fn read_record(
                     Err(reason) => RestoreInspection::Unreadable { reason },
                 }),
             }
+        }
+        Err(e) if e.code == "fs/budget-exceeded" => {
+            let hint = checkpoint_fs::budget::override_hint(budget.role);
+            Ok(RestoreInspection::Unreadable {
+                reason: format!("{e}; {hint}"),
+            })
         }
         Err(e) => Err(std::io::Error::other(e.to_string())),
     }
@@ -922,3 +945,6 @@ pub use advice::{
     interrupted_restore_advice, interrupted_restore_advice_for_history, release_record_by_hand,
     unreadable_intent_advice, BlockedAdvice, Resolution,
 };
+
+#[cfg(test)]
+mod tests;

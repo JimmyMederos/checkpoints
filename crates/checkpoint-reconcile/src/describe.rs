@@ -7,10 +7,10 @@ mod observation;
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) use intent::open_control_dir;
+pub(crate) use intent::preflight_intent_size;
 #[cfg(target_os = "macos")]
 pub(crate) use intent::{
-    inspect_control_at, intent_record_failed, open_control_at, preflight_intent_size,
-    record_completed_intent,
+    inspect_control_at, intent_record_failed, open_control_at, record_completed_intent,
 };
 
 pub use husks::{apply_emptied_report, derive_emptied_directories, EmptiedReport};

@@ -244,8 +244,15 @@ and `ckpt show`.
   another directory beside it runs), and `fork`, `overwrite`, `delete`, `undo`, `redo` and a
   pointer-only `load`: `ws/interrupted-restore-present`,
   `head/interrupted-restore-present`, `restore/incomplete-restore-present`), until resolved with `--continue` or `--abort`
-  (next section). A restore record that cannot be read blocks the same way
-  (`restore/intent-unreadable`) and is never overwritten.
+  (next section). A restore record that cannot be read — including one larger
+  than the 64 MiB `restore-intent` read budget — blocks the same way
+  (`restore/intent-unreadable`) with the move-aside steps and is never
+  overwritten; raising that role with
+  `CHECKPOINT_RS_BUDGET_OVERRIDES="restore-intent=<bytes>"` (see
+  [`STORE-FORMAT.md`](STORE-FORMAT.md) §10) lets an existing oversized record
+  be read. A restore whose planned record would exceed that 64 MiB limit
+  refuses before taking a rescue (`restore/intent-too-large`, `details.bytes`,
+  `details.limit`) and changes nothing.
 - **A restore that would refuse part way refuses first.** On every platform, a
   `load`, `take` or `restore-files` whose plan already holds a refusal changes
   nothing, `--dry-run` included: it deletes no file, writes none and makes no

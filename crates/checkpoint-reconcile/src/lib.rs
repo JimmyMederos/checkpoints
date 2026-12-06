@@ -131,7 +131,6 @@ pub struct RescueRef {
 /// `null`. The default covers store rescue identities: a validated ASCII
 /// head of at most 128 bytes, with a serial of at most 64 hex digits in the
 /// `head@serial` reference and a 64-digit record ID.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy)]
 pub struct RescueIdentityBudget {
     pub reference: usize,
@@ -139,7 +138,6 @@ pub struct RescueIdentityBudget {
     pub id: usize,
 }
 
-#[cfg(target_os = "macos")]
 impl Default for RescueIdentityBudget {
     fn default() -> Self {
         Self {
@@ -159,11 +157,10 @@ impl Default for RescueIdentityBudget {
 pub trait RescueSink {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
 
-    /// A read-only upper bound for identities this sink can return. macOS
-    /// reserves that space in every intent phase before allowing capture to
-    /// publish anything. Sinks with a different identity format declare its
-    /// encoded bounds here.
-    #[cfg(target_os = "macos")]
+    /// A read-only upper bound for identities this sink can return. The
+    /// executor reserves that space in every intent phase before allowing
+    /// capture to publish anything. Sinks with a different identity format
+    /// declare its encoded bounds here.
     fn intent_identity_budget(&self) -> RescueIdentityBudget {
         RescueIdentityBudget::default()
     }
