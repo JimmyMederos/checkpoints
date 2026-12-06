@@ -575,8 +575,33 @@ impl<'a> Run<'a> {
         }
         drop(tree);
         if let Err(err) = trash.parent.rename_noreplace(&trash.name, &trash.rel()) {
+            // The tree that was checked may no longer be at its path (moved,
+            // removed, or taken by another run). Then the record is not put
+            // back to `ready`: a ready record with no tree has no way out, and
+            // the message says what is there (H170).
+            // A mount point cannot be renamed, and is still there.
+            let is_mount = checkpoint_fs::mounts::is_mount_point(&canonical).unwrap_or(false);
+            let in_place = is_mount
+                || trash
+                    .parent
+                    .open_child_root(&trash.name)
+                    .is_ok_and(|dir| dir.identity() == identity);
+            if !in_place {
+                let state = self.current().state;
+                return Err(refusal(
+                    "ws/trash-rename-failed",
+                    format!(
+                        "could not move {} into the trash area: {}. The tree that was checked is \
+                         no longer at {}, so its record was not put back to ready (it says {state}). \
+                         Look with `ckpt ws list`; a reclaiming record is finished or reported by \
+                         `ckpt ws reclaim {} --yes`",
+                        record.path, err.message, record.path, record.name
+                    ),
+                    JsonObject::from([("code", JsonValue::from(err.code))]),
+                ));
+            }
             let rolled = self.rollback_intent();
-            if checkpoint_fs::mounts::is_mount_point(&canonical).unwrap_or(false) {
+            if is_mount {
                 return Err(refusal(
                     "ws/tree-is-mount",
                     format!(
@@ -745,29 +770,51 @@ impl<'a> Run<'a> {
             .map(|_| ())
     }
 
-    /// Put the record back to `ready` after a rename that did not happen.
+    /// Put the record back to `ready` after a rename that did not happen, or
+    /// one undone. Only while this run's own intent stands and nothing has
+    /// been deleted ([`may_roll_back`]): a record another run moved on
+    /// (`deleting`, `reclaimed`, quarantined, held, ready again) is left as
+    /// it is and the answer is `ws/busy` (H170).
     fn rollback_intent(&self) -> Result<(), CheckpointError> {
         let op = self.op.clone();
         let stale = self.stale.is_some();
+        let (_, cleanup) = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if !may_roll_back(r, &op) {
+                    return Err(changed_under_run(
+                        r,
+                        PHASE_INTENT,
+                        "it was not put back to ready",
+                    ));
+                }
+                let cleanup = r.reclaim.as_ref().and_then(|i| i.vcs_cleanup.clone());
+                r.state = STATE_READY.to_string();
+                r.reclaim = None;
+                // A stale reclaim stopped because the tree is in use or
+                // changed: it is not done with, whatever its release said.
+                if stale {
+                    r.released_at = None;
+                }
+                Ok(cleanup)
+            })?;
         // The tree is back at its path: a quarantine lock of this operation
         // goes (only that one; H114).
-        if let Some(cleanup) = self.current().reclaim.and_then(|i| i.vcs_cleanup) {
+        if let Some(cleanup) = cleanup {
             super::cleanup::quarantine_unlock(&cleanup, &self.record.workspace_id, &op);
         }
-        self.registry
-            .update("ws-reclaim", &self.record.workspace_id, |r| {
-                if r.reclaim.as_ref().is_some_and(|i| i.op == op) {
-                    r.state = STATE_READY.to_string();
-                    r.reclaim = None;
-                    // A stale reclaim stopped because the tree is in use or
-                    // changed: it is not done with, whatever its release said.
-                    if stale {
-                        r.released_at = None;
-                    }
-                }
-                Ok(())
-            })
-            .map(|_| ())
+        Ok(())
+    }
+
+    /// The record as it stands now, read again (never the plan's copy, and
+    /// never a fallback to it when the registry cannot be read).
+    fn reread(&self) -> Result<Option<Record>, CheckpointError> {
+        Ok(self
+            .registry
+            .list()?
+            .records
+            .into_iter()
+            .find(|r| r.workspace_id == self.record.workspace_id))
     }
 
     fn open_trash_area(
@@ -863,13 +910,36 @@ impl<'a> Run<'a> {
         recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let resumed_deleting = phase == PHASE_DELETING;
+        // The record as it stands now, not as the plan saw it: it must still
+        // be this run's operation at the phase the run planned with. Anything
+        // else is another run's doing, and this one stops with the tree where
+        // it is and nothing deleted (H170).
+        let now = match self.reread()? {
+            Some(now) if still_at(&now, &self.op, phase) => now,
+            other => {
+                let why = format!(
+                    "the tree was left at {} and nothing was deleted",
+                    trash.path.display()
+                );
+                return Err(match other {
+                    Some(now) => changed_under_run(&now, phase, &why),
+                    None => refusal(
+                        "ws/busy",
+                        format!(
+                            "the record of {} is gone from the registry; {why}",
+                            self.record.name
+                        ),
+                        JsonObject::new(),
+                    ),
+                });
+            }
+        };
         // A stale reclaim quarantines; it deletes only through a purge. An
         // ordinary resume of one never deletes before its time. This run's
         // own mode decides first: `self.record` is the record as the run
         // began, before its intent (and `due_at`) was written.
         let quarantine = self.stale.is_some()
-            || self
-                .current()
+            || now
                 .reclaim
                 .as_ref()
                 .is_some_and(|info| info.due_at.is_some());
@@ -877,7 +947,7 @@ impl<'a> Run<'a> {
         // binary's `deleting` without `delete_started`) is purged again, never
         // finished here (H116).
         let purge_pending = phase == PHASE_PURGING
-            || (resumed_deleting && self.current().reclaim.as_ref().is_some_and(purge_not_begun));
+            || (resumed_deleting && now.reclaim.as_ref().is_some_and(purge_not_begun));
         if quarantine && !self.purging && (phase == PHASE_INTENT || purge_pending) {
             if self.stale.is_none() || purge_pending {
                 return Err(quarantine_pending(&self.record));
@@ -930,8 +1000,13 @@ impl<'a> Run<'a> {
             let (updated, ()) =
                 self.registry
                     .update("ws-reclaim", &self.record.workspace_id, |r| {
+                        // Only from the phase this run planned with: a
+                        // record another run moved on is not taken (H170).
+                        if !still_at(r, &self.op, phase) {
+                            return Err(changed_under_run(r, phase, "nothing was deleted"));
+                        }
                         match r.reclaim.as_mut() {
-                            Some(info) if info.op == self.op && r.state == STATE_RECLAIMING => {
+                            Some(info) => {
                                 info.phase = PHASE_DELETING.to_string();
                                 // Resumed: what was deleted before is only in
                                 // the earlier parts (kept). Fresh: nothing is
@@ -1483,6 +1558,14 @@ impl<'a> Run<'a> {
                             // Nothing is deleted yet: the purge's tip is the
                             // whole tree the delete is verified against.
                             info.record_rescue_tip(tip, true, purged_totals);
+                        } else if state != STATE_RECLAIMING || info.phase != PHASE_DELETING {
+                            // The first unlink is recorded only from the
+                            // `deleting` this run wrote or resumed (H170).
+                            return Err(refusal(
+                                "ws/busy",
+                                "the reclaim record changed under this run",
+                                JsonObject::new(),
+                            ));
                         }
                         info.delete_started = true;
                         info.history_snapshot = snapshot.map(str::to_string);
@@ -1761,7 +1844,7 @@ impl<'a> Run<'a> {
             .registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 match r.reclaim.as_mut() {
-                    Some(info) if info.op == self.op => {
+                    Some(info) if info.op == self.op && r.state == STATE_RECLAIMING => {
                         info.phase = PHASE_DONE.to_string();
                         info.reclaimed_at = Some(now.clone());
                         info.bytes_freed = Some(freed);
@@ -2258,6 +2341,46 @@ pub fn purge(
     Ok(report)
 }
 
+/// May a run of operation `op` put this record back to `ready`? Only while
+/// its intent stands as it wrote it: `reclaiming`, phase `intent`, nothing
+/// deleted. A second run that resumed the same operation and moved it on
+/// must not be undone by the first (H170).
+pub(crate) fn may_roll_back(record: &Record, op: &str) -> bool {
+    record.state == STATE_RECLAIMING
+        && record
+            .reclaim
+            .as_ref()
+            .is_some_and(|i| i.op == op && i.phase == PHASE_INTENT && !i.delete_started)
+}
+
+/// Does the record still stand where a run of operation `op` planned from:
+/// `reclaiming`, this operation, at `phase`? (H170)
+pub(crate) fn still_at(record: &Record, op: &str, phase: &str) -> bool {
+    record.state == STATE_RECLAIMING
+        && record
+            .reclaim
+            .as_ref()
+            .is_some_and(|i| i.op == op && i.phase == phase)
+}
+
+/// `ws/busy` for a record that is no longer where this run left it.
+fn changed_under_run(record: &Record, expected_phase: &str, what: &str) -> CheckpointError {
+    let phase = record.reclaim.as_ref().map_or("none", |i| i.phase.as_str());
+    refusal(
+        "ws/busy",
+        format!(
+            "the reclaim record of {} changed under this run (it says {}, phase {phase}, not \
+             reclaiming, phase {expected_phase}): another run acted on it; {what}. Look with \
+             `ckpt ws list`",
+            record.name, record.state
+        ),
+        JsonObject::from([(
+            "workspace_id",
+            JsonValue::from(record.workspace_id.as_str()),
+        )]),
+    )
+}
+
 /// A stale purge that stopped before its delete began: `purging`, or the
 /// `deleting` an older binary recorded before its last look, with
 /// `delete_started` still false. It is purged again with every check, or
@@ -2437,3 +2560,7 @@ fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {
         detail: None,
     })
 }
+
+#[cfg(test)]
+#[path = "engine/tests.rs"]
+mod tests;

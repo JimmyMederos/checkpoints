@@ -1,0 +1,289 @@
+//! The phase checks on the reclaim's registry transitions (HAZARDS H170):
+//! a run puts a record back to `ready`, or records `deleting`, only from the
+//! phase it planned with, never over what another run made of the record.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+use crate::registry::AdoptRequest;
+
+const OP: &str = "0123456789abcdef";
+const OTHER_OP: &str = "fedcba9876543210";
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(tag: &str) -> Sandbox {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-reclaim-engine-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("store")).unwrap();
+        Sandbox(dir)
+    }
+
+    fn registry(&self) -> Registry {
+        Registry::open(self.0.join("store"))
+    }
+
+    /// A registered workspace whose record says `state` with a reclaim of
+    /// `op` at `phase`.
+    fn workspace(&self, state: &str, info: Option<ReclaimInfo>) -> (Registry, Record) {
+        let tree = self.0.join("alpha");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("file.txt"), "payload").unwrap();
+        let registry = self.registry();
+        let adopted = registry
+            .adopt(AdoptRequest {
+                tree: &tree,
+                name: None,
+                project_id: Some("demo"),
+            })
+            .unwrap();
+        let (record, ()) = registry
+            .update("test", &adopted.record.workspace_id, |r| {
+                r.state = state.to_string();
+                r.reclaim = info.clone();
+                Ok(())
+            })
+            .unwrap();
+        (registry, record)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn info(op: &str, phase: &str, delete_started: bool) -> ReclaimInfo {
+    ReclaimInfo {
+        op: op.into(),
+        phase: phase.into(),
+        trash_path: format!("/x/.ckpt-trash/{op}"),
+        dir_identity: Some("64768:1234".into()),
+        ignore_digest: None,
+        delete_started,
+        history_snapshot: None,
+        gate_passed: false,
+        rescue_checkpoint: Some("c".repeat(64)),
+        started_at: "2026-12-06T00:00:00.000Z".into(),
+        reclaimed_at: None,
+        keep_branch: false,
+        saved_files: 1,
+        saved_bytes: 7,
+        ignored_files: 0,
+        ignored_bytes: 0,
+        bytes_freed: None,
+        vcs_cleanup: None,
+        note: None,
+        due_at: None,
+        git: None,
+        rescue_checkpoints: vec!["c".repeat(64)],
+        parent_identity: None,
+        inside_workspace: None,
+    }
+}
+
+fn record(state: &str, info: Option<ReclaimInfo>) -> Record {
+    Record {
+        workspace_id: "ws-00ff".into(),
+        name: "alpha".into(),
+        path: "/x/alpha".into(),
+        project_id: None,
+        base_checkpoint: None,
+        base_vcs_rev: None,
+        policy_hash: None,
+        backend: "adopted".into(),
+        state: state.into(),
+        created_at: "2026-12-06T00:00:00.000Z".into(),
+        last_seen_at: "2026-12-06T00:00:00.000Z".into(),
+        rescue_head: None,
+        released_at: None,
+        session: None,
+        marker_nonce: "n".into(),
+        reclaim: info,
+        restore: None,
+        create: None,
+        recycle: None,
+        recycled_from: None,
+    }
+}
+
+fn identity() -> StoreIdentity {
+    StoreIdentity {
+        project_id: String::new(),
+        root_id: String::new(),
+    }
+}
+
+#[test]
+fn only_the_runs_own_intent_with_nothing_deleted_may_be_rolled_back() {
+    let reclaiming = |i| record(STATE_RECLAIMING, Some(i));
+    assert!(may_roll_back(
+        &reclaiming(info(OP, PHASE_INTENT, false)),
+        OP
+    ));
+    // Another run resumed the operation and moved it on.
+    assert!(!may_roll_back(
+        &reclaiming(info(OP, PHASE_DELETING, false)),
+        OP
+    ));
+    assert!(!may_roll_back(
+        &reclaiming(info(OP, PHASE_INTENT, true)),
+        OP
+    ));
+    assert!(!may_roll_back(&reclaiming(info(OP, PHASE_DONE, false)), OP));
+    assert!(!may_roll_back(
+        &reclaiming(info(OP, PHASE_PURGING, false)),
+        OP
+    ));
+    // Another operation, or none.
+    assert!(!may_roll_back(
+        &reclaiming(info(OTHER_OP, PHASE_INTENT, false)),
+        OP
+    ));
+    assert!(!may_roll_back(&record(STATE_RECLAIMING, None), OP));
+    // Not reclaiming any more, whatever the phase says.
+    for state in [STATE_READY, STATE_RECLAIMED, STATE_QUARANTINED, STATE_HELD] {
+        assert!(
+            !may_roll_back(&record(state, Some(info(OP, PHASE_INTENT, false))), OP),
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn a_record_is_still_at_a_phase_only_when_state_operation_and_phase_all_agree() {
+    let at = |state: &str, i| record(state, Some(i));
+    assert!(still_at(
+        &at(STATE_RECLAIMING, info(OP, PHASE_INTENT, false)),
+        OP,
+        PHASE_INTENT
+    ));
+    assert!(still_at(
+        &at(STATE_RECLAIMING, info(OP, PHASE_DELETING, true)),
+        OP,
+        PHASE_DELETING
+    ));
+    assert!(still_at(
+        &at(STATE_RECLAIMING, info(OP, PHASE_PURGING, false)),
+        OP,
+        PHASE_PURGING
+    ));
+    // The phase moved on under the run.
+    assert!(!still_at(
+        &at(STATE_RECLAIMING, info(OP, PHASE_DELETING, false)),
+        OP,
+        PHASE_INTENT
+    ));
+    assert!(!still_at(
+        &at(STATE_RECLAIMING, info(OP, PHASE_DONE, false)),
+        OP,
+        PHASE_DELETING
+    ));
+    // Another operation, another state, no reclaim.
+    assert!(!still_at(
+        &at(STATE_RECLAIMING, info(OTHER_OP, PHASE_INTENT, false)),
+        OP,
+        PHASE_INTENT
+    ));
+    assert!(!still_at(
+        &at(STATE_RECLAIMED, info(OP, PHASE_DONE, false)),
+        OP,
+        PHASE_DONE
+    ));
+    assert!(!still_at(
+        &at(STATE_QUARANTINED, info(OP, PHASE_INTENT, false)),
+        OP,
+        PHASE_INTENT
+    ));
+    assert!(!still_at(&record(STATE_READY, None), OP, PHASE_INTENT));
+}
+
+/// The issue #61 interleaving at the registry: the first run's rollback
+/// meets a record a second run of the same operation moved on. It must not
+/// put it back to `ready`.
+#[test]
+fn a_rollback_over_a_record_another_run_moved_on_refuses_and_writes_nothing() {
+    let ident = identity();
+    for (state, phase, started) in [
+        (STATE_RECLAIMING, PHASE_DELETING, false),
+        (STATE_RECLAIMING, PHASE_DELETING, true),
+        (STATE_RECLAIMED, PHASE_DONE, true),
+    ] {
+        let sb = Sandbox::new("rollback-refused");
+        let (registry, before) = sb.workspace(state, Some(info(OP, phase, started)));
+        let run = Run::new(&registry, &ident, &before, OP);
+        let err = run.rollback_intent().expect_err("refused");
+        assert_eq!(err.code, "ws/busy", "{}", err.message);
+        assert!(
+            err.message.contains("not put back to ready"),
+            "{}",
+            err.message
+        );
+        let after = registry.resolve(&before.workspace_id).unwrap();
+        assert_eq!(after.state, state);
+        assert_eq!(after.reclaim, before.reclaim, "the record is as it was");
+    }
+}
+
+#[test]
+fn a_rollback_of_the_runs_own_intent_puts_the_record_back_to_ready() {
+    let ident = identity();
+    let sb = Sandbox::new("rollback-own");
+    let (registry, before) = sb.workspace(STATE_RECLAIMING, Some(info(OP, PHASE_INTENT, false)));
+    // A run of another operation cannot.
+    let other = Run::new(&registry, &ident, &before, OTHER_OP);
+    assert_eq!(other.rollback_intent().unwrap_err().code, "ws/busy");
+    assert_eq!(
+        registry.resolve(&before.workspace_id).unwrap().state,
+        STATE_RECLAIMING
+    );
+    // Its own run can.
+    let run = Run::new(&registry, &ident, &before, OP);
+    run.rollback_intent().unwrap();
+    let after = registry.resolve(&before.workspace_id).unwrap();
+    assert_eq!(after.state, STATE_READY);
+    assert!(after.reclaim.is_none());
+}
+
+/// `in_trash` reads the record again and refuses one that is not at the
+/// phase the run planned with; the plan's copy is never the answer.
+#[test]
+fn the_reread_sees_the_record_as_it_is_now_not_as_planned() {
+    let ident = identity();
+    let sb = Sandbox::new("reread");
+    let (registry, planned) = sb.workspace(STATE_RECLAIMING, Some(info(OP, PHASE_INTENT, false)));
+    let run = Run::new(&registry, &ident, &planned, OP);
+    // Another run moves it on after the plan.
+    registry
+        .update("test", &planned.workspace_id, |r| {
+            r.reclaim.as_mut().unwrap().phase = PHASE_DELETING.to_string();
+            Ok(())
+        })
+        .unwrap();
+    let now = run.reread().unwrap().expect("the record is there");
+    assert!(
+        still_at(&planned, OP, PHASE_INTENT),
+        "the plan's copy would pass"
+    );
+    assert!(
+        !still_at(&now, OP, PHASE_INTENT),
+        "the record as it is now does not"
+    );
+    let err = changed_under_run(&now, PHASE_INTENT, "nothing was deleted");
+    assert_eq!(err.code, "ws/busy");
+    assert!(
+        err.message
+            .contains("phase deleting, not reclaiming, phase intent"),
+        "{}",
+        err.message
+    );
+}

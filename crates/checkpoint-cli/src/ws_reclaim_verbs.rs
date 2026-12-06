@@ -277,8 +277,24 @@ fn reclaim_in_store(
     opened: &crate::store::OpenedStore,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let registry = reclaim_registry(&opened.root, yes && !dry_run)?;
+    let acting = yes && !dry_run;
+    let registry = reclaim_registry(&opened.root, acting)?;
     let record = registry.resolve(selector)?;
+    // One reclaim of a workspace at a time, held from before the plan is made
+    // until the run returns (HAZARDS H170). A look takes nothing.
+    let _lock = if acting {
+        Some(registry.reclaim_lock(&record.workspace_id)?)
+    } else {
+        None
+    };
+    // The record as it is now that no other reclaim can be changing it.
+    let record = if acting {
+        let record = registry.resolve(&record.workspace_id)?;
+        checkpoint_format::seam::pause_point("ws-reclaim:locked-before-plan");
+        record
+    } else {
+        record
+    };
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let options = ReclaimOptions {
         keep_branch: parsed.flag_bool("keep-branch"),
