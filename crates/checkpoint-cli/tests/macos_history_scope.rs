@@ -24,7 +24,7 @@ impl Project {
         let project = Self {
             tree: scratch.0.join("tree"),
             store: scratch.0.join("store"),
-            scratch: scratch,
+            scratch,
         };
         fs::create_dir_all(project.tree.join("src")).unwrap();
         fs::write(project.tree.join("src/file"), b"first save").unwrap();
