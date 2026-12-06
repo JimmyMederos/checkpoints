@@ -416,7 +416,7 @@ fn same_record_id_in_two_shards_recovers_deterministically() {
     );
 
     // Prefix --ref deduplicates the same id (does NOT refuse as ambiguous),
-    // recovers canonical copy, and notes the duplicate in `00/`.
+    // recovers canonical copy, and notes the unread extra file in `00/`.
     let out_prefix = dir.path().join("out-prefix");
     let (code, stdout, stderr) = run_bin(
         &[
@@ -431,8 +431,10 @@ fn same_record_id_in_two_shards_recovers_deterministically() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
-        stderr.contains("warning:") && stderr.contains("\"00\"") && stderr.contains("\"b9\""),
-        "must warn about duplicate wrong-shard copy: {stderr}"
+        stderr.contains("warning:")
+            && stderr.contains("another file named for this id in shard \"00\" (not read)")
+            && stderr.contains("\"b9\""),
+        "must warn honestly that extra file was not read: {stderr}"
     );
     assert_eq!(
         std::fs::read(out_prefix.join("dup.txt")).unwrap(),

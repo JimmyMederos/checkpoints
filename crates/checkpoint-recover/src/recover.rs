@@ -18,7 +18,7 @@ use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::{validate_rel_path, ByteBudget, PlatformRootedDir, PublishOptions};
 
 use crate::receipt::{render_receipt, BadEntry, Receipt};
-use crate::store::{js_display, StoreRoot};
+use crate::store::{js_display, RecordRow, StoreRoot};
 use crate::{slice12, RecoverError};
 
 // Unit tests can force a namespace swap after acquiring the output handle,
@@ -90,7 +90,29 @@ pub fn recover(
 ) -> Result<Outcome, RecoverError> {
     let store_root = StoreRoot::open(store)?;
     let resolved = store_root.resolve_record(policy, reference)?;
-    let found = &resolved.row;
+    let warnings = resolved.warnings;
+    recover_resolved(
+        &store_root,
+        &resolved.row,
+        out,
+        verify_only,
+        policy,
+        allow_privileged_modes,
+        warnings.clone(),
+    )
+    .map_err(|err| err.with_warnings(warnings))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_resolved(
+    store_root: &StoreRoot,
+    found: &RecordRow,
+    out: Option<&Path>,
+    verify_only: bool,
+    policy: &BudgetPolicy,
+    allow_privileged_modes: bool,
+    warnings: Vec<String>,
+) -> Result<Outcome, RecoverError> {
     let record = &found.record;
 
     let lanes = record.get("lanes").and_then(JsonValue::as_object);
@@ -430,7 +452,7 @@ pub fn recover(
         receipt,
         receipt_json,
         exit_code,
-        warnings: resolved.warnings,
+        warnings,
     })
 }
 

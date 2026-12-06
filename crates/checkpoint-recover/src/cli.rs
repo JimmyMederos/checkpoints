@@ -161,15 +161,16 @@ Options:
                    and exit 1 while healthy records are still listed.
   --ref <id>       the checkpoint to recover: a full 64-hex id (read directly
                    by sharded path without scanning other records, falling
-                   back to other shards only on a miss or damaged direct copy)
-                   or any unique prefix of it (the serial ckpt prints works;
-                   scans candidate names across every 2-hex shard without
-                   reading unrelated records). Every chosen record's schema,
-                   hashes, and filename binding are verified; a valid record
-                   in the wrong shard is recovered with a stderr warning,
-                   while a damaged or wrong-filename record (with no valid
-                   copy elsewhere), an unreadable or symlinked 2-hex shard on
-                   a prefix scan, or an ambiguous prefix is refused.
+                   back to other directories under records/ only on a miss or
+                   damaged direct copy) or any unique prefix of it (the serial
+                   ckpt prints works; scans candidate names across every real
+                   directory directly under records/ without reading unrelated
+                   records). Every chosen record's schema, hashes, and
+                   filename binding are verified; a valid record in the wrong
+                   directory is recovered with a stderr warning, while a
+                   damaged or wrong-filename record (with no valid copy
+                   elsewhere), an unreadable or symlinked directory on a
+                   prefix scan, or an ambiguous prefix is refused.
   --out <dir>      write the files into <dir>, which must not exist yet and
                    must not be inside the store. Without --out it is a dry
                    run: every file is read and checked, the receipt is
@@ -359,10 +360,13 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     }
 }
 
-/// The error path: message on stderr, exit 1. (The original script also
-/// printed a stack trace; the contract matches on
-/// the message text and the exit code, not the trace.)
+/// The error path: print any resolution warnings first so the operator sees
+/// which record file was used before a later failure, then the error message
+/// on stderr, exit 1.
 fn fail(err: &RecoverError) -> i32 {
+    for warning in &err.warnings {
+        eprintln!("{warning}");
+    }
     eprintln!("{}", err.message);
     1
 }

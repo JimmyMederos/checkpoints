@@ -153,19 +153,47 @@ fn symlinked_other_shard_refuses_full_id_fallback_and_never_follows() {
     assert_never_served(&stdout, &stderr);
 
     // Case 2: damaged canonical copy -> D3 fallback hits symlinked other shard,
-    // refuses fs/type-mismatch, and never follows the link.
+    // refuses naming BOTH the damaged direct copy and the symlink (N4), and
+    // never follows the link.
     put_record(&store, &sentinel_id, r#"{"schema_version":"1.0""#);
     let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(stdout, "");
     assert!(
-        stderr.contains("fs/type-mismatch"),
-        "D3 fallback must refuse symlinked other shard typed: {stderr}"
+        stderr.contains("fs/type-mismatch") && stderr.contains("json/malformed"),
+        "D3 fallback refusal must mention both damaged record and symlink: {stderr}"
     );
     assert_never_served(&stdout, &stderr);
 
+    // Case 3: a symlinked non-2-hex directory (e.g. `records/backup`) must also
+    // refuse fs/type-mismatch on --ref (full and prefix) and --list, never followed.
+    std::fs::remove_file(store.join("records").join(other_shard)).unwrap();
+    std::fs::remove_file(
+        store
+            .join("records")
+            .join(&sentinel_id[..2])
+            .join(format!("{sentinel_id}.json")),
+    )
+    .unwrap();
+    symlink(&outside_shard, store.join("records/backup")).unwrap();
+    for extra in [
+        vec!["--ref", sentinel_id.as_str()],
+        vec!["--ref", &sentinel_id[..4]],
+        vec!["--list"],
+    ] {
+        let base = store_args(&store);
+        let argv: Vec<&str> = base.iter().map(String::as_str).chain(extra).collect();
+        let (code, stdout, stderr) = run_bin(&argv, dir.path(), &[]);
+        assert_eq!(code, 1, "argv {argv:?}: stdout: {stdout} stderr: {stderr}");
+        assert!(
+            stderr.contains("fs/type-mismatch"),
+            "symlinked non-2-hex dir must refuse typed: {stderr}"
+        );
+        assert_never_served(&stdout, &stderr);
+    }
+
     // Direct --ref to the honest record still hits the fast path without
-    // touching the symlinked shard.
+    // touching the symlinked directory.
     let args = store_args(&store);
     let args: Vec<&str> = args
         .iter()

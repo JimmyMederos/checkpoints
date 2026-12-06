@@ -9,6 +9,8 @@
 mod common;
 #[path = "damaged_records/fallback_and_prefix.rs"]
 mod fallback_and_prefix;
+#[path = "damaged_records/renamed_shards.rs"]
+mod renamed_shards;
 
 use std::path::Path;
 use std::process::Command;
@@ -82,7 +84,7 @@ fn stray_ds_store_at_records_root_does_not_block_ref_or_list() {
     std::fs::write(store.join("records/.DS_Store"), b"macOS Finder junk").unwrap();
     std::fs::write(store.join("records/README.txt"), b"notes").unwrap();
     std::fs::create_dir(store.join("records/notes")).unwrap();
-    std::fs::write(store.join("records/notes/ignored.json"), b"not json{").unwrap();
+    std::fs::write(store.join("records/notes/note.txt"), b"not a record").unwrap();
     std::fs::write(
         store.join("records").join(&id[..2]).join(".DS_Store"),
         b"junk",

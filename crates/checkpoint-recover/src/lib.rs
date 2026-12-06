@@ -46,19 +46,21 @@
 //!    discipline; an armed walk-role override is recorded on the receipt,
 //!    conditionally). Full 64-hex `--ref` ids read
 //!    `records/<id[..2]>/<id>.json` directly without scanning other records,
-//!    falling back to other shards only after a miss, a damaged direct copy,
-//!    or a plain non-directory at `records/<id[..2]>` so a valid record in
-//!    another shard stays recoverable with a warning. Every record chosen by
-//!    full or prefix `--ref`, or listed as healthy by `--list`, passes
-//!    `assert_supported_schema`, `verify_record` (both `id` and `integrity`),
-//!    and filename binding (`record/misfiled`). Prefix `--ref` scans candidate
-//!    names across every 2-hex shard (without reading unrelated records) so a
-//!    wrong-shard record sharing a prefix is never hidden, refuses if any
-//!    2-hex shard directory cannot be read (including symlinks), skips plain
-//!    non-directory 2-hex entries, malformed `.json` names, and non-record
-//!    stray entries via the capped `skipped:` collector without failing, and
-//!    refuses ambiguous prefixes; `--list` isolates unreadable or damaged
-//!    records so healthy checkpoints stay reachable.
+//!    falling back to other directories under `records/` only after a miss, a
+//!    damaged direct copy, or a plain non-directory at `records/<id[..2]>` so
+//!    a valid record in another directory stays recoverable with a warning.
+//!    Every record chosen by full or prefix `--ref`, or listed as healthy by
+//!    `--list`, passes `assert_supported_schema`, `verify_record` (both `id`
+//!    and `integrity`), and filename binding (`record/misfiled`). Prefix
+//!    `--ref` scans candidate names across every real directory directly under
+//!    `records/` (one level deep, without reading unrelated records) so a
+//!    misplaced record sharing a prefix is never hidden, refuses if any
+//!    directory cannot be read or is a symlink, skips plain non-directory
+//!    entries, malformed `.json` names, and non-record stray entries via the
+//!    capped `skipped:` collector without failing, and refuses ambiguous
+//!    prefixes; `--list` scans every real directory directly under `records/`
+//!    and isolates unreadable or damaged records so healthy checkpoints stay
+//!    reachable.
 //! 3. **setuid/setgid bits are stripped by default.** A recovered tree must
 //!    not hand the operator privileged executables minted by a store they
 //!    did not write. The sticky bit survives (it is not privilege
@@ -151,13 +153,24 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverError {
     pub message: String,
+    /// Non-fatal resolution warnings gathered before the failure (for example,
+    /// which wrong-shard record copy was chosen before a later manifest or
+    /// output error), so callers can still print them before reporting the
+    /// failure.
+    pub warnings: Vec<String>,
 }
 
 impl RecoverError {
     pub fn new(message: impl Into<String>) -> Self {
         RecoverError {
             message: message.into(),
+            warnings: Vec::new(),
         }
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
     }
 }
 
