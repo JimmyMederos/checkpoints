@@ -121,42 +121,281 @@ fn selection_is_exact_or_subtree_never_substring() {
     assert!(in_selection(&[String::new()], "anything/at/all"));
 }
 
-#[test]
-fn star_and_globstar_keep_the_frozen_line_terminator_distinction() {
-    assert!(ignore_matches("a\nb", "*"));
-    assert!(!ignore_matches("a\nb", "**"));
-    assert!(!ignore_matches("a\u{2028}b", "**/b"));
-    assert!(ignore_matches("a/b", "***"));
-}
+const LINE_TERMINATORS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
 
 #[test]
-fn implicit_prefix_and_descendant_tail_do_not_cross_line_terminators() {
-    for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
-        assert!(!ignore_matches(&format!("build/a{terminator}b"), "build"));
-        assert!(!ignore_matches(&format!("a{terminator}/b"), "b"));
+fn line_terminators_match_across_unanchored_anchored_globstar_and_descendants() {
+    for t in LINE_TERMINATORS {
+        // Unanchored literal: prefix and descendant tail cross line terminators.
+        assert!(ignore_matches(&format!("secret/a{t}b"), "secret"));
+        assert!(ignore_matches(&format!("secret/sub{t}dir/leaf"), "secret"));
+        assert!(ignore_matches(&format!("d{t}x/secret"), "secret"));
+        assert!(ignore_matches(&format!("d{t}x/secret/a{t}b"), "secret"));
+        assert!(ignore_matches(&format!("d{t}x/.env"), ".env"));
+        assert!(ignore_matches(&format!("d{t}x/secretname"), "secretname"));
+        assert!(ignore_matches(&format!("d{t}x/docs/api/y{t}z"), "docs/api"));
+        assert!(!ignore_matches(&format!("secretive/a{t}b"), "secret"));
+        assert!(!ignore_matches(&format!("d{t}x/other"), "secret"));
+
+        // Anchored literal and trailing slash: descendant tail crosses line
+        // terminators, while root anchoring stays strict.
+        assert!(ignore_matches(&format!("secret/a{t}b"), "/secret"));
+        assert!(ignore_matches(&format!("secret/a{t}b"), "/secret/"));
+        assert!(ignore_matches(&format!("secret/a{t}b"), "secret/"));
+        assert!(ignore_matches(&format!("secret/sub{t}dir/leaf"), "/secret"));
+        assert!(!ignore_matches(&format!("d{t}x/secret"), "/secret"));
+        assert!(!ignore_matches(&format!("d{t}x/secret/a{t}b"), "/secret"));
+        assert!(ignore_matches(&format!("a/b/c{t}d"), "/a/b"));
+        assert!(!ignore_matches(&format!("x{t}/a/b"), "/a/b"));
+
+        // Single-segment `*` crosses line terminators within a name and
+        // unanchored `*.key` matches inside directories containing line
+        // terminators, but `*` still never crosses `/`.
+        assert!(ignore_matches(&format!("a{t}b"), "*"));
+        assert!(ignore_matches(&format!("a{t}b.key"), "*.key"));
+        assert!(ignore_matches(&format!("d{t}x/app.key"), "*.key"));
+        assert!(ignore_matches(&format!("d{t}x/a{t}b.key"), "*.key"));
+        assert!(ignore_matches(&format!("d{t}x/dir.key/leaf{t}z"), "*.key"));
+        assert!(ignore_matches(&format!("src/a{t}b.key"), "src/*.key"));
+        assert!(ignore_matches(&format!("d{t}x/src/a{t}b.key"), "src/*.key"));
+        assert!(!ignore_matches(
+            &format!("src/sub{t}dir/a.key"),
+            "src/*.key"
+        ));
+        assert!(!ignore_matches("a/b", "a*b"));
+        assert!(!ignore_matches(&format!("a{t}/b"), "a*b"));
+        assert!(!ignore_matches(&format!("a/b{t}"), "a*b"));
+
+        // `?` stays a literal character (never matches `/` or line terminators).
+        assert!(!ignore_matches("a/c", "a?c"));
+        assert!(!ignore_matches(&format!("a{t}c"), "a?c"));
+        assert!(ignore_matches(&format!("d{t}x/a?c/z{t}w"), "a?c"));
+
+        // `**` (and `***`) crosses both `/` and line terminators, while
+        // `**/temp` still requires a leading `/`.
+        assert!(ignore_matches(&format!("a{t}b"), "**"));
+        assert!(ignore_matches(&format!("a{t}b/c{t}d"), "**"));
+        assert!(ignore_matches(&format!("a{t}b"), "***"));
+        assert!(ignore_matches(&format!("a{t}b/temp"), "**/temp"));
+        assert!(ignore_matches(&format!("a{t}b/temp/c{t}d"), "**/temp"));
+        assert!(!ignore_matches("temp", "**/temp"));
+        assert!(!ignore_matches(&format!("a{t}temp"), "**/temp"));
+        assert!(ignore_matches(&format!("a/x{t}y/b"), "a/**/b"));
+        assert!(ignore_matches(&format!("a/x{t}y/b/c{t}d"), "/a/**/b"));
+        assert!(ignore_matches(&format!("d{t}x/a/y{t}z/b"), "a/**/b"));
+        assert!(!ignore_matches(&format!("d{t}x/a/y{t}z/b"), "/a/**/b"));
+        assert!(ignore_matches(&format!("a/x{t}y"), "a/**"));
+        assert!(!ignore_matches("a", "a/**"));
+        assert!(ignore_matches(&format!("a{t}/x{t}b"), "a**b"));
+        assert!(ignore_matches(&format!("a/b{t}c/d"), "a**d"));
     }
     assert!(ignore_matches("safe/build/child", "build"));
 }
 
 #[test]
-fn apfs_ignores_cover_descendants_with_line_separators() {
-    for pattern in ["/private", "/privat*"] {
+fn apfs_and_exact_ignores_agree_across_line_separators() {
+    for pattern in ["/private", "/privat*", "private", "*.key", "a/**/private"] {
         let exact = IgnoreSet::from_text(pattern);
         let apfs = exact
             .clone()
             .for_apfs(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE);
-        assert!(is_ignored("PRIVATE", &apfs));
         for separator in ['\u{2028}', '\u{2029}', '\u{0085}', '\n', '\r'] {
             let suffix = format!("notes{separator}old");
-            assert!(is_ignored(&format!("PRIVATE/{suffix}"), &apfs));
-            assert!(!is_ignored(&format!("PRIMATELY/{suffix}"), &apfs));
-            assert_eq!(
-                is_ignored(&format!("private/{suffix}"), &exact),
-                separator == '\u{0085}',
-                "the exact matcher retains its capture semantics"
-            );
+            if pattern.starts_with('/') {
+                assert!(is_ignored(&format!("PRIVATE/{suffix}"), &apfs));
+                assert!(is_ignored(&format!("private/{suffix}"), &exact));
+                assert!(!is_ignored(&format!("PRIMATELY/{suffix}"), &apfs));
+                assert!(!is_ignored(&format!("primately/{suffix}"), &exact));
+            } else if pattern == "*.key" {
+                assert!(is_ignored(&format!("d{separator}x/APP.KEY"), &apfs));
+                assert!(is_ignored(&format!("d{separator}x/app.key"), &exact));
+            } else if pattern == "a/**/private" {
+                assert!(is_ignored(
+                    &format!("A/x{separator}y/PRIVATE/{suffix}"),
+                    &apfs
+                ));
+                assert!(is_ignored(
+                    &format!("a/x{separator}y/private/{suffix}"),
+                    &exact
+                ));
+            } else {
+                assert!(is_ignored(
+                    &format!("d{separator}x/PRIVATE/{suffix}"),
+                    &apfs
+                ));
+                assert!(is_ignored(
+                    &format!("d{separator}x/private/{suffix}"),
+                    &exact
+                ));
+            }
         }
     }
+}
+
+/// Pruning monotonicity: whenever a directory path matches an ignore pattern,
+/// every descendant beneath it matches too — even with line terminators in
+/// either the directory or the descendant tail.
+#[test]
+fn any_matched_directory_implies_every_descendant_is_matched() {
+    let mut rng = Rng(0x517C_C1B7_2722_0A95);
+    let tails = [
+        "x",
+        "a\nb",
+        "a\rb",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "sub\n/leaf\r",
+    ];
+    let mut checked = 0u64;
+    for _ in 0..3_000 {
+        let pattern = random_pattern(&mut rng);
+        let set = IgnoreSet::explicit(None, vec![pattern.clone()]);
+        for _ in 0..16 {
+            let dir = path_from_pattern(&mut rng, &pattern);
+            if dir.is_empty() || !is_ignored(&dir, &set) {
+                continue;
+            }
+            for tail in tails {
+                let child = format!("{dir}/{tail}");
+                assert!(
+                    is_ignored(&child, &set),
+                    "pattern {pattern:?} matched {dir:?} but missed descendant {child:?}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 50_000, "too few monotonicity checks: {checked}");
+}
+
+/// Without line terminators in the path, matching is identical to the legacy
+/// non-dotAll regex rules: any difference on ordinary names is a regression.
+#[test]
+fn matching_without_line_terminators_is_unchanged() {
+    fn legacy_non_dot_all(rel_path: &str, pattern: &str) -> bool {
+        let is_term = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        let anchored = pattern.starts_with('/');
+        let body = pattern.strip_prefix('/').unwrap_or(pattern);
+        let body = body.strip_suffix('/').unwrap_or(body);
+        if body.is_empty() {
+            return false;
+        }
+        #[derive(Clone, Copy)]
+        enum T {
+            Lit(char),
+            Star,
+            Glob,
+        }
+        let mut toks = Vec::new();
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '*' {
+                let mut run = 1usize;
+                while chars.peek() == Some(&'*') {
+                    chars.next();
+                    run += 1;
+                }
+                if run == 1 {
+                    toks.push(T::Star);
+                } else {
+                    toks.push(T::Glob);
+                    if run % 2 == 1 {
+                        toks.push(T::Star);
+                    }
+                }
+            } else {
+                toks.push(T::Lit(c));
+            }
+        }
+        let text: Vec<char> = rel_path.chars().collect();
+        let len = text.len();
+        let mut cur = vec![false; len + 1];
+        cur[0] = true;
+        if !anchored {
+            for j in 1..=len {
+                if is_term(text[j - 1]) {
+                    break;
+                }
+                if text[j - 1] == '/' {
+                    cur[j] = true;
+                }
+            }
+        }
+        for tok in toks {
+            let mut next = vec![false; len + 1];
+            match tok {
+                T::Lit(w) => {
+                    for i in 0..len {
+                        if cur[i] && text[i] == w {
+                            next[i + 1] = true;
+                        }
+                    }
+                }
+                T::Star | T::Glob => {
+                    let star = matches!(tok, T::Star);
+                    let mut open = false;
+                    for i in 0..=len {
+                        if cur[i] {
+                            open = true;
+                        }
+                        if open {
+                            next[i] = true;
+                        }
+                        if i < len && ((star && text[i] == '/') || (!star && is_term(text[i]))) {
+                            open = false;
+                        }
+                    }
+                }
+            }
+            cur = next;
+        }
+        let last_term = text.iter().rposition(|&c| is_term(c));
+        (0..=len).any(|end| {
+            cur[end] && (end == len || (text[end] == '/' && last_term.is_none_or(|l| l <= end)))
+        })
+    }
+
+    const ORDINARY: [char; 14] = [
+        'a', 'b', 'a', 'b', '.', '-', '!', '[', ']', '\\', '?', 'é', 'x', '😀',
+    ];
+    let mut rng = Rng(0xA076_1D64_78BD_642F);
+    let mut compared = 0u64;
+    for _ in 0..2_000 {
+        let mut pat = String::new();
+        if rng.below(4) == 0 {
+            pat.push('/');
+        }
+        for _ in 0..rng.below(8) {
+            match rng.below(10) {
+                0 | 1 => pat.push('*'),
+                2 => pat.push_str("**"),
+                3 => pat.push('/'),
+                4 => pat.push_str("***"),
+                _ => pat.push(rng.pick(&ORDINARY)),
+            }
+        }
+        if rng.below(4) == 0 {
+            pat.push('/');
+        }
+        for _ in 0..25 {
+            let mut path = String::new();
+            for i in 0..rng.below(5) {
+                if i > 0 {
+                    path.push('/');
+                }
+                for _ in 0..rng.below(5) {
+                    path.push(rng.pick(&ORDINARY));
+                }
+            }
+            assert_eq!(
+                ignore_matches(&path, &pat),
+                legacy_non_dot_all(&path, &pat),
+                "ordinary-path divergence: pattern {pat:?} vs path {path:?}"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 50_000);
 }
 
 #[test]
@@ -213,8 +452,9 @@ impl Rng {
 /// classes or escapes, so `! [ ] \ ?` must behave as the plain literals
 /// they are; line terminators, multi-byte and 4-byte characters probe the
 /// byte-wise paths.
-const ALPHABET: [char; 17] = [
-    'a', 'b', 'a', 'b', '.', '-', '!', '[', ']', '\\', '?', 'é', '\n', '\u{2028}', 'x', '\r', '😀',
+const ALPHABET: [char; 18] = [
+    'a', 'b', 'a', 'b', '.', '-', '!', '[', ']', '\\', '?', 'é', '\n', '\u{2028}', '\u{2029}', 'x',
+    '\r', '😀',
 ];
 
 fn random_pattern(rng: &mut Rng) -> String {
@@ -393,6 +633,8 @@ fn the_exact_line_survives_the_file_and_excludes_its_path() {
         " lead",
         "line\nbreak",
         "cr\r",
+        "ls\u{2028}mid",
+        "ps\u{2029}",
         "x*y",
         "dir:/deep/file",
     ] {

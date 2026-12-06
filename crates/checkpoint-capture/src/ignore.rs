@@ -3,20 +3,26 @@
 //!
 //! - a leading `/` anchors the pattern to the capture root;
 //! - a trailing `/` means the thing AND everything beneath it — and because
-//!   this is folded into an `(?:/.*)?` tail, `build` and `build/` are the
+//!   this is folded into a dotAll `(?:/.*)?` tail, `build` and `build/` are the
 //!   SAME pattern here;
-//! - `*` matches within one segment, `**` matches across segments
-//!   (including mid-segment: `a**b` → `a.*b`, which can span `/`);
+//! - `*` matches within one segment (`[^/]*`, crossing line terminators), `**`
+//!   matches across segments and line terminators alike (dotAll `.*`, including
+//!   mid-segment: `a**b` → `a.*b`, which can span `/`);
+//! - unanchored patterns may begin at the start of the path or after any `/`
+//!   (dotAll `(?:.*/)?`), even when an earlier segment contains a line
+//!   terminator (`\n`, `\r`, U+2028, U+2029);
 //! - there is NO negation: a leading `!` is an ordinary literal character.
 //!   A pattern like `!.git/config` can therefore only ever match paths that
 //!   literally contain a `!…` segment — it cannot pull an ignored path back
 //!   into a capture. (Boundary protection does not rely on this; see
 //!   [`crate::walk`] for the boundary-before-ignore precedence.)
 //!
-//! The matcher below implements the equivalent regex construction
-//! without pulling in a regex engine: the
-//! generated grammar is only literals, `[^/]*`, `.*` and `/`, so a small
-//! NFA over parsed tokens is exact and polynomially bounded.
+//! The matcher below implements this equivalent dotAll regex construction
+//! without pulling in a regex engine: the generated grammar is only literals,
+//! `[^/]*`, dotAll `.*` and `/`, so a small NFA over parsed tokens is exact
+//! and polynomially bounded. Every pattern covers any descendant of a path it
+//! matches, so directory pruning during capture walks and full-path checks
+//! during restore planning always agree.
 
 use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_fs::backend::DirHandle;
