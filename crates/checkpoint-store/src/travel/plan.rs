@@ -91,11 +91,15 @@ pub fn plan_head_state(
         .unwrap_or(&empty);
     if heads.folds_head_case() {
         // A lookup cannot detect two aliases if both names are absent. The
-        // head schema is ASCII, so comparing the planned spellings covers
-        // those collisions, including one referenced by the current pointer.
+        // head schema is ASCII, so compare the spellings that will be live,
+        // including the current pointer. A null entry removes that name
+        // and cannot collide with a surviving name.
         let mut spellings = HashMap::new();
         let current = snapshot_current(state);
-        for name in wanted_heads.iter().map(|(name, _)| name).chain(current) {
+        let live = wanted_heads
+            .iter()
+            .filter_map(|(name, wanted)| wanted.as_object().map(|_| name));
+        for name in live.chain(current) {
             if let Some(other) = spellings.insert(name.to_ascii_lowercase(), name) {
                 if other != name {
                     return Err(refusal(

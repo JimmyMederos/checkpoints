@@ -179,6 +179,40 @@ fn appended_rows_are_canonical_fixed_point_with_pinned_fields() {
 
 // -- torn-tail law -----------------------------------------------------------
 
+#[test]
+fn append_terminates_a_complete_last_line_without_losing_history() {
+    let line = r#"{ "kind": "command", "seq": 41, "summary": "original", "inverse": {} } "#;
+    // A blank unterminated tail needs a separator too, even though the scan
+    // drops it from the rows it returns.
+    for suffix in ["", "\n\t "] {
+        let root = TempRoot::new("unterminated");
+        let (now, _) = clock();
+        let journal = journal_at(root.path(), now);
+        let existing = format!("{line}{suffix}");
+        std::fs::write(journal.file(), &existing).unwrap();
+        let scan = journal.scan().unwrap();
+        assert!(scan.unterminated_tail);
+        assert!(scan.torn.is_none());
+        let original = parse_json(line).unwrap();
+        assert_eq!(scan.rows, [original.clone()]);
+
+        let appended = journal.append(&command("new row", true)).unwrap();
+        assert_eq!(field(&appended, "seq").as_int(), Some(42));
+        let appended = checkpoint_format::parse_json_bytes(
+            &checkpoint_format::canonical_bytes(&appended).unwrap(),
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(journal.file()).unwrap();
+        assert!(after.starts_with(&format!("{existing}\n")), "{after}");
+        assert!(after.ends_with('\n'));
+        assert_eq!(journal.undo_target().unwrap(), Some(appended.clone()));
+        let scan = journal.scan().unwrap();
+        assert_eq!(scan.rows, [original, appended]);
+        assert!(scan.torn.is_none());
+        assert!(!scan.unterminated_tail);
+    }
+}
+
 const TAIL_GARBAGE: &str = "{\"seq\":9,\"ts\":\"2026-08-17T20";
 
 #[test]

@@ -154,6 +154,8 @@ pub struct JournalScan {
     pub rows: Vec<JsonValue>,
     pub intact: Vec<String>,
     pub torn: Option<String>,
+    /// The file has bytes after its last newline, even if they parse or are blank.
+    pub unterminated_tail: bool,
 }
 
 /// The rendered-history result (`history`): the rows to show plus the
@@ -207,6 +209,7 @@ impl JournalReader {
                     rows: Vec::new(),
                     intact: Vec::new(),
                     torn: None,
+                    unterminated_tail: false,
                 });
             }
         };
@@ -266,6 +269,7 @@ impl JournalReader {
                 rows,
                 intact,
                 torn: Some(tail),
+                unterminated_tail: true,
             });
         }
         for (index, line) in lines.iter().enumerate() {
@@ -287,7 +291,12 @@ impl JournalReader {
                 }
             }
         }
-        Ok(JournalScan { rows, intact, torn })
+        Ok(JournalScan {
+            rows,
+            intact,
+            torn,
+            unterminated_tail: streamed.unterminated_tail,
+        })
     }
 
     /// `journal/torn-interior`: an unparseable line that is not the last.

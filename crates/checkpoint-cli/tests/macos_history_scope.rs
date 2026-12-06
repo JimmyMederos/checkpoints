@@ -5,6 +5,11 @@
 #[allow(dead_code)]
 mod macos_support;
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "cli/ws_sandbox.rs"]
+mod ws_sandbox;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -303,6 +308,67 @@ fn history_commands_respect_the_volume_case_rule() {
         assert_eq!(project.snapshot(), before, "{names:?}, current {current}");
     }
     assert_eq!(project.tip("main"), second);
+
+    let (project, _, second) = Project::new("history-fork-case");
+    let tree = listing(&project.tree);
+    project.ok(&["fork", "main", "side", "--load", "--yes"]);
+    project.ok(&["delete", "side", "--force"]);
+    project.assert_current("side");
+    project.ok(&["fork", "main", "SIDE", "--load", "--yes"]);
+    let command = project.read().journal.last().unwrap().unwrap();
+    let inverse = field(&command, "inverse");
+    assert_eq!(field(inverse, "current").as_str(), Some("side"));
+    assert_eq!(field(field(inverse, "heads"), "SIDE"), &JsonValue::Null);
+    project.assert_current("SIDE");
+    project.ok(&["undo"]);
+    assert!(!project.read().heads.exists("SIDE").unwrap());
+    assert!(!project.read().heads.exists("side").unwrap());
+    assert_eq!(project.tip("main"), second);
+    project.ok(&["redo"]);
+    assert_eq!(project.tip("SIDE"), second);
+    project.assert_current("SIDE");
+    assert_eq!(listing(&project.tree), tree);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_commands_respect_ext4_casefold() {
+    use ws_sandbox::{in_private_mounts, mounts_available, sh_quote, user_name};
+
+    let name = "history_commands_respect_ext4_casefold";
+    if !mounts_available(name) {
+        return;
+    }
+    let scratch = Scratch::new("history-ext4");
+    let image = scratch.0.join("ext4.img");
+    let mount = scratch.0.join("mount");
+    fs::create_dir(&mount).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let script = format!(
+        "set -eu\n\
+         PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 64M {image}\n\
+         mkfs.ext4 -q -O casefold {image}\n\
+         mount -o loop {image} {mount}\n\
+         mkdir {mount}/fold\n\
+         chattr +F {mount}/fold\n\
+         chown {user} {mount}/fold\n\
+         sudo -n -u {user} env TMPDIR={mount}/fold CKPT_TEST_APFS_CASE=insensitive \
+         {exe} --exact history_commands_respect_the_volume_case_rule --test-threads 4",
+        image = sh_quote(image.to_str().unwrap()),
+        mount = sh_quote(mount.to_str().unwrap()),
+        exe = sh_quote(exe.to_str().unwrap()),
+        user = sh_quote(&user_name()),
+    );
+    let output = in_private_mounts(&script);
+    assert_eq!(output.code, 0, "{}{}", output.stdout, output.stderr);
+    assert!(
+        output
+            .stdout
+            .contains("history_commands_respect_the_volume_case_rule ... ok"),
+        "{}",
+        output.stdout
+    );
 }
 
 #[test]

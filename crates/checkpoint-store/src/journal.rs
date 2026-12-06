@@ -206,9 +206,13 @@ impl CommandJournal {
                 payload.push(b'\n');
             }
             authority.durable_write(JOURNAL_FILE, &payload, PublishOptions::DURABLE)?;
+        } else if scan.unterminated_tail {
+            // The last line is intact (or blank). Keep the exact bytes and
+            // make the separator durable before appending the next row.
+            authority.append_regular_file(JOURNAL_FILE, b"\n", true)?;
         }
 
-        // Kill window: the heal rewrite LANDED but the new
+        // Kill window: tail repair LANDED but the new
         // row is not yet appended. Post-mortem law: the journal is exactly
         // the intact prefix — parseable, torn line gone, no half state.
         crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);

@@ -74,10 +74,24 @@ pub fn apply_head_state(
     if let Some(current) = snapshot_current(state) {
         // Ask about the spelling even if no pointer change would be needed.
         // Resolve existence against the plan before applying any of it.
-        let exists = heads.exists(current)?;
         let exists_after = match steps.iter().find(|step| step.head == current) {
             Some(step) => step.action != StepAction::Deleted,
-            None => exists,
+            None => match heads.exists(current) {
+                // After a forced deletion the old current spelling can be
+                // dangling. If its only alias is being removed by this
+                // replay, it will still be absent when the pointer is set.
+                Err(error)
+                    if error.code == "head/name-alias"
+                        && heads.folds_head_case()
+                        && steps.iter().any(|step| {
+                            step.action == StepAction::Deleted
+                                && step.head.eq_ignore_ascii_case(current)
+                        }) =>
+                {
+                    false
+                }
+                exists => exists?,
+            },
         };
         if exists_after && current_now.as_deref() != Some(current) {
             set_current = Some(current);
