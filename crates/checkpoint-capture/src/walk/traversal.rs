@@ -342,9 +342,10 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                     continue;
                 }
             }
-            // CHECKED BEFORE THE IGNORE SET, DELIBERATELY
-            // a `.ckptignore` negation must not
-            // be able to pull a protected path back into the capture.
+            // CHECKED BEFORE THE IGNORE SET, DELIBERATELY:
+            // protected boundaries take precedence over `.ckptignore`
+            // (`.ckptignore` has no negation; an ignore rule like `**` must
+            // still classify a boundary path as protected, never ignored).
             if self.protection.protects(name, &rel) {
                 if self.observe.is_some() {
                     self.out.protected.push(rel);

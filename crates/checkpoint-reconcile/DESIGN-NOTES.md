@@ -62,11 +62,16 @@ unreachable from a store the engine itself wrote).
 10. **Summary fields.** `{creates, updates, chmods, deletes, left_alone,
     protected}`; `protected` counts only `protected_by_ignore` rows.
 11. **Ignore matcher.** A leading `/` anchors; one trailing `/` is stripped; an
-    empty body never matches; `**` is any code point except the four line
-    terminators; `*` is `[^/]*` (line terminators included); an unanchored
-    pattern starts at any segment boundary; every match covers the named thing
-    and everything beneath it. The terminator asymmetry is real JavaScript regex
-    behaviour and is pinned by tests in `checkpoint-capture/src/ignore.rs`.
+    empty body never matches; `**` matches any run of code points (dotAll `.*`,
+    including `/` and line terminators `\n`, `\r`, U+2028, U+2029); `*` is
+    `[^/]*` (single segment, line terminators included, never crossing `/`); an
+    unanchored pattern starts at the root or after any `/` (crossing line
+    terminators); every match covers the named thing and everything beneath it
+    regardless of line terminators. Independently of the matcher, the restore
+    planner checks ancestor directory prefixes top-down before planning deletes
+    so it never deletes beneath a directory the capture walker prunes. Pinned
+    by tests in `checkpoint-capture/src/ignore/tests.rs` and
+    `checkpoint-reconcile/src/glob.rs`.
 12. **UTF-16 code-unit ordering** wherever ordering is contractual.
 
 ### Details

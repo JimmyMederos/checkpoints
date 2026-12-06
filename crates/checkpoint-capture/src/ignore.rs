@@ -31,6 +31,8 @@ use checkpoint_fs::{ByteBudget, RootedDir};
 use checkpoint_format::CheckpointError;
 use std::collections::HashSet;
 
+#[cfg(test)]
+mod legacy_matcher;
 mod matcher;
 #[cfg(test)]
 mod oracle;
