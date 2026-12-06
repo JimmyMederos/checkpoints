@@ -66,13 +66,14 @@ pub(crate) fn resolution_flag(
     {
         let command = resolution.render(verb, &[], false);
         let preview = resolution.render(verb, &["--dry-run"], false);
+        let subject = command
+            .code()
+            .unwrap_or_else(|| resolution.flag().to_owned());
+        let hint = preview.describe(|code| format!("{code} shows what it would do"));
         return Err(usage(format!(
-            "{} takes no <ref>, paths, --root or --at: the record of the \
+            "{subject} takes no <ref>, paths, --root or --at: the record of the \
              interrupted restore says what it was moving to and into which directory. \
-             {} shows what it would do{}",
-            command.code(),
-            preview.code(),
-            preview.guidance()
+             {hint}"
         )));
     }
     Ok(Some(resolution))
@@ -212,12 +213,13 @@ pub(crate) fn cmd_resolve(
     };
     let root = open.root();
     let accept_different_root = parsed.flag_bool("accept-different-root");
-    let command = resolution.render(verb, &[], accept_different_root).plain();
+    let command = resolution.render(verb, &[], accept_different_root);
     let name = match resolution {
         Resolution::Continue => "continue",
         Resolution::Abort => "abort",
     };
-    let headline = headline(&open, resolution, &command);
+    let command_label = command.copyable().unwrap_or(name);
+    let headline = headline(&open, resolution, command_label);
     let target = &open.lineage.target;
     let yes = parsed.flag_bool("yes");
     let confirm_unusual = parsed.flag_bool("confirm-unusual");
@@ -305,7 +307,7 @@ pub(crate) fn cmd_resolve(
                 &outcome,
                 &preview_hint,
                 Some(&Resolving {
-                    command: &command,
+                    command: command_label,
                     resolution: name,
                     headline: &headline,
                 }),

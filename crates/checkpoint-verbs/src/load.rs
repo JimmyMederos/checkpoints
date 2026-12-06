@@ -27,7 +27,7 @@ use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
 };
-use checkpoint_reconcile::restore_command::{preview_hint, Destination};
+use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
@@ -326,16 +326,16 @@ where
     // recorded; a head that names another one now is refused, never followed.
     if let Some(source) = &run.source_id {
         if *source != pinned_tip {
-            let abort = Resolution::Abort.render("load", &[], accept_different_root);
+            let abort = Resolution::Abort
+                .render("load", &[], accept_different_root)
+                .describe(|code| format!("{code} puts the tree back."));
             return Err(refuse(
                 "restore/target-moved",
                 format!(
                     "head \"{name}\" now names {}, not {} which the interrupted load was moving \
-                     to; nothing was changed. {} puts the tree back.{}",
+                     to; nothing was changed. {abort}",
                     pinned_tip.chars().take(8).collect::<String>(),
-                    source.chars().take(8).collect::<String>(),
-                    abort.code(),
-                    abort.guidance()
+                    source.chars().take(8).collect::<String>()
                 ),
                 JsonObject::new(),
             ));
@@ -385,12 +385,13 @@ where
         // And a `--continue` has files to put back or it has nothing to do.
         refuse_if_restore_record_open(&store_root, "restore/incomplete-restore-present")?;
         if run.is_resolution() {
-            let abort = Resolution::Abort.render("load", &[], accept_different_root);
+            let abort = Resolution::Abort
+                .render("load", &[], accept_different_root)
+                .describe(|code| format!("{code} puts the tree back from the rescue copy."));
             return Err(refuse(
                 "restore/target-damaged",
                 format!("the checkpoint the interrupted load was moving to no longer carries files that \
-                 can be put back, so there is nothing to continue; {} puts the \
-                 tree back from the rescue copy. Nothing was changed.{}", abort.code(), abort.guidance()),
+                 can be put back, so there is nothing to continue. Nothing was changed. {abort}"),
                 JsonObject::new(),
             ));
         }
@@ -577,7 +578,7 @@ where
                     (!run.is_resolution()).then_some(name),
                     run.is_resolution().then_some(Resolution::Continue.flag()),
                     Destination {
-                        root: root.filter(|_| !run.is_resolution()),
+                        root: root.filter(|_| !run.is_resolution()).map(Root::for_preview),
                         at: expect_tip,
                         accept_different_root,
                     },

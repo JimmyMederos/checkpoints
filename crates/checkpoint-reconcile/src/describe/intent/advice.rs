@@ -1,7 +1,7 @@
 //! Recovery instructions for blocked restore intents.
 
 use super::{RestoreIntent, RestorePhase, RestoreTarget, RESTORE_INTENT_FILE};
-use crate::restore_command::{render, Destination, RestoreCommand};
+use crate::restore_command::{render, Destination, RestoreCommand, Root};
 use std::path::Path;
 
 /// How to resolve an interrupted restore in the CLI.
@@ -133,7 +133,7 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             None,
             &["--yes", "--confirm-unusual"],
             Destination {
-                root: Some(Path::new("<where the directory is now>")),
+                root: Some(Root::Template("<where the directory is now>")),
                 accept_different_root: true,
                 ..Destination::default()
             },
@@ -145,11 +145,10 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             // nothing (the default head), and a head may have moved since.
             Some(lineage) => {
                 let command = manual(&lineage.target.target_id);
+                let instruction = command.describe(str::to_owned);
                 format!(
                     "the directory held nothing before the restore began, so there is no earlier \
-                         tree to go back to; to finish the restore instead:\n      {}{}",
-                    command.code(),
-                    command.guidance()
+                         tree to go back to; to finish the restore instead:\n      {instruction}"
                 )
             }
             None => "the directory held nothing before the restore began, so there is no earlier \
@@ -163,17 +162,16 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             .filter(|h| !h.is_empty())
             .unwrap_or(&prior.rescue_ref);
         let command = manual(back);
+        let instruction = command.describe(str::to_owned);
         format!(
             "this puts the tree back as it was before the restore began \
-             (--accept-different-root: it began in {began_in}):\n      {}{}",
-            command.code(),
-            command.guidance()
+             (--accept-different-root: it began in {began_in}):\n      {instruction}"
         )
     };
     format!(
         "{move_aside}\n\
          \x20 2. BEWARE: the directory may be HALF RESTORED, and once the record is aside nothing \
-         stops `ckpt save` from recording that mixture. Make it consistent FIRST; {consistent}\n\
+         stops a save from recording that mixture. Make it consistent FIRST; {consistent}\n\
          \x20 What is saved: {}.",
         heads.join("; ")
     )
@@ -256,7 +254,7 @@ pub fn interrupted_restore_advice(
         prior.planned_deletes.len(),
     );
     let go_on = if nothing_saved {
-        "run the restore again".to_string()
+        "run the restore again.".to_string()
     } else {
         match &prior.rescue_head {
             Some(head) if !head.is_empty() => {
@@ -266,20 +264,20 @@ pub fn interrupted_restore_advice(
                     None,
                     &["--yes"],
                     Destination {
-                        root: Some(Path::new(root)),
+                        root: Some(Root::Explicit(Path::new(root))),
                         ..Destination::default()
                     },
                 );
-                format!(
+                command.describe(|code| {
+                    format!(
                     "run the restore again (it first saves the tree as it is now on a new rescue \
-                         head), or run {} to put the tree back \
-                         (add --confirm-unusual if it asks).{}",
-                    command.code(),
-                    command.guidance()
+                         head), or run {code} to put the tree back \
+                         (add --confirm-unusual if it asks)."
                 )
+                })
             }
             _ => "run the restore again (it first saves the tree as it is now on a new \
-                  rescue head)"
+                  rescue head)."
                 .to_string(),
         }
     };
@@ -290,10 +288,11 @@ pub fn interrupted_restore_advice(
     let recover = match &prior.lineage {
         Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE => {
             let command = Resolution::Continue.render(verb, &[], false);
+            let instruction = command.describe(|code| {
+                format!("On Linux, you can finish the interrupted take with {code}.")
+            });
             format!(
-                "On Linux, you can finish the interrupted take with {}.{}\n{}",
-                command.code(),
-                command.guidance(),
+                "{instruction}\n{}",
                 release_record_by_hand(prior, control_dir),
             )
         }
@@ -318,24 +317,32 @@ pub fn interrupted_restore_advice(
                     prior.rescue_ref
                 )
             };
+            let commands = [
+                finish.code(),
+                finish_confirmed.code(),
+                undo.code(),
+                undo_confirmed.code(),
+            ];
+            let instructions = if let [Some(finish), Some(confirmed), Some(undo), Some(undo_confirmed)] =
+                commands
+            {
+                format!(
+                    "\n  finish it: {finish} shows what moving to {} would do now; {confirmed} does it.\n\
+                     \x20 undo it:   {undo}, then {undo_confirmed}, {back}.",
+                    target_words(&lineage.target),
+                )
+            } else {
+                finish.plain()
+            };
             format!(
-                "\n  finish it: {} shows what moving to {} would \
-                 do now; {} does it.{}\n\
-                 \x20 undo it:   {}, then {}, \
-                 {back}.\n\
-                 \x20 Either plans again from the files as they are now and first saves what it \
+                "{instructions}\n\
+                 \x20 Either recovery action plans again from the files as they are now and first saves what it \
                  would replace or delete on a new rescue head, so edits made since the stop are \
                  kept; add --confirm-unusual (and --accept-different-root, if the first run \
                  needed it) when it asks. If it stops again, run either again.\n\
                  \x20 If it stopped on a file it could not change {CAUSES}, fix that first. Do \
-                 not run `ckpt save` there until one has finished.\n\
+                 not save there until one has finished.\n\
                  \x20 If the directory is gone or was moved, neither can act. {}",
-                finish.code(),
-                target_words(&lineage.target),
-                finish_confirmed.code(),
-                finish.guidance(),
-                undo.code(),
-                undo_confirmed.code(),
                 release_record_by_hand(prior, control_dir),
             )
         }
@@ -346,7 +353,7 @@ pub fn interrupted_restore_advice(
              \x20 (2) look at the tree;\n\
              \x20 (3) move {} aside (rename it, keep it: it only records the interruption; saved \
              heads are not touched). {};\n\
-             \x20 (4) {go_on}. Do not run `ckpt save` before step 3",
+             \x20 (4) {go_on} Do not save before step 3",
             intent_file.display(),
             release_record_by_hand(prior, control_dir),
         ),
@@ -365,27 +372,32 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
         None,
         &["--yes"],
         Destination {
-            root: Some(Path::new("<original destination>")),
+            root: Some(Root::Template("<original destination>")),
             ..Destination::default()
         },
     );
+    let recover = match (heads.code(), recover.code()) {
+        (Some(heads), Some(restore)) => format!(
+            "by hand: (1) {heads} lists any pre-restore-* head, which holds the tree as it was \
+             before a restore; (2) look at the tree; (3) move {} aside (rename it, keep it); \
+             (4) run the restore again, or fill in the rescue head and original destination in \
+             {restore} to put the tree back.",
+            intent_file.display(),
+        ),
+        _ => format!(
+            "Look at the tree and move {} aside (rename it, keep it). {}",
+            intent_file.display(),
+            heads.plain(),
+        ),
+    };
     BlockedAdvice {
         what: format!(
             "the restore record {} exists but cannot be read ({reason}). It may be the only \
              record of a restore that was interrupted, so every restore from this store (load, \
-             take, restore-files) and `ckpt save` refuse until it is looked at",
+             take, restore-files) and saves refuse until it is looked at",
             intent_file.display()
         ),
-        recover: format!(
-            "by hand: (1) {} lists any pre-restore-* head, which holds the tree \
-             as it was before a restore; (2) look at the tree; (3) move {} aside (rename it, \
-             keep it); (4) run the restore again, or fill in the rescue head and original \
-             destination in {} to put the tree back.{}",
-            heads.code(),
-            intent_file.display(),
-            recover.code(),
-            recover.guidance()
-        ),
+        recover,
     }
 }
 
@@ -451,7 +463,7 @@ mod by_hand_advice_tests {
             "{said}"
         );
         assert!(said.contains("HALF RESTORED"), "{said}");
-        assert!(said.contains("`ckpt save`"), "{said}");
+        assert!(said.contains("save from recording that mixture"), "{said}");
         assert!(said.contains("Make it consistent FIRST"), "{said}");
         // It says where the restore began, without the verbatim-path prefix.
         assert!(said.contains("it began in /data/work"), "{said}");

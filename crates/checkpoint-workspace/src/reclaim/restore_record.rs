@@ -122,8 +122,15 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
             use checkpoint_reconcile::describe::Resolution;
             let finish = Resolution::Continue.render(&lineage.target.verb, &[], false);
             let abort = Resolution::Abort.render(&lineage.target.verb, &[], false);
-            format!("Finish or undo it first: {} or {} (add --dry-run to look).{} If you mean to let go of it instead, {}",
-                finish.code(), abort.code(), finish.guidance(), release_record_by_hand(&prior, &control_dir))
+            let instruction = finish.describe(|finish| {
+                abort.describe(|abort| {
+                    format!("Finish or undo it first: {finish} or {abort} (add --dry-run to look).")
+                })
+            });
+            format!(
+                "{instruction} If you mean to let go of it instead, {}",
+                release_record_by_hand(&prior, &control_dir)
+            )
         }
         None => advice.recover.clone(),
     };

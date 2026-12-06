@@ -304,7 +304,7 @@ fn half_done_refusal(site: &Site<'_>, error: &CheckpointError) -> Option<Checkpo
     let message = format!(
         "{} The old content was checked against the rescue taken before this restore began and \
          matched it before it was removed, so its exact bytes are in that rescue (the head named \
-         at the end of this message).{newcomer}{staged_note} {} finishes the job: it takes a \
+         at the end of this message).{newcomer}{staged_note} {} Recovery finishes the job: it takes a \
          new rescue of the tree as it is now and writes {path} again.",
         error.message.trim_end(),
         site.resolve_with,

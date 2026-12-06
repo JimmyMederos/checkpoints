@@ -142,7 +142,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         RestoreIntent, RestorePhase, RestoreTarget,
     };
     use checkpoint_reconcile::restore_command::{
-        preview_hint, preview_in_empty_dir, with_invocation, Destination,
+        preview_hint, preview_in_empty_dir, with_invocation, Destination, Root,
     };
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -152,7 +152,6 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         text.match_indices("ckpt ")
             .filter_map(|(offset, _)| {
                 let prefix = &text[..offset];
-                let prefix = prefix.strip_suffix("sh\n").unwrap_or(prefix);
                 let len = prefix
                     .bytes()
                     .rev()
@@ -163,8 +162,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 }
                 let delimiter = "`".repeat(len);
                 let (command, _) = text[offset..].split_once(&delimiter).unwrap();
-                let command = command.trim_end_matches('\n');
-                (command != "ckpt save").then_some(command)
+                Some(command)
             })
             .collect()
     }
@@ -196,23 +194,21 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         "literal �".as_bytes(),
         b"$HOME",
         b"back`tick",
-        b"two\nlines",
-        b"invalid-\xff",
     ];
     let temp = TempDir::new("restore-command-path-table");
     initialize(&temp.0);
     for bytes in paths {
         let value = OsStr::from_bytes(bytes);
-        let valid = value.to_str();
+        let valid = value.to_str().unwrap();
         let destination = || Destination {
-            root: Some(Path::new(value)),
+            root: Some(Root::Explicit(Path::new(value))),
             at: Some("01234567"),
             accept_different_root: true,
         };
         let assert_command = |command: &str, root: Option<&str>, verb: &str| {
             let parsed = parse_shell(command);
             assert_eq!(parsed.command, verb, "{command:?}");
-            assert_eq!(parsed.flag("store"), valid, "{command:?}");
+            assert_eq!(parsed.flag("store"), Some(valid), "{command:?}");
             assert_eq!(parsed.flag("root"), root, "{command:?}");
             assert_eq!(
                 parsed.flag_bool("accept-different-root"),
@@ -221,7 +217,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             );
             parsed
         };
-        with_invocation(Some(value), true, || {
+        with_invocation(Some(value), true, false, || {
             let workspace_preview = preview_in_empty_dir("rescue-head");
             assert!(assert_command(
                 commands(&workspace_preview)[0],
@@ -232,32 +228,22 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             for verb in ["load", "restore-files"] {
                 let hint = preview_hint(verb, Some("main"), None, destination());
                 let command = commands(&hint)[0];
-                let parsed = assert_command(command, valid, verb);
+                let parsed = assert_command(command, Some(valid), verb);
                 assert_eq!(parsed.flag("at"), Some("01234567"));
                 assert!(parsed.flag_bool("dry-run") && parsed.flag_bool("accept-different-root"));
-                if valid.is_none() {
-                    assert!(hint.contains("Pass the same --root path you used."));
-                    assert!(hint.contains("Pass the same --store path you used."));
-                }
-
                 for resolution in [Resolution::Continue, Resolution::Abort] {
                     for flags in [&[][..], &["--dry-run"], &["--yes"]] {
                         let command = resolution.render(verb, flags, true);
-                        let marked = command.code();
+                        let marked = command.code().unwrap();
                         let parsed = assert_command(commands(&marked)[0], None, verb);
                         assert!(parsed.flag_bool(&resolution.flag()[2..]));
                         for flag in flags {
                             assert!(parsed.flag_bool(&flag[2..]));
                         }
-                        if valid.is_none() {
-                            assert!(command
-                                .guidance()
-                                .contains("Pass the same --store path you used."));
-                        }
                     }
                 }
 
-                let recorded_root = valid.unwrap_or("/original destination");
+                let recorded_root = valid;
                 let mut intent = RestoreIntent {
                     phase: RestorePhase::Writing,
                     root: recorded_root.into(),
@@ -327,18 +313,11 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                     Some("<original destination>"),
                     "load",
                 );
-                if valid.is_none() {
-                    for hint in [typed, legacy, unreadable] {
-                        assert!(
-                            hint.contains("Pass the same --store path you used."),
-                            "{hint}"
-                        );
-                    }
-                }
             }
         });
 
-        if let Some(value) = valid {
+        {
+            let value = valid;
             let store_dir = format!("./stores/{value}");
             initialize(&temp.0.join(&store_dir));
             let store = format!("{store_dir}/.checkpoints");
@@ -364,6 +343,126 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 run_printed_command(&temp.0, command);
             }
         }
+    }
+
+    let no_command = |output: &str, guidance: &str| {
+        assert!(!output.contains("ckpt "), "{output:?}");
+        assert!(output.contains(guidance), "{output:?}");
+    };
+    let unsafe_paths: &[&[u8]] = &[
+        b"work-\xff",
+        b"work\rbackup",
+        b"work\nbackup",
+        b"work\tbackup",
+        b"work\x7fbackup",
+        "work\u{0085}backup".as_bytes(),
+    ];
+    let store_path = temp.0.join(".checkpoints");
+    let healthy_store = store_path.to_str().unwrap();
+    for bytes in unsafe_paths {
+        let value = OsStr::from_bytes(bytes);
+        let root = temp.0.join(value);
+        std::fs::create_dir(&root).unwrap();
+        let unsafe_store_dir = temp.0.join("stores").join(value);
+        for verb in ["load", "restore-files"] {
+            let hinted = |destination| preview_hint(verb, Some("main"), None, destination);
+            assert_eq!(
+                hinted(Destination {
+                    root: Some(Root::Explicit(&root)),
+                    ..Destination::default()
+                }),
+                "Rerun the same command with the same --root path you used."
+            );
+            assert_eq!(
+                hinted(Destination {
+                    root: Some(Root::WorkingDirectory(&root)),
+                    ..Destination::default()
+                }),
+                "Rerun the same command from the original working directory."
+            );
+            with_invocation(Some(value), false, false, || {
+                no_command(
+                    &hinted(Destination::default()),
+                    "same --store path you used",
+                );
+                no_command(
+                    &preview_in_empty_dir("rescue"),
+                    "same --store path you used",
+                );
+                let advice = unreadable_intent_advice("test record", Path::new("/store/restore"));
+                no_command(&advice.recover, "same --store path you used");
+                for resolution in [Resolution::Continue, Resolution::Abort] {
+                    for flags in [&[][..], &["--dry-run"], &["--yes"]] {
+                        let suggestion = resolution.render(verb, flags, false);
+                        assert!(suggestion.code().is_none());
+                        no_command(&suggestion.plain(), "same --store path you used");
+                    }
+                }
+            });
+
+            let hint = recover(&run(
+                &root,
+                &[
+                    verb,
+                    "main",
+                    "--store",
+                    healthy_store,
+                    "--accept-different-root",
+                    "--json",
+                ],
+            ));
+            assert_eq!(hint, "Rerun the same command from the original working directory with the same --store path you used.");
+            if let Some(root) = root.to_str() {
+                let hint = recover(&run(
+                    &temp.0,
+                    &[
+                        verb,
+                        "main",
+                        "--root",
+                        root,
+                        "--accept-different-root",
+                        "--json",
+                    ],
+                ));
+                assert_eq!(
+                    hint,
+                    "Rerun the same command with the same --root path you used."
+                );
+                initialize(&unsafe_store_dir);
+                let store = unsafe_store_dir.join(".checkpoints");
+                let hint = recover(&run(
+                    &temp.0,
+                    &[
+                        verb,
+                        "main",
+                        "--root",
+                        "work",
+                        "--store",
+                        store.to_str().unwrap(),
+                        "--accept-different-root",
+                        "--json",
+                    ],
+                ));
+                assert_eq!(
+                    hint,
+                    "Rerun the same command with the same --root and --store paths you used."
+                );
+            }
+        }
+    }
+    for (reference, at) in [("main\t", "01234567"), ("main", "01234567\r")] {
+        no_command(
+            &preview_hint(
+                "load",
+                Some(reference),
+                None,
+                Destination {
+                    at: Some(at),
+                    ..Destination::default()
+                },
+            ),
+            "same command with the original arguments",
+        );
     }
 
     // Replay the actual legacy refusal after moving its record aside. The
@@ -574,34 +673,6 @@ fn recovery_hints_keep_the_explicit_store_for_both_actions() {
             }
             assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), default_before);
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_non_utf8_working_directory_is_not_embedded_in_a_preview_command() {
-    use std::os::unix::ffi::OsStrExt;
-
-    let temp = TempDir::new("restore-non-utf8-root");
-    initialize(&temp.0);
-    let root = temp.0.join(std::ffi::OsStr::from_bytes(b"work-\xff"));
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("one.txt"), b"working bytes").unwrap();
-    let store = format!("--store={}", temp.0.join(".checkpoints").display());
-    for verb in ["load", "restore-files"] {
-        let hint = recover(&run(
-            &root,
-            &[verb, "main", &store, "--accept-different-root", "--json"],
-        ));
-        let command = hint.split('`').nth(1).unwrap();
-        assert!(
-            !command.contains("--root") && !command.contains('\u{fffd}'),
-            "{hint}"
-        );
-        assert!(
-            hint.contains("Pass the same --root path you used."),
-            "{hint}"
-        );
     }
 }
 

@@ -10,6 +10,7 @@ use checkpoint_format::shell_quote;
 struct Invocation {
     store: Option<OsString>,
     accept_different_root: bool,
+    root_from_cwd: bool,
 }
 
 thread_local! {
@@ -17,6 +18,7 @@ thread_local! {
         RefCell::new(Invocation {
             store: None,
             accept_different_root: false,
+            root_from_cwd: false,
         })
     };
 }
@@ -26,6 +28,7 @@ thread_local! {
 pub fn with_invocation<T>(
     store: Option<&OsStr>,
     accept_different_root: bool,
+    root_from_cwd: bool,
     run: impl FnOnce() -> T,
 ) -> T {
     struct RestoreInvocation(Invocation);
@@ -38,56 +41,71 @@ pub fn with_invocation<T>(
         current.replace(Invocation {
             store: store.map(OsStr::to_os_string),
             accept_different_root,
+            root_from_cwd,
         })
     }));
     run()
 }
 
+#[derive(Clone, Copy)]
+pub enum Root<'a> {
+    Explicit(&'a Path),
+    WorkingDirectory(&'a Path),
+    Template(&'static str),
+}
+
+impl<'a> Root<'a> {
+    /// Classify the resolved preview root using the original CLI arguments.
+    pub fn for_preview(path: &'a Path) -> Self {
+        if INVOCATION.with(|invocation| invocation.borrow().root_from_cwd) {
+            Self::WorkingDirectory(path)
+        } else {
+            Self::Explicit(path)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Destination<'a> {
-    pub root: Option<&'a Path>,
+    pub root: Option<Root<'a>>,
     pub at: Option<&'a str>,
     pub accept_different_root: bool,
 }
 
-pub struct RestoreCommand {
-    shell: String,
-    guidance: String,
+pub struct RestoreCommand(Suggestion);
+
+enum Suggestion {
+    Copyable(String),
+    Guidance(&'static str),
 }
 
 impl RestoreCommand {
-    pub fn shell(&self) -> &str {
-        &self.shell
-    }
-
-    pub fn guidance(&self) -> &str {
-        &self.guidance
-    }
-
-    /// Delimit a command without treating a backtick inside a path as its end.
-    /// A multiline command gets a fenced block so its quoted newline survives.
-    pub fn code(&self) -> String {
-        let longest = self
-            .shell
-            .split(|ch| ch != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        if self.shell.contains('\n') {
-            let fence = "`".repeat((longest + 1).max(3));
-            format!("\n{fence}sh\n{}\n{fence}\n", self.shell)
-        } else {
-            let fence = "`".repeat(longest + 1);
-            format!("{fence}{}{fence}", self.shell)
+    pub fn copyable(&self) -> Option<&str> {
+        match &self.0 {
+            Suggestion::Copyable(shell) => Some(shell),
+            Suggestion::Guidance(_) => None,
         }
     }
 
-    /// A standalone command suggestion, including any manual path guidance.
+    /// Delimit a command without treating a backtick inside a path as its end.
+    pub fn code(&self) -> Option<String> {
+        let shell = self.copyable()?;
+        let longest = shell.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(longest + 1);
+        Some(format!("{fence}{shell}{fence}"))
+    }
+
+    /// Write a sentence around a copyable command, or return guidance alone.
+    pub fn describe(&self, sentence: impl FnOnce(&str) -> String) -> String {
+        self.code()
+            .map_or_else(|| self.plain(), |code| sentence(&code))
+    }
+
+    /// A standalone command suggestion or a sentence of manual guidance.
     pub fn plain(&self) -> String {
-        if self.guidance.is_empty() {
-            self.shell.clone()
-        } else {
-            format!("{}\n{}", self.shell, self.guidance.trim_start())
+        match &self.0 {
+            Suggestion::Copyable(shell) => shell.clone(),
+            Suggestion::Guidance(message) => (*message).to_owned(),
         }
     }
 }
@@ -101,6 +119,44 @@ pub fn render(
     flags: &[&str],
     destination: Destination<'_>,
 ) -> RestoreCommand {
+    INVOCATION.with(|invocation| {
+        render_with_invocation(
+            verb,
+            reference,
+            action,
+            flags,
+            destination,
+            &invocation.borrow(),
+        )
+    })
+}
+
+fn render_with_invocation(
+    verb: &str,
+    reference: Option<&str>,
+    action: Option<&str>,
+    flags: &[&str],
+    destination: Destination<'_>,
+    invocation: &Invocation,
+) -> RestoreCommand {
+    let root = destination.root.map(|root| match root {
+        Root::Explicit(path) | Root::WorkingDirectory(path) => path.as_os_str(),
+        Root::Template(name) => OsStr::new(name),
+    });
+    let fallback = || {
+        RestoreCommand(Suggestion::Guidance(match (destination.root, invocation.store.is_some()) {
+            (Some(Root::WorkingDirectory(_)), true) =>
+                "Rerun the same command from the original working directory with the same --store path you used.",
+            (Some(Root::WorkingDirectory(_)), false) =>
+                "Rerun the same command from the original working directory.",
+            (Some(Root::Explicit(_)), true) =>
+                "Rerun the same command with the same --root and --store paths you used.",
+            (Some(Root::Explicit(_)), false) =>
+                "Rerun the same command with the same --root path you used.",
+            (_, true) => "Rerun the same command with the same --store path you used.",
+            (_, false) => "Rerun the same command with the original arguments.",
+        }))
+    };
     let mut shell = format!("ckpt {verb}");
     if let Some(reference) = reference {
         shell.push(' ');
@@ -120,28 +176,20 @@ pub fn render(
         shell.push_str(action);
     }
 
-    let mut guidance = String::new();
-    let mut path_flag = |flag: &str, path: Option<&OsStr>| {
+    for (flag, path) in [("store", invocation.store.as_deref()), ("root", root)] {
         if let Some(path) = path {
-            if let Some(path) = path.to_str() {
-                shell.push_str(&format!(" --{flag}={}", shell_quote(path)));
-            } else {
-                guidance.push_str(&format!(" Pass the same --{flag} path you used."));
-            }
+            let Some(path) = path.to_str() else {
+                return fallback();
+            };
+            shell.push_str(&format!(" --{flag}={}", shell_quote(path)));
         }
-    };
-    let original_override = INVOCATION.with(|invocation| {
-        let invocation = invocation.borrow();
-        path_flag("store", invocation.store.as_deref());
-        invocation.accept_different_root
-    });
-    path_flag("root", destination.root.map(Path::as_os_str));
+    }
     if let Some(at) = destination.at.filter(|value| !value.is_empty()) {
         shell.push_str(" --at ");
         shell.push_str(&shell_quote(at));
     }
     if destination.accept_different_root
-        || (original_override && matches!(verb, "load" | "restore-files" | "take"))
+        || (invocation.accept_different_root && matches!(verb, "load" | "restore-files" | "take"))
     {
         shell.push_str(" --accept-different-root");
     }
@@ -149,7 +197,13 @@ pub fn render(
         shell.push(' ');
         shell.push_str(flag);
     }
-    RestoreCommand { shell, guidance }
+    // Terminal line discipline can rewrite control characters as a command is
+    // pasted, even inside shell quotes. Only publish an entirely copyable line.
+    if shell.chars().any(char::is_control) {
+        fallback()
+    } else {
+        RestoreCommand(Suggestion::Copyable(shell))
+    }
 }
 
 pub fn preview_hint(
@@ -159,11 +213,9 @@ pub fn preview_hint(
     destination: Destination<'_>,
 ) -> String {
     let command = render(verb, reference, action, &["--dry-run"], destination);
-    format!(
-        "run {} first — it prints the whole plan and touches nothing.{}",
-        command.code(),
-        command.guidance()
-    )
+    command.describe(|code| {
+        format!("run {code} first — it prints the whole plan and touches nothing.")
+    })
 }
 
 /// Preview restoring a workspace rescue to a user-supplied empty directory.
@@ -174,10 +226,10 @@ pub fn preview_in_empty_dir(reference: &str) -> String {
         None,
         &["--dry-run"],
         Destination {
-            root: Some(Path::new("<empty dir>")),
+            root: Some(Root::Template("<empty dir>")),
             accept_different_root: true,
             ..Destination::default()
         },
     );
-    format!("{}{}", command.code(), command.guidance())
+    command.describe(str::to_owned)
 }

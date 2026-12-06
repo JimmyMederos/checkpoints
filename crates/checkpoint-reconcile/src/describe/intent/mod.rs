@@ -644,15 +644,21 @@ pub(crate) fn record_completed_intent(
                 let command = resolution.render(&lineage.target.verb, &["--yes"], false);
                 detail.set("recover_flag", JsonValue::from(resolution.flag()));
                 detail.set("recover", JsonValue::from(command.plain()));
-                format!("run {} to finish it{}", command.code(), command.guidance())
+                command.describe(|code| {
+                    format!(
+                        "If a crash brings back an interrupted restore, run {code} to finish it"
+                    )
+                })
             }
-            _ => "see the interrupted-restore advice for manual recovery".to_string(),
+            _ => "If a crash brings back an interrupted restore, see the interrupted-restore \
+                  advice for manual recovery"
+                .to_string(),
         };
         record_late_warning(LateWarning::Typed(checkpoint_format::error::refusal(
             "restore/intent-not-durable",
             format!(
                 "the restore is durable, but its completion record may not survive a crash \
-                 ({error}). If a crash brings back an interrupted restore, {recovery}"
+                 ({error}). {recovery}"
             ),
             detail,
         )));

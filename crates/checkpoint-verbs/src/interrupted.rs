@@ -327,26 +327,22 @@ pub fn open_restore(
     resolution: Resolution,
 ) -> Result<OpenRestore, CheckpointError> {
     let command = resolution.render(verb, &[], false);
+    let description = command
+        .describe(|code| format!("{code} finishes or undoes a restore that was interrupted."));
     match inspect(store_root)? {
         RestoreInspection::None => Err(refusal(
             "restore/nothing-to-resolve",
             format!(
-                "{} finishes or undoes a restore that was interrupted, and \
-                 there is no interrupted restore in this store. Nothing was changed{}",
-                command.code(),
-                command.guidance()
+                "There is no interrupted restore in this store. Nothing was changed. {description}"
             ),
             JsonObject::new(),
         )),
         RestoreInspection::Complete(done) => Err(refusal(
             "restore/nothing-to-resolve",
             format!(
-                "{} finishes or undoes a restore that was interrupted, and the \
-                 last restore into {} finished at {}. Nothing was changed{}",
-                command.code(),
+                "The last restore into {} finished at {}. Nothing was changed. {description}",
                 display_root(&done.root),
                 done.finished_at.as_deref().unwrap_or("an unrecorded time"),
-                command.guidance(),
             ),
             JsonObject::new(),
         )),
@@ -363,9 +359,8 @@ pub fn open_restore(
                 return Err(blocked(
                     "restore/record-cannot-be-resolved",
                     &format!(
-                        "{} cannot act on this record.{} ",
-                        command.code(),
-                        command.guidance()
+                        "{} ",
+                        command.describe(|code| format!("{code} cannot act on this record."))
                     ),
                     &prior,
                     store_root,
@@ -382,15 +377,14 @@ pub fn open_restore(
                     ));
                 }
                 let correct = resolution.render(other, &[], false);
+                let hint = correct.describe(|code| format!("Resolve it with {code}."));
                 return Err(refusal(
                     "restore/wrong-verb-for-record",
                     format!(
                         "the interrupted restore in this store was a `{other}` (into {}, moving \
-                         to \"{}\"); resolve it with {}. Nothing was changed{}",
+                         to \"{}\"). {hint} Nothing was changed",
                         display_root(&prior.root),
                         lineage.target.target_ref,
-                        correct.code(),
-                        correct.guidance(),
                     ),
                     JsonObject::from([
                         ("verb", JsonValue::from(other.as_str())),
@@ -419,6 +413,7 @@ pub fn check_root_exists(
     let root = open.root();
     let verb = &open.lineage.target.verb;
     let command = resolution.render(verb, &[], false);
+    let retry = command.describe(|code| format!("Run {code} again."));
     let problem = match std::fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => "is not a directory now",
@@ -430,15 +425,12 @@ pub fn check_root_exists(
     Err(refusal(
         "restore/root-missing",
         format!(
-            "{} acts on the directory the interrupted restore was into, {}, \
-             and it {problem} (it was moved, renamed or deleted). If it was moved, put it back \
-             at that path and run the command again. If it is gone for good, the record cannot \
-             be resolved and keeps blocking `ckpt save` and every restore until it is moved \
-             aside. {}. Nothing was changed{}",
-            command.code(),
+            "The directory the interrupted restore was into, {}, {problem} (it was moved, \
+             renamed or deleted). If it was moved, put it back at that path. {retry} If it is \
+             gone for good, the record cannot be resolved and keeps blocking saves and every \
+             restore until it is moved aside. {}. Nothing was changed",
             root.display(),
             open.by_hand,
-            command.guidance(),
         ),
         JsonObject::from([
             ("root", JsonValue::from(open.intent.root.as_str())),
@@ -581,13 +573,14 @@ pub fn continue_run(
     let target = &open.lineage.target;
     let verb = &target.verb;
     let id = &target.target_id;
-    let command = Resolution::Continue.render(verb, &[], false).code();
+    let command = Resolution::Continue
+        .render(verb, &[], false)
+        .code()
+        .unwrap_or_else(|| "Continuing the restore".to_owned());
     let abort = Resolution::Abort.render(verb, &[], false);
-    let abort_hint = format!(
-        "{} puts the tree back from the rescue copy without needing the target.{}",
-        abort.code(),
-        abort.guidance()
-    );
+    let abort_hint = abort.describe(|code| {
+        format!("{code} puts the tree back from the rescue copy without needing the target.")
+    });
     let damaged = |error: &CheckpointError| {
         refusal(
             "restore/target-damaged",
@@ -696,12 +689,9 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
     let verb = &target.verb;
     let blobs = BlobReader::new(publisher.paths());
     let finish = Resolution::Continue.render(verb, &[], false);
-    let by_hand = format!(
-        "Instead, look at the tree and {} finishes the move.{} {}",
-        finish.code(),
-        finish.guidance(),
-        open.by_hand
-    );
+    let instruction =
+        finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
+    let by_hand = format!("{instruction} {}", open.by_hand);
     let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
         let id = target.target_id.clone();
         let readable = record_present(publisher, &id)

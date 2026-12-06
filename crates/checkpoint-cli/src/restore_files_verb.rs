@@ -11,7 +11,7 @@ use checkpoint_reconcile::announce::{
     render_announcement, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS,
 };
 use checkpoint_reconcile::consequence_json::{announcement_json, assessment_json};
-use checkpoint_reconcile::restore_command::{preview_hint, Destination};
+use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
 use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
@@ -89,7 +89,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         positional_ref,
         None,
         Destination {
-            root: Some(&root_raw),
+            root: Some(Root::for_preview(&root_raw)),
             accept_different_root: parsed.flag_bool("accept-different-root"),
             ..Destination::default()
         },

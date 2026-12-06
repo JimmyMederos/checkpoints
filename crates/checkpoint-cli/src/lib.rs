@@ -172,6 +172,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     checkpoint_reconcile::restore_command::with_invocation(
         parsed.flag("store").map(std::ffi::OsStr::new),
         parsed.flag_bool("accept-different-root"),
+        parsed.flag("root").is_none(),
         || dispatch_parsed(&parsed, stdout),
     )
 }

@@ -546,14 +546,11 @@ fn execute_restore_impl<S: RescueSink>(
                 use crate::describe::Resolution;
                 let finish = Resolution::Continue.render(verb, &[], false);
                 let abort = Resolution::Abort.render(verb, &[], false);
-                format!(
-                    "{} (or {}){}",
-                    finish.code(),
-                    abort.code(),
-                    finish.guidance()
-                )
+                finish.describe(|finish| {
+                    abort.describe(|abort| format!("Run {finish} (or {abort})."))
+                })
             }
-            None => "`--continue` (or `--abort`) of the same command".to_string(),
+            None => "Run the same command with `--continue` (or `--abort`).".to_string(),
         },
     };
 

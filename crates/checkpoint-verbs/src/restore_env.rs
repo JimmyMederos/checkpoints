@@ -155,25 +155,24 @@ pub fn restore_env(
                 (
                     "remedy",
                     if row.lane == "files" {
-                        use checkpoint_reconcile::restore_command::{render, Destination};
+                        use checkpoint_reconcile::restore_command::{render, Destination, Root};
                         let files = render(
                             "restore-files",
                             Some("<ref>"),
                             None,
                             &["--dry-run"],
                             Destination {
-                                root: Some(std::path::Path::new("<dir>")),
+                                root: Some(Root::Template("<dir>")),
                                 ..Default::default()
                             },
                         );
                         let load =
                             render("load", Some("<head>"), None, &[], Destination::default());
-                        JsonValue::from(format!(
-                            "{} or {}, which restores files as part of loading a save file.{}",
-                            files.code(),
-                            load.code(),
-                            files.guidance()
-                        ))
+                        JsonValue::from(files.describe(|files| {
+                            load.describe(|load| format!(
+                                "{files} or {load}, which restores files as part of loading a save file."
+                            ))
+                        }))
                     } else {
                         JsonValue::Null
                     },
