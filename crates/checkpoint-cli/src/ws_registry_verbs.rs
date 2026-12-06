@@ -260,19 +260,48 @@ pub(crate) struct Row {
     status: Option<Result<WorkspaceStatus, JsonObject>>,
 }
 
+pub(crate) fn validate_registry_args(parsed: &ParsedArgs) -> Result<(), CliError> {
+    let sub = parsed.positional[0].as_str();
+    let (missing, extra) = match sub {
+        "list" => (None, "ws list takes no arguments"),
+        "path" => (
+            Some("ws path takes a workspace: `ckpt ws path <name>`"),
+            "ws path takes exactly one workspace",
+        ),
+        "release" => (
+            Some("ws release takes the workspace to release: a name, an id or a path"),
+            "ws release takes exactly one workspace",
+        ),
+        _ => unreachable!("registry argument validation is only for list, path and release"),
+    };
+    if let Some(message) = missing.filter(|_| parsed.positional.len() == 1) {
+        return Err(usage(message, parsed.rest.join(" ")));
+    }
+    let expected = if sub == "list" { 1 } else { 2 };
+    let unexpected = &parsed.positional[expected..];
+    if !unexpected.is_empty() || !parsed.rest.is_empty() {
+        let got: Vec<&str> = unexpected
+            .iter()
+            .chain(&parsed.rest)
+            .map(String::as_str)
+            .collect();
+        return Err(usage(extra, got.join(" ")));
+    }
+    if sub == "list"
+        && (parsed.flag_bool("stale")
+            || (cfg!(target_os = "macos") && parsed.flag("stale").is_some()))
+    {
+        let message = if cfg!(target_os = "macos") {
+            "ws list does not support --stale"
+        } else {
+            "ws list --stale is not available yet (stale policy arrives with ws reclaim)"
+        };
+        return Err(usage(message, "--stale".to_string()));
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    if parsed.positional.len() > 1 {
-        return Err(usage(
-            "ws list takes no arguments",
-            parsed.positional[1..].join(" "),
-        ));
-    }
-    if parsed.flag_bool("stale") {
-        return Err(usage(
-            "ws list --stale is not available yet (stale policy arrives with ws reclaim)",
-            "--stale".to_string(),
-        ));
-    }
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let listing = registry.list()?;
@@ -360,6 +389,9 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
         .iter()
         .map(|row| {
             let mut object = public_record(&row.record);
+            if cfg!(target_os = "macos") && row.record.session.is_some() {
+                object.set("session_state", JsonValue::from("unknown"));
+            }
             object.set("health", JsonValue::from(row_health(row)));
             object.set(
                 "torn_risk",
@@ -450,6 +482,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         if let Some(risk) = row.record.torn_risk() {
             lines.push(format!("      {}", risk.line(&row.record.name)));
         }
+        #[cfg(not(target_os = "macos"))]
         if let Some(admin) = checkpoint_workspace::registry::leftover_lock(&row.record) {
             lines.push(format!(
                 "      ckpt's own lock is still on its worktree registration ({}): the run that \
@@ -482,6 +515,9 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
             match &row.live.path {
                 PathState::Unreadable(why) => {
                     lines.push(format!("      cannot read the path: {why}"))
+                }
+                PathState::Missing if cfg!(target_os = "macos") => {
+                    lines.push("      the path no longer exists; the record is kept".to_string())
                 }
                 PathState::Missing => lines.push(
                     "      the path no longer exists; the record is kept (re-adopt the tree if \
@@ -549,24 +585,14 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
 /// the registry). By name, id or path; a name shared with history (a
 /// reclaimed or recycled record) prefers the live workspace.
 pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let selector = match parsed.positional.len() {
-        2 => parsed.positional[1].clone(),
-        n if n < 2 => {
-            return Err(usage(
-                "ws path takes a workspace: `ckpt ws path <name>`",
-                String::new(),
-            ))
-        }
-        _ => {
-            return Err(usage(
-                "ws path takes exactly one workspace",
-                parsed.positional[2..].join(" "),
-            ))
-        }
-    };
+    let selector = &parsed.positional[1];
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
-    let record = registry.resolve(&selector)?;
+    let record = if cfg!(target_os = "macos") {
+        registry.resolve_name_or_id(selector)?
+    } else {
+        registry.resolve(selector)?
+    };
     let doc = JsonValue::Object(JsonObject::from([
         ("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA)),
         ("name", JsonValue::from(record.name.as_str())),
@@ -578,6 +604,66 @@ pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         ("state", JsonValue::from(record.state.as_str())),
     ]));
     emit(parsed, &doc, std::slice::from_ref(&record.path), stdout)?;
+    Ok(0)
+}
+
+/// Record or take back a release in the registry. Outside macOS,
+/// this may also clear the ready workspace's own Git lock.
+pub(crate) fn cmd_ws_release(
+    parsed: &ParsedArgs,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    use checkpoint_workspace::session::{session_state, ScopeState};
+
+    let selector = &parsed.positional[1];
+    let undo = parsed.flag_bool("undo");
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(selector)?;
+    // Taking a release back also takes back the release an ended session
+    // implies (PR #37 review, finding 2).
+    if undo {
+        if let Some(current) = &record.session {
+            if session_state(current) == ScopeState::Ended {
+                registry.clear_ended_session(&record.workspace_id, &current.unit)?;
+            }
+        }
+    }
+    let record = registry.set_released(&record.workspace_id, !undo)?;
+    let mut doc = JsonObject::new();
+    doc.set("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA));
+    doc.set(
+        "action",
+        JsonValue::from(if undo { "unreleased" } else { "released" }),
+    );
+    doc.set("workspace", JsonValue::Object(public_record(&record)));
+    let line = match &record.released_at {
+        Some(at) if cfg!(target_os = "macos") => format!(
+            "released {} ({}) at {at} in the workspace registry",
+            record.name, record.workspace_id
+        ),
+        Some(at) => format!(
+            "released {} ({}) at {at}: a stale reclaim may take it once it is idle",
+            record.name, record.workspace_id
+        ),
+        None if cfg!(target_os = "macos") => format!(
+            "cleared the release of {} ({}) in the workspace registry",
+            record.name, record.workspace_id
+        ),
+        None => format!(
+            "{} ({}) is in use again: not released",
+            record.name, record.workspace_id
+        ),
+    };
+    let mut lines = vec![line];
+    if cfg!(target_os = "macos") && undo && record.session.is_some() {
+        let note = "macOS cannot establish whether the recorded systemd session ended. \
+                    The session was preserved and your intent to keep the workspace was recorded.";
+        doc.set("session_state", JsonValue::from("unknown"));
+        doc.set("note", JsonValue::from(note));
+        lines.push(note.to_string());
+    }
+    emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(0)
 }
 

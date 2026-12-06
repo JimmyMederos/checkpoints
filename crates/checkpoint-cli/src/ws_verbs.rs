@@ -41,7 +41,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("save") => crate::ws_reclaim_verbs::cmd_ws_save(parsed, stdout),
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         Some("restore") => crate::ws_restore_verbs::cmd_ws_restore(parsed, stdout),
-        Some("release") => crate::ws_stale_verbs::cmd_ws_release(parsed, stdout),
+        Some("release") => crate::ws_registry_verbs::cmd_ws_release(parsed, stdout),
         Some("verify") => crate::ws_registry_verbs::cmd_ws_verify(parsed, stdout),
         // The command's own stdout is passed through untouched, so no single
         // JSON document could be all that stdout holds: refused, not ignored.

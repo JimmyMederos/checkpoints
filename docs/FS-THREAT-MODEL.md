@@ -39,7 +39,7 @@ cooperating agents and records its accepted limits there
 ([Agent-box reclaim](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model));
 the hostile-writer case was left to a separate-principal protected-leaf
 broker, whose design and prototype are archived at tag
-`archive/prototypes-2026-11-02` (not on main).
+`archive/prototypes-2026-11-02` in the private archive (not on main).
 
 - A1. **Hostile store contents.** Tampered or corrupt objects, records, configs,
   journals, locks. Detection is hash-based (STORE-FORMAT §4). The honest limit
@@ -608,8 +608,12 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `syncfs`
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
   no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
-  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite` and the reading
-  verbs. Every other command refuses
+  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`,
+  the reading verbs, plain `ws list`, exact-name-or-ID `ws path`
+  and `ws release` with optional `--undo`. Release writes the ready workspace's
+  registry record under the store lock through a held APFS authority. Git
+  worktree locks stay in place and imported systemd session liveness remains
+  unknown. Other commands and workspace modes refuse
   `cli/unsupported-on-macos` from the command line alone
   (`checkpoint-cli/src/platform_scope.rs`). Live restore uses the APFS
   Unicode-normalization and case policy and requires `fstatfs` on the held
@@ -619,8 +623,10 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   APFS)` runs `scripts/macos-staged-tests.txt` on case-insensitive and
   case-sensitive APFS volumes, including `cli/tests/macos_scope.rs` (a disk
   image mounted inside the project, before or during the save, is not
-  saved) and `cli/tests/macos_restore_scope.rs` (late mount and non-APFS
-  restore refusals, previews and recovery). `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
+  saved), `cli/tests/macos_restore_scope.rs` (late mount and non-APFS
+  restore refusals, previews and recovery) and `cli/tests/macos_ws_registry.rs`
+  (workspace admission, record and marker health, and registry-only release).
+  `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
   on macOS too (HAZARDS M5).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
   the engine's typed conditions, never raw `errno` or NTSTATUS. Test:

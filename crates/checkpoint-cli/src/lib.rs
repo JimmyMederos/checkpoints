@@ -161,13 +161,31 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     args::reject_unknown_flags(&parsed)?;
     help::reject_flags_the_command_does_not_take(&parsed)?;
 
+    // Registry commands have the same usage errors on every platform. Parse
+    // the lock timeout first, as before, then check usage before the mode gate.
+    let registry_wait = if parsed.command == "ws"
+        && matches!(
+            parsed.positional.first().map(String::as_str),
+            Some("list" | "path" | "release")
+        ) {
+        let wait = lock_timeout(&parsed)?;
+        ws_registry_verbs::validate_registry_args(&parsed)?;
+        Some(wait)
+    } else {
+        None
+    };
+
     // Verbs outside this platform's scope refuse from the command line
     // alone, before store discovery, a lock, or any look at a tree.
     platform_scope::refuse_unsupported_verbs(&parsed)?;
 
     // Every verb that takes the store lock waits for it, this long. The
     // policy is the calling thread's, for the length of the command.
-    let _lock_wait = checkpoint_store::set_lock_wait(Some(lock_timeout(&parsed)?));
+    let wait = match registry_wait {
+        Some(wait) => wait,
+        None => lock_timeout(&parsed)?,
+    };
+    let _lock_wait = checkpoint_store::set_lock_wait(Some(wait));
 
     checkpoint_reconcile::restore_command::with_invocation(
         parsed.flag("store").map(std::ffi::OsStr::new),

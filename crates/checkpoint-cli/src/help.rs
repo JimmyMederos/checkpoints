@@ -721,10 +721,7 @@ tree.",
         group: Group::Workspaces,
         summary: "every registered workspace, with a health check",
         usage: &["ckpt ws list [--status] [--store <dir>] [--json]"],
-        about: "\
-Lists registered workspaces with a cheap health check (path present, marker
-agrees). A vanished tree stays listed as MISSING. --status adds the full
-`ckpt ws status` of each present tree, which walks every tree.",
+        about: workspace::LIST_ABOUT,
         flags: &[
             ("--status", "include each tree's full status"),
             ("--stale", "not available yet"),
@@ -788,12 +785,7 @@ session). Exits with the command's exit code.",
         group: Group::Workspaces,
         summary: "say a workspace's agent is done with it",
         usage: &["ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"],
-        about: "\
-Records that the agent or person that owns a workspace is done with it.
-`ckpt ws reclaim --stale` treats that as the strongest sign the tree may be
-cleaned up; it still checks that the tree is idle and that no process uses
-it. --undo takes the release back. Only a ready workspace can be released.
-Changes the registry record only, never the tree.",
+        about: workspace::RELEASE_ABOUT,
         flags: &[("--undo", "the workspace is in use again: not released")],
         exit: "",
         examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
@@ -1292,6 +1284,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 }
 
 mod options;
+mod workspace;
 use options::OPTIONS_PAGE;
 
 #[cfg(test)]

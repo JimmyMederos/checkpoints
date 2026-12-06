@@ -47,12 +47,15 @@ lock or reads a tree. `ws new` there always checks out with git (the slower
 path), and a run that stops part way stays `creating` until it can be
 resumed on Windows.
 
-On macOS only `init`, `save`, `load`, `restore-files`,
-`undo`, `redo`, `fork`, `delete`, `overwrite` and the commands that only read
-(`heads`, `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
-`reachability`) are executed; every other command refuses
+On macOS, `init`, `save`, `load`, `restore-files`, the history commands
+(`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
+`log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
+`reachability`) run. Workspace support includes plain `ws list`, `ws path
+<name|id>` and `ws release <name|id|path>` with optional `--undo`. Other
+commands and workspace modes, including `ws list --status`, refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
-or reads a tree (its `--help` still prints). `checkpoint-recover --out` and
+or reads a tree. Help is available for all commands. `ws list --stale` is a
+usage error (exit 2). `checkpoint-recover --out` and
 `checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
 
 On Windows a tree
@@ -457,7 +460,7 @@ person decides. These are the two answers. ckpt never runs either by itself.
 
 Destructive-command help names the accepted Linux H101 limitation and H76 residual limits. Ordinary
 `ws reclaim` remains an available **experimental legacy executor**, not the
-protected broker prototype (archived at git tag archive/prototypes-2026-11-02, not on main). Its fresh and resume plans and completion JSON carry
+protected broker prototype (archived at git tag archive/prototypes-2026-11-02 in the private archive, not on main). Its fresh and resume plans and completion JSON carry
 an additive `safety` object: `availability: "experimental"`,
 `implementation: "legacy"`, `concurrent_writers_supported: false`,
 `quiescence_verified: false`, `protected_broker: false`, `open_hazards` (`[]`), `accepted_hazards` (`["H101"]`), and
@@ -728,6 +731,12 @@ The agent-box reclaim ([HAZARDS.md](HAZARDS.md#agent-box-reclaim-ws-reclaim---st
 registry record: the agent or person that owns it is done with it. `--undo`
 removes it. Any other state refuses with `ws/not-ready`. A record written by
 an older binary has no `released_at` and reads as not released.
+
+On macOS, release and undo write only the APFS store's workspace registry.
+Git worktree locks stay in place. macOS cannot establish whether an imported
+systemd session ended, so undo keeps the session and sets its `keep` field.
+The JSON listing and undo receipt report `session_state: "unknown"` when
+such a session is present.
 
 `ckpt ws reclaim --stale --dry-run` judges every registered workspace and
 writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,

@@ -66,7 +66,7 @@ production edge recorded below, with `sha1-checked` retained as a dev-only oracl
 `miniz_oxide` and `adler2` are unchanged. These remain candidate reader
 dependencies, and `checkpoint-gitread` now supplies optional informational HEAD metadata to
 workspace saves (the opt-in linked eligibility prototype that also used it is
-archived at tag `archive/prototypes-2026-11-02`). This record documents the resolved code;
+archived at tag `archive/prototypes-2026-11-02` in the private archive). This record documents the resolved code;
 it does not approve the reader for deletion decisions. Resource accounting,
 performance, platform qualification and collision-refusal qualification remain admission
 work (H104/H105). No dependency version or feature is changed by this record.

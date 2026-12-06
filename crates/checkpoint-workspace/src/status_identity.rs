@@ -50,7 +50,12 @@ fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointEr
         })
     };
     parse().map(Some).ok_or_else(|| {
-        invalid("the workspace marker is invalid; use `ckpt ws adopt <path>` with its project store to repair the registration")
+        invalid(if cfg!(target_os = "macos") {
+            "the workspace marker is invalid. Supply the intended store's absolute path with \
+             --store to inspect the registry. Repairing the marker requires a platform that supports workspace adoption."
+        } else {
+            "the workspace marker is invalid; use `ckpt ws adopt <path>` with its project store to repair the registration"
+        })
     })
 }
 
