@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_store::{CreateOptions, HeadStore, MoveOptions};
 
 const FIXED_MS: u64 = 1_787_000_000_000; // 2026-08-17T20:53:20.000Z
@@ -557,4 +557,146 @@ fn rescue_stamp_is_written_only_when_true_and_survives_move_and_promote() {
         value.as_object().unwrap().get("rescue"),
         Some(&JsonValue::Bool(true))
     );
+}
+
+#[test]
+fn restore_raw_preserves_every_field_byte_for_byte() {
+    let store = Store::new("restore-raw-exact");
+    let raw = JsonObject::from([
+        ("name", JsonValue::from("ws-0000000000000001")),
+        ("checkpoint_id", JsonValue::from(ID_B)),
+        ("promoted", JsonValue::Bool(false)),
+        ("forked_from", JsonValue::Null),
+        ("created_at", JsonValue::from("2026-07-01T10:00:00.000Z")),
+        ("updated_at", JsonValue::from("2026-07-15T12:00:00.000Z")),
+        ("previous_checkpoint_id", JsonValue::from(ID_A)),
+        ("last_move_reason", JsonValue::from("checkpoint")),
+        ("rescue", JsonValue::Bool(true)),
+        ("workspace", JsonValue::from("ws-0000000000000001")),
+        ("reclaimed_at", JsonValue::from("2026-07-15T12:00:00.000Z")),
+        ("extra_field", JsonValue::from("kept-verbatim")),
+    ]);
+    let expected = checkpoint_format::canonical_bytes(&JsonValue::Object(raw.clone())).unwrap();
+
+    store.with_heads(|heads| {
+        let restored = heads.restore_raw("ws-0000000000000001", &raw).unwrap();
+        assert_eq!(restored, raw);
+    });
+    assert_eq!(store.heads_bytes("ws-0000000000000001"), expected);
+}
+
+#[test]
+fn restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget() {
+    let store = Store::new("restore-raw-checks");
+    let valid = |name: &str| {
+        JsonObject::from([
+            ("name", JsonValue::from(name)),
+            ("checkpoint_id", JsonValue::from(ID_A)),
+            ("promoted", JsonValue::Bool(false)),
+            ("forked_from", JsonValue::Null),
+            ("created_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
+            ("updated_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
+        ])
+    };
+
+    store.with_heads(|heads| {
+        // Invalid head name refuses head/bad-name.
+        assert_eq!(
+            heads
+                .restore_raw("bad name", &valid("bad name"))
+                .unwrap_err()
+                .code,
+            "head/bad-name"
+        );
+        // Bad checkpoint_id refuses record/bad-id.
+        let mut bad_id = valid("bad-id");
+        bad_id.set("checkpoint_id", JsonValue::from("not-a-record-id"));
+        assert_eq!(
+            heads.restore_raw("bad-id", &bad_id).unwrap_err().code,
+            "record/bad-id"
+        );
+        // Mismatched embedded name refuses head/bad-shape.
+        let mismatched = valid("other");
+        assert_eq!(
+            heads.restore_raw("expected", &mismatched).unwrap_err().code,
+            "head/bad-shape"
+        );
+        // Missing created_at refuses head/bad-shape.
+        let mut missing_ts = valid("missing-ts");
+        missing_ts.remove("created_at");
+        assert_eq!(
+            heads
+                .restore_raw("missing-ts", &missing_ts)
+                .unwrap_err()
+                .code,
+            "head/bad-shape"
+        );
+        // Non-boolean rescue / non-string workspace or reclaimed_at refuse head/bad-shape.
+        for (field, bad_val) in [
+            ("rescue", JsonValue::from("yes")),
+            ("workspace", JsonValue::Int(1)),
+            ("reclaimed_at", JsonValue::Bool(true)),
+        ] {
+            let mut bad = valid("bad-meta");
+            bad.set(field, bad_val);
+            assert_eq!(
+                heads.restore_raw("bad-meta", &bad).unwrap_err().code,
+                "head/bad-shape",
+                "field {field}"
+            );
+        }
+        // Oversized head (> 2 MiB) refuses fs/budget-exceeded before writing.
+        let mut huge = valid("huge");
+        huge.set("pad", JsonValue::from("x".repeat(2 * 1024 * 1024 + 64)));
+        assert_eq!(
+            heads.restore_raw("huge", &huge).unwrap_err().code,
+            "fs/budget-exceeded"
+        );
+        assert!(!heads.exists("huge").unwrap());
+
+        // Existing head refuses head/exists without clobbering.
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        let mut replacing = valid("main");
+        replacing.set("checkpoint_id", JsonValue::from(ID_B));
+        assert_eq!(
+            heads.restore_raw("main", &replacing).unwrap_err().code,
+            "head/exists"
+        );
+
+        // Case alias on folding filesystem refuses head/name-alias.
+        let folds = checkpoint_fs::name_semantics_at(&store.root.join("heads")).folds_boundaries();
+        if folds {
+            assert_eq!(
+                heads.restore_raw("MAIN", &valid("MAIN")).unwrap_err().code,
+                "head/name-alias"
+            );
+        }
+    });
+    assert!(String::from_utf8(store.heads_bytes("main"))
+        .unwrap()
+        .contains(ID_A));
+
+    // Unreadable heads directory must propagate, never clobber.
+    #[cfg(unix)]
+    if permissions_are_enforced() {
+        let original = store.heads_bytes("main");
+        std::fs::set_permissions(
+            store.root.join("heads"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        store.with_heads(|heads| {
+            let mut replacing = valid("main");
+            replacing.set("checkpoint_id", JsonValue::from(ID_B));
+            assert!(heads.restore_raw("main", &replacing).is_err());
+        });
+        std::fs::set_permissions(
+            store.root.join("heads"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(store.heads_bytes("main"), original);
+    }
 }

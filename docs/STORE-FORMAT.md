@@ -400,6 +400,12 @@ retired ones.
   opens it and keeps writing loose objects to it (never a pack, so an older
   binary never meets one) until `ckpt upgrade` moves it (§11.6).
   Tests: `cli/tests/upgrade.rs :: the_fixture_really_is_a_loose_only_1x_store`.
+- V15. **Existing over-long head files (> 128 characters).** Writers never mint
+  a head name over 128 characters (`W9`), but readers listing or scanning
+  `heads/` (`HeadStoreReader::list`, `graph`, `roots`, `verify`) accept existing
+  over-long head files and never refuse to open a store because of one. Tests:
+  `store/tests/travel/restore_fields.rs :: existing_overlong_head_name_remains_readable_and_store_opens`,
+  `history/tests/store_behavior.rs :: existing_overlong_head_name_remains_readable_when_opening_store`.
 
 ## 6. Writer-side invariants (what this engine never mints)
 
@@ -442,6 +448,34 @@ retired ones.
   `store/unsupported-filesystem` before any write. Native coverage uses an
   exFAT image in `cli/tests/macos_restore_scope/store.rs`. External exFAT store
   support is tracked in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
+- W8. **Undo and redo head recreation preserves the full snapshot object.**
+  When `apply_head_state` recreates an absent head (undo of `delete`, redo of
+  `fork`, redo of a rescue-creating `overwrite` or rewound `checkpoint`, or
+  redo of an initial `checkpoint`), it restores the snapshot's raw head object
+  verbatim through `HeadStore::restore_raw` — keeping `workspace`,
+  `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move metadata, and
+  unknown extra fields intact (HAZARDS.md H174). Every recreated head is
+  preflight-validated before any write in the replay (head-name rule, canonical
+  `checkpoint_id`, strict head schema with embedded `name` matching the target
+  name, typed optional `rescue`/`workspace`/`reclaimed_at`, canonical JSON, and
+  `ByteBudget::HEAD`) and checked for absence, readability, and case aliasing
+  before publication. Tests:
+  `store/tests/heads_write.rs :: restore_raw_preserves_every_field_byte_for_byte`,
+  `restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget`;
+  `store/tests/travel/restore_fields.rs :: undo_delete_preserves_workspace_rescue_fields_and_gc_retention`,
+  `workspace_rescue_delete_undo_redo_undo_round_trip_is_byte_for_byte_equal`,
+  `fork_overwrite_and_checkpoint_undo_redo_preserve_exact_heads`,
+  `apply_head_state_validates_recreated_head_before_any_write`.
+- W9. **Generated rescue head names stay within the 128-character limit.**
+  `rescue_head_name` produces `pre-<basis>-<MMDD>` (with `-2`..`-999` collision
+  suffixes) while reserving room for the longest suffix (`-999`) up front so
+  every candidate stays at most `MAX_HEAD_NAME_LEN` (128) characters. Sanitized
+  bases up to 115 characters are unchanged; longer bases are deterministically
+  shortened to `<prefix>-<8-hex sha256(basis)>` (trimming any trailing `/`
+  before the tag) so distinct long heads keep distinct, deterministic rescue
+  names (HAZARDS.md H174). Tests:
+  `store/tests/travel/restore_fields.rs :: long_head_rewound_save_and_overwrite_succeed_within_name_limit`,
+  `rescue_head_name_boundaries_uniqueness_determinism_and_exhaustion`.
 
 ## 7. Boundary: DAMAGED, NOT-A-STORE and CANNOT-TELL
 

@@ -155,8 +155,7 @@ fn redo_across_head_creation_boundary_recreates_the_head() {
         main.get("checkpoint_id").and_then(JsonValue::as_str),
         Some(first.record.id().as_str())
     );
-    // CONFORMANCE PIN: recreated heads carry FRESH timestamps from the
-    // injected clock, not resurrected volatile metadata.
+    // Recreated heads restore the snapshot's exact timestamps and fields.
     assert_eq!(main.get("created_at"), Some(&JsonValue::from(FIXED_ISO)));
     assert_eq!(main.get("updated_at"), Some(&JsonValue::from(FIXED_ISO)));
     assert_eq!(redone.receipt.current.as_deref(), Some("main"));
@@ -506,8 +505,8 @@ fn rewound_save_undo_restores_both_effects() {
 }
 
 #[test]
-fn fresh_timestamps_on_recreate() {
-    let store = Store::new("fresh-stamps");
+fn recreate_preserves_original_timestamps_and_fields() {
+    let store = Store::new("preserve-stamps");
     save(&store, "a", "t1");
 
     // Advance the clock past the original stamps before deleting.
@@ -525,25 +524,26 @@ fn fresh_timestamps_on_recreate() {
         .and_then(JsonValue::as_str)
         .unwrap()
         .to_string();
+    let original_updated = deleted
+        .deleted
+        .get("updated_at")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
 
     let _undone: checkpoint_store::UndoReceipt =
         undo(&store.publisher(), now.clone(), false).unwrap();
     let main = store.read_head_json("main").unwrap();
-    let recreated = main.get("created_at").and_then(JsonValue::as_str).unwrap();
 
-    assert_ne!(
-        recreated, original_created,
-        "volatile metadata must NOT be resurrected"
+    assert_eq!(
+        main.get("created_at").and_then(JsonValue::as_str),
+        Some(original_created.as_str()),
+        "undo of delete must preserve the snapshot's original created_at"
     );
-    assert!(
-        recreated > original_created.as_str(),
-        "recreated stamps read the clock at recreation time"
-    );
-    // The stamp is a well-formed ISO ms UTC reading of the moving clock.
-    assert_eq!(recreated.len(), 24);
-    assert!(recreated.ends_with('Z') && recreated.as_bytes()[10] == b'T');
     assert_eq!(
         main.get("updated_at").and_then(JsonValue::as_str),
-        Some(recreated)
+        Some(original_updated.as_str()),
+        "undo of delete must preserve the snapshot's original updated_at"
     );
+    assert_eq!(main, deleted.deleted);
 }

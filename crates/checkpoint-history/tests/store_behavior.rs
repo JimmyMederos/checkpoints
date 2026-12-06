@@ -838,3 +838,41 @@ fn cas_read_all_missing_hash_reports_undefined() {
     // `undefined` is unrepresentable in JsonValue; the detail carries null.
     assert_eq!(err.detail.get("hash"), Some(&JsonValue::Null));
 }
+
+#[test]
+fn existing_overlong_head_name_remains_readable_when_opening_store() {
+    let root = temp_store("overlong-head");
+    let paths = paths_of(&root);
+    let chain = mint_chain(&paths, 1, "main");
+    write_head(&paths, "main", &chain[0].id, false, None, T0);
+    write_current(&paths, "main", T0);
+
+    let overlong = format!("pre-{}-0817", "a".repeat(130));
+    assert!(overlong.len() > 128);
+    let head = JsonObject::from([
+        ("name", JsonValue::from(overlong.as_str())),
+        ("checkpoint_id", JsonValue::from(chain[0].id.as_str())),
+        ("promoted", JsonValue::Bool(false)),
+        ("forked_from", JsonValue::from("main")),
+        ("created_at", JsonValue::from(T0)),
+        ("updated_at", JsonValue::from(T0)),
+        ("rescue", JsonValue::Bool(true)),
+    ]);
+    std::fs::write(
+        paths.heads_dir.join(format!("{overlong}.json")),
+        checkpoint_format::canonicalize(&JsonValue::Object(head)).unwrap(),
+    )
+    .unwrap();
+
+    let store = StoreReader::new(&root);
+    let listed = store.heads.list().unwrap();
+    assert!(listed
+        .iter()
+        .any(|h| h.g("name").as_str() == Some(overlong.as_str())));
+    let now = parse_iso("2026-08-20T00:00:00.000Z");
+    assert!(store.graph(now, "lines", 1024 * 1024).is_ok());
+    let WalkOutcome::Complete(collected) = store.roots(now).unwrap() else {
+        panic!("expected complete root collection");
+    };
+    assert!(collected.roots.iter().any(|r| r.name == overlong));
+}

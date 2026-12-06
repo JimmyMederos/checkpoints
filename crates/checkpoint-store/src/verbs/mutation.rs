@@ -1,5 +1,6 @@
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::heads::MAX_HEAD_NAME_LEN;
+use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 
@@ -137,18 +138,27 @@ pub(crate) fn append_command(
 
 /// `pre-<basis>-<MMDD>`, sanitized to `[A-Za-z0-9._/-]`, disambiguated with
 /// `-2`, `-3`, … up to the shared bound, refusing `head/name-exhausted`
-/// when every candidate is taken (`rescueHeadName`, :653–661). Basis is the
-/// head whose line the rescue preserves (an overwrite, a rewound save) or the
-/// verb that displaced the tree (`load`, `take`, `restore`, `abort`).
+/// when every candidate is taken. Basis is the head whose line the rescue
+/// preserves (an overwrite, a rewound save) or the verb that displaced the
+/// tree (`load`, `take`, `restore`, `abort`).
+///
+/// When `pre-<basis>-<MMDD>` plus the longest collision suffix (`-999`) would
+/// exceed [`MAX_HEAD_NAME_LEN`] (128), the sanitized basis is shortened to a
+/// prefix plus an 8-hex SHA-256 tag of the original basis so every candidate
+/// stays within the head-name limit while remaining deterministic and distinct
+/// across long bases sharing a prefix (docs/HAZARDS.md H174).
 pub fn rescue_head_name<F: VerbClock>(
     heads: &Heads<'_>,
     basis: &str,
     now: F,
 ) -> Result<String, CheckpointError> {
+    const PREFIX: &str = "pre-";
+    const HASH_TAG_LEN: usize = 8;
+
     let iso = crate::init::iso_ms_utc(now() as i64);
     // ISO ms UTC: YYYY-MM-DDTHH:MM:SS.mmmZ → [5..7] MM, [8..10] DD.
     let stamp = format!("{}{}", &iso[5..7], &iso[8..10]);
-    let base: String = format!("pre-{basis}-{stamp}")
+    let sanitized: String = basis
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-') {
@@ -158,6 +168,25 @@ pub fn rescue_head_name<F: VerbClock>(
             }
         })
         .collect();
+    // Reserve space for `pre-`, `-<MMDD>`, and the longest collision suffix
+    // (`-<REWIND_CONFIRM_LIMIT - 1>`, i.e. `-999`), matching how generated
+    // workspace names reserve suffix room up front.
+    let max_suffix_len = format!("-{}", REWIND_CONFIRM_LIMIT - 1).len();
+    let max_basis_len = MAX_HEAD_NAME_LEN - PREFIX.len() - 1 - stamp.len() - max_suffix_len;
+    let basis_part = if sanitized.len() <= max_basis_len {
+        sanitized
+    } else {
+        let hash = sha256_hex(basis.as_bytes());
+        let tag = &hash[..HASH_TAG_LEN];
+        let keep = max_basis_len - 1 - HASH_TAG_LEN;
+        let prefix = sanitized[..keep].trim_end_matches('/');
+        if prefix.is_empty() {
+            tag.to_string()
+        } else {
+            format!("{prefix}-{tag}")
+        }
+    };
+    let base = format!("{PREFIX}{basis_part}-{stamp}");
     if !heads.exists(&base)? {
         return Ok(base);
     }
