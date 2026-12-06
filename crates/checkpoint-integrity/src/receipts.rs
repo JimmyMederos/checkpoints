@@ -215,23 +215,24 @@ fn read_rows(fs: &StoreFs, rel: &str) -> Result<Vec<JsonValue>, CheckpointError>
     Ok(rows)
 }
 
-/// `explainMissingObject({paths, kind, id})` — read the answer off the
-/// receipts the sweep wrote BEFORE it unlinked anything.
 /// Could an entry directly under `gc/` be a sweep run directory?
 ///
-/// Sweep run ids emitted by the Rust (`gc-<digits>-<hex>`) and legacy
-/// (`YYYY-MM-DDTHH-MM-SS-MMMZ`) engines, as well as fixture ids (`r1`), are
-/// non-empty ASCII `[A-Za-z0-9_-]` strings without dots. Filtering `DT_UNKNOWN`
-/// entries by this shape before calling `metadata()` skips plain files such as
-/// `receipt-overflow.jsonl` and stray dotfiles/extensions, avoiding needless
-/// syscalls and false `receipts-unreadable` verdicts.
+/// The same name rule the store applies to run ids (`gc::receipts::valid_run`:
+/// non-empty ASCII `[A-Za-z0-9._-]`), less the one plain file the store keeps
+/// there, `receipt-overflow.jsonl`. Filtering `DT_UNKNOWN` entries by it before
+/// calling `metadata()` keeps the overflow ledger (and anything no run could be
+/// named) from costing a syscall or a false `receipts-unreadable` verdict, and
+/// never hides a directory the store would treat as a run.
 fn could_be_run_dir(name: &str) -> bool {
-    !name.is_empty()
+    name != "receipt-overflow.jsonl"
+        && !name.is_empty()
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
+/// `explainMissingObject({paths, kind, id})` — read the answer off the
+/// receipts the sweep wrote BEFORE it unlinked anything.
 pub fn explain_missing_object(
     fs: &StoreFs,
     store_root: &Path,
@@ -697,20 +698,19 @@ mod tests {
             format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true}}\n"),
         )
         .unwrap();
-        // Plain files / dotfiles under gc/ that cannot be run directories.
+        // The overflow ledger and a name no run could have (not ASCII
+        // `[A-Za-z0-9._-]`) are never resolved; a run-shaped plain file is
+        // resolved and then skipped as not a directory.
         std::fs::write(root.join("gc").join("receipt-overflow.jsonl"), b"").unwrap();
-        std::fs::write(root.join("gc").join("notes.txt"), b"x").unwrap();
-        std::fs::write(root.join("gc").join(".hidden"), b"y").unwrap();
+        std::fs::write(root.join("gc").join("notes txt"), b"x").unwrap();
+        std::fs::write(root.join("gc").join("notes.txt"), b"y").unwrap();
 
         let observed = Arc::new(Mutex::new(Vec::<String>::new()));
         let observed_clone = Arc::clone(&observed);
         let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
         let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
             observed_clone.lock().unwrap().push(rel.to_string());
-            if matches!(
-                rel,
-                "gc/receipt-overflow.jsonl" | "gc/notes.txt" | "gc/.hidden"
-            ) {
+            if matches!(rel, "gc/receipt-overflow.jsonl" | "gc/notes txt") {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "injected EACCES on non-run file",
@@ -724,11 +724,15 @@ mod tests {
         assert_eq!(gone.state, GONE_RETIRED);
         assert_eq!(gone.run.as_deref(), Some("gc-20260130-abcd"));
 
-        let calls = observed.lock().unwrap();
+        let mut calls = observed.lock().unwrap().clone();
+        calls.sort();
         assert_eq!(
-            calls.as_slice(),
-            &["gc/gc-20260130-abcd".to_string()],
-            "non-run-shaped entries under gc/ must never pay a metadata call: {calls:?}"
+            calls,
+            [
+                "gc/gc-20260130-abcd".to_string(),
+                "gc/notes.txt".to_string()
+            ],
+            "the overflow ledger and non-run names must never pay a metadata call: {calls:?}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

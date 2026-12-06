@@ -588,8 +588,8 @@ fn remove_into(
     {
         return Err(changed(
             shown.trim_start_matches('/'),
-            "is a Checkpoints store or a bare repository inside an ignored directory, and \
-             appeared after the plan found none",
+            "is, or could not be confirmed not to be, a Checkpoints store or a bare \
+             repository inside an ignored directory, and appeared after the plan found none",
         ));
     }
     for entry in entries {
