@@ -49,7 +49,7 @@
 //!    not) — and every missing component is then created THROUGH the held
 //!    handle one level at a time, each child re-opened as the next
 //!    no-follow, identity-witnessed authority before descending. Init
-//!    syncs every parent during the walk, including parents of entries
+//!    syncs every parent before publishing, including parents of entries
 //!    already visible from a failed attempt. On macOS it first identifies
 //!    the volume of the store root or the directory where creation begins;
 //! 2. the store root's PARENT directory is opened as a `PlatformRootedDir` and

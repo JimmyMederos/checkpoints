@@ -12,7 +12,10 @@ const REFUSAL: &str = "REFUSED [store/unsupported-filesystem] The store needs an
 fn assert_refusal(cwd: &Path, args: &[&str]) {
     let text = ckpt(cwd, args);
     assert_eq!(text.code, 1, "{args:?}: {}", text.stderr);
-    assert_eq!(text.stderr.trim(), REFUSAL);
+    assert_eq!(
+        text.stderr.trim(),
+        format!("{REFUSAL}\nhint: re-run with --json for the details")
+    );
     assert!(text.stdout.is_empty(), "{}", text.stdout);
 
     let mut args = args.to_vec();

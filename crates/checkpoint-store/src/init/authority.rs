@@ -147,12 +147,12 @@ pub(super) fn acquire_store_root(
     // On macOS, defer syncs of existing ancestors until we've identified
     // the target volume. An existing store root can be a mount itself.
     #[cfg(target_os = "macos")]
-    let mut pending_syncs = Vec::new();
+    let mut ancestors = Vec::new();
     let parent = acquire_parent_authority(
         &parent_path,
         expected.is_none(),
         #[cfg(target_os = "macos")]
-        &mut pending_syncs,
+        ParentSync::Defer(&mut ancestors),
     )?;
     let pinned_identity = parent.identity();
 
@@ -219,13 +219,23 @@ pub(super) fn acquire_store_root(
     #[cfg(target_os = "macos")]
     {
         require_apfs_store(&store)?;
-        for ancestor in pending_syncs {
-            ancestor.sync_held_directory()?;
+        // Reopen and verify the ancestor chain with a bounded number of
+        // descriptors. Only the identity of each directory was retained.
+        let parent_at_name =
+            acquire_parent_authority(&parent_path, false, ParentSync::Verify(ancestors.iter()))?;
+        if parent_at_name.identity() != parent.identity() {
+            return Err(parent_swapped(root, &parent_path));
         }
     }
     #[cfg(unix)]
     parent.sync_held_directory()?;
     Ok(store)
+}
+
+#[cfg(target_os = "macos")]
+enum ParentSync<'a> {
+    Defer(&'a mut Vec<HandleIdentity>),
+    Verify(std::slice::Iter<'a, HandleIdentity>),
 }
 
 /// Open `name` beneath `parent` as a child root. Where any user can mount
@@ -277,9 +287,10 @@ fn enter(
 ///    pinned parent, no-follow reopen that type-checks whatever won any
 ///    creation race) and the child is re-opened as the next authority
 ///    ([`PlatformRootedDir::open_child_root`]: no-follow on the name, identity
-///    witnessed). Sync each held parent before descending and dropping
-///    it. Existing components may have been created by an init whose
-///    sync failed;
+///    witnessed). Sync each held parent before dropping it. On macOS,
+///    record ancestor identities on the first walk and sync them on a
+///    second walk after volume admission. Existing components may have
+///    been created by an init whose sync failed;
 /// 3. the resulting DIRECT-parent authority is returned. The caller's
 ///    post-pin re-witness (ambient lstat of the parent NAME against the
 ///    pinned identity) then covers swaps at ANY ancestor position, because
@@ -295,7 +306,7 @@ fn enter(
 fn acquire_parent_authority(
     parent_path: &Path,
     create_missing: bool,
-    #[cfg(target_os = "macos")] pending_syncs: &mut Vec<PlatformRootedDir>,
+    #[cfg(target_os = "macos")] mut sync: ParentSync<'_>,
 ) -> Result<PlatformRootedDir, CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
@@ -336,12 +347,7 @@ fn acquire_parent_authority(
             },
             None if create_missing => {
                 #[cfg(target_os = "macos")]
-                {
-                    require_apfs_store(&authority)?;
-                    for ancestor in pending_syncs.drain(..) {
-                        ancestor.sync_held_directory()?;
-                    }
-                }
+                require_apfs_store(&authority)?;
                 authority.ensure_dir_all(component)?;
                 enter(&authority, component, None)?
             }
@@ -354,7 +360,18 @@ fn acquire_parent_authority(
             }
         };
         #[cfg(target_os = "macos")]
-        pending_syncs.push(authority);
+        match &mut sync {
+            ParentSync::Defer(ancestors) => ancestors.push(authority.identity()),
+            ParentSync::Verify(ancestors) => {
+                if ancestors.next().copied() != Some(authority.identity()) {
+                    return Err(root_identity_changed(
+                        parent_path,
+                        "during the ancestor sync",
+                    ));
+                }
+                authority.sync_held_directory()?;
+            }
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
         authority.sync_held_directory()?;
         authority = child;
