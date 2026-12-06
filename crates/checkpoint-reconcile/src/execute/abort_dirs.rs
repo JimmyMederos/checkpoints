@@ -9,9 +9,10 @@
 //! first, with the ordinary last-look digest check in `delete_pass`) and then
 //! removing the now-empty directory `a/` before `write_pass` recreates `a`.
 //!
-//! SAFETY INVARIANT: a blocking directory is eligible ONLY when a bounded,
-//! handle-relative walk through the held authority (with `no_cross_mounts`)
-//! proves that:
+//! SAFETY INVARIANT: a blocking directory is eligible ONLY when a bounded
+//! traversal through the held authority (re-walking each directory from the
+//! root by path, no-follow and `no_cross_mounts` at every step — not a single
+//! held-directory-handle walk) proves that:
 //! - no writable manifest entry sits beneath it;
 //! - neither the directory nor any descendant touches a protected boundary;
 //! - every non-directory leaf inside it is already in `announcement.deletes`
@@ -19,6 +20,10 @@
 //!   cover every byte before anything is unlinked);
 //! - no special file, mount point, unreadable directory, non-UTF-8 name, or
 //!   budget overflow is encountered.
+//!
+//! Empty subdirectories beneath a clearable blocking directory (including
+//! user-created empty subdirectories, which hold no file or link bytes) are
+//! removed deepest-first so the original file or link can go back.
 //!
 //! If anything fails that proof, the directory stays in `blocked_writes` and
 //! preflight refuses `restore/directory-in-the-way` before rescue or deletes.
@@ -401,24 +406,181 @@ pub(crate) fn phase_remove_blocking_dirs(
                 JsonObject::from([("path", JsonValue::from(dir.as_str()))]),
             ));
         }
-        paths.check_husk(dir)?;
-        site.rooted.remove_empty_dir_no_xdev(dir).map_err(|e| {
-            refuse(
-                "restore/directory-in-the-way",
-                format!(
-                    "refusing to remove blocking directory {dir:?} before restoring the original \
-                     entry ({}): it is no longer empty or cannot be removed. {}",
-                    e.message, site.resolve_with
-                ),
-                JsonObject::from([
-                    ("path", JsonValue::from(dir.as_str())),
-                    ("cause", JsonValue::from(e.code)),
-                ]),
-            )
-        })?;
-        paths.record_husk_removal(dir);
-        removed.push(dir.clone());
-        super::crash_point("restore:mid-husk");
+        if let Err(error) = paths.check_husk(dir) {
+            if matches!(site.rooted.metadata(dir), Ok(None)) {
+                paths.record_husk_removal(dir);
+                continue;
+            }
+            return Err(error);
+        }
+        match site.rooted.remove_empty_dir_no_xdev(dir) {
+            Ok(()) => {
+                paths.record_husk_removal(dir);
+                removed.push(dir.clone());
+                super::crash_point("restore:abort-dir-removed");
+            }
+            Err(e) if e.code == "ENOENT" => {
+                // Already removed before Phase 4b reached it: update sibling
+                // tracking and proceed so the original entry can be restored.
+                paths.record_husk_removal(dir);
+            }
+            Err(e) => {
+                return Err(refuse(
+                    "restore/directory-in-the-way",
+                    format!(
+                        "refusing to remove blocking directory {dir:?} before restoring the \
+                         original entry ({}): it is no longer empty or cannot be removed. {}",
+                        e.message, site.resolve_with
+                    ),
+                    JsonObject::from([
+                        ("path", JsonValue::from(dir.as_str())),
+                        ("cause", JsonValue::from(e.code)),
+                    ]),
+                ));
+            }
+        }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::describe::{
+        AnnouncedTotals, Lineage, RestoreIntent, RestorePhase, RestoreTarget, VERB_LOAD,
+        VERB_RESTORE_FILES, VERB_TAKE,
+    };
+    use crate::execute::{is_whole_tree_abort, RestoreContext};
+
+    fn intent_with(verb: &str, scope: Option<Vec<String>>) -> RestoreIntent {
+        RestoreIntent {
+            phase: RestorePhase::Writing,
+            root: "/work".to_string(),
+            root_id: "r2-00000000000000000000000000000000".to_string(),
+            rescue_ref: "pre-load-1206@abcd1234".to_string(),
+            rescue_head: Some("pre-load-1206".to_string()),
+            announced: AnnouncedTotals::default(),
+            confirmed_unusual: true,
+            unusual_reasons: vec![],
+            planned_deletes: vec![],
+            planned_writes: vec![],
+            plan_digest: None,
+            started_at: "2026-01-01T00:00:00.000Z".to_string(),
+            finished_at: None,
+            lineage: Some(Lineage {
+                target: RestoreTarget {
+                    verb: verb.to_string(),
+                    target_id: "1".repeat(64),
+                    target_head: None,
+                    target_ref: "main".to_string(),
+                    scope,
+                },
+                rescue_id: None,
+                later_rescues: vec![],
+                attempt: 1,
+                durability_unconfirmed: false,
+                durability_dirs: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn whole_tree_abort_gating_defaults_to_not_clearing() {
+        // Missing supersede -> never clears.
+        assert!(!is_whole_tree_abort(true, &RestoreContext::default()));
+        // Missing lineage -> never clears.
+        let mut no_lineage = intent_with(VERB_LOAD, None);
+        no_lineage.lineage = None;
+        assert!(!is_whole_tree_abort(
+            true,
+            &RestoreContext {
+                supersede: Some(no_lineage),
+                ..RestoreContext::default()
+            }
+        ));
+        // Scoped restore -> never clears.
+        assert!(!is_whole_tree_abort(
+            true,
+            &RestoreContext {
+                supersede: Some(intent_with(VERB_LOAD, Some(vec!["a".into()]))),
+                ..RestoreContext::default()
+            }
+        ));
+        // `take` (even with scope: None) or unknown verb -> never clears.
+        for verb in [VERB_TAKE, "other"] {
+            assert!(!is_whole_tree_abort(
+                true,
+                &RestoreContext {
+                    supersede: Some(intent_with(verb, None)),
+                    ..RestoreContext::default()
+                }
+            ));
+        }
+        // Not aborting (`--continue` / ordinary restore) -> never clears.
+        assert!(!is_whole_tree_abort(
+            false,
+            &RestoreContext {
+                supersede: Some(intent_with(VERB_LOAD, None)),
+                ..RestoreContext::default()
+            }
+        ));
+        // Positively whole-tree `load` or `restore-files` abort -> clears.
+        for verb in [VERB_LOAD, VERB_RESTORE_FILES] {
+            assert!(is_whole_tree_abort(
+                true,
+                &RestoreContext {
+                    supersede: Some(intent_with(verb, None)),
+                    ..RestoreContext::default()
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn phase_remove_blocking_dirs_treats_already_absent_dir_as_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-abort-enoent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let control_dir = dir.join("control");
+        std::fs::create_dir_all(&control_dir).unwrap();
+        let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+        let authority = LiveTreeAuthority::from_rooted(rooted, &dir).unwrap();
+        let control = checkpoint_fs::PlatformRootedDir::open(&control_dir).unwrap();
+        let plan = RestorePlan {
+            delete_paths: vec![],
+            source_tip: None,
+            entries: vec![],
+            store_root_real: None,
+            floor_paths: vec![],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![],
+            root_override: None,
+        };
+        let skipped = HashSet::new();
+        let site = Site {
+            authority: &authority,
+            rooted: authority.rooted(),
+            plan: &plan,
+            skipped_writes: &skipped,
+            apfs: None,
+            control: &control,
+            control_dir: &control_dir,
+            root_real: authority.root_real().to_path_buf(),
+            rescued: None,
+            resolve_with: String::new(),
+            rewrite_files: false,
+        };
+        // `a/already-gone` does not exist; Phase 4b skips ENOENT and still removes `a`.
+        let removed =
+            phase_remove_blocking_dirs(&site, &["a/already-gone".into(), "a".into()]).unwrap();
+        assert_eq!(removed, vec!["a".to_string()]);
+        assert!(!dir.join("a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

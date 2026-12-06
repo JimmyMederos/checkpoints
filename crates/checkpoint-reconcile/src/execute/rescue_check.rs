@@ -42,6 +42,7 @@ use crate::rescued::{RescueDigests, RescuedEntry};
 pub(crate) struct AdviceContext<'a> {
     pub(crate) resolve_with: &'a str,
     pub(crate) intent: Option<(&'a RestoreIntent, &'a Path)>,
+    pub(crate) case_insensitive: bool,
     pub(crate) apfs: Option<ApfsNamePolicy>,
 }
 
@@ -67,9 +68,10 @@ fn classify_missing<'a>(
     rescued: &'a RescueDigests,
     rel: &str,
     size: Option<u64>,
+    case_insensitive: bool,
     apfs: Option<ApfsNamePolicy>,
 ) -> Mismatch<'a> {
-    if let Some(other) = rescued.find_case_variant(rel) {
+    if let Some(other) = rescued.find_case_variant(rel, case_insensitive, apfs) {
         return Mismatch::CaseVariant(other);
     }
     if rescued.is_ignored(rel, apfs) {
@@ -100,6 +102,7 @@ pub(crate) fn check(
                 rescued,
                 rel,
                 file.metadata().ok().map(|m| m.len()),
+                advice.case_insensitive,
                 advice.apfs,
             )),
             Some(RescuedEntry::File { digest, size }) => {
@@ -110,7 +113,13 @@ pub(crate) fn check(
             Some(RescuedEntry::Link { .. }) => Err(Mismatch::Changed),
         },
         Existing::Link(target) => match rescued.get(rel) {
-            None => Err(classify_missing(rescued, rel, None, advice.apfs)),
+            None => Err(classify_missing(
+                rescued,
+                rel,
+                None,
+                advice.case_insensitive,
+                advice.apfs,
+            )),
             Some(RescuedEntry::Link { target: rescued }) if Some(rescued) == target => Ok(()),
             Some(_) => Err(Mismatch::Changed),
         },
@@ -230,10 +239,11 @@ pub(crate) fn check(
 pub(crate) fn pre_intent_missing(
     rescued: &RescueDigests,
     path: &str,
+    case_insensitive: bool,
     apfs: Option<ApfsNamePolicy>,
     prior: Option<(&RestoreIntent, &Path)>,
 ) -> CheckpointError {
-    let why = if let Some(other) = rescued.find_case_variant(path) {
+    let why = if let Some(other) = rescued.find_case_variant(path, case_insensitive, apfs) {
         format!(
             "the rescue recorded {other:?} instead (differing only by case); a new rescue will \
              record that spelling again, so rename or move {path:?} yourself before retrying"
@@ -379,6 +389,7 @@ mod tests {
             AdviceContext {
                 resolve_with: "Run `ckpt load --continue`.",
                 intent: None,
+                case_insensitive: false,
                 apfs: None,
             },
         )
@@ -390,6 +401,8 @@ mod tests {
         rescued: &RescueDigests,
         rel: &str,
         existing: Existing<'_>,
+        case_insensitive: bool,
+        apfs: Option<ApfsNamePolicy>,
     ) -> CheckpointError {
         let intent = sample_intent();
         let control = Path::new("/store/restore");
@@ -401,7 +414,8 @@ mod tests {
             AdviceContext {
                 resolve_with: "Run `ckpt load --continue` (or `ckpt load --abort`).",
                 intent: Some((&intent, control)),
-                apfs: None,
+                case_insensitive,
+                apfs,
             },
         )
         .unwrap_err()
@@ -476,7 +490,13 @@ mod tests {
     /// and the advice never claims a new rescue will include it.
     #[test]
     fn a_special_file_is_always_refused() {
-        let err = verdict_with_intent(&RescueDigests::empty(), "fifo", Existing::Other);
+        let err = verdict_with_intent(
+            &RescueDigests::empty(),
+            "fifo",
+            Existing::Other,
+            false,
+            None,
+        );
         assert!(err.message.contains("special file"), "{}", err.message);
         assert!(
             !err.message
@@ -516,7 +536,7 @@ mod tests {
             ("entries", JsonValue::Array(vec![])),
         ]));
         let rescued = RescueDigests::from_payload(&payload);
-        let err = verdict_with_intent(&rescued, "secret.tmp", Existing::File(&file));
+        let err = verdict_with_intent(&rescued, "secret.tmp", Existing::File(&file), false, None);
         assert!(
             err.message.contains("is not in the rescue")
                 && err.message.contains(".ckptignore")
@@ -538,33 +558,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A case-fold mismatch names the rescued spelling and explains why
-    /// `--continue` would repeat the refusal (exact-keyed RescueDigests on Unix).
+    /// Case-fold mismatch advice fires ONLY on case-insensitive destinations
+    /// (case-insensitive APFS or other case-insensitive destinations), never on
+    /// case-sensitive ones where `Foo.txt` and `foo.txt` are distinct files.
     #[cfg(not(windows))]
     #[test]
-    fn a_case_fold_mismatch_names_the_rescued_spelling_and_by_hand_way_out() {
+    fn a_case_fold_mismatch_fires_only_on_case_insensitive_destinations() {
         let dir = scratch("case");
         let path = dir.join("foo.txt");
         std::fs::write(&path, b"content").unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let rescued = table("Foo.txt", b"content");
-        let err = verdict_with_intent(&rescued, "foo.txt", Existing::File(&file));
-        assert!(
-            err.message.contains("Foo.txt")
-                && err.message.contains("differing only by case")
-                && err.message.contains("By hand, nothing is deleted:"),
+
+        // Case-sensitive destination (e.g. Linux ext4): NOT a case mismatch.
+        let sensitive =
+            verdict_with_intent(&rescued, "foo.txt", Existing::File(&file), false, None);
+        assert_eq!(
+            sensitive.detail.get("reason").and_then(JsonValue::as_str),
+            Some("not-rescued"),
             "{}",
-            err.message
+            sensitive.message
         );
         assert!(
-            !err.message
+            !sensitive.message.contains("differing only by case")
+                && !sensitive.message.contains("Foo.txt"),
+            "{}",
+            sensitive.message
+        );
+
+        // Case-insensitive non-APFS destination (NTFS fold).
+        let ntfs_folded =
+            verdict_with_intent(&rescued, "foo.txt", Existing::File(&file), true, None);
+        assert!(
+            ntfs_folded.message.contains("Foo.txt")
+                && ntfs_folded.message.contains("differing only by case")
+                && ntfs_folded.message.contains("By hand, nothing is deleted:"),
+            "{}",
+            ntfs_folded.message
+        );
+        assert!(
+            !ntfs_folded
+                .message
                 .contains("Recovery takes a new rescue that includes this path"),
             "{}",
-            err.message
+            ntfs_folded.message
         );
         assert_eq!(
-            err.detail.get("reason").and_then(JsonValue::as_str),
+            ntfs_folded.detail.get("reason").and_then(JsonValue::as_str),
             Some("case-mismatch")
+        );
+
+        // Case-insensitive APFS destination (APFS component matcher).
+        let apfs_folded = verdict_with_intent(
+            &rescued,
+            "foo.txt",
+            Existing::File(&file),
+            false,
+            Some(ApfsNamePolicy::CONSERVATIVE),
+        );
+        assert_eq!(
+            apfs_folded.detail.get("reason").and_then(JsonValue::as_str),
+            Some("case-mismatch"),
+            "{}",
+            apfs_folded.message
+        );
+        assert!(
+            apfs_folded.message.contains("Foo.txt"),
+            "{}",
+            apfs_folded.message
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

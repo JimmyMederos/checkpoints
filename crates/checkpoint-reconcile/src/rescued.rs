@@ -277,9 +277,30 @@ impl RescueDigests {
         }
     }
 
-    /// If the rescue holds a different spelling of `path` that differs only by
-    /// case (under NTFS's full Unicode fold), return that rescued spelling.
-    pub(crate) fn find_case_variant(&self, path: &str) -> Option<&str> {
+    /// On a case-insensitive destination, if the rescue holds a different
+    /// spelling of `path` that names the same entry under the destination's
+    /// own comparison (APFS on case-insensitive APFS; NTFS fold on other
+    /// case-insensitive destinations), return that rescued spelling.
+    /// Returns `None` on case-sensitive destinations.
+    pub(crate) fn find_case_variant(
+        &self,
+        path: &str,
+        case_insensitive: bool,
+        apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    ) -> Option<&str> {
+        if let Some(policy) = apfs {
+            if !policy.folds_case() {
+                return None;
+            }
+            return self
+                .rows
+                .iter()
+                .map(|row| self.row_path(row))
+                .find(|&candidate| candidate != path && apfs_same_path(policy, candidate, path));
+        }
+        if !case_insensitive {
+            return None;
+        }
         let folded = checkpoint_fs::ntfs::fold_for_ntfs(path);
         self.rows
             .iter()
@@ -287,6 +308,18 @@ impl RescueDigests {
             .find(|&candidate| {
                 candidate != path && checkpoint_fs::ntfs::fold_for_ntfs(candidate) == folded
             })
+    }
+}
+
+fn apfs_same_path(policy: checkpoint_fs::apfs::ApfsNamePolicy, a: &str, b: &str) -> bool {
+    let mut a_parts = a.split('/');
+    let mut b_parts = b.split('/');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(ap), Some(bp)) if policy.same_component(ap, bp) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 

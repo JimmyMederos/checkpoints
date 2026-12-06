@@ -189,8 +189,12 @@ mod tests {
             inert_by_boundary: vec![],
             root_override: None,
         };
+        let ctx = RestoreContext {
+            supersede: Some(prior),
+            ..RestoreContext::default()
+        };
         let token =
-            confirm_plan_abort(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+            confirm_plan_abort(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true, &ctx).unwrap();
         let control_rooted = PlatformRootedDir::open(&control).unwrap();
         let outcome = execute_restore_abort(
             &auth,
@@ -201,10 +205,7 @@ mod tests {
             Some(&blobs),
             None,
             DEFAULT_DELETE_THRESHOLDS,
-            &RestoreContext {
-                supersede: Some(prior),
-                ..RestoreContext::default()
-            },
+            &ctx,
         )
         .unwrap();
 

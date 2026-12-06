@@ -256,15 +256,17 @@ pub fn confirm_plan(
     )
 }
 
-/// [`confirm_plan`] for a whole-tree `--abort`, which clears blocking
-/// directories whose leaves are all scheduled deletes before restoring the
-/// original entry.
+/// [`confirm_plan`] for a whole-tree `--abort`. Blocking directories are
+/// cleared only when `ctx` positively identifies an interrupted whole-tree
+/// restore (`load` or `restore-files` with `scope: None`); otherwise the
+/// ordinary H73 refusal applies.
 pub fn confirm_plan_abort(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
     accept_unusual: bool,
+    ctx: &RestoreContext,
 ) -> Result<ConsentToken, CheckpointError> {
     confirm_plan_impl(
         authority,
@@ -272,8 +274,25 @@ pub fn confirm_plan_abort(
         captured_paths,
         thresholds,
         accept_unusual,
-        true,
+        is_whole_tree_abort(true, ctx),
     )
+}
+
+/// Positively decide whether this run is a whole-tree `--abort` allowed to
+/// clear blocking directories before restoring the original entry. Missing
+/// `supersede`, missing `lineage`, a scoped restore, or any non-whole-tree
+/// verb defaults to `false` so H73 keeps refusing.
+pub(super) fn is_whole_tree_abort(aborting: bool, ctx: &RestoreContext) -> bool {
+    aborting
+        && ctx.supersede.as_ref().is_some_and(|prior| {
+            prior.lineage.as_ref().is_some_and(|lineage| {
+                lineage.target.scope.is_none()
+                    && matches!(
+                        lineage.target.verb.as_str(),
+                        crate::describe::VERB_LOAD | crate::describe::VERB_RESTORE_FILES
+                    )
+            })
+        })
 }
 
 fn confirm_plan_impl(
@@ -438,14 +457,9 @@ fn execute_restore_impl<S: RescueSink>(
     aborting: bool,
 ) -> Result<ExecuteOutcome, CheckpointError> {
     // Whole-tree `--abort` may remove a directory that replaced an original
-    // file or link, only when every leaf beneath it is rescued and deleted.
-    let clear_blocking_dirs = aborting
-        && ctx.supersede.as_ref().is_none_or(|prior| {
-            prior
-                .lineage
-                .as_ref()
-                .is_none_or(|lineage| lineage.target.scope.is_none())
-        });
+    // file or link, only when positively identified as a whole-tree abort and
+    // every leaf beneath the directory is rescued and deleted.
+    let clear_blocking_dirs = is_whole_tree_abort(aborting, ctx);
     #[cfg(target_os = "macos")]
     authority.require_apfs_restore_destination()?;
 
@@ -666,6 +680,7 @@ fn execute_restore_impl<S: RescueSink>(
                     return Err(rescue_check::pre_intent_missing(
                         &witnessed.digests,
                         path,
+                        authority.name_semantics().case_insensitive,
                         authority.apfs_names(),
                         prior,
                     ));

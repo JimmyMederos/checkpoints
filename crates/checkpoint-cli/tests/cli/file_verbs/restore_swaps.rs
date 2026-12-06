@@ -793,3 +793,79 @@ fn changed_after_rescue_advice_for_late_fifo_is_accurate_and_names_way_out() {
         out.stderr
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn case_sensitive_linux_late_case_sibling_does_not_claim_case_mismatch_and_continue_succeeds() {
+    let temp = TempDir::new("swap-item5-case-sibling");
+    write(&temp, "README", "saved README\n");
+    init_and_save(&temp, "with-readme");
+
+    // Replace `README` with case-sibling `readme` on case-sensitive Linux.
+    std::fs::remove_file(temp.0.join("work/README")).unwrap();
+    write(&temp, "readme", "local readme\n");
+
+    // Pause right before unlinking `readme`, then create `README` after rescue.
+    let out = run_paused(
+        &temp.0,
+        "restore:resolved-before-unlink",
+        &[
+            "load",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--json",
+        ],
+        || {
+            write(&temp, "README", "late README\n");
+        },
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(
+        field(&doc, &["code"]).as_str(),
+        Some("restore/changed-after-rescue"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(
+        field(&doc, &["details", "reason"]).as_str(),
+        Some("not-rescued"),
+        "case-sensitive Linux must not claim a case mismatch: {}",
+        out.stdout
+    );
+    let message = field(&doc, &["message"]).as_str().unwrap();
+    assert!(
+        !message.contains("differing only by case") && !message.contains("\"readme\""),
+        "misleading case-mismatch advice on case-sensitive Linux:\n{message}"
+    );
+    assert!(
+        message.contains("If README was created after the rescue"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.0.join("work/README")).unwrap(),
+        "late README\n"
+    );
+
+    // `--continue` rescues the newly created `README` and succeeds immediately.
+    let continued = run(
+        &temp.0,
+        &["load", "--continue", "--yes", "--confirm-unusual"],
+    );
+    assert_ok(&continued, "--continue after late case-sibling file");
+    assert_eq!(phase(&temp), "complete");
+    let now = files(&temp);
+    assert_eq!(
+        now.get("README").map(String::as_str),
+        Some("saved README\n")
+    );
+    assert!(!now.contains_key("readme"));
+    let rescues = rescues_made_since(&temp, &[]);
+    assert!(
+        some_rescue_holds(&rescues, "README", "late README\n"),
+        "late README must be rescued before being overwritten: {rescues:?}"
+    );
+}

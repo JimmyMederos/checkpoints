@@ -330,6 +330,7 @@ fn replace_guard<'s>(
     let advice = super::rescue_check::AdviceContext {
         resolve_with: &site.resolve_with,
         intent: Some((intent, site.control_dir)),
+        case_insensitive: site.authority.name_semantics().case_insensitive,
         apfs: site.authority.apfs_names(),
     };
     Ok(move |existing: Existing<'_>| {

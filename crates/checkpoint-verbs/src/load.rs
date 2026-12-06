@@ -584,12 +584,12 @@ where
         control: None,
         dry_run: true,
     };
-    let preview_execute = if run.is_abort() {
+    let execute = if run.is_abort() {
         execute_restore_abort::<StoreRescue>
     } else {
         execute_restore_with::<StoreRescue>
     };
-    let preview = preview_execute(
+    let preview = execute(
         authority,
         plan,
         &args,
@@ -682,12 +682,18 @@ where
         }
     };
     let guard = RestoreGuard::acquire(&store_root)?;
-    let confirm = if run.is_abort() {
-        confirm_plan_abort
+    let token = if run.is_abort() {
+        confirm_plan_abort(
+            authority,
+            plan,
+            Some(captured),
+            thresholds,
+            confirm_unusual,
+            &ctx,
+        )?
     } else {
-        confirm_plan
+        confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?
     };
-    let token = confirm(authority, plan, Some(captured), thresholds, confirm_unusual)?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
@@ -695,11 +701,6 @@ where
         ignore: Some(restored_files.ignore.clone()),
     };
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
-    let execute = if run.is_abort() {
-        execute_restore_abort
-    } else {
-        execute_restore_with
-    };
     let executed = execute(
         authority,
         plan,

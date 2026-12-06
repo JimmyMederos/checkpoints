@@ -272,7 +272,9 @@ and `ckpt show`.
   to delete first is a directory where the checkpoint records a file (`README/`
   holding unsaved files, or `readme/` on Windows):
   `restore/directory-in-the-way`, naming the directory, with exit 1; move or
-  remove the directory yourself, then run the restore again. The same goes for
+  remove the directory yourself, then run the restore again (only a whole-tree
+  `--abort` may clear a blocking directory that replaced an original file or
+  link, as described in the next section). The same goes for
   a delete or a write that now resolves outside the root or inside a protected
   boundary (`restore/link-escape`, `restore/boundary-escape`,
   `restore/write-link-escape`, `restore/write-boundary-escape`), a delete path
@@ -402,7 +404,15 @@ person decides. These are the two answers. ckpt never runs either by itself.
   `pre-restore-*`); for a `take`, only the paths it was taking. A restore into a
   directory that held nothing has no rescue copy: `--abort` removes what the
   restore wrote. A file a scoped take created is named and left (a take never
-  deletes).
+  deletes). If an interrupted whole-tree `load` or `restore-files` replaced an
+  original file or link with a directory before stopping, a whole-tree
+  `--abort` rescues and deletes every file or link inside that directory and
+  removes any empty directories beneath it — including empty subdirectories
+  created after the stop, which hold no file or link bytes — so the original
+  file or link can go back. If the directory holds anything `--abort` does not
+  delete (ignored, protected, special, or unreadable entries), `--abort`
+  refuses `restore/directory-in-the-way` before taking a rescue or changing
+  anything.
 - Neither replays the old plan. Each plans again from the files as they are now
   and goes through every check of a new restore: the Windows probes
   (`restore/files-blocked`, `--dry-run` included), the measured plan,

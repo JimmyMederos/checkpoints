@@ -171,45 +171,54 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         !site.skipped_writes.contains(path)
     };
-    let recreated = (!site.plan.delete_paths.is_empty()).then(|| {
-        let writable: Vec<&ManifestEntry> = site
-            .plan
-            .entries
-            .iter()
-            .filter(|entry| is_writable(entry.path()))
-            .collect();
-        RecreatedPaths::new(
-            site.authority.apfs_names(),
-            site.authority.name_semantics().case_insensitive,
-            &writable,
-        )
-    });
-    for path in &site.plan.delete_paths {
-        match site.rooted.metadata(path) {
-            Ok(None) => {}
-            Ok(Some(meta))
-                if meta.kind == EntryKind::Dir
-                    && recreated.as_ref().is_some_and(|paths| {
-                        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                        VERIFICATION_DIRECTORY_LOOKUPS
-                            .with(|lookups| lookups.set(lookups.get() + 1));
-                        paths.contains_directory(path)
-                    }) => {}
-            Ok(Some(meta))
-                if recreated
-                    .as_ref()
-                    .is_some_and(|paths| paths.is_replaced_case_variant(path, meta.kind)) => {}
-            Ok(Some(_)) => return Err(unverified(path, "is still there")),
-            Err(e)
-                if e.code == "fs/type-mismatch"
-                    && recreated.as_ref().is_some_and(|paths| {
-                        paths.replaced_by_ancestor_leaf(site.rooted, path)
-                    }) => {}
-            Err(e) => {
-                return Err(unverified(
-                    path,
-                    &format!("could not be looked at ({})", e.code),
-                ))
+    {
+        let case_insensitive_non_apfs = site.authority.apfs_names().is_none()
+            && site.authority.name_semantics().case_insensitive;
+        let mut recreated: Option<RecreatedPaths<'_>> = None;
+        let build_recreated = || {
+            let writable: Vec<&ManifestEntry> = site
+                .plan
+                .entries
+                .iter()
+                .filter(|entry| is_writable(entry.path()))
+                .collect();
+            RecreatedPaths::new(
+                site.authority.apfs_names(),
+                site.authority.name_semantics().case_insensitive,
+                &writable,
+            )
+        };
+        for path in &site.plan.delete_paths {
+            match site.rooted.metadata(path) {
+                Ok(None) => {}
+                Ok(Some(meta)) if meta.kind == EntryKind::Dir => {
+                    let paths = recreated.get_or_insert_with(&build_recreated);
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                    VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+                    if !paths.contains_directory(path)
+                        && !(case_insensitive_non_apfs
+                            && paths.is_replaced_case_variant(path, meta.kind))
+                    {
+                        return Err(unverified(path, "is still there"));
+                    }
+                }
+                Ok(Some(meta))
+                    if case_insensitive_non_apfs
+                        && recreated
+                            .get_or_insert_with(&build_recreated)
+                            .is_replaced_case_variant(path, meta.kind) => {}
+                Ok(Some(_)) => return Err(unverified(path, "is still there")),
+                Err(e)
+                    if e.code == "fs/type-mismatch"
+                        && recreated
+                            .get_or_insert_with(&build_recreated)
+                            .replaced_by_ancestor_leaf(site.rooted, path) => {}
+                Err(e) => {
+                    return Err(unverified(
+                        path,
+                        &format!("could not be looked at ({})", e.code),
+                    ))
+                }
             }
         }
     }

@@ -75,6 +75,9 @@ pub const CRASH_POINTS: &[&str] = &[
     // Per-effect husk granularity, mirroring
     // mid-delete — fired after EACH successful rmdir in the husk pass.
     "restore:mid-husk",
+    // Whole-tree `--abort` Phase 4b: fired after EACH successful blocking
+    // directory rmdir (between `delete_pass` and `write_pass`).
+    "restore:abort-dir-removed",
     "restore:writes-done-husks-pending",
     "restore:husks-done-complete-pending",
     // Store GC owns these four irreversible sweep windows.
@@ -317,6 +320,7 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
     // checkpoint-restore's kill suite.
     "restore:mid-write",
     "restore:mid-husk",
+    "restore:abort-dir-removed",
     "restore:writes-done-husks-pending",
     "restore:husks-done-complete-pending",
 ];

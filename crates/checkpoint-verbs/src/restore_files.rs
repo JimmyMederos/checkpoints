@@ -285,18 +285,24 @@ pub fn restore_files_from_store(
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
-    let confirm = if request.run.is_abort() {
-        confirm_plan_abort
+    let token = if request.run.is_abort() {
+        confirm_plan_abort(
+            &authority,
+            &planned.plan,
+            Some(&captured),
+            request.thresholds,
+            request.confirm_unusual,
+            &ctx,
+        )?
     } else {
-        confirm_plan
+        confirm_plan(
+            &authority,
+            &planned.plan,
+            Some(&captured),
+            request.thresholds,
+            request.confirm_unusual,
+        )?
     };
-    let token = confirm(
-        &authority,
-        &planned.plan,
-        Some(&captured),
-        request.thresholds,
-        request.confirm_unusual,
-    )?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
         basis: request.run.basis.unwrap_or("restore").to_string(),
