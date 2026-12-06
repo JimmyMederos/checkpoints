@@ -72,12 +72,12 @@ pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, Checkpo
 
 /// Acquire authority over the store root through its PINNED PARENT (see the
 /// module docs, "pinned parent authority"). Returns the child-root authority
-/// on the store root itself; the caller cross-checks it against whatever the
-/// publisher opens.
+/// on the store root itself for the caller's identity cross-check, along
+/// with the held ancestors on its filesystem for a bootstrap barrier.
 pub(super) fn acquire_store_root(
     root: &Path,
     probe: &impl InitAuthorityProbe,
-) -> Result<PlatformRootedDir, CheckpointError> {
+) -> Result<(PlatformRootedDir, Vec<PlatformRootedDir>), CheckpointError> {
     // Normalize the requested store-root path
     // into a normalized ABSOLUTE LEXICAL path BEFORE anything derives from
     // it. Without this, `../store` lost its ParentDir component in the
@@ -95,7 +95,7 @@ pub(super) fn acquire_store_root(
         _ => PathBuf::from("."), // a bare relative store name sits in cwd
     };
 
-    let parent = acquire_parent_authority(&parent_path)?;
+    let (parent, mut ancestors) = acquire_parent_authority(&parent_path)?;
     let pinned_identity = parent.identity();
 
     // The acquisition window: a racing attacker swaps directories HERE.
@@ -151,7 +151,9 @@ pub(super) fn acquire_store_root(
     // window fails typed `fs/type-mismatch`, never followed), identity
     // witnessed exactly like any authority acquisition (R2). See `enter`
     // for the mount rule.
-    enter(&parent, name, seen.as_ref())
+    let store = enter(&parent, name, seen.as_ref())?;
+    retain_ancestor(&mut ancestors, parent, &store);
+    Ok((store, ancestors))
 }
 
 /// Open `name` beneath `parent` as a child root. Where any user can mount
@@ -206,7 +208,8 @@ fn enter(
 ///    witnessed) before descending — so a symlink swapped in at ANY missing
 ///    position between check and create fails typed instead of being
 ///    followed;
-/// 3. the resulting DIRECT-parent authority is returned. The caller's
+/// 3. the resulting DIRECT-parent authority is returned along with its
+///    held ancestors on the same filesystem. The caller's
 ///    post-pin re-witness (ambient lstat of the parent NAME against the
 ///    pinned identity) then covers swaps at ANY ancestor position, because
 ///    the pinned identity is the deepest chain component resolved THROUGH
@@ -218,7 +221,9 @@ fn enter(
 /// redundant separators. The Normal-only filter below therefore drops
 /// NOTHING meaningful; it survives only as defense in depth for the
 /// non-UTF-8 refusal.
-fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
+fn acquire_parent_authority(
+    parent_path: &Path,
+) -> Result<(PlatformRootedDir, Vec<PlatformRootedDir>), CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
         if let std::path::Component::Normal(part) = component {
@@ -232,7 +237,7 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
     if components.is_empty() {
         // The parent IS its own anchor (the filesystem root itself, `.`, or
         // a drive root): nothing above it can be created or misdirected.
-        return PlatformRootedDir::open(parent_path);
+        return Ok((PlatformRootedDir::open(parent_path)?, Vec::new()));
     }
 
     // Anchor at the filesystem-root side: the root prefix for absolute
@@ -243,6 +248,7 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
         PathBuf::from(".")
     };
     let mut authority = PlatformRootedDir::open(&anchor_path)?;
+    let mut ancestors = Vec::new();
     for component in &components {
         let seen = match authority.metadata(component)? {
             Some(meta) => match meta.kind {
@@ -264,7 +270,23 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
                 None
             }
         };
-        authority = enter(&authority, component, seen.as_ref())?;
+        let child = enter(&authority, component, seen.as_ref())?;
+        retain_ancestor(&mut ancestors, authority, &child);
+        authority = child;
     }
-    Ok(authority)
+    Ok((authority, ancestors))
+}
+
+fn retain_ancestor(
+    ancestors: &mut Vec<PlatformRootedDir>,
+    parent: PlatformRootedDir,
+    child: &PlatformRootedDir,
+) {
+    if cfg!(unix) && parent.identity().device == child.identity().device {
+        ancestors.push(parent);
+    } else {
+        // An existing mount starts a new chain. Init did not create the
+        // mounted directory's entry on the containing filesystem.
+        ancestors.clear();
+    }
 }

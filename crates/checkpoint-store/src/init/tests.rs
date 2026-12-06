@@ -59,6 +59,62 @@ fn double_init_returns_the_same_config_bytes() {
     assert_eq!(second.store.root_id(), Some("root"));
 }
 
+#[cfg(unix)]
+#[test]
+fn fresh_init_requires_every_new_path_entry_to_sync_even_on_retry() {
+    use checkpoint_fs::{directory_sync_test::observe, HandleIdentity};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+
+    let base = TempRoot::new("parent-sync");
+    std::fs::create_dir(base.path()).unwrap();
+    let outer = base.path().join("outer");
+    let inner = outer.join("inner");
+    let store = inner.join("store");
+    let init = || init_store(&store, "proj", "root", || FIXED_MS);
+    assert!(!outer.exists());
+    let parents = [inner, outer, base.path().to_path_buf()];
+    for failure in [Some(0), Some(1), Some(2), Some(2), None] {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let hook = {
+            let observed = Arc::clone(&observed);
+            let parents = parents.clone();
+            let config = store.join(STORE_FILE);
+            observe(move |dir| {
+                for (index, path) in parents.iter().enumerate() {
+                    let Ok(meta) = std::fs::metadata(path) else {
+                        continue;
+                    };
+                    if dir
+                        == (HandleIdentity {
+                            device: meta.dev(),
+                            inode: meta.ino(),
+                        })
+                    {
+                        assert!(!config.exists(), "before config publication");
+                        observed.lock().unwrap().push(index);
+                        if failure == Some(index) {
+                            return Err(std::io::Error::from_raw_os_error(5)); // EIO
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+        let result = init();
+        drop(hook);
+        if let Some(index) = failure {
+            assert_eq!(result.err().unwrap().code, "EIO");
+            assert_eq!(*observed.lock().unwrap(), (0..=index).collect::<Vec<_>>());
+            assert!(store.is_dir(), "the retry sees the newly made path");
+            assert!(!store.join(STORE_FILE).exists());
+        } else {
+            assert!(result.unwrap().created);
+            assert_eq!(*observed.lock().unwrap(), [0, 1, 2]);
+        }
+    }
+}
+
 /// Persisted-bytes claim: the config on disk is the canonical form of the
 /// pinned field set, stamped with integrity over config − ["integrity"],
 /// independently recomputed here.

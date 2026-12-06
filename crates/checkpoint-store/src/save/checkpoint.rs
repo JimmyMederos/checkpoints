@@ -415,7 +415,7 @@ fn checkpoint_locked<F: VerbClock>(
         None
     };
 
-    // Nothing changed since the head's tip: write nothing. This runs before
+    // Nothing changed since the head's tip: publish nothing. This runs before
     // the rewound-head check on purpose: skipping leaves a rewound head and
     // its displaced line exactly as they were, which is never destructive.
     if skip_unchanged && args.parent.is_none() {
@@ -425,6 +425,15 @@ fn checkpoint_locked<F: VerbClock>(
             .and_then(JsonValue::as_str);
         if let (Some(tip), Some(head)) = (tip, head_before.as_ref()) {
             if let Some(record) = identical_tip(publisher, &records, tip, &args.lanes)? {
+                #[cfg(unix)]
+                {
+                    // A failed save can leave the new head visible after the
+                    // rename, before either parent has been synced. The lock
+                    // claim already synced the store root (current-head.json).
+                    let rooted = publisher.rooted();
+                    rooted.sync_directory("heads")?;
+                    rooted.sync_directory("tmp")?;
+                }
                 let mut head = head.clone();
                 head.set("name", JsonValue::from(chosen.as_str()));
                 return Ok(CheckpointReceipt {

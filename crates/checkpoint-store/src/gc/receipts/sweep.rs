@@ -193,7 +193,7 @@ pub(crate) fn sweep(
             ));
         }
     }
-    authority.ensure_dir_all(&run_dir)?;
+    super::ensure_run_dir(authority, &run_dir)?;
     authority.ensure_dir_all(&format!("{run_dir}/removals"))?;
     let mut decisions = Vec::new();
     for row in &plan.collectable {

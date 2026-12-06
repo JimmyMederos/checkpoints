@@ -109,6 +109,69 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
     assert_eq!(third.record.id(), second.record.id());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unchanged_retry_requires_both_head_rename_parents_to_sync() {
+    use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
+    use std::sync::{Arc, Mutex};
+
+    let store = Store::new("retry-head-sync");
+    let publisher = store.publisher();
+    checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
+    let head_path = store.head_path();
+    let before = std::fs::read(&head_path).unwrap();
+    let head_id = PlatformRootedDir::open(head_path.parent().unwrap())
+        .unwrap()
+        .identity();
+    let tmp_id = PlatformRootedDir::open(&store.root.join("tmp"))
+        .unwrap()
+        .identity();
+    let lock_path = store.root.join("lock.json");
+    let state = Arc::new(Mutex::new((Some("heads"), Vec::new())));
+    let _hook = {
+        let state = Arc::clone(&state);
+        observe(move |dir| {
+            let parent = if dir == head_id {
+                assert_ne!(std::fs::read(&head_path).unwrap(), before, "head renamed");
+                "heads"
+            } else if dir == tmp_id && lock_path.is_file() {
+                // Exclude the tmp/ barrier that removes the lock file.
+                "tmp"
+            } else {
+                return Ok(());
+            };
+            let mut state = state.lock().unwrap();
+            state.1.push(parent);
+            if state.0 == Some(parent) {
+                return Err(std::io::Error::from_raw_os_error(5)); // EIO
+            }
+            Ok(())
+        })
+    };
+    let mut changed = args();
+    changed.lanes.push(("state".into(), JsonValue::Int(7)));
+    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &changed);
+
+    assert_eq!(save().unwrap_err().code, "EIO");
+    let renamed = std::fs::read(store.head_path()).unwrap();
+    assert!(state.lock().unwrap().1.contains(&"heads"));
+    state.lock().unwrap().1.clear();
+
+    assert_eq!(save().unwrap_err().code, "EIO");
+    assert_eq!(*state.lock().unwrap(), (Some("heads"), vec!["heads"]));
+
+    *state.lock().unwrap() = (Some("tmp"), Vec::new());
+    assert_eq!(save().unwrap_err().code, "EIO");
+    assert_eq!(*state.lock().unwrap(), (Some("tmp"), vec!["heads", "tmp"]));
+
+    *state.lock().unwrap() = (None, Vec::new());
+    let receipt = save().unwrap();
+    assert!(receipt.unchanged);
+    assert_eq!(receipt.head, store.head());
+    assert_eq!(std::fs::read(store.head_path()).unwrap(), renamed);
+    assert_eq!(*state.lock().unwrap(), (None, vec!["heads", "tmp"]));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn source_sync_failure_leaves_the_head_durable_for_an_unchanged_retry() {
