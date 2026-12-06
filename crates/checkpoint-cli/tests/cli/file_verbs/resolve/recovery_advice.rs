@@ -1,4 +1,4 @@
-use super::super::support::{json, run, run_crash, run_paused};
+use super::super::support::{assert_short_restore_advice, json, run, run_crash, run_paused};
 use super::field;
 use super::{
     assert_names_the_way_out, code_of, edit_all, files, follow_the_way_out, interrupted_load,
@@ -11,6 +11,13 @@ fn a_root_that_was_moved_deleted_or_recreated_has_a_named_way_out() {
     // Moved.
     let temp = interrupted_load("s3-moved");
     std::fs::rename(temp.0.join("work"), temp.0.join("work-moved")).unwrap();
+    let store = temp.0.join(".checkpoints");
+    let canonical_store = std::fs::canonicalize(&store).unwrap();
+    let store_args = [store, canonical_store]
+        .into_iter()
+        .filter(|path| path.is_absolute())
+        .map(|path| checkpoint_format::shell_quote(path.to_str().unwrap()))
+        .collect::<Vec<_>>();
     for args in [
         vec!["load", "--abort", "--dry-run"],
         vec!["load", "--continue", "--dry-run"],
@@ -23,6 +30,16 @@ fn a_root_that_was_moved_deleted_or_recreated_has_a_named_way_out() {
         assert!(!out.stderr.contains("open root failed"), "{}", out.stderr);
         assert!(out.stderr.contains("Nothing was changed"), "{}", out.stderr);
         assert_names_the_way_out(&temp, &out.stderr);
+        let commands = assert_short_restore_advice(&out.stderr);
+        let flags = args[2..].join(" ");
+        assert!(
+            store_args.iter().any(|store_arg| {
+                let retry = format!("ckpt load {} --store={store_arg} {flags}", args[1]);
+                commands.contains(&retry.as_str())
+            }),
+            "{}",
+            out.stderr
+        );
     }
     // Everything else stays blocked, with the same words.
     let blocked = run(

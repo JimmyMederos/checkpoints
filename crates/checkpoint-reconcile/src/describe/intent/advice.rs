@@ -117,10 +117,10 @@ const ORIGINAL_RESTORE: &str =
 /// by doing so). Every refusal that can strand a record says this, in these
 /// words, so there is one procedure to learn and to document.
 pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Path) -> String {
-    with_control_store(control_dir, || release_record(prior, control_dir))
+    with_control_store(control_dir, || release_record(prior, control_dir, false))
 }
 
-fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
+fn release_record(prior: &RestoreIntent, control_dir: &Path, legacy_steps: bool) -> String {
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let kept = control_dir.join(format!("{RESTORE_INTENT_FILE}.kept"));
     let mut heads: Vec<String> = Vec::new();
@@ -150,9 +150,14 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
             target_words(&lineage.target)
         ));
     }
+    let (move_step, consistency_step) = if legacy_steps {
+        ("(3)", "(4)")
+    } else {
+        ("1.", "2.")
+    };
     let move_aside = format!(
         "By hand, nothing is deleted:\n\
-         \x20 1. rename {}\n\
+         \x20 {move_step} rename {}\n\
          \x20    to {} (move it aside and keep it). That clears the block.",
         intent_file.display(),
         kept.display(),
@@ -216,7 +221,7 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
     };
     format!(
         "{move_aside}\n\
-         \x20 2. BEWARE: the directory may be HALF RESTORED.\n\
+         \x20 {consistency_step} BEWARE: the directory may be HALF RESTORED.\n\
          \x20    Once the record is aside, nothing stops a save from recording that mixture.\n\
          \x20    Make it consistent FIRST. {consistent}\n\
          \x20 What is saved: {}.",
@@ -340,7 +345,7 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
                 .describe(|code| format!("you can finish the interrupted take with:\n  {code}"));
             format!(
                 "On Linux, {instruction}\n{}",
-                release_record(prior, control_dir),
+                release_record(prior, control_dir, false),
             )
         }
         Some(lineage) => {
@@ -402,7 +407,7 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
                  \x20 If it stopped on a file it could not change, fix that first. {CAUSES}\n\
                  \x20 Do not save there until one has finished.\n\
                  \x20 If the directory is gone or was moved, neither can act. {}",
-                release_record(prior, control_dir),
+                release_record(prior, control_dir, false),
             )
         }
         None => format!(
@@ -410,10 +415,10 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
              checkpoint it was moving to), so they cannot act on it; by hand:\n\
              \x20 (1) Find out why it stopped and fix it. {CAUSES}\n\
              \x20 (2) Look at the tree.\n\
-             \x20 (3) move the record aside and keep it. Identify what is saved.\n{}\n\
-             \x20 (4) {go_on}\n\
-             \x20 Do not save before step 3",
-            release_record(prior, control_dir),
+             {}\n\
+             \x20 (5) {go_on}\n\
+             \x20 Do not save until step 4 is complete",
+            release_record(prior, control_dir, true),
         ),
     };
     BlockedAdvice { what, recover }

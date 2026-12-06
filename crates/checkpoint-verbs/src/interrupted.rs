@@ -447,7 +447,7 @@ pub fn check_root_exists(
     let root = open.root();
     let verb = &open.lineage.target.verb;
     let command = resolution.render_for(verb, &open.intent, retry_flags, false);
-    let retry = command.describe(|code| format!("Run {code} again."));
+    let retry = command.describe(|code| format!("Run the command again:\n  {code}"));
     let problem = match std::fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => "is not a directory now",
@@ -460,9 +460,10 @@ pub fn check_root_exists(
         "restore/root-missing",
         format!(
             "The directory the interrupted restore was into, {}, {problem} (it was moved, \
-             renamed or deleted). If it was moved, put it back at that path. {retry} If it is \
-             gone for good, the record cannot be resolved and keeps blocking saves and every \
-             restore until it is moved aside. {}. Nothing was changed",
+             renamed or deleted). If it was moved, put it back at that path.\n\
+             {retry}\n\
+             If it is gone for good, the record cannot be resolved and keeps blocking saves and \
+             every restore until it is moved aside. {}. Nothing was changed",
             root_label(&open.intent.root),
             open.by_hand,
         ),

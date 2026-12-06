@@ -103,7 +103,12 @@ fn a_record_without_a_lineage_is_refused_with_the_steps_by_hand() {
         );
         assert!(out.stderr.contains("by hand"), "{}", out.stderr);
         assert!(
-            out.stderr.contains("(3) move") && out.stderr.contains("Do not save before step 3"),
+            out.stderr.contains("(3) rename")
+                && out.stderr.contains("(4) BEWARE")
+                && out.stderr.contains("(5) Rerun")
+                && out.stderr.contains("Do not save until step 4 is complete")
+                && !out.stderr.contains("1. rename")
+                && !out.stderr.contains("2. BEWARE"),
             "{}",
             out.stderr
         );
