@@ -396,14 +396,16 @@ impl TornRisk {
             TornRisk::Restarted => "the machine has restarted since",
             TornRisk::RestartUnknown => "whether the machine restarted since cannot be told here",
         };
-        let warning = format!(
-            "POSSIBLY TORN: this tree was created without a sync and {why}; \
-             a file torn by a power loss can look unmodified to git."
-        );
         if cfg!(target_os = "macos") {
-            format!("{warning} Workspace verification is unavailable on macOS.")
+            format!(
+                "POSSIBLY TORN: this tree was created without a sync and {why}; \
+                 a file torn by a power loss can look unmodified to git. \
+                 Workspace verification is unavailable on macOS."
+            )
         } else {
-            format!("{warning} `ckpt ws verify {selector}` checks every file")
+            format!(
+                "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file a power loss              tore can look unmodified to git. `ckpt ws verify {selector}` checks every file"
+            )
         }
     }
 }

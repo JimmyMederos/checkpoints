@@ -195,10 +195,10 @@ fn a_restart_flags_an_unsynced_workspace_until_verify_clears_it() {
     let out = w.ckpt_env(&boot("boot-B"), &["ws", "status", ws.to_str().unwrap()]);
     assert!(out.stdout.contains("POSSIBLY TORN"), "{}", out.stdout);
     let out = w.ckpt_env(&boot("boot-B"), &["ws", "list"]);
-    assert!(
-        out.stdout.contains("POSSIBLY TORN") && out.stdout.contains("ckpt ws verify agent"),
-        "{}",
-        out.stdout
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.stdout.split_inclusive('\n').find(|line| line.contains("POSSIBLY TORN")),
+        Some("      POSSIBLY TORN: `ws new` did not sync this tree and the machine has restarted since; a file a power loss              tore can look unmodified to git. `ckpt ws verify agent` checks every file\n")
     );
 
     let out = w.ckpt_env(&boot("boot-B"), &["ws", "verify", "agent", "--json"]);

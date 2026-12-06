@@ -287,11 +287,16 @@ pub(crate) fn validate_registry_args(parsed: &ParsedArgs) -> Result<(), CliError
             .collect();
         return Err(usage(extra, got.join(" ")));
     }
-    if sub == "list" && parsed.flags.iter().any(|(flag, _)| flag == "stale") {
-        return Err(usage(
-            "ws list does not support --stale",
-            "--stale".to_string(),
-        ));
+    if sub == "list"
+        && (parsed.flag_bool("stale")
+            || (cfg!(target_os = "macos") && parsed.flag("stale").is_some()))
+    {
+        let message = if cfg!(target_os = "macos") {
+            "ws list does not support --stale"
+        } else {
+            "ws list --stale is not available yet (stale policy arrives with ws reclaim)"
+        };
+        return Err(usage(message, "--stale".to_string()));
     }
     Ok(())
 }

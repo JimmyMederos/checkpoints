@@ -721,10 +721,7 @@ tree.",
         group: Group::Workspaces,
         summary: "every registered workspace, with a health check",
         usage: &["ckpt ws list [--status] [--store <dir>] [--json]"],
-        about: "\
-Lists registered workspaces and checks their path and marker. A vanished
-tree stays listed as MISSING. --status walks each present tree and is
-unavailable on macOS.",
+        about: workspace::LIST_ABOUT,
         flags: &[
             ("--status", "include each tree's full status"),
             ("--stale", "not available yet"),
@@ -788,12 +785,7 @@ session). Exits with the command's exit code.",
         group: Group::Workspaces,
         summary: "say a workspace's agent is done with it",
         usage: &["ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"],
-        about: "\
-Records that a ready workspace is no longer in use. Stale reclaim treats
-release as activity evidence and still checks idleness and process use.
---undo takes the release back. On macOS these modes update only the APFS
-registry. Git worktree locks stay in place. Undo preserves imported
-systemd sessions and records the user's intent to keep the workspace.",
+        about: workspace::RELEASE_ABOUT,
         flags: &[("--undo", "the workspace is in use again: not released")],
         exit: "",
         examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
@@ -1292,6 +1284,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 }
 
 mod options;
+mod workspace;
 use options::OPTIONS_PAGE;
 
 #[cfg(test)]
