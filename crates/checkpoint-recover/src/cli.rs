@@ -161,13 +161,15 @@ Options:
                    and exit 1 while healthy records are still listed.
   --ref <id>       the checkpoint to recover: a full 64-hex id (read directly
                    by sharded path without scanning other records, falling
-                   back to other shards only after a miss) or any unique
-                   prefix of it (the serial ckpt prints works). Every chosen
-                   record's schema, hashes, and filename binding are verified;
-                   a valid record in the wrong shard is recovered with a
-                   stderr warning, while a damaged or wrong-filename record,
-                   an unreadable matching shard, or an ambiguous prefix is
-                   refused.
+                   back to other shards only on a miss or damaged direct copy)
+                   or any unique prefix of it (the serial ckpt prints works;
+                   scans candidate names across every 2-hex shard without
+                   reading unrelated records). Every chosen record's schema,
+                   hashes, and filename binding are verified; a valid record
+                   in the wrong shard is recovered with a stderr warning,
+                   while a damaged or wrong-filename record (with no valid
+                   copy elsewhere), an unreadable or symlinked 2-hex shard on
+                   a prefix scan, or an ambiguous prefix is refused.
   --out <dir>      write the files into <dir>, which must not exist yet and
                    must not be inside the store. Without --out it is a dry
                    run: every file is read and checked, the receipt is

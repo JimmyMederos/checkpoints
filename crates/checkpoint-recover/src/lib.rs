@@ -46,16 +46,19 @@
 //!    discipline; an armed walk-role override is recorded on the receipt,
 //!    conditionally). Full 64-hex `--ref` ids read
 //!    `records/<id[..2]>/<id>.json` directly without scanning other records,
-//!    falling back to other shards only after a miss so a valid record moved
-//!    to the wrong shard stays recoverable with a warning. Every record
-//!    chosen by full or prefix `--ref`, or listed as healthy by `--list`,
-//!    passes `assert_supported_schema`, `verify_record` (both `id` and
-//!    `integrity`), and filename binding (`record/misfiled`). Prefix `--ref`
-//!    refuses if any matching shard directory cannot be read, skips
-//!    non-directory 2-hex entries with a note, and skips non-record stray
-//!    entries (bounded to the first few plus a total count) without failing;
-//!    `--list` isolates unreadable or damaged records so healthy checkpoints
-//!    stay reachable.
+//!    falling back to other shards only after a miss, a damaged direct copy,
+//!    or a plain non-directory at `records/<id[..2]>` so a valid record in
+//!    another shard stays recoverable with a warning. Every record chosen by
+//!    full or prefix `--ref`, or listed as healthy by `--list`, passes
+//!    `assert_supported_schema`, `verify_record` (both `id` and `integrity`),
+//!    and filename binding (`record/misfiled`). Prefix `--ref` scans candidate
+//!    names across every 2-hex shard (without reading unrelated records) so a
+//!    wrong-shard record sharing a prefix is never hidden, refuses if any
+//!    2-hex shard directory cannot be read (including symlinks), skips plain
+//!    non-directory 2-hex entries, malformed `.json` names, and non-record
+//!    stray entries via the capped `skipped:` collector without failing, and
+//!    refuses ambiguous prefixes; `--list` isolates unreadable or damaged
+//!    records so healthy checkpoints stay reachable.
 //! 3. **setuid/setgid bits are stripped by default.** A recovered tree must
 //!    not hand the operator privileged executables minted by a store they
 //!    did not write. The sticky bit survives (it is not privilege

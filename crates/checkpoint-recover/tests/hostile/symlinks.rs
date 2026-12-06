@@ -111,6 +111,73 @@ fn symlinked_record_shard_is_refused_and_never_followed() {
 }
 
 #[test]
+fn symlinked_other_shard_refuses_full_id_fallback_and_never_follows() {
+    let dir = TempDir::new("fallback-other-shard-link");
+    let store = dir.path().join(".checkpoints");
+    let manifest = put_manifest(&store, "[]");
+    let honest_id = mint_record(&store, &manifest);
+
+    // Mint a valid sentinel record living ONLY outside the store, and link it
+    // under a DIFFERENT 2-hex shard so `--ref <sentinel_id>` misses its
+    // canonical shard and enters the full-id other-shard fallback.
+    let outside = TempDir::new("fallback-other-shard-sentinel");
+    let (sentinel_id, sentinel_json) = sentinel_valid_record();
+    let other_shard = ["00", "01", "02"]
+        .into_iter()
+        .find(|s| *s != &sentinel_id[..2] && *s != &honest_id[..2])
+        .unwrap();
+    let outside_shard = outside.path().join("outside-shard");
+    std::fs::create_dir_all(&outside_shard).unwrap();
+    std::fs::write(
+        outside_shard.join(format!("{sentinel_id}.json")),
+        &sentinel_json,
+    )
+    .unwrap();
+    symlink(&outside_shard, store.join("records").join(other_shard)).unwrap();
+
+    // Case 1: canonical shard absent -> full-id fallback hits symlinked other
+    // shard, refuses fs/type-mismatch, and never follows the link.
+    let args = store_args(&store);
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", &sentinel_id])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "fallback must refuse symlinked other shard typed: {stderr}"
+    );
+    assert_never_served(&stdout, &stderr);
+
+    // Case 2: damaged canonical copy -> D3 fallback hits symlinked other shard,
+    // refuses fs/type-mismatch, and never follows the link.
+    put_record(&store, &sentinel_id, r#"{"schema_version":"1.0""#);
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "D3 fallback must refuse symlinked other shard typed: {stderr}"
+    );
+    assert_never_served(&stdout, &stderr);
+
+    // Direct --ref to the honest record still hits the fast path without
+    // touching the symlinked shard.
+    let args = store_args(&store);
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", &honest_id])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    assert_never_served(&stdout, &stderr);
+}
+
+#[test]
 fn symlinked_record_file_is_refused_and_never_followed() {
     let dir = TempDir::new("record-file-link");
     let store = dir.path().join(".checkpoints");
