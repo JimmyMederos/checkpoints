@@ -1,7 +1,7 @@
 //! Recovery instructions for blocked restore intents.
 
 use super::{RestoreIntent, RestorePhase, RestoreTarget, RESTORE_INTENT_FILE};
-use crate::restore_command::{render, Destination, RestoreCommand, Root};
+use crate::restore_command::{render, with_control_store, Destination, RestoreCommand, Root};
 use std::path::Path;
 
 /// How to resolve an interrupted restore in the CLI.
@@ -114,6 +114,10 @@ fn display_root(root: &str) -> &str {
 /// by doing so). Every refusal that can strand a record says this, in these
 /// words, so there is one procedure to learn and to document.
 pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Path) -> String {
+    with_control_store(control_dir, || release_record(prior, control_dir))
+}
+
+fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let kept = control_dir.join(format!("{RESTORE_INTENT_FILE}.kept"));
     let mut heads: Vec<String> = Vec::new();
@@ -202,7 +206,8 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
         let instruction = command.describe(str::to_owned);
         format!(
             "this puts the tree back as it was before the restore began \
-             (--accept-different-root: it began in {began_in}):\n      {instruction}"
+             (--accept-different-root: it began in {began_in}). Use the directory's current \
+             absolute path for --root:\n      {instruction}"
         )
     };
     format!(
@@ -243,6 +248,10 @@ pub fn interrupted_restore_advice(
     prior: &RestoreIntent,
     control_dir: &std::path::Path,
 ) -> BlockedAdvice {
+    with_control_store(control_dir, || interrupted_in_store(prior, control_dir))
+}
+
+fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdvice {
     let root = display_root(&prior.root);
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let nothing_saved = prior.rescue_ref == crate::NOTHING_TO_RESCUE;
@@ -329,7 +338,7 @@ pub fn interrupted_restore_advice(
                 .describe(|code| format!("you can finish the interrupted take with {code}."));
             format!(
                 "On Linux, {instruction}\n{}",
-                release_record_by_hand(prior, control_dir),
+                release_record(prior, control_dir),
             )
         }
         Some(lineage) => {
@@ -385,7 +394,7 @@ pub fn interrupted_restore_advice(
                  \x20 If it stopped on a file it could not change {CAUSES}, fix that first. Do \
                  not save there until one has finished.\n\
                  \x20 If the directory is gone or was moved, neither can act. {}",
-                release_record_by_hand(prior, control_dir),
+                release_record(prior, control_dir),
             )
         }
         None => format!(
@@ -397,7 +406,7 @@ pub fn interrupted_restore_advice(
              heads are not touched). {};\n\
              \x20 (4) {go_on} Do not save before step 3",
             intent_file.display(),
-            release_record_by_hand(prior, control_dir),
+            release_record(prior, control_dir),
         ),
     };
     BlockedAdvice { what, recover }
@@ -407,32 +416,10 @@ pub fn interrupted_restore_advice(
 /// only record of an interrupted restore, so nothing proceeds over it.
 pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> BlockedAdvice {
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
-    let heads = render("heads", None, None, &["--all"], Destination::default());
-    let recover = render(
-        "load",
-        Some("<pre-restore head>"),
-        None,
-        &["--yes"],
-        Destination {
-            root: Some(Root::Template("<original destination>")),
-            ..Destination::default()
-        },
-    );
-    let recover = match (heads.code(), recover.code()) {
-        (Some(heads), Some(restore)) => format!(
-            "by hand: (1) {heads} lists any pre-restore-* head, which holds the tree as it was \
-             before a restore; (2) look at the tree; (3) move {} aside (rename it, keep it); \
-             (4) run the restore again, or fill in the rescue head and original destination in \
-             {restore} to put the tree back.",
-            intent_file.display(),
-        ),
-        _ => format!(
-            "{} Look at the tree and move {} aside (rename it, keep it). {}",
-            heads.plain(),
-            intent_file.display(),
-            recover.plain(),
-        ),
-    };
+    let list = with_control_store(control_dir, || {
+        render("heads", None, None, &["--all"], Destination::default())
+            .describe(|code| format!("Run {code}."))
+    });
     BlockedAdvice {
         what: format!(
             "the restore record {} exists but cannot be read ({reason}). It may be the only \
@@ -440,7 +427,18 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
              take, restore-files) and saves refuse until it is looked at",
             intent_file.display()
         ),
-        recover,
+        recover: format!(
+            "By hand:\n  (1) Identify the rescue head first. {list} Look for pre-load-*, \
+             pre-restore-*, or pre-take-* matching the interrupted operation. Match the listed \
+             checkpoint serial to the one in that run's rescue message if you have it. If there \
+             are several candidates, inspect their checkpoint dates and contents before choosing. \
+             If you cannot identify the rescue, keep the record in place.\n\
+             \x20 (2) Check the destination tree, then move {} aside (rename it and keep it).\n\
+             \x20 (3) Run the load verb with --yes, using that exact head name as the checkpoint \
+             argument. Supply the destination's absolute path with --root. Use the same store as \
+             in step 1. If you change directories, give its absolute path with --store.",
+            intent_file.display(),
+        ),
     }
 }
 
@@ -498,11 +496,13 @@ mod by_hand_advice_tests {
             &intent("pre-load-1022@abcd1234", Some("pre-load-1022")),
             control,
         );
+        let store = std::path::absolute(control.parent().unwrap()).unwrap();
+        let store = checkpoint_format::shell_quote(store.to_str().unwrap());
         assert!(
-            said.contains(
-                "ckpt restore-files pre-load-1022 --root='<where the directory is now>' \
+            said.contains(&format!(
+                "ckpt restore-files pre-load-1022 --store={store} --root='<where the directory is now>' \
                  --accept-different-root --yes --confirm-unusual"
-            ),
+            )),
             "{said}"
         );
         assert!(said.contains("HALF RESTORED"), "{said}");
@@ -514,7 +514,10 @@ mod by_hand_advice_tests {
 
         // No head names the rescue: the reference itself.
         let said = release_record_by_hand(&intent("abcd1234", None), control);
-        assert!(said.contains("restore-files abcd1234 --root"), "{said}");
+        assert!(
+            said.contains(&format!("restore-files abcd1234 --store={store} --root")),
+            "{said}"
+        );
     }
 
     /// A directory that held nothing has no earlier tree: the command finishes
@@ -530,9 +533,11 @@ mod by_hand_advice_tests {
         // The full id of the target, never what was typed (H135: with no ref
         // typed this spelled `ckpt restore-files ""`).
         let id = "1".repeat(64);
+        let store = std::path::absolute(control.parent().unwrap()).unwrap();
+        let store = checkpoint_format::shell_quote(store.to_str().unwrap());
         assert!(
             said.contains(&format!(
-                "ckpt restore-files {id} --root='<where the directory is now>' \
+                "ckpt restore-files {id} --store={store} --root='<where the directory is now>' \
                  --accept-different-root --yes --confirm-unusual"
             )),
             "{said}"

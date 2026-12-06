@@ -135,7 +135,8 @@ fn a_write_that_fails_after_the_delete_says_what_was_removed_what_waits_and_how_
         out.text()
     );
     assert!(
-        out.stderr.contains("`ckpt restore-files --continue`")
+        out.stderr
+            .contains("`ckpt restore-files --continue --store=")
             && out.stderr.contains("finishes the job"),
         "the way to finish is named: {}",
         out.text()

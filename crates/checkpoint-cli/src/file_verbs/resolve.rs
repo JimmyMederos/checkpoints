@@ -202,7 +202,19 @@ pub(crate) fn cmd_resolve(
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
-    let publisher = Publisher::open(&opened.root)?;
+    checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        resolve_in_store(parsed, verb, resolution, &opened.root, stdout)
+    })
+}
+
+fn resolve_in_store(
+    parsed: &ParsedArgs,
+    verb: &str,
+    resolution: Resolution,
+    store_root: &std::path::Path,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let publisher = Publisher::open(store_root)?;
     let yes = parsed.flag_bool("yes");
     let confirm_unusual = parsed.flag_bool("confirm-unusual");
     let dry_run = parsed.flag_bool("dry-run");
@@ -216,7 +228,7 @@ pub(crate) fn cmd_resolve(
     .collect();
     // Everything below is a look until the restore itself starts: the record,
     // then the sources it names, are read and checked first.
-    let open = open_restore(&opened.root, verb, resolution, &retry_flags)?;
+    let open = open_restore(store_root, verb, resolution, &retry_flags)?;
     check_root_exists(&open, resolution, &retry_flags)?;
     let run: RestoreRun = match resolution {
         Resolution::Continue => continue_run(&publisher, &open)?,

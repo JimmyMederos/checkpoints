@@ -542,7 +542,7 @@ fn execute_restore_impl<S: RescueSink>(
             .and_then(|prior| prior.lineage.as_ref())
             .is_some_and(|lineage| lineage.durability_unconfirmed),
         resolve_with: match verb {
-            Some(verb) => {
+            Some(verb) => crate::restore_command::with_control_store(&args.control_dir, || {
                 use crate::describe::Resolution;
                 let resolution = |resolution: Resolution| match &ctx.supersede {
                     Some(intent) => resolution.render_for(verb, intent, &[], false),
@@ -554,7 +554,7 @@ fn execute_restore_impl<S: RescueSink>(
                     (Some(finish), Some(abort)) => format!("Run {finish} (or {abort})."),
                     _ => format!("{} Alternatively, {}", finish.plain(), abort.plain()),
                 }
-            }
+            }),
             None => "Run the same command with `--continue` (or `--abort`).".to_string(),
         },
     };
@@ -665,13 +665,15 @@ fn execute_restore_impl<S: RescueSink>(
             .iter()
             .map(|entry| entry.path().to_string())
             .collect();
-        husk_finalize::finalize_intent(site.control, &mut intent, aborting, || {
-            #[cfg(target_os = "macos")]
-            if superseding && aborting {
-                let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
-                return husk_finalize::make_tree_durable(site.rooted, &dirs);
-            }
-            husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
+        crate::restore_command::with_control_store(&args.control_dir, || {
+            husk_finalize::finalize_intent(site.control, &mut intent, aborting, || {
+                #[cfg(target_os = "macos")]
+                if superseding && aborting {
+                    let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
+                    return husk_finalize::make_tree_durable(site.rooted, &dirs);
+                }
+                husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
+            })
         })?;
 
         let lines = render_announcement(&announcement, &assessment);

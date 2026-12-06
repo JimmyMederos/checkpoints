@@ -215,21 +215,40 @@ fn run_printed_recovery(project: &Project, verb: &str, flag: &str) {
         .unwrap()
         .as_str()
         .unwrap();
-    let command = format!("ckpt {verb} {flag}");
+    let store = fs::canonicalize(&project.store).unwrap();
+    let command = format!(
+        "ckpt {verb} {flag} --store={}",
+        checkpoint_format::shell_quote(store.to_str().unwrap())
+    );
     let find = |option| {
         advice
             .split('`')
             .find(|part| *part == format!("{command} {option}"))
             .unwrap_or_else(|| panic!("missing {command} {option} in {advice}"))
     };
+    let run = |command: &str| {
+        let command = command.replacen(
+            "ckpt",
+            &checkpoint_format::shell_quote(env!("CARGO_BIN_EXE_ckpt")),
+            1,
+        );
+        let output = Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(&project.scratch.0)
+            .env_remove("CHECKPOINT_ENV_KEY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
     let before = listing(&project.tree);
-    let preview: Vec<_> = find("--dry-run").split_whitespace().skip(1).collect();
-    ok(&project.tree, &preview);
+    run(find("--dry-run"));
     assert_eq!(listing(&project.tree), before);
 
-    let mut argv: Vec<_> = find("--yes").split_whitespace().skip(1).collect();
-    argv.push("--confirm-unusual");
-    ok(&project.tree, &argv);
+    run(&format!("{} --confirm-unusual", find("--yes")));
     assert!(matches!(project.intent(), RestoreInspection::Complete(_)));
 }
 
@@ -313,7 +332,7 @@ fn an_interrupted_take_has_manual_recovery_on_macos() {
             let advice = details.get("recover").and_then(JsonValue::as_str).unwrap();
             assert!(
                 advice.contains(
-                    "On Linux, you can finish the interrupted take with `ckpt take --continue`"
+                    "On Linux, you can finish the interrupted take with `ckpt take --continue --store="
                 ),
                 "{advice}"
             );

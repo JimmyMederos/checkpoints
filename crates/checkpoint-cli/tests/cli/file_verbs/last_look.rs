@@ -237,7 +237,10 @@ fn partial_restore_refusal(json_output: bool) {
         "{message}"
     );
     assert!(message.contains("its record stays"), "{message}");
-    assert!(message.contains("`ckpt load --continue`"), "{message}");
+    assert!(
+        message.contains("`ckpt load --continue --store="),
+        "{message}"
+    );
     assert!(message.contains(&format!("head \"{head}\"")), "{message}");
     assert!(message.contains(rescue_ref), "{message}");
 
@@ -387,7 +390,7 @@ fn a_file_written_at_a_name_after_the_last_look_is_not_replaced() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("`ckpt load --continue`"),
+        out.stderr.contains("`ckpt load --continue --store="),
         "{}",
         out.stderr
     );

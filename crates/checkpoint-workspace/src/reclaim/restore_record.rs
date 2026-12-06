@@ -121,18 +121,23 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
         Some(lineage) => {
             use checkpoint_reconcile::describe::Resolution;
             let verb = &lineage.target.verb;
-            let finish = Resolution::Continue.render_for(verb, &prior, &[], false);
-            let abort = Resolution::Abort.render_for(verb, &prior, &[], false);
-            let instruction = match (finish.code(), abort.code()) {
-                (Some(finish), Some(abort)) => {
-                    format!("Finish or undo it first: {finish} or {abort} (add --dry-run to look).")
-                }
-                _ => format!(
-                    "{} Alternatively, {} Add --dry-run to look.",
-                    finish.plain(),
-                    abort.plain()
-                ),
-            };
+            let instruction = checkpoint_reconcile::restore_command::with_recovery_store(
+                registry.store(),
+                || {
+                    let finish = Resolution::Continue.render_for(verb, &prior, &[], false);
+                    let abort = Resolution::Abort.render_for(verb, &prior, &[], false);
+                    match (finish.code(), abort.code()) {
+                        (Some(finish), Some(abort)) => {
+                            format!("Finish or undo it first: {finish} or {abort} (add --dry-run to look).")
+                        }
+                        _ => format!(
+                            "{} Alternatively, {} Add --dry-run to look.",
+                            finish.plain(),
+                            abort.plain()
+                        ),
+                    }
+                },
+            );
             format!(
                 "{instruction} If you mean to let go of it instead, {}",
                 release_record_by_hand(&prior, &control_dir)

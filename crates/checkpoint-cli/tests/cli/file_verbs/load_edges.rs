@@ -2,6 +2,10 @@ use checkpoint_format::JsonValue;
 
 use super::support::{initialize, run, run_paused, tree_bytes, TempDir};
 
+#[cfg(unix)]
+#[path = "load_edges/store_advice.rs"]
+mod store_advice;
+
 #[test]
 fn load_keeps_the_root_it_planned_through_when_the_path_is_replaced_before_preview() {
     let temp = TempDir::new("load-initial-root-swap");
@@ -205,10 +209,10 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             at: Some("01234567"),
             accept_different_root: true,
         };
-        let assert_command = |command: &str, root: Option<&str>, verb: &str| {
+        let assert_command = |command: &str, store: &str, root: Option<&str>, verb: &str| {
             let parsed = parse_shell(command);
             assert_eq!(parsed.command, verb, "{command:?}");
-            assert_eq!(parsed.flag("store"), Some(valid), "{command:?}");
+            assert_eq!(parsed.flag("store"), Some(store), "{command:?}");
             assert_eq!(parsed.flag("root"), root, "{command:?}");
             assert_eq!(
                 parsed.flag_bool("accept-different-root"),
@@ -221,6 +225,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             let workspace_preview = preview_in_empty_dir("rescue-head");
             assert!(assert_command(
                 commands(&workspace_preview)[0],
+                valid,
                 Some("<empty dir>"),
                 "restore-files"
             )
@@ -228,14 +233,14 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             for verb in ["load", "restore-files"] {
                 let hint = preview_hint(verb, Some("main"), None, destination());
                 let command = commands(&hint)[0];
-                let parsed = assert_command(command, Some(valid), verb);
+                let parsed = assert_command(command, valid, Some(valid), verb);
                 assert_eq!(parsed.flag("at"), Some("01234567"));
                 assert!(parsed.flag_bool("dry-run") && parsed.flag_bool("accept-different-root"));
                 for resolution in [Resolution::Continue, Resolution::Abort] {
                     for flags in [&[][..], &["--dry-run"], &["--yes"]] {
                         let command = resolution.render(verb, flags, true);
                         let marked = command.code().unwrap();
-                        let parsed = assert_command(commands(&marked)[0], None, verb);
+                        let parsed = assert_command(commands(&marked)[0], valid, None, verb);
                         assert!(parsed.flag_bool(&resolution.flag()[2..]));
                         for flag in flags {
                             assert!(parsed.flag_bool(&flag[2..]));
@@ -243,7 +248,8 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                     }
                 }
 
-                let recorded_root = valid;
+                let recorded_root = temp.0.join(value);
+                let recorded_root = recorded_root.to_str().unwrap();
                 let mut intent = RestoreIntent {
                     phase: RestorePhase::Writing,
                     root: recorded_root.into(),
@@ -278,41 +284,40 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         durability_dirs: None,
                     }),
                 };
-                let control = Path::new("/store/restore");
-                let typed = interrupted_restore_advice(&intent, control).recover;
+                let store = temp.0.join("stores").join(value).join(".checkpoints");
+                let control = store.join("restore");
+                let store = store.to_str().unwrap();
+                let typed = interrupted_restore_advice(&intent, &control).recover;
                 let typed_commands = commands(&typed);
                 assert_eq!(typed_commands.len(), 5, "{typed}");
                 for command in &typed_commands[..4] {
-                    assert_command(command, None, verb);
+                    assert_command(command, store, None, verb);
                 }
                 assert_command(
                     typed_commands[4],
+                    store,
                     Some("<where the directory is now>"),
                     "restore-files",
                 );
 
                 intent.lineage = None;
-                let legacy = interrupted_restore_advice(&intent, control).recover;
+                let legacy = interrupted_restore_advice(&intent, &control).recover;
                 let legacy_commands = commands(&legacy);
                 assert_eq!(legacy_commands.len(), 2, "{legacy}");
                 assert_command(
                     legacy_commands[0],
+                    store,
                     Some("<where the directory is now>"),
                     "restore-files",
                 );
-                let parsed = assert_command(legacy_commands[1], Some(recorded_root), "load");
+                let parsed = assert_command(legacy_commands[1], store, Some(recorded_root), "load");
                 assert_eq!(parsed.positional, ["pre-load-1206"]);
                 assert!(parsed.flag_bool("yes"));
 
-                let unreadable = unreadable_intent_advice("test record", control).recover;
+                let unreadable = unreadable_intent_advice("test record", &control).recover;
                 let unreadable_commands = commands(&unreadable);
-                assert_eq!(unreadable_commands.len(), 2, "{unreadable}");
-                assert_command(unreadable_commands[0], None, "heads");
-                assert_command(
-                    unreadable_commands[1],
-                    Some("<original destination>"),
-                    "load",
-                );
+                assert_eq!(unreadable_commands.len(), 1, "{unreadable}");
+                assert_command(unreadable_commands[0], store, None, "heads");
             }
         });
 
@@ -408,7 +413,8 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         "same --store path you used",
                     ],
                 );
-                let advice = unreadable_intent_advice("test record", Path::new("/store/restore"));
+                let advice =
+                    unreadable_intent_advice("test record", &Path::new(value).join("restore"));
                 no_command(
                     &advice.recover,
                     &[
@@ -594,67 +600,13 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 "load verb for checkpoint “{}” with --yes",
                 intent.rescue_head.as_deref().unwrap()
             ),
-            "from the original directory (or with --root naming it)",
+            "the recorded destination's absolute path with --root",
             "same --store path you used",
+            "Stay in the directory where you got the refusal",
+            "If you change directories, pass the original store's absolute path with --store",
         ],
     );
     assert!(!legacy.contains("same --root"), "{legacy}");
-
-    // Replay the actual legacy refusal after moving its record aside. The
-    // working directory locates another store and is not the restore root.
-    let temp = TempDir::new("legacy-command-store");
-    initialize(&temp.0);
-    let second = temp.0.join("store=� legacy");
-    initialize(&second);
-    let store = "./store=� legacy/.checkpoints";
-    let root = "./store=� legacy/work";
-    std::fs::write(second.join("work/one.txt"), b"before the interrupted load").unwrap();
-    let crashed = super::support::run_crash(
-        &temp.0,
-        "restore:mid-write",
-        &[
-            "load",
-            "main",
-            "--store",
-            store,
-            "--root",
-            root,
-            "--yes",
-            "--confirm-unusual",
-        ],
-    );
-    assert!(
-        crashed.stdout.contains("CRASH-POINT restore:mid-write"),
-        "{}{}",
-        crashed.stdout,
-        crashed.stderr
-    );
-    let control = second.join(".checkpoints/restore");
-    let checkpoint_reconcile::RestoreInspection::Incomplete(mut legacy) =
-        checkpoint_reconcile::inspect_intent(&control).unwrap()
-    else {
-        panic!("the interrupted load must have an intent");
-    };
-    legacy.lineage = None;
-    checkpoint_reconcile::record_intent(&control, &legacy).unwrap();
-    let output = run(&temp.0, &["load", "--continue", "--store", store, "--json"]);
-    let advice = recover(&output);
-    let command = commands(&advice)
-        .into_iter()
-        .find(|command| command.starts_with("ckpt load pre-load-"))
-        .unwrap();
-    let default_before = tree_bytes(&temp.0.join(".checkpoints"));
-    std::fs::rename(
-        control.join("restore-intent.json"),
-        control.join("restore-intent.json.kept"),
-    )
-    .unwrap();
-    run_printed_command(&temp.0, command);
-    assert_eq!(
-        std::fs::read(second.join("work/one.txt")).unwrap(),
-        b"before the interrupted load"
-    );
-    assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), default_before);
 }
 
 #[test]
@@ -778,7 +730,11 @@ fn recovery_hints_keep_the_explicit_store_for_both_actions() {
                     "--json",
                 ],
             ));
-            let command = format!("ckpt {verb} {flag} --store='{store}'");
+            let resolved_store = second.join(".checkpoints");
+            let command = format!(
+                "ckpt {verb} {flag} --store={}",
+                checkpoint_format::shell_quote(resolved_store.to_str().unwrap())
+            );
             let confirm = format!("{command} --yes");
             assert!(blocked.split('`').any(|part| part == confirm), "{blocked}");
             let hint = recover(&run(&temp.0, &[verb, flag, "--store", store, "--json"]));

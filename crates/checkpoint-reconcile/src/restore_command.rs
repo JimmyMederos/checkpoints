@@ -2,13 +2,14 @@
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use checkpoint_format::shell_quote;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Invocation {
     store: Option<OsString>,
+    recovery_store: Option<PathBuf>,
     accept_different_root: bool,
     root_from_cwd: bool,
 }
@@ -17,6 +18,7 @@ thread_local! {
     static INVOCATION: RefCell<Invocation> = const {
         RefCell::new(Invocation {
             store: None,
+            recovery_store: None,
             accept_different_root: false,
             root_from_cwd: false,
         })
@@ -31,19 +33,42 @@ pub fn with_invocation<T>(
     root_from_cwd: bool,
     run: impl FnOnce() -> T,
 ) -> T {
+    with_context(
+        Invocation {
+            store: store.map(OsStr::to_os_string),
+            accept_different_root,
+            root_from_cwd,
+            ..Invocation::default()
+        },
+        run,
+    )
+}
+
+/// Bind the store already selected by the caller for recovery advice.
+pub fn with_recovery_store<T>(store: &Path, run: impl FnOnce() -> T) -> T {
+    let mut invocation = INVOCATION.with(|current| current.borrow().clone());
+    invocation.recovery_store = Some(std::path::absolute(store).unwrap_or_else(|_| store.into()));
+    with_context(invocation, run)
+}
+
+pub(crate) fn with_control_store<T>(control_dir: &Path, run: impl FnOnce() -> T) -> T {
+    match control_dir
+        .parent()
+        .filter(|_| control_dir.ends_with("restore"))
+    {
+        Some(store) => with_recovery_store(store, run),
+        None => run(),
+    }
+}
+
+fn with_context<T>(invocation: Invocation, run: impl FnOnce() -> T) -> T {
     struct RestoreInvocation(Invocation);
     impl Drop for RestoreInvocation {
         fn drop(&mut self) {
             INVOCATION.with(|current| current.replace(std::mem::take(&mut self.0)));
         }
     }
-    let _restore = RestoreInvocation(INVOCATION.with(|current| {
-        current.replace(Invocation {
-            store: store.map(OsStr::to_os_string),
-            accept_different_root,
-            root_from_cwd,
-        })
-    }));
+    let _restore = RestoreInvocation(INVOCATION.with(|current| current.replace(invocation)));
     run()
 }
 
@@ -141,6 +166,11 @@ fn render_with_invocation(
     destination: Destination<'_>,
     invocation: &Invocation,
 ) -> RestoreCommand {
+    let store = invocation
+        .recovery_store
+        .as_deref()
+        .map(Path::as_os_str)
+        .or(invocation.store.as_deref());
     let root = destination.root.map(|root| match root {
         Root::Explicit(path) | Root::WorkingDirectory(path) | Root::Recorded(path) => {
             path.as_os_str()
@@ -189,7 +219,7 @@ fn render_with_invocation(
                 guidance.push_str(" from the directory you originally ran it in");
             }
             Some(Root::Recorded(_)) => {
-                guidance.push_str(" from the original directory (or with --root naming it)");
+                guidance.push_str(", passing the recorded destination's absolute path with --root");
             }
             Some(Root::Template(root)) if printable(root) => {
                 guidance.push_str(&format!(", setting --root to {root}"));
@@ -202,15 +232,35 @@ fn render_with_invocation(
             invocation.store.is_some(),
         ) {
             (true, true) => {
-                guidance.push_str(", passing the same --root and --store paths you used")
+                guidance.push_str(", passing exactly the same --root and --store paths you used")
             }
             (true, false) => guidance.push_str(", passing the same --root path you used"),
-            (false, true) => guidance.push_str(", passing the same --store path you used"),
+            (false, true) => guidance.push_str(", passing exactly the same --store path you used"),
             (false, false) => {}
+        }
+        if store.is_some() || matches!(destination.root, Some(Root::Recorded(_))) {
+            if !matches!(destination.root, Some(Root::WorkingDirectory(_))) {
+                guidance.push_str(". Stay in the directory where you got the refusal");
+                if invocation.store.is_none() {
+                    guidance.push_str(" to select the same store");
+                }
+            }
+            guidance.push_str(
+                ". If you change directories, pass the original store's absolute path with --store",
+            );
         }
         guidance.push_str(". Some arguments cannot be printed safely here.");
         RestoreCommand(Suggestion::Guidance(guidance))
     };
+    if invocation
+        .recovery_store
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+        || matches!(destination.root, Some(Root::Recorded(path)) if !path.is_absolute()
+            || store.is_none_or(|store| !Path::new(store).is_absolute()))
+    {
+        return fallback();
+    }
     let mut shell = format!("ckpt {verb}");
     if let Some(reference) = reference.filter(|_| action.is_none()) {
         shell.push(' ');
@@ -230,7 +280,7 @@ fn render_with_invocation(
         shell.push_str(action);
     }
 
-    for (flag, path) in [("store", invocation.store.as_deref()), ("root", root)] {
+    for (flag, path) in [("store", store), ("root", root)] {
         if let Some(path) = path {
             let Some(path) = path.to_str() else {
                 return fallback();
