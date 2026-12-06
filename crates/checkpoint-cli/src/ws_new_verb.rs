@@ -89,6 +89,22 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     };
     let recycle_from = parsed.flag("recycle-from").map(str::to_string);
     let recycle = parsed.flag_bool("recycle") || recycle_from.is_some();
+    let dry_run = parsed.flag_bool("dry-run");
+    if dry_run {
+        let mode = match resume {
+            Resume::Continue => Some("--continue"),
+            Resume::Abandon => Some("--abandon"),
+            Resume::No if recycle_from.is_some() => Some("--recycle-from"),
+            Resume::No if recycle => Some("--recycle"),
+            Resume::No => None,
+        };
+        if let Some(mode) = mode {
+            return Err(usage(
+                format!("{mode} takes no --dry-run: --dry-run is only for a fresh ws new"),
+                format!("{mode} --dry-run"),
+            ));
+        }
+    }
     if resume != Resume::No
         && (parsed.flag("rev").is_some()
             || parsed.flag("branch").is_some()
@@ -225,10 +241,6 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         )?;
         match planned {
             recycle::Planned::Recycle(plan) => {
-                if parsed.flag_bool("dry-run") {
-                    emit(parsed, &plan.to_json(), &recycle_plan_lines(&plan), stdout)?;
-                    return Ok(0);
-                }
                 let report = recycle::execute(&registry, &ident, *plan)?;
                 emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
                 return Ok(0);
@@ -250,8 +262,8 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     }
     request.durability = fresh_durability;
     let retry_request = request.clone();
-    let plan = create::plan(&registry, request)?;
-    if parsed.flag_bool("dry-run") {
+    if dry_run {
+        let plan = create::preview(&registry, request)?;
         let mut lines = vec![format!(
             "would create workspace {} at {}",
             plan.request.name,
@@ -283,6 +295,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         emit(parsed, &doc, &lines, stdout)?;
         return Ok(0);
     }
+    let plan = create::plan(&registry, request)?;
     // Two `ws new` started together pick the same lowest free slot; the one
     // that finds it claimed (nothing of it was written) takes the next.
     let mut attempt = create::execute(&registry, plan);
@@ -393,67 +406,6 @@ fn add_fallback(
         "recycle",
         format!("nothing recycled, so a fresh workspace instead: {reason}"),
     ));
-}
-
-fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {
-    let mut lines = vec![format!(
-        "would recycle {} ({}) into workspace {} at {}",
-        plan.old.name,
-        plan.old.workspace_id,
-        plan.source.request.name,
-        plan.tree.display()
-    )];
-    lines.push(row(
-        "commit",
-        format!("{} ({})", short(&plan.source.commit), plan.source.rev),
-    ));
-    lines.push(row(
-        "branch",
-        match &plan.source.branch {
-            Some(b) => format!("{b} (new); {} keeps its branch", plan.old.name),
-            None => "none (detached)".to_string(),
-        },
-    ));
-    lines.push(row(
-        "drift",
-        plan.drift.map_or("unknown".to_string(), |n| {
-            format!("about {n} path(s) differ from the tree's commit")
-        }),
-    ));
-    lines.push(row(
-        "rescue",
-        format!(
-            "{} file(s), {} saved and proven before anything changes",
-            plan.saved.0,
-            bytes(plan.saved.1 as f64)
-        ),
-    ));
-    lines.push(row(
-        "carried",
-        format!(
-            "{} file(s), {} of rebuildable output kept as it is ({})",
-            plan.carried.0,
-            bytes(plan.carried.1 as f64),
-            if plan.carried.2.is_empty() {
-                "nothing is ignored".to_string()
-            } else {
-                plan.carried.2.join(", ")
-            }
-        ),
-    ));
-    lines.push(row("policy", plan.policy.describe()));
-    for c in &plan.considered {
-        if let Some((code, why)) = &c.refusal {
-            lines.push(row("skipped", format!("{}: {why} [{code}]", c.name)));
-        }
-    }
-    for note in &plan.tool_state {
-        lines.push(row("state", note.clone()));
-    }
-    for note in &plan.notes {
-        lines.push(row("note", note.clone()));
-    }
-    lines
 }
 
 fn recycle_lines(report: &recycle::RecycleReport) -> Vec<String> {

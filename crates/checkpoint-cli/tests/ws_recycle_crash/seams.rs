@@ -48,6 +48,19 @@ fn every_recycle_seam_is_killed_and_recovered() {
         if *untouched {
             assert_eq!(snapshot(&ws), before, "{seam}: the tree was changed");
         }
+        if *seam == "ws-recycle:intent-recorded" {
+            let records = w.records();
+            for mode in ["--continue", "--abandon"] {
+                let out = ck(
+                    &w,
+                    &["ws", "new", "agent-2", mode, "--dry-run", "--sudo-scan"],
+                );
+                assert_eq!(out.code, 2, "{mode}: {}{}", out.stdout, out.stderr);
+                assert_eq!(out.code_word(), "cli/usage", "{mode}");
+                assert_eq!(w.records(), records, "{mode}");
+                assert_eq!(snapshot(&ws), before, "{mode}");
+            }
+        }
         // The build output is never touched, at any seam.
         assert_eq!(
             fs::metadata(ws.join("target/debug/app")).unwrap().ino(),

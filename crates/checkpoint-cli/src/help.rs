@@ -666,7 +666,7 @@ brings the old files back. With nothing to recycle a fresh one is made.",
             ("--sync", "sync a new tree to disk before it is placed"),
             ("--no-sync", "with --recycle: do not sync the files it places"),
             ("--threads <n>", "writer threads, 1 to 64"),
-            ("--dry-run", "print what would be done and change nothing"),
+            ("--dry-run", "preview a fresh workspace (Git 2.40+ for the Linux fast path)"),
             (
                 "--recycle",
                 "take over a released workspace's tree in place (warm build output)",
@@ -813,9 +813,9 @@ changed, and the advice keeps its bytes aside before restoring git's.",
         group: Group::Workspaces,
         summary: "delete a workspace's tree (experimental; see known limits)",
         usage: &[
-            "ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]",
-            "ckpt ws reclaim --stale [--dry-run] [--yes] [--idle <age>] [--grace <age>]",
-            "    [--released-only] [--sudo-scan] [--purge-only]",
+            "ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]",
+            "ckpt ws reclaim --stale [--dry-run | --yes [--purge-only]] [--idle <age>] [--grace <age>]",
+            "    [--released-only] [--sudo-scan]",
             "ckpt ws reclaim <name|id|path> --move-back",
         ],
         about: "\
@@ -886,7 +886,7 @@ cannot-tell unless --sudo-scan reads them through sudo -n.",
         group: Group::Workspaces,
         summary: "bring a reclaimed workspace back from its rescue",
         usage: &[
-            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]",
+            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run | --yes]",
             "ckpt ws restore <name|id|path> --abandon",
         ],
         about: "\
@@ -974,7 +974,7 @@ be empty or absent; without it a temporary directory is used and removed
         name: "gc",
         group: Group::Maintenance,
         summary: "free space held by checkpoints nothing reaches",
-        usage: &["ckpt gc [--yes]"],
+        usage: &["ckpt gc [--dry-run | --yes]"],
         about: "\
 Without --yes this is a PREVIEW: its first line says so, it deletes
 nothing, and its last line says how many objects and bytes `ckpt gc --yes`
@@ -1091,20 +1091,20 @@ fn flag_names(left: &str) -> Vec<String> {
 /// Refuse a flag the command being run does not take, even though another
 /// command does: `ckpt fork -m hi`, `ckpt delete x --dry-run` and
 /// `ckpt undo --yes` would otherwise run, quietly ignoring what was asked
-/// (a "dry run" that deletes). The command's page is the one list.
+/// (a "dry run" that deletes). Return whether the command has a help page.
 pub(crate) fn reject_flags_the_command_does_not_take(
     parsed: &crate::args::ParsedArgs,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     let name = if parsed.command == "ws" {
         match parsed.positional.first() {
             Some(sub) => format!("ws {sub}"),
-            None => return Ok(()),
+            None => return Ok(false),
         }
     } else {
         parsed.command.clone()
     };
     let Some(taken) = flags_of(&name) else {
-        return Ok(());
+        return Ok(false);
     };
     for (flag, _) in &parsed.flags {
         if !taken.iter().any(|t| t == flag) {
@@ -1123,7 +1123,7 @@ pub(crate) fn reject_flags_the_command_does_not_take(
             .into());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Every command that has a page (`ws status` for a workspace subcommand).

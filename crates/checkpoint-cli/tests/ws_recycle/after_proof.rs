@@ -243,31 +243,24 @@ fn a_commit_tracking_an_ignored_path_is_not_recycled_into() {
     assert_untouched(&w, &ws, &before, records);
 }
 
-/// `--dry-run` writes nothing and says what would happen.
+/// Recycling needs Git scratch files to check the carried roots, so a
+/// request for a read-only preview is refused before planning.
 #[test]
-fn a_dry_run_writes_nothing() {
-    if !sudo_ok("a_dry_run_writes_nothing") {
-        return;
-    }
+fn recycle_dry_run_refuses_without_touching_an_eligible_workspace() {
     let (w, c1, c2) = world("dry");
     let ws = agent_day(&w, "agent-1", &c1);
     let before = snapshot(&ws);
     let records = w.records().len();
-    let doc = ok(
-        &w,
-        &[
-            "ws",
-            "new",
-            "agent-2",
-            "--recycle",
-            "--sudo-scan",
-            "--rev",
-            &c2,
-            "--dry-run",
-        ],
-    );
-    assert_eq!(text(&doc, &["action"]), "recycle");
-    assert_eq!(text(&doc, &["recycle_from", "name"]), "agent-1");
-    assert!(get(&doc, &["tool_state"]).as_array().unwrap().len() >= 2);
+    let out = w.ckpt(&[
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle",
+        "--rev",
+        &c2,
+        "--dry-run",
+    ]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "cli/usage");
     assert_untouched(&w, &ws, &before, records);
 }

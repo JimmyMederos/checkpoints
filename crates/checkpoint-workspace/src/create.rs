@@ -103,13 +103,12 @@ mod plan;
 mod slow;
 mod target;
 
+pub(crate) use attrs::{checkout_transforms, AttrCheck};
 pub(crate) use execute::checkpoint_for;
 pub use execute::execute;
 pub(crate) use fast::GitChecked;
-pub use plan::plan;
-pub(crate) use plan::{
-    checkout_transforms, manifest_for_checkout, plan_source, refuse_unregistrable, AttrCheck,
-};
+pub(crate) use plan::{manifest_for_checkout, plan_source, refuse_unregistrable};
+pub use plan::{plan, preview};
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
 use {execute::*, fast::*, flow::*, slow::*, target::*};

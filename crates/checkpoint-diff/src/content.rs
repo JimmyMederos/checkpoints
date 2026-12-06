@@ -61,15 +61,14 @@ pub(crate) fn fill_row_hunks(
                     holder.set_mode_only();
                     continue;
                 }
-                if *identical_change == Some(true) {
-                    match first.as_ref() {
-                        Some(first_env) => holder.assign_cloned(first_env),
-                        None => unreachable!("an identical change has a first side"),
-                    }
+                if let Some(first_env) = first.as_ref() {
+                    holder.assign_cloned(first_env);
                     continue;
                 }
                 let env = hunks_for(store, base, &holder.to, &path, options)?;
-                first = Some(env.clone());
+                if *identical_change == Some(true) {
+                    first = Some(env.clone());
+                }
                 holder.assign_envelope(env);
             }
             Ok(())
@@ -270,4 +269,53 @@ pub(crate) fn read_files_lane(
 
 pub(crate) fn is_checkpoint_code(error: &Error, code: &str) -> bool {
     matches!(error, Error::Checkpoint(checkpoint) if checkpoint.code == code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Holder, SideSource};
+
+    #[test]
+    fn identical_fork_change_reuses_the_first_hunks() {
+        let link = |target: &str| SideEntry::Present {
+            kind: "link".to_string(),
+            size: None,
+            hash: None,
+            mode: None,
+            target: Some(target.to_string()),
+            source: SideSource::Manifest,
+            unreadable: None,
+        };
+        let mut row = Row {
+            path: "link".to_string(),
+            body: RowBody::Fork {
+                diverged: false,
+                changed_on: vec!["a", "b"],
+                identical_change: Some(true),
+                base: link("old-target"),
+                a: Some(Holder::new_fork_side("changed", link("new-target"))),
+                b: Some(Holder::new_fork_side("changed", link("new-target"))),
+            },
+        };
+
+        let store = StoreReader::new(std::path::PathBuf::new());
+        fill_row_hunks(&store, &mut row, &DiffOptions::default()).unwrap();
+        let value = row.to_json();
+        let row = value.as_object().unwrap();
+        let a = row.get("a").unwrap().as_object().unwrap();
+        let b = row.get("b").unwrap().as_object().unwrap();
+        let expected = checkpoint_format::parse_json(
+            r#"[{"old_start":1,"old_lines":1,"new_start":1,"new_lines":1,
+                 "header":"@@ -1,1 +1,1 @@","lines":[{"t":"del","old":1,"text":"old-target"},
+                                         {"t":"add","new":1,"text":"new-target"}]}]"#,
+        )
+        .unwrap();
+        for side in [a, b] {
+            assert_eq!(side.get("hunks"), Some(&expected));
+            assert_eq!(side.get("hunks_state"), Some(&JsonValue::from("complete")));
+        }
+        assert!(a.get("final_newline").is_some());
+        assert!(b.get("final_newline").is_none());
+    }
 }
