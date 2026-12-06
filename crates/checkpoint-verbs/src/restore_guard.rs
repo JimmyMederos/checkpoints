@@ -336,6 +336,10 @@ fn take_with(
     // working against us; say so rather than loop.
     for _ in 0..8 {
         let root = PlatformRootedDir::open(store_root).map_err(|e| unusable(&path, &path, &e))?;
+        #[cfg(target_os = "macos")]
+        if missing == Missing::Create {
+            checkpoint_store::init::require_apfs_store(&root)?;
+        }
         let Some(control) = control_dir(&root, store_root, hold, missing)? else {
             return Ok(None);
         };

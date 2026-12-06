@@ -1,5 +1,63 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn init_probes_the_deepest_existing_directory_once_before_creating_anything() {
+    use checkpoint_fs::{HandleIdentity, PlatformRootedDir};
+    use std::cell::Cell;
+    use std::{fs, io};
+
+    struct FilesystemProbe {
+        calls: Cell<u32>,
+        expected: HandleIdentity,
+        fail: bool,
+    }
+
+    impl InitAuthorityProbe for FilesystemProbe {
+        fn filesystem_type(&self, directory: &PlatformRootedDir) -> io::Result<String> {
+            assert_eq!(directory.identity(), self.expected);
+            assert_eq!(self.calls.replace(1), 0, "only one admission probe");
+            if self.fail {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            directory.filesystem_type()
+        }
+    }
+
+    let base = TempRoot::new("filesystem-admission");
+    fs::create_dir(base.path()).unwrap();
+    let parent = PlatformRootedDir::open(base.path()).unwrap();
+    for suffix in ["store", "missing/ancestors/store"] {
+        let root = base.path().join(suffix);
+        let probe = FilesystemProbe {
+            calls: Cell::new(0),
+            expected: parent.identity(),
+            fail: true,
+        };
+        let error = init_store_with_probe(&root, "proj", "root", || FIXED_MS, &probe)
+            .err()
+            .expect("failed probe must refuse");
+        assert_eq!(probe.calls.get(), 1);
+        assert_eq!(error.code, "store/unsupported-filesystem");
+        assert_eq!(error.detail.get("filesystem"), Some(&JsonValue::Null));
+        assert!(error.message.contains("Nothing was changed"));
+        assert!(fs::read_dir(base.path()).unwrap().next().is_none());
+    }
+
+    let root = base.path().join("new/ancestors/store");
+    let probe = FilesystemProbe {
+        calls: Cell::new(0),
+        expected: parent.identity(),
+        fail: false,
+    };
+    assert!(
+        init_store_with_probe(&root, "proj", "root", || FIXED_MS, &probe)
+            .unwrap()
+            .created
+    );
+    assert_eq!(probe.calls.get(), 1);
+}
+
 #[test]
 fn init_rechecks_visible_ancestors_before_publishing_config() {
     use checkpoint_fs::{directory_sync_test::observe, HandleIdentity};

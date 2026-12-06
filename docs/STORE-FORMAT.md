@@ -416,6 +416,11 @@ retired ones.
   `seq_is_max_plus_one_surviving_row_deletion_not_a_count`.
 - W6. A 1.x store never receives a pack. Test: `store/tests/packed_publish.rs`
   (the 1.x leg of that file).
+- W7. On macOS the store writer requires APFS. If the held directory reports a
+  different filesystem type or the query fails, store admission refuses with
+  `store/unsupported-filesystem` before any write. Native coverage uses an
+  exFAT image in `cli/tests/macos_restore_scope/store.rs`. External exFAT store
+  support is tracked in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
 
 ## 7. Boundary: DAMAGED, NOT-A-STORE and CANNOT-TELL
 

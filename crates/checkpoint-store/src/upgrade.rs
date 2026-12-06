@@ -20,13 +20,13 @@
 //! step is idempotent; the command can be run again after a crash and finishes
 //! the job. `dry_run` takes no lock, writes nothing and reads no object.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use checkpoint_format::config::{decode_config, StoreConfig, STORE_FILE, STORE_SCHEMA_VERSION};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::ByteBudget;
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
-use crate::publish::{Publisher, RepackReport};
+use crate::publish::{repack_inventory, Publisher, RepackReport};
 
 pub use checkpoint_format::seam::UPGRADE_CRASH_POINTS;
 
@@ -92,10 +92,9 @@ impl UpgradeOutcome {
     }
 }
 
-fn read_config(publisher: &Publisher) -> Result<StoreConfig, CheckpointError> {
-    let root = publisher.paths().root.display().to_string();
-    let bytes = publisher
-        .rooted()
+fn read_config(root: &Path, authority: &PlatformRootedDir) -> Result<StoreConfig, CheckpointError> {
+    let root = root.display().to_string();
+    let bytes = authority
         .read_file_bounded(STORE_FILE, ByteBudget::STORE_CONFIG)?
         .ok_or_else(|| {
             checkpoint_format::error::refusal(
@@ -118,11 +117,11 @@ fn read_config(publisher: &Publisher) -> Result<StoreConfig, CheckpointError> {
 /// the store lock under the caller's lock-wait policy.
 pub fn upgrade_store(request: &UpgradeRequest) -> Result<UpgradeOutcome, CheckpointError> {
     if request.dry_run {
-        let publisher = Publisher::open(&request.root)?;
-        let config = read_config(&publisher)?;
+        let authority = PlatformRootedDir::open(&request.root)?;
+        let config = read_config(&request.root, &authority)?;
         let rewrite = !config.allows_packs();
         let objects = if request.repack {
-            publisher.repack_inventory()?
+            repack_inventory(&authority)?
         } else {
             RepackReport::default()
         };
@@ -137,7 +136,7 @@ pub fn upgrade_store(request: &UpgradeRequest) -> Result<UpgradeOutcome, Checkpo
     }
     crate::lock::with_lock(&request.root, "upgrade", |lock| {
         let publisher = Publisher::open(&request.root)?;
-        let config = read_config(&publisher)?;
+        let config = read_config(&request.root, publisher.rooted())?;
         let from_schema = config.schema_version().unwrap_or("?").to_string();
         let rewrite = !config.allows_packs();
         let publisher = if rewrite {

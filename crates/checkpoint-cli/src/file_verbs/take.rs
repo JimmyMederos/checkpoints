@@ -1,9 +1,10 @@
 use std::io::Write;
 
+use checkpoint_format::layout::layout;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_store::Publisher;
-use checkpoint_verbs::take::{take_files, TakeOutcome};
+use checkpoint_verbs::interrupted::RestoreRun;
+use checkpoint_verbs::take::{take_from_store, TakeOutcome};
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
@@ -78,14 +79,13 @@ pub(crate) fn cmd_take(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         return super::cmd_resolve(parsed, "take", resolution, stdout);
     }
     let (opened, _) = crate::open(parsed)?;
-    let publisher = Publisher::open(&opened.root)?;
     let root = parsed
         .flag("root")
         .map(std::path::PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
     let paths: Vec<&str> = parsed.rest.iter().map(String::as_str).collect();
-    let outcome = take_files(
-        &publisher,
+    let outcome = take_from_store(
+        &layout(&opened.root),
         parsed.positional.first().map(String::as_str).unwrap_or(""),
         Some(&root),
         &paths,
@@ -94,6 +94,7 @@ pub(crate) fn cmd_take(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         parsed.flag_bool("accept-different-root"),
         parsed.flag_bool("dry-run"),
         DEFAULT_DELETE_THRESHOLDS,
+        &RestoreRun::default(),
     )?;
     render_take(parsed, &outcome, None, None, stdout)
 }

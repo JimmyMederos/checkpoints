@@ -148,6 +148,10 @@ impl StoreLock {
         };
         pause_point("lock:stale-judged-before-reclaim");
         let authority = PlatformRootedDir::open(&self.root)?;
+        #[cfg(target_os = "macos")]
+        if !self.bootstrap_admitted {
+            crate::init::require_apfs_store(&authority)?;
+        }
         authority.ensure_dir_all("tmp")?;
         let transition = format!(
             "tmp/{}",
@@ -175,6 +179,8 @@ impl StoreLock {
     pub(super) fn claim(&mut self, payload: &[u8]) -> Result<ClaimOutcome, CheckpointError> {
         if let Some(authority) = &self.authority {
             authority.revalidate_binding()?;
+            #[cfg(target_os = "macos")]
+            crate::init::require_apfs_store(authority)?;
             let _guard = take_guard(authority, self.guard_wait())?;
             return if let Some(witness) =
                 authority.create_file_exclusive_durable(LOCK_FILE, payload)?
@@ -186,6 +192,13 @@ impl StoreLock {
         }
         // Staging rides the platform-selected rooted authority: exclusive
         // wx create under tmp/ + file fsync through the pinned handles.
+        #[cfg(target_os = "macos")]
+        let authority = if self.bootstrap_admitted {
+            PlatformRootedDir::open(&self.root)?
+        } else {
+            crate::init::open_or_create_writable_store_root(&self.root)?
+        };
+        #[cfg(not(target_os = "macos"))]
         let authority = PlatformRootedDir::open(&self.root)?;
         let identity = authority.identity();
         let staging = try_staging_name(default_source().as_ref(), "lock")?;

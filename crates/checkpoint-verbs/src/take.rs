@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::rescue_core::StoreRescue;
+use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{error, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
@@ -30,7 +31,7 @@ use checkpoint_reconcile::execute::{
 use checkpoint_store::Publisher;
 
 use crate::interrupted::{bind_root, RestoreRun};
-use crate::plan::{build_restore_plan, captured_paths, open_authority};
+use crate::plan::{captured_store_paths, open_authority, plan_restore};
 use crate::restore_guard::RestoreGuard;
 use crate::source_check::preflight_blobs;
 
@@ -125,6 +126,35 @@ pub fn take_files_with(
     thresholds: DeleteThresholds,
     run: &RestoreRun,
 ) -> Result<TakeOutcome, checkpoint_format::CheckpointError> {
+    take_from_store(
+        publisher.paths(),
+        reference,
+        root,
+        paths,
+        yes,
+        confirm_unusual,
+        accept_different_root,
+        dry_run,
+        thresholds,
+        run,
+    )
+}
+
+/// Plan a take through the store's readers. The restore guard admits writes
+/// when execution begins.
+#[allow(clippy::too_many_arguments)]
+pub fn take_from_store(
+    store: &StorePaths,
+    reference: &str,
+    root: Option<&Path>,
+    paths: &[&str],
+    yes: bool,
+    confirm_unusual: bool,
+    accept_different_root: bool,
+    dry_run: bool,
+    thresholds: DeleteThresholds,
+    run: &RestoreRun,
+) -> Result<TakeOutcome, checkpoint_format::CheckpointError> {
     if reference.is_empty() {
         return Err(refuse(
             "take/no-ref",
@@ -156,7 +186,7 @@ pub fn take_files_with(
             ))
         }
     };
-    let store_root = publisher.paths().root.clone();
+    let store_root = store.root.clone();
     // ONE RESTORE AT A TIME (a dry run only asks).
     RestoreGuard::probe(&store_root)?;
 
@@ -172,7 +202,7 @@ pub fn take_files_with(
             kind: "checkpoint",
             head: None,
         },
-        None => resolve_reference(publisher, reference)?,
+        None => resolve_reference(store, reference)?,
     };
     let from_id = resolved.id;
     let from = JsonObject::from([
@@ -188,11 +218,11 @@ pub fn take_files_with(
         ("id", JsonValue::from(from_id.as_str())),
         ("ref", JsonValue::from(reference)),
     ]);
-    let record = RecordStoreReader::new(&publisher.paths().records_dir)
+    let record = RecordStoreReader::new(&store.records_dir)
         .read(&from_id)
         .map_err(flatten)?;
 
-    let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
+    let blobs = checkpoint_cas::BlobReader::new(store);
     let registry = checkpoint_history::lanes::LaneRegistryReader::engine_lanes();
     // THE FILES LANE OF THE CHECKPOINT BEING TAKEN FROM. No files is not
     // an error the caller made; only lane/absent is translated.
@@ -301,8 +331,7 @@ pub fn take_files_with(
         None => open_authority(&target_root)?,
     };
     bind_root(run, &authority)?;
-    let mut planned = build_restore_plan(
-        publisher,
+    let mut planned = plan_restore(
         &payload,
         &target_root,
         &authority,
@@ -318,7 +347,7 @@ pub fn take_files_with(
     planned.plan.source_tip = if run.source_id.is_some() {
         None
     } else {
-        head_witness(publisher, reference, from_id.as_str())?
+        head_witness(store, reference, from_id.as_str())?
     };
     if run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
@@ -344,7 +373,7 @@ pub fn take_files_with(
         .unwrap_or(JsonValue::Null);
 
     // The consequence, measured by the same derivation the dry run prints.
-    let captured = captured_paths(publisher)?;
+    let captured = captured_store_paths(store)?;
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
         control: None,

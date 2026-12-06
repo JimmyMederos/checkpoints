@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
+use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
@@ -482,7 +483,7 @@ pub fn check_root_exists(
 /// the person's files, so it is refused with the way out by hand rather than
 /// believed.
 fn confirm_rescue_is_on_its_head(
-    publisher: &Publisher,
+    store: &StorePaths,
     open: &OpenRestore,
     id: &str,
 ) -> Result<(), CheckpointError> {
@@ -525,10 +526,7 @@ fn confirm_rescue_is_on_its_head(
             "the record names no rescue head to check it against".to_string(),
         ));
     };
-    let reader = HeadStoreReader::new(
-        &publisher.paths().heads_dir,
-        &publisher.paths().current_file,
-    );
+    let reader = HeadStoreReader::new(&store.heads_dir, &store.current_file);
     if !reader.exists(head).map_err(flatten)? {
         return Err(unverified(format!("head \"{head}\" no longer exists")));
     }
@@ -562,7 +560,7 @@ fn confirm_rescue_is_on_its_head(
         if next.is_empty() || !seen.insert(next.clone()) || seen.len() > MAX_STEPS {
             continue;
         }
-        let Ok(Some(record)) = record_present(publisher, &next) else {
+        let Ok(Some(record)) = record_present(store, &next) else {
             continue;
         };
         for parent in record.parents().unwrap_or_default() {
@@ -582,11 +580,11 @@ fn confirm_rescue_is_on_its_head(
 }
 
 fn record_present(
-    publisher: &Publisher,
+    store: &StorePaths,
     id: &str,
 ) -> Result<Option<checkpoint_format::records::CheckpointRecord>, CheckpointError> {
     let record_id = RecordId::new(id)?;
-    let read = RecordStoreReader::new(&publisher.paths().records_dir)
+    let read = RecordStoreReader::new(&store.records_dir)
         .read_if_present(&record_id)
         .map_err(flatten)?;
     if read.state != EntryState::Present {
@@ -603,6 +601,14 @@ fn record_present(
 /// the way out.
 pub fn continue_run(
     publisher: &Publisher,
+    open: &OpenRestore,
+) -> Result<RestoreRun, CheckpointError> {
+    continue_from_store(publisher.paths(), open)
+}
+
+/// Read the interrupted target and its sources through the store's readers.
+pub fn continue_from_store(
+    store: &StorePaths,
     open: &OpenRestore,
 ) -> Result<RestoreRun, CheckpointError> {
     let target = &open.lineage.target;
@@ -632,7 +638,7 @@ pub fn continue_run(
             ]),
         )
     };
-    let record = match record_present(publisher, id) {
+    let record = match record_present(store, id) {
         Ok(Some(record)) => record,
         Ok(None) => {
             return Err(refusal(
@@ -652,7 +658,7 @@ pub fn continue_run(
     };
     // The target must READ: a lane that is damaged would fail in the middle of
     // the write pass, after the delete pass.
-    let blobs = BlobReader::new(publisher.paths());
+    let blobs = BlobReader::new(store);
     if let Err(error) = read_manifest(
         &blobs,
         &LaneRegistryReader::engine_lanes(),
@@ -663,10 +669,7 @@ pub fn continue_run(
     }
     if verb == checkpoint_reconcile::VERB_LOAD {
         let head = target.target_head.as_deref().unwrap_or_default();
-        let reader = HeadStoreReader::new(
-            &publisher.paths().heads_dir,
-            &publisher.paths().current_file,
-        );
+        let reader = HeadStoreReader::new(&store.heads_dir, &store.current_file);
         let now = match reader.exists(head).map_err(flatten)? {
             false => None,
             true => reader
@@ -720,16 +723,24 @@ pub fn continue_run(
 /// going back then means removing what the restore wrote, under the ignore
 /// patterns the restore used, which are the target's. That needs the target.
 pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun, CheckpointError> {
+    abort_from_store(publisher.paths(), open)
+}
+
+/// Read the rescue and its lineage through the store's readers.
+pub fn abort_from_store(
+    store: &StorePaths,
+    open: &OpenRestore,
+) -> Result<RestoreRun, CheckpointError> {
     let target = &open.lineage.target;
     let verb = &target.verb;
-    let blobs = BlobReader::new(publisher.paths());
+    let blobs = BlobReader::new(store);
     let finish = Resolution::Continue.render_for(verb, &open.intent, &[], false);
     let instruction =
         finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
     let by_hand = format!("{instruction} {}", open.by_hand);
     let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
         let id = target.target_id.clone();
-        let readable = record_present(publisher, &id)
+        let readable = record_present(store, &id)
             .ok()
             .flatten()
             .is_some_and(|record| {
@@ -784,7 +795,7 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
                 JsonObject::from([("rescue_id", JsonValue::from(id.as_str()))]),
             )
         };
-        let record = match record_present(publisher, &id) {
+        let record = match record_present(store, &id) {
             Ok(Some(record)) => record,
             Ok(None) => {
                 return Err(refusal(
@@ -813,7 +824,7 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
         ) {
             return Err(damaged(&flatten(error)));
         }
-        confirm_rescue_is_on_its_head(publisher, open, &id)?;
+        confirm_rescue_is_on_its_head(store, open, &id)?;
         (id, false)
     };
     Ok(RestoreRun {

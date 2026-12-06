@@ -338,7 +338,7 @@ impl Publisher {
     /// handle's identity is witnessed against the acquisition path, and
     /// every publication revalidates that binding before its effects
     /// (`fs/root-identity-changed` when the path stops naming the witnessed
-    /// inode).
+    /// inode). On macOS the held root must be on APFS.
     pub fn open(root: &Path) -> Result<Publisher, CheckpointError> {
         Publisher::open_with_entropy_and_probe(root, default_source(), Arc::new(()))
     }
@@ -384,15 +384,46 @@ impl Publisher {
         dedup_probe: Arc<dyn DedupProbe>,
         identity: Arc<dyn IdentityPolicy>,
     ) -> Result<Publisher, CheckpointError> {
-        Ok(Publisher {
+        let rooted = RootedDir::open(root)?;
+        #[cfg(target_os = "macos")]
+        crate::init::require_apfs_store(&rooted)?;
+        Ok(Self::from_rooted(
+            root,
+            rooted,
+            entropy,
+            dedup_probe,
+            identity,
+        ))
+    }
+
+    /// Bootstrap already admitted the held root or the parent it created it in.
+    /// The caller verifies the reopened root's identity before publication.
+    pub(crate) fn open_after_init_admission(root: &Path) -> Result<Self, CheckpointError> {
+        Ok(Self::from_rooted(
+            root,
+            RootedDir::open(root)?,
+            default_source(),
+            Arc::new(()),
+            Arc::new(PlatformIdentity),
+        ))
+    }
+
+    fn from_rooted(
+        root: &Path,
+        rooted: PlatformRootedDir,
+        entropy: Arc<dyn EntropySource>,
+        dedup_probe: Arc<dyn DedupProbe>,
+        identity: Arc<dyn IdentityPolicy>,
+    ) -> Self {
+        Publisher {
             paths: layout(root),
-            root: RootedDir::open(root)?,
+            root: rooted,
             entropy,
             dedup_probe,
             identity,
             packs_enabled: OnceLock::new(),
             reader: OnceLock::new(),
-        })
+        }
     }
 
     /// The pinned layout this publisher writes into.
@@ -840,6 +871,7 @@ pub(crate) use packs::Rewrite;
 pub use packs::{
     plan_merge, plan_merge_within, MergeReport, PACK_MERGE_BYTES_PER_SAVE, PACK_MERGE_HARD_LIMIT,
 };
+pub(crate) use repack::repack_inventory;
 pub use repack::RepackReport;
 
 #[cfg(test)]

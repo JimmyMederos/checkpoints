@@ -18,15 +18,16 @@
 use std::io::Write;
 
 use checkpoint_format::error::refusal;
+use checkpoint_format::layout::layout;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::{
-    abort_run, check_root_exists, continue_run, open_restore, OpenRestore, Resolution, RestoreRun,
+    abort_from_store, check_root_exists, continue_from_store, open_restore, OpenRestore,
+    Resolution, RestoreRun,
 };
-use checkpoint_verbs::load::load_save_file_with;
-use checkpoint_verbs::restore_files::{restore_files, RestoreFilesRequest};
-use checkpoint_verbs::take::take_files_with;
+use checkpoint_verbs::load::load_from_store;
+use checkpoint_verbs::restore_files::{restore_files_from_store, RestoreFilesFromStore};
+use checkpoint_verbs::take::take_from_store;
 
 use crate::args::ParsedArgs;
 use crate::mutations::now_epoch_ms;
@@ -210,7 +211,7 @@ fn resolve_in_store(
     store_root: &std::path::Path,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let publisher = Publisher::open(store_root)?;
+    let store = layout(store_root);
     let yes = parsed.flag_bool("yes");
     let confirm_unusual = parsed.flag_bool("confirm-unusual");
     let dry_run = parsed.flag_bool("dry-run");
@@ -227,8 +228,8 @@ fn resolve_in_store(
     let open = open_restore(store_root, verb, resolution, &retry_flags)?;
     check_root_exists(&open, resolution, &retry_flags)?;
     let run: RestoreRun = match resolution {
-        Resolution::Continue => continue_run(&publisher, &open)?,
-        Resolution::Abort => abort_run(&publisher, &open)?,
+        Resolution::Continue => continue_from_store(&store, &open)?,
+        Resolution::Abort => abort_from_store(&store, &open)?,
     };
     let root = open.root();
     let accept_different_root = parsed.flag_bool("accept-different-root");
@@ -252,8 +253,8 @@ fn resolve_in_store(
 
     match (verb, resolution) {
         ("load", Resolution::Continue) => {
-            let outcome = load_save_file_with(
-                &publisher,
+            let outcome = load_from_store(
+                &store,
                 now_epoch_ms,
                 target.target_head.as_deref().unwrap_or_default(),
                 Some(&root),
@@ -281,8 +282,8 @@ fn resolve_in_store(
                     "the rescue copy taken before the interrupted take began".to_string()
                 }
             };
-            let outcome = take_files_with(
-                &publisher,
+            let outcome = take_from_store(
+                &store,
                 &reference,
                 Some(&root),
                 &[],
@@ -305,8 +306,8 @@ fn resolve_in_store(
                 Resolution::Continue => target.target_ref.clone(),
                 Resolution::Abort => format!("rescue copy {}", short(&source_id)),
             };
-            let outcome = restore_files(&RestoreFilesRequest {
-                publisher: &publisher,
+            let outcome = restore_files_from_store(&RestoreFilesFromStore {
+                store: &store,
                 source_id: &source_id,
                 source_head: None,
                 reference: &reference,

@@ -1,7 +1,9 @@
-//! Real restore commands on both staged APFS volumes.
+//! Real restore and store commands on the staged APFS and exFAT volumes.
 #![cfg(target_os = "macos")]
 
 mod macos_support;
+#[path = "macos_restore_scope/store.rs"]
+mod store;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -369,6 +371,17 @@ fn attach(image: &str, mount: &Path) -> Attached {
     Attached(mount.to_path_buf())
 }
 
+fn attach_exfat(scratch: &Scratch) -> Attached {
+    let image = scratch.0.join("exfat.dmg");
+    let mount = scratch.0.join("volume");
+    fs::create_dir(&mount).unwrap();
+    let image = image.to_str().unwrap();
+    hdiutil(&[
+        "create", "-size", "64m", "-layout", "NONE", "-fs", "ExFAT", "-volname", "CKPTREST", image,
+    ]);
+    attach(image, &mount)
+}
+
 #[test]
 fn a_late_mount_refuses_without_touching_the_mounted_tree() {
     if !image_tests_enabled("a_late_mount_refuses_without_touching_the_mounted_tree") {
@@ -449,15 +462,8 @@ fn a_non_apfs_destination_refuses_before_rescue() {
     }
     let _images = one_image_test_at_a_time();
     let project = Project::new("restore-exfat");
-    let image = project.scratch.0.join("exfat.dmg");
-    let mount = project.scratch.0.join("volume");
-    fs::create_dir(&mount).unwrap();
-    let image = image.to_str().unwrap();
-    hdiutil(&[
-        "create", "-size", "64m", "-layout", "NONE", "-fs", "ExFAT", "-volname", "CKPTREST", image,
-    ]);
-    let _mounted = attach(image, &mount);
-    let target = mount.join("target");
+    let mounted = attach_exfat(&project.scratch);
+    let target = mounted.0.join("target");
     fs::create_dir(&target).unwrap();
     fs::write(target.join("sentinel"), b"keep this").unwrap();
     let dest_before = listing(&target);

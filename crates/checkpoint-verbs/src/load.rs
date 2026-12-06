@@ -15,6 +15,7 @@ use std::path::Path;
 
 use crate::rescue_core::{witness_source, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
+use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{error, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, read_manifest_if_present, FILES_LANE, STATE_LANE};
@@ -36,7 +37,7 @@ use crate::interrupted::{
     bind_root, refuse_if_held_record_open, refuse_if_restore_record_open, RestoreRun,
 };
 use crate::plan::{
-    build_restore_plan, captured_paths, floors_inside_root_for, open_authority, state_floor_rows,
+    captured_store_paths, floors_inside_root_for, open_authority, plan_restore, state_floor_rows,
     PlannedRestore,
 };
 use crate::restore_guard::RestoreGuard;
@@ -222,15 +223,12 @@ fn restored_files_context(files: &RestoredFiles) -> JsonObject {
 /// store's own verbs use): codes and messages are preserved verbatim.
 use crate::history_error::flatten;
 
-fn heads_reader(publisher: &Publisher) -> HeadStoreReader {
-    HeadStoreReader::new(
-        &publisher.paths().heads_dir,
-        &publisher.paths().current_file,
-    )
+fn heads_reader(store: &StorePaths) -> HeadStoreReader {
+    HeadStoreReader::new(&store.heads_dir, &store.current_file)
 }
 
-fn records_reader(publisher: &Publisher) -> RecordStoreReader {
-    RecordStoreReader::new(&publisher.paths().records_dir)
+fn records_reader(store: &StorePaths) -> RecordStoreReader {
+    RecordStoreReader::new(&store.records_dir)
 }
 
 fn current_name(current: &CurrentHead) -> Option<String> {
@@ -299,6 +297,75 @@ pub fn load_save_file_with<F>(
 where
     F: Fn() -> u64 + Send + Sync + Clone + 'static,
 {
+    load_from_layout(
+        publisher.paths(),
+        Some(publisher),
+        now,
+        name,
+        root,
+        expect_tip,
+        yes,
+        confirm_unusual,
+        accept_different_root,
+        dry_run,
+        thresholds,
+        run,
+    )
+}
+
+/// Plan a load through the store's readers and open its publisher only
+/// when the run reaches a write.
+#[allow(clippy::too_many_arguments)]
+pub fn load_from_store<F>(
+    store: &StorePaths,
+    now: F,
+    name: &str,
+    root: Option<&Path>,
+    expect_tip: Option<&str>,
+    yes: bool,
+    confirm_unusual: bool,
+    accept_different_root: bool,
+    dry_run: bool,
+    thresholds: DeleteThresholds,
+    run: &RestoreRun,
+) -> Result<LoadOutcome, checkpoint_format::CheckpointError>
+where
+    F: Fn() -> u64 + Send + Sync + Clone + 'static,
+{
+    load_from_layout(
+        store,
+        None,
+        now,
+        name,
+        root,
+        expect_tip,
+        yes,
+        confirm_unusual,
+        accept_different_root,
+        dry_run,
+        thresholds,
+        run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_from_layout<F>(
+    store: &StorePaths,
+    publisher: Option<&Publisher>,
+    now: F,
+    name: &str,
+    root: Option<&Path>,
+    expect_tip: Option<&str>,
+    yes: bool,
+    confirm_unusual: bool,
+    accept_different_root: bool,
+    dry_run: bool,
+    thresholds: DeleteThresholds,
+    run: &RestoreRun,
+) -> Result<LoadOutcome, checkpoint_format::CheckpointError>
+where
+    F: Fn() -> u64 + Send + Sync + Clone + 'static,
+{
     if name.is_empty() {
         return Err(refuse(
             "load/no-head",
@@ -307,11 +374,11 @@ where
         ));
     }
 
-    let store_root = publisher.paths().root.clone();
+    let store_root = store.root.clone();
     // ONE RESTORE AT A TIME (a dry run only asks). Held until this function
     // returns, pointer move included.
     RestoreGuard::probe(&store_root)?;
-    let reader = heads_reader(publisher);
+    let reader = heads_reader(store);
     let head = reader.read(name).map_err(flatten)?;
     let head_object = head.as_object().cloned().unwrap_or_default();
     let previous = current_name(&reader.current().map_err(flatten)?);
@@ -342,9 +409,7 @@ where
         }
     }
     if let Some(expected) = expect_tip.filter(|e| !e.is_empty()) {
-        let expected_id = records_reader(publisher)
-            .resolve(expected)
-            .map_err(flatten)?;
+        let expected_id = records_reader(store).resolve(expected).map_err(flatten)?;
         checkpoint_format::heads::assert_tip_unmoved(
             name,
             Some(expected_id.as_str()),
@@ -365,7 +430,7 @@ where
         authority.require_apfs_restore_destination()?;
     }
     let files = prepare_files(
-        publisher,
+        store,
         name,
         &record_id,
         target_root_for_open.as_deref().zip(authority.as_ref()),
@@ -431,6 +496,14 @@ where
         // The head move is held against a restore that would start under it
         // (shared guard, to the end of this block: HAZARDS R8). A dry run took
         // no hold and left no guard file; the record is read again under it.
+        let opened;
+        let publisher = match publisher {
+            Some(publisher) => publisher,
+            None => {
+                opened = Publisher::open(&store_root)?;
+                &opened
+            }
+        };
         let pointer_hold = RestoreGuard::acquire_shared(&store_root)?;
         refuse_if_held_record_open(
             &pointer_hold,
@@ -488,7 +561,7 @@ where
     let authority = authority
         .as_ref()
         .expect("files planned through the held root");
-    let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
+    let blobs = checkpoint_cas::BlobReader::new(store);
     if run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
         // rescue or any change, not in the middle of the write pass.
@@ -594,6 +667,14 @@ where
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
+    let opened;
+    let publisher = match publisher {
+        Some(publisher) => publisher,
+        None => {
+            opened = Publisher::open(&store_root)?;
+            &opened
+        }
+    };
     let guard = RestoreGuard::acquire(&store_root)?;
     let token = confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?;
     let rescue = StoreRescue {
@@ -704,13 +785,13 @@ where
 /// thing. A pruned tip is answered as cannot-tell rather than "no files
 /// lane": the record's bytes are what would say which lanes it carried.
 fn prepare_files(
-    publisher: &Publisher,
+    store: &StorePaths,
     head_name: &str,
     record_id: &RecordId,
     destination: Option<(&Path, &LiveTreeAuthority)>,
     accept_different_root: bool,
 ) -> Result<FilesHalf, checkpoint_format::CheckpointError> {
-    let records = records_reader(publisher);
+    let records = records_reader(store);
     let tip = records.read_if_present(record_id).map_err(flatten)?;
     if tip.state != EntryState::Present {
         let short: String = record_id.as_str().chars().take(8).collect();
@@ -737,7 +818,7 @@ fn prepare_files(
         }
     };
 
-    let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
+    let blobs = checkpoint_cas::BlobReader::new(store);
     let registry = publisher_registry();
     let payload = match read_manifest(&blobs, &registry, &record, FILES_LANE).map_err(flatten) {
         Ok(p) => p,
@@ -772,7 +853,7 @@ fn prepare_files(
             ))
         }
     };
-    let store_root_real = publisher.paths().root.clone();
+    let store_root_real = &store.root;
 
     // Floors come from the checkpoint itself, never from a flag. ONLY an
     // absent state lane declares no floors; a lane that is present but
@@ -790,23 +871,22 @@ fn prepare_files(
 
     // The caller acquired the authority BEFORE this function ran; observe
     // through ITS handle so plan and execution share one witness.
-    let mut planned = build_restore_plan(
-        publisher,
+    let mut planned = plan_restore(
         &payload,
         root_resolved,
         authority,
-        Some(&store_root_real),
+        Some(store_root_real),
         floor_paths,
         None,
         accept_different_root,
     )?;
-    planned.plan.source_tip = Some(witness_source(&store_root_real, head_name)?);
+    planned.plan.source_tip = Some(witness_source(store_root_real, head_name)?);
 
     // The rescue uses the SOURCE capture's ignore set: paths the capture
     // ignored were never in the manifest, so they are not at risk from
     // restoring it.
     let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?;
-    let captured = captured_paths(publisher)?;
+    let captured = captured_store_paths(store)?;
 
     Ok(FilesHalf::Restored(Box::new(RestoredFiles {
         planned,

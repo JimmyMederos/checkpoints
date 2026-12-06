@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
+use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::lanes::{
     read_manifest, read_manifest_if_present, LaneRegistryReader, FILES_LANE, STATE_LANE,
@@ -33,13 +34,32 @@ use checkpoint_store::Publisher;
 
 use crate::history_error::flatten;
 use crate::interrupted::RestoreRun;
-use crate::plan::{build_restore_plan, captured_paths, floors_inside_root_for, state_floor_rows};
+use crate::plan::{captured_store_paths, floors_inside_root_for, plan_restore, state_floor_rows};
 use crate::rescue_core::StoreRescue;
 use crate::restore_guard::RestoreGuard;
 
 /// What the person asked a whole-tree restore to do.
 pub struct RestoreFilesRequest<'a> {
     pub publisher: &'a Publisher,
+    /// The full id of the checkpoint to restore from, already resolved.
+    pub source_id: &'a str,
+    /// The head that named it, when the ref was a head: the plan then pins
+    /// the head's tip, so a head that moves before the run stales the consent.
+    pub source_head: Option<&'a str>,
+    /// What the person typed (messages and the interrupted-restore record).
+    pub reference: &'a str,
+    pub root: &'a Path,
+    pub accept_different_root: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub confirm_unusual: bool,
+    pub thresholds: DeleteThresholds,
+    pub run: &'a RestoreRun,
+}
+
+/// A whole-tree restore planned through the store's readers.
+pub struct RestoreFilesFromStore<'a> {
+    pub store: &'a StorePaths,
     /// The full id of the checkpoint to restore from, already resolved.
     pub source_id: &'a str,
     /// The head that named it, when the ref was a head: the plan then pins
@@ -117,8 +137,26 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
 pub fn restore_files(
     request: &RestoreFilesRequest<'_>,
 ) -> Result<RestoreFilesOutcome, CheckpointError> {
-    let publisher = request.publisher;
-    let store_root = publisher.paths().root.clone();
+    restore_files_from_store(&RestoreFilesFromStore {
+        store: request.publisher.paths(),
+        source_id: request.source_id,
+        source_head: request.source_head,
+        reference: request.reference,
+        root: request.root,
+        accept_different_root: request.accept_different_root,
+        dry_run: request.dry_run,
+        yes: request.yes,
+        confirm_unusual: request.confirm_unusual,
+        thresholds: request.thresholds,
+        run: request.run,
+    })
+}
+
+pub fn restore_files_from_store(
+    request: &RestoreFilesFromStore<'_>,
+) -> Result<RestoreFilesOutcome, CheckpointError> {
+    let store = request.store;
+    let store_root = store.root.clone();
 
     // ---- 1. ONE RESTORE AT A TIME. A dry run only asks.
     RestoreGuard::probe(&store_root)?;
@@ -136,8 +174,8 @@ pub fn restore_files(
     // prefix, which is None when the store lives outside the planned tree).
     // Floors come from the checkpoint's own state lane or nowhere at all.
     let registry = LaneRegistryReader::engine_lanes();
-    let blobs = BlobReader::new(publisher.paths());
-    let records = RecordStoreReader::new(&publisher.paths().records_dir);
+    let blobs = BlobReader::new(store);
+    let records = RecordStoreReader::new(&store.records_dir);
     let record_id = RecordId::new(request.source_id)?;
     let tip = records.read_if_present(&record_id).map_err(flatten)?;
     if tip.state != EntryState::Present {
@@ -171,8 +209,7 @@ pub fn restore_files(
     // `run.empty_source` stands in for the original rescue when the directory
     // held nothing to rescue: the same checkpoint's settings with no entries.
     let payload = run_payload(request.run, files_payload.clone());
-    let mut planned = build_restore_plan(
-        publisher,
+    let mut planned = plan_restore(
         &payload,
         &target_root,
         &authority,
@@ -191,7 +228,7 @@ pub fn restore_files(
     }
 
     // ---- 4. MEASURED CONSEQUENCE — one derivation for every branch.
-    let captured = captured_paths(publisher)?;
+    let captured = captured_store_paths(store)?;
     let control_dir = store_root.join("restore");
     let ctx = RestoreContext {
         target: Some(checkpoint_reconcile::RestoreTarget {

@@ -73,81 +73,75 @@ fn is_shard_name(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-impl Publisher {
-    /// Count the loose objects without reading any of them: what
-    /// [`Self::repack_loose`] would do, by name and size alone.
-    pub(crate) fn repack_inventory(&self) -> Result<RepackReport, CheckpointError> {
-        let mut report = RepackReport::default();
-        self.walk_loose(&mut report, |_, _, _| Ok(()))?;
-        Ok(report)
-    }
+/// Count the loose objects without reading any of them: what
+/// [`Publisher::repack_loose`] would do, by name and size alone.
+pub(crate) fn repack_inventory(root: &PlatformRootedDir) -> Result<RepackReport, CheckpointError> {
+    let mut report = RepackReport::default();
+    walk_loose(root, &mut report, |_, _, _| Ok(()))?;
+    Ok(report)
+}
 
-    /// Visit every loose object under `objects/` (shard, name, size, mtime in
-    /// ms) in name order, counting small and large into `report`. Anything
-    /// that is not a well-formed object is listed as unrecognised and not
-    /// visited.
-    fn walk_loose(
-        &self,
-        report: &mut RepackReport,
-        mut visit: impl FnMut(&str, &str, (u64, u64)) -> Result<(), CheckpointError>,
-    ) -> Result<(), CheckpointError> {
-        let Some(mut shards) = self
-            .root
-            .read_dir_bounded("objects", ByteBudget::DIR_ENTRIES)?
-        else {
-            return Ok(());
+/// Visit every loose object under `objects/` (shard, name, size, mtime in
+/// ms) in name order, counting small and large into `report`. Anything
+/// that is not a well-formed object is listed as unrecognised and not
+/// visited.
+fn walk_loose(
+    root: &PlatformRootedDir,
+    report: &mut RepackReport,
+    mut visit: impl FnMut(&str, &str, (u64, u64)) -> Result<(), CheckpointError>,
+) -> Result<(), CheckpointError> {
+    let Some(mut shards) = root.read_dir_bounded("objects", ByteBudget::DIR_ENTRIES)? else {
+        return Ok(());
+    };
+    shards.sort_by(|a, b| a.name.cmp(&b.name));
+    for shard_entry in shards {
+        let shard = shard_entry.name.to_string_lossy().into_owned();
+        if shard == "pack" && shard_entry.kind == EntryKind::Dir {
+            continue;
+        }
+        if !is_shard_name(&shard) || shard_entry.kind != EntryKind::Dir {
+            report.unrecognised.push(format!("objects/{shard}"));
+            continue;
+        }
+        let shard_rel = format!("objects/{shard}");
+        let Some(mut entries) = root.read_dir_bounded(&shard_rel, ByteBudget::DIR_ENTRIES)? else {
+            continue;
         };
-        shards.sort_by(|a, b| a.name.cmp(&b.name));
-        for shard_entry in shards {
-            let shard = shard_entry.name.to_string_lossy().into_owned();
-            if shard == "pack" && shard_entry.kind == EntryKind::Dir {
-                continue;
-            }
-            if !is_shard_name(&shard) || shard_entry.kind != EntryKind::Dir {
-                report.unrecognised.push(format!("objects/{shard}"));
-                continue;
-            }
-            let shard_rel = format!("objects/{shard}");
-            let Some(mut entries) = self
-                .root
-                .read_dir_bounded(&shard_rel, ByteBudget::DIR_ENTRIES)?
-            else {
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in entries {
+            let name = entry.name.to_string_lossy().into_owned();
+            let rel = format!("{shard_rel}/{name}");
+            let well_formed = entry.kind == EntryKind::File
+                && ContentHash::new(name.clone()).is_ok()
+                && name.starts_with(&shard);
+            let meta = if well_formed {
+                root.metadata(&rel)?
+            } else {
+                None
+            };
+            let Some(meta) = meta.filter(|m| m.kind == EntryKind::File) else {
+                report.unrecognised.push(rel);
                 continue;
             };
-            entries.sort_by(|a, b| a.name.cmp(&b.name));
-            for entry in entries {
-                let name = entry.name.to_string_lossy().into_owned();
-                let rel = format!("{shard_rel}/{name}");
-                let well_formed = entry.kind == EntryKind::File
-                    && ContentHash::new(name.clone()).is_ok()
-                    && name.starts_with(&shard);
-                let meta = if well_formed {
-                    self.root.metadata(&rel)?
-                } else {
-                    None
-                };
-                let Some(meta) = meta.filter(|m| m.kind == EntryKind::File) else {
-                    report.unrecognised.push(rel);
-                    continue;
-                };
-                report.loose_total += 1;
-                if meta.len >= PACK_OBJECT_LIMIT {
-                    report.large += 1;
-                    continue;
-                }
-                report.small += 1;
-                report.small_bytes += meta.len;
-                let mtime_ms = meta
-                    .facts
-                    .map(|f| f.mtime_ns.max(0) as u64 / 1_000_000)
-                    .unwrap_or_else(now_ms)
-                    .min(now_ms());
-                visit(&shard, &name, (meta.len, mtime_ms))?;
+            report.loose_total += 1;
+            if meta.len >= PACK_OBJECT_LIMIT {
+                report.large += 1;
+                continue;
             }
+            report.small += 1;
+            report.small_bytes += meta.len;
+            let mtime_ms = meta
+                .facts
+                .map(|f| f.mtime_ns.max(0) as u64 / 1_000_000)
+                .unwrap_or_else(now_ms)
+                .min(now_ms());
+            visit(&shard, &name, (meta.len, mtime_ms))?;
         }
-        Ok(())
     }
+    Ok(())
+}
 
+impl Publisher {
     /// Move every small loose object into packs. Call with the store lock
     /// held (the argument is that proof) and on a store whose schema allows
     /// packs. See the module doc for the order and why it is crash-safe.
@@ -197,7 +191,7 @@ impl Publisher {
                 }
                 Ok(())
             };
-            if let Err(error) = self.walk_loose(&mut report, &mut stage) {
+            if let Err(error) = walk_loose(self.rooted(), &mut report, &mut stage) {
                 failure = Some(error);
             }
         }
