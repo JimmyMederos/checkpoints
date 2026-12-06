@@ -111,7 +111,7 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
 
 #[cfg(unix)]
 #[test]
-fn an_unchanged_retry_requires_both_head_rename_parents_to_sync() {
+fn an_unchanged_retry_requires_the_head_destination_to_sync() {
     use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
     use std::sync::{Arc, Mutex};
 
@@ -123,26 +123,17 @@ fn an_unchanged_retry_requires_both_head_rename_parents_to_sync() {
     let head_id = PlatformRootedDir::open(head_path.parent().unwrap())
         .unwrap()
         .identity();
-    let tmp_id = PlatformRootedDir::open(&store.root.join("tmp"))
-        .unwrap()
-        .identity();
-    let lock_path = store.root.join("lock.json");
-    let state = Arc::new(Mutex::new((Some("heads"), Vec::new())));
+    let state = Arc::new(Mutex::new((true, 0)));
     let _hook = {
         let state = Arc::clone(&state);
         observe(move |dir| {
-            let parent = if dir == head_id {
-                assert_ne!(std::fs::read(&head_path).unwrap(), before, "head renamed");
-                "heads"
-            } else if dir == tmp_id && lock_path.is_file() {
-                // Exclude the tmp/ barrier that removes the lock file.
-                "tmp"
-            } else {
+            if dir != head_id {
                 return Ok(());
-            };
+            }
+            assert_ne!(std::fs::read(&head_path).unwrap(), before, "head renamed");
             let mut state = state.lock().unwrap();
-            state.1.push(parent);
-            if state.0 == Some(parent) {
+            state.1 += 1;
+            if state.0 {
                 return Err(std::io::Error::from_raw_os_error(5)); // EIO
             }
             Ok(())
@@ -154,22 +145,17 @@ fn an_unchanged_retry_requires_both_head_rename_parents_to_sync() {
 
     assert_eq!(save().unwrap_err().code, "EIO");
     let renamed = std::fs::read(store.head_path()).unwrap();
-    assert!(state.lock().unwrap().1.contains(&"heads"));
-    state.lock().unwrap().1.clear();
+    assert_eq!(*state.lock().unwrap(), (true, 1));
 
     assert_eq!(save().unwrap_err().code, "EIO");
-    assert_eq!(*state.lock().unwrap(), (Some("heads"), vec!["heads"]));
+    assert_eq!(*state.lock().unwrap(), (true, 2));
 
-    *state.lock().unwrap() = (Some("tmp"), Vec::new());
-    assert_eq!(save().unwrap_err().code, "EIO");
-    assert_eq!(*state.lock().unwrap(), (Some("tmp"), vec!["heads", "tmp"]));
-
-    *state.lock().unwrap() = (None, Vec::new());
+    state.lock().unwrap().0 = false;
     let receipt = save().unwrap();
     assert!(receipt.unchanged);
     assert_eq!(receipt.head, store.head());
     assert_eq!(std::fs::read(store.head_path()).unwrap(), renamed);
-    assert_eq!(*state.lock().unwrap(), (None, vec!["heads", "tmp"]));
+    assert_eq!(*state.lock().unwrap(), (false, 3));
 }
 
 #[cfg(target_os = "linux")]

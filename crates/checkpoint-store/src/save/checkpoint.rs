@@ -425,15 +425,11 @@ fn checkpoint_locked<F: VerbClock>(
             .and_then(JsonValue::as_str);
         if let (Some(tip), Some(head)) = (tip, head_before.as_ref()) {
             if let Some(record) = identical_tip(publisher, &records, tip, &args.lanes)? {
+                // A failed save can leave the head visible before its
+                // destination is durable. The lock claim already synced
+                // the store root, which holds current-head.json.
                 #[cfg(unix)]
-                {
-                    // A failed save can leave the new head visible after the
-                    // rename, before either parent has been synced. The lock
-                    // claim already synced the store root (current-head.json).
-                    let rooted = publisher.rooted();
-                    rooted.sync_directory("heads")?;
-                    rooted.sync_directory("tmp")?;
-                }
+                publisher.rooted().sync_directory("heads")?;
                 let mut head = head.clone();
                 head.set("name", JsonValue::from(chosen.as_str()));
                 return Ok(CheckpointReceipt {
