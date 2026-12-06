@@ -332,7 +332,7 @@ fn an_interrupted_take_has_manual_recovery_on_macos() {
             let advice = details.get("recover").and_then(JsonValue::as_str).unwrap();
             assert!(
                 advice.contains(
-                    "On Linux, you can finish the interrupted take with `ckpt take --continue --store="
+                    "On Linux, you can finish the interrupted take with:\n  `ckpt take --continue --store="
                 ),
                 "{advice}"
             );

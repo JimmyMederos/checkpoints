@@ -83,7 +83,12 @@ impl OpenRestore {
 }
 
 fn display_root(root: &str) -> &str {
-    root.strip_prefix(r"\\?\").unwrap_or(root)
+    #[cfg(windows)]
+    let root = root
+        .strip_prefix(r"\\?\")
+        .filter(|path| Path::new(root).is_absolute() && Path::new(path).is_absolute())
+        .unwrap_or(root);
+    root
 }
 
 fn root_label(root: &str) -> &str {
@@ -337,23 +342,43 @@ pub fn open_restore(
     resolution: Resolution,
     retry_flags: &[&str],
 ) -> Result<OpenRestore, CheckpointError> {
-    let command = resolution.render(verb, &[], false);
-    let description = command
-        .describe(|code| format!("{code} finishes or undoes a restore that was interrupted."));
+    let fresh_preview = || {
+        use checkpoint_reconcile::restore_command::{
+            render, with_recovery_store, Destination, Root,
+        };
+        let (flags, selectors): (&[&str], &str) = if verb == checkpoint_reconcile::VERB_TAKE {
+            (
+                &["--dry-run", "--", "'<paths>'"],
+                " Replace the paths with the ones to take.",
+            )
+        } else {
+            (&["--dry-run"], "")
+        };
+        with_recovery_store(store_root, || {
+            render(verb, Some("<checkpoint>"), None, flags, Destination {
+                root: Some(Root::Template("<absolute destination>")),
+                ..Destination::default()
+            }).describe(|code| format!(
+                "To preview a new restore, supply the checkpoint and absolute destination.{selectors}\n  {code}"
+            ))
+        })
+    };
     match inspect(store_root)? {
         RestoreInspection::None => Err(refusal(
             "restore/nothing-to-resolve",
             format!(
-                "There is no interrupted restore in this store. Nothing was changed. {description}"
+                "There is no interrupted restore in this store. Nothing was changed.\n{}",
+                fresh_preview()
             ),
             JsonObject::new(),
         )),
         RestoreInspection::Complete(done) => Err(refusal(
             "restore/nothing-to-resolve",
             format!(
-                "The last restore into {} finished at {}. Nothing was changed. {description}",
+                "The last restore into {} finished at {}. Nothing was changed.\n{}",
                 root_label(&done.root),
                 done.finished_at.as_deref().unwrap_or("an unrecorded time"),
+                fresh_preview(),
             ),
             JsonObject::new(),
         )),
@@ -369,10 +394,7 @@ pub fn open_restore(
             let Some(lineage) = prior.lineage.clone() else {
                 return Err(blocked(
                     "restore/record-cannot-be-resolved",
-                    &format!(
-                        "{} ",
-                        command.describe(|code| format!("{code} cannot act on this record."))
-                    ),
+                    &format!("{} cannot act on this record. ", resolution.flag()),
                     &prior,
                     store_root,
                 ));
@@ -388,12 +410,12 @@ pub fn open_restore(
                     ));
                 }
                 let correct = resolution.render_for(other, &prior, retry_flags, false);
-                let hint = correct.describe(|code| format!("Resolve it with {code}."));
+                let hint = correct.describe(|code| format!("Resolve it with:\n  {code}"));
                 return Err(refusal(
                     "restore/wrong-verb-for-record",
                     format!(
                         "the interrupted restore in this store was a `{other}` (into {}, moving \
-                         to \"{}\"). {hint} Nothing was changed",
+                         to \"{}\"). Nothing was changed.\n{hint}",
                         root_label(&prior.root),
                         lineage.target.target_ref,
                     ),

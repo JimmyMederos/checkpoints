@@ -312,32 +312,10 @@ fn the_interrupted_restore_refusal_is_short_and_names_the_way_out() {
     assert!(text.contains("pre-restore-"), "{text}");
     assert!(!text.contains("\"\""), "an empty ref: {text}");
     assert!(text.lines().count() >= 4, "multi-line: {text}");
-    let mut recovery_commands = 0;
-    for line in text.lines() {
-        if let Some(command) = line
-            .trim()
-            .strip_prefix("`ckpt ")
-            .and_then(|line| line.strip_suffix('`'))
-        {
-            assert!(
-                !command.contains('`'),
-                "multiple commands on one line: {line}"
-            );
-            if command.contains(" --continue ") || command.contains(" --abort ") {
-                recovery_commands += 1;
-            }
-            continue;
-        }
-        assert!(
-            !line.contains("`ckpt restore-files --"),
-            "a recovery command shares a prose line: {line}"
-        );
-        assert!(
-            line.chars().count() <= 400,
-            "a line of {} characters: {line}",
-            line.chars().count()
-        );
-    }
+    let recovery_commands = super::support::assert_short_restore_advice(text)
+        .iter()
+        .filter(|command| command.contains(" --continue ") || command.contains(" --abort "))
+        .count();
     assert_eq!(recovery_commands, 4, "{text}");
 }
 

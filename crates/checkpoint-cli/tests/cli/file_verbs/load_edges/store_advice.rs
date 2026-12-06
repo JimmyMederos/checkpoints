@@ -1,6 +1,8 @@
 use std::fs;
 
-use super::super::support::{initialize, run, run_crash, tree_bytes, TempDir};
+use super::super::support::{
+    assert_short_restore_advice, initialize, run, run_crash, tree_bytes, TempDir,
+};
 use super::{recover, run_printed_command};
 
 #[test]
@@ -63,8 +65,8 @@ fn legacy_advice_uses_the_original_store_from_the_recorded_destination() {
             "--json",
         ],
     ));
-    let command = advice
-        .split('`')
+    let command = assert_short_restore_advice(&advice)
+        .into_iter()
         .find(|part| part.starts_with("ckpt load pre-load-"))
         .unwrap();
     let expected_root = checkpoint_format::shell_quote(&intent.root);
@@ -101,6 +103,7 @@ fn unreadable_advice_identifies_the_rescue_before_releasing_the_record() {
     fs::create_dir_all(&control).unwrap();
     fs::write(control.join("restore-intent.json"), b"{").unwrap();
     let advice = recover(&run(&temp.0, &["load", "--continue", "--json"]));
+    assert_eq!(assert_short_restore_advice(&advice).len(), 1, "{advice}");
     for text in [
         "heads --store=",
         "--all",
@@ -125,7 +128,7 @@ fn unreadable_advice_identifies_the_rescue_before_releasing_the_record() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn legacy_advice_withholds_a_lossy_recorded_destination() {
+fn legacy_advice_withholds_lossy_and_prefixed_relative_destinations() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -165,20 +168,27 @@ fn legacy_advice_withholds_a_lossy_recorded_destination() {
     };
     assert_eq!(intent.root, lookalike.to_str().unwrap());
     intent.lineage = None;
-    checkpoint_reconcile::record_intent(&control, &intent).unwrap();
-    let out = run(&temp.0, &["load", "--continue", "--json"]);
-    let advice = recover(&out);
-    assert!(
-        advice.contains("verifying the original destination independently")
-            && advice.contains("absolute path with --root"),
-        "{advice}"
-    );
-    assert!(
-        !out.stdout.contains(lookalike.to_str().unwrap())
-            && !advice.contains("ckpt load pre-load-"),
-        "{}",
-        out.stdout
-    );
+    let work = temp.0.join("work");
+    for (recorded, other) in [
+        (intent.root.clone(), &lookalike),
+        (format!(r"\\?\{}", work.display()), &work),
+    ] {
+        intent.root = recorded;
+        checkpoint_reconcile::record_intent(&control, &intent).unwrap();
+        let out = run(&temp.0, &["load", "--continue", "--json"]);
+        let advice = recover(&out);
+        assert!(
+            advice.contains("verifying the original destination independently")
+                && advice.contains("absolute path with --root"),
+            "{advice}"
+        );
+        assert!(
+            !out.stdout.contains(other.to_str().unwrap())
+                && !advice.contains("ckpt load pre-load-"),
+            "{}",
+            out.stdout
+        );
+    }
     assert_eq!(
         fs::read(lookalike.join("one.txt")).unwrap(),
         b"keep the lookalike"
@@ -221,10 +231,23 @@ fn unreadable_advice_allows_retry_after_an_empty_destination() {
     let record = control.join("restore-intent.json");
     fs::write(&record, b"{").unwrap();
     let advice = recover(&run(&temp.0, &["load", "--continue", "--json"]));
+    let empty_steps = advice
+        .split_once("(2)")
+        .unwrap()
+        .1
+        .split_once("(3)")
+        .unwrap()
+        .0;
+    let (condition, _) = empty_steps.split_once("move this record aside").unwrap();
+    assert!(
+        condition.contains("Only if you know the destination was empty before this restore")
+            && !condition.contains("listing")
+            && !condition.contains("head"),
+        "{empty_steps}"
+    );
     for detail in [
-        "no rescue head for this interruption",
-        "destination started empty",
-        "move ",
+        "keep the record",
+        "A rescue head missing from the listing may have been moved or deleted",
         "Rerun the original load or restore-files verb",
         "--dry-run",
         "--yes",
@@ -238,4 +261,48 @@ fn unreadable_advice_allows_retry_after_an_empty_destination() {
     assert_eq!(retried.code, 0, "{}{}", retried.stdout, retried.stderr);
     assert_eq!(fs::read(kept).unwrap(), b"{");
     assert_eq!(fs::read(destination.join("one.txt")).unwrap(), b"saved\n");
+}
+
+#[test]
+fn a_store_without_a_pending_restore_offers_a_fresh_preview() {
+    let temp = TempDir::new("restore-fresh-advice");
+    initialize(&temp.0);
+    let other = TempDir::new("restore-fresh-advice-other-cwd");
+    let root = temp.0.join("work");
+    let store = temp.0.join(".checkpoints");
+    for completed in [false, true] {
+        if completed {
+            fs::write(root.join("one.txt"), b"edited").unwrap();
+            let out = run(&temp.0, &["load", "main", "--root", "work", "--yes"]);
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        }
+        for verb in ["load", "restore-files"] {
+            let out = run(&temp.0, &[verb, "--continue", "--store", ".checkpoints"]);
+            assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("restore/nothing-to-resolve"),
+                "{}",
+                out.stderr
+            );
+            let commands = assert_short_restore_advice(&out.stderr);
+            let [command] = commands.as_slice() else {
+                panic!("{}", out.stderr);
+            };
+            let store = fs::canonicalize(&store).unwrap();
+            assert!(
+                command.starts_with(&format!("ckpt {verb} "))
+                    && command.contains(&format!(
+                        "--store={}",
+                        checkpoint_format::shell_quote(store.to_str().unwrap())
+                    ))
+                    && command.ends_with(" --dry-run"),
+                "{command}"
+            );
+            let command = command.replace("'<checkpoint>'", "main").replace(
+                "'<absolute destination>'",
+                &checkpoint_format::shell_quote(root.to_str().unwrap()),
+            );
+            run_printed_command(&other.0, &command);
+        }
+    }
 }

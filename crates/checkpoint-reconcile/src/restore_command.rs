@@ -307,8 +307,15 @@ fn exact_recorded_path(path: &Path) -> bool {
 
 /// A record's root can be described only when its spelling is unambiguous.
 pub fn recorded_root_for_advice(root: &str) -> Option<&str> {
-    let root = root.strip_prefix(r"\\?\").unwrap_or(root);
-    exact_recorded_path(Path::new(root)).then_some(root)
+    if !exact_recorded_path(Path::new(root)) {
+        return None;
+    }
+    #[cfg(windows)]
+    let root = root
+        .strip_prefix(r"\\?\")
+        .filter(|path| Path::new(path).is_absolute())
+        .unwrap_or(root);
+    Some(root)
 }
 
 fn printable(value: &str) -> bool {

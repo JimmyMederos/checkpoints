@@ -710,7 +710,8 @@ fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
     let before = tree_bytes(&temp.0);
     let cwd = test_command_cwd(&temp.0);
     let store_arg = checkpoint_format::shell_quote(
-        cwd.join("store=other project/.checkpoints")
+        cwd.join("store=other project")
+            .join(".checkpoints")
             .to_str()
             .unwrap(),
     );

@@ -103,7 +103,11 @@ pub struct BlockedAdvice {
     pub recover: String,
 }
 
-const ORIGINAL_RESTORE: &str = "Rerun the original load or restore-files verb with its original checkpoint and flags. For an interrupted take, do this on Linux with the original selectors. Use the original absolute --store and --root paths. Preview with --dry-run first, then use --yes to apply the plan";
+const ORIGINAL_RESTORE: &str =
+    "Rerun the original load or restore-files verb with its original checkpoint and flags.\n\
+    \x20   For an interrupted take, do this on Linux with the original selectors.\n\
+    \x20   Use the original absolute --store and --root paths.\n\
+    \x20   Preview with --dry-run first, then use --yes to apply the plan";
 
 /// THE WAY OUT BY HAND, for a record that `--continue` and `--abort` cannot act
 /// on (the directory it was into was moved, deleted or created again; the
@@ -159,7 +163,7 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
             .as_ref()
             .is_some_and(|lineage| lineage.target.verb == super::VERB_TAKE)
     {
-        return format!("{move_aside}\n  What is saved: {}.", heads.join("; "));
+        return format!("{move_aside}\n  What is saved: {}.", heads.join(".\n    "));
     }
     // The command that makes the tree consistent again, spelled out. The
     // directory is, by the time anyone reads this, not where the restore began
@@ -208,14 +212,15 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
             || "Verify the original destination independently before using the rescue.".to_owned(),
             |path| format!("It began in {path}."),
         );
-        format!("this puts the tree back as it was before the restore began. {started} Use the directory's current absolute path for --root:\n      {instruction}")
+        format!("This puts the tree back as it was before the restore began.\n    {started}\n    Use the directory's current absolute path for --root:\n      {instruction}")
     };
     format!(
         "{move_aside}\n\
-         \x20 2. BEWARE: the directory may be HALF RESTORED, and once the record is aside nothing \
-         stops a save from recording that mixture. Make it consistent FIRST; {consistent}\n\
+         \x20 2. BEWARE: the directory may be HALF RESTORED.\n\
+         \x20    Once the record is aside, nothing stops a save from recording that mixture.\n\
+         \x20    Make it consistent FIRST. {consistent}\n\
          \x20 What is saved: {}.",
-        heads.join("; ")
+        heads.join(".\n    ")
     )
 }
 
@@ -254,7 +259,6 @@ pub fn interrupted_restore_advice(
 fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdvice {
     let root = recorded_root_for_advice(&prior.root);
     let destination = root.unwrap_or("the original destination whose spelling must be verified");
-    let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let nothing_saved = prior.rescue_ref == crate::NOTHING_TO_RESCUE;
     let rescue_sentence = if nothing_saved {
         "That directory held nothing to rescue when the restore began, so there is no rescue \
@@ -315,28 +319,25 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
                         ..Destination::default()
                     },
                 );
-                command.describe(|code| {
-                    format!(
-                    "run the restore again (it first saves the tree as it is now on a new rescue \
-                         head), or run {code} to put the tree back \
-                         (add --confirm-unusual if it asks)."
-                )
-                })
+                command.describe(|code| format!(
+                    "Rerun the restore to save the tree as it is now on a new rescue head.\n\
+                     \x20   Or put the tree back with this command. Add --confirm-unusual if it asks.\n\
+                     \x20   {code}"
+                ))
             }
             _ => format!(
                 "{ORIGINAL_RESTORE}. This first saves the tree as it is now on a new rescue head."
             ),
         }
     };
-    const CAUSES: &str = "(that run's refusal named the file; on Windows a read-only attribute is \
-                          cleared with `attrib -R <file>`, and a file another program holds open \
-                          needs that program closed; on Linux a file or directory this user \
-                          cannot write)";
+    const CAUSES: &str = "That run's refusal named the file.\n\
+        \x20   On Windows, clear a read-only attribute or close the program that holds the file open.\n\
+        \x20   On Linux, check write permissions for the file and its directory.";
     let recover = match &prior.lineage {
         Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE => {
             let command = Resolution::Continue.render_for(verb, prior, &[], false);
             let instruction = command
-                .describe(|code| format!("you can finish the interrupted take with {code}."));
+                .describe(|code| format!("you can finish the interrupted take with:\n  {code}"));
             format!(
                 "On Linux, {instruction}\n{}",
                 release_record(prior, control_dir),
@@ -385,21 +386,21 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
                 )
             } else {
                 format!(
-                    "{} {}\n  {} {}",
-                    finish.plain(),
-                    finish_confirmed.plain(),
-                    undo.plain(),
-                    undo_confirmed.plain()
+                    "{}\n  {}\n  {}\n  {}",
+                    finish.describe(str::to_owned),
+                    finish_confirmed.describe(str::to_owned),
+                    undo.describe(str::to_owned),
+                    undo_confirmed.describe(str::to_owned)
                 )
             };
             format!(
                 "{instructions}\n\
-                 \x20 Either recovery action plans again from the files as they are now and first saves what it \
-                 would replace or delete on a new rescue head, so edits made since the stop are \
-                 kept; add --confirm-unusual (and --accept-different-root, if the first run \
-                 needed it) when it asks. If it stops again, run either again.\n\
-                 \x20 If it stopped on a file it could not change {CAUSES}, fix that first. Do \
-                 not save there until one has finished.\n\
+                 \x20 Either action plans from the files as they are now.\n\
+                 \x20 It first saves what it would replace or delete on a new rescue head.\n\
+                 \x20 Add --confirm-unusual if asked and --accept-different-root if the first run needed it.\n\
+                 \x20 If it stops again, run either action again.\n\
+                 \x20 If it stopped on a file it could not change, fix that first. {CAUSES}\n\
+                 \x20 Do not save there until one has finished.\n\
                  \x20 If the directory is gone or was moved, neither can act. {}",
                 release_record(prior, control_dir),
             )
@@ -407,12 +408,11 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
         None => format!(
             "this record was written without the facts `--continue` and `--abort` need (which \
              checkpoint it was moving to), so they cannot act on it; by hand:\n\
-             \x20 (1) find out why it stopped {CAUSES} and fix it;\n\
-             \x20 (2) look at the tree;\n\
-             \x20 (3) move {} aside (rename it, keep it: it only records the interruption; saved \
-             heads are not touched). {};\n\
-             \x20 (4) {go_on} Do not save before step 3",
-            intent_file.display(),
+             \x20 (1) Find out why it stopped and fix it. {CAUSES}\n\
+             \x20 (2) Look at the tree.\n\
+             \x20 (3) move the record aside and keep it. Identify what is saved.\n{}\n\
+             \x20 (4) {go_on}\n\
+             \x20 Do not save before step 3",
             release_record(prior, control_dir),
         ),
     };
@@ -425,7 +425,7 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let list = with_control_store(control_dir, || {
         render("heads", None, None, &["--all"], Destination::default())
-            .describe(|code| format!("Run {code}."))
+            .describe(|code| format!("List all heads:\n    {code}"))
     });
     BlockedAdvice {
         what: format!(
@@ -435,21 +435,20 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
             intent_file.display()
         ),
         recover: format!(
-            "By hand:\n  (1) Identify the rescue head first. {list} Look for pre-load-*, \
-             pre-restore-*, or pre-take-* matching the interrupted operation. Match the listed \
-             checkpoint serial to the one in that run's rescue message if you have it. If there \
-             are several candidates, inspect their checkpoint dates and contents before choosing.\n\
-             \x20 (2) If the listing shows no rescue head for this interruption, use the no-rescue \
-             steps. An operation publishes its rescue before the intent. If the destination \
-             started empty, there was nothing to rescue and no head was created. \
-             Check the destination, preserve any work added since the stop, and move {} aside \
-             (rename it and keep it). {ORIGINAL_RESTORE}.\n\
-             \x20 (3) If you identified a rescue head, move the record aside after checking the \
-             destination. Run the load verb with --yes, using that exact head name as the checkpoint \
-             argument. Supply the destination's absolute path with --root and the absolute path \
-             of the store used in step 1 with --store. If a rescue was made but is missing from \
-             this listing, first check the store and preserve the record and destination before \
-             attempting the original restore again.",
+            "By hand:\n  (1) Identify the rescue head first. {list}\n\
+             \x20   Look for pre-load-*, pre-restore-*, or pre-take-* matching the interrupted operation.\n\
+             \x20   Match the listed checkpoint serial to the one in that run's rescue message if you have it.\n\
+             \x20   If there are several candidates, inspect their checkpoint dates and contents before choosing.\n\
+             \x20 (2) Only if you know the destination was empty before this restore, use the no-rescue steps.\n\
+             \x20   Preserve any work added since the stop and move this record aside (rename it and keep it):\n\
+             \x20   {}\n\
+             \x20   {ORIGINAL_RESTORE}.\n\
+             \x20   If you cannot identify the rescue and do not know the destination was empty, keep the record.\n\
+             \x20   A rescue head missing from the listing may have been moved or deleted.\n\
+             \x20 (3) If you identified a rescue head, move the record aside after checking the destination.\n\
+             \x20   Run the load verb with --yes, using that exact head name as the checkpoint argument.\n\
+             \x20   Supply the destination's absolute path with --root.\n\
+             \x20   Supply the absolute path of the store used in step 1 with --store.",
             intent_file.display(),
         ),
     }
@@ -466,7 +465,7 @@ mod by_hand_advice_tests {
         let root = if cfg!(windows) {
             r"\\?\C:\data\work"
         } else {
-            r"\\?\/data/work"
+            "/data/work"
         };
         RestoreIntent {
             phase: RestorePhase::Writing,
