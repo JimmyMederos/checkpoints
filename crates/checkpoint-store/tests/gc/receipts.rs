@@ -795,3 +795,137 @@ fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let header = checkpoint_cas::pack::HEADER_LEN as usize;
+    let entry_header = checkpoint_cas::pack::ENTRY_HEADER_LEN as usize;
+    let gc_once = |root: &std::path::Path| {
+        with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.to_path_buf(),
+                consented: true,
+                project_id: None,
+            })
+        })
+    };
+
+    // Pick a reachable blob whose shard holds only that blob, then remove both
+    // the file and its shard directory so salvage must create objects/<hh>.
+    let absent_reachable_shard = |root: &std::path::Path| {
+        for shard in std::fs::read_dir(root.join("objects")).unwrap() {
+            let shard_dir = shard.unwrap().path();
+            if !shard_dir.is_dir() {
+                continue;
+            }
+            let files: Vec<_> = std::fs::read_dir(&shard_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            if files.len() == 1 && files[0].is_file() {
+                let path = files[0].clone();
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::remove_dir(&shard_dir).unwrap();
+                assert!(!shard_dir.exists());
+                return (bytes, path, shard_dir);
+            }
+        }
+        panic!("expected a single-object shard in fixture");
+    };
+
+    // (a) Clean salvage into a new shard syncs the shard before objects/.
+    {
+        let root = fixture();
+        let (intact, intact_path, shard_dir) = absent_reachable_shard(&root);
+        let doomed = b"rotted entry in stranded pack\n".to_vec();
+        let (good, name) = checkpoint_cas::pack::encode_pack(&[(&intact, 1_000), (&doomed, 1_000)]);
+        let mut rotted = good;
+        rotted[header + entry_header + intact.len() + entry_header] ^= 0xff;
+        strand_pack(&root, "gc-salvage-sync", &name, &rotted);
+
+        let objects_id = StdRootedDir::open(&root.join("objects"))
+            .unwrap()
+            .identity();
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let _hook = observe({
+            let synced = Arc::clone(&synced);
+            move |dir| {
+                synced.lock().unwrap().push(dir);
+                Ok(())
+            }
+        });
+
+        gc_once(&root).unwrap();
+        let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+        let synced = synced.lock().unwrap();
+        let shard_pos = synced
+            .iter()
+            .position(|&dir| dir == shard_id)
+            .expect("salvaged shard must be synced");
+        let objects_pos = synced
+            .iter()
+            .position(|&dir| dir == objects_id)
+            .expect("objects/ parent must be synced for new salvaged shard");
+        assert!(shard_pos < objects_pos);
+        assert_eq!(std::fs::read(&intact_path).unwrap(), intact);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // (b) EIO on objects/ blocks both the first salvage and a retry where the
+    //     salvaged file is already visible, until objects/ actually syncs.
+    {
+        let root = fixture();
+        let (intact, target, _shard_dir) = absent_reachable_shard(&root);
+        let doomed = b"rotted entry for retry test\n".to_vec();
+        let (good, name) = checkpoint_cas::pack::encode_pack(&[(&intact, 1_000), (&doomed, 1_000)]);
+        let mut rotted = good;
+        rotted[header + entry_header + intact.len() + entry_header] ^= 0xff;
+        strand_pack(&root, "gc-salvage-retry", &name, &rotted);
+
+        let objects_id = StdRootedDir::open(&root.join("objects"))
+            .unwrap()
+            .identity();
+        let attempts = Arc::new(AtomicU64::new(0));
+        let hook = observe({
+            let attempts = Arc::clone(&attempts);
+            move |dir| {
+                if dir == objects_id {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+                Ok(())
+            }
+        });
+
+        assert_eq!(gc_once(&root).unwrap_err().code, "EIO");
+        assert_eq!(std::fs::read(&target).unwrap(), intact);
+        assert!(!root.join("gc/gc-salvage-retry/done.json").exists());
+
+        // Retry sees the visible target and must still refuse while objects/ fails.
+        assert_eq!(gc_once(&root).unwrap_err().code, "EIO");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        drop(hook);
+
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let _hook = observe({
+            let synced = Arc::clone(&synced);
+            move |dir| {
+                synced.lock().unwrap().push(dir);
+                Ok(())
+            }
+        });
+        gc_once(&root).unwrap();
+        assert!(synced.lock().unwrap().contains(&objects_id));
+        assert_eq!(std::fs::read(&target).unwrap(), intact);
+        assert!(root.join("gc/gc-salvage-retry/done.json").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

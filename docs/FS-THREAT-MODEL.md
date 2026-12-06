@@ -300,6 +300,14 @@ never a crossing missed).
   bytes_in_flight_stay_bounded`; `cas/tests/blob_reader.rs ::
   oversized_object_is_refused_not_read`.
 - R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX.
+  When a durable publication creates missing destination directories (such as a
+  new `objects/<hh>` or `records/<hh>` shard), Linux and macOS also fsync each
+  created directory's parent deepest-first after the destination directory sync
+  and before the receipt (macOS promotions sync all proper destination
+  ancestors); an already-existing shard incurs no extra parent sync on Linux.
+  Reused-publication retries and interrupted-GC recovery retries whose visible
+  target may sit in a newly created directory also sync the destination's
+  ancestors before issuing a receipt.
   On Linux and macOS, a store promotion also syncs the held source parent.
   A same-directory rename needs one parent barrier. A batch shares each
   staging-parent barrier across loose objects and packs and waits for it
@@ -314,7 +322,14 @@ never a crossing missed).
   file is synced before its publishing rename instead (HAZARDS H132; test
   `reconcile/src/execute/husk_finalize.rs :: complete_is_recorded_only_after_the_tree_is_durable`). Tests:
   `fs/tests/torture.rs :: durable_promote_renames_staged_file_and_syncs`;
-  `fs/tests/promote_sync_failure.rs`; `store/tests/dedup_receipt_guards.rs`; and
+  `fs/tests/promote_sync_failure.rs`;
+  `fs/src/rooted/tests.rs :: durable_write_and_promote_sync_only_newly_created_parents`;
+  `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`,
+  `publish_bytes_into_new_shard_syncs_objects_parent`,
+  `publishing_into_existing_shard_causes_no_extra_parent_sync`,
+  `reused_publication_syncs_shard_parent_after_failed_parent_sync`;
+  `store/tests/gc/receipts.rs :: salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry`;
+  `store/tests/dedup_receipt_guards.rs`; and
   for the dedup path `store` tests named `dedup_only_save_syncs_the_directories_it_relies_on`,
   `dedup_publish_crosses_the_directory_barrier` (H21). The Windows no-op itself
   is **[no test]**.
@@ -663,7 +678,7 @@ test and example sites, with comments and string literals skipped.
 
 | boundary | protocol | evidence |
 |---|---|---|
-| record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync directory | `store/tests/crash_seams.rs`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
+| record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync destination, any parent of a newly created directory (such as `records/` or `objects/`), and `tmp/` (R5) | `store/tests/crash_seams.rs`, `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`, `publish_bytes_into_new_shard_syncs_objects_parent`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
 | loose object publish | stage exclusively, fsync, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
 | pack publish | stage in `tmp/`, fsync, no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |

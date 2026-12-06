@@ -103,8 +103,9 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   store path still refuses the RECEIPT (`fs/root-identity-changed`).
     /// - **e) directory fsync** (R5): real fsync on POSIX. On Linux and
     ///   macOS the held source parent is also synced when it differs from
-    ///   the destination. macOS also syncs the destination's ancestors.
-    ///   Win32 answers the honest `dir_synced: false`.
+    ///   the destination. Linux also syncs the parent of each destination
+    ///   directory created by this call; macOS syncs all proper destination
+    ///   ancestors. Win32 answers the honest `dir_synced: false`.
     ///
     /// On ANY error the staged file is swept through authority (Drop) and
     /// the refusal propagates.
@@ -205,10 +206,17 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // destination parent as a CHILD ROOT through the root handle:
         // every component opened no-follow and forbidden-checked (the
         // walk witnesses each opened handle's identity before descending).
+        #[cfg(target_os = "linux")]
+        let mut created_parents = Vec::new();
         let existing = self.root.walk(&components, dest_parent_rel)?;
         let existing = match existing {
             Some(dir) => Some(dir),
             None => {
+                #[cfg(target_os = "linux")]
+                {
+                    created_parents = self.root.ensure_dir_all_for_publish(dest_parent_rel)?;
+                }
+                #[cfg(not(target_os = "linux"))]
                 self.root.ensure_dir_all(dest_parent_rel)?;
                 self.root.walk(&components, dest_parent_rel)?
             }
@@ -353,6 +361,11 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             let synced = dest_dir
                 .sync_dir()
                 .map_err(|e| io_err(e, "sync dir", dest_parent_rel))?;
+            // Make newly created destination parents durable before the
+            // staging barrier so Linux retries never leave a visible
+            // destination with an unsynced shard directory entry.
+            #[cfg(target_os = "linux")]
+            let ancestors_synced = self.root.sync_created_parents(&created_parents)?;
             // Linux retries can reuse a visible destination after a failed
             // source barrier. Make the destination durable before that error.
             #[cfg(target_os = "linux")]
@@ -360,7 +373,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
                 !defer_source_sync && self.sync_staging_parent_unless(dest_identity)?;
             #[cfg(target_os = "macos")]
             let ancestors_synced = self.root.sync_ancestor_directories(dest_parent_rel)?;
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let ancestors_synced = true;
             // The publication's directory barriers have run: a death at
             // this boundary is durability-equivalent to full success — only
@@ -626,11 +639,19 @@ impl<D: DirHandle> RootedDir<D> {
         let final_name = &final_name[0];
         // Walk first: an existing parent chain (the common case) costs one
         // walk. Only an ABSENT chain pays for creation and a second walk.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut created_parents = Vec::new();
         let existing = self.walk(parent_components, rel)?;
         let dir = match existing {
             Some(dir) => Some(dir),
             None => {
-                self.ensure_dir_all(&parent_components.join("/"))?;
+                let parent_rel = parent_components.join("/");
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    created_parents = self.ensure_dir_all_for_publish(&parent_rel)?;
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                self.ensure_dir_all(&parent_rel)?;
                 self.walk(parent_components, rel)?
             }
         };
@@ -669,6 +690,13 @@ impl<D: DirHandle> RootedDir<D> {
         if matches!(&result, Err(error) if error.code != REPLACED_HALF_DONE) {
             let _ = dir.remove_file(OsStr::new(&staging)); // sweep staging
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let result = result.and_then(|mut outcome| {
+            if options.fsync && sync_parent && !created_parents.is_empty() {
+                outcome.dir_synced &= self.sync_created_parents(&created_parents)?;
+            }
+            Ok(outcome)
+        });
         result
     }
 

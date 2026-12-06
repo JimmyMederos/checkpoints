@@ -404,11 +404,20 @@ retired ones.
 - W2. No `settings.chunking` in new configs.
 - W3. No knowingly stale FILES size metadata (V4).
 - W4. Every persisted write stages in `tmp/`, writes, fsyncs, renames, then
-  fsyncs the parent directory (POSIX; the directory fsync is a documented no-op
-  on Windows). Restore content writes are rename-only by design. Tests:
+  fsyncs the destination directory, the parent of any directory created for the
+  write (such as `objects/` or `records/` when a new shard is created; reused
+  publications and recovery retries also sync the destination's ancestors), and
+  `tmp/` (POSIX; the directory fsync is a documented no-op on Windows). An
+  already-existing shard incurs no extra parent sync on Linux. Restore content
+  writes are rename-only by design. Tests:
   `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics`,
   `durable_promote_renames_staged_file_and_syncs`;
   `fs/tests/promote_sync_failure.rs :: destination_sync_failure_propagates_typed_after_the_rename_completed`;
+  `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`,
+  `publish_bytes_into_new_shard_syncs_objects_parent`,
+  `publishing_into_existing_shard_causes_no_extra_parent_sync`,
+  `reused_publication_syncs_shard_parent_after_failed_parent_sync`;
+  `store/tests/gc/receipts.rs :: salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry`;
   `store/tests/crash_seams.rs` (kills at every seam).
 - W5. Journal rows are canonical, one per line, `seq = max(existing) + 1`
   seeded at 1. Tests: `store/tests/journal_write.rs ::

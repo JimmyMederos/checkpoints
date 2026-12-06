@@ -705,3 +705,146 @@ fn a_whole_listing_is_one_call_and_lists_what_read_dir_lists() {
     }
     assert!(root.read_dir_whole("absent").unwrap().is_none());
 }
+
+#[test]
+fn durable_write_and_promote_sync_only_newly_created_parents() {
+    use crate::backend::{self, DirEntryInfo, DirHandle, EntryMeta};
+    use std::cell::RefCell;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<HandleIdentity>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct RecordingSyncDir(backend::std_impl::StdDir);
+
+    impl DirHandle for RecordingSyncDir {
+        fn open_root(path: &Path) -> io::Result<Self> {
+            backend::std_impl::StdDir::open_root(path).map(RecordingSyncDir)
+        }
+        fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir(name).map(RecordingSyncDir)
+        }
+        fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir_no_xdev(name).map(RecordingSyncDir)
+        }
+        fn open_file(&self, name: &OsStr) -> io::Result<File> {
+            self.0.open_file(name)
+        }
+        fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+            self.0.symlink_metadata(name)
+        }
+        fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+            self.0.read_link(name)
+        }
+        fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
+            self.0.entries()
+        }
+        fn create_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.create_dir(name)
+        }
+        fn create_staging(&self, name: &OsStr) -> io::Result<File> {
+            self.0.create_staging(name)
+        }
+        fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+            self.0.rename(from, &dest_dir.0, to)
+        }
+        fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_file(name)
+        }
+        fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_dir(name)
+        }
+        fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+            self.0.create_symlink(target, name)
+        }
+        fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+            self.0.chmod(name, mode)
+        }
+        fn sync_dir(&self) -> io::Result<bool> {
+            let id = self.0.identity()?;
+            SYNCED.with(|log| log.borrow_mut().push(id));
+            self.0.sync_dir()
+        }
+        fn identity(&self) -> io::Result<HandleIdentity> {
+            self.0.identity()
+        }
+    }
+
+    let take_synced = || SYNCED.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    let id_of = |path: &Path| StdRootedDir::open(path).unwrap().identity();
+
+    let base = TempDir::new("created-parents-sync");
+    let root = RootedDir::<RecordingSyncDir>::open(base.path()).unwrap();
+    let root_id = root.identity();
+
+    // 1. durable_write creating two nested directories syncs dest, then parents deepest-first.
+    let _ = take_synced();
+    assert!(
+        root.durable_write("a/b/first.txt", b"one", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    let a_id = id_of(&base.path().join("a"));
+    let ab_id = id_of(&base.path().join("a/b"));
+    assert_eq!(take_synced(), vec![ab_id, a_id, root_id]);
+
+    // 2. Writing again into the existing directory syncs only that directory.
+    assert!(
+        root.durable_write("a/b/second.txt", b"two", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    assert_eq!(take_synced(), vec![ab_id]);
+
+    // 3. Creating one new child under existing `a/` syncs only `a/c` and `a/` (not root).
+    assert!(
+        root.durable_write("a/c/third.txt", b"three", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    let ac_id = id_of(&base.path().join("a/c"));
+    assert_eq!(take_synced(), vec![ac_id, a_id]);
+
+    // 4. ATOMIC_ONLY skips all directory fsyncs even when creating directories.
+    assert!(
+        !root
+            .durable_write("a/d/atomic.txt", b"four", PublishOptions::ATOMIC_ONLY)
+            .unwrap()
+            .dir_synced
+    );
+    assert!(take_synced().is_empty());
+
+    // 5. promote into a new shard under existing `objects/` syncs shard, `objects/`, then `tmp/`.
+    std::fs::create_dir_all(base.path().join("objects")).unwrap();
+    std::fs::create_dir_all(base.path().join("tmp")).unwrap();
+    let objects_id = id_of(&base.path().join("objects"));
+    let tmp_id = id_of(&base.path().join("tmp"));
+
+    let staged = root
+        .stage_publication("tmp", "blob", b"first-obj", PublishOptions::DURABLE)
+        .unwrap();
+    assert!(
+        staged
+            .promote("objects/ab", "obj1", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    let shard_id = id_of(&base.path().join("objects/ab"));
+    assert_eq!(take_synced(), vec![shard_id, objects_id, tmp_id]);
+
+    // 6. promote into the now-existing shard skips `objects/`.
+    let staged = root
+        .stage_publication("tmp", "blob", b"second-obj", PublishOptions::DURABLE)
+        .unwrap();
+    assert!(
+        staged
+            .promote("objects/ab", "obj2", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    assert_eq!(take_synced(), vec![shard_id, tmp_id]);
+}

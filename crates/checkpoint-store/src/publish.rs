@@ -846,11 +846,14 @@ impl Publisher {
     }
 
     /// An earlier rename may be visible even though a directory barrier
-    /// failed. Sync both rename parents and, on macOS, the destination
-    /// ancestry before issuing a receipt for an existing publication.
+    /// failed. Sync the destination, its ancestors (in case a newly created
+    /// shard was not yet made durable), and the staging parent before issuing
+    /// a receipt for an existing publication.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn sync_reused_publication(&self, parent: &str) -> Result<(), CheckpointError> {
         self.root.sync_directory(parent)?;
+        #[cfg(target_os = "linux")]
+        self.root.sync_ancestor_directories(parent)?;
         self.root.sync_directory_if_present("tmp")?;
         #[cfg(target_os = "macos")]
         {

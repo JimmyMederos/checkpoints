@@ -423,3 +423,245 @@ fn mint_retry_rechecks_both_rename_parents() {
         assert_eq!(*seen.lock().unwrap(), [dest, source]);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mint_into_new_shard_syncs_records_parent() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    let root = TempRoot::new("new-record-shard-sync");
+    let publisher = root.publisher();
+    let writer = RecordWriter::new(&publisher);
+    let args = MintArgs::new("p", "r", "2026-08-20T00:00:00.000Z");
+    let id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
+    let records_dir = root.0.join("records");
+    let shard_dir = records_dir.join(id.shard());
+    assert!(!shard_dir.exists());
+    let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
+
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let _hook = observe({
+        let synced = Arc::clone(&synced);
+        move |dir| {
+            synced.lock().unwrap().push(dir);
+            Ok(())
+        }
+    });
+
+    let minted = writer.mint(&args).unwrap();
+    assert!(minted.created);
+    let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+    let synced = synced.lock().unwrap();
+    let shard_pos = synced
+        .iter()
+        .position(|&dir| dir == shard_id)
+        .expect("new record shard must be synced");
+    let records_pos = synced
+        .iter()
+        .position(|&dir| dir == records_id)
+        .expect("records/ parent must be synced when creating a new shard");
+    assert!(
+        shard_pos < records_pos,
+        "shard must be synced before records/ parent: {synced:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_bytes_into_new_shard_syncs_objects_parent() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    let root = TempRoot::new("new-object-shard-sync");
+    let objects_dir = root.0.join("objects");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let publisher = root.publisher();
+
+    let bytes = b"payload into brand new shard";
+    let expected_hash = sha256_hex(bytes);
+    let shard_dir = objects_dir.join(&expected_hash[..2]);
+    assert!(!shard_dir.exists());
+
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let _hook = observe({
+        let synced = Arc::clone(&synced);
+        move |dir| {
+            synced.lock().unwrap().push(dir);
+            Ok(())
+        }
+    });
+
+    let receipt = publisher.publish_bytes("blob", bytes).unwrap();
+    assert!(!receipt.deduped);
+    let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+    let synced = synced.lock().unwrap();
+    let shard_pos = synced
+        .iter()
+        .position(|&dir| dir == shard_id)
+        .expect("new object shard must be synced");
+    let objects_pos = synced
+        .iter()
+        .position(|&dir| dir == objects_id)
+        .expect("objects/ parent must be synced when creating a new shard");
+    assert!(
+        shard_pos < objects_pos,
+        "shard must be synced before objects/ parent: {synced:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publishing_into_existing_shard_causes_no_extra_parent_sync() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::{Arc, Mutex};
+
+    let root = TempRoot::new("existing-shard-no-parent-sync");
+    let records_dir = root.0.join("records");
+    let objects_dir = root.0.join("objects");
+    let tmp_dir = root.0.join("tmp");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let args = MintArgs::new("p", "r", "2026-08-20T00:00:01.000Z");
+    let record_id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
+    let record_shard_dir = records_dir.join(record_id.shard());
+    std::fs::create_dir_all(&record_shard_dir).unwrap();
+
+    let bytes = b"payload into existing shard";
+    let object_hash = sha256_hex(bytes);
+    let object_shard_dir = objects_dir.join(&object_hash[..2]);
+    std::fs::create_dir_all(&object_shard_dir).unwrap();
+
+    let root_id = StdRootedDir::open(&root.0).unwrap().identity();
+    let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
+    let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let record_shard_id = StdRootedDir::open(&record_shard_dir).unwrap().identity();
+    let object_shard_id = StdRootedDir::open(&object_shard_dir).unwrap().identity();
+
+    let publisher = root.publisher();
+    let writer = RecordWriter::new(&publisher);
+
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let _hook = observe({
+        let synced = Arc::clone(&synced);
+        move |dir| {
+            synced.lock().unwrap().push(dir);
+            Ok(())
+        }
+    });
+
+    assert!(writer.mint(&args).unwrap().created);
+    assert!(!publisher.publish_bytes("blob", bytes).unwrap().deduped);
+
+    let synced = synced.lock().unwrap();
+    assert!(synced.contains(&record_shard_id));
+    assert!(synced.contains(&object_shard_id));
+    assert!(
+        !synced.contains(&records_id),
+        "existing record shard must not sync records/"
+    );
+    assert!(
+        !synced.contains(&objects_id),
+        "existing object shard must not sync objects/"
+    );
+    assert!(
+        !synced.contains(&root_id),
+        "existing shards must not sync store root"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reused_publication_syncs_shard_parent_after_failed_parent_sync() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    // (a) RecordWriter::mint retry after EIO on records/
+    {
+        let root = TempRoot::new("retry-records-parent");
+        let records_dir = root.0.join("records");
+        let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
+        let publisher = root.publisher();
+        let writer = RecordWriter::new(&publisher);
+        let args = MintArgs::new("p", "r", "2026-08-20T00:00:02.000Z");
+
+        let attempts = Arc::new(AtomicU64::new(0));
+        let hook = observe({
+            let attempts = Arc::clone(&attempts);
+            move |dir| {
+                if dir == records_id {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+                Ok(())
+            }
+        });
+        assert_eq!(writer.mint(&args).unwrap_err().code, "EIO");
+        // Retry sees the visible record and must still sync records/.
+        assert_eq!(writer.mint(&args).unwrap_err().code, "EIO");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        drop(hook);
+
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let _hook = observe({
+            let synced = Arc::clone(&synced);
+            move |dir| {
+                synced.lock().unwrap().push(dir);
+                Ok(())
+            }
+        });
+        assert!(!writer.mint(&args).unwrap().created);
+        assert!(synced.lock().unwrap().contains(&records_id));
+    }
+
+    // (b) publish_bytes retry after EIO on objects/
+    {
+        let root = TempRoot::new("retry-objects-parent");
+        let objects_dir = root.0.join("objects");
+        std::fs::create_dir_all(&objects_dir).unwrap();
+        let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+        let publisher = root.publisher();
+        let bytes = b"retry payload after objects parent eio";
+
+        let attempts = Arc::new(AtomicU64::new(0));
+        let hook = observe({
+            let attempts = Arc::clone(&attempts);
+            move |dir| {
+                if dir == objects_id {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+                Ok(())
+            }
+        });
+        assert_eq!(
+            publisher.publish_bytes("blob", bytes).unwrap_err().code,
+            "EIO"
+        );
+        // Retry hits dedup and must still sync objects/.
+        assert_eq!(
+            publisher.publish_bytes("blob", bytes).unwrap_err().code,
+            "EIO"
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        drop(hook);
+
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let _hook = observe({
+            let synced = Arc::clone(&synced);
+            move |dir| {
+                synced.lock().unwrap().push(dir);
+                Ok(())
+            }
+        });
+        assert!(publisher.publish_bytes("blob", bytes).unwrap().deduped);
+        assert!(synced.lock().unwrap().contains(&objects_id));
+    }
+}

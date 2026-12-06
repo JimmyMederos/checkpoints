@@ -263,8 +263,14 @@ pub(crate) fn recover_pending_transitions(
     // present needs nothing, so its copies are not judged.
     let mut pack_restore_plan: Vec<(String, PackCopy)> = Vec::new();
     let mut salvage_plan: Vec<PackSalvage> = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut reused_parents = std::collections::BTreeSet::new();
     for (rel, candidates) in pack_candidates {
         if authority.metadata(&rel)?.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                reused_parents.insert(parent.to_string());
+            }
             continue;
         }
         if let Some(at) = candidates
@@ -315,6 +321,10 @@ pub(crate) fn recover_pending_transitions(
                     JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
                 ));
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                reused_parents.insert(parent.to_string());
+            }
         } else {
             publish_plan.push((rel, bytes));
         }
@@ -349,6 +359,10 @@ pub(crate) fn recover_pending_transitions(
         // A pack's name is the hash of its index: the same name IS the same
         // content set, so an existing target needs nothing.
         if authority.metadata(&rel)?.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                reused_parents.insert(parent.to_string());
+            }
             continue;
         }
         // Copy from the handle that was verified, never the name again.
@@ -387,6 +401,8 @@ pub(crate) fn recover_pending_transitions(
             })?;
         crate::seam::pause_point("gc:recovery-target-published");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sync_reused_targets(authority, &reused_parents)?;
     let mut salvaged_packs = Vec::new();
     for plan in salvage_plan {
         salvaged_packs.push(salvage_pack(authority, plan, now)?);
@@ -422,12 +438,16 @@ fn salvage_pack(
     now: f64,
 ) -> Result<JsonValue, CheckpointError> {
     let mut salvaged = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut reused_parents = std::collections::BTreeSet::new();
     for (copy, entry) in &plan.salvage {
         let id = checkpoint_cas::pack::hex_from_raw(&entry.hash);
         let parent = format!("objects/{}", &id[..2]);
         let rel = format!("{parent}/{id}");
         salvaged.push(JsonValue::from(id.as_str()));
         if authority.metadata(&rel)?.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            reused_parents.insert(parent);
             continue;
         }
         // Read through the handle that was judged, and judged again here.
@@ -441,18 +461,25 @@ fn salvage_pack(
                 ]),
             ));
         };
-        authority.ensure_dir_all(&parent)?;
+        // Let promote_noreplace create missing shard directories so it tracks
+        // and syncs their parent directories before returning.
         match authority
             .stage_publication("tmp", "gc-salvage", &bytes, PublishOptions::DURABLE)?
             .promote_noreplace(&parent, &id, PublishOptions::DURABLE)
         {
             Ok(_) => {}
-            // Filled meanwhile: the address names the content.
-            Err(error) if is_already_exists_code(error.code) => {}
+            // Filled meanwhile: the address names the content, but its
+            // directory entry and shard parent may still need syncing.
+            Err(error) if is_already_exists_code(error.code) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                reused_parents.insert(parent);
+            }
             Err(error) => return Err(error),
         }
         crate::seam::pause_point("gc:recovery-target-published");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sync_reused_targets(authority, &reused_parents)?;
     let row = JsonObject::from([
         ("record_type", JsonValue::from("checkpoint-gc-pack-salvage")),
         ("run", JsonValue::from(plan.copies[0].run.as_str())),
@@ -517,6 +544,42 @@ fn entry_bytes_verified(
     let bytes = pack.read_entry(entry).ok()?;
     (checkpoint_cas::pack::raw_from_hex(&checkpoint_format::sha256_hex(&bytes)) == Some(entry.hash))
         .then_some(bytes)
+}
+
+/// Confirm directory durability for canonical targets already visible from an
+/// interrupted recovery attempt (or concurrent publish), including any parent
+/// directories that may have been created before the earlier failure.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sync_reused_targets(
+    authority: &PlatformRootedDir,
+    parents: &std::collections::BTreeSet<String>,
+) -> Result<(), CheckpointError> {
+    if parents.is_empty() {
+        return Ok(());
+    }
+    let mut ancestors = std::collections::BTreeSet::new();
+    for parent in parents {
+        authority.sync_directory(parent)?;
+        let mut rel = parent.as_str();
+        while !rel.is_empty() {
+            rel = rel.rsplit_once('/').map_or("", |(up, _)| up);
+            ancestors.insert(rel.to_string());
+        }
+    }
+    let mut ordered: Vec<&str> = ancestors.iter().map(String::as_str).collect();
+    ordered.sort_by_key(|rel| {
+        let depth = if rel.is_empty() {
+            0
+        } else {
+            rel.matches('/').count() + 1
+        };
+        std::cmp::Reverse(depth)
+    });
+    for ancestor in ordered {
+        authority.sync_directory(ancestor)?;
+    }
+    authority.sync_directory_if_present("tmp")?;
+    Ok(())
 }
 
 pub(super) fn is_already_exists_code(code: &str) -> bool {

@@ -173,13 +173,65 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Sync each proper ancestor of `rel`, deepest first, through the
     /// guarded walk. These directories contain the path's directory entries.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn sync_ancestor_directories(&self, mut rel: &str) -> Result<bool, CheckpointError> {
         let mut synced = true;
         // The entry for a newly created directory lives in its parent.
         while !rel.is_empty() {
             rel = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
             synced &= self.sync_directory(rel)?;
+        }
+        Ok(synced)
+    }
+
+    /// Ensure `rel` exists and return the parents of any directories this call
+    /// created (shallowest first) so callers can sync them after publication.
+    /// If another writer created the missing chain after the caller observed
+    /// absence, fall back to all proper ancestors of `rel`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn ensure_dir_all_for_publish(
+        &self,
+        rel: &str,
+    ) -> Result<Vec<String>, CheckpointError> {
+        let mut created_parents = Vec::new();
+        self.ensure_dir_all_with(
+            rel,
+            |_, _| Ok(()),
+            |_, path| {
+                created_parents.push(path[..path.len() - 1].join("/"));
+            },
+        )?;
+        if created_parents.is_empty() {
+            let mut cur = rel;
+            while !cur.is_empty() {
+                cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+                created_parents.push(cur.to_string());
+            }
+            created_parents.reverse();
+        }
+        Ok(created_parents)
+    }
+
+    /// Sync the parent of each directory created during a publication, deepest
+    /// first, through the authority's guarded walk. Empty when every directory
+    /// already existed (zero extra syscalls on the hot path).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn sync_created_parents(&self, parents: &[String]) -> Result<bool, CheckpointError> {
+        let mut synced = true;
+        for parent in parents.iter().rev() {
+            let dir = if parent.is_empty() {
+                self.root_handle_clone()?
+            } else {
+                let components = validate_rel_path(parent)?;
+                self.walk(&components, parent)?.ok_or_else(|| {
+                    io_err(
+                        io::Error::from(io::ErrorKind::NotFound),
+                        "open directory to sync",
+                        parent,
+                    )
+                })?
+            };
+            synced &= dir.sync_dir().map_err(|e| io_err(e, "sync dir", parent))?;
         }
         Ok(synced)
     }
