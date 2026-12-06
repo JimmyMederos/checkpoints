@@ -36,13 +36,10 @@ pub(crate) struct BlockedFile {
     pub why: ReplaceProbe,
 }
 
-/// Ask the OS about every file the announcement says will be deleted or
-/// overwritten. An entry that is gone or that this platform has no question
-/// about is not blocked.
-pub(crate) fn blocked_files(
-    authority: &LiveTreeAuthority,
-    announcement: &Announcement,
-) -> Result<Vec<BlockedFile>, CheckpointError> {
+/// Regular-file paths the OS replace/delete preflight must probe: every
+/// non-link delete and every non-link overwrite (including a regular file
+/// being replaced by a manifest symlink).
+pub(crate) fn preflight_candidate_paths(announcement: &Announcement) -> Vec<&str> {
     let mut paths: Vec<&str> = announcement
         .deletes
         .iter()
@@ -58,6 +55,17 @@ pub(crate) fn blocked_files(
         .collect();
     paths.sort_unstable();
     paths.dedup();
+    paths
+}
+
+/// Ask the OS about every file the announcement says will be deleted or
+/// overwritten. An entry that is gone or that this platform has no question
+/// about is not blocked.
+pub(crate) fn blocked_files(
+    authority: &LiveTreeAuthority,
+    announcement: &Announcement,
+) -> Result<Vec<BlockedFile>, CheckpointError> {
+    let paths = preflight_candidate_paths(announcement);
     let mut blocked = Vec::new();
     for path in paths {
         match authority.rooted().probe_replace(path)? {
@@ -91,10 +99,20 @@ pub(crate) struct KnownRefusal {
 /// Not a refusal: a path that could not be measured but will be written
 /// (`ContentUnmeasurableButWritable`), and a write whose parent is a file that
 /// this same restore deletes (the parent is gone by the time the write runs).
+#[cfg(test)]
 pub(crate) fn known_refusals(
     announcement: &Announcement,
     case_insensitive: bool,
     apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+) -> Vec<KnownRefusal> {
+    known_refusals_for(announcement, case_insensitive, apfs, false)
+}
+
+pub(crate) fn known_refusals_for(
+    announcement: &Announcement,
+    case_insensitive: bool,
+    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    aborting: bool,
 ) -> Vec<KnownRefusal> {
     let mut out = Vec::new();
     let mut push = |path: &str, kind: ErrorKind, code: &'static str, why: String| {
@@ -145,13 +163,19 @@ pub(crate) fn known_refusals(
         );
     }
     for row in &announcement.blocked_writes {
+        let why = if aborting {
+            "is a directory where the rescue records a file or link, and it holds entries this \
+             abort does not delete (such as ignored, protected, special, or unreadable entries); \
+             move or remove that directory yourself and run --abort again"
+        } else {
+            "is a directory where the checkpoint records a file; ckpt never removes a directory \
+             tree to make room (move or remove that directory yourself)"
+        };
         push(
             &row.path,
             ErrorKind::Refusal,
             "restore/directory-in-the-way",
-            "is a directory where the checkpoint records a file; ckpt never removes a directory \
-             tree to make room (move or remove that directory yourself)"
-                .to_string(),
+            why.to_string(),
         );
     }
     // On a case-insensitive destination `README` on the delete list clears the
@@ -265,16 +289,18 @@ pub(crate) fn known_refusal_error(rows: &[KnownRefusal]) -> CheckpointError {
 /// Refuse when any file the restore must replace or delete cannot be, or when
 /// the announcement already holds a refusal. Nothing has changed when this
 /// returns an error.
-pub(super) fn refuse_if_blocked(
+pub(super) fn refuse_if_blocked_for(
     authority: &LiveTreeAuthority,
     announcement: &Announcement,
+    aborting: bool,
 ) -> Result<(), CheckpointError> {
     // Case-insensitive where the destination filesystem says so (NTFS on
     // Windows; FAT, exFAT, SMB, NTFS or a casefold root on Linux: W24).
-    let known = known_refusals(
+    let known = known_refusals_for(
         announcement,
         authority.name_semantics().case_insensitive,
         authority.apfs_names(),
+        aborting,
     );
     if !known.is_empty() {
         return Err(known_refusal_error(&known));
@@ -624,5 +650,60 @@ mod tests {
         let error = known_refusal_error(&rows[..20]);
         assert!(error.message.contains("d19"), "{}", error.message);
         assert!(!error.message.contains("more"), "{}", error.message);
+    }
+
+    #[test]
+    fn preflight_candidates_include_regular_file_replaced_by_link_and_skip_links() {
+        let mut a = Announcement::default();
+        a.deletes.push(delete_row("del-file"));
+        a.deletes.push(DeleteRow {
+            path: "del-link".into(),
+            resolved: PathBuf::from("/r/del-link"),
+            size: 3,
+            is_link: true,
+        });
+        a.overwrites.push(crate::announce::OverwriteRow {
+            path: "file-to-link".into(),
+            bytes_at_risk: 4096,
+            new_size: None,
+            is_link: false,
+        });
+        a.overwrites.push(crate::announce::OverwriteRow {
+            path: "link-to-link".into(),
+            bytes_at_risk: 8,
+            new_size: None,
+            is_link: true,
+        });
+        a.overwrites.push(crate::announce::OverwriteRow {
+            path: "file-to-file".into(),
+            bytes_at_risk: 10,
+            new_size: Some(12),
+            is_link: false,
+        });
+        assert_eq!(
+            preflight_candidate_paths(&a),
+            vec!["del-file", "file-to-file", "file-to-link"]
+        );
+    }
+
+    #[test]
+    fn abort_blocking_directory_refusal_explains_unclearable_entries() {
+        let mut a = Announcement::default();
+        a.blocked_writes.push(BlockedWrite {
+            path: "a".into(),
+            resolved: PathBuf::from("/r/a"),
+        });
+        let normal = known_refusals_for(&a, false, None, false);
+        assert!(normal[0].why.contains("never removes a directory tree"));
+        let abort = known_refusals_for(&a, false, None, true);
+        assert_eq!(abort[0].code, "restore/directory-in-the-way");
+        assert!(
+            abort[0]
+                .why
+                .contains("holds entries this abort does not delete")
+                && abort[0].why.contains("--abort again"),
+            "{}",
+            abort[0].why
+        );
     }
 }

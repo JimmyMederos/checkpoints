@@ -14,6 +14,7 @@
 //! - Husks go LAST: `rmdir` is asked its question about the FINAL tree,
 //!   and its inability to remove a non-empty directory IS the guard.
 
+mod abort_dirs;
 mod admission;
 mod apfs;
 mod control;
@@ -245,9 +246,48 @@ pub fn confirm_plan(
     thresholds: DeleteThresholds,
     accept_unusual: bool,
 ) -> Result<ConsentToken, CheckpointError> {
+    confirm_plan_impl(
+        authority,
+        plan,
+        captured_paths,
+        thresholds,
+        accept_unusual,
+        false,
+    )
+}
+
+/// [`confirm_plan`] for a whole-tree `--abort`, which clears blocking
+/// directories whose leaves are all scheduled deletes before restoring the
+/// original entry.
+pub fn confirm_plan_abort(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+    accept_unusual: bool,
+) -> Result<ConsentToken, CheckpointError> {
+    confirm_plan_impl(
+        authority,
+        plan,
+        captured_paths,
+        thresholds,
+        accept_unusual,
+        true,
+    )
+}
+
+fn confirm_plan_impl(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+    accept_unusual: bool,
+    clear_blocking_dirs: bool,
+) -> Result<ConsentToken, CheckpointError> {
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
-    let (announcement, _) = build_announcement(authority, plan, &plan.skipped_writes())?;
+    let (announcement, _, _) =
+        build_announcement(authority, plan, &plan.skipped_writes(), clear_blocking_dirs)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     // THE CEREMONY'S DOOR: an unusual or unanswerable set refuses right
     // here unless the explicit second confirmation was given.
@@ -343,6 +383,8 @@ pub(crate) struct Site<'a> {
     apfs: Option<&'a apfs::Bindings>,
     /// The held `restore/` every record of this run is written through.
     pub(crate) control: &'a checkpoint_fs::PlatformRootedDir,
+    /// Path to `restore/` on disk, for `release_record_by_hand` advice on error.
+    pub(crate) control_dir: &'a std::path::Path,
     pub(crate) root_real: std::path::PathBuf,
     /// What the rescue holds, path by path: a file is deleted or replaced only
     /// if its bytes are the ones recorded here (`rescue_check.rs`). `None`
@@ -395,8 +437,15 @@ fn execute_restore_impl<S: RescueSink>(
     ctx: &RestoreContext,
     aborting: bool,
 ) -> Result<ExecuteOutcome, CheckpointError> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = aborting;
+    // Whole-tree `--abort` may remove a directory that replaced an original
+    // file or link, only when every leaf beneath it is rescued and deleted.
+    let clear_blocking_dirs = aborting
+        && ctx.supersede.as_ref().is_none_or(|prior| {
+            prior
+                .lineage
+                .as_ref()
+                .is_none_or(|lineage| lineage.target.scope.is_none())
+        });
     #[cfg(target_os = "macos")]
     authority.require_apfs_restore_destination()?;
 
@@ -424,7 +473,13 @@ fn execute_restore_impl<S: RescueSink>(
         // The rehearsal of `--continue`/`--abort` stands where the real run
         // would: behind the exact record it would replace.
         admission::admit(&existing, ctx.supersede.as_ref(), &args.control_dir)?;
-        return phase_dry_run(authority, plan, captured_paths, thresholds);
+        return phase_dry_run(
+            authority,
+            plan,
+            captured_paths,
+            thresholds,
+            clear_blocking_dirs,
+        );
     }
 
     preflight_guard(args, rescue)?;
@@ -455,12 +510,13 @@ fn execute_restore_impl<S: RescueSink>(
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
     let skipped_writes = plan.skipped_writes();
-    let (announcement, apfs) = build_announcement(authority, plan, &skipped_writes)?;
+    let (announcement, apfs, blocking_dirs) =
+        build_announcement(authority, plan, &skipped_writes, clear_blocking_dirs)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
 
     // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
     // found NOW, before consent, rescue or any change.
-    preflight::refuse_if_blocked(authority, &announcement)?;
+    preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
 
     // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
     // phase below ever re-checks for a missing token.
@@ -537,6 +593,7 @@ fn execute_restore_impl<S: RescueSink>(
         skipped_writes: &skipped_writes,
         apfs: apfs.as_ref(),
         control,
+        control_dir: &args.control_dir,
         root_real: authority.root_real().to_path_buf(),
         rescued: None,
         // A pass after a failed durability barrier rewrites every file
@@ -581,21 +638,36 @@ fn execute_restore_impl<S: RescueSink>(
         // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
         // and no interrupted restore (nothing was changed, and nothing blocks).
         checkpoint_format::seam::pause_point("restore:rescued-before-intent");
-        if apfs::Bindings::probe(authority, plan, &skipped_writes)? != apfs {
+        let mut reprobed = apfs::Bindings::probe(authority, plan, &skipped_writes)?;
+        if let Some(bindings) = reprobed.as_mut() {
+            bindings.clear_blocking_write_targets(&blocking_dirs.cleared_writes);
+        }
+        if reprobed != apfs {
             return Err(crate::apfs::unproven(
                 "restore targets changed during rescue",
             ));
         }
-        preflight::refuse_if_blocked(authority, &announcement)?;
+        preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
+        abort_dirs::reverify_clearable_blocking_dirs(
+            authority,
+            plan,
+            &skipped_writes,
+            &announcement,
+            site.apfs,
+            &blocking_dirs,
+        )?;
         if let Some(bindings) = site.apfs {
+            let prior = ctx
+                .supersede
+                .as_ref()
+                .map(|p| (p, args.control_dir.as_path()));
             for path in bindings.required_rescue_paths() {
                 if witnessed.digests.get(path).is_none() {
-                    return Err(refuse(
-                        "restore/changed-after-rescue",
-                        format!(
-                            "the rescue did not capture {path:?}, so the restore cannot change it"
-                        ),
-                        JsonObject::from([("path", JsonValue::from(path))]),
+                    return Err(rescue_check::pre_intent_missing(
+                        &witnessed.digests,
+                        path,
+                        authority.apfs_names(),
+                        prior,
                     ));
                 }
             }
@@ -629,6 +701,12 @@ fn execute_restore_impl<S: RescueSink>(
 
         // ---- 4. DELETE PASS
         let deletes = delete_pass::phase_delete_pass(&site, &mut intent, &witnessed.ref_)?;
+
+        // ---- 4b. BLOCKING DIRECTORIES (whole-tree `--abort` only): every leaf
+        // beneath them was rescued and deleted above; remove the empty husks
+        // before writing the original file or symlink back.
+        let blocking_removed =
+            abort_dirs::phase_remove_blocking_dirs(&site, &blocking_dirs.dirs_to_remove)?;
 
         // ---- 5. WRITE PASS (every effect through site.authority.publish_effect
         // — the crate-private door; round-8 co-location makes that unforgeable)
@@ -680,6 +758,8 @@ fn execute_restore_impl<S: RescueSink>(
             })
         })?;
 
+        let mut removed_dirs = blocking_removed;
+        removed_dirs.extend(husks.removed_dirs);
         let lines = render_announcement(&announcement, &assessment);
         Ok(ExecuteOutcome {
             announcement,
@@ -691,55 +771,13 @@ fn execute_restore_impl<S: RescueSink>(
             mode_repaired: writes.mode_repaired,
             mode_unclaimed: writes.mode_unclaimed,
             mode_unenforceable: writes.mode_unenforceable,
-            removed_dirs: husks.removed_dirs,
+            removed_dirs,
             kept_dirs: husks.kept_dirs,
             rescue_ref: Some(witnessed.ref_.clone()),
             rescue_head: witnessed.head.clone().filter(|h| !h.is_empty()),
         })
     };
-    after_rescue().map_err(|error| name_the_rescue(error, &witnessed, superseding))
-}
-
-/// Say, on a failure that came after the rescue was taken, where the rescue is.
-/// The message gains one sentence and the detail gains `rescue_ref` and
-/// `rescue_head`; nothing else about the error changes. A directory that held
-/// nothing has no rescue, and says nothing.
-fn name_the_rescue(
-    mut error: CheckpointError,
-    witnessed: &admission::WitnessedRescue,
-    superseding: bool,
-) -> CheckpointError {
-    if witnessed.ref_ == crate::NOTHING_TO_RESCUE || witnessed.ref_.is_empty() {
-        return error;
-    }
-    let head = witnessed.head.as_deref().filter(|h| !h.is_empty());
-    let saved = match head {
-        Some(head) => format!("head \"{head}\" (checkpoint {})", witnessed.ref_),
-        None => format!("checkpoint {}", witnessed.ref_),
-    };
-    let kept = if superseding {
-        " It is kept, and listed in the interrupted-restore record, so `--abort` still goes back \
-         to the tree before the first restore."
-    } else {
-        ""
-    };
-    // The error's own sentence may or may not end with a full stop.
-    let said = error.message.trim_end();
-    let stop = if said.ends_with(['.', '!', '?']) {
-        ""
-    } else {
-        "."
-    };
-    error.message = format!(
-        "{said}{stop} This attempt had already saved the tree as it was just before it began on {saved}.{kept}"
-    );
-    error
-        .detail
-        .set("rescue_ref", JsonValue::from(witnessed.ref_.as_str()));
-    if let Some(head) = head {
-        error.detail.set("rescue_head", JsonValue::from(head));
-    }
-    error
+    after_rescue().map_err(|error| rescue_intent::name_the_rescue(error, &witnessed, superseding))
 }
 
 /// Phase 0 — the rehearsal. Touches nothing; returns before any
@@ -749,15 +787,17 @@ fn phase_dry_run(
     plan: &RestorePlan,
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
+    clear_blocking_dirs: bool,
 ) -> Result<ExecuteOutcome, CheckpointError> {
     // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
     // Returns before any requirement only a destructive run has — no
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
-    let (announcement, _) = build_announcement(authority, plan, &plan.skipped_writes())?;
+    let (announcement, _, _) =
+        build_announcement(authority, plan, &plan.skipped_writes(), clear_blocking_dirs)?;
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
-    preflight::refuse_if_blocked(authority, &announcement)?;
+    preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     Ok(ExecuteOutcome {
         rescue_head: None,
@@ -829,8 +869,16 @@ fn build_announcement(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
     skipped_writes: &HashSet<&str>,
-) -> Result<(Announcement, Option<apfs::Bindings>), CheckpointError> {
-    let apfs = apfs::Bindings::probe(authority, plan, skipped_writes)?;
+    clear_blocking_dirs: bool,
+) -> Result<
+    (
+        Announcement,
+        Option<apfs::Bindings>,
+        abort_dirs::ClearableBlockingDirs,
+    ),
+    CheckpointError,
+> {
+    let mut apfs = apfs::Bindings::probe(authority, plan, skipped_writes)?;
     let root_label = authority.root_real().to_string_lossy().to_string();
     let mut announcement = describe_delete_set(
         authority,
@@ -865,6 +913,17 @@ fn build_announcement(
         )
     })?;
     apply_emptied_report(&report, &mut announcement);
+    let blocking_dirs = if clear_blocking_dirs {
+        abort_dirs::plan_clearable_blocking_dirs(
+            authority,
+            plan,
+            skipped_writes,
+            &mut announcement,
+            apfs.as_mut(),
+        )
+    } else {
+        abort_dirs::ClearableBlockingDirs::default()
+    };
     // THE DIFFERENT-ROOT FACT rides every announcement — dry run and real
     // run alike — so the operator sees the field they confirmed.
     announcement.root_override =
@@ -874,54 +933,5 @@ fn build_announcement(
                 expected_root_id: ro.expected_root_id.clone(),
                 actual_root_id: ro.actual_root_id.clone(),
             });
-    Ok((announcement, apfs))
-}
-
-#[cfg(test)]
-mod name_the_rescue_tests {
-    use super::*;
-
-    fn rescued() -> admission::WitnessedRescue {
-        admission::WitnessedRescue {
-            ref_: "pre-load-1022@abcd1234".to_string(),
-            head: Some("pre-load-1022".to_string()),
-            id: None,
-            digests: crate::RescueDigests::empty(),
-        }
-    }
-
-    fn error(message: &str) -> CheckpointError {
-        refusal("restore/test", message, JsonObject::new())
-    }
-
-    /// PR #4 review 2, item 4: a sentence that does not end in a full stop got
-    /// "...carries on This attempt..." glued on.
-    #[test]
-    fn the_added_sentence_starts_a_new_sentence() {
-        for message in ["it stops here", "it stops here.", "it stops here. "] {
-            let said = name_the_rescue(error(message), &rescued(), false).message;
-            assert!(
-                said.starts_with("it stops here. This attempt had already saved the tree"),
-                "{message:?} -> {said:?}"
-            );
-            assert!(!said.contains(".."), "{said:?}");
-            assert!(
-                said.contains("head \"pre-load-1022\" (checkpoint pre-load-1022@abcd1234)"),
-                "{said:?}"
-            );
-        }
-        let said = name_the_rescue(error("why?"), &rescued(), true).message;
-        assert!(said.starts_with("why? This attempt"), "{said:?}");
-        assert!(said.contains("`--abort` still goes back"), "{said:?}");
-    }
-
-    #[test]
-    fn nothing_to_rescue_says_nothing() {
-        let mut none = rescued();
-        none.ref_ = crate::NOTHING_TO_RESCUE.to_string();
-        assert_eq!(
-            name_the_rescue(error("it stops here"), &none, false).message,
-            "it stops here"
-        );
-    }
+    Ok((announcement, apfs, blocking_dirs))
 }

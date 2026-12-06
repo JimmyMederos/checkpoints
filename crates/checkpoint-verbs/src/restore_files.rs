@@ -27,8 +27,8 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, ExecuteOutcome,
-    RestoreContext,
+    confirm_plan, confirm_plan_abort, execute_restore_abort, execute_restore_with, ExecuteArgs,
+    ExecuteOutcome, RestoreContext,
 };
 use checkpoint_store::Publisher;
 
@@ -240,7 +240,12 @@ pub fn restore_files_from_store(
         }),
         supersede: request.run.supersede.clone(),
     };
-    let preview = execute_restore_with::<StoreRescue>(
+    let preview_execute = if request.run.is_abort() {
+        execute_restore_abort::<StoreRescue>
+    } else {
+        execute_restore_with::<StoreRescue>
+    };
+    let preview = preview_execute(
         &authority,
         &planned.plan,
         &ExecuteArgs {
@@ -280,7 +285,12 @@ pub fn restore_files_from_store(
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
-    let token = confirm_plan(
+    let confirm = if request.run.is_abort() {
+        confirm_plan_abort
+    } else {
+        confirm_plan
+    };
+    let token = confirm(
         &authority,
         &planned.plan,
         Some(&captured),

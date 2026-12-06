@@ -51,6 +51,7 @@ struct Row {
 pub struct RescueDigests {
     arena: String,
     rows: Vec<Row>,
+    ignore: Option<checkpoint_capture::IgnoreSet>,
 }
 
 /// Windows compares names without regard to case; the table is keyed by the
@@ -97,12 +98,35 @@ impl RescueDigests {
     /// row that cannot be read is left out, which makes its path unrescued:
     /// refused, never trusted.
     pub fn from_payload(payload: &JsonValue) -> Self {
+        let ignore = payload
+            .as_object()
+            .and_then(|obj| obj.get("ignore"))
+            .and_then(JsonValue::as_object)
+            .and_then(|obj| {
+                let patterns: Vec<String> = obj
+                    .get("patterns")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if patterns.is_empty() {
+                    return None;
+                }
+                let source = obj
+                    .get("source")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                Some(checkpoint_capture::IgnoreSet::explicit(source, patterns))
+            });
         let Some(entries) = payload
             .as_object()
             .and_then(|payload| payload.get("entries"))
             .and_then(JsonValue::as_array)
         else {
-            return Self::empty();
+            return Self {
+                ignore,
+                ..Self::empty()
+            };
         };
         let mut arena = String::new();
         let mut rows: Vec<Row> = Vec::with_capacity(entries.len());
@@ -171,7 +195,11 @@ impl RescueDigests {
         rows.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
         rows.shrink_to_fit();
         arena.shrink_to_fit();
-        Self { arena, rows }
+        Self {
+            arena,
+            rows,
+            ignore,
+        }
     }
 
     /// Digest a tree as a rescue of it would record it, without keeping a
@@ -229,6 +257,36 @@ impl RescueDigests {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// True when the rescue's recorded ignore set matches `path` (so a new
+    /// rescue with the same ignore set will skip it again).
+    pub(crate) fn is_ignored(
+        &self,
+        path: &str,
+        apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    ) -> bool {
+        let Some(ignore) = &self.ignore else {
+            return false;
+        };
+        if let Some(policy) = apfs {
+            let scoped = ignore.clone().for_apfs(policy);
+            checkpoint_capture::ignore::is_ignored(path, &scoped)
+        } else {
+            checkpoint_capture::ignore::is_ignored(path, ignore)
+        }
+    }
+
+    /// If the rescue holds a different spelling of `path` that differs only by
+    /// case (under NTFS's full Unicode fold), return that rescued spelling.
+    pub(crate) fn find_case_variant(&self, path: &str) -> Option<&str> {
+        let folded = checkpoint_fs::ntfs::fold_for_ntfs(path);
+        self.rows
+            .iter()
+            .map(|row| self.row_path(row))
+            .find(|&candidate| {
+                candidate != path && checkpoint_fs::ntfs::fold_for_ntfs(candidate) == folded
+            })
     }
 }
 

@@ -200,3 +200,97 @@ impl crate::RescueIdentityBudget {
         Ok(())
     }
 }
+
+/// Say, on a failure that came after the rescue was taken, where the rescue is.
+/// The message gains one sentence and the detail gains `rescue_ref` and
+/// `rescue_head`; nothing else about the error changes. A directory that held
+/// nothing has no rescue, and says nothing.
+pub(super) fn name_the_rescue(
+    mut error: CheckpointError,
+    witnessed: &super::admission::WitnessedRescue,
+    superseding: bool,
+) -> CheckpointError {
+    if witnessed.ref_ == crate::NOTHING_TO_RESCUE || witnessed.ref_.is_empty() {
+        return error;
+    }
+    let head = witnessed.head.as_deref().filter(|h| !h.is_empty());
+    let saved = match head {
+        Some(head) => format!("head \"{head}\" (checkpoint {})", witnessed.ref_),
+        None => format!("checkpoint {}", witnessed.ref_),
+    };
+    let kept = if superseding {
+        " It is kept, and listed in the interrupted-restore record, so `--abort` still goes back \
+         to the tree before the first restore."
+    } else {
+        ""
+    };
+    // The error's own sentence may or may not end with a full stop.
+    let said = error.message.trim_end();
+    let stop = if said.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    error.message = format!(
+        "{said}{stop} This attempt had already saved the tree as it was just before it began on {saved}.{kept}"
+    );
+    error.detail.set(
+        "rescue_ref",
+        checkpoint_format::JsonValue::from(witnessed.ref_.as_str()),
+    );
+    if let Some(head) = head {
+        error
+            .detail
+            .set("rescue_head", checkpoint_format::JsonValue::from(head));
+    }
+    error
+}
+
+#[cfg(test)]
+mod name_the_rescue_tests {
+    use super::*;
+
+    fn rescued() -> super::super::admission::WitnessedRescue {
+        super::super::admission::WitnessedRescue {
+            ref_: "pre-load-1022@abcd1234".to_string(),
+            head: Some("pre-load-1022".to_string()),
+            id: None,
+            digests: crate::RescueDigests::empty(),
+        }
+    }
+
+    fn error(message: &str) -> CheckpointError {
+        checkpoint_format::error::refusal("restore/test", message, JsonObject::new())
+    }
+
+    /// PR #4 review 2, item 4: a sentence that does not end in a full stop got
+    /// "...carries on This attempt..." glued on.
+    #[test]
+    fn the_added_sentence_starts_a_new_sentence() {
+        for message in ["it stops here", "it stops here.", "it stops here. "] {
+            let said = name_the_rescue(error(message), &rescued(), false).message;
+            assert!(
+                said.starts_with("it stops here. This attempt had already saved the tree"),
+                "{message:?} -> {said:?}"
+            );
+            assert!(!said.contains(".."), "{said:?}");
+            assert!(
+                said.contains("head \"pre-load-1022\" (checkpoint pre-load-1022@abcd1234)"),
+                "{said:?}"
+            );
+        }
+        let said = name_the_rescue(error("why?"), &rescued(), true).message;
+        assert!(said.starts_with("why? This attempt"), "{said:?}");
+        assert!(said.contains("`--abort` still goes back"), "{said:?}");
+    }
+
+    #[test]
+    fn nothing_to_rescue_says_nothing() {
+        let mut none = rescued();
+        none.ref_ = crate::NOTHING_TO_RESCUE.to_string();
+        assert_eq!(
+            name_the_rescue(error("it stops here"), &none, false).message,
+            "it stops here"
+        );
+    }
+}

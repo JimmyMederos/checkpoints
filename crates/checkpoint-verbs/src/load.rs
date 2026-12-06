@@ -26,7 +26,8 @@ use checkpoint_reconcile::announce::{
 };
 use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
+    confirm_plan, confirm_plan_abort, execute_restore_abort, execute_restore_with, ExecuteArgs,
+    RestoreContext,
 };
 use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
 use checkpoint_reconcile::LiveTreeAuthority;
@@ -583,7 +584,12 @@ where
         control: None,
         dry_run: true,
     };
-    let preview = execute_restore_with(
+    let preview_execute = if run.is_abort() {
+        execute_restore_abort::<StoreRescue>
+    } else {
+        execute_restore_with::<StoreRescue>
+    };
+    let preview = preview_execute(
         authority,
         plan,
         &args,
@@ -676,7 +682,12 @@ where
         }
     };
     let guard = RestoreGuard::acquire(&store_root)?;
-    let token = confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?;
+    let confirm = if run.is_abort() {
+        confirm_plan_abort
+    } else {
+        confirm_plan
+    };
+    let token = confirm(authority, plan, Some(captured), thresholds, confirm_unusual)?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),

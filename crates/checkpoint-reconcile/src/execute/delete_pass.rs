@@ -85,8 +85,13 @@ pub(crate) fn phase_delete_pass(
                 // There is no unchecked delete: without the rescue's table
                 // the run stops here (H133).
                 let rescued = site.rescued.ok_or_else(super::write_pass::no_rescue_table)?;
+                let advice = rescue_check::AdviceContext {
+                    resolve_with: &site.resolve_with,
+                    intent: Some((intent, site.control_dir)),
+                    apfs: site.authority.apfs_names(),
+                };
                 let removed = site.rooted.remove_entry_no_xdev_guarded(destination, &|existing| {
-                    rescue_check::check(rescued, destination, existing, "delete", &site.resolve_with)
+                    rescue_check::check(rescued, destination, existing, "delete", advice)
                 });
                 removed.map_err(|e| {
                     if e.code == "restore/changed-after-rescue" {

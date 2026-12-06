@@ -120,10 +120,12 @@ pub(crate) fn skipped_write_paths<'a>(
 }
 
 /// Classify each manifest entry against the REAL destination through the
-/// owned handle. KEYED ON THE MANIFEST KIND:
-/// manifest link -> Relink unconditionally; destination link under a file
-/// entry -> Divergent overwrite of that link; Verified requires digest AND
-/// size match; everything else divergent with bytes_at_risk = REAL length.
+/// owned handle. Verified requires regular-file digest AND size match; a
+/// manifest link relinks only when a destination link already points to the
+/// same target; a file replaced by a link, a link replaced by a different
+/// link, or a link replaced by a file is a Divergent overwrite with
+/// bytes_at_risk = REAL length; a special file at any write path is a
+/// structural refusal.
 pub fn describe_write_set(
     authority: &crate::LiveTreeAuthority,
     entries: &[ManifestEntry],
@@ -193,19 +195,135 @@ pub fn describe_write_set(
                 });
             }
             Ok(Some(meta)) => {
-                // THE EXECUTOR REWRITES EVERY LINK UNCONDITIONALLY, so the
-                // MANIFEST kind decides relink — never the destination's
-                // current shape.
                 if let ManifestEntry::Link { target, .. } = entry {
-                    out.relinks.push(path.clone());
-                    out.classified.push(ClassifiedWrite {
-                        path: path.clone(),
-                        class: WriteClass::Relink,
-                        bytes_at_risk: 0,
-                        new_size: None,
-                        is_link: true,
-                    });
-                    let _ = target; // target compared at execution
+                    match meta.kind {
+                        EntryKind::File => {
+                            // Replacing a regular file with a symlink destroys
+                            // the file's bytes, so report it as an overwrite
+                            // (and let Windows preflight probe the regular file).
+                            out.overwrites.push(OverwriteRow {
+                                path: path.clone(),
+                                bytes_at_risk: meta.len,
+                                new_size: None,
+                                is_link: false,
+                            });
+                            out.classified.push(ClassifiedWrite {
+                                path: path.clone(),
+                                class: WriteClass::Divergent,
+                                bytes_at_risk: meta.len,
+                                new_size: None,
+                                is_link: false,
+                            });
+                        }
+                        EntryKind::Symlink => match rooted.symlink_target(&path) {
+                            Ok(Some(now)) if now == *target => {
+                                out.relinks.push(path.clone());
+                                out.classified.push(ClassifiedWrite {
+                                    path: path.clone(),
+                                    class: WriteClass::Relink,
+                                    bytes_at_risk: 0,
+                                    new_size: None,
+                                    is_link: true,
+                                });
+                            }
+                            Ok(Some(_)) => {
+                                out.overwrites.push(OverwriteRow {
+                                    path: path.clone(),
+                                    bytes_at_risk: meta.len,
+                                    new_size: None,
+                                    is_link: true,
+                                });
+                                out.classified.push(ClassifiedWrite {
+                                    path: path.clone(),
+                                    class: WriteClass::Divergent,
+                                    bytes_at_risk: meta.len,
+                                    new_size: None,
+                                    is_link: true,
+                                });
+                            }
+                            outcome @ (Ok(None) | Err(_)) => match rooted.metadata(&path) {
+                                Ok(None) => {
+                                    out.creates.push(path.clone());
+                                    out.classified.push(ClassifiedWrite {
+                                        path: path.clone(),
+                                        class: WriteClass::FreshCreate,
+                                        bytes_at_risk: 0,
+                                        new_size: None,
+                                        is_link: true,
+                                    });
+                                }
+                                Ok(Some(meta2)) if meta2.kind == EntryKind::Symlink => {
+                                    let err = outcome.err().unwrap_or_else(|| {
+                                        checkpoint_format::error::refusal(
+                                            "restore/content-unmeasurable",
+                                            "no target could be read for an observed symbolic link",
+                                            checkpoint_format::JsonObject::from([(
+                                                "path",
+                                                checkpoint_format::JsonValue::from(path.as_str()),
+                                            )]),
+                                        )
+                                    });
+                                    out.overwrites.push(OverwriteRow {
+                                        path: path.clone(),
+                                        bytes_at_risk: meta2.len,
+                                        new_size: None,
+                                        is_link: true,
+                                    });
+                                    out.classified.push(ClassifiedWrite {
+                                        path: path.clone(),
+                                        class: WriteClass::Divergent,
+                                        bytes_at_risk: meta2.len,
+                                        new_size: None,
+                                        is_link: true,
+                                    });
+                                    out.write_refused.push(RefusedWrite {
+                                        path: path.clone(),
+                                        kind: RefusalKind::ContentUnmeasurableButWritable(err),
+                                    });
+                                }
+                                Ok(Some(_)) => {
+                                    let err = outcome.err().unwrap_or_else(|| {
+                                        checkpoint_format::error::refusal(
+                                            "fs/type-mismatch",
+                                            format!(
+                                                "{path:?} changed shape between observation and measurement; rooted execution refuses to write through an unstable path"
+                                            ),
+                                            checkpoint_format::JsonObject::from([(
+                                                "path",
+                                                checkpoint_format::JsonValue::from(path.as_str()),
+                                            )]),
+                                        )
+                                    });
+                                    out.write_refused.push(RefusedWrite {
+                                        path: path.clone(),
+                                        kind: RefusalKind::StructuralRefusal(err),
+                                    });
+                                }
+                                Err(e2) => {
+                                    out.write_refused.push(RefusedWrite {
+                                        path: path.clone(),
+                                        kind: RefusalKind::StructuralRefusal(e2),
+                                    });
+                                }
+                            },
+                        },
+                        EntryKind::Dir => unreachable!("handled above"),
+                        EntryKind::Other | EntryKind::Unknown => {
+                            // A special file (FIFO, socket, device) cannot be
+                            // rescued and cannot be overwritten: refuse before
+                            // the rescue or any delete, matching File writes.
+                            out.write_refused.push(RefusedWrite {
+                                path: path.clone(),
+                                kind: RefusalKind::StructuralRefusal(
+                                    checkpoint_fs::error::type_mismatch(
+                                        &path,
+                                        "regular file or symlink",
+                                        meta.kind.describe(),
+                                    ),
+                                ),
+                            });
+                        }
+                    }
                     continue;
                 }
                 let digest = match entry {

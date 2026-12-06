@@ -74,19 +74,25 @@ pub(super) fn render_take(
         );
     }
     for row in &announcement.overwrites {
-        lines.push(format!(
-            "  overwrite {} ({} bytes lost{}, {} bytes taken)",
-            row.path,
-            row.bytes_at_risk,
-            if row.is_link {
-                ", a link replaced by a file"
-            } else {
-                ""
-            },
-            row.new_size
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "?".to_string())
-        ));
+        let line = match (row.is_link, row.new_size) {
+            (false, Some(n)) => format!(
+                "  overwrite {} ({} bytes lost, {n} bytes taken)",
+                row.path, row.bytes_at_risk
+            ),
+            (true, Some(n)) => format!(
+                "  overwrite {} ({} bytes lost, a link replaced by a file, {n} bytes taken)",
+                row.path, row.bytes_at_risk
+            ),
+            (false, None) => format!(
+                "  overwrite {} ({} bytes lost, replaced by a link)",
+                row.path, row.bytes_at_risk
+            ),
+            (true, None) => format!(
+                "  overwrite {} ({} bytes lost, a link replaced by a link)",
+                row.path, row.bytes_at_risk
+            ),
+        };
+        lines.push(line);
     }
     // THE PROMISE, MEASURED RATHER THAN ASSERTED: reads the plan's own
     // delete list, so a take that had somehow acquired one would print
