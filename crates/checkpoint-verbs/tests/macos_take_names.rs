@@ -426,6 +426,7 @@ fn an_unsynced_abort_completion_points_back_to_the_original_tree() {
             &store.store_root,
             checkpoint_reconcile::VERB_TAKE,
             resolution,
+            &[],
         )
         .unwrap();
         let run = match resolution {

@@ -544,11 +544,16 @@ fn execute_restore_impl<S: RescueSink>(
         resolve_with: match verb {
             Some(verb) => {
                 use crate::describe::Resolution;
-                let finish = Resolution::Continue.render(verb, &[], false);
-                let abort = Resolution::Abort.render(verb, &[], false);
-                finish.describe(|finish| {
-                    abort.describe(|abort| format!("Run {finish} (or {abort})."))
-                })
+                let resolution = |resolution: Resolution| match &ctx.supersede {
+                    Some(intent) => resolution.render_for(verb, intent, &[], false),
+                    None => resolution.render(verb, &[], false),
+                };
+                let finish = resolution(Resolution::Continue);
+                let abort = resolution(Resolution::Abort);
+                match (finish.code(), abort.code()) {
+                    (Some(finish), Some(abort)) => format!("Run {finish} (or {abort})."),
+                    _ => format!("{} Alternatively, {}", finish.plain(), abort.plain()),
+                }
             }
             None => "Run the same command with `--continue` (or `--abort`).".to_string(),
         },

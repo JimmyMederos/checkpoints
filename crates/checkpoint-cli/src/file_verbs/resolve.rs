@@ -203,10 +203,21 @@ pub(crate) fn cmd_resolve(
 ) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
     let publisher = Publisher::open(&opened.root)?;
+    let yes = parsed.flag_bool("yes");
+    let confirm_unusual = parsed.flag_bool("confirm-unusual");
+    let dry_run = parsed.flag_bool("dry-run");
+    let retry_flags: Vec<_> = [
+        dry_run.then_some("--dry-run"),
+        yes.then_some("--yes"),
+        confirm_unusual.then_some("--confirm-unusual"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     // Everything below is a look until the restore itself starts: the record,
     // then the sources it names, are read and checked first.
-    let open = open_restore(&opened.root, verb, resolution)?;
-    check_root_exists(&open, resolution)?;
+    let open = open_restore(&opened.root, verb, resolution, &retry_flags)?;
+    check_root_exists(&open, resolution, &retry_flags)?;
     let run: RestoreRun = match resolution {
         Resolution::Continue => continue_run(&publisher, &open)?,
         Resolution::Abort => abort_run(&publisher, &open)?,
@@ -221,12 +232,9 @@ pub(crate) fn cmd_resolve(
     let command_label = command.copyable().unwrap_or(name);
     let headline = headline(&open, resolution, command_label);
     let target = &open.lineage.target;
-    let yes = parsed.flag_bool("yes");
-    let confirm_unusual = parsed.flag_bool("confirm-unusual");
-    let dry_run = parsed.flag_bool("dry-run");
     let preview_hint = checkpoint_reconcile::restore_command::preview_hint(
         verb,
-        None,
+        resolution.checkpoint(&open.intent),
         Some(resolution.flag()),
         checkpoint_reconcile::restore_command::Destination {
             accept_different_root,

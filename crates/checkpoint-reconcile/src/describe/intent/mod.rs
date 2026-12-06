@@ -641,7 +641,8 @@ pub(crate) fn record_completed_intent(
                 if [VERB_LOAD, VERB_TAKE, VERB_RESTORE_FILES]
                     .contains(&lineage.target.verb.as_str()) =>
             {
-                let command = resolution.render(&lineage.target.verb, &["--yes"], false);
+                let command =
+                    resolution.render_for(&lineage.target.verb, intent, &["--yes"], false);
                 detail.set("recover_flag", JsonValue::from(resolution.flag()));
                 detail.set("recover", JsonValue::from(command.plain()));
                 command.describe(|code| {

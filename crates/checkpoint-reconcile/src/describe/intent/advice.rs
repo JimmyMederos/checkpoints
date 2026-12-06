@@ -29,9 +29,46 @@ impl Resolution {
     }
 
     pub fn render(self, verb: &str, flags: &[&str], accept_different_root: bool) -> RestoreCommand {
+        self.render_target(verb, None, flags, accept_different_root)
+    }
+
+    pub fn checkpoint(self, intent: &RestoreIntent) -> Option<&str> {
+        match self {
+            Self::Continue => intent.lineage.as_ref().map(|lineage| {
+                let target = &lineage.target;
+                if target.target_ref.is_empty() {
+                    target.target_id.as_str()
+                } else {
+                    target.target_ref.as_str()
+                }
+            }),
+            Self::Abort if intent.rescue_ref != crate::NOTHING_TO_RESCUE => {
+                Some(intent.rescue_ref.as_str())
+            }
+            Self::Abort => None,
+        }
+    }
+
+    pub fn render_for(
+        self,
+        verb: &str,
+        intent: &RestoreIntent,
+        flags: &[&str],
+        accept_different_root: bool,
+    ) -> RestoreCommand {
+        self.render_target(verb, self.checkpoint(intent), flags, accept_different_root)
+    }
+
+    fn render_target(
+        self,
+        verb: &str,
+        reference: Option<&str>,
+        flags: &[&str],
+        accept_different_root: bool,
+    ) -> RestoreCommand {
         render(
             verb,
-            None,
+            reference,
             Some(self.flag()),
             flags,
             Destination {
@@ -264,7 +301,7 @@ pub fn interrupted_restore_advice(
                     None,
                     &["--yes"],
                     Destination {
-                        root: Some(Root::Explicit(Path::new(root))),
+                        root: Some(Root::Recorded(Path::new(root))),
                         ..Destination::default()
                     },
                 );
@@ -287,20 +324,19 @@ pub fn interrupted_restore_advice(
                           cannot write)";
     let recover = match &prior.lineage {
         Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE => {
-            let command = Resolution::Continue.render(verb, &[], false);
-            let instruction = command.describe(|code| {
-                format!("On Linux, you can finish the interrupted take with {code}.")
-            });
+            let command = Resolution::Continue.render_for(verb, prior, &[], false);
+            let instruction = command
+                .describe(|code| format!("you can finish the interrupted take with {code}."));
             format!(
-                "{instruction}\n{}",
+                "On Linux, {instruction}\n{}",
                 release_record_by_hand(prior, control_dir),
             )
         }
         Some(lineage) => {
-            let finish = Resolution::Continue.render(verb, &["--dry-run"], false);
-            let undo = Resolution::Abort.render(verb, &["--dry-run"], false);
-            let finish_confirmed = Resolution::Continue.render(verb, &["--yes"], false);
-            let undo_confirmed = Resolution::Abort.render(verb, &["--yes"], false);
+            let finish = Resolution::Continue.render_for(verb, prior, &["--dry-run"], false);
+            let undo = Resolution::Abort.render_for(verb, prior, &["--dry-run"], false);
+            let finish_confirmed = Resolution::Continue.render_for(verb, prior, &["--yes"], false);
+            let undo_confirmed = Resolution::Abort.render_for(verb, prior, &["--yes"], false);
             let scope_words = match &lineage.target.scope {
                 Some(paths) => format!("the {} path(s) it was taking", paths.len()),
                 None => "the tree".to_string(),
@@ -332,7 +368,13 @@ pub fn interrupted_restore_advice(
                     target_words(&lineage.target),
                 )
             } else {
-                finish.plain()
+                format!(
+                    "{} {}\n  {} {}",
+                    finish.plain(),
+                    finish_confirmed.plain(),
+                    undo.plain(),
+                    undo_confirmed.plain()
+                )
             };
             format!(
                 "{instructions}\n\
@@ -385,9 +427,10 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
             intent_file.display(),
         ),
         _ => format!(
-            "Look at the tree and move {} aside (rename it, keep it). {}",
-            intent_file.display(),
+            "{} Look at the tree and move {} aside (rename it, keep it). {}",
             heads.plain(),
+            intent_file.display(),
+            recover.plain(),
         ),
     };
     BlockedAdvice {

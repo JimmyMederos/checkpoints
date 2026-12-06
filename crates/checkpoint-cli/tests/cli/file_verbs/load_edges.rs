@@ -345,9 +345,11 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         }
     }
 
-    let no_command = |output: &str, guidance: &str| {
+    let no_command = |output: &str, required: &[&str]| {
         assert!(!output.contains("ckpt "), "{output:?}");
-        assert!(output.contains(guidance), "{output:?}");
+        for word in required {
+            assert!(output.contains(word), "missing {word:?} in {output:?}");
+        }
     };
     let unsafe_paths: &[&[u8]] = &[
         b"work-\xff",
@@ -362,44 +364,78 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
     for bytes in unsafe_paths {
         let value = OsStr::from_bytes(bytes);
         let root = temp.0.join(value);
-        std::fs::create_dir(&root).unwrap();
         let unsafe_store_dir = temp.0.join("stores").join(value);
-        for verb in ["load", "restore-files"] {
+        let test_on_disk = value.to_str().is_some() || cfg!(target_os = "linux");
+        if test_on_disk {
+            std::fs::create_dir(&root).unwrap();
+        }
+        for (verb, name) in [
+            ("load", "load verb"),
+            ("restore-files", "restore-files verb"),
+        ] {
             let hinted = |destination| preview_hint(verb, Some("main"), None, destination);
-            assert_eq!(
-                hinted(Destination {
-                    root: Some(Root::Explicit(&root)),
-                    ..Destination::default()
-                }),
-                "Rerun the same command with the same --root path you used."
-            );
-            assert_eq!(
-                hinted(Destination {
-                    root: Some(Root::WorkingDirectory(&root)),
-                    ..Destination::default()
-                }),
-                "Rerun the same command from the original working directory."
-            );
+            let preview_has = |hint: &str, arguments: &[&str]| {
+                no_command(hint, &[name, "checkpoint “main”", "--dry-run"]);
+                no_command(hint, arguments);
+            };
+            for (root, instruction) in [
+                (Root::Explicit(&root), "same --root path you used"),
+                (
+                    Root::WorkingDirectory(&root),
+                    "from the directory you originally ran it in",
+                ),
+            ] {
+                preview_has(
+                    &hinted(Destination {
+                        root: Some(root),
+                        ..Destination::default()
+                    }),
+                    &[instruction],
+                );
+            }
             with_invocation(Some(value), false, false, || {
-                no_command(
+                preview_has(
                     &hinted(Destination::default()),
-                    "same --store path you used",
+                    &["same --store path you used"],
                 );
                 no_command(
                     &preview_in_empty_dir("rescue"),
-                    "same --store path you used",
+                    &[
+                        "restore-files verb",
+                        "checkpoint “rescue”",
+                        "--dry-run",
+                        "--accept-different-root",
+                        "same --store path you used",
+                    ],
                 );
                 let advice = unreadable_intent_advice("test record", Path::new("/store/restore"));
-                no_command(&advice.recover, "same --store path you used");
+                no_command(
+                    &advice.recover,
+                    &[
+                        "heads verb",
+                        "--all",
+                        "load verb",
+                        "--yes",
+                        "same --store path you used",
+                    ],
+                );
                 for resolution in [Resolution::Continue, Resolution::Abort] {
                     for flags in [&[][..], &["--dry-run"], &["--yes"]] {
                         let suggestion = resolution.render(verb, flags, false);
                         assert!(suggestion.code().is_none());
-                        no_command(&suggestion.plain(), "same --store path you used");
+                        let plain = suggestion.plain();
+                        no_command(
+                            &plain,
+                            &[name, resolution.flag(), "same --store path you used"],
+                        );
+                        no_command(&plain, flags);
                     }
                 }
             });
 
+            if !test_on_disk {
+                continue;
+            }
             let hint = recover(&run(
                 &root,
                 &[
@@ -411,7 +447,14 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                     "--json",
                 ],
             ));
-            assert_eq!(hint, "Rerun the same command from the original working directory with the same --store path you used.");
+            preview_has(
+                &hint,
+                &[
+                    "--accept-different-root",
+                    "from the directory you originally ran it in",
+                    "same --store path you used",
+                ],
+            );
             if let Some(root) = root.to_str() {
                 let hint = recover(&run(
                     &temp.0,
@@ -424,9 +467,9 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         "--json",
                     ],
                 ));
-                assert_eq!(
-                    hint,
-                    "Rerun the same command with the same --root path you used."
+                preview_has(
+                    &hint,
+                    &["--accept-different-root", "same --root path you used"],
                 );
                 initialize(&unsafe_store_dir);
                 let store = unsafe_store_dir.join(".checkpoints");
@@ -443,27 +486,119 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         "--json",
                     ],
                 ));
-                assert_eq!(
-                    hint,
-                    "Rerun the same command with the same --root and --store paths you used."
+                preview_has(
+                    &hint,
+                    &[
+                        "--accept-different-root",
+                        "same --root and --store paths you used",
+                    ],
                 );
             }
         }
     }
-    for (reference, at) in [("main\t", "01234567"), ("main", "01234567\r")] {
-        no_command(
-            &preview_hint(
-                "load",
-                Some(reference),
-                None,
-                Destination {
-                    at: Some(at),
-                    ..Destination::default()
-                },
-            ),
-            "same command with the original arguments",
+    for (reference, at, selection) in [
+        ("main\t", "01234567", "checkpoint you originally selected"),
+        ("main", "01234567\r", "original --at selector"),
+    ] {
+        let hint = preview_hint(
+            "load",
+            Some(reference),
+            None,
+            Destination {
+                at: Some(at),
+                ..Destination::default()
+            },
         );
+        no_command(&hint, &["load verb", "--dry-run", selection]);
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
     }
+
+    // A real interrupted load, in a store whose path the formatter withholds.
+    let unsafe_project = temp.0.join("stores/work\rbackup");
+    let unsafe_store = unsafe_project.join(".checkpoints");
+    let store = unsafe_store.to_str().unwrap();
+    std::fs::write(
+        unsafe_project.join("work/one.txt"),
+        b"before the interrupted load",
+    )
+    .unwrap();
+    let crashed = super::support::run_crash(
+        &unsafe_project.join("work"),
+        "restore:mid-write",
+        &[
+            "load",
+            "main",
+            "--store",
+            store,
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert!(
+        crashed.stdout.contains("CRASH-POINT restore:mid-write"),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
+    let control = unsafe_store.join("restore");
+    let checkpoint_reconcile::RestoreInspection::Incomplete(mut intent) =
+        checkpoint_reconcile::inspect_intent(&control).unwrap()
+    else {
+        panic!("the interrupted load must have an intent");
+    };
+    for (action, mode, selector) in [
+        ("--continue", "--dry-run", "main"),
+        ("--abort", "--yes", intent.rescue_ref.as_str()),
+    ] {
+        let out = run(
+            &temp.0,
+            &[
+                "restore-files",
+                action,
+                mode,
+                "--accept-different-root",
+                "--store",
+                store,
+                "--json",
+            ],
+        );
+        assert!(
+            out.stdout.contains("restore/wrong-verb-for-record"),
+            "{}",
+            out.stdout
+        );
+        let hint = recover(&out);
+        no_command(
+            &hint,
+            &[
+                "load verb",
+                &format!("checkpoint “{selector}”"),
+                action,
+                mode,
+                "--accept-different-root",
+                "same --store path you used",
+            ],
+        );
+        assert!(!hint.contains("restore-files"), "{hint}");
+    }
+    intent.lineage = None;
+    checkpoint_reconcile::record_intent(&control, &intent).unwrap();
+    let legacy = recover(&run(
+        &temp.0,
+        &["load", "--continue", "--store", store, "--json"],
+    ));
+    no_command(
+        &legacy,
+        &[
+            &format!(
+                "load verb for checkpoint “{}” with --yes",
+                intent.rescue_head.as_deref().unwrap()
+            ),
+            "from the original directory (or with --root naming it)",
+            "same --store path you used",
+        ],
+    );
+    assert!(!legacy.contains("same --root"), "{legacy}");
 
     // Replay the actual legacy refusal after moving its record aside. The
     // working directory locates another store and is not the restore root.

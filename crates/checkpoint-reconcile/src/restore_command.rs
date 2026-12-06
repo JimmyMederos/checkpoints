@@ -51,6 +51,7 @@ pub fn with_invocation<T>(
 pub enum Root<'a> {
     Explicit(&'a Path),
     WorkingDirectory(&'a Path),
+    Recorded(&'a Path),
     Template(&'static str),
 }
 
@@ -76,7 +77,7 @@ pub struct RestoreCommand(Suggestion);
 
 enum Suggestion {
     Copyable(String),
-    Guidance(&'static str),
+    Guidance(String),
 }
 
 impl RestoreCommand {
@@ -105,13 +106,14 @@ impl RestoreCommand {
     pub fn plain(&self) -> String {
         match &self.0 {
             Suggestion::Copyable(shell) => shell.clone(),
-            Suggestion::Guidance(message) => (*message).to_owned(),
+            Suggestion::Guidance(message) => message.clone(),
         }
     }
 }
 
 /// The shared builder for load, restore-files, and their recovery commands.
-/// `action` is a recovery flag. The record supplies the root for these forms.
+/// With a recovery `action`, `reference` describes the recorded checkpoint in
+/// prose. Recovery takes its checkpoint and root from the record, with no operands.
 pub fn render(
     verb: &str,
     reference: Option<&str>,
@@ -140,25 +142,77 @@ fn render_with_invocation(
     invocation: &Invocation,
 ) -> RestoreCommand {
     let root = destination.root.map(|root| match root {
-        Root::Explicit(path) | Root::WorkingDirectory(path) => path.as_os_str(),
+        Root::Explicit(path) | Root::WorkingDirectory(path) | Root::Recorded(path) => {
+            path.as_os_str()
+        }
         Root::Template(name) => OsStr::new(name),
     });
+    let at = destination.at.filter(|value| !value.is_empty());
+    let accept_different_root = destination.accept_different_root
+        || (invocation.accept_different_root && matches!(verb, "load" | "restore-files" | "take"));
     let fallback = || {
-        RestoreCommand(Suggestion::Guidance(match (destination.root, invocation.store.is_some()) {
-            (Some(Root::WorkingDirectory(_)), true) =>
-                "Rerun the same command from the original working directory with the same --store path you used.",
-            (Some(Root::WorkingDirectory(_)), false) =>
-                "Rerun the same command from the original working directory.",
-            (Some(Root::Explicit(_)), true) =>
-                "Rerun the same command with the same --root and --store paths you used.",
-            (Some(Root::Explicit(_)), false) =>
-                "Rerun the same command with the same --root path you used.",
-            (_, true) => "Rerun the same command with the same --store path you used.",
-            (_, false) => "Rerun the same command with the original arguments.",
-        }))
+        let mut guidance = if printable(verb) {
+            format!("Run the {verb} verb")
+        } else {
+            "Run the intended restore verb".to_owned()
+        };
+        match reference.filter(|reference| !reference.is_empty()) {
+            Some(reference) if printable(reference) => {
+                guidance.push_str(&format!(" for checkpoint “{reference}”"));
+            }
+            _ if action.is_some() => guidance.push_str(" for the recorded interruption"),
+            Some(_) => guidance.push_str(" for the checkpoint you originally selected"),
+            None if matches!(verb, "load" | "restore-files" | "take") => {
+                guidance.push_str(" for the current checkpoint");
+            }
+            None => {}
+        }
+        let modes: Vec<_> = action
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(accept_different_root.then_some("--accept-different-root"))
+            .filter(|mode| printable(mode))
+            .collect();
+        if !modes.is_empty() {
+            guidance.push_str(" with ");
+            guidance.push_str(&modes.join(", "));
+        }
+        if let Some(at) = at {
+            if printable(at) {
+                guidance.push_str(&format!(", setting --at to “{at}”"));
+            } else {
+                guidance.push_str(", supplying the original --at selector");
+            }
+        }
+        match destination.root {
+            Some(Root::WorkingDirectory(_)) => {
+                guidance.push_str(" from the directory you originally ran it in");
+            }
+            Some(Root::Recorded(_)) => {
+                guidance.push_str(" from the original directory (or with --root naming it)");
+            }
+            Some(Root::Template(root)) if printable(root) => {
+                guidance.push_str(&format!(", setting --root to {root}"));
+            }
+            Some(Root::Template(_)) => guidance.push_str(", supplying the intended --root"),
+            _ => {}
+        }
+        match (
+            matches!(destination.root, Some(Root::Explicit(_))),
+            invocation.store.is_some(),
+        ) {
+            (true, true) => {
+                guidance.push_str(", passing the same --root and --store paths you used")
+            }
+            (true, false) => guidance.push_str(", passing the same --root path you used"),
+            (false, true) => guidance.push_str(", passing the same --store path you used"),
+            (false, false) => {}
+        }
+        guidance.push_str(". Some arguments cannot be printed safely here.");
+        RestoreCommand(Suggestion::Guidance(guidance))
     };
     let mut shell = format!("ckpt {verb}");
-    if let Some(reference) = reference {
+    if let Some(reference) = reference.filter(|_| action.is_none()) {
         shell.push(' ');
         if !reference.is_empty()
             && !reference.starts_with('-')
@@ -184,13 +238,11 @@ fn render_with_invocation(
             shell.push_str(&format!(" --{flag}={}", shell_quote(path)));
         }
     }
-    if let Some(at) = destination.at.filter(|value| !value.is_empty()) {
+    if let Some(at) = at {
         shell.push_str(" --at ");
         shell.push_str(&shell_quote(at));
     }
-    if destination.accept_different_root
-        || (invocation.accept_different_root && matches!(verb, "load" | "restore-files" | "take"))
-    {
+    if accept_different_root {
         shell.push_str(" --accept-different-root");
     }
     for flag in flags {
@@ -199,11 +251,15 @@ fn render_with_invocation(
     }
     // Terminal line discipline can rewrite control characters as a command is
     // pasted, even inside shell quotes. Only publish an entirely copyable line.
-    if shell.chars().any(char::is_control) {
+    if !printable(&shell) {
         fallback()
     } else {
         RestoreCommand(Suggestion::Copyable(shell))
     }
+}
+
+fn printable(value: &str) -> bool {
+    !value.chars().any(char::is_control)
 }
 
 pub fn preview_hint(

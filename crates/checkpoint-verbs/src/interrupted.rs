@@ -325,6 +325,7 @@ pub fn open_restore(
     store_root: &Path,
     verb: &str,
     resolution: Resolution,
+    retry_flags: &[&str],
 ) -> Result<OpenRestore, CheckpointError> {
     let command = resolution.render(verb, &[], false);
     let description = command
@@ -376,7 +377,7 @@ pub fn open_restore(
                         store_root,
                     ));
                 }
-                let correct = resolution.render(other, &[], false);
+                let correct = resolution.render_for(other, &prior, retry_flags, false);
                 let hint = correct.describe(|code| format!("Resolve it with {code}."));
                 return Err(refusal(
                     "restore/wrong-verb-for-record",
@@ -409,10 +410,11 @@ pub fn open_restore(
 pub fn check_root_exists(
     open: &OpenRestore,
     resolution: Resolution,
+    retry_flags: &[&str],
 ) -> Result<(), CheckpointError> {
     let root = open.root();
     let verb = &open.lineage.target.verb;
-    let command = resolution.render(verb, &[], false);
+    let command = resolution.render_for(verb, &open.intent, retry_flags, false);
     let retry = command.describe(|code| format!("Run {code} again."));
     let problem = match std::fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => return Ok(()),
@@ -574,10 +576,10 @@ pub fn continue_run(
     let verb = &target.verb;
     let id = &target.target_id;
     let command = Resolution::Continue
-        .render(verb, &[], false)
+        .render_for(verb, &open.intent, &[], false)
         .code()
         .unwrap_or_else(|| "Continuing the restore".to_owned());
-    let abort = Resolution::Abort.render(verb, &[], false);
+    let abort = Resolution::Abort.render_for(verb, &open.intent, &[], false);
     let abort_hint = abort.describe(|code| {
         format!("{code} puts the tree back from the rescue copy without needing the target.")
     });
@@ -688,7 +690,7 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
     let target = &open.lineage.target;
     let verb = &target.verb;
     let blobs = BlobReader::new(publisher.paths());
-    let finish = Resolution::Continue.render(verb, &[], false);
+    let finish = Resolution::Continue.render_for(verb, &open.intent, &[], false);
     let instruction =
         finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
     let by_hand = format!("{instruction} {}", open.by_hand);

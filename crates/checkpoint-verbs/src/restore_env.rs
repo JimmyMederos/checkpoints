@@ -168,11 +168,12 @@ pub fn restore_env(
                         );
                         let load =
                             render("load", Some("<head>"), None, &[], Destination::default());
-                        JsonValue::from(files.describe(|files| {
-                            load.describe(|load| format!(
+                        JsonValue::from(match (files.code(), load.code()) {
+                            (Some(files), Some(load)) => format!(
                                 "{files} or {load}, which restores files as part of loading a save file."
-                            ))
-                        }))
+                            ),
+                            _ => format!("{} Alternatively, {}", files.plain(), load.plain()),
+                        })
                     } else {
                         JsonValue::Null
                     },
