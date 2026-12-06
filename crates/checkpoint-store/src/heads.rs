@@ -63,10 +63,10 @@
 //! `rewound-save:rescue-created-head-unmoved` live around head calls).
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::heads::{decode_current_head, decode_head, head_filename};
+use checkpoint_format::heads::{decode_current_head, head_filename};
 use checkpoint_format::layout::CURRENT_HEAD_FILE;
 use checkpoint_format::{
-    canonical_bytes, parse_json, CheckpointError, JsonObject, JsonValue, RecordId,
+    canonical_bytes, parse_iso_ms_utc, parse_json, CheckpointError, JsonObject, JsonValue, RecordId,
 };
 use checkpoint_fs::ByteBudget;
 
@@ -274,19 +274,43 @@ impl<'a> HeadStore<'a> {
         crate::record::durable_write_via_tmp_verified(self.publisher, rel, &bytes, HEAD_BUDGET)
     }
 
-    /// Validate a raw head snapshot and return its canonical bytes without
-    /// touching disk. Enforces canonical `checkpoint_id`, canonical JSON
-    /// encoding, `HEAD_BUDGET` size limit, strict head shape (`decode_head`),
-    /// embedded `name` matching `name`, and typed optional rescue/workspace
-    /// metadata (`rescue`, `workspace`, `reclaimed_at`). Unknown extra fields
-    /// are preserved verbatim.
-    fn validate_raw_head(
+    /// Prepare and validate a raw head snapshot without touching disk. Sets
+    /// `name` to the target spelling (matching `create` and STORE-FORMAT V10,
+    /// where a head file's embedded `name` may disagree with its filename),
+    /// enforces a canonical `checkpoint_id`, validates GC-retention metadata
+    /// (`rescue`, `workspace`, and `reclaimed_at` via `parse_iso_ms_utc`),
+    /// encodes canonical JSON, and enforces `HEAD_BUDGET`. All other fields
+    /// (known or unknown) are preserved verbatim.
+    fn prepare_raw_head(
         name: &str,
         rel: &str,
         raw: &JsonObject,
-    ) -> Result<Vec<u8>, CheckpointError> {
+    ) -> Result<(JsonObject, Vec<u8>), CheckpointError> {
         RecordId::from_json_field(raw.get("checkpoint_id"))?;
-        let bytes = canonical_bytes(&JsonValue::Object(raw.clone()))?;
+        if let Some(rescue) = raw.get("rescue") {
+            if !matches!(rescue, JsonValue::Bool(_)) {
+                return Err(bad_head_shape("rescue", "a boolean"));
+            }
+        }
+        if let Some(workspace) = raw.get("workspace") {
+            if workspace.as_str().is_none() {
+                return Err(bad_head_shape("workspace", "a string"));
+            }
+        }
+        if let Some(reclaimed_at) = raw.get("reclaimed_at") {
+            if !reclaimed_at
+                .as_str()
+                .is_some_and(|text| parse_iso_ms_utc(text).is_some())
+            {
+                return Err(bad_head_shape(
+                    "reclaimed_at",
+                    "an ISO-8601 UTC timestamp string",
+                ));
+            }
+        }
+        let mut head = raw.clone();
+        head.set("name", JsonValue::from(name));
+        let bytes = canonical_bytes(&JsonValue::Object(head.clone()))?;
         if bytes.len() as u64 > HEAD_BUDGET.bytes {
             return Err(checkpoint_fs::error::budget_exceeded(
                 rel,
@@ -295,40 +319,7 @@ impl<'a> HeadStore<'a> {
                 HEAD_BUDGET.bytes,
             ));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            refusal(
-                "json/invalid-utf8",
-                "input is not valid UTF-8",
-                JsonObject::new(),
-            )
-        })?;
-        let decoded = decode_head(text)?;
-        if decoded.name != name {
-            return Err(refusal(
-                "head/bad-shape",
-                format!(
-                    "head field \"name\" ({:?}) does not match head name {name:?}",
-                    decoded.name
-                ),
-                JsonObject::from([
-                    ("field", JsonValue::from("name")),
-                    ("expected", JsonValue::from(name)),
-                ]),
-            ));
-        }
-        if let Some(rescue) = raw.get("rescue") {
-            if !matches!(rescue, JsonValue::Bool(_)) {
-                return Err(bad_head_shape("rescue", "a boolean"));
-            }
-        }
-        for field in ["workspace", "reclaimed_at"] {
-            if let Some(value) = raw.get(field) {
-                if value.as_str().is_none() {
-                    return Err(bad_head_shape(field, "a string"));
-                }
-            }
-        }
-        Ok(bytes)
+        Ok((head, bytes))
     }
 
     /// Preflight check for [`Self::restore_raw`] without touching disk, so
@@ -340,19 +331,20 @@ impl<'a> HeadStore<'a> {
         raw: &JsonObject,
     ) -> Result<(), CheckpointError> {
         let rel = self.rel_for(name)?;
-        Self::validate_raw_head(name, &rel, raw)?;
+        Self::prepare_raw_head(name, &rel, raw)?;
         Ok(())
     }
 
-    /// Restore a raw head object verbatim from a snapshot (used by undo/redo
-    /// when recreating a head). Preserves every field — `workspace`,
-    /// `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move metadata,
-    /// and any unknown extra fields — while enforcing the same name,
-    /// existence, alias, unreadable-head, schema, canonical-JSON, and budget
-    /// checks as any other head write.
+    /// Restore a raw head object from a snapshot (used by undo/redo when
+    /// recreating a head). Sets `name` to the target spelling (STORE-FORMAT
+    /// V10) and preserves every other field — `workspace`, `reclaimed_at`,
+    /// `created_at`, `updated_at`, `rescue`, move metadata, and any unknown
+    /// extra fields — while enforcing the name rule, absence/alias/unreadable
+    /// checks, canonical `checkpoint_id`, typed GC retention metadata,
+    /// canonical JSON, and `HEAD_BUDGET`.
     pub fn restore_raw(&self, name: &str, raw: &JsonObject) -> Result<JsonObject, CheckpointError> {
         let rel = self.rel_for(name)?;
-        let bytes = Self::validate_raw_head(name, &rel, raw)?;
+        let (head, bytes) = Self::prepare_raw_head(name, &rel, raw)?;
         // THE WRITE-PERMISSION ANSWER: proceed only when
         // absence was genuinely observed; any unreadable state or alias propagates.
         if self.exists(name)? {
@@ -363,7 +355,7 @@ impl<'a> HeadStore<'a> {
             ));
         }
         crate::record::durable_write_via_tmp_verified(self.publisher, &rel, &bytes, HEAD_BUDGET)?;
-        Ok(raw.clone())
+        Ok(head)
     }
 
     /// Mint a head at `checkpoint_id`

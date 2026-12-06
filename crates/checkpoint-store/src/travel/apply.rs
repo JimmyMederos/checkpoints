@@ -59,9 +59,10 @@ impl ApplyReceipt {
 /// set_promoted through [`HeadStore`], then set_current iff the snapshot
 /// names a current head that exists and differs.
 ///
-/// Recreated heads are restored verbatim from the snapshot (preserving
-/// `workspace`, `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move
-/// metadata, and any unknown extra fields); moves ride `reason: "undo"`.
+/// Recreated heads are restored from the snapshot with `name` set to the
+/// target spelling (preserving `workspace`, `reclaimed_at`, `created_at`,
+/// `updated_at`, `rescue`, move metadata, and any unknown extra fields);
+/// moves ride `reason: "undo"`.
 pub fn apply_head_state(
     heads: &HeadStore<'_>,
     heads_reader: &HeadStoreReader,

@@ -10,24 +10,23 @@
 use std::sync::Mutex;
 
 use super::support::{apply_snapshot, payload, save, save_on, Store, FIXED_MS};
-use checkpoint_format::heads::{assert_head_name, head_filename, MAX_HEAD_NAME_LEN};
+use checkpoint_format::heads::head_filename;
 use checkpoint_format::{canonicalize, iso_ms_utc, JsonObject, JsonValue};
 use checkpoint_history::StoreReader;
 use checkpoint_store::{
-    checkpoint, delete_head, fork, garbage_collect, overwrite_head, redo, rescue_head_name, undo,
-    CheckpointArgs, CreateOptions, ForkArgs, GcRequest, HeadStore, MoveOptions, OverwriteArgs,
-    REWIND_CONFIRM_LIMIT,
+    checkpoint, delete_head, fork, garbage_collect, overwrite_head, redo, undo, CheckpointArgs,
+    CreateOptions, ForkArgs, GcRequest, HeadStore, MoveOptions, OverwriteArgs,
 };
 
-const DAY_MS: u64 = 86_400_000;
+pub(super) const DAY_MS: u64 = 86_400_000;
 static GC_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-fn head_file_bytes(store: &Store, name: &str) -> Vec<u8> {
+pub(super) fn head_file_bytes(store: &Store, name: &str) -> Vec<u8> {
     let encoded = head_filename(name).unwrap();
     std::fs::read(store.root.join("heads").join(encoded)).unwrap()
 }
 
-fn with_gc_now<T>(now_ms: u64, run: impl FnOnce() -> T) -> T {
+pub(super) fn with_gc_now<T>(now_ms: u64, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -407,6 +406,147 @@ fn fork_overwrite_and_checkpoint_undo_redo_preserve_exact_heads() {
 }
 
 #[test]
+fn undo_delete_restores_v10_mismatched_name_and_legacy_shapes_without_blocking_stack() {
+    let store = Store::new("undo-delete-v10-legacy");
+    let first = save(&store, "one", "t1");
+    let second = save(&store, "two", "t2");
+    let tip = second.record.id().into_string();
+
+    // 1. STORE-FORMAT V10 scenario: `cp heads/main.json heads/backup.json`
+    //    leaves embedded `"name": "main"` inside `heads/backup.json`.
+    let main_path = store.root.join("heads/main.json");
+    let backup_path = store.root.join("heads/backup.json");
+    std::fs::copy(&main_path, &backup_path).unwrap();
+    assert_eq!(
+        store.read_head_json("backup").unwrap().get("name"),
+        Some(&JsonValue::from("main"))
+    );
+
+    delete_head(&store.publisher(), || FIXED_MS + 10_000, "backup", false).unwrap();
+    assert!(store.read_head_json("backup").is_none());
+
+    // Undo MUST succeed (not refuse head/bad-shape), recreate `backup` with
+    // `name: "backup"`, keep its other fields, and leave older journal entries
+    // reachable behind it.
+    undo(&store.publisher(), || FIXED_MS + 20_000, false).unwrap();
+    let backup = store.read_head_json("backup").unwrap();
+    assert_eq!(backup.get("name"), Some(&JsonValue::from("backup")));
+    assert_eq!(
+        backup.get("checkpoint_id"),
+        Some(&JsonValue::from(tip.as_str()))
+    );
+    assert_eq!(
+        backup.get("previous_checkpoint_id"),
+        Some(&JsonValue::from(first.record.id().as_str()))
+    );
+
+    // Undo stack is NOT wedged: stepping further back reaches the older save on `main`.
+    undo(&store.publisher(), || FIXED_MS + 30_000, true).unwrap();
+    assert_eq!(
+        store
+            .read_head_json("main")
+            .unwrap()
+            .get("checkpoint_id")
+            .and_then(JsonValue::as_str),
+        Some(first.record.id().as_str())
+    );
+    // Redo back to `second` so both saves are in place for the remaining checks.
+    redo(&store.publisher(), || FIXED_MS + 35_000).unwrap();
+
+    // 2. Minimal head accepted by main: only `name` + `checkpoint_id`
+    //    (missing `promoted`, `forked_from`, `created_at`, `updated_at`).
+    let minimal = JsonObject::from([
+        ("name", JsonValue::from("minimal")),
+        ("checkpoint_id", JsonValue::from(tip.as_str())),
+    ]);
+    std::fs::write(
+        store.root.join("heads/minimal.json"),
+        canonicalize(&JsonValue::Object(minimal)).unwrap(),
+    )
+    .unwrap();
+    delete_head(&store.publisher(), || FIXED_MS + 40_000, "minimal", false).unwrap();
+    undo(&store.publisher(), || FIXED_MS + 45_000, false).unwrap();
+    let restored_min = store.read_head_json("minimal").unwrap();
+    assert_eq!(restored_min.get("name"), Some(&JsonValue::from("minimal")));
+    assert_eq!(
+        restored_min.get("checkpoint_id"),
+        Some(&JsonValue::from(tip.as_str()))
+    );
+
+    // 2b. A journal snapshot entry missing `name` altogether (e.g. from a
+    //     hand-built snapshot) also restores with `name` set to the target.
+    let nameless_state = JsonObject::from([
+        (
+            "heads",
+            JsonValue::Object(JsonObject::from([(
+                "nameless",
+                JsonValue::Object(JsonObject::from([(
+                    "checkpoint_id",
+                    JsonValue::from(tip.as_str()),
+                )])),
+            )])),
+        ),
+        ("current", JsonValue::from("main")),
+    ]);
+    apply_snapshot(&store, &nameless_state).unwrap();
+    let restored_nameless = store.read_head_json("nameless").unwrap();
+    assert_eq!(
+        restored_nameless.get("name"),
+        Some(&JsonValue::from("nameless"))
+    );
+    assert_eq!(
+        restored_nameless.get("checkpoint_id"),
+        Some(&JsonValue::from(tip.as_str()))
+    );
+
+    // 3. Legacy/foreign field types accepted by main: wrong embedded `name`,
+    //    non-boolean `promoted`, non-string `forked_from`, null move fields,
+    //    missing timestamps, plus extra unknown field.
+    let legacy = JsonObject::from([
+        ("name", JsonValue::from("wrong-name")),
+        ("checkpoint_id", JsonValue::from(tip.as_str())),
+        ("promoted", JsonValue::Int(1)),
+        ("forked_from", JsonValue::Int(7)),
+        ("previous_checkpoint_id", JsonValue::Null),
+        ("last_move_reason", JsonValue::Null),
+        ("custom", JsonValue::from("preserved")),
+    ]);
+    std::fs::write(
+        store.root.join("heads/legacy-shape.json"),
+        canonicalize(&JsonValue::Object(legacy)).unwrap(),
+    )
+    .unwrap();
+    delete_head(
+        &store.publisher(),
+        || FIXED_MS + 50_000,
+        "legacy-shape",
+        false,
+    )
+    .unwrap();
+    undo(&store.publisher(), || FIXED_MS + 55_000, false).unwrap();
+    let restored_legacy = store.read_head_json("legacy-shape").unwrap();
+    assert_eq!(
+        restored_legacy.get("name"),
+        Some(&JsonValue::from("legacy-shape"))
+    );
+    assert_eq!(restored_legacy.get("promoted"), Some(&JsonValue::Int(1)));
+    assert_eq!(
+        restored_legacy.get("custom"),
+        Some(&JsonValue::from("preserved"))
+    );
+
+    // Store listing works cleanly across all restored heads.
+    let listed = StoreReader::new(&store.root).heads.list().unwrap();
+    let listed_names: Vec<&str> = listed
+        .iter()
+        .filter_map(|h| h.as_object()?.get("name")?.as_str())
+        .collect();
+    assert!(listed_names.contains(&"backup"), "{listed_names:?}");
+    assert!(listed_names.contains(&"minimal"), "{listed_names:?}");
+    assert!(listed_names.contains(&"legacy-shape"), "{listed_names:?}");
+}
+
+#[test]
 fn apply_head_state_validates_recreated_head_before_any_write() {
     let store = Store::new("validate-before-write");
     let saved = save(&store, "a", "t1");
@@ -429,42 +569,6 @@ fn apply_head_state_validates_recreated_head_before_any_write() {
     };
 
     let cases: Vec<(&str, JsonObject, &str)> = vec![
-        (
-            "mismatched-name",
-            {
-                let mut h = valid_base("other");
-                h.set("name", JsonValue::from("wrong"));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "non-bool-promoted",
-            {
-                let mut h = valid_base("bad-promoted");
-                h.set("promoted", JsonValue::from("yes"));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "missing-created-at",
-            {
-                let mut h = valid_base("no-created");
-                h.remove("created_at");
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "missing-updated-at",
-            {
-                let mut h = valid_base("no-updated");
-                h.remove("updated_at");
-                h
-            },
-            "head/bad-shape",
-        ),
         (
             "bad-rescue-type",
             {
@@ -493,6 +597,24 @@ fn apply_head_state_validates_recreated_head_before_any_write() {
             "head/bad-shape",
         ),
         (
+            "unparseable-reclaimed-at",
+            {
+                let mut h = valid_base("bad-reclaimed-ts");
+                h.set("reclaimed_at", JsonValue::from("not-a-timestamp"));
+                h
+            },
+            "head/bad-shape",
+        ),
+        (
+            "impossible-calendar-reclaimed-at",
+            {
+                let mut h = valid_base("bad-reclaimed-feb31");
+                h.set("reclaimed_at", JsonValue::from("2026-02-31T00:00:00.000Z"));
+                h
+            },
+            "head/bad-shape",
+        ),
+        (
             "oversized-head",
             {
                 let mut h = valid_base("too-big");
@@ -508,9 +630,7 @@ fn apply_head_state_validates_recreated_head_before_any_write() {
         let before_victim = head_file_bytes(&store, "victim");
         let target_name = format!("zzz-{label}");
         let mut bad = bad_head;
-        if label != "mismatched-name" {
-            bad.set("name", JsonValue::from(target_name.as_str()));
-        }
+        bad.set("name", JsonValue::from(target_name.as_str()));
         // Pair an earlier valid Delete with the later invalid Create: the
         // preflight check must refuse before `victim` is deleted.
         let state = JsonObject::from([
@@ -528,242 +648,4 @@ fn apply_head_state_validates_recreated_head_before_any_write() {
         assert_eq!(store.head_names_on_disk(), before_heads, "{label}");
         assert_eq!(head_file_bytes(&store, "victim"), before_victim, "{label}");
     }
-}
-
-#[test]
-fn long_head_rewound_save_and_overwrite_succeed_within_name_limit() {
-    let store = Store::new("long-head-rescues");
-    let baseline = save(&store, "base", "t0");
-
-    for (len, ch) in [(120_usize, 'a'), (MAX_HEAD_NAME_LEN, 'b')] {
-        let long_head: String = std::iter::repeat_n(ch, len).collect();
-        assert_head_name(&long_head).unwrap();
-
-        let first = save_on(&store, &long_head, &format!("{ch}-one"), "t1");
-        save_on(&store, &long_head, &format!("{ch}-two"), "t2");
-
-        // 1. Rewound save on a 120- or 128-char head must succeed and mint a
-        //    valid rescue head <= 128 chars.
-        store.with_heads(|heads| {
-            heads
-                .move_head(
-                    &long_head,
-                    first.record.id().as_str(),
-                    &MoveOptions {
-                        reason: "manual-rewind",
-                    },
-                )
-                .unwrap();
-        });
-        let rewound = save_on(&store, &long_head, &format!("{ch}-three"), "t3");
-        let rewound_rescue = rewound.rescue_head.expect("rewound save mints rescue");
-        assert!(
-            rewound_rescue.len() <= MAX_HEAD_NAME_LEN,
-            "len={} name={rewound_rescue}",
-            rewound_rescue.len()
-        );
-        assert_head_name(&rewound_rescue).unwrap();
-        let rescue_bytes = head_file_bytes(&store, &rewound_rescue);
-
-        // Undo + redo round-trip on the rewound save of the long head.
-        undo(&store.publisher(), || FIXED_MS + 10_000, false).unwrap();
-        assert!(store.read_head_json(&rewound_rescue).is_none());
-        redo(&store.publisher(), || FIXED_MS + 20_000).unwrap();
-        assert_eq!(head_file_bytes(&store, &rewound_rescue), rescue_bytes);
-
-        // 2. Overwrite ceremony preview and confirmed overwrite on the long
-        //    head must succeed — including a second overwrite on the same day.
-        let preview = overwrite_head(
-            &store.publisher(),
-            || FIXED_MS,
-            &OverwriteArgs::new(&long_head, baseline.record.id().as_str(), false),
-        )
-        .unwrap_err();
-        assert_eq!(preview.code, "ceremony/confirmation-required");
-        let preview_rescue = preview
-            .detail
-            .get("consequence")
-            .and_then(JsonValue::as_object)
-            .and_then(|c| c.get("rescue_head"))
-            .and_then(JsonValue::as_str)
-            .unwrap();
-        assert!(preview_rescue.len() <= MAX_HEAD_NAME_LEN);
-        assert_head_name(preview_rescue).unwrap();
-
-        let first_ow = overwrite_head(
-            &store.publisher(),
-            || FIXED_MS,
-            &OverwriteArgs::new(&long_head, baseline.record.id().as_str(), true),
-        )
-        .unwrap();
-        let ow_name_1 = first_ow
-            .rescue_head
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .unwrap()
-            .to_string();
-        assert_eq!(ow_name_1, preview_rescue);
-        assert!(ow_name_1.len() <= MAX_HEAD_NAME_LEN);
-        assert_head_name(&ow_name_1).unwrap();
-
-        let second_ow = overwrite_head(
-            &store.publisher(),
-            || FIXED_MS,
-            &OverwriteArgs::new(&long_head, first.record.id().as_str(), true),
-        )
-        .unwrap();
-        let ow_name_2 = second_ow
-            .rescue_head
-            .get("name")
-            .and_then(JsonValue::as_str)
-            .unwrap()
-            .to_string();
-        assert_ne!(ow_name_2, ow_name_1);
-        assert!(ow_name_2.len() <= MAX_HEAD_NAME_LEN);
-        assert_head_name(&ow_name_2).unwrap();
-    }
-}
-
-#[test]
-fn rescue_head_name_boundaries_uniqueness_determinism_and_exhaustion() {
-    let store = Store::new("rescue-name-boundaries");
-    let saved = save(&store, "a", "t1");
-    let tip = saved.record.id().as_str().to_string();
-
-    store.with_heads(|heads| {
-        // Basis lengths up to 115 stay unshortened (`pre-<basis>-0817` <= 124,
-        // leaving room for `-999` up to 128).
-        for len in [1_usize, 4, 114, 115] {
-            let basis = "a".repeat(len);
-            let name = rescue_head_name(&heads, &basis, || FIXED_MS).unwrap();
-            assert_eq!(name, format!("pre-{basis}-0817"));
-            assert!(name.len() <= MAX_HEAD_NAME_LEN - 4);
-            assert_head_name(&format!("{name}-999")).unwrap();
-        }
-
-        // Basis lengths >= 116 are deterministically shortened and still leave
-        // room for `-999` within 128 chars.
-        for len in [116_usize, 119, 120, 127, 128, 200] {
-            let basis = "b".repeat(len);
-            let first = rescue_head_name(&heads, &basis, || FIXED_MS).unwrap();
-            let second = rescue_head_name(&heads, &basis, || FIXED_MS).unwrap();
-            assert_eq!(first, second, "must be deterministic at len={len}");
-            assert!(first.starts_with("pre-"));
-            assert!(first.ends_with("-0817"));
-            assert!(
-                first.len() <= MAX_HEAD_NAME_LEN - 4,
-                "len={len} produced {} ({} chars)",
-                first,
-                first.len()
-            );
-            assert_head_name(&first).unwrap();
-            assert_head_name(&format!("{first}-999")).unwrap();
-        }
-
-        // Distinct 128-char heads sharing their first 127 chars produce
-        // distinct deterministic rescue bases.
-        let h1 = format!("{}1", "x".repeat(127));
-        let h2 = format!("{}2", "x".repeat(127));
-        let r1 = rescue_head_name(&heads, &h1, || FIXED_MS).unwrap();
-        let r2 = rescue_head_name(&heads, &h2, || FIXED_MS).unwrap();
-        assert_ne!(r1, r2);
-        assert_head_name(&r1).unwrap();
-        assert_head_name(&r2).unwrap();
-
-        // Slash right at the truncation boundary produces a clean valid name.
-        let slash_at_cut = format!("{}/tail{}", "a".repeat(105), "c".repeat(18));
-        assert_head_name(&slash_at_cut).unwrap();
-        let slash_rescue = rescue_head_name(&heads, &slash_at_cut, || FIXED_MS).unwrap();
-        assert!(!slash_rescue.contains("/-"));
-        assert!(slash_rescue.len() <= MAX_HEAD_NAME_LEN - 4);
-        assert_head_name(&slash_rescue).unwrap();
-
-        // Non-ASCII long basis sanitizes and truncates cleanly.
-        let unicode_basis = "é".repeat(150);
-        let unicode_rescue = rescue_head_name(&heads, &unicode_basis, || FIXED_MS).unwrap();
-        assert!(unicode_rescue.len() <= MAX_HEAD_NAME_LEN - 4);
-        assert_head_name(&unicode_rescue).unwrap();
-
-        // Collision loop for a 128-char basis reaches -999 (exactly 128 chars)
-        // and then refuses head/name-exhausted (never head/bad-name).
-        let max_basis = "z".repeat(MAX_HEAD_NAME_LEN);
-        let base = rescue_head_name(&heads, &max_basis, || FIXED_MS).unwrap();
-        assert_eq!(base.len(), MAX_HEAD_NAME_LEN - 4);
-        heads
-            .create(&base, &tip, &CreateOptions::default())
-            .unwrap();
-        let next = rescue_head_name(&heads, &max_basis, || FIXED_MS).unwrap();
-        assert_eq!(next, format!("{base}-2"));
-        assert_head_name(&next).unwrap();
-
-        for counter in 2..(REWIND_CONFIRM_LIMIT - 1) {
-            heads
-                .create(
-                    &format!("{base}-{counter}"),
-                    &tip,
-                    &CreateOptions::default(),
-                )
-                .unwrap();
-        }
-        let last_slot = rescue_head_name(&heads, &max_basis, || FIXED_MS).unwrap();
-        assert_eq!(last_slot, format!("{base}-{}", REWIND_CONFIRM_LIMIT - 1));
-        assert_eq!(last_slot.len(), MAX_HEAD_NAME_LEN);
-        assert_head_name(&last_slot).unwrap();
-
-        heads
-            .create(&last_slot, &tip, &CreateOptions::default())
-            .unwrap();
-        let err = rescue_head_name(&heads, &max_basis, || FIXED_MS).unwrap_err();
-        assert_eq!(err.code, "head/name-exhausted");
-        assert_eq!(err.detail.get("base"), Some(&JsonValue::from(base)));
-    });
-}
-
-#[test]
-fn existing_overlong_head_name_remains_readable_and_store_opens() {
-    let store = Store::new("existing-overlong-head");
-    let first = save(&store, "a", "t1");
-    let tip = first.record.id().into_string();
-
-    // Plant an existing over-long rescue head file (>128 chars) directly on disk.
-    let overlong = format!("pre-{}-0817", "a".repeat(130));
-    assert!(overlong.len() > MAX_HEAD_NAME_LEN);
-    let head = JsonObject::from([
-        ("name", JsonValue::from(overlong.as_str())),
-        ("checkpoint_id", JsonValue::from(tip.as_str())),
-        ("promoted", JsonValue::Bool(false)),
-        ("forked_from", JsonValue::from("main")),
-        ("created_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
-        ("updated_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
-        ("rescue", JsonValue::Bool(true)),
-    ]);
-    std::fs::write(
-        store.root.join("heads").join(format!("{overlong}.json")),
-        canonicalize(&JsonValue::Object(head)).unwrap(),
-    )
-    .unwrap();
-
-    // Opening and reading the store must never refuse because of the over-long head.
-    let reader = StoreReader::new(&store.root);
-    let listed = reader.heads.list().unwrap();
-    assert!(
-        listed
-            .iter()
-            .any(|h| h.as_object().and_then(|o| o.get("name"))
-                == Some(&JsonValue::from(overlong.as_str()))),
-        "over-long head must remain listed and readable"
-    );
-    let graph = reader.graph(FIXED_MS as f64, "lines", 1024 * 1024).unwrap();
-    assert!(graph.as_object().is_some());
-    let roots = reader.roots(FIXED_MS as f64).unwrap();
-    assert!(matches!(
-        roots,
-        checkpoint_history::WalkOutcome::Complete(ref c)
-            if c.roots.iter().any(|r| r.name == overlong)
-    ));
-
-    // Normal history operations on other heads continue working.
-    save(&store, "b", "t2");
-    undo(&store.publisher(), || FIXED_MS + 1_000, false).unwrap();
-    redo(&store.publisher(), || FIXED_MS + 2_000).unwrap();
 }

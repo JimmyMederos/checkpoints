@@ -140,7 +140,9 @@ fn close_one(
     run: &str,
     row: &CloseCandidate,
 ) -> Result<Result<(), &'static str>, CheckpointError> {
-    let rel = head_rel(&row.name)?;
+    let Ok(rel) = head_rel(&row.name) else {
+        return Ok(Err("malformed-head"));
+    };
     let Some(witness) = authority.witness_regular_file(&rel)? else {
         return Ok(Err("already-absent"));
     };
@@ -234,7 +236,10 @@ pub(crate) fn reconcile_pending(
             if settled.contains(&head) {
                 continue;
             }
-            let present = authority.metadata(&head_rel(&head)?)?.is_some();
+            let present = match head_rel(&head) {
+                Ok(path) => authority.metadata(&path)?.is_some(),
+                Err(_) => true,
+            };
             let (outcome, reason) = if present {
                 ("left-in-place", "interrupted-before-removal")
             } else {

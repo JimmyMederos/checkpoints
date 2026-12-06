@@ -586,6 +586,74 @@ fn restore_raw_preserves_every_field_byte_for_byte() {
 }
 
 #[test]
+fn restore_raw_normalizes_mismatched_name_and_accepts_legacy_shapes() {
+    let store = Store::new("restore-raw-v10-legacy");
+    store.with_heads(|heads| {
+        // STORE-FORMAT V10: embedded `name` disagrees with target filename
+        // (e.g. `cp heads/main.json heads/backup.json`). `restore_raw` sets
+        // `name` to the target spelling and keeps every other field intact.
+        let v10 = JsonObject::from([
+            ("name", JsonValue::from("main")),
+            ("checkpoint_id", JsonValue::from(ID_A)),
+            ("promoted", JsonValue::Bool(false)),
+            ("forked_from", JsonValue::Null),
+            ("created_at", JsonValue::from("2026-07-01T10:00:00.000Z")),
+            ("updated_at", JsonValue::from("2026-07-15T12:00:00.000Z")),
+            ("extra_note", JsonValue::from("from-copy")),
+        ]);
+        let restored = heads.restore_raw("backup", &v10).unwrap();
+        assert_eq!(restored.get("name"), Some(&JsonValue::from("backup")));
+        assert_eq!(
+            restored.get("extra_note"),
+            Some(&JsonValue::from("from-copy"))
+        );
+
+        // Minimal head object accepted by main (no name, timestamps, promoted,
+        // or forked_from).
+        let minimal = JsonObject::from([("checkpoint_id", JsonValue::from(ID_B))]);
+        let restored_min = heads.restore_raw("minimal", &minimal).unwrap();
+        assert_eq!(restored_min.get("name"), Some(&JsonValue::from("minimal")));
+        assert_eq!(
+            restored_min.get("checkpoint_id"),
+            Some(&JsonValue::from(ID_B))
+        );
+
+        // Legacy/foreign shapes accepted by main: non-string embedded name,
+        // non-boolean promoted, non-string forked_from, null move fields.
+        let legacy = JsonObject::from([
+            ("name", JsonValue::Int(42)),
+            ("checkpoint_id", JsonValue::from(ID_A)),
+            ("promoted", JsonValue::Int(1)),
+            ("forked_from", JsonValue::Int(7)),
+            ("previous_checkpoint_id", JsonValue::Null),
+            ("last_move_reason", JsonValue::Null),
+        ]);
+        let restored_legacy = heads.restore_raw("legacy", &legacy).unwrap();
+        assert_eq!(
+            restored_legacy.get("name"),
+            Some(&JsonValue::from("legacy"))
+        );
+        assert_eq!(restored_legacy.get("promoted"), Some(&JsonValue::Int(1)));
+        assert_eq!(
+            restored_legacy.get("previous_checkpoint_id"),
+            Some(&JsonValue::Null)
+        );
+    });
+
+    let backup_text = String::from_utf8(store.heads_bytes("backup")).unwrap();
+    assert!(backup_text.contains("\"name\":\"backup\""), "{backup_text}");
+    assert!(
+        backup_text.contains("\"extra_note\":\"from-copy\""),
+        "{backup_text}"
+    );
+    let min_text = String::from_utf8(store.heads_bytes("minimal")).unwrap();
+    assert_eq!(
+        min_text,
+        format!("{{\"checkpoint_id\":\"{ID_B}\",\"name\":\"minimal\"}}")
+    );
+}
+
+#[test]
 fn restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget() {
     let store = Store::new("restore-raw-checks");
     let valid = |name: &str| {
@@ -615,27 +683,16 @@ fn restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget() {
             heads.restore_raw("bad-id", &bad_id).unwrap_err().code,
             "record/bad-id"
         );
-        // Mismatched embedded name refuses head/bad-shape.
-        let mismatched = valid("other");
-        assert_eq!(
-            heads.restore_raw("expected", &mismatched).unwrap_err().code,
-            "head/bad-shape"
-        );
-        // Missing created_at refuses head/bad-shape.
-        let mut missing_ts = valid("missing-ts");
-        missing_ts.remove("created_at");
-        assert_eq!(
-            heads
-                .restore_raw("missing-ts", &missing_ts)
-                .unwrap_err()
-                .code,
-            "head/bad-shape"
-        );
-        // Non-boolean rescue / non-string workspace or reclaimed_at refuse head/bad-shape.
+        // Non-boolean rescue, non-string workspace, and non-string or
+        // unparseable reclaimed_at refuse head/bad-shape.
         for (field, bad_val) in [
             ("rescue", JsonValue::from("yes")),
             ("workspace", JsonValue::Int(1)),
             ("reclaimed_at", JsonValue::Bool(true)),
+            ("reclaimed_at", JsonValue::from("")),
+            ("reclaimed_at", JsonValue::from("not-a-timestamp")),
+            ("reclaimed_at", JsonValue::from("2026-08-17T20:53:20Z")),
+            ("reclaimed_at", JsonValue::from("2026-02-31T00:00:00.000Z")),
         ] {
             let mut bad = valid("bad-meta");
             bad.set(field, bad_val);

@@ -187,6 +187,7 @@ fn skip_phrase(reason: &str) -> &'static str {
         "in-flight-restore" => "an in-flight restore names it",
         "not-a-rescue-head" => "it is no longer stamped as a rescue head",
         "replaced-since-plan" => "the head file was replaced",
+        "malformed-head" => "its name is outside the head-name rule",
         _ => "it could not be read",
     }
 }
