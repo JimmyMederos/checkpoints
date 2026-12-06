@@ -136,7 +136,7 @@ fn the_restore_refusal_tells_the_truth_and_its_steps_work() {
         // review 2, item 6: this sentence could be dropped unnoticed).
         assert!(
             out.stderr
-                .contains("Do not run `ckpt save` there until one has finished"),
+                .contains("Do not save there until one has finished"),
             "{args:?}: {}",
             out.stderr
         );
@@ -312,13 +312,11 @@ fn the_interrupted_restore_refusal_is_short_and_names_the_way_out() {
     assert!(text.contains("pre-restore-"), "{text}");
     assert!(!text.contains("\"\""), "an empty ref: {text}");
     assert!(text.lines().count() >= 4, "multi-line: {text}");
-    for line in text.lines() {
-        assert!(
-            line.chars().count() <= 400,
-            "a line of {} characters: {line}",
-            line.chars().count()
-        );
-    }
+    let recovery_commands = super::support::assert_short_restore_advice(text)
+        .iter()
+        .filter(|command| command.contains(" --continue ") || command.contains(" --abort "))
+        .count();
+    assert_eq!(recovery_commands, 4, "{text}");
 }
 
 /// `--continue` refusing a different root named the API field

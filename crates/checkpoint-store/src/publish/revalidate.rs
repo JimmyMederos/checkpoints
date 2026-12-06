@@ -111,6 +111,23 @@ impl Publisher {
         payload: &JsonValue,
         tree: &Path,
     ) -> Result<usize, CheckpointError> {
+        self.revalidate_objects(payload, Some(tree), None)
+    }
+
+    pub(crate) fn ensure_referenced_objects_from(
+        &self,
+        payload: &JsonValue,
+        source: &crate::save::CaptureSourceReader<'_>,
+    ) -> Result<usize, CheckpointError> {
+        self.revalidate_objects(payload, None, Some(source))
+    }
+
+    fn revalidate_objects(
+        &self,
+        payload: &JsonValue,
+        tree: Option<&Path>,
+        source: Option<&crate::save::CaptureSourceReader<'_>>,
+    ) -> Result<usize, CheckpointError> {
         let wanted = referenced_blobs(payload);
         if wanted.is_empty() {
             return Ok(0);
@@ -129,19 +146,26 @@ impl Publisher {
         if missing.is_empty() {
             return Ok(0);
         }
-        let source = PlatformRootedDir::open(tree)?;
+        let opened;
+        let read_opened;
+        let source = if let Some(source) = source {
+            source
+        } else {
+            opened = PlatformRootedDir::open(tree.expect("path or held source is supplied"))?;
+            read_opened = |path: &str, budget| opened.read_file_bounded(path, budget);
+            &read_opened
+        };
         self.with_batch(|batch| {
             for (hash, blob) in &missing {
-                let bytes = source
-                    .read_file_bounded(
-                        &blob.path,
-                        ByteBudget {
-                            role: "republish-source",
-                            bytes: blob.size,
-                        },
-                    )
-                    .ok()
-                    .flatten();
+                let bytes = source(
+                    &blob.path,
+                    ByteBudget {
+                        role: "republish-source",
+                        bytes: blob.size,
+                    },
+                )
+                .ok()
+                .flatten();
                 // Same bytes, or no save: a file edited since capture would
                 // otherwise be filed under the hash of its earlier content.
                 let intact = bytes

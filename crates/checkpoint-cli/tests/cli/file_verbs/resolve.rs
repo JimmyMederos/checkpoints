@@ -347,7 +347,7 @@ fn assert_names_the_way_out(temp: &TempDir, text: &str) {
     // restored, which `ckpt save` would record.
     assert!(text.contains("--accept-different-root"), "{text}");
     assert!(text.contains("HALF RESTORED"), "{text}");
-    assert!(text.contains("`ckpt save`"), "{text}");
+    assert!(text.contains("save from recording that mixture"), "{text}");
     assert!(text.contains("ckpt restore-files"), "{text}");
     let head = field(&self::record(temp), &["rescue_head"])
         .as_str()

@@ -73,7 +73,7 @@ pub fn save_prefix(
     args: &SaveArgs<'_>,
 ) -> Result<SaveReceipt, CheckpointError> {
     crate::lock::with_lock(publisher.paths().root.as_path(), "checkpoint", |lock| {
-        let receipt = save_prefix_locked(publisher, project_id, root_id, args)?;
+        let receipt = save_prefix_locked(publisher, project_id, root_id, args, None)?;
         // Housekeeping once the record is published, under the same lock.
         publisher.consolidate_after_save(lock);
         Ok(receipt)
@@ -137,6 +137,7 @@ pub fn save_onto_internal_head(
                 source_tree: args.source_tree,
                 message: args.message,
             },
+            None,
         )?;
         let id = receipt.record.id().to_string();
         if tip.is_some() {
@@ -163,6 +164,7 @@ pub(super) fn save_prefix_locked(
     project_id: &str,
     root_id: &str,
     args: &SaveArgs<'_>,
+    source_reader: Option<&super::CaptureSourceReader<'_>>,
 ) -> Result<SaveReceipt, CheckpointError> {
     let registry = LaneRegistryReader::engine_lanes();
     let reader = RecordStoreReader::new(&publisher.paths().records_dir);
@@ -181,11 +183,14 @@ pub(super) fn save_prefix_locked(
     // have swept an object they relied on. Check, and repair from the tree,
     // BEFORE anything below names it.
     let mut republished = 0;
-    if let Some(tree) = args.source_tree {
-        for (name, payload) in &args.lanes {
-            if name == "files" {
-                republished += publisher.ensure_referenced_objects(payload, tree)?;
-            }
+    for (name, payload) in &args.lanes {
+        if name != "files" {
+            continue;
+        }
+        if let Some(read_source) = source_reader {
+            republished += publisher.ensure_referenced_objects_from(payload, read_source)?;
+        } else if let Some(tree) = args.source_tree {
+            republished += publisher.ensure_referenced_objects(payload, tree)?;
         }
     }
 

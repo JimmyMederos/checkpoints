@@ -126,3 +126,8 @@ pub use records::{
 pub use sha256::Sha256;
 pub use time::{iso_ms_utc, iso_utc_parts, parse_iso_ms_utc};
 pub use value::{ApiNumber, JsonObject, JsonValue};
+
+/// Quote an argument for a POSIX shell.
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}

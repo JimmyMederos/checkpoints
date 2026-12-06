@@ -162,19 +162,21 @@ pub(crate) fn cmd_restore(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     };
     let providers: Vec<&dyn EnvRestoreProvider> =
         vec![&process, &shell, &user, &machine, &toolchain];
-    let outcome = restore_env(
-        &opened.store,
-        &EnvRestoreRequest {
-            reference: parsed.positional.first().map(String::as_str),
-            lanes: lanes.as_deref(),
-            scopes: scopes.as_deref(),
-            providers: &providers,
-            key_provider: key
-                .as_ref()
-                .map(|provider| provider as &dyn checkpoint_integrity::envelope::KeyProvider),
-            dry_run: parsed.flag_bool("dry-run"),
-        },
-    )?;
+    let outcome = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        restore_env(
+            &opened.store,
+            &EnvRestoreRequest {
+                reference: parsed.positional.first().map(String::as_str),
+                lanes: lanes.as_deref(),
+                scopes: scopes.as_deref(),
+                providers: &providers,
+                key_provider: key
+                    .as_ref()
+                    .map(|provider| provider as &dyn checkpoint_integrity::envelope::KeyProvider),
+                dry_run: parsed.flag_bool("dry-run"),
+            },
+        )
+    })?;
 
     if parsed.flag_bool("dry-run") {
         let payload = plan_payload(&outcome);

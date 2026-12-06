@@ -641,18 +641,25 @@ pub(crate) fn record_completed_intent(
                 if [VERB_LOAD, VERB_TAKE, VERB_RESTORE_FILES]
                     .contains(&lineage.target.verb.as_str()) =>
             {
-                let command = resolution.confirmed_command(&lineage.target.verb);
+                let command =
+                    resolution.render_for(&lineage.target.verb, intent, &["--yes"], false);
                 detail.set("recover_flag", JsonValue::from(resolution.flag()));
-                detail.set("recover", JsonValue::from(command.as_str()));
-                format!("run `{command}` to finish it")
+                detail.set("recover", JsonValue::from(command.plain()));
+                command.describe(|code| {
+                    format!(
+                        "If a crash brings back an interrupted restore, run {code} to finish it"
+                    )
+                })
             }
-            _ => "see the interrupted-restore advice for manual recovery".to_string(),
+            _ => "If a crash brings back an interrupted restore, see the interrupted-restore \
+                  advice for manual recovery"
+                .to_string(),
         };
         record_late_warning(LateWarning::Typed(checkpoint_format::error::refusal(
             "restore/intent-not-durable",
             format!(
                 "the restore is durable, but its completion record may not survive a crash \
-                 ({error}). If a crash brings back an interrupted restore, {recovery}"
+                 ({error}). {recovery}"
             ),
             detail,
         )));

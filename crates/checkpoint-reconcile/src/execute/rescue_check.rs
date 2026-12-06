@@ -93,8 +93,8 @@ pub(crate) fn check(
         format!(
             "refusing to {what_next} {rel}: it {how}, so what it holds now is in no rescue. \
              This path was not deleted or overwritten. Earlier paths may already have been deleted \
-             or overwritten. The restore stops here and its record stays; {resolve_with} \
-             takes a new rescue that includes it and carries on."
+             or overwritten. The restore stops here and its record stays. {resolve_with} \
+             Recovery takes a new rescue that includes this path and carries on."
         ),
         JsonObject::from([("path", JsonValue::from(rel))]),
     ))
@@ -180,9 +180,15 @@ mod tests {
     }
 
     fn verdict(rescued: &RescueDigests, rel: &str, existing: Existing<'_>) -> Option<String> {
-        check(rescued, rel, existing, "delete", "`ckpt load --continue`")
-            .err()
-            .map(|e| e.message)
+        check(
+            rescued,
+            rel,
+            existing,
+            "delete",
+            "Run `ckpt load --continue`.",
+        )
+        .err()
+        .map(|e| e.message)
     }
 
     #[test]

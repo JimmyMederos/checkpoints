@@ -17,11 +17,10 @@
 //! the store into itself at the exact moment the store is most
 //! load-bearing.
 
-use checkpoint_capture::{payload::capture_files_for_restore, CaptureRequest, CaptureSink};
+use checkpoint_capture::{CaptureRequest, CaptureSink};
 use checkpoint_format::error::refusal as fmt_refusal;
 use checkpoint_format::CheckpointError;
-use checkpoint_fs::apfs::ApfsBoundaryPolicy;
-use checkpoint_fs::PlatformRootedDir;
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
 use std::path::{Path, PathBuf};
 
@@ -64,25 +63,16 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         root: &Path,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
+        let authority = crate::plan::open_authority(root)?;
+        self.capture_from_authority(&authority, required)
+    }
+
+    fn capture_from_authority(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
-        // The rescue captures the CURRENT tree with its own rooted handle.
-        let rooted = PlatformRootedDir::open(root)?;
-        #[cfg(target_os = "macos")]
-        let apfs = Some(ApfsBoundaryPolicy::for_destination(
-            rooted.apfs_name_policy(),
-            rooted.name_semantics(),
-        ));
-        #[cfg(not(target_os = "macos"))]
-        let apfs: Option<ApfsBoundaryPolicy> = None;
-        let ignore = if required.is_empty() {
-            self.ignore.clone()
-        } else {
-            let ignore = match &self.ignore {
-                Some(ignore) => ignore.clone(),
-                None => checkpoint_capture::ignore::read_ignore(&rooted)?,
-            };
-            Some(ignore.with_required_paths(required))
-        };
         let request = CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
             // (on Windows with a `\?` prefix): the store boundary must be spelled
@@ -93,19 +83,19 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 std::fs::canonicalize(&self.store_root).unwrap_or_else(|_| self.store_root.clone()),
             ),
             floor_paths: self.floor_paths.clone(),
-            ignore,
+            ignore: self.ignore.clone(),
             ..CaptureRequest::default()
         };
         // One durability batch: every captured blob is durable at its address
         // before `with_batch` returns, i.e. before the rescue head names them.
         let outcome = publisher.with_batch(|batch| {
-            capture_files_for_restore(
-                root,
-                &rooted,
-                request,
-                &mut FilesPublishingSink { batch },
-                &(),
-                apfs,
+            authority.capture_rescue_files(request, required, &mut FilesPublishingSink { batch })
+        })?;
+        authority.revalidate_binding().map_err(|error| {
+            fmt_refusal(
+                "restore/root-identity-changed",
+                error.to_string(),
+                checkpoint_format::JsonObject::new(),
             )
         })?;
 
@@ -216,7 +206,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 })?;
         let config =
             checkpoint_format::decode_config(&config_text, &self.store_root.to_string_lossy())?;
-        let rescued = checkpoint_store::checkpoint(
+        let rescued = checkpoint_store::save::checkpoint_with_source_reader(
             &publisher,
             config.project_id().unwrap_or(""),
             config.root_id().unwrap_or(""),
@@ -231,9 +221,10 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 promote: false,
                 // Captured before the lock: the lock-time recheck republishes
                 // anything a collection swept meanwhile.
-                source_tree: Some(root),
+                source_tree: None,
                 message: None,
             },
+            &|path, budget| authority.read_rescue_file(path, budget),
         )?;
         let serial = rescued.record.short_serial().unwrap_or_default();
         Ok(RescueRef {

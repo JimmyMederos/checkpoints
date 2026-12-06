@@ -56,6 +56,7 @@ pub mod plan;
 pub mod policy;
 pub mod rescued;
 pub mod resolve;
+pub mod restore_command;
 mod text;
 pub mod write;
 
@@ -176,6 +177,15 @@ pub trait RescueSink {
     ) -> Result<RescueRef, CheckpointError> {
         self.capture(root)
     }
+
+    /// Capture through the directory authority that planned the restore.
+    fn capture_from_authority(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        self.capture_with_required_paths(authority.root_real(), required)
+    }
 }
 
 /// The reference a [`RescueSink`] returns when the directory held nothing.
@@ -235,6 +245,8 @@ pub struct LiveTreeAuthority {
     names: checkpoint_fs::NameSemantics,
     apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     native_apfs: bool,
+    #[cfg(target_os = "macos")]
+    filesystem_type: std::io::Result<String>,
     /// Directories below the root already asked whether they fold names
     /// (a `chattr +F` directory under a POSIX root; W24).
     dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -290,6 +302,8 @@ impl LiveTreeAuthority {
             ));
         }
         #[cfg(target_os = "macos")]
+        let filesystem_type = rooted.filesystem_type();
+        #[cfg(target_os = "macos")]
         let apfs_probe = rooted.apfs_name_policy();
         let names = rooted
             .name_semantics()
@@ -300,6 +314,8 @@ impl LiveTreeAuthority {
             names,
             apfs_names: None,
             native_apfs: false,
+            #[cfg(target_os = "macos")]
+            filesystem_type,
             dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         #[cfg(target_os = "macos")]
@@ -312,6 +328,40 @@ impl LiveTreeAuthority {
         self.apfs_names = Some(probe.unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE));
         self.native_apfs = probe.is_some();
         self
+    }
+
+    /// Refuse a macOS destination unless its held root is on APFS, where the
+    /// restore's exclusive renames and directory durability are supported.
+    #[cfg(target_os = "macos")]
+    pub fn require_apfs_restore_destination(&self) -> Result<(), CheckpointError> {
+        use checkpoint_format::{error::refusal, JsonObject, JsonValue};
+
+        // Decided by the held root's filesystem type, not by whether the
+        // APFS name policy is in force: tests run the fallback name policy on
+        // an APFS volume, and the refusal is about the volume's rename and
+        // durability support.
+        if matches!(self.filesystem_type.as_deref(), Ok("apfs")) {
+            return Ok(());
+        }
+        let (description, filesystem) = match &self.filesystem_type {
+            Ok(name) if !name.is_empty() => (
+                format!("the destination filesystem is {name:?}"),
+                JsonValue::from(name.as_str()),
+            ),
+            Ok(_) => (
+                "the destination filesystem type is unknown".into(),
+                JsonValue::Null,
+            ),
+            Err(error) => (
+                format!("the destination filesystem type could not be determined ({error})"),
+                JsonValue::Null,
+            ),
+        };
+        Err(refusal(
+            "restore/unsupported-filesystem",
+            format!("macOS restores require an APFS destination, but {description}. Nothing was changed."),
+            JsonObject::from([("filesystem", filesystem)]),
+        ))
     }
 
     /// Re-witness the root binding before each destructive phase.
@@ -418,6 +468,39 @@ impl LiveTreeAuthority {
     /// The REAL root this authority resolves to.
     pub fn root_real(&self) -> &Path {
         &self.root_real
+    }
+
+    /// Read the rescue through the held directory and its restore boundaries.
+    pub fn capture_rescue_files<S: checkpoint_capture::CaptureSink>(
+        &self,
+        mut request: checkpoint_capture::CaptureRequest,
+        required: &[&str],
+        sink: &mut S,
+    ) -> Result<checkpoint_capture::payload::CaptureOutcome, CheckpointError> {
+        if !required.is_empty() {
+            let ignore = match request.ignore.take() {
+                Some(ignore) => ignore,
+                None => checkpoint_capture::ignore::read_ignore(&self.rooted)?,
+            };
+            request.ignore = Some(ignore.with_required_paths(required));
+        }
+        checkpoint_capture::payload::capture_files_for_restore(
+            self.root_real(),
+            &self.rooted,
+            request,
+            sink,
+            &(),
+            self.apfs_boundary_names(),
+        )
+    }
+
+    /// Re-read a file for rescue object publication without exposing mutation.
+    pub fn read_rescue_file(
+        &self,
+        path: &str,
+        budget: checkpoint_fs::ByteBudget,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        self.rooted.read_file_bounded(path, budget)
     }
 
     /// The OWNED handle — the ONLY route to mutation. Crate-internal.

@@ -111,18 +111,21 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         .flag("root")
         .map(std::path::PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    let outcome = load_save_file(
-        &publisher,
-        now_epoch_ms,
-        parsed.positional.first().map(String::as_str).unwrap_or(""),
-        Some(&root),
-        parsed.flag("at"),
-        parsed.flag_bool("yes"),
-        parsed.flag_bool("confirm-unusual"),
-        parsed.flag_bool("accept-different-root"),
-        parsed.flag_bool("dry-run"),
-        DEFAULT_DELETE_THRESHOLDS,
-    )?;
+    let head = parsed.positional.first().map(String::as_str).unwrap_or("");
+    let outcome = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        load_save_file(
+            &publisher,
+            now_epoch_ms,
+            head,
+            Some(&root),
+            parsed.flag("at"),
+            parsed.flag_bool("yes"),
+            parsed.flag_bool("confirm-unusual"),
+            parsed.flag_bool("accept-different-root"),
+            parsed.flag_bool("dry-run"),
+            DEFAULT_DELETE_THRESHOLDS,
+        )
+    })?;
     render_load(parsed, &outcome, None, stdout)
 }
 

@@ -397,6 +397,8 @@ fn execute_restore_impl<S: RescueSink>(
 ) -> Result<ExecuteOutcome, CheckpointError> {
     #[cfg(not(target_os = "macos"))]
     let _ = aborting;
+    #[cfg(target_os = "macos")]
+    authority.require_apfs_restore_destination()?;
 
     // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved
@@ -540,8 +542,20 @@ fn execute_restore_impl<S: RescueSink>(
             .and_then(|prior| prior.lineage.as_ref())
             .is_some_and(|lineage| lineage.durability_unconfirmed),
         resolve_with: match verb {
-            Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
-            None => "`--continue` (or `--abort`) of the same command".to_string(),
+            Some(verb) => crate::restore_command::with_control_store(&args.control_dir, || {
+                use crate::describe::Resolution;
+                let resolution = |resolution: Resolution| match &ctx.supersede {
+                    Some(intent) => resolution.render_for(verb, intent, &[], false),
+                    None => resolution.render(verb, &[], false),
+                };
+                let finish = resolution(Resolution::Continue);
+                let abort = resolution(Resolution::Abort);
+                match (finish.code(), abort.code()) {
+                    (Some(finish), Some(abort)) => format!("Run {finish} (or {abort})."),
+                    _ => format!("{} Alternatively, {}", finish.plain(), abort.plain()),
+                }
+            }),
+            None => "Run the same command with `--continue` (or `--abort`).".to_string(),
         },
     };
 
@@ -651,13 +665,15 @@ fn execute_restore_impl<S: RescueSink>(
             .iter()
             .map(|entry| entry.path().to_string())
             .collect();
-        husk_finalize::finalize_intent(site.control, &mut intent, aborting, || {
-            #[cfg(target_os = "macos")]
-            if superseding && aborting {
-                let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
-                return husk_finalize::make_tree_durable(site.rooted, &dirs);
-            }
-            husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
+        crate::restore_command::with_control_store(&args.control_dir, || {
+            husk_finalize::finalize_intent(site.control, &mut intent, aborting, || {
+                #[cfg(target_os = "macos")]
+                if superseding && aborting {
+                    let dirs = husk_finalize::abort_durability_dirs(&site, &durability_dirs)?;
+                    return husk_finalize::make_tree_durable(site.rooted, &dirs);
+                }
+                husk_finalize::make_tree_durable(site.rooted, &durability_dirs)
+            })
         })?;
 
         let lines = render_announcement(&announcement, &assessment);

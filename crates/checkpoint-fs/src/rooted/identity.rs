@@ -10,6 +10,14 @@ use crate::path::validate_rel_path;
 
 use super::{no_xdev_err, open_subdir_err, RootedDir};
 
+#[cfg(target_os = "macos")]
+impl crate::StdRootedDir {
+    /// Read the filesystem type from the held directory without reopening it.
+    pub fn filesystem_type(&self) -> io::Result<String> {
+        self.root.filesystem_type()
+    }
+}
+
 impl<D: DirHandle> RootedDir<D> {
     /// Read the APFS name policy from the held directory, without creating
     /// probe entries or reopening the directory by path. An unidentified

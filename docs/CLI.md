@@ -47,7 +47,8 @@ lock or reads a tree. `ws new` there always checks out with git (the slower
 path), and a run that stops part way stays `creating` until it can be
 resumed on Windows.
 
-On macOS only `init`, `save` and the commands that only read (`heads`,
+On macOS only `init`, `save`, `load`, `restore-files` and the commands that
+only read (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) are executed; every other command refuses
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
@@ -246,6 +247,13 @@ and `ckpt show`.
   be measured, and a write under something that is not a directory and that this
   restore does not delete (`fs/type-mismatch`). Every path is named, 20 at most
   in the text and all of them in `--json` (HAZARDS.md H73).
+- **macOS restore destinations.** `load` and `restore-files` require an
+  APFS destination, including for `--dry-run`, `--continue` and `--abort`.
+  `restore/unsupported-filesystem` (exit 1) names the type reported by the
+  destination's held directory, or explains why the type could not be read.
+  `details.filesystem` contains the reported type or `null` when unknown.
+  This refusal leaves the destination and store untouched, including the
+  rescue and restore intent.
 - **A file that changes between the rescue and the change is left alone.** Every
   file a `load`, `take` or `restore-files` will delete, overwrite or replace by
   a link is read just before the unlink or the replacing rename, on the open

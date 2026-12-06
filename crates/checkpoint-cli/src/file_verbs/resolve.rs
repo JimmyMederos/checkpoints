@@ -59,32 +59,27 @@ pub(crate) fn resolution_flag(
         (true, false) => Resolution::Continue,
         (false, true) => Resolution::Abort,
     };
-    let flag = resolution.flag();
     if !parsed.positional.is_empty()
         || !parsed.rest.is_empty()
         || parsed.flag("root").is_some()
         || parsed.flag("at").is_some()
     {
+        let flag = resolution.flag();
         return Err(usage(format!(
-            "`ckpt {verb} {flag}` takes no <ref>, paths, --root or --at: the record of the \
+            "{flag} takes no <ref>, paths, --root or --at: the record of the \
              interrupted restore says what it was moving to and into which directory. \
-             `ckpt {verb} {flag} --dry-run` shows what it would do"
+             To preview recovery, use the {verb} verb with {flag}, --dry-run, and the \
+             original store's absolute path with --store."
         )));
     }
     Ok(Some(resolution))
 }
 
 /// A refusal to confirm names the command that was run, not the plain verb.
-fn recover_with(error: CliError, command: &str) -> CliError {
+fn recover_with(error: CliError, preview_hint: &str) -> CliError {
     match error {
         CliError::Checkpoint(mut error) if error.code == "ceremony/confirmation-required" => {
-            error.detail.set(
-                "recover",
-                JsonValue::from(format!(
-                    "run `{command} --dry-run` first — it prints the whole plan and touches \
-                     nothing"
-                )),
-            );
+            error.detail.set("recover", JsonValue::from(preview_hint));
             CliError::Checkpoint(error)
         }
         other => other,
@@ -203,27 +198,57 @@ pub(crate) fn cmd_resolve(
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
-    let publisher = Publisher::open(&opened.root)?;
+    checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        resolve_in_store(parsed, verb, resolution, &opened.root, stdout)
+    })
+}
+
+fn resolve_in_store(
+    parsed: &ParsedArgs,
+    verb: &str,
+    resolution: Resolution,
+    store_root: &std::path::Path,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let publisher = Publisher::open(store_root)?;
+    let yes = parsed.flag_bool("yes");
+    let confirm_unusual = parsed.flag_bool("confirm-unusual");
+    let dry_run = parsed.flag_bool("dry-run");
+    let retry_flags: Vec<_> = [
+        dry_run.then_some("--dry-run"),
+        yes.then_some("--yes"),
+        confirm_unusual.then_some("--confirm-unusual"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     // Everything below is a look until the restore itself starts: the record,
     // then the sources it names, are read and checked first.
-    let open = open_restore(&opened.root, verb, resolution)?;
-    check_root_exists(&open, resolution)?;
+    let open = open_restore(store_root, verb, resolution, &retry_flags)?;
+    check_root_exists(&open, resolution, &retry_flags)?;
     let run: RestoreRun = match resolution {
         Resolution::Continue => continue_run(&publisher, &open)?,
         Resolution::Abort => abort_run(&publisher, &open)?,
     };
     let root = open.root();
-    let command = resolution.command(verb);
+    let accept_different_root = parsed.flag_bool("accept-different-root");
+    let command = resolution.render(verb, &[], accept_different_root);
     let name = match resolution {
         Resolution::Continue => "continue",
         Resolution::Abort => "abort",
     };
-    let headline = headline(&open, resolution, &command);
+    let command_label = command.copyable().unwrap_or(name);
+    let headline = headline(&open, resolution, command_label);
     let target = &open.lineage.target;
-    let yes = parsed.flag_bool("yes");
-    let confirm_unusual = parsed.flag_bool("confirm-unusual");
-    let accept_different_root = parsed.flag_bool("accept-different-root");
-    let dry_run = parsed.flag_bool("dry-run");
+    let preview_hint = checkpoint_reconcile::restore_command::preview_hint(
+        verb,
+        resolution.checkpoint(&open.intent),
+        Some(resolution.flag()),
+        checkpoint_reconcile::restore_command::Destination {
+            accept_different_root,
+            ..Default::default()
+        },
+    );
 
     match (verb, resolution) {
         ("load", Resolution::Continue) => {
@@ -240,7 +265,7 @@ pub(crate) fn cmd_resolve(
                 DEFAULT_DELETE_THRESHOLDS,
                 &run,
             )
-            .map_err(|e| recover_with(e.into(), &command))?;
+            .map_err(|e| recover_with(e.into(), &preview_hint))?;
             render_load(parsed, &outcome, Some((name, &headline)), stdout)
         }
         ("take", _) => {
@@ -268,7 +293,7 @@ pub(crate) fn cmd_resolve(
                 DEFAULT_DELETE_THRESHOLDS,
                 &run,
             )
-            .map_err(|e| recover_with(e.into(), &command))?;
+            .map_err(|e| recover_with(e.into(), &preview_hint))?;
             render_take(parsed, &outcome, Some(name), Some(&headline), stdout)
         }
         // `restore-files` of either kind, and an abort of a `load` (a load
@@ -296,12 +321,9 @@ pub(crate) fn cmd_resolve(
             present(
                 parsed,
                 &outcome,
-                &format!(
-                    "run `{command} --dry-run` first — it prints the whole plan and touches \
-                     nothing"
-                ),
+                &preview_hint,
                 Some(&Resolving {
-                    command: &command,
+                    command: command_label,
                     resolution: name,
                     headline: &headline,
                 }),
@@ -336,5 +358,33 @@ fn confirmed_recovery_commands_pass_cli_resolution_validation() {
         assert_eq!(parsed.command, verb);
         assert!(parsed.flag_bool("yes"));
         assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn macos_dispatches_the_printed_restore_recovery_commands() {
+    use crate::platform_scope::{refuse_unsupported_verbs_on, Platform};
+
+    for verb in ["load", "restore-files"] {
+        for resolution in [Resolution::Continue, Resolution::Abort] {
+            for command in [
+                resolution.command(verb),
+                format!("{} --dry-run", resolution.command(verb)),
+                resolution.confirmed_command(verb),
+            ] {
+                let argv = command
+                    .split_whitespace()
+                    .skip(1)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let parsed = crate::args::parse_args(&argv).unwrap();
+                crate::args::reject_unknown_flags(&parsed).unwrap();
+                crate::help::reject_flags_the_command_does_not_take(&parsed).unwrap();
+                assert_eq!(parsed.command, verb);
+                assert_eq!(resolution_flag(&parsed, verb).unwrap(), Some(resolution));
+                refuse_unsupported_verbs_on(Platform::MacOs, &parsed).unwrap();
+            }
+        }
     }
 }

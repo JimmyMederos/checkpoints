@@ -264,6 +264,19 @@ pub(crate) fn cmd_ws_reclaim(
         ));
     }
     let opened = resolve_store(parsed)?;
+    checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        reclaim_in_store(parsed, selector, dry_run, yes, &opened, stdout)
+    })
+}
+
+fn reclaim_in_store(
+    parsed: &ParsedArgs,
+    selector: &str,
+    dry_run: bool,
+    yes: bool,
+    opened: &crate::store::OpenedStore,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
     let registry = reclaim_registry(&opened.root, yes && !dry_run)?;
     let record = registry.resolve(selector)?;
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
@@ -362,13 +375,23 @@ pub(crate) fn cmd_ws_reclaim(
 fn needs_yes(name: &str) -> CliError {
     refusal(
         "ws/reclaim-needs-yes",
-        format!(
-            "reclaim deletes the whole tree; read the plan above, then re-run with --yes: \
-             ckpt ws reclaim {name} --yes"
-        ),
+        reclaim_confirmation(name).describe(|code| {
+            format!("reclaim deletes the whole tree. Read the plan above, then run {code}")
+        }),
         JsonObject::new(),
     )
     .into()
+}
+
+fn reclaim_confirmation(name: &str) -> checkpoint_reconcile::restore_command::RestoreCommand {
+    use checkpoint_reconcile::restore_command::{render, Destination};
+    render(
+        "ws reclaim",
+        Some(name),
+        None,
+        &["--yes"],
+        Destination::default(),
+    )
 }
 
 fn row(label: &str, text: String) -> String {
@@ -595,10 +618,10 @@ fn resume_lines(plan: &ResumePlan) -> Vec<String> {
             ),
         ));
     }
-    lines.push(format!(
-        "re-run with --yes to finish: ckpt ws reclaim {} --yes",
-        record.name
-    ));
+    lines.push(
+        reclaim_confirmation(&record.name)
+            .describe(|code| format!("re-run with --yes to finish: {code}")),
+    );
     lines
 }
 
@@ -620,23 +643,25 @@ fn restore_lines(record: &Record) -> Vec<String> {
     let Some(head) = record.rescue_head.as_deref() else {
         return Vec::new();
     };
+    use checkpoint_reconcile::restore_command::{preview_in_empty_dir, render, Destination};
+    let files = preview_in_empty_dir(head);
+    let workspace = render(
+        "ws restore",
+        Some(&record.name),
+        None,
+        &["--dry-run"],
+        Destination::default(),
+    );
     vec![
         row("rescue head", head.to_string()),
         row(
             "restore",
             format!(
-                "ckpt ws restore {} --dry-run   (puts the workspace back at its path; then \
-                 --yes)",
-                record.name
+                "{} (puts the workspace back at its path, then use --yes)",
+                workspace.plain()
             ),
         ),
-        row(
-            "",
-            format!(
-                "or the files alone: ckpt restore-files {head} --root <empty dir> \
-                 --accept-different-root --dry-run"
-            ),
-        ),
+        row("", format!("or the files alone: {files}")),
     ]
 }
 

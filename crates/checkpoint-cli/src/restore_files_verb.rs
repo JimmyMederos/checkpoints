@@ -11,6 +11,7 @@ use checkpoint_reconcile::announce::{
     render_announcement, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS,
 };
 use checkpoint_reconcile::consequence_json::{announcement_json, assessment_json};
+use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
 use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
@@ -61,15 +62,15 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     // when this FILES operation will not consume it.
     let (opened, _) = crate::open(parsed)?;
     let root_raw = match parsed.flag("root") {
-        Some(root) => root.to_string(),
-        None => std::env::current_dir()?.display().to_string(),
+        Some(root) => std::path::PathBuf::from(root),
+        None => std::env::current_dir()?,
     };
     let publisher = Publisher::open(&opened.root)?;
 
     // Composite resolution is the history owner's exact `readLane` prelude:
     // current/default for null, then head-first, then record id/serial.
     let resolved = opened.store.resolve(positional_ref).map_err(flatten)?;
-    let target_root = checkpoint_capture::walk::lexical_resolve(Path::new(&root_raw));
+    let target_root = checkpoint_capture::walk::lexical_resolve(&root_raw);
     let outcome = restore_files(&RestoreFilesRequest {
         publisher: &publisher,
         source_id: &resolved.id,
@@ -83,11 +84,18 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         thresholds: RESTORE_THRESHOLDS,
         run: &RestoreRun::default(),
     })?;
-    let recover = format!(
-        "run `ckpt restore-files {} --root {} --dry-run` first",
-        positional_ref.unwrap_or(""),
-        target_root.display()
-    );
+    let recover = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        preview_hint(
+            "restore-files",
+            positional_ref,
+            None,
+            Destination {
+                root: Some(Root::for_preview(&root_raw)),
+                accept_different_root: parsed.flag_bool("accept-different-root"),
+                ..Destination::default()
+            },
+        )
+    });
     present(parsed, &outcome, &recover, None, stdout)
 }
 

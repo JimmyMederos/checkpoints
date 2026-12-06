@@ -151,23 +151,6 @@ pub(crate) fn identity_text(identity: HandleIdentity) -> String {
     format!("{}:{}", identity.device, identity.inode)
 }
 
-fn stopped(record: &Record, why: impl Into<String>, code: &'static str) -> CheckpointError {
-    refusal(
-        code,
-        format!(
-            "{} (the reclaim of {} stopped here; its record says `reclaiming`, and \
-             `ckpt ws reclaim {} --yes` finishes or reports it)",
-            why.into(),
-            record.name,
-            record.name
-        ),
-        JsonObject::from([(
-            "workspace_id",
-            JsonValue::from(record.workspace_id.as_str()),
-        )]),
-    )
-}
-
 /// Run a reclaim. The plan must have no blockers (the caller refuses first).
 pub fn execute(
     registry: &Registry,
@@ -301,6 +284,32 @@ impl Trash {
 }
 
 impl<'a> Run<'a> {
+    fn stopped(&self, why: impl Into<String>, code: &'static str) -> CheckpointError {
+        use checkpoint_reconcile::restore_command::{render, with_recovery_store, Destination};
+        let name = &self.record.name;
+        let retry = with_recovery_store(&self.store, || {
+            render(
+                "ws reclaim",
+                Some(name),
+                None,
+                &["--yes"],
+                Destination::default(),
+            )
+            .describe(|command| format!("Run {command} to finish or report it."))
+        });
+        refusal(
+            code,
+            format!(
+                "{} (the reclaim of {name} stopped here and its record says `reclaiming`). {retry}",
+                why.into()
+            ),
+            JsonObject::from([(
+                "workspace_id",
+                JsonValue::from(self.record.workspace_id.as_str()),
+            )]),
+        )
+    }
+
     fn new(registry: &'a Registry, ident: &'a StoreIdentity, record: &Record, op: &str) -> Run<'a> {
         Run {
             registry,
@@ -383,17 +392,14 @@ impl<'a> Run<'a> {
                     JsonObject::new(),
                 )
             })?;
-        // The rescue's own account of its policy must be the one this
-        // record says it began under; otherwise it is not the rescue the
-        // record describes, and the delete cannot be judged by it.
+        // The rescue must carry the policy the record says it began under.
+        // Otherwise a later run cannot judge the delete against that rescue.
         let want = self
             .record
             .reclaim
             .as_ref()
             .and_then(|info| info.ignore_digest.as_deref());
         if want.is_none() {
-            // A record written before the digest existed cannot be checked
-            // against its rescue: that is "cannot tell", never "fine".
             let trash = self
                 .record
                 .reclaim
@@ -405,10 +411,12 @@ impl<'a> Run<'a> {
                     "the record of {} predates the ignore-policy digest, so the policy the \
                      rescue was made under cannot be checked against it; nothing more was \
                      deleted. To finish by hand: confirm the rescue restores \
-                     (`ckpt restore-files {} --root <empty dir> --accept-different-root \
-                     --dry-run`), then remove `{trash}` yourself",
+                     ({}), then remove `{trash}` yourself",
                     self.record.name,
-                    self.record.rescue_head.as_deref().unwrap_or("<head>")
+                    checkpoint_reconcile::restore_command::preview_in_store_empty_dir(
+                        &self.store,
+                        self.record.rescue_head.as_deref().unwrap_or("<head>")
+                    )
                 ),
                 JsonObject::new(),
             ));
@@ -590,7 +598,7 @@ impl<'a> Run<'a> {
                     if rolled.is_ok() {
                         ""
                     } else {
-                        "; its record could not be reset, `ckpt ws reclaim --yes` retries"
+                        "; its record could not be reset. Retry ws reclaim with --yes and the original absolute --store"
                     }
                 ),
                 JsonObject::from([("code", JsonValue::from(err.code))]),
@@ -970,8 +978,7 @@ impl<'a> Run<'a> {
             // INVARIANT: a stale reclaim reaches the delete only through a
             // purge that compared the tree with its rescue after its grace.
             if self.stale.is_some() && !self.purging {
-                return Err(stopped(
-                    &self.record,
+                return Err(self.stopped(
                     "internal: a stale reclaim reached the delete without its purge; nothing was \
                      deleted",
                     "ws/stale-invariant",
@@ -1176,7 +1183,7 @@ impl<'a> Run<'a> {
         code: &'static str,
     ) -> CheckpointError {
         if deleting {
-            stopped(&self.record, why, code)
+            self.stopped(why, code)
         } else {
             self.undo_rename_as(trash, why, code)
         }
@@ -1237,7 +1244,7 @@ impl<'a> Run<'a> {
 
     fn check_trash_restore(&self, trash: &Trash) -> Result<(), CheckpointError> {
         super::refuse_restore_in(self.registry, &trash.path, |b| {
-            stopped(&self.record, b.message, b.code)
+            self.stopped(b.message, b.code)
         })
     }
 
@@ -1263,8 +1270,7 @@ impl<'a> Run<'a> {
                     ),
                     JsonObject::new(),
                 ),
-                Err(err) => stopped(
-                    &self.record,
+                Err(err) => self.stopped(
                     format!(
                         "{why}; the tree is back in place but its record could not be reset: {}",
                         err.message
@@ -1272,8 +1278,7 @@ impl<'a> Run<'a> {
                     code,
                 ),
             },
-            Err(err) => stopped(
-                &self.record,
+            Err(err) => self.stopped(
                 format!(
                     "{why}; moving the tree back to {} failed ({}), so it stays at {}",
                     self.record.path,
@@ -1311,8 +1316,7 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             });
-        stopped(
-            &self.record,
+        self.stopped(
             format!(
                 "{what}. A mount point is in the tree ({list}); nothing in it was touched and \
                  nothing further was deleted. Unmount it, then run the command below to finish \
@@ -1533,7 +1537,7 @@ impl<'a> Run<'a> {
                  deleted{}. At risk is any commit, stash or ref in it that exists nowhere \
                  else. Look first: `git --git-dir {qgit} log --all --oneline` (or move the tree \
                  back: `mv {} {}`). When you have saved what you need, remove it by hand \
-                 (`rm -rf -- {qgit}`) and run `ckpt ws reclaim {name} --yes`, which then finishes \
+                 (`rm -rf -- {qgit}`) and retry the reclaim of {name} with --yes and the original absolute --store, which then finishes \
                  the record (there is nothing left to delete)",
                 if began_removal {
                     " (an earlier run had started to remove it)"
@@ -1548,7 +1552,7 @@ impl<'a> Run<'a> {
              it), then run the command below to finish"
                 .to_string()
         };
-        stopped(&self.record, format!("{}. {state}", err.message), err.code)
+        self.stopped(format!("{}. {state}", err.message), err.code)
     }
 
     /// The delete found a file the rescue does not account for. Record why in
@@ -1567,8 +1571,7 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             });
-        stopped(
-            &self.record,
+        self.stopped(
             format!(
                 "{what}. The tree changed after the rescue was verified (something is still \
                  writing in it), so nothing further was deleted and nothing that changed was \
@@ -1714,8 +1717,7 @@ impl<'a> Run<'a> {
             if err.code == "ws/delete-failed" && !mounts.mounts.is_empty() {
                 return self.stopped_by_mount(&err.message, &mounts.mounts, "ws/delete-failed");
             }
-            stopped(
-                &self.record,
+            self.stopped(
                 format!("deleting the tree failed: {}", err.message),
                 "ws/delete-failed",
             )
@@ -1726,16 +1728,14 @@ impl<'a> Run<'a> {
         // root first: absence is the goal either way.
         if let Err(err) = trash.root.remove_empty_dir(&trash.op) {
             if trash.root.metadata(&trash.op)?.is_some() {
-                return Err(stopped(
-                    &self.record,
+                return Err(self.stopped(
                     format!("removing the emptied tree failed: {}", err.message),
                     "ws/delete-failed",
                 ));
             }
         }
         if trash.root.metadata(&trash.op)?.is_some() {
-            return Err(stopped(
-                &self.record,
+            return Err(self.stopped(
                 format!("{} is still there after its removal", trash.path.display()),
                 "ws/delete-failed",
             ));
@@ -1827,7 +1827,7 @@ impl<'a> Run<'a> {
             // a mount can have appeared since the run that stopped.
             let findings = super::mounts::scan_tree(&trash.path);
             if let Some(blocker) = findings.blockers(false).into_iter().next() {
-                return Err(stopped(&record, blocker.message, blocker.code));
+                return Err(self.stopped(blocker.message, blocker.code));
             }
             // The directory in the trash must be shown to be the one this
             // reclaim moved there. A record that names no identity cannot

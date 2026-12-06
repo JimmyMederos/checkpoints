@@ -92,13 +92,51 @@ pub fn checkpoint<F: VerbClock>(
     now: F,
     args: &CheckpointArgs<'_>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
+    checkpoint_with_capture_source(publisher, project_id, root_id, now, args, None)
+}
+
+/// Save captured files whose source authority is already held. The lock-time
+/// CAS repair reads back through that authority if collection swept an object.
+pub fn checkpoint_with_source_reader<F: VerbClock>(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    now: F,
+    args: &CheckpointArgs<'_>,
+    source_reader: &super::CaptureSourceReader<'_>,
+) -> Result<CheckpointReceipt, CheckpointError> {
+    checkpoint_with_capture_source(
+        publisher,
+        project_id,
+        root_id,
+        now,
+        args,
+        Some(source_reader),
+    )
+}
+
+fn checkpoint_with_capture_source<F: VerbClock>(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    now: F,
+    args: &CheckpointArgs<'_>,
+    source_reader: Option<&super::CaptureSourceReader<'_>>,
+) -> Result<CheckpointReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
     crate::seam::pause_point("save:captured-before-lock");
     crate::lock::with_lock(&root, "checkpoint", |lock| {
         // Lock notices lead the receipt's notice list, then reuse notices,
         // then displaced-line notices.
-        let mut receipt =
-            checkpoint_locked(publisher, project_id, root_id, now.clone(), args, false)?;
+        let mut receipt = checkpoint_locked(
+            publisher,
+            project_id,
+            root_id,
+            now.clone(),
+            args,
+            false,
+            source_reader,
+        )?;
         // Housekeeping after the record and head are safely published, while
         // the lock is still ours; it must never fail the save.
         publisher.consolidate_after_save(lock);
@@ -168,6 +206,7 @@ pub fn checkpoint_onto_existing_head<F: VerbClock>(
             now.clone(),
             args,
             skip_unchanged,
+            None,
         )?;
         publisher.consolidate_after_save(lock);
         let mut notices = lock_notice_rows(lock);
@@ -233,8 +272,15 @@ fn checkpoint_if_changed_then<F: VerbClock>(
     let root = publisher.paths().root.clone();
     crate::seam::pause_point("save:captured-before-lock");
     crate::lock::with_lock(&root, "checkpoint", |lock| {
-        let mut receipt =
-            checkpoint_locked(publisher, project_id, root_id, now.clone(), args, true)?;
+        let mut receipt = checkpoint_locked(
+            publisher,
+            project_id,
+            root_id,
+            now.clone(),
+            args,
+            true,
+            None,
+        )?;
         publisher.consolidate_after_save(lock);
         let mut notices = lock_notice_rows(lock);
         notices.append(&mut receipt.notices);
@@ -336,6 +382,7 @@ fn checkpoint_locked<F: VerbClock>(
     now: F,
     args: &CheckpointArgs<'_>,
     skip_unchanged: bool,
+    source_reader: Option<&super::CaptureSourceReader<'_>>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let paths = publisher.paths();
     let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
@@ -437,6 +484,7 @@ fn checkpoint_locked<F: VerbClock>(
             source_tree: args.source_tree,
             message: args.message,
         },
+        source_reader,
     )?;
     let record = save.record;
     let record_id = record.id().as_str().to_string();

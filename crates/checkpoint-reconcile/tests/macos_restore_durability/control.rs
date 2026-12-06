@@ -119,18 +119,12 @@ fn check_control_path_syncs(retry: bool) {
 
 #[test]
 fn failed_complete_sync_returns_success_with_one_typed_warning() {
-    for (verb, recovery) in [
-        (
-            checkpoint_reconcile::VERB_TAKE,
-            "ckpt take --continue --yes",
-        ),
-        (VERB_RESTORE_FILES, "ckpt restore-files --continue --yes"),
-    ] {
-        check_complete_sync_warning(verb, recovery);
+    for verb in [checkpoint_reconcile::VERB_TAKE, VERB_RESTORE_FILES] {
+        check_complete_sync_warning(verb);
     }
 }
 
-fn check_complete_sync_warning(verb: &str, recovery: &str) {
+fn check_complete_sync_warning(verb: &str) {
     use checkpoint_format::late_warnings::{take_late_warnings, LateWarning};
 
     let restore = Restore::new();
@@ -188,9 +182,14 @@ fn check_complete_sync_warning(verb: &str, recovery: &str) {
     assert_eq!(warning.code, "restore/intent-not-durable");
     assert_eq!(warning.detail.get("cause"), Some(&JsonValue::from("EIO")));
     assert!(warning.message.contains("may not survive a crash"));
+    let store = restore.control.parent().unwrap().to_str().unwrap();
+    let recovery = format!(
+        "ckpt {verb} --continue --store={} --yes",
+        checkpoint_format::shell_quote(store)
+    );
     assert_eq!(
         warning.detail.get("recover"),
-        Some(&JsonValue::from(recovery))
+        Some(&JsonValue::from(recovery.as_str()))
     );
     assert!(warning
         .message

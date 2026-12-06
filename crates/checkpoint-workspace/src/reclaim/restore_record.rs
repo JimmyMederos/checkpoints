@@ -100,6 +100,8 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
         }
     };
     let root = Path::new(&prior.root);
+    let root_label = checkpoint_reconcile::restore_command::recorded_root_for_advice(&prior.root)
+        .unwrap_or("the original destination whose spelling must be verified");
     match contains_restore_root(tree, root, &prior.root_id) {
         Ok(true) => {}
         Ok(false) => return None,
@@ -109,7 +111,7 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
                 format!(
                     "the store's interrupted restore at {} could not be located relative to {} \
                      ({reason}); finish or undo it before reclaiming, or {}",
-                    root.display(),
+                    root_label,
                     tree.display(),
                     release_record_by_hand(&prior, &control_dir),
                 ),
@@ -118,12 +120,31 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
     }
     let advice = interrupted_restore_advice(&prior, &control_dir);
     let way = match &prior.lineage {
-        Some(lineage) => format!(
-            "Finish or undo it first: `ckpt {verb} --continue` or `ckpt {verb} --abort` (add \
-             --dry-run to look). If you mean to let go of it instead, {}",
-            release_record_by_hand(&prior, &control_dir),
-            verb = lineage.target.verb
-        ),
+        Some(lineage) => {
+            use checkpoint_reconcile::describe::Resolution;
+            let verb = &lineage.target.verb;
+            let instruction = checkpoint_reconcile::restore_command::with_recovery_store(
+                registry.store(),
+                || {
+                    let finish = Resolution::Continue.render_for(verb, &prior, &[], false);
+                    let abort = Resolution::Abort.render_for(verb, &prior, &[], false);
+                    match (finish.code(), abort.code()) {
+                        (Some(finish), Some(abort)) => {
+                            format!("Finish or undo it first: {finish} or {abort} (add --dry-run to look).")
+                        }
+                        _ => format!(
+                            "{} Alternatively, {} Add --dry-run to look.",
+                            finish.plain(),
+                            abort.plain()
+                        ),
+                    }
+                },
+            );
+            format!(
+                "{instruction} If you mean to let go of it instead, {}",
+                release_record_by_hand(&prior, &control_dir)
+            )
+        }
         None => advice.recover.clone(),
     };
     Some(Blocker::verdict(
@@ -132,7 +153,7 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
             "a restore into {} was interrupted and its record is in the store at {}. \
              Moving or deleting this tree would put the restore directory or its recorded path \
              out of reach, preventing `--continue` and `--abort`. {way}",
-            root.display(),
+            root_label,
             record_file.display(),
         ),
     ))

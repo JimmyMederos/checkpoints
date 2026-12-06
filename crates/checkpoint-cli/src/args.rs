@@ -283,11 +283,20 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
             continue;
         }
         let body = &token[2..];
-        // ECMAScript `body.split("=")` destructured as `[name, inline]`: the inline
-        // value ends at the SECOND `=` — `--store=a=b` yields value "a".
-        let mut parts = body.split('=');
+        let mut parts = body.splitn(2, '=');
         let name = parts.next().unwrap_or("");
-        let inline = parts.next().map(str::to_string);
+        // Root and store paths must round-trip in the joined form used in
+        // restore advice. Other flags retain the ECMAScript split behavior.
+        let inline = parts.next().map(|value| {
+            if matches!(name, "root" | "store") {
+                value.to_string()
+            } else {
+                value
+                    .split_once('=')
+                    .map_or(value, |(first, _)| first)
+                    .to_string()
+            }
+        });
         let takes_value = TAKES_VALUE.contains(&name);
         if takes_value {
             let value: Option<&str> = inline
@@ -473,10 +482,21 @@ mod tests {
 
     #[test]
     fn a_second_equals_is_dropped_exactly_as_js_split() {
-        // ECMAScript `const [name, inline] = body.split("=")` — "--store=a=b" is
-        // name "store", inline "a"; the "=b" tail is gone.
-        let parsed = args(&["verify", "--store=a=b"]).unwrap();
-        assert_eq!(parsed.flag("store"), Some("a"));
+        let parsed = args(&["log", "--limit=a=b"]).unwrap();
+        assert_eq!(parsed.flag("limit"), Some("a"));
+    }
+
+    #[test]
+    fn joined_root_and_store_keep_every_equals_in_the_path() {
+        let parsed = args(&[
+            "load",
+            "main",
+            "--root=--dest=x",
+            "--store=./store=other/.checkpoints",
+        ])
+        .unwrap();
+        assert_eq!(parsed.flag("root"), Some("--dest=x"));
+        assert_eq!(parsed.flag("store"), Some("./store=other/.checkpoints"));
     }
 
     #[test]

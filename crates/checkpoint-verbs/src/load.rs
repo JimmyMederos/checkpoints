@@ -23,9 +23,11 @@ use checkpoint_reconcile::announce::{
     assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
     DeleteThresholds,
 };
+use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
 };
+use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
@@ -324,11 +326,14 @@ where
     // recorded; a head that names another one now is refused, never followed.
     if let Some(source) = &run.source_id {
         if *source != pinned_tip {
+            let abort = Resolution::Abort
+                .render("load", &[], accept_different_root)
+                .describe(|code| format!("{code} puts the tree back."));
             return Err(refuse(
                 "restore/target-moved",
                 format!(
                     "head \"{name}\" now names {}, not {} which the interrupted load was moving \
-                     to; nothing was changed. `ckpt load --abort` puts the tree back",
+                     to; nothing was changed. {abort}",
                     pinned_tip.chars().take(8).collect::<String>(),
                     source.chars().take(8).collect::<String>()
                 ),
@@ -356,13 +361,14 @@ where
     };
     if let Some(authority) = &authority {
         bind_root(run, authority)?;
+        #[cfg(target_os = "macos")]
+        authority.require_apfs_restore_destination()?;
     }
     let files = prepare_files(
         publisher,
         name,
         &record_id,
-        root,
-        authority.as_ref(),
+        target_root_for_open.as_deref().zip(authority.as_ref()),
         accept_different_root,
     )?;
 
@@ -379,11 +385,13 @@ where
         // And a `--continue` has files to put back or it has nothing to do.
         refuse_if_restore_record_open(&store_root, "restore/incomplete-restore-present")?;
         if run.is_resolution() {
+            let abort = Resolution::Abort
+                .render("load", &[], accept_different_root)
+                .describe(|code| format!("{code} puts the tree back from the rescue copy."));
             return Err(refuse(
                 "restore/target-damaged",
-                "the checkpoint the interrupted load was moving to no longer carries files that \
-                 can be put back, so there is nothing to continue; `ckpt load --abort` puts the \
-                 tree back from the rescue copy. Nothing was changed",
+                format!("the checkpoint the interrupted load was moving to no longer carries files that \
+                 can be put back, so there is nothing to continue. Nothing was changed. {abort}"),
                 JsonObject::new(),
             ));
         }
@@ -476,8 +484,10 @@ where
         plan, target_root, ..
     } = &restored_files.planned;
 
-    let authority = open_authority(target_root)?;
-    bind_root(run, &authority)?;
+    checkpoint_format::seam::pause_point("load:files-planned-before-preview");
+    let authority = authority
+        .as_ref()
+        .expect("files planned through the held root");
     let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
     if run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
@@ -501,7 +511,7 @@ where
         dry_run: true,
     };
     let preview = execute_restore_with(
-        &authority,
+        authority,
         plan,
         &args,
         None,
@@ -563,6 +573,16 @@ where
                 target_root,
                 &announcement,
                 &assessment,
+                &preview_hint(
+                    "load",
+                    (!run.is_resolution()).then_some(name),
+                    run.is_resolution().then_some(Resolution::Continue.flag()),
+                    Destination {
+                        root: root.filter(|_| !run.is_resolution()).map(Root::for_preview),
+                        at: expect_tip,
+                        accept_different_root,
+                    },
+                ),
             )?,
         ));
     }
@@ -575,13 +595,7 @@ where
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
-    let token = confirm_plan(
-        &authority,
-        plan,
-        Some(captured),
-        thresholds,
-        confirm_unusual,
-    )?;
+    let token = confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
@@ -595,7 +609,7 @@ where
         execute_restore_with
     };
     let executed = execute(
-        &authority,
+        authority,
         plan,
         &real_args,
         Some(&token),
@@ -689,13 +703,11 @@ where
 /// Read the files half of the checkpoint a head names, without touching a
 /// thing. A pruned tip is answered as cannot-tell rather than "no files
 /// lane": the record's bytes are what would say which lanes it carried.
-#[allow(clippy::too_many_arguments)]
 fn prepare_files(
     publisher: &Publisher,
     head_name: &str,
     record_id: &RecordId,
-    root: Option<&Path>,
-    authority: Option<&LiveTreeAuthority>,
+    destination: Option<(&Path, &LiveTreeAuthority)>,
     accept_different_root: bool,
 ) -> Result<FilesHalf, checkpoint_format::CheckpointError> {
     let records = records_reader(publisher);
@@ -750,8 +762,8 @@ fn prepare_files(
     // THE TARGET ROOT IS NOT INFERRED HERE. A caller that means "here"
     // says so; what makes the caller's choice safe is the ROOT IDENTITY
     // the manifest carries.
-    let root_path = match root {
-        Some(r) => r.to_path_buf(),
+    let (root_resolved, authority) = match destination {
+        Some(destination) => destination,
         None => {
             return Err(refuse(
                 "load/no-root",
@@ -760,7 +772,6 @@ fn prepare_files(
             ))
         }
     };
-    let root_resolved = checkpoint_capture::walk::lexical_resolve(&root_path);
     let store_root_real = publisher.paths().root.clone();
 
     // Floors come from the checkpoint itself, never from a flag. ONLY an
@@ -769,28 +780,20 @@ fn prepare_files(
     // swallowing it would silently drop the protections it carried.
     let floor_paths =
         match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE).map_err(flatten)? {
-            Some(state_payload) => {
-                floors_inside_root_for(&root_resolved, &state_floor_rows(&state_payload), authority)
-            }
+            Some(state_payload) => floors_inside_root_for(
+                root_resolved,
+                &state_floor_rows(&state_payload),
+                Some(authority),
+            ),
             None => Vec::new(),
         };
 
     // The caller acquired the authority BEFORE this function ran; observe
     // through ITS handle so plan and execution share one witness.
-    let authority = match authority {
-        Some(a) => a,
-        None => {
-            return Err(refuse(
-                "load/no-root",
-                "loading a save file that carries files needs an acquired live-tree authority",
-                JsonObject::new(),
-            ))
-        }
-    };
     let mut planned = build_restore_plan(
         publisher,
         &payload,
-        &root_resolved,
+        root_resolved,
         authority,
         Some(&store_root_real),
         floor_paths,
@@ -868,6 +871,7 @@ fn ceremony_detail(
     root: &Path,
     announcement: &Announcement,
     assessment: &Assessment,
+    preview_hint: &str,
 ) -> Result<JsonObject, checkpoint_format::CheckpointError> {
     let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
     let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
@@ -896,11 +900,6 @@ fn ceremony_detail(
             ])),
         ),
         ("confirm_with", str("confirm: true (CLI: --yes)")),
-        (
-            "recover",
-            str(&format!(
-                "run `ckpt load {head_name} --dry-run` first — it prints the whole plan and touches nothing"
-            )),
-        ),
+        ("recover", str(preview_hint)),
     ]))
 }

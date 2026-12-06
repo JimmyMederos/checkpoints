@@ -229,9 +229,14 @@ fn persisted_record_id_field_owner_is_public_and_typed() {
 fn verb_pause_surfaces_are_exact() {
     assert_eq!(
         checkpoint_format::seam::LOAD_PAUSE_POINTS,
-        &["load:planned-before-confirm"]
+        &[
+            "load:files-planned-before-preview",
+            "load:planned-before-confirm"
+        ]
     );
-    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"load:planned-before-confirm"));
+    for seam in checkpoint_format::seam::LOAD_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(seam));
+    }
     assert_eq!(
         checkpoint_format::seam::TAKE_PAUSE_POINTS,
         &["take:planned-before-confirm"]
@@ -256,6 +261,7 @@ fn verb_pause_surfaces_are_exact() {
     assert_eq!(
         checkpoint_format::seam::RESTORE_PAUSE_POINTS,
         &[
+            "restore:root-checked-before-rescue",
             "restore:resolved-before-unlink",
             "restore:verified-before-removal",
             "restore:guard-held-before-record-read",

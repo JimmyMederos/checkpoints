@@ -62,22 +62,24 @@ pub fn plan(
                 ))
             }
             STATE_DAMAGED => {
+                let files = checkpoint_reconcile::restore_command::preview_in_store_empty_dir(
+                    registry.store(),
+                    record.rescue_head.as_deref().unwrap_or("<head>"),
+                );
                 return Err(fail(
                     "ws/reclaim-damaged",
                     format!(
                     "the reclaim of {} ended with its rescue not whole ({}); it is not restored \
-                     from here. Look first: `ckpt restore-files {} --root <empty dir> \
-                     --accept-different-root --dry-run`",
+                     from here. Look first: {files}",
                     record.name,
                     record
                         .reclaim
                         .as_ref()
                         .and_then(|i| i.note.as_deref())
-                        .unwrap_or("no detail was recorded"),
-                    record.rescue_head.as_deref().unwrap_or("<head>")
+                        .unwrap_or("no detail was recorded")
                 ),
                     &record,
-                ))
+                ));
             }
             STATE_PRESERVED => return Err(fail(
                 "ws/preserved",

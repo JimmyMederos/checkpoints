@@ -164,6 +164,10 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
                 "prove",
                 "ids",
                 "reachability",
+                // Dispatch also scopes the original restore arguments for hints.
+                "load",
+                "take",
+                "restore-files",
             ],
         ),
     ];

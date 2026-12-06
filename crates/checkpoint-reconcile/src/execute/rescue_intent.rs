@@ -27,8 +27,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             JsonObject::new(),
         ));
     };
-    // RE-WITNESS THE ROOT before handing its NAME to the rescue: the
-    // safety net must capture the SAME directory the handle pins.
+    // Check the path before capture. The walk itself uses the held root.
     site.authority.revalidate_binding().map_err(|e| {
         refuse(
             "restore/root-identity-changed",
@@ -36,11 +35,12 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             JsonObject::new(),
         )
     })?;
-    let r = match site.apfs {
-        Some(bindings) => rescue
-            .capture_with_required_paths(&site.root_real, &bindings.required_rescue_paths())?,
-        None => rescue.capture(&site.root_real)?,
-    };
+    checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
+    let required = site
+        .apfs
+        .map(|bindings| bindings.required_rescue_paths())
+        .unwrap_or_default();
+    let r = rescue.capture_from_authority(site.authority, &required)?;
     let (rescue_ref, rescue_head, rescue_id) = (r.ref_, r.head, r.id);
     if rescue_ref.is_empty() {
         return Err(refuse(

@@ -60,6 +60,34 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
     command(Path::new(BIN), cwd, args)
 }
 
+pub(super) fn assert_short_restore_advice(text: &str) -> Vec<&str> {
+    let mut commands = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let command = trimmed.trim_start_matches('`');
+        let fence = &trimmed[..trimmed.len() - command.len()];
+        if !fence.is_empty() && command.starts_with("ckpt ") {
+            let command = command.strip_suffix(fence).expect("standalone command");
+            assert!(
+                !command.contains(fence),
+                "more than one command on a line: {line}"
+            );
+            commands.push(command);
+        } else {
+            assert!(
+                !line.contains("`ckpt "),
+                "a command shares a prose line: {line}"
+            );
+            assert!(
+                line.chars().count() <= 400,
+                "a prose line of {} characters: {line}",
+                line.chars().count()
+            );
+        }
+    }
+    commands
+}
+
 /// [`run`] that gives up after `seconds` (the process is killed and the code
 /// is -9): for a command that, if a guard under test were missing, would wait
 /// forever on a lock held by a process this test has paused.

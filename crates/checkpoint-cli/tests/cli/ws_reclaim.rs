@@ -17,6 +17,9 @@ use super::ws_sandbox::{
     dirty, files_under, get, git, git_available, int, json, repo, text, with_origin, write, Sandbox,
 };
 
+#[path = "ws_reclaim/store_advice.rs"]
+mod store_advice;
+
 fn blocker_codes(doc: &JsonValue) -> Vec<String> {
     get(doc, &["blockers"])
         .as_array()

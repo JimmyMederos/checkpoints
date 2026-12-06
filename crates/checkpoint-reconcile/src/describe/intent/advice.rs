@@ -1,6 +1,10 @@
 //! Recovery instructions for blocked restore intents.
 
 use super::{RestoreIntent, RestorePhase, RestoreTarget, RESTORE_INTENT_FILE};
+use crate::restore_command::{
+    recorded_root_for_advice, render, with_control_store, Destination, RestoreCommand, Root,
+};
+use std::path::Path;
 
 /// How to resolve an interrupted restore in the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,12 +22,62 @@ impl Resolution {
     }
 
     pub fn command(self, verb: &str) -> String {
-        format!("ckpt {verb} {}", self.flag())
+        self.render(verb, &[], false).plain()
     }
 
     /// The record supplies the ref, selection, and destination.
     pub fn confirmed_command(self, verb: &str) -> String {
-        format!("{} --yes", self.command(verb))
+        self.render(verb, &["--yes"], false).plain()
+    }
+
+    pub fn render(self, verb: &str, flags: &[&str], accept_different_root: bool) -> RestoreCommand {
+        self.render_target(verb, None, flags, accept_different_root)
+    }
+
+    pub fn checkpoint(self, intent: &RestoreIntent) -> Option<&str> {
+        match self {
+            Self::Continue => intent.lineage.as_ref().map(|lineage| {
+                let target = &lineage.target;
+                if target.target_ref.is_empty() {
+                    target.target_id.as_str()
+                } else {
+                    target.target_ref.as_str()
+                }
+            }),
+            Self::Abort if intent.rescue_ref != crate::NOTHING_TO_RESCUE => {
+                Some(intent.rescue_ref.as_str())
+            }
+            Self::Abort => None,
+        }
+    }
+
+    pub fn render_for(
+        self,
+        verb: &str,
+        intent: &RestoreIntent,
+        flags: &[&str],
+        accept_different_root: bool,
+    ) -> RestoreCommand {
+        self.render_target(verb, self.checkpoint(intent), flags, accept_different_root)
+    }
+
+    fn render_target(
+        self,
+        verb: &str,
+        reference: Option<&str>,
+        flags: &[&str],
+        accept_different_root: bool,
+    ) -> RestoreCommand {
+        render(
+            verb,
+            reference,
+            Some(self.flag()),
+            flags,
+            Destination {
+                accept_different_root,
+                ..Destination::default()
+            },
+        )
     }
 }
 
@@ -49,10 +103,11 @@ pub struct BlockedAdvice {
     pub recover: String,
 }
 
-/// `\\?\C:\x` is how the backend spells a path; the person typed `C:\x`.
-fn display_root(root: &str) -> &str {
-    root.strip_prefix(r"\\?\").unwrap_or(root)
-}
+const ORIGINAL_RESTORE: &str =
+    "Rerun the original load or restore-files verb with its original checkpoint and flags.\n\
+    \x20   For an interrupted take, do this on Linux with the original selectors.\n\
+    \x20   Use the original absolute --store and --root paths.\n\
+    \x20   Preview with --dry-run first, then use --yes to apply the plan";
 
 /// THE WAY OUT BY HAND, for a record that `--continue` and `--abort` cannot act
 /// on (the directory it was into was moved, deleted or created again; the
@@ -62,6 +117,10 @@ fn display_root(root: &str) -> &str {
 /// by doing so). Every refusal that can strand a record says this, in these
 /// words, so there is one procedure to learn and to document.
 pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Path) -> String {
+    with_control_store(control_dir, || release_record(prior, control_dir))
+}
+
+fn release_record(prior: &RestoreIntent, control_dir: &Path) -> String {
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let kept = control_dir.join(format!("{RESTORE_INTENT_FILE}.kept"));
     let mut heads: Vec<String> = Vec::new();
@@ -91,22 +150,52 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             target_words(&lineage.target)
         ));
     }
+    let move_aside = format!(
+        "By hand, nothing is deleted:\n\
+         \x20 1. rename {}\n\
+         \x20    to {} (move it aside and keep it). That clears the block.",
+        intent_file.display(),
+        kept.display(),
+    );
+    if cfg!(target_os = "macos")
+        && prior
+            .lineage
+            .as_ref()
+            .is_some_and(|lineage| lineage.target.verb == super::VERB_TAKE)
+    {
+        return format!("{move_aside}\n  What is saved: {}.", heads.join(".\n    "));
+    }
     // The command that makes the tree consistent again, spelled out. The
     // directory is, by the time anyone reads this, not where the restore began
     // (that is why the way out is by hand), so the by-hand restore needs
     // `--accept-different-root` as well as `--confirm-unusual`.
-    let began_in = display_root(&prior.root);
+    let began_in = recorded_root_for_advice(&prior.root);
+    let manual = |reference| {
+        render(
+            "restore-files",
+            Some(reference),
+            None,
+            &["--yes", "--confirm-unusual"],
+            Destination {
+                root: Some(Root::Template("<where the directory is now>")),
+                accept_different_root: true,
+                ..Destination::default()
+            },
+        )
+    };
     let consistent = if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
         match &prior.lineage {
             // The full id, never what the person typed: that may have been
             // nothing (the default head), and a head may have moved since.
-            Some(lineage) => format!(
-                "the directory held nothing before the restore began, so there is no earlier \
-                 tree to go back to; to finish the restore instead:\n\
-                 \x20      ckpt restore-files {} --root \"<where the directory is now>\" --yes \
-                 --confirm-unusual --accept-different-root",
-                lineage.target.target_id
-            ),
+            Some(lineage) => {
+                let command = manual(&lineage.target.target_id);
+                let instruction = command.describe(str::to_owned);
+                format!(
+                    "the directory held nothing before the restore began, so there is no earlier \
+                         tree to go back to. To finish the restore, supply the current absolute \
+                         path with --root:\n      {instruction}"
+                )
+            }
             None => "the directory held nothing before the restore began, so there is no earlier \
                      tree to go back to; empty it, or run the restore again"
                 .to_string(),
@@ -117,23 +206,21 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             .as_deref()
             .filter(|h| !h.is_empty())
             .unwrap_or(&prior.rescue_ref);
-        format!(
-            "this puts the tree back as it was before the restore began \
-             (--accept-different-root: it began in {began_in}):\n\
-             \x20      ckpt restore-files \"{back}\" --root \"<where the directory is now>\" --yes \
-             --confirm-unusual --accept-different-root"
-        )
+        let command = manual(back);
+        let instruction = command.describe(str::to_owned);
+        let started = began_in.map_or_else(
+            || "Verify the original destination independently before using the rescue.".to_owned(),
+            |path| format!("It began in {path}."),
+        );
+        format!("This puts the tree back as it was before the restore began.\n    {started}\n    Use the directory's current absolute path for --root:\n      {instruction}")
     };
     format!(
-        "By hand, nothing is deleted:\n\
-         \x20 1. rename {}\n\
-         \x20    to {} (move it aside and keep it). That clears the block.\n\
-         \x20 2. BEWARE: the directory may be HALF RESTORED, and once the record is aside nothing \
-         stops `ckpt save` from recording that mixture. Make it consistent FIRST; {consistent}\n\
+        "{move_aside}\n\
+         \x20 2. BEWARE: the directory may be HALF RESTORED.\n\
+         \x20    Once the record is aside, nothing stops a save from recording that mixture.\n\
+         \x20    Make it consistent FIRST. {consistent}\n\
          \x20 What is saved: {}.",
-        intent_file.display(),
-        kept.display(),
-        heads.join("; ")
+        heads.join(".\n    ")
     )
 }
 
@@ -166,8 +253,12 @@ pub fn interrupted_restore_advice(
     prior: &RestoreIntent,
     control_dir: &std::path::Path,
 ) -> BlockedAdvice {
-    let root = display_root(&prior.root);
-    let intent_file = control_dir.join(RESTORE_INTENT_FILE);
+    with_control_store(control_dir, || interrupted_in_store(prior, control_dir))
+}
+
+fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdvice {
+    let root = recorded_root_for_advice(&prior.root);
+    let destination = root.unwrap_or("the original destination whose spelling must be verified");
     let nothing_saved = prior.rescue_ref == crate::NOTHING_TO_RESCUE;
     let rescue_sentence = if nothing_saved {
         "That directory held nothing to rescue when the restore began, so there is no rescue \
@@ -201,7 +292,7 @@ pub fn interrupted_restore_advice(
     // some 400 words). Only that directory is frozen for saving: a save of
     // another directory, beside it, runs.
     let what = format!(
-        "an earlier {verb} into {root} was interrupted (phase \"{}\", started {}; it meant to \
+        "an earlier {verb} into {destination} was interrupted (phase \"{}\", started {}; it meant to \
          write {} file(s) and delete {}).\n\
          {progress}. {rescue_sentence}.\n\
          Until it is resolved it blocks every restore from this store, a save of that \
@@ -214,29 +305,49 @@ pub fn interrupted_restore_advice(
         prior.planned_deletes.len(),
     );
     let go_on = if nothing_saved {
-        "run the restore again".to_string()
+        format!("{ORIGINAL_RESTORE}.")
     } else {
         match &prior.rescue_head {
-            Some(head) if !head.is_empty() => format!(
-                "run the restore again (it first saves the tree as it is now on a new rescue \
-                 head), or put the tree back as it was before with `ckpt load {head} --yes` \
-                 (add --confirm-unusual if it asks)"
+            Some(head) if !head.is_empty() => {
+                let command = render(
+                    "load",
+                    Some(head),
+                    None,
+                    &["--yes"],
+                    Destination {
+                        root: Some(Root::Recorded(Path::new(root.unwrap_or(&prior.root)))),
+                        ..Destination::default()
+                    },
+                );
+                command.describe(|code| format!(
+                    "Rerun the restore to save the tree as it is now on a new rescue head.\n\
+                     \x20   Or put the tree back with this command. Add --confirm-unusual if it asks.\n\
+                     \x20   {code}"
+                ))
+            }
+            _ => format!(
+                "{ORIGINAL_RESTORE}. This first saves the tree as it is now on a new rescue head."
             ),
-            _ => "run the restore again (it first saves the tree as it is now on a new \
-                  rescue head)"
-                .to_string(),
         }
     };
-    const CAUSES: &str = "(that run's refusal named the file; on Windows a read-only attribute is \
-                          cleared with `attrib -R <file>`, and a file another program holds open \
-                          needs that program closed; on Linux a file or directory this user \
-                          cannot write)";
+    const CAUSES: &str = "That run's refusal named the file.\n\
+        \x20   On Windows, clear a read-only attribute or close the program that holds the file open.\n\
+        \x20   On Linux, check write permissions for the file and its directory.";
     let recover = match &prior.lineage {
+        Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE => {
+            let command = Resolution::Continue.render_for(verb, prior, &[], false);
+            let instruction = command
+                .describe(|code| format!("you can finish the interrupted take with:\n  {code}"));
+            format!(
+                "On Linux, {instruction}\n{}",
+                release_record(prior, control_dir),
+            )
+        }
         Some(lineage) => {
-            let finish = Resolution::Continue.command(verb);
-            let undo = Resolution::Abort.command(verb);
-            let finish_confirmed = Resolution::Continue.confirmed_command(verb);
-            let undo_confirmed = Resolution::Abort.confirmed_command(verb);
+            let finish = Resolution::Continue.render_for(verb, prior, &["--dry-run"], false);
+            let undo = Resolution::Abort.render_for(verb, prior, &["--dry-run"], false);
+            let finish_confirmed = Resolution::Continue.render_for(verb, prior, &["--yes"], false);
+            let undo_confirmed = Resolution::Abort.render_for(verb, prior, &["--yes"], false);
             let scope_words = match &lineage.target.scope {
                 Some(paths) => format!("the {} path(s) it was taking", paths.len()),
                 None => "the tree".to_string(),
@@ -253,32 +364,56 @@ pub fn interrupted_restore_advice(
                     prior.rescue_ref
                 )
             };
+            let commands = [
+                finish.code(),
+                finish_confirmed.code(),
+                undo.code(),
+                undo_confirmed.code(),
+            ];
+            let instructions = if let [Some(finish), Some(confirmed), Some(undo), Some(undo_confirmed)] =
+                commands
+            {
+                format!(
+                    "\n  finish it: preview the move to {}.\n\
+                     \x20   {finish}\n\
+                     \x20 Apply the move:\n\
+                     \x20   {confirmed}\n\
+                     \x20 undo it: preview what would change.\n\
+                     \x20   {undo}\n\
+                     \x20 Apply the undo. It {back}.\n\
+                     \x20   {undo_confirmed}",
+                    target_words(&lineage.target),
+                )
+            } else {
+                format!(
+                    "{}\n  {}\n  {}\n  {}",
+                    finish.describe(str::to_owned),
+                    finish_confirmed.describe(str::to_owned),
+                    undo.describe(str::to_owned),
+                    undo_confirmed.describe(str::to_owned)
+                )
+            };
             format!(
-                "\n  finish it: `{finish} --dry-run` shows what moving to {} would \
-                 do now; `{finish_confirmed}` does it.\n\
-                 \x20 undo it:   `{undo} --dry-run`, then `{undo_confirmed}`, \
-                 {back}.\n\
-                 \x20 Either plans again from the files as they are now and first saves what it \
-                 would replace or delete on a new rescue head, so edits made since the stop are \
-                 kept; add --confirm-unusual (and --accept-different-root, if the first run \
-                 needed it) when it asks. If it stops again, run either again.\n\
-                 \x20 If it stopped on a file it could not change {CAUSES}, fix that first. Do \
-                 not run `ckpt save` there until one has finished.\n\
+                "{instructions}\n\
+                 \x20 Either action plans from the files as they are now.\n\
+                 \x20 It first saves what it would replace or delete on a new rescue head.\n\
+                 \x20 Add --confirm-unusual if asked and --accept-different-root if the first run needed it.\n\
+                 \x20 If it stops again, run either action again.\n\
+                 \x20 If it stopped on a file it could not change, fix that first. {CAUSES}\n\
+                 \x20 Do not save there until one has finished.\n\
                  \x20 If the directory is gone or was moved, neither can act. {}",
-                target_words(&lineage.target),
-                release_record_by_hand(prior, control_dir),
+                release_record(prior, control_dir),
             )
         }
         None => format!(
             "this record was written without the facts `--continue` and `--abort` need (which \
              checkpoint it was moving to), so they cannot act on it; by hand:\n\
-             \x20 (1) find out why it stopped {CAUSES} and fix it;\n\
-             \x20 (2) look at the tree;\n\
-             \x20 (3) move {} aside (rename it, keep it: it only records the interruption; saved \
-             heads are not touched). {};\n\
-             \x20 (4) {go_on}. Do not run `ckpt save` before step 3",
-            intent_file.display(),
-            release_record_by_hand(prior, control_dir),
+             \x20 (1) Find out why it stopped and fix it. {CAUSES}\n\
+             \x20 (2) Look at the tree.\n\
+             \x20 (3) move the record aside and keep it. Identify what is saved.\n{}\n\
+             \x20 (4) {go_on}\n\
+             \x20 Do not save before step 3",
+            release_record(prior, control_dir),
         ),
     };
     BlockedAdvice { what, recover }
@@ -288,19 +423,33 @@ pub fn interrupted_restore_advice(
 /// only record of an interrupted restore, so nothing proceeds over it.
 pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> BlockedAdvice {
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
+    let list = with_control_store(control_dir, || {
+        render("heads", None, None, &["--all"], Destination::default())
+            .describe(|code| format!("List all heads:\n    {code}"))
+    });
     BlockedAdvice {
         what: format!(
             "the restore record {} exists but cannot be read ({reason}). It may be the only \
              record of a restore that was interrupted, so every restore from this store (load, \
-             take, restore-files) and `ckpt save` refuse until it is looked at",
+             take, restore-files) and saves refuse until it is looked at",
             intent_file.display()
         ),
         recover: format!(
-            "by hand: (1) `ckpt heads --all` lists any pre-restore-* head, which holds the tree \
-             as it was before a restore; (2) look at the tree; (3) move {} aside (rename it, \
-             keep it); (4) run the restore again, or `ckpt load <pre-restore head> --yes` to \
-             put the tree back",
-            intent_file.display()
+            "By hand:\n  (1) Identify the rescue head first. {list}\n\
+             \x20   Look for pre-load-*, pre-restore-*, or pre-take-* matching the interrupted operation.\n\
+             \x20   Match the listed checkpoint serial to the one in that run's rescue message if you have it.\n\
+             \x20   If there are several candidates, inspect their checkpoint dates and contents before choosing.\n\
+             \x20 (2) Only if you know the destination was empty before this restore, use the no-rescue steps.\n\
+             \x20   Preserve any work added since the stop and move this record aside (rename it and keep it):\n\
+             \x20   {}\n\
+             \x20   {ORIGINAL_RESTORE}.\n\
+             \x20   If you cannot identify the rescue and do not know the destination was empty, keep the record.\n\
+             \x20   A rescue head missing from the listing may have been moved or deleted.\n\
+             \x20 (3) If you identified a rescue head, move the record aside after checking the destination.\n\
+             \x20   Run the load verb with --yes, using that exact head name as the checkpoint argument.\n\
+             \x20   Supply the destination's absolute path with --root.\n\
+             \x20   Supply the absolute path of the store used in step 1 with --store.",
+            intent_file.display(),
         ),
     }
 }
@@ -313,9 +462,14 @@ mod by_hand_advice_tests {
     };
 
     fn intent(rescue_ref: &str, rescue_head: Option<&str>) -> RestoreIntent {
+        let root = if cfg!(windows) {
+            r"\\?\C:\data\work"
+        } else {
+            "/data/work"
+        };
         RestoreIntent {
             phase: RestorePhase::Writing,
-            root: r"\\?\/data/work".to_string(),
+            root: root.to_owned(),
             root_id: "root-id".to_string(),
             rescue_ref: rescue_ref.to_string(),
             rescue_head: rescue_head.map(str::to_string),
@@ -359,23 +513,33 @@ mod by_hand_advice_tests {
             &intent("pre-load-1022@abcd1234", Some("pre-load-1022")),
             control,
         );
+        let store = std::path::absolute(control.parent().unwrap()).unwrap();
+        let store = checkpoint_format::shell_quote(store.to_str().unwrap());
         assert!(
-            said.contains(
-                "ckpt restore-files \"pre-load-1022\" --root \"<where the directory is now>\" \
-                 --yes --confirm-unusual --accept-different-root"
-            ),
+            said.contains(&format!(
+                "ckpt restore-files pre-load-1022 --store={store} --root='<where the directory is now>' \
+                 --accept-different-root --yes --confirm-unusual"
+            )),
             "{said}"
         );
         assert!(said.contains("HALF RESTORED"), "{said}");
-        assert!(said.contains("`ckpt save`"), "{said}");
+        assert!(said.contains("save from recording that mixture"), "{said}");
         assert!(said.contains("Make it consistent FIRST"), "{said}");
         // It says where the restore began, without the verbatim-path prefix.
-        assert!(said.contains("it began in /data/work"), "{said}");
+        let path = if cfg!(windows) {
+            r"C:\data\work"
+        } else {
+            "/data/work"
+        };
+        assert!(said.contains(&format!("It began in {path}")), "{said}");
         assert!(!said.contains(r"\?\"), "{said}");
 
         // No head names the rescue: the reference itself.
         let said = release_record_by_hand(&intent("abcd1234", None), control);
-        assert!(said.contains("restore-files \"abcd1234\" --root"), "{said}");
+        assert!(
+            said.contains(&format!("restore-files abcd1234 --store={store} --root")),
+            "{said}"
+        );
     }
 
     /// A directory that held nothing has no earlier tree: the command finishes
@@ -391,10 +555,12 @@ mod by_hand_advice_tests {
         // The full id of the target, never what was typed (H135: with no ref
         // typed this spelled `ckpt restore-files ""`).
         let id = "1".repeat(64);
+        let store = std::path::absolute(control.parent().unwrap()).unwrap();
+        let store = checkpoint_format::shell_quote(store.to_str().unwrap());
         assert!(
             said.contains(&format!(
-                "ckpt restore-files {id} --root \"<where the directory is now>\" --yes \
-                 --confirm-unusual --accept-different-root"
+                "ckpt restore-files {id} --store={store} --root='<where the directory is now>' \
+                 --accept-different-root --yes --confirm-unusual"
             )),
             "{said}"
         );
