@@ -161,20 +161,22 @@ pub(crate) fn may_roll_back(record: &Record, op: &str) -> bool {
 /// May a fresh run of operation `op`, planned from `planned` (read under the
 /// reclaim lock), write its intent over `current`, a `reclaiming` record?
 /// Only when it resumes its own interrupted operation in place exactly as
-/// planned: both `reclaiming`, operation `op`, nothing deleted, the same
-/// phase, and that phase `intent` or `deleting`. `deleting` is the tree a
-/// person moved back from the trash after a crash before the first unlink,
-/// as `ws/policy-changed` advises. A record another run moved on since the
-/// plan, or one whose delete has begun, is never rewritten (H170).
+/// planned. The record must be unchanged since the plan, every field of it
+/// (the reclaim operation, `started_at`, the rescue, the digest, the policy
+/// hash, `last_seen_at`...). It must also be `reclaiming`, operation `op`,
+/// nothing deleted, at phase `intent` or `deleting`. `deleting` is the tree
+/// a person moved back from the trash after a crash before the first unlink,
+/// as `ws/policy-changed` advises. A record another run rewrote after the
+/// plan is never overwritten, even one that came back to the same phase,
+/// nor one whose delete has begun (H170).
 pub(crate) fn resumes_own_intent(current: &Record, planned: &Record, op: &str) -> bool {
-    let phase = |r: &Record| {
-        r.reclaim
-            .as_ref()
-            .filter(|i| r.state == STATE_RECLAIMING && i.op == op && !i.delete_started)
-            .map(|i| i.phase.clone())
-            .filter(|phase| phase == PHASE_INTENT || phase == PHASE_DELETING)
-    };
-    phase(current).is_some() && phase(current) == phase(planned)
+    current == planned
+        && current.state == STATE_RECLAIMING
+        && current.reclaim.as_ref().is_some_and(|i| {
+            i.op == op
+                && !i.delete_started
+                && (i.phase == PHASE_INTENT || i.phase == PHASE_DELETING)
+        })
 }
 
 /// Does the record still stand where a run of operation `op` planned from:

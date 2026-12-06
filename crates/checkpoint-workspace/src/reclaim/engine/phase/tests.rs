@@ -398,6 +398,64 @@ fn an_intent_is_written_again_only_over_the_record_the_plan_was_made_from() {
     ));
 }
 
+/// A run that does not know the lock rewrote the record after the plan and
+/// it came back to the same phase (`deleting` → `intent` → `deleting`, or a
+/// second `intent`): another pass's rescue, start and digest under the same
+/// op. The intent is not written over it.
+#[test]
+fn an_intent_is_not_written_over_a_record_rewritten_to_the_same_phase() {
+    for phase in [PHASE_INTENT, PHASE_DELETING] {
+        let planned = record(STATE_RECLAIMING, Some(info(OP, phase, false)));
+        let rewritten = |change: fn(&mut Record)| {
+            let mut r = planned.clone();
+            change(&mut r);
+            r
+        };
+        let cases: [(&str, Record); 6] = [
+            (
+                "started_at",
+                rewritten(|r| {
+                    r.reclaim.as_mut().unwrap().started_at = "2026-12-07T00:00:00.000Z".into()
+                }),
+            ),
+            (
+                "rescue_checkpoint",
+                rewritten(|r| r.reclaim.as_mut().unwrap().rescue_checkpoint = Some("d".repeat(64))),
+            ),
+            (
+                "ignore_digest",
+                rewritten(|r| r.reclaim.as_mut().unwrap().ignore_digest = Some("e".repeat(64))),
+            ),
+            (
+                "rescue_checkpoints",
+                rewritten(|r| {
+                    r.reclaim.as_mut().unwrap().rescue_checkpoints = vec!["d".repeat(64)]
+                }),
+            ),
+            (
+                "policy_hash",
+                rewritten(|r| r.policy_hash = Some("f".repeat(64))),
+            ),
+            (
+                "last_seen_at",
+                rewritten(|r| r.last_seen_at = "2026-12-07T00:00:00.000Z".into()),
+            ),
+        ];
+        for (what, current) in &cases {
+            assert_eq!(current.reclaim.as_ref().unwrap().phase, phase, "{what}");
+            assert!(
+                !resumes_own_intent(current, &planned, OP),
+                "{phase}: {what}"
+            );
+        }
+        // Unchanged since the plan (the tree moved back by hand): resumed.
+        assert!(
+            resumes_own_intent(&planned.clone(), &planned, OP),
+            "{phase}"
+        );
+    }
+}
+
 /// A record file that cannot be read is "unreadable", never "missing", and
 /// the re-read is an error, not an absent record.
 #[test]
@@ -418,6 +476,12 @@ fn a_record_that_cannot_be_read_is_unreadable_not_missing() {
     assert_eq!(stop.code, "ws/reclaim-record-damaged");
     assert!(
         stop.message.contains("nothing was deleted"),
+        "{}",
+        stop.message
+    );
+    assert!(
+        stop.message
+            .contains(&format!("the tree was left at {}", trash_path.display())),
         "{}",
         stop.message
     );

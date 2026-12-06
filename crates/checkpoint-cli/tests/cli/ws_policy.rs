@@ -532,6 +532,12 @@ fn every_crash_before_the_first_unlink_keeps_the_policy_change_way_out() {
         assert!(!get(&record, &["reclaim", "delete_started"])
             .as_bool()
             .unwrap_or(false));
+        let phase = if seam == "ws-reclaim:deleting-recorded-nothing-deleted" {
+            "deleting"
+        } else {
+            "intent"
+        };
+        assert_eq!(text(&record, &["reclaim", "phase"]), phase, "{seam}");
         let trash = text(&record, &["reclaim", "trash_path"]).to_string();
         fs::write(w.policy_file(), "docs/\n").unwrap();
         let refused = w.sb.ckpt(&["ws", "reclaim", "nu", "--yes"]);
@@ -550,6 +556,8 @@ fn every_crash_before_the_first_unlink_keeps_the_policy_change_way_out() {
         assert!(moved.success(), "{seam}");
         let dry = w.sb.ckpt(&["ws", "reclaim", "nu", "--dry-run", "--json"]);
         assert_eq!(dry.code, 0, "{seam}: {}{}", dry.stdout, dry.stderr);
+        // The fresh plan is made under the new policy (docs/ only).
+        assert_eq!(int(&json(&dry), &["ignored", "files"]), 1, "{seam}");
         let done = w.sb.ckpt(&["ws", "reclaim", "nu", "--yes"]);
         assert_eq!(done.code, 0, "{seam}: {}{}", done.stdout, done.stderr);
         assert!(!tree.exists(), "{seam}");
