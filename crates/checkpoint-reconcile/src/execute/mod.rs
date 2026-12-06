@@ -496,7 +496,17 @@ fn execute_restore_impl<S: RescueSink>(
             }
             largest
         };
-        crate::describe::preflight_intent_size(&largest)?;
+        crate::describe::preflight_intent_size(&largest).map_err(|mut e| {
+            // A `--continue` / `--abort` that would outgrow the limit cannot be
+            // helped by the read override (the write side keeps the fixed
+            // limit), so it names the way out by hand.
+            if let Some(prior) = ctx.supersede.as_ref() {
+                let by_hand = crate::describe::release_record_by_hand(prior, &args.control_dir);
+                e.message = format!("{}. {by_hand}. Nothing was changed", e.message);
+                e.detail.set("recover", JsonValue::from(by_hand));
+            }
+            e
+        })?;
     }
 
     let opened_after_preflight;
