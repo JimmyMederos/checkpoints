@@ -8,6 +8,58 @@ use super::support::{
 };
 
 #[test]
+fn workspace_registry_usage_refuses_before_discovery() {
+    let dir = tempdir("ws-registry-usage");
+    let store = dir.join("absent");
+    let refused = |tail: &[&str]| {
+        let args = [&["ws", "--json", "--lock-timeout=1"][..], tail].concat();
+        let out = run_cli_at(&store, 0.0, &args);
+        assert_eq!(out.code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        let doc = json_stdout(&out, "workspace registry usage");
+        assert_eq!(
+            field(&doc, "code").and_then(JsonValue::as_str),
+            Some("cli/usage")
+        );
+        doc
+    };
+    for (tail, unexpected) in [
+        (&["list", "extra"][..], "extra"),
+        (&["list", "--", "extra"][..], "extra"),
+        (&["path", "Agent", "extra"][..], "extra"),
+        (&["path", "Agent", "--", "extra"][..], "extra"),
+        (&["release", "Agent", "extra"][..], "extra"),
+        (&["release", "Agent", "--", "--undo"][..], "--undo"),
+    ] {
+        let doc = refused(tail);
+        let details = field(&doc, "details").unwrap();
+        assert_eq!(
+            field(details, "got").and_then(JsonValue::as_str),
+            Some(unexpected)
+        );
+    }
+    let stale = refused(&["list", "--stale"]);
+    assert_eq!(stale, refused(&["list", "--stale="]));
+    assert_eq!(
+        field(&stale, "message").and_then(JsonValue::as_str),
+        Some("ws list does not support --stale")
+    );
+
+    let bad_timeout = refused(&["list", "--lock-timeout=bad"]);
+    assert_eq!(
+        field(field(&bad_timeout, "details").unwrap(), "value").and_then(JsonValue::as_str),
+        Some("bad")
+    );
+    for invalid in ["extra", "--stale", "--stale="] {
+        assert_eq!(
+            bad_timeout,
+            refused(&["list", invalid, "--lock-timeout=bad"])
+        );
+    }
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn json_answers_match_the_corpus() {
     let corpus = corpus_dir();
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))

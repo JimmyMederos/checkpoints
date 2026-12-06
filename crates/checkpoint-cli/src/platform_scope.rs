@@ -471,11 +471,10 @@ mod tests {
         ] {
             assert!(refuse_on_macos(&parsed(words)).is_ok(), "{words:?}");
         }
-        for flag in ["status", "stale"] {
-            let option = format!("--{flag}");
-            let error = refuse_on_macos(&parsed(&["ws", "list", &option])).unwrap_err();
+        for option in ["--status", "--status="] {
+            let error = refuse_on_macos(&parsed(&["ws", "list", option])).unwrap_err();
             assert_eq!(error.code, UNSUPPORTED_ON_MACOS);
-            assert_eq!(error.detail.get("flag"), Some(&JsonValue::from(flag)));
+            assert_eq!(error.detail.get("flag"), Some(&JsonValue::from("status")));
         }
     }
 

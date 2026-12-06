@@ -260,14 +260,34 @@ pub(crate) struct Row {
     status: Option<Result<WorkspaceStatus, JsonObject>>,
 }
 
-pub(crate) fn validate_ws_list(parsed: &ParsedArgs) -> Result<(), CliError> {
-    if parsed.positional.len() > 1 {
-        return Err(usage(
-            "ws list takes no arguments",
-            parsed.positional[1..].join(" "),
-        ));
+pub(crate) fn validate_registry_args(parsed: &ParsedArgs) -> Result<(), CliError> {
+    let sub = parsed.positional[0].as_str();
+    let (missing, extra) = match sub {
+        "list" => (None, "ws list takes no arguments"),
+        "path" => (
+            Some("ws path takes a workspace: `ckpt ws path <name>`"),
+            "ws path takes exactly one workspace",
+        ),
+        "release" => (
+            Some("ws release takes the workspace to release: a name, an id or a path"),
+            "ws release takes exactly one workspace",
+        ),
+        _ => unreachable!("registry argument validation is only for list, path and release"),
+    };
+    if let Some(message) = missing.filter(|_| parsed.positional.len() == 1) {
+        return Err(usage(message, parsed.rest.join(" ")));
     }
-    if parsed.flag_bool("stale") {
+    let expected = if sub == "list" { 1 } else { 2 };
+    let unexpected = &parsed.positional[expected..];
+    if !unexpected.is_empty() || !parsed.rest.is_empty() {
+        let got: Vec<&str> = unexpected
+            .iter()
+            .chain(&parsed.rest)
+            .map(String::as_str)
+            .collect();
+        return Err(usage(extra, got.join(" ")));
+    }
+    if sub == "list" && parsed.flags.iter().any(|(flag, _)| flag == "stale") {
         return Err(usage(
             "ws list does not support --stale",
             "--stale".to_string(),
@@ -560,27 +580,13 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
 /// the registry). By name, id or path; a name shared with history (a
 /// reclaimed or recycled record) prefers the live workspace.
 pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let selector = match parsed.positional.len() {
-        2 => parsed.positional[1].clone(),
-        n if n < 2 => {
-            return Err(usage(
-                "ws path takes a workspace: `ckpt ws path <name>`",
-                String::new(),
-            ))
-        }
-        _ => {
-            return Err(usage(
-                "ws path takes exactly one workspace",
-                parsed.positional[2..].join(" "),
-            ))
-        }
-    };
+    let selector = &parsed.positional[1];
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = if cfg!(target_os = "macos") {
-        registry.resolve_name_or_id(&selector)?
+        registry.resolve_name_or_id(selector)?
     } else {
-        registry.resolve(&selector)?
+        registry.resolve(selector)?
     };
     let doc = JsonValue::Object(JsonObject::from([
         ("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA)),
@@ -604,21 +610,7 @@ pub(crate) fn cmd_ws_release(
 ) -> Result<i32, CliError> {
     use checkpoint_workspace::session::{session_state, ScopeState};
 
-    let selector = match parsed.positional.len() {
-        2 => parsed.positional[1].as_str(),
-        n if n < 2 => {
-            return Err(usage(
-                "ws release takes the workspace to release: a name, an id or a path",
-                String::new(),
-            ))
-        }
-        _ => {
-            return Err(usage(
-                "ws release takes exactly one workspace",
-                parsed.positional[2..].join(" "),
-            ))
-        }
-    };
+    let selector = &parsed.positional[1];
     let undo = parsed.flag_bool("undo");
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);

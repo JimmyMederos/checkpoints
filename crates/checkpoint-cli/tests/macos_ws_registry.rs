@@ -3,7 +3,9 @@
 #![allow(dead_code)] // This target uses only the non-mount support helpers.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use checkpoint_format::{canonical_bytes, parse_json, JsonObject, JsonValue};
 use checkpoint_workspace::registry::{Record, Registry, Session, MARKER_FILE};
@@ -195,10 +197,19 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let tree = Path::new(&row.path);
     let before = (listing(tree), listing(&other_tree), listing(&common));
 
+    let registry = Registry::open(&store);
+    assert_refusal(
+        &ckpt(
+            tree,
+            &["ws", "release", &row.name, "--json", "--", "--undo"],
+        ),
+        2,
+        "cli/usage",
+    );
+    assert_eq!(registry.resolve(&row.workspace_id).unwrap(), row);
     let first = ok(tree, &["ws", "release", &row.name]);
     assert!(first.stdout.contains("in the workspace registry"));
     assert!(!first.stdout.contains("reclaim"));
-    let registry = Registry::open(&store);
     let released = registry.resolve(&row.workspace_id).unwrap();
     let repeat = ok(tree, &["ws", "release", &row.workspace_id, "--json"]);
     assert_eq!(field(&json(&repeat), "action").as_str(), Some("released"));
@@ -242,10 +253,39 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let imported = &field(&list, "workspaces").as_array().unwrap()[0];
     assert_eq!(field(imported, "session_state").as_str(), Some("unknown"));
 
-    let undo = json(&ok(
-        &scratch.0,
-        &["ws", "release", &row.path, "--undo", "--json"],
-    ));
+    // A probe would receive a successful "absent" answer and clear this
+    // session if the macOS guard were removed.
+    let bin = scratch.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let systemctl = bin.join("systemctl");
+    let call_log = scratch.0.join("systemctl-calls");
+    fs::write(
+        &systemctl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SYSTEMCTL_CALL_LOG\"\nprintf '%s\\n' LoadState=not-found ActiveState=inactive ControlGroup=\n",
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let control = Command::new("systemctl")
+        .arg("control")
+        .env("PATH", &bin)
+        .env("SYSTEMCTL_CALL_LOG", &call_log)
+        .output()
+        .unwrap();
+    assert!(control.status.success(), "{control:?}");
+    assert_eq!(fs::read_to_string(&call_log).unwrap(), "control\n");
+    fs::remove_file(&call_log).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .args(["ws", "release", &row.path, "--undo", "--json"])
+        .current_dir(&scratch.0)
+        .env("PATH", &bin)
+        .env("SYSTEMCTL_CALL_LOG", &call_log)
+        .output()
+        .unwrap();
+    assert!(!call_log.exists(), "macOS ran systemctl: {output:?}");
+    assert!(output.status.success(), "{output:?}");
+    let undo = parse_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
     assert_eq!(field(&undo, "action").as_str(), Some("unreleased"));
     assert_eq!(field(&undo, "session_state").as_str(), Some("unknown"));
     let current = registry.resolve(&row.workspace_id).unwrap();
@@ -440,7 +480,6 @@ fn help_and_usage_take_precedence_without_a_store() {
         .unwrap()
         .contains("release"));
     for (tail, code) in [
-        (&["list", "--stale"][..], "cli/usage"),
         (&["list", "extra", "--status"][..], "cli/usage"),
         (&["reclaim", "x", "--dryrun"][..], "cli/unknown-flag"),
         (&["path", "x", "--undo"][..], "cli/unknown-flag"),
@@ -448,6 +487,28 @@ fn help_and_usage_take_precedence_without_a_store() {
     ] {
         let args = [&["ws", "--json"][..], tail].concat();
         assert_refusal(&ckpt(&scratch.0, &args), 2, code);
+    }
+    let refuse_list = |tail: &[&str]| {
+        let args = [&["ws", "list", "--json", "--lock-timeout=1"][..], tail].concat();
+        assert_refusal(&ckpt(&scratch.0, &args), 2, "cli/usage")
+    };
+    let stale = refuse_list(&["--stale"]);
+    assert_eq!(stale, refuse_list(&["--stale="]));
+    let bad_timeout = refuse_list(&["--lock-timeout=bad"]);
+    assert_eq!(
+        field(field(&bad_timeout, "details"), "value").as_str(),
+        Some("bad")
+    );
+    for invalid in ["extra", "--stale", "--stale="] {
+        assert_eq!(bad_timeout, refuse_list(&[invalid, "--lock-timeout=bad"]));
+    }
+    for tail in [
+        &["list", "--", "extra"][..],
+        &["path", "Agent", "--", "extra"],
+        &["release", "Agent", "--", "--undo"],
+    ] {
+        let args = [&["ws", "--json"][..], tail].concat();
+        assert_refusal(&ckpt(&scratch.0, &args), 2, "cli/usage");
     }
     assert!(listing(&scratch.0).is_empty());
 }
