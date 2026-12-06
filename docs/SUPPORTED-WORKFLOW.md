@@ -42,9 +42,16 @@ File publication never replaces
 an occupied name; collisions are reported per-entry with exit 1. A failed run
 can leave a partial output, which is retained for inspection. Choose a new path
 for a retry. `--verify-only` creates no output and can inspect a checkpoint even
-when the supplied output path exists. Check the receipt and compare the recovered
-files before relying on them. Keep the original tree and
-Git repository: recovery reconstructs checkpoint files, not a Git repository.
+when the supplied output path exists. A full 64-hex `--ref` reads its sharded
+record directly without scanning other records and verifies its schema major,
+content and integrity hashes, and filename/shard binding, refusing before
+creating `--out` if the chosen record itself is damaged. `--list` skips stray
+non-record entries (such as `.DS_Store`) on stderr without failing, lists
+healthy checkpoints on stdout, reports any unreadable, corrupt, or unverified
+records on stderr as damaged, and exits 1 when partial damage is present. Check
+the receipt and compare the recovered files before relying on them. Keep the
+original tree and Git repository: recovery reconstructs checkpoint files, not a
+Git repository.
 `ws adopt` writes the workspace marker and, for Git trees, attempts to append
 its name to the repository's local `info/exclude`. The recipe checks that exact
 bookkeeping change and requires Git files to remain unchanged afterwards.

@@ -10,9 +10,7 @@ use std::path::Path;
 use checkpoint_format::sha256_hex;
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::recover::recover;
-use common::{put_record, record_json, TempDir};
-
-const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+use common::{mint_record, TempDir};
 
 fn raw(hex: &str) -> Vec<u8> {
     (0..32)
@@ -54,7 +52,7 @@ fn build_pack(objects: &[Vec<u8>]) -> (Vec<u8>, String) {
 }
 
 /// A store whose manifest and two content blobs are ALL packed.
-fn packed_store() -> (TempDir, std::path::PathBuf) {
+fn packed_store() -> (TempDir, std::path::PathBuf, String) {
     let dir = TempDir::new("packed-store");
     let store = dir.path().join(".checkpoints");
     let readme = b"top level\n".to_vec();
@@ -70,14 +68,14 @@ fn packed_store() -> (TempDir, std::path::PathBuf) {
     let pack = store.join(format!("objects/pack/{name}.pack"));
     std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
     std::fs::write(&pack, bytes).unwrap();
-    put_record(&store, ID, &record_json(&manifest_hash));
-    (dir, pack)
+    let id = mint_record(&store, &manifest_hash);
+    (dir, pack, id)
 }
 
 /// `Ok(receipt json)` when the run completed with no bad entry; `Err` with
 /// the named failures otherwise (a bad entry costs exactly that entry).
-fn go(store: &Path, out: &Path) -> Result<(), String> {
-    let outcome = recover(store, ID, Some(out), false, &BudgetPolicy::new(), false)
+fn go(store: &Path, id: &str, out: &Path) -> Result<(), String> {
+    let outcome = recover(store, id, Some(out), false, &BudgetPolicy::new(), false)
         .map_err(|e| e.to_string())?;
     if outcome.exit_code == 0 {
         Ok(())
@@ -88,9 +86,9 @@ fn go(store: &Path, out: &Path) -> Result<(), String> {
 
 #[test]
 fn recovers_a_checkpoint_whose_objects_are_all_packed() {
-    let (dir, _pack) = packed_store();
+    let (dir, _pack, id) = packed_store();
     let out = dir.path().join("out");
-    go(&dir.path().join(".checkpoints"), &out).unwrap();
+    go(&dir.path().join(".checkpoints"), &id, &out).unwrap();
     assert_eq!(
         std::fs::read(out.join("readme.md")).unwrap(),
         b"top level\n"
@@ -103,12 +101,12 @@ fn recovers_a_checkpoint_whose_objects_are_all_packed() {
 
 #[test]
 fn a_corrupt_packed_blob_is_refused_never_served() {
-    let (dir, pack) = packed_store();
+    let (dir, pack, id) = packed_store();
     let mut bytes = std::fs::read(&pack).unwrap();
     bytes[16 + 41 + 2] ^= 0xff; // inside the first packed object
     std::fs::write(&pack, bytes).unwrap();
     let out = dir.path().join("out");
-    let err = go(&dir.path().join(".checkpoints"), &out).unwrap_err();
+    let err = go(&dir.path().join(".checkpoints"), &id, &out).unwrap_err();
     assert!(err.contains("BLOB CORRUPT"), "{err}");
     assert!(
         !out.join("readme.md").exists(),
@@ -122,7 +120,7 @@ fn a_corrupt_packed_blob_is_refused_never_served() {
 
 #[test]
 fn a_torn_pack_is_not_consulted_and_the_blob_reads_as_absent() {
-    let (dir, pack) = packed_store();
+    let (dir, pack, id) = packed_store();
     let len = std::fs::metadata(&pack).unwrap().len();
     std::fs::OpenOptions::new()
         .write(true)
@@ -131,13 +129,13 @@ fn a_torn_pack_is_not_consulted_and_the_blob_reads_as_absent() {
         .set_len(len - 7)
         .unwrap();
     let out = dir.path().join("out");
-    let err = go(&dir.path().join(".checkpoints"), &out).unwrap_err();
+    let err = go(&dir.path().join(".checkpoints"), &id, &out).unwrap_err();
     assert!(!err.contains("BLOB CORRUPT"), "{err}");
 }
 
 #[test]
 fn a_damaged_loose_copy_does_not_hide_a_good_packed_one() {
-    let (dir, _pack) = packed_store();
+    let (dir, _pack, id) = packed_store();
     let store = dir.path().join(".checkpoints");
     let readme = b"top level\n";
     let hash = sha256_hex(readme);
@@ -145,6 +143,6 @@ fn a_damaged_loose_copy_does_not_hide_a_good_packed_one() {
     std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
     std::fs::write(&loose, b"not the readme").unwrap();
     let out = dir.path().join("out");
-    go(&store, &out).unwrap();
+    go(&store, &id, &out).unwrap();
     assert_eq!(std::fs::read(out.join("readme.md")).unwrap(), readme);
 }

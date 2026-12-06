@@ -12,7 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_format::sha256_hex;
+use checkpoint_format::records::{compute_id, compute_integrity, SCHEMA_VERSION};
+use checkpoint_format::{canonicalize, sha256_hex, JsonObject, JsonValue};
 
 pub struct TempDir {
     path: PathBuf,
@@ -76,11 +77,73 @@ pub fn put_manifest(store: &Path, entries_json: &str) -> String {
     put_blob(store, manifest.as_bytes())
 }
 
-/// A record JSON carrying a files lane pointing at `manifest_hash`.
-pub fn record_json(manifest_hash: &str) -> String {
-    format!(
-        "{{\"schema_version\":1,\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{{\"files\":{{\"codec_version\":1,\"manifest_hash\":\"{manifest_hash}\"}}}},\"short_serial\":\"0042\"}}"
-    )
+/// Build a canonical, cryptographically verified record JSON object (`schema_version: "1.0"`,
+/// real `id`, `short_serial`, and `integrity`), returning `(id, canonical_json)`.
+pub fn build_valid_record(
+    ts: &str,
+    lanes: JsonObject,
+    short_serial: Option<&str>,
+    extra: &[(&str, JsonValue)],
+) -> (String, String) {
+    let mut record = JsonObject::from([
+        ("schema_version", JsonValue::from(SCHEMA_VERSION)),
+        ("ts", JsonValue::from(ts)),
+        ("lanes", JsonValue::Object(lanes)),
+    ]);
+    for (key, value) in extra {
+        record.set(*key, value.clone());
+    }
+    let id = compute_id(&record).unwrap().as_str().to_string();
+    record.set("id", JsonValue::from(id.as_str()));
+    let serial = short_serial.unwrap_or(&id[..8]);
+    record.set("short_serial", JsonValue::from(serial));
+    let integrity = compute_integrity(&record).unwrap().as_str().to_string();
+    record.set("integrity", JsonValue::from(integrity.as_str()));
+    let json = canonicalize(&JsonValue::Object(record)).unwrap();
+    (id, json)
+}
+
+/// Build a `lanes` object carrying one files lane pointing at `manifest_hash`.
+pub fn files_lanes(manifest_hash: &str) -> JsonObject {
+    let files = JsonObject::from([
+        ("codec_version", JsonValue::Int(1)),
+        ("manifest_hash", JsonValue::from(manifest_hash)),
+    ]);
+    JsonObject::from([("files", JsonValue::Object(files))])
+}
+
+/// Mint and write a valid record carrying a files lane for `manifest_hash`.
+/// Returns the computed 64-hex record id.
+pub fn mint_record(store: &Path, manifest_hash: &str) -> String {
+    let (id, json) = build_valid_record(
+        "2026-08-21T02:00:01.000Z",
+        files_lanes(manifest_hash),
+        Some("0042"),
+        &[],
+    );
+    put_record(store, &id, &json);
+    id
+}
+
+/// Mint and write a valid record whose computed 64-hex id starts with `prefix`
+/// (e.g. a 2-hex shard like `"aa"`). Returns `(id, json)`.
+pub fn mint_record_with_prefix(
+    store: &Path,
+    prefix: &str,
+    ts: &str,
+    lanes: JsonObject,
+    short_serial: Option<&str>,
+    start_nonce: u64,
+) -> (String, String) {
+    for nonce in start_nonce.. {
+        let extra = [("nonce", JsonValue::Int(nonce as i64))];
+        let (id, json) = build_valid_record(ts, lanes.clone(), short_serial, &extra);
+        if id.starts_with(prefix) {
+            put_record(store, &id, &json);
+            return (id, json);
+        }
+    }
+    unreachable!("exhaustive nonce search")
 }
 
 /// A sorted `(relpath, sha256)` snapshot of every regular file under `dir`

@@ -44,7 +44,13 @@
 //!    `walk-record-bytes` roles, so a hostile store cannot defeat a
 //!    per-directory bound by sharding (same override path, same raise-only
 //!    discipline; an armed walk-role override is recorded on the receipt,
-//!    conditionally).
+//!    conditionally). Full 64-hex `--ref` ids read
+//!    `records/<id[..2]>/<id>.json` directly without scanning other records;
+//!    every chosen or listed healthy record passes `assert_supported_schema`,
+//!    `verify_record` (both `id` and `integrity`), and filename/shard binding
+//!    (`record/misfiled`). Prefix `--ref` and `--list` skip non-record stray
+//!    entries without failing and isolate unreadable or damaged records so
+//!    healthy checkpoints stay reachable.
 //! 3. **setuid/setgid bits are stripped by default.** A recovered tree must
 //!    not hand the operator privileged executables minted by a store they
 //!    did not write. The sticky bit survives (it is not privilege
@@ -94,8 +100,9 @@
 //! - [`cli`] — the Map-based argument parser (value-less flags = `"true"`,
 //!   unknown/extra args tolerated), `path.resolve` semantics, and the
 //!   [`cli::run`] entry point (exit codes 0/1/2).
-//! - [`store`] — record discovery (`--list` walk), ref resolution (exact,
-//!   else unique prefix, else refusal), and content-addressed blob reads
+//! - [`store`] — resilient record discovery (`--list` walk), direct/prefix
+//!   ref resolution with record verification (schema major, hashes, filename/
+//!   shard binding), and content-addressed blob reads
 //!   (`BLOB CORRUPT: <hash> hashes to <actual>`).
 //! - [`recover`] — the recovery loop: manifest decode, per-entry file/link
 //!   handling with per-entry failure isolation, size/mode discipline, and

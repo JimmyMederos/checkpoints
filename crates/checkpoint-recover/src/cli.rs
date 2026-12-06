@@ -151,11 +151,18 @@ Options:
   --store <dir>    the store, a .checkpoints directory. Default:
                    ./.checkpoints in the current directory; unlike ckpt it
                    does not search the directories above.
-  --list           list the store's records: id (first 12 characters),
-                   time, lanes.
-  --ref <id>       the checkpoint to recover: its id or any prefix of it
-                   (the serial ckpt prints works). A prefix that names more
-                   than one record is refused, naming them.
+  --list           list the store's healthy records on stdout: id (first 12
+                   characters), time, lanes. Stray non-record entries (such
+                   as .DS_Store) are skipped on stderr without failing;
+                   unreadable, corrupt, or unverified records and shards are
+                   reported on stderr as damaged and exit 1 while healthy
+                   records are still listed.
+  --ref <id>       the checkpoint to recover: a full 64-hex id (read directly
+                   by sharded path without scanning other records) or any
+                   unique prefix of it (the serial ckpt prints works). The
+                   chosen record's schema, hashes, and filename/shard binding
+                   are verified; a damaged record or ambiguous prefix is
+                   refused.
   --out <dir>      write the files into <dir>, which must not exist yet and
                    must not be inside the store. Without --out it is a dry
                    run: every file is read and checked, the receipt is
@@ -169,8 +176,9 @@ Options:
   -h, --help       print this help.
 
 The receipt is JSON on stdout; messages go to stderr.
-Exit codes: 0 recovered or listed, 1 something was refused or could not be
-recovered (the receipt's `bad` lists each entry), 2 usage error.
+Exit codes: 0 recovered or listed cleanly, 1 something was refused, damaged,
+or could not be recovered/listed (the receipt's `bad` lists each failed
+entry; `--list` reports each damaged record on stderr), 2 usage error.
 ";
 
 /// Is help asked for: `--help` anywhere, or `-h` where it is not the value
@@ -239,10 +247,20 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     };
 
     if args.list() {
-        return match StoreRoot::open(&store).and_then(|root| root.list_records(&policy)) {
-            Ok(rows) => {
-                print!("{}", store::render_list(&rows));
-                0
+        return match StoreRoot::open(&store).and_then(|root| root.scan_records(&policy)) {
+            Ok(listing) => {
+                print!("{}", store::render_list(&listing.rows));
+                for skipped in &listing.skipped {
+                    eprintln!("{skipped}");
+                }
+                for damaged in &listing.damaged {
+                    eprintln!("{damaged}");
+                }
+                if listing.damaged.is_empty() {
+                    0
+                } else {
+                    1
+                }
             }
             Err(err) => fail(&err),
         };
@@ -309,8 +327,12 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
         Ok(Outcome {
             receipt_json,
             exit_code,
+            warnings,
             ..
         }) => {
+            for warning in &warnings {
+                eprintln!("{warning}");
+            }
             // The receipt plus one trailing newline.
             println!("{receipt_json}");
             // Without an output directory nothing is written. Say so on

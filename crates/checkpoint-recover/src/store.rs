@@ -22,12 +22,13 @@
 //! `checkpoint-fs/src/budget.rs`). Honest stores read byte-identically — the
 //! (ignored) parity harness proves it.
 
+mod records;
+
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::{
-    parse_json_bytes, sha256_hex, CheckpointError, ErrorKind, JsonObject, JsonValue,
-};
+use checkpoint_format::{sha256_hex, CheckpointError, ErrorKind, JsonObject, JsonValue};
 use checkpoint_fs::budget::{override_hint, BudgetPolicy};
 use checkpoint_fs::error::budget_exceeded;
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
@@ -46,6 +47,69 @@ pub struct RecordRow {
     /// `Object.keys(record.lanes ?? {})`.
     pub lanes: Vec<String>,
     pub record: JsonObject,
+}
+
+/// One unreadable, corrupt, unverified, or malformed record (or unreadable
+/// 2-hex shard) observed while scanning `records/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedRecord {
+    /// The 64-hex record id when the filename was record-shaped; `None` for an
+    /// unreadable shard or a malformed `.json` filename.
+    pub id: Option<String>,
+    /// Store-relative path, e.g. `records/aa/<id>.json` or `records/ee`.
+    pub rel_path: String,
+    /// Typed refusal or OS failure explaining why the entry could not be used.
+    pub error: String,
+}
+
+impl fmt::Display for DamagedRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.id {
+            Some(id) => write!(
+                f,
+                "damaged: {} ({}): {}",
+                slice12(id),
+                self.rel_path,
+                self.error
+            ),
+            None => write!(f, "damaged: {}: {}", self.rel_path, self.error),
+        }
+    }
+}
+
+/// One non-record-shaped stray entry (for example `records/.DS_Store` or a
+/// non-`.json` file inside a shard) skipped without failing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedEntry {
+    pub rel_path: String,
+    pub reason: String,
+}
+
+impl fmt::Display for SkippedEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "skipped: {}: {}", self.rel_path, self.reason)
+    }
+}
+
+/// Complete result of a resilient `records/` scan (`--list`).
+#[derive(Debug, Clone, Default)]
+pub struct RecordListing {
+    /// Verified healthy records, sorted stably by `String(ts)`.
+    pub rows: Vec<RecordRow>,
+    /// Unreadable, corrupt, unverified, or misfiled records and shards,
+    /// sorted by `rel_path`.
+    pub damaged: Vec<DamagedRecord>,
+    /// Non-record-shaped stray entries skipped without failing, sorted by
+    /// `rel_path`.
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// Result of resolving `--ref <reference>`: the verified record plus any
+/// stderr warnings collected while scanning for a prefix.
+#[derive(Debug, Clone)]
+pub struct ResolvedRecord {
+    pub row: RecordRow,
+    pub warnings: Vec<String>,
 }
 
 /// `String(value)` for the JSON value model — the rendering the script's
@@ -141,6 +205,14 @@ fn fs_read_error(err: &CheckpointError, op: &str, path: &str) -> RecoverError {
         message = format!("{message}; {}", override_hint(role));
     }
     RecoverError::new(message)
+}
+
+/// A 2-lowercase-hex shard directory name (`00`..`ff`).
+fn is_hex_shard(name: &str) -> bool {
+    name.len() == 2
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// A 64-lowercase-hex content address — the shape of a record id and of a
@@ -288,114 +360,6 @@ impl StoreRoot {
     /// revalidated by handle identity, not path strings).
     pub fn handle(&self) -> &PlatformRootedDir {
         &self.root
-    }
-
-    /// `<store>/records` walk, mirroring `listRecords` in the script:
-    ///
-    /// - An UNREADABLE records directory is a named error
-    ///   (`cannot read <dir>: <node fs message>`) that propagates — never
-    ///   "store has no checkpoints" (the one answer a person running a
-    ///   recovery tool cannot check). A records directory that is not a
-    ///   real directory (symlink, file) is the typed `fs/*` refusal of the
-    ///   containment correction instead — same exit path.
-    /// - Shard and file enumeration keep the OS read order, like `readdir`
-    ///   (both sides are thin wrappers over `getdents`; ties in the
-    ///   timestamp sort then break identically), bounded per directory by
-    ///   the calibrated `dir-entries` role budget (operator-raisable).
-    /// - Entries not ending in `.json` are skipped; the id is the filename
-    ///   minus `.json`, validated as a content address before the record
-    ///   path is constructed.
-    /// - Each record reads under the calibrated `record` role budget
-    ///   (operator-raisable).
-    /// - Rows are stably sorted by `String(ts).localeCompare(String(b.ts))`.
-    ///   CLASSIFICATION (non-contractual implementation detail): code-unit
-    ///   ordering is used for the ICU `localeCompare`. For the fixed-width
-    ///   ASCII ISO-8601 timestamps the engine mints, every comparison
-    ///   reaches a digit-vs-digit position where ICU and code-unit order
-    ///   agree; exotic `ts` values (non-ASCII) could order differently.
-    pub fn list_records(&self, policy: &BudgetPolicy) -> Result<Vec<RecordRow>, RecoverError> {
-        let records_dir = format!("{}/records", self.display.display());
-        // Enumeration is cardinality-bounded under the calibrated
-        // `dir-entries` role PER DIRECTORY, and the walk as a whole is
-        // bounded by ONE operation-wide tracker (`walk-*` roles): a hostile
-        // store cannot hand back an unbounded listing, and cannot defeat
-        // the bound by sharding it across many directories.
-        let mut walk = WalkTracker::new(policy);
-        let dir_budget = policy.apply(ByteBudget::DIR_ENTRIES);
-        let shards = match self.root.read_dir_bounded("records", dir_budget) {
-            Ok(Some(shards)) => shards,
-            // records/ absent (or vanished): the script's readdir fails
-            // ENOENT and the named error propagates.
-            Ok(None) => return Err(absent_member_error("scandir", &records_dir)),
-            Err(err) if err.kind == ErrorKind::Io => {
-                return Err(cannot_read_records(&self.display, &err))
-            }
-            // A symlinked or non-directory records/ fails typed, never
-            // followed (containment correction).
-            Err(err) => return Err(fs_read_error(&err, "scandir", &records_dir)),
-        };
-        walk.visit_dir(&records_dir)?;
-        walk.examine_entries(shards.len(), &records_dir)?;
-        let mut rows = Vec::new();
-        for shard in shards {
-            // Filenames are decoded lossily to UTF-8; `to_string_lossy`
-            // matches that (non-contractual edge: invalid-UTF-8 names).
-            let shard_name = shard.name.to_string_lossy().into_owned();
-            let shard_rel = format!("records/{shard_name}");
-            let shard_display = format!("{records_dir}/{shard_name}");
-            let files = match self.root.read_dir_bounded(&shard_rel, dir_budget) {
-                Ok(Some(files)) => files,
-                // Vanished between the two readdirs (R3): the inner readdir
-                // meets ENOENT, uncaught.
-                Ok(None) => return Err(absent_member_error("scandir", &shard_display)),
-                // A non-directory shard entry fails the inner readdir
-                // with ENOTDIR, uncaught; under the containment rule
-                // the no-follow walk answers typed (`fs/type-mismatch`,
-                // covering both the ENOTDIR and the hostile-symlink cases),
-                // same exit path.
-                Err(err) => return Err(fs_read_error(&err, "scandir", &shard_display)),
-            };
-            walk.visit_dir(&shard_display)?;
-            walk.examine_entries(files.len(), &shard_display)?;
-            for file in files {
-                let name = file.name.to_string_lossy().into_owned();
-                if !name.ends_with(".json") {
-                    continue;
-                }
-                let id = &name[..name.len() - 5];
-                // Address shape BEFORE path construction (see
-                // `require_address`).
-                require_address("record id", id)?;
-                let record_rel = format!("{shard_rel}/{name}");
-                let record_display = format!("{shard_display}/{name}");
-                let bytes = match self
-                    .root
-                    .read_file_bounded(&record_rel, policy.apply(ByteBudget::RECORD))
-                {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => return Err(absent_member_error("read", &record_display)),
-                    Err(err) => return Err(fs_read_error(&err, "read", &record_display)),
-                };
-                // CLASSIFICATION (contract-compatible correction, format-locked):
-                // a permissive `JSON.parse` is answered by the
-                // restricted-value-model parser (`checkpoint-format`),
-                // which refuses floats, lone surrogates, invalid UTF-8, and depth
-                // past 1024 — inputs no engine-minted record contains. A
-                // malformed JSON failure is an uncaught SyntaxError (exit 1,
-                // no receipt); the refusal here takes the same exit path with a
-                // typed `json/*` spelling.
-                let value =
-                    parse_json_bytes(&bytes).map_err(|err| RecoverError::new(err.to_string()))?;
-                // Accepted: the record counts against the operation-wide
-                // totals (count + retained bytes) BEFORE it joins the rows.
-                walk.accept_record(bytes.len(), &record_display)?;
-                rows.push(record_row(id, value)?);
-            }
-        }
-        // `Array.prototype.sort` has been stable since ES2019; `sort_by_key` is a
-        // stable Rust sort, so equal keys keep the read order on both sides.
-        rows.sort_by_key(|row| js_display(row.ts.as_ref()));
-        Ok(rows)
     }
 
     /// Read a FILES-LANE MANIFEST blob and REFUSE it unless the bytes hash
@@ -569,27 +533,6 @@ impl io::Write for CollectHashSink {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-/// The `{id, ts, lanes, record}` row for one parsed record file.
-fn record_row(id: &str, value: JsonValue) -> Result<RecordRow, RecoverError> {
-    match value {
-        // `record.ts` on null throws `Cannot read properties of null
-        // (reading 'ts')`, uncaught — mirror the message, same exit path.
-        JsonValue::Null => Err(RecoverError::new(
-            "Cannot read properties of null (reading 'ts')",
-        )),
-        // A non-object, non-null record (array, string, number) reads `ts`
-        // and `lanes` as undefined; treat it as an empty object.
-        // (Format-locked edge: minted records are objects.)
-        JsonValue::Object(record) => Ok(row_from_object(id, &record)),
-        _ => Ok(RecordRow {
-            id: id.to_string(),
-            ts: None,
-            lanes: Vec::new(),
-            record: JsonObject::new(),
-        }),
     }
 }
 
@@ -776,5 +719,18 @@ mod tests {
         assert!(!is_hex_address(""));
         assert!(!is_hex_address(&format!("{}/x", "a".repeat(62))));
         assert!(!is_hex_address(".."));
+    }
+
+    #[test]
+    fn hex_shard_rule() {
+        assert!(is_hex_shard("00"));
+        assert!(is_hex_shard("ff"));
+        assert!(is_hex_shard("a9"));
+        assert!(!is_hex_shard("AA"));
+        assert!(!is_hex_shard("a"));
+        assert!(!is_hex_shard("aaa"));
+        assert!(!is_hex_shard(".DS_Store"));
+        assert!(!is_hex_shard(".."));
+        assert!(!is_hex_shard(""));
     }
 }

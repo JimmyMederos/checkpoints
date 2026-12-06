@@ -16,9 +16,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::common::{put_blob, put_manifest, put_record, record_json, TempDir};
+use checkpoint_format::JsonObject;
 
-pub(super) const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+use super::common::{build_valid_record, mint_record, put_blob, put_manifest, TempDir};
+
 /// Marker bytes that exist ONLY outside the store root. Any appearance of
 /// this string in tool output proves a symlink was followed.
 pub(super) const SENTINEL: &str = "SENTINEL-ONLY-BYTES-OUTSIDE-STORE";
@@ -48,9 +49,8 @@ pub(super) fn run_bin(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (i32, 
 }
 
 /// A store with one checkpoint whose manifest lists `readme.md` and
-/// `src/nested/deep.txt` (sizes and hashes real). Returns the temp dir and
-/// the manifest hash.
-pub(super) fn build_store() -> (TempDir, String) {
+/// `src/nested/deep.txt` (sizes and hashes real). Returns `(dir, id, manifest)`.
+pub(super) fn build_store() -> (TempDir, String, String) {
     let dir = TempDir::new("hostile-store");
     let store = dir.path().join(".checkpoints");
     let readme = put_blob(&store, b"top level\n");
@@ -61,18 +61,24 @@ pub(super) fn build_store() -> (TempDir, String) {
             "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\",\"mode\":420}},{{\"path\":\"src/nested/deep.txt\",\"kind\":\"file\",\"size\":13,\"hash\":\"{deep}\",\"mode\":493}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
-    (dir, manifest)
+    let id = mint_record(&store, &manifest);
+    (dir, id, manifest)
 }
 
 pub(super) fn store_args(store: &Path) -> Vec<String> {
     vec!["--store".to_string(), store.display().to_string()]
 }
 
-/// A record JSON with the sentinel marker as its `ts`, so a followed link
-/// shows up in `--list` output.
+/// A cryptographically valid record with the sentinel marker as its `ts`, so
+/// a followed symlink would pass record verification and show up in `--list`
+/// output — proving containment stopped it before bytes were read.
+pub(super) fn sentinel_valid_record() -> (String, String) {
+    build_valid_record(SENTINEL, JsonObject::new(), Some("9999"), &[])
+}
+
+/// Raw sentinel record JSON for fixtures that do not need a specific id.
 pub(super) fn sentinel_record_json() -> String {
-    format!("{{\"ts\":\"{SENTINEL}\",\"lanes\":{{}},\"short_serial\":\"9999\"}}")
+    sentinel_valid_record().1
 }
 
 /// Assert the sentinel marker appears NOWHERE in what the tool emitted.

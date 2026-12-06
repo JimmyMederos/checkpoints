@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use checkpoint_format::JsonObject;
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::recover::recover;
 
-use super::common::{self, put_blob, put_manifest, put_record, record_json, TempDir};
+use super::common::{self, mint_record, mint_record_with_prefix, put_blob, put_manifest, TempDir};
 use super::races::spawn_swap_attacker;
-use super::support::{build_store, run_bin, ID};
+use super::support::{build_store, run_bin};
 
 // ---------------------------------------------------------------------------
 // Privileged modes, `--out`
@@ -17,8 +18,8 @@ use super::support::{build_store, run_bin, ID};
 // ---------------------------------------------------------------------------
 
 /// A store with one checkpoint whose manifest carries one file entry
-/// (`readme.md`, real content-addressed bytes).
-fn store_with_readme() -> TempDir {
+/// (`readme.md`, real content-addressed bytes). Returns `(dir, id)`.
+fn store_with_readme() -> (TempDir, String) {
     let dir = TempDir::new("output-authority");
     let store = dir.path().join(".checkpoints");
     let readme = put_blob(&store, b"top level\n");
@@ -28,18 +29,23 @@ fn store_with_readme() -> TempDir {
             "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
-    dir
+    let id = mint_record(&store, &manifest);
+    (dir, id)
 }
 
-/// Run the real binary against `dir`'s store recovering ID into `out`.
-pub(super) fn run_recover(dir: &TempDir, out: &Path, extra: &[&str]) -> (i32, String, String) {
+/// Run the real binary against `dir`'s store recovering `id` into `out`.
+pub(super) fn run_recover(
+    dir: &TempDir,
+    id: &str,
+    out: &Path,
+    extra: &[&str],
+) -> (i32, String, String) {
     let store = dir.path().join(".checkpoints");
     let mut argv: Vec<String> = vec![
         "--store".to_string(),
         store.display().to_string(),
         "--ref".to_string(),
-        ID.to_string(),
+        id.to_string(),
         "--out".to_string(),
         out.display().to_string(),
     ];
@@ -53,14 +59,14 @@ pub(super) fn run_recover(dir: &TempDir, out: &Path, extra: &[&str]) -> (i32, St
 #[test]
 fn out_final_component_symlink_is_refused_typed_and_never_followed() {
     // Case 1: the out NAME is a symlink to an outside directory.
-    let dir = store_with_readme();
+    let (dir, id) = store_with_readme();
     let store = dir.path().join(".checkpoints");
     let store_tree = common::tree_snapshot(&store);
     let outside = TempDir::new("out-link-sentinel");
     let out = dir.path().join("rebuilt");
     symlink(outside.path(), &out).unwrap();
 
-    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    let (code, stdout, stderr) = run_recover(&dir, &id, &out, &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(stdout, "", "a followed link would print a receipt");
     assert!(
@@ -77,13 +83,13 @@ fn out_final_component_symlink_is_refused_typed_and_never_followed() {
     // CLI's spelling-independent relationship check (F1) resolves the alias
     // and refuses out-is-store as usage class (exit 2) BEFORE acquisition —
     // the write layer's no-follow never even runs, and nothing is written.
-    let dir = store_with_readme();
+    let (dir, id) = store_with_readme();
     let store = dir.path().join(".checkpoints");
     let store_tree = common::tree_snapshot(&store);
     let out = dir.path().join("rebuilt");
     symlink(&store, &out).unwrap();
 
-    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    let (code, stdout, stderr) = run_recover(&dir, &id, &out, &[]);
     assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(stdout, "");
     assert!(
@@ -99,7 +105,7 @@ fn out_final_component_symlink_is_refused_typed_and_never_followed() {
 
 #[test]
 fn out_name_swap_before_acquisition_never_redirects_writes() {
-    let dir = store_with_readme();
+    let (dir, id) = store_with_readme();
     let store = dir.path().join(".checkpoints");
     let store_tree = common::tree_snapshot(&store);
     // The swapped-in symlink points OUTSIDE everything; its tree must never
@@ -120,7 +126,7 @@ fn out_name_swap_before_acquisition_never_redirects_writes() {
 
     let mut codes = std::collections::BTreeSet::new();
     for _ in 0..50 {
-        let (code, _stdout, _stderr) = run_recover(&dir, &out, &[]);
+        let (code, _stdout, _stderr) = run_recover(&dir, &id, &out, &[]);
         // 0: bound the real out. 1: hit the symlink window (typed refusal)
         // or a mid-swap missing name. Both are honest; 2 is not.
         assert!(code == 0 || code == 1, "unexpected exit {code}");
@@ -165,12 +171,12 @@ fn setuid_mode_is_stripped_by_default_and_restored_when_armed() {
             "[{{\"path\":\"tool\",\"kind\":\"file\",\"size\":10,\"hash\":\"{hash}\",\"mode\":2541}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
 
     // Default: the setuid bit is stripped, the receipt says so, and the
     // armed flag does not render.
     let out = dir.path().join("rebuilt");
-    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    let (code, stdout, stderr) = run_recover(&dir, &id, &out, &[]);
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(common::mode_of(&out.join("tool")), 0o755, "{stdout}");
     assert!(
@@ -184,7 +190,7 @@ fn setuid_mode_is_stripped_by_default_and_restored_when_armed() {
 
     // Armed: the mode applies verbatim and the receipt records the arming.
     let out2 = dir.path().join("rebuilt-armed");
-    let (code, stdout, stderr) = run_recover(&dir, &out2, &["--allow-privileged-modes"]);
+    let (code, stdout, stderr) = run_recover(&dir, &id, &out2, &["--allow-privileged-modes"]);
     assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(common::mode_of(&out2.join("tool")), 0o4755, "{stdout}");
     assert!(
@@ -201,13 +207,13 @@ fn setuid_mode_is_stripped_by_default_and_restored_when_armed() {
 
 #[test]
 fn out_is_store_or_beneath_it_is_a_usage_refusal() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     let store_tree = common::tree_snapshot(&store);
 
     // out == store.
     let store_s = store.display().to_string();
-    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &store_s];
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", &id, "--out", &store_s];
     let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
     assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
     assert!(stderr.contains("recover/out-is-store"), "{stderr}");
@@ -215,7 +221,7 @@ fn out_is_store_or_beneath_it_is_a_usage_refusal() {
     // out beneath the store.
     let inside = store.join("rebuilt");
     let inside_s = inside.display().to_string();
-    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &inside_s];
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", &id, "--out", &inside_s];
     let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
     assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
     assert!(stderr.contains("recover/out-inside-store"), "{stderr}");
@@ -227,9 +233,17 @@ fn out_is_store_or_beneath_it_is_a_usage_refusal() {
 fn out_is_store_is_also_refused_by_handle_identity() {
     // The authoritative layer: the library call refuses by acquired
     // handle identity even with no CLI string check in front of it.
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
-    let err = recover(&store, ID, Some(&store), false, &BudgetPolicy::new(), false).unwrap_err();
+    let err = recover(
+        &store,
+        &id,
+        Some(&store),
+        false,
+        &BudgetPolicy::new(),
+        false,
+    )
+    .unwrap_err();
     assert!(
         err.message.contains("recover/out-is-store"),
         "{}",
@@ -249,12 +263,12 @@ fn existing_project_root_above_store_is_refused_without_writes() {
             "[{{\"path\":\".checkpoints/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let store_tree = common::tree_snapshot(&store);
 
     // A project root is existing data, never an ordinary recovery target.
     let out = dir.path().to_path_buf();
-    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    let (code, stdout, stderr) = run_recover(&dir, &id, &out, &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(stdout, "", "refusal must not issue a success receipt");
     assert!(stderr.contains("recover/out-exists"), "{stderr}");
@@ -270,15 +284,29 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
     const LIMIT: usize = 64 * 1024;
     let dir = TempDir::new("dir-entries-budget");
     let store = dir.path().join(".checkpoints");
+    let (aa_id, _) = mint_record_with_prefix(
+        &store,
+        "aa",
+        "2026-08-21T02:00:01.000Z",
+        JsonObject::new(),
+        None,
+        0,
+    );
     let shard = store.join("records").join("aa");
-    std::fs::create_dir_all(&shard).unwrap();
-    // LIMIT+1 tiny honest records in ONE shard. Written directly (not via
-    // put_record) so the fixture build does not repeat path joins.
-    for index in 0..=LIMIT {
-        let id = format!("aa{index:062x}");
-        std::fs::write(
-            shard.join(format!("{id}.json")),
-            "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{}}",
+    // LIMIT stray entries alongside the 1 valid record = LIMIT+1 entries in
+    // ONE shard, crossing the 65536 `dir-entries` ceiling while staying under
+    // the 131072 `walk-entries` cap. Hard links keep the fixture cheap.
+    let templates: Vec<PathBuf> = (0..8)
+        .map(|i| {
+            let p = dir.path().join(format!("tpl-{i}"));
+            std::fs::write(&p, b"x").unwrap();
+            p
+        })
+        .collect();
+    for index in 0..LIMIT {
+        std::fs::hard_link(
+            &templates[index % templates.len()],
+            shard.join(format!("e{index:05}.tmp")),
         )
         .unwrap();
     }
@@ -297,20 +325,14 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
     assert!(stderr.contains("--budget dir-entries="), "{stderr}");
 
     // The operator raise path admits the same tree (raise-only discipline:
-    // the refusal above ran at the calibrated limit). Both crossed roles are
-    // raised: the per-directory `dir-entries` AND the operation-wide
-    // `walk-records` (65537 records > the 65536 global cap) — one override
-    // entry per crossed role, never a disable.
+    // the refusal above ran at the calibrated limit).
     let (code, stdout, stderr) = run_bin(
         &args,
         dir.path(),
-        &[(
-            "CHECKPOINT_RS_BUDGET_OVERRIDES",
-            "dir-entries=131072,walk-records=131072",
-        )],
+        &[("CHECKPOINT_RS_BUDGET_OVERRIDES", "dir-entries=131072")],
     );
     assert_eq!(code, 0, "raised override: {stderr}");
-    assert!(stdout.contains("aa0000000000"), "{stdout}");
+    assert!(stdout.contains(&aa_id[..12]), "{stdout}");
 }
 
 // ---------------------------------------------------------------------------
@@ -327,8 +349,8 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
 /// Fixture: `base/project` (real dirs) with the store at
 /// `project/.checkpoints`, carrying one checkpoint whose manifest has a
 /// hostile entry naming `.checkpoints/pwned.txt` plus one good entry.
-/// Returns (base, project, store, store byte-snapshot).
-fn f1_fixture() -> (TempDir, PathBuf, PathBuf, Vec<(String, String)>) {
+/// Returns `(base, project, store, id, store byte-snapshot)`.
+fn f1_fixture() -> (TempDir, PathBuf, PathBuf, String, Vec<(String, String)>) {
     let base = TempDir::new("f1-alias");
     let project = base.path().join("project");
     let store = project.join(".checkpoints");
@@ -341,9 +363,9 @@ fn f1_fixture() -> (TempDir, PathBuf, PathBuf, Vec<(String, String)>) {
             "[{{\"path\":\".checkpoints/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let store_tree = common::tree_snapshot(&store);
-    (base, project, store, store_tree)
+    (base, project, store, id, store_tree)
 }
 
 /// Existing project roots refuse under every spelling; neither the store
@@ -371,13 +393,13 @@ fn assert_f1_protected(
 fn aliased_store_spelling_keeps_the_store_subtree_protected() {
     // The reviewer's exact repro: `--store` spelled through a symlink to the
     // real store, `--out` the direct project root above it.
-    let (base, project, store, store_tree) = f1_fixture();
+    let (base, project, store, id, store_tree) = f1_fixture();
     let alias = base.path().join("store-alias");
     symlink(&store, &alias).unwrap();
 
     let alias_s = alias.display().to_string();
     let out_s = project.display().to_string();
-    let args: Vec<&str> = vec!["--store", &alias_s, "--ref", ID, "--out", &out_s];
+    let args: Vec<&str> = vec!["--store", &alias_s, "--ref", &id, "--out", &out_s];
     let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
     assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
 }
@@ -387,7 +409,7 @@ fn aliased_out_spelling_keeps_the_store_subtree_protected() {
     // `--out` spelled through a symlinked PARENT (the final component must
     // be a real directory — refuses a symlink AT it): `link/project`
     // where `link` aliases the project base. `--store` is direct.
-    let (base, project, store, store_tree) = f1_fixture();
+    let (base, project, store, id, store_tree) = f1_fixture();
     let link_base = TempDir::new("f1-out-link");
     let link = link_base.path().join("base-link");
     symlink(base.path(), &link).unwrap();
@@ -395,7 +417,7 @@ fn aliased_out_spelling_keeps_the_store_subtree_protected() {
 
     let store_s = store.display().to_string();
     let out_s = out.display().to_string();
-    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &out_s];
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", &id, "--out", &out_s];
     let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
     assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
 }
@@ -403,7 +425,7 @@ fn aliased_out_spelling_keeps_the_store_subtree_protected() {
 #[test]
 fn both_spellings_aliased_keep_the_store_subtree_protected() {
     // Different symlink spellings for BOTH sides.
-    let (base, project, store, store_tree) = f1_fixture();
+    let (base, project, store, id, store_tree) = f1_fixture();
     let store_alias = base.path().join("store-alias");
     symlink(&store, &store_alias).unwrap();
     let link_base = TempDir::new("f1-both-link");
@@ -413,7 +435,7 @@ fn both_spellings_aliased_keep_the_store_subtree_protected() {
 
     let store_s = store_alias.display().to_string();
     let out_s = out.display().to_string();
-    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &out_s];
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", &id, "--out", &out_s];
     let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
     assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
 }
@@ -440,7 +462,7 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
             "[{{\"path\":\"lead\",\"kind\":\"file\",\"size\":1048576,\"hash\":\"{lead}\"}},{{\"path\":\"victim/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let store_tree = common::tree_snapshot(&store);
 
     let out = dir.path().join("rebuilt");
@@ -524,7 +546,7 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
     // still demand both.
     while (refused + written < 200 || refused == 0 || written == 0) && attempts < 4000 {
         attempts += 1;
-        match recover(&store, ID, Some(&out), false, &policy, false) {
+        match recover(&store, &id, Some(&out), false, &policy, false) {
             Ok(outcome) => {
                 assert!(
                     outcome.exit_code == 0 || outcome.exit_code == 1,

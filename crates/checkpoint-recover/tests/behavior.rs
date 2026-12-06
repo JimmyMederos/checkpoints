@@ -9,15 +9,17 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
+use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::cli;
 use checkpoint_recover::recover::recover;
 use checkpoint_recover::store::StoreRoot;
+use common::{
+    build_valid_record, mint_record, mint_record_with_prefix, put_blob, put_manifest, put_record,
+    TempDir,
+};
 #[cfg(unix)]
 use common::{mode_of, read_link};
-use common::{put_blob, put_manifest, put_record, record_json, TempDir};
-
-const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
 
 /// The default (calibrated) budget policy for direct API calls.
 fn default_policy() -> BudgetPolicy {
@@ -25,8 +27,8 @@ fn default_policy() -> BudgetPolicy {
 }
 
 /// A store with one checkpoint whose manifest lists `readme.md` and
-/// `src/nested/deep.txt` (sizes and hashes real).
-fn build_store() -> (TempDir, String) {
+/// `src/nested/deep.txt` (sizes and hashes real). Returns `(dir, id, manifest)`.
+fn build_store() -> (TempDir, String, String) {
     let dir = TempDir::new("store");
     let store = dir.path().join(".checkpoints");
     let readme = put_blob(&store, b"top level\n");
@@ -37,8 +39,8 @@ fn build_store() -> (TempDir, String) {
             "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\",\"mode\":420}},{{\"path\":\"src/nested/deep.txt\",\"kind\":\"file\",\"size\":13,\"hash\":\"{deep}\",\"mode\":493}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
-    (dir, manifest)
+    let id = mint_record(&store, &manifest);
+    (dir, id, manifest)
 }
 
 fn run_bin(args: &[&str], cwd: &Path) -> (i32, String, String) {
@@ -56,7 +58,7 @@ fn run_bin(args: &[&str], cwd: &Path) -> (i32, String, String) {
 
 #[test]
 fn recovery_writes_files_modes_and_receipt() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     let out = dir.path().join("rebuilt");
     let out_s = out.display().to_string();
@@ -64,7 +66,7 @@ fn recovery_writes_files_modes_and_receipt() {
         "--store".to_string(),
         store.display().to_string(),
         "--ref".to_string(),
-        ID.to_string(),
+        id.clone(),
         "--out".to_string(),
         out_s.clone(),
     ];
@@ -87,7 +89,7 @@ fn recovery_writes_files_modes_and_receipt() {
 
     let out = dir.path().join("rebuilt-library");
     let out_s = out.display().to_string();
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.files, 2);
     assert_eq!(outcome.receipt.bytes, 23);
@@ -98,10 +100,10 @@ fn recovery_writes_files_modes_and_receipt() {
 
 #[test]
 fn without_out_the_run_says_it_wrote_nothing() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     let store_s = store.display().to_string();
-    let (code, stdout, stderr) = run_bin(&["--store", &store_s, "--ref", ID], dir.path());
+    let (code, stdout, stderr) = run_bin(&["--store", &store_s, "--ref", &id], dir.path());
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         stderr,
@@ -116,7 +118,7 @@ fn without_out_the_run_says_it_wrote_nothing() {
     let out = dir.path().join("rebuilt");
     let out_s = out.display().to_string();
     let (code, _stdout, stderr) = run_bin(
-        &["--store", &store_s, "--ref", ID, "--out", &out_s],
+        &["--store", &store_s, "--ref", &id, "--out", &out_s],
         dir.path(),
     );
     assert_eq!(code, 0);
@@ -221,40 +223,40 @@ fn no_files_lane_names_what_the_checkpoint_carries() {
     let dir = TempDir::new("nolanes");
     let store = dir.path().join(".checkpoints");
     // A record carrying an env lane only.
-    put_record(
-        &store,
-        ID,
-        "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{\"env\":{\"codec_version\":1,\"manifest_hash\":\"aa\"}}}",
-    );
-    let err = recover(&store, ID, None, false, &default_policy(), false).unwrap_err();
+    let env_lanes = JsonObject::from([(
+        "env",
+        JsonValue::Object(JsonObject::from([
+            ("codec_version", JsonValue::Int(1)),
+            ("manifest_hash", JsonValue::from("aa")),
+        ])),
+    )]);
+    let (env_id, env_json) = build_valid_record("2026-08-21T02:00:01.000Z", env_lanes, None, &[]);
+    put_record(&store, &env_id, &env_json);
+    let err = recover(&store, &env_id, None, false, &default_policy(), false).unwrap_err();
     assert_eq!(
         err.message,
-        "checkpoint aaaa1111bbbb has no files lane (it carries: env)"
+        format!(
+            "checkpoint {} has no files lane (it carries: env)",
+            &env_id[..12]
+        )
     );
     // And one carrying nothing.
-    put_record(
-        &store,
-        &ID.replace('a', "b"),
-        "{\"ts\":\"2026-08-21T02:00:02.000Z\",\"lanes\":{}}",
-    );
-    let err = recover(
-        &store,
-        &ID.replace('a', "b"),
-        None,
-        false,
-        &default_policy(),
-        false,
-    )
-    .unwrap_err();
+    let (empty_id, empty_json) =
+        build_valid_record("2026-08-21T02:00:02.000Z", JsonObject::new(), None, &[]);
+    put_record(&store, &empty_id, &empty_json);
+    let err = recover(&store, &empty_id, None, false, &default_policy(), false).unwrap_err();
     assert_eq!(
         err.message,
-        "checkpoint bbbb1111bbbb has no files lane (it carries: nothing)"
+        format!(
+            "checkpoint {} has no files lane (it carries: nothing)",
+            &empty_id[..12]
+        )
     );
 }
 
 #[test]
 fn corrupt_blob_costs_one_entry_and_sets_exit_1() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     // Corrupt readme.md's blob.
     let readme_hash = checkpoint_format::sha256_hex(b"top level\n");
@@ -267,7 +269,7 @@ fn corrupt_blob_costs_one_entry_and_sets_exit_1() {
     std::fs::write(&path, &bytes).unwrap();
 
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.corrupt(), 1);
     assert_eq!(outcome.receipt.bad[0].path, "readme.md");
@@ -290,9 +292,9 @@ fn size_mismatch_is_recorded_but_the_file_still_comes_back() {
         &store,
         &format!("[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":999,\"hash\":\"{hash}\"}}]"),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.files, 1);
     assert_eq!(outcome.receipt.bytes, 10);
@@ -305,10 +307,10 @@ fn size_mismatch_is_recorded_but_the_file_still_comes_back() {
 
 #[test]
 fn verify_only_counts_and_writes_nothing() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), true, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), true, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.files, 2);
     assert_eq!(outcome.receipt.bytes, 23);
@@ -331,9 +333,9 @@ fn escaping_entry_paths_are_refused_typed_and_counted() {
             "[{{\"path\":\"../escapee.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{good}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.corrupt(), 1);
     assert_eq!(outcome.receipt.bad[0].path, "../escapee.txt");
@@ -372,10 +374,10 @@ fn a_link_listed_before_a_file_beneath_its_path_cannot_abort_the_recovery() {
             "[{{\"path\":\"a\",\"kind\":\"link\",\"target\":\"elsewhere\"}},{{\"path\":\"a/b\",\"kind\":\"file\",\"size\":6,\"hash\":\"{inner}\"}},{{\"path\":\"z.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{other}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("rebuilt");
 
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false)
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false)
         .expect("a link/file path collision is a counted failure, not an abort");
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.links, 1);
@@ -402,12 +404,12 @@ fn symlinks_are_recreated_and_failures_counted_with_the_windows_hint() {
             "[{{\"path\":\"latest.txt\",\"kind\":\"link\",\"target\":\"readme.md\"}},{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}},{{\"path\":\"src/blocked\",\"kind\":\"link\",\"target\":\"../readme.md\"}},{{\"path\":\"src/blocked/file\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("rebuilt");
     // The manifest's file beneath src/blocked creates a directory before
     // deferred links run. The colliding symlink must fail EEXIST.
 
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.links, 2);
     assert_eq!(outcome.receipt.files, 2);
@@ -433,9 +435,9 @@ fn verify_only_counts_links_without_creating_them() {
         &store,
         "[{\"path\":\"latest.txt\",\"kind\":\"link\",\"target\":\"readme.md\"}]",
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), true, &default_policy(), false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), true, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.links, 1);
     assert_eq!(outcome.receipt.files, 0);
@@ -446,16 +448,24 @@ fn verify_only_counts_links_without_creating_them() {
 fn ambiguous_and_unknown_refs_refuse_through_the_binary() {
     let dir = TempDir::new("refs");
     let store = dir.path().join(".checkpoints");
-    put_record(
+    let (id1, _) = mint_record_with_prefix(
         &store,
-        "ab00000000000000000000000000000000000000000000000000000000000001",
-        "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{}}",
+        "ab",
+        "2026-08-21T02:00:01.000Z",
+        JsonObject::new(),
+        None,
+        0,
     );
-    put_record(
+    let (id2, _) = mint_record_with_prefix(
         &store,
-        "ab00000000000000000000000000000000000000000000000000000000000002",
-        "{\"ts\":\"2026-08-21T02:00:02.000Z\",\"lanes\":{}}",
+        "ab",
+        "2026-08-21T02:00:02.000Z",
+        JsonObject::new(),
+        None,
+        0,
     );
+    let mut expected_ids = [id1[..12].to_string(), id2[..12].to_string()];
+    expected_ids.sort();
 
     let store_s = store.display().to_string();
     let (code, stdout, stderr) = run_bin(&["--store", &store_s, "--ref", "ab"], dir.path());
@@ -463,7 +473,10 @@ fn ambiguous_and_unknown_refs_refuse_through_the_binary() {
     assert_eq!(stdout, "");
     assert_eq!(
         stderr.trim(),
-        "ab matches 2 checkpoints: ab0000000000, ab0000000000"
+        format!(
+            "ab matches 2 checkpoints: {}, {}",
+            expected_ids[0], expected_ids[1]
+        )
     );
 
     let (code, _, stderr) = run_bin(&["--store", &store_s, "--ref", "zz"], dir.path());

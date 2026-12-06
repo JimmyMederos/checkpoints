@@ -689,6 +689,24 @@ would reopen it.
 - CL-20. **recover without `--out` is a dry run** and says so on stderr: `dry
   run: nothing written, pass --out <dir> to recover the files into it`. Test:
   `recover/tests/behavior.rs :: without_out_the_run_says_it_wrote_nothing`.
+- CL-21. **recover: direct 64-hex record lookup, record verification, and
+  resilient listing** (correction, issue #67 / H173). A full 64-lowercase-hex
+  `--ref` reads `records/<id[..2]>/<id>.json` directly without scanning
+  `records/`, so stray files or damaged records elsewhere cannot block
+  recovery. Every record chosen by `--ref` or listed as healthy by `--list`
+  passes strict JSON parsing, `assert_supported_schema` (major 1),
+  `verify_record` (`id` and `integrity`), and filename/shard binding
+  (`record/misfiled`); a damaged chosen record refuses before `--out` is
+  created. Prefix `--ref` narrows to matching shard(s), skips non-record
+  stray entries (reported on stderr), refuses ambiguous prefixes (marking
+  damaged candidates), and refuses when the chosen record or matching shard
+  itself is bad. `--list` skips stray non-record entries (such as `.DS_Store`
+  or `._*` AppleDouble dotfiles) on stderr without failing (exit 0 when no
+  record is damaged), lists healthy records on stdout, reports each
+  unreadable, corrupt, unverified, or misfiled record or 2-hex shard on
+  stderr as damaged with its reason, and exits 1 when any damaged entry is
+  present (matching recover's 0/1/2 exit-code contract). Tests:
+  `recover/tests/damaged_records.rs` (all ten).
 
 ## 10. Role budgets
 

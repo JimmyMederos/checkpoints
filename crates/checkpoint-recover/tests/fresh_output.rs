@@ -3,12 +3,10 @@ mod common;
 
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::recover::recover;
-use common::{put_blob, put_manifest, put_record, record_json, TempDir};
+use common::{mint_record, put_blob, put_manifest, TempDir};
 use std::process::Command;
 
-const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
-
-fn fixture(entries: Option<&str>) -> TempDir {
+fn fixture(entries: Option<&str>) -> (TempDir, String) {
     let dir = TempDir::new("fresh-output");
     let store = dir.path().join("store");
     let hash = put_blob(&store, b"checkpoint bytes\n");
@@ -16,13 +14,13 @@ fn fixture(entries: Option<&str>) -> TempDir {
         "[{{\"path\":\"saved\",\"kind\":\"file\",\"size\":17,\"hash\":\"{hash}\",\"mode\":420}}]"
     );
     let manifest = put_manifest(&store, entries.unwrap_or(&default));
-    put_record(&store, ID, &record_json(&manifest));
-    dir
+    let id = mint_record(&store, &manifest);
+    (dir, id)
 }
 
 #[test]
 fn existing_outputs_preserve_data_and_refuse_without_a_receipt() {
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     let store = dir.path().join("store");
     let store_before = common::tree_snapshot(&store);
     let empty = dir.path().join("empty");
@@ -38,7 +36,7 @@ fn existing_outputs_preserve_data_and_refuse_without_a_receipt() {
                 "--store",
                 store.to_str().unwrap(),
                 "--ref",
-                ID,
+                &id,
                 "--out",
                 out.to_str().unwrap(),
             ])
@@ -61,22 +59,22 @@ fn existing_outputs_preserve_data_and_refuse_without_a_receipt() {
 
 #[test]
 fn empty_recovery_reserves_a_fresh_directory_and_verify_only_has_no_effect() {
-    let dir = fixture(Some("[]"));
+    let (dir, id) = fixture(Some("[]"));
     let store = dir.path().join("store");
     let out = dir.path().join("parents/not-yet-created/output");
-    let result = recover(&store, ID, Some(&out), true, &BudgetPolicy::new(), false).unwrap();
+    let result = recover(&store, &id, Some(&out), true, &BudgetPolicy::new(), false).unwrap();
     assert_eq!(result.exit_code, 0);
     assert!(result.receipt.out.is_none());
     assert!(!out.parent().unwrap().exists());
-    let result = recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false).unwrap();
+    let result = recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false).unwrap();
     assert_eq!(result.exit_code, 0);
     assert!(out.is_dir());
     assert!(std::fs::read_dir(&out).unwrap().next().is_none());
-    let err = recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false).unwrap_err();
+    let err = recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false).unwrap_err();
     assert!(err.message.contains("recover/out-exists"), "{err}");
     // Verification is read-only even when an output already exists.
     assert_eq!(
-        recover(&store, ID, Some(&out), true, &BudgetPolicy::new(), false)
+        recover(&store, &id, Some(&out), true, &BudgetPolicy::new(), false)
             .unwrap()
             .exit_code,
         0
@@ -85,16 +83,16 @@ fn empty_recovery_reserves_a_fresh_directory_and_verify_only_has_no_effect() {
 
 #[test]
 fn duplicate_manifest_paths_are_counted_without_replacing_the_first_file() {
-    let dir = fixture(None);
+    let (dir, _) = fixture(None);
     let store = dir.path().join("store");
     let first = put_blob(&store, b"first\n");
     let second = put_blob(&store, b"second\n");
     let manifest = put_manifest(&store, &format!(
         "[{{\"path\":\"same\",\"hash\":\"{first}\",\"size\":6}},{{\"path\":\"same\",\"hash\":\"{second}\",\"size\":7}},{{\"path\":\"healthy\",\"hash\":\"{second}\",\"size\":7}}]"
     ));
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("recovered");
-    let result = recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false).unwrap();
+    let result = recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false).unwrap();
     assert_eq!(result.exit_code, 1);
     assert_eq!(result.receipt.bad.len(), 1);
     assert_eq!(result.receipt.bad[0].path, "same");
@@ -107,7 +105,7 @@ fn duplicate_manifest_paths_are_counted_without_replacing_the_first_file() {
         "failed staging must be swept"
     );
     assert!(
-        recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false)
+        recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false)
             .unwrap_err()
             .message
             .contains("recover/out-exists")
@@ -117,16 +115,16 @@ fn duplicate_manifest_paths_are_counted_without_replacing_the_first_file() {
 
 #[test]
 fn two_concurrent_recoveries_cannot_share_the_output_claim() {
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     let store = dir.path().join("store");
     let out = dir.path().join("recovered");
     let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
     let mut workers = Vec::new();
     for _ in 0..2 {
-        let (store, out, ready) = (store.clone(), out.clone(), ready.clone());
+        let (store, id, out, ready) = (store.clone(), id.clone(), out.clone(), ready.clone());
         workers.push(std::thread::spawn(move || {
             ready.wait();
-            recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false)
+            recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false)
         }));
     }
     let outcomes = workers
@@ -155,7 +153,7 @@ fn two_concurrent_recoveries_cannot_share_the_output_claim() {
 #[test]
 fn final_symlink_is_preserved_and_missing_parent_symlinks_are_not_followed() {
     use std::os::unix::fs::symlink;
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     let store = dir.path().join("store");
     let outside = dir.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
@@ -163,7 +161,7 @@ fn final_symlink_is_preserved_and_missing_parent_symlinks_are_not_followed() {
     let before = common::tree_snapshot(&outside);
     let out = dir.path().join("out-link");
     symlink(&outside, &out).unwrap();
-    let err = recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false).unwrap_err();
+    let err = recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false).unwrap_err();
     assert!(err.message.contains("recover/out-exists"), "{err}");
     assert!(std::fs::symlink_metadata(&out)
         .unwrap()
@@ -173,7 +171,7 @@ fn final_symlink_is_preserved_and_missing_parent_symlinks_are_not_followed() {
     symlink(outside.join("not-created"), &link_parent).unwrap();
     assert!(recover(
         &store,
-        ID,
+        &id,
         Some(&link_parent.join("output")),
         false,
         &BudgetPolicy::new(),
@@ -185,7 +183,7 @@ fn final_symlink_is_preserved_and_missing_parent_symlinks_are_not_followed() {
 
 #[test]
 fn source_store_existing_descendants_refuse_before_creating_any_output() {
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     let store = dir.path().join("store");
     std::fs::create_dir_all(store.join("already/inside")).unwrap();
     let before = common::tree_snapshot(&store);
@@ -193,7 +191,7 @@ fn source_store_existing_descendants_refuse_before_creating_any_output() {
         store.join("new"),
         store.join("already/inside/new-parent/output"),
     ] {
-        let err = recover(&store, ID, Some(&out), false, &BudgetPolicy::new(), false).unwrap_err();
+        let err = recover(&store, &id, Some(&out), false, &BudgetPolicy::new(), false).unwrap_err();
         assert!(err.message.contains("recover/out-inside-store"), "{err}");
         assert!(!out.exists());
     }
@@ -203,7 +201,7 @@ fn source_store_existing_descendants_refuse_before_creating_any_output() {
 
 #[test]
 fn relative_output_path_recovers_into_missing_parents() {
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     // Keep the output on the cwd's drive: Windows temp fixtures can live
     // on a different drive, which cannot be expressed as a relative path.
     let name = format!(
@@ -213,7 +211,7 @@ fn relative_output_path_recovers_into_missing_parents() {
     let out_relative = std::path::Path::new(".").join(&name).join("parents/output");
     let result = recover(
         &dir.path().join("store"),
-        ID,
+        &id,
         Some(&out_relative),
         false,
         &BudgetPolicy::new(),
@@ -232,7 +230,7 @@ fn relative_output_path_recovers_into_missing_parents() {
 #[test]
 fn non_utf8_output_parent_refuses_without_touching_the_replacement_character_sibling() {
     use std::os::unix::ffi::OsStringExt;
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     let store = dir.path().join("store");
     let invalid = dir
         .path()
@@ -243,7 +241,7 @@ fn non_utf8_output_parent_refuses_without_touching_the_replacement_character_sib
     std::fs::write(replacement.join("sentinel"), b"user sibling data").unwrap();
     let err = recover(
         &store,
-        ID,
+        &id,
         Some(&invalid.join("output")),
         false,
         &BudgetPolicy::new(),
@@ -264,7 +262,7 @@ fn non_utf8_output_parent_refuses_without_touching_the_replacement_character_sib
     let replacement_leaf = dir.path().join("output-\u{fffd}");
     let err = recover(
         &store,
-        ID,
+        &id,
         Some(&invalid_leaf),
         false,
         &BudgetPolicy::new(),
@@ -283,7 +281,7 @@ fn non_utf8_output_parent_refuses_without_touching_the_replacement_character_sib
 #[test]
 fn non_utf8_cwd_refuses_relative_cli_output_without_touching_a_utf8_sibling() {
     use std::os::unix::ffi::OsStringExt;
-    let dir = fixture(None);
+    let (dir, id) = fixture(None);
     let store = dir.path().join("store");
     let invalid_cwd = dir
         .path()
@@ -297,7 +295,7 @@ fn non_utf8_cwd_refuses_relative_cli_output_without_touching_a_utf8_sibling() {
             "--store",
             store.to_str().unwrap(),
             "--ref",
-            ID,
+            &id,
             "--out",
             "rescued",
         ])
