@@ -350,11 +350,78 @@ fn a_failed_rename_rolls_back_only_a_tree_confirmed_in_place() {
             text.contains(&format!("could not be confirmed at {}", record.path)),
             "{text}"
         );
-        // Never the plan's copy: the registry, unreadable too, reads as
-        // holding no record (`missing`) or fails (`unreadable`).
-        assert!(
-            text.contains("it says missing") || text.contains("it says unreadable"),
-            "{text}"
-        );
+        // Never the plan's copy, and never "missing": the registry cannot be
+        // looked at either.
+        assert!(text.contains("it says unreadable"), "{text}");
     }
+}
+
+/// A fresh run writes its intent again over a `reclaiming` record only when
+/// it resumes its own operation exactly as planned: same operation, nothing
+/// deleted, the same phase as the plan was made from, `intent` or
+/// `deleting` (the tree moved back by hand after a crash before the first
+/// unlink, the `ws/policy-changed` way out).
+#[test]
+fn an_intent_is_written_again_only_over_the_record_the_plan_was_made_from() {
+    let at = |state: &str, op: &str, phase: &str, started: bool| {
+        record(state, Some(info(op, phase, started)))
+    };
+    for phase in [PHASE_INTENT, PHASE_DELETING] {
+        let planned = at(STATE_RECLAIMING, OP, phase, false);
+        assert!(resumes_own_intent(&planned, &planned, OP), "{phase}");
+        // Its delete began since, or the plan's copy says it had.
+        let started = at(STATE_RECLAIMING, OP, phase, true);
+        assert!(!resumes_own_intent(&started, &planned, OP), "{phase}");
+        assert!(!resumes_own_intent(&started, &started, OP), "{phase}");
+        // Another operation.
+        let other = at(STATE_RECLAIMING, OTHER_OP, phase, false);
+        assert!(!resumes_own_intent(&other, &other, OP), "{phase}");
+    }
+    // Moved on since the plan (a run that does not know the lock).
+    let planned = at(STATE_RECLAIMING, OP, PHASE_INTENT, false);
+    let moved_on = at(STATE_RECLAIMING, OP, PHASE_DELETING, false);
+    assert!(!resumes_own_intent(&moved_on, &planned, OP));
+    assert!(!resumes_own_intent(&planned, &moved_on, OP));
+    // Phases a fresh plan never resumes, and records not reclaiming.
+    for phase in [PHASE_DONE, PHASE_PURGING] {
+        let r = at(STATE_RECLAIMING, OP, phase, false);
+        assert!(!resumes_own_intent(&r, &r, OP), "{phase}");
+    }
+    for state in [STATE_RECLAIMED, STATE_QUARANTINED, STATE_HELD] {
+        let r = at(state, OP, PHASE_INTENT, false);
+        assert!(!resumes_own_intent(&r, &r, OP), "{state}");
+    }
+    assert!(!resumes_own_intent(
+        &record(STATE_RECLAIMING, None),
+        &planned,
+        OP
+    ));
+}
+
+/// A record file that cannot be read is "unreadable", never "missing", and
+/// the re-read is an error, not an absent record.
+#[test]
+fn a_record_that_cannot_be_read_is_unreadable_not_missing() {
+    let ident = identity();
+    let sb = Sandbox::new("damaged");
+    let (registry, record) = sb.workspace(STATE_RECLAIMING, Some(info(OP, PHASE_INTENT, false)));
+    let run = Run::new(&registry, &ident, &record, OP);
+    let file =
+        sb.0.join("store")
+            .join("workspaces")
+            .join(format!("{}.json", record.workspace_id));
+    fs::write(&file, "{ not json").unwrap();
+    let err = run.reread().expect_err("damaged");
+    assert_eq!(err.code, "ws/reclaim-record-damaged", "{}", err.message);
+    let trash_path = sb.0.join(TRASH_DIR).join(OP);
+    let stop = run.record_at(PHASE_INTENT, &trash_path).expect_err("stops");
+    assert_eq!(stop.code, "ws/reclaim-record-damaged");
+    assert!(
+        stop.message.contains("nothing was deleted"),
+        "{}",
+        stop.message
+    );
+    // A missing record is still "gone from the registry".
+    fs::remove_file(&file).unwrap();
+    assert!(run.reread().unwrap().is_none());
 }

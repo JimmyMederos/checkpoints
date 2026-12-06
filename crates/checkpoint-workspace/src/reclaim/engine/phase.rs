@@ -42,14 +42,36 @@ impl Run<'_> {
     }
 
     /// The record as it stands now, read again (never the plan's copy, and
-    /// never a fallback to it when the registry cannot be read).
+    /// never a fallback to it when the registry cannot be read). `None` only
+    /// when the registry holds no record of the workspace; a record file that
+    /// cannot be read, or a store that cannot be looked at, is an error.
     pub(super) fn reread(&self) -> Result<Option<Record>, CheckpointError> {
-        Ok(self
-            .registry
-            .list()?
-            .records
-            .into_iter()
-            .find(|r| r.workspace_id == self.record.workspace_id))
+        if let Err(err) = std::fs::symlink_metadata(self.registry.store()) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(refusal(
+                    "ws/cannot-tell",
+                    format!("the registry cannot be read: {err}"),
+                    JsonObject::new(),
+                ));
+            }
+        }
+        let listing = self.registry.list()?;
+        let id = &self.record.workspace_id;
+        if let Some(damaged) = listing
+            .damaged
+            .iter()
+            .find(|d| Path::new(&d.file).file_stem().and_then(|s| s.to_str()) == Some(id))
+        {
+            return Err(refusal(
+                "ws/reclaim-record-damaged",
+                format!(
+                    "the record of {} cannot be read: {}",
+                    self.record.name, damaged.reason
+                ),
+                JsonObject::new(),
+            ));
+        }
+        Ok(listing.records.into_iter().find(|r| &r.workspace_id == id))
     }
 
     /// The record as it stands now, which must still be this run's operation
@@ -60,25 +82,26 @@ impl Run<'_> {
         phase: &str,
         trash_path: &Path,
     ) -> Result<Record, CheckpointError> {
-        match self.reread()? {
+        let why = format!(
+            "the tree was left at {} and nothing was deleted",
+            trash_path.display()
+        );
+        let now = self
+            .reread()
+            .map_err(|err| refusal(err.code, format!("{}; {why}", err.message), err.detail))?;
+        match now {
             Some(now) if still_at(&now, &self.op, phase) => Ok(now),
-            other => {
-                let why = format!(
-                    "the tree was left at {} and nothing was deleted",
-                    trash_path.display()
-                );
-                Err(match other {
-                    Some(now) => changed_under_run(&now, phase, &why),
-                    None => refusal(
-                        "ws/busy",
-                        format!(
-                            "the record of {} is gone from the registry; {why}",
-                            self.record.name
-                        ),
-                        JsonObject::new(),
+            other => Err(match other {
+                Some(now) => changed_under_run(&now, phase, &why),
+                None => refusal(
+                    "ws/busy",
+                    format!(
+                        "the record of {} is gone from the registry; {why}",
+                        self.record.name
                     ),
-                })
-            }
+                    JsonObject::new(),
+                ),
+            }),
         }
     }
 
@@ -128,20 +151,30 @@ impl Run<'_> {
 /// deleted. A second run that resumed the same operation and moved it on
 /// must not be undone by the first (H170).
 pub(crate) fn may_roll_back(record: &Record, op: &str) -> bool {
-    own_intent(record, op)
-}
-
-/// Does the record hold operation `op`'s intent as it was written:
-/// `reclaiming`, phase `intent`, nothing deleted? Only then may a run roll
-/// it back ([`may_roll_back`]), or write its intent again in place (a fresh
-/// plan resuming its own interrupted intent): a record moved on to
-/// `deleting` is never rewritten back to `intent` (H170).
-pub(crate) fn own_intent(record: &Record, op: &str) -> bool {
     record.state == STATE_RECLAIMING
         && record
             .reclaim
             .as_ref()
             .is_some_and(|i| i.op == op && i.phase == PHASE_INTENT && !i.delete_started)
+}
+
+/// May a fresh run of operation `op`, planned from `planned` (read under the
+/// reclaim lock), write its intent over `current`, a `reclaiming` record?
+/// Only when it resumes its own interrupted operation in place exactly as
+/// planned: both `reclaiming`, operation `op`, nothing deleted, the same
+/// phase, and that phase `intent` or `deleting`. `deleting` is the tree a
+/// person moved back from the trash after a crash before the first unlink,
+/// as `ws/policy-changed` advises. A record another run moved on since the
+/// plan, or one whose delete has begun, is never rewritten (H170).
+pub(crate) fn resumes_own_intent(current: &Record, planned: &Record, op: &str) -> bool {
+    let phase = |r: &Record| {
+        r.reclaim
+            .as_ref()
+            .filter(|i| r.state == STATE_RECLAIMING && i.op == op && !i.delete_started)
+            .map(|i| i.phase.clone())
+            .filter(|phase| phase == PHASE_INTENT || phase == PHASE_DELETING)
+    };
+    phase(current).is_some() && phase(current) == phase(planned)
 }
 
 /// Does the record still stand where a run of operation `op` planned from:

@@ -71,7 +71,7 @@ use crate::saved::{load_manifest, Saved};
 use crate::status::workspace_status_under;
 
 mod phase;
-use phase::{changed_under_run, own_intent, still_at};
+use phase::{changed_under_run, resumes_own_intent, still_at};
 
 /// How many times a rescue is repeated for a tree that keeps changing under
 /// it before the reclaim gives up (and, once the tree is in the trash,
@@ -696,7 +696,7 @@ impl<'a> Run<'a> {
         let policy_hash = self.policy()?.hash.clone();
         self.registry
             .update_unnested(&self.record.workspace_id, |r| {
-                let mine = own_intent(r, &op);
+                let mine = resumes_own_intent(r, &self.record, &op);
                 if r.state != STATE_READY && !mine {
                     return Err(refusal(
                         "ws/busy",
