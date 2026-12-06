@@ -338,7 +338,7 @@ impl Publisher {
     /// handle's identity is witnessed against the acquisition path, and
     /// every publication revalidates that binding before its effects
     /// (`fs/root-identity-changed` when the path stops naming the witnessed
-    /// inode).
+    /// inode). On macOS the held root must be on APFS.
     pub fn open(root: &Path) -> Result<Publisher, CheckpointError> {
         Publisher::open_with_entropy_and_probe(root, default_source(), Arc::new(()))
     }
@@ -384,9 +384,12 @@ impl Publisher {
         dedup_probe: Arc<dyn DedupProbe>,
         identity: Arc<dyn IdentityPolicy>,
     ) -> Result<Publisher, CheckpointError> {
+        let rooted = RootedDir::open(root)?;
+        #[cfg(target_os = "macos")]
+        crate::init::require_apfs_store(&rooted)?;
         Ok(Publisher {
             paths: layout(root),
-            root: RootedDir::open(root)?,
+            root: rooted,
             entropy,
             dedup_probe,
             identity,

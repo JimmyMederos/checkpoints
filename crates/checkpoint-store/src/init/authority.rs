@@ -71,6 +71,53 @@ pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, Checkpo
     Ok(normalized)
 }
 
+/// Store writes need the exclusive rename and directory durability that APFS
+/// provides. Ask the actual held directory, since the path can cross a mount.
+#[cfg(target_os = "macos")]
+pub(crate) fn require_apfs_store(root: &PlatformRootedDir) -> Result<(), CheckpointError> {
+    use checkpoint_format::{error::refusal, JsonObject, JsonValue};
+
+    let (description, filesystem) = match root.filesystem_type() {
+        Ok(name) if name == "apfs" => return Ok(()),
+        Ok(name) if !name.is_empty() => (
+            format!("the store filesystem is {name:?}"),
+            JsonValue::from(name),
+        ),
+        Ok(_) => (
+            "the store filesystem type is unknown".into(),
+            JsonValue::Null,
+        ),
+        Err(error) => (
+            format!("the store filesystem type could not be determined ({error})"),
+            JsonValue::Null,
+        ),
+    };
+    Err(refusal(
+        "store/unsupported-filesystem",
+        format!(
+            "The store needs an APFS volume on macOS, but {description}. Nothing was changed. \
+             Support for stores on external exFAT drives is planned."
+        ),
+        JsonObject::from([("filesystem", filesystem)]),
+    ))
+}
+
+/// Open an existing writable store, or use the bootstrap's pinned ancestor
+/// walk to create a missing root on a supported volume.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_or_create_writable_store_root(
+    root: &Path,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    match PlatformRootedDir::open(root) {
+        Ok(rooted) => {
+            require_apfs_store(&rooted)?;
+            Ok(rooted)
+        }
+        Err(error) if error.code == "ENOENT" => acquire_store_root(root, &(), None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Acquire authority over the store root through its PINNED PARENT (see the
 /// module docs, "pinned parent authority"). Returns the child-root authority
 /// on the store root itself for the caller's identity cross-check. A repeat
@@ -97,7 +144,16 @@ pub(super) fn acquire_store_root(
         _ => PathBuf::from("."), // a bare relative store name sits in cwd
     };
 
-    let parent = acquire_parent_authority(&parent_path, expected.is_none())?;
+    // On macOS, defer syncs of existing ancestors until we've identified
+    // the target volume. An existing store root can be a mount itself.
+    #[cfg(target_os = "macos")]
+    let mut pending_syncs = Vec::new();
+    let parent = acquire_parent_authority(
+        &parent_path,
+        expected.is_none(),
+        #[cfg(target_os = "macos")]
+        &mut pending_syncs,
+    )?;
     let pinned_identity = parent.identity();
 
     // The acquisition window: a racing attacker swaps directories HERE.
@@ -143,6 +199,8 @@ pub(super) fn acquire_store_root(
             }
         },
         None if expected.is_none() => {
+            #[cfg(target_os = "macos")]
+            require_apfs_store(&parent)?;
             parent.ensure_dir_all(name)?;
             None
         }
@@ -157,6 +215,13 @@ pub(super) fn acquire_store_root(
     let store = enter(&parent, name, seen.as_ref())?;
     if expected.is_some_and(|identity| identity != store.identity()) {
         return Err(root_identity_changed(root, "after reading the config"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        require_apfs_store(&store)?;
+        for ancestor in pending_syncs {
+            ancestor.sync_held_directory()?;
+        }
     }
     #[cfg(unix)]
     parent.sync_held_directory()?;
@@ -230,6 +295,7 @@ fn enter(
 fn acquire_parent_authority(
     parent_path: &Path,
     create_missing: bool,
+    #[cfg(target_os = "macos")] pending_syncs: &mut Vec<PlatformRootedDir>,
 ) -> Result<PlatformRootedDir, CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
@@ -269,6 +335,13 @@ fn acquire_parent_authority(
                 }
             },
             None if create_missing => {
+                #[cfg(target_os = "macos")]
+                {
+                    require_apfs_store(&authority)?;
+                    for ancestor in pending_syncs.drain(..) {
+                        ancestor.sync_held_directory()?;
+                    }
+                }
                 authority.ensure_dir_all(component)?;
                 enter(&authority, component, None)?
             }
@@ -280,7 +353,9 @@ fn acquire_parent_authority(
                 ));
             }
         };
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        pending_syncs.push(authority);
+        #[cfg(all(unix, not(target_os = "macos")))]
         authority.sync_held_directory()?;
         authority = child;
     }

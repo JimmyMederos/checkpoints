@@ -75,6 +75,16 @@ network filesystems (NFS, SMB, some FUSE mounts): they may silently fail to
 exclude another writer. Keep a store on a local disk; to work on one tree from
 several machines, give each machine its own store.
 
+On macOS, store writes require an APFS volume. `init`, `save` and other
+commands that acquire a store publisher refuse with
+`store/unsupported-filesystem` (exit 1) before changing anything if the held
+directory reports another filesystem or its type cannot be read. With
+`--json`, `details.filesystem` contains the reported type or `null` when
+unknown. Reading commands such as `heads`, `log`, `show` and `verify` can
+still inspect existing stores on other volumes. A project on exFAT can be
+saved into an APFS store. Support for stores on external exFAT drives is
+planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
+
 ## Which store, and which directory
 
 Like git finds `.git`, a command that is not given `--store` walks up from the

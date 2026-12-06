@@ -50,7 +50,8 @@
 //!    handle one level at a time, each child re-opened as the next
 //!    no-follow, identity-witnessed authority before descending. Init
 //!    syncs every parent during the walk, including parents of entries
-//!    already visible from a failed attempt;
+//!    already visible from a failed attempt. On macOS it first identifies
+//!    the volume of the store root or the directory where creation begins;
 //! 2. the store root's PARENT directory is opened as a `PlatformRootedDir` and
 //!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
 //!    resolution);
@@ -117,6 +118,8 @@ mod config;
 mod errors;
 use authority::acquire_store_root;
 pub(crate) use authority::normalize_absolute_lexical;
+#[cfg(target_os = "macos")]
+pub(crate) use authority::{open_or_create_writable_store_root, require_apfs_store};
 pub use config::new_kdf_settings;
 use config::{fresh_config, needs_bootstrap, write_config};
 use errors::{config_unstamped, json_invalid_utf8, kdf_salt_missing, root_identity_changed};

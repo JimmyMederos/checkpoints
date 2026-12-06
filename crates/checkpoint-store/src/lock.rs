@@ -128,6 +128,7 @@ use checkpoint_format::late_warnings::{record_late_warning, LateWarning};
 #[cfg(test)]
 use checkpoint_format::{canonical_bytes, parse_json};
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject, JsonValue};
+#[cfg(not(target_os = "macos"))]
 use checkpoint_fs::error::io as io_err;
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
@@ -316,6 +317,7 @@ impl StoreLock {
     /// claim attempts; every reclaim is recorded as a notice datum.
     pub fn acquire(&mut self, command: &str) -> Result<(), CheckpointError> {
         // Ensure the store root itself.
+        #[cfg(not(target_os = "macos"))]
         if self.authority.is_none() {
             std::fs::create_dir_all(&self.root)
                 .map_err(|e| io_err(e, "ensure store root", &self.root.display().to_string()))?;

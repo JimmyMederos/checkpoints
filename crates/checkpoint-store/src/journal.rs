@@ -62,7 +62,9 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::error::io as io_err;
-use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+#[cfg(not(target_os = "macos"))]
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_fs::PublishOptions;
 
 use crate::record::flatten;
 
@@ -149,6 +151,9 @@ impl CommandJournal {
     /// verb wraps, the library does not.
     pub fn append(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
         // ensureDir(path.dirname(this.#file)) — the store root itself.
+        #[cfg(target_os = "macos")]
+        let authority = crate::init::open_or_create_writable_store_root(&self.root)?;
+        #[cfg(not(target_os = "macos"))]
         std::fs::create_dir_all(&self.root)
             .map_err(|e| io_err(e, "ensure store root", &self.root.display().to_string()))?;
 
@@ -162,6 +167,7 @@ impl CommandJournal {
         // to an EMPTY file, exactly like `${intact.join("\n")}\n`
         // collapsing to "".
         if scan.torn.is_some() {
+            #[cfg(not(target_os = "macos"))]
             let authority = PlatformRootedDir::open(&self.root)?;
             let mut payload =
                 Vec::with_capacity(scan.intact.iter().map(|line| line.len() + 1).sum::<usize>());
@@ -211,6 +217,8 @@ impl CommandJournal {
         // scan (and healed above on the next write), and the journal is a
         // convenience, never the authority on store state. NO fsync — the
         // parity decision lives here.
+        #[cfg(target_os = "macos")]
+        authority.revalidate_binding()?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

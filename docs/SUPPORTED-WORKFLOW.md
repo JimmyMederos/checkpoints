@@ -16,8 +16,9 @@ or `--sync`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`); ever
 containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
 (APFS, experimental) `init`, `save`, `load`, `restore-files` and the reading
-commands run. Restore destinations must be APFS. Every other command refuses
-with `cli/unsupported-on-macos`.
+commands run. Store writes and restore destinations require APFS. A project
+on exFAT can be saved to an APFS store. Every other command refuses with
+`cli/unsupported-on-macos`.
 
 ## Limits
 

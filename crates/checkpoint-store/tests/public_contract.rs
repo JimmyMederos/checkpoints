@@ -214,6 +214,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "store/parent-swapped",
         "store/parent-symlink",
         "store/root-symlink",
+        "store/unsupported-filesystem",
         "undo/escalate-to-journal",
         "undo/nothing-to-undo",
         "upgrade/readback-failed",
