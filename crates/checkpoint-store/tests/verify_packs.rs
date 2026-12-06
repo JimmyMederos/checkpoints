@@ -230,3 +230,65 @@ fn packed_objects_nothing_references_count_as_orphans() {
     let _ = sha256_hex(&extra);
     let _: &Path = &fx.store;
 }
+
+#[test]
+fn verify_with_authority_under_dt_unknown_loads_packs_and_treats_metadata_error_as_cannot_tell() {
+    let fx = Fixture::new("dt-unknown");
+    let pack_file = fx
+        .pack()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let pack_rel = format!("objects/pack/{pack_file}");
+    let authority = checkpoint_fs::PlatformRootedDir::open(&fx.store).unwrap();
+
+    // Part 1: under DT_UNKNOWN, packs resolve via authority metadata and verify INTACT.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let store = StoreReader::from_authority(&fx.store, &authority).unwrap();
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state(&report), "intact", "{report:?}");
+        let packs = report
+            .as_object()
+            .unwrap()
+            .get("packs")
+            .and_then(JsonValue::as_object)
+            .unwrap();
+        assert_eq!(packs.get("count"), Some(&JsonValue::Int(1)));
+    }
+
+    // Part 2: metadata failure on the DT_UNKNOWN pack is CANNOT TELL, never DAMAGED.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+            if rel == pack_rel {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on pack metadata",
+                ));
+            }
+            Ok(())
+        });
+        let store = StoreReader::from_authority(&fx.store, &authority).unwrap();
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state(&report), "cannot-tell", "{report:?}");
+        let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
+            panic!("findings is an array");
+        };
+        assert!(
+            rows.iter().any(|row| {
+                let obj = row.as_object().unwrap();
+                obj.get("q") == Some(&JsonValue::from("pack-readable"))
+                    && obj.get("state") == Some(&JsonValue::from("cannot-tell"))
+            }),
+            "expected pack-readable cannot-tell row: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| {
+                row.as_object().unwrap().get("state") != Some(&JsonValue::from("damaged"))
+            }),
+            "metadata failure must never report damaged: {rows:?}"
+        );
+    }
+}

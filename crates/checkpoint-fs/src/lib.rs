@@ -45,6 +45,22 @@ pub mod rooted;
 #[doc(hidden)]
 pub mod directory_sync_test;
 
+#[cfg(feature = "test-dt-unknown")]
+#[doc(hidden)]
+pub mod dt_unknown_test;
+
+#[cfg(feature = "test-dt-unknown")]
+pub(crate) fn rewrite_listing(mut entries: Vec<DirEntryInfo>) -> Vec<DirEntryInfo> {
+    dt_unknown_test::apply_listing(&mut entries);
+    entries
+}
+
+#[cfg(not(feature = "test-dt-unknown"))]
+#[inline(always)]
+pub(crate) fn rewrite_listing(entries: Vec<DirEntryInfo>) -> Vec<DirEntryInfo> {
+    entries
+}
+
 pub(crate) fn sync_regular_file(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(all(target_os = "macos", feature = "test-directory-sync"))]
     directory_sync_test::before_file_sync(file)?;

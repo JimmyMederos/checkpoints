@@ -401,6 +401,7 @@ impl<D: DirHandle> RootedDir<D> {
     pub fn root_entries(&self) -> Result<Vec<DirEntryInfo>, CheckpointError> {
         self.root
             .entries()
+            .map(crate::rewrite_listing)
             .map_err(|e| io_err(e, "enumerate root", "<root>"))
     }
 

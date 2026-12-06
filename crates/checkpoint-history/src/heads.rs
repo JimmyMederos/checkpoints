@@ -194,15 +194,21 @@ impl HeadStoreReader {
             }
             // A directory named `*.json` fails the read probe EISDIR —
             // reproduce it; a symlinked entry is the typed refusal.
-            if entry.kind == EntryKind::Dir {
+            let rel = member_rel(&self.prefix, &name);
+            let is_dir = match entry.kind {
+                EntryKind::Dir => true,
+                EntryKind::Unknown => matches!(
+                    self.fs.metadata(&rel)?,
+                    Some(meta) if meta.kind == EntryKind::Dir
+                ),
+                _ => false,
+            };
+            if is_dir {
                 return Err(eisdir().into());
             }
             // A vanished entry is ENOENT propagated, exactly as the old
             // `std::fs::read(entry.path())?` did (R3 race, never a panic).
-            let bytes = match self
-                .fs
-                .read_file(&member_rel(&self.prefix, &name), ByteBudget::HEAD)?
-            {
+            let bytes = match self.fs.read_file(&rel, ByteBudget::HEAD)? {
                 Some(bytes) => bytes,
                 None => {
                     return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
@@ -326,5 +332,38 @@ mod tests {
             unreachable!()
         };
         assert!(!name_is_current(aliased, &current));
+    }
+
+    #[test]
+    fn list_under_dt_unknown_reads_heads_and_preserves_eisdir_for_dir() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ckpt-heads-dt-unknown-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let heads_dir = root.join("heads");
+        std::fs::create_dir_all(&heads_dir).unwrap();
+        std::fs::write(
+            heads_dir.join("main.json"),
+            r#"{"name":"main","checkpoint_id":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        )
+        .unwrap();
+
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let reader = HeadStoreReader::new(&heads_dir, root.join("current-head.json"));
+        let listed = reader
+            .list()
+            .expect("regular head file lists under DT_UNKNOWN");
+        assert_eq!(listed.len(), 1);
+
+        // A directory named *.json must still surface EISDIR (cannot-tell),
+        // not fs/type-mismatch (damaged), even under DT_UNKNOWN.
+        std::fs::create_dir(heads_dir.join("bogus.json")).unwrap();
+        let err = reader.list().expect_err("dir named *.json must error");
+        assert_eq!(err.code_string(), "EISDIR", "got: {err:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

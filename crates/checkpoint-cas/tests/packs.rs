@@ -174,3 +174,156 @@ fn unknown_files_are_ignored_and_listed() {
     assert_eq!(set.unknown, vec!["README".to_string()]);
     assert_eq!(set.packs().len(), 1);
 }
+
+#[test]
+fn dt_unknown_packs_load_and_read_through_authority() {
+    use std::sync::{Arc, Mutex};
+
+    let t = Temp::new();
+    let (pack_path, pack_name) = t.put_pack(&[b"alpha", b"bravo"]);
+    fs::write(t.root.join(PACK_DIR).join("README"), b"ignore me").unwrap();
+    let dir_pack = format!("{}.pack", "a".repeat(64));
+    fs::create_dir(t.root.join(PACK_DIR).join(&dir_pack)).unwrap();
+    #[cfg(unix)]
+    let link_pack = {
+        let name = format!("{}.pack", "b".repeat(64));
+        std::os::unix::fs::symlink(&pack_path, t.root.join(PACK_DIR).join(&name)).unwrap();
+        name
+    };
+    let _ = &pack_path;
+
+    let observed_meta = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_clone = Arc::clone(&observed_meta);
+    let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+    let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+        observed_clone.lock().unwrap().push(rel.to_string());
+        Ok(())
+    });
+
+    let reader = t.reader_rooted();
+    let set = reader.pack_set().unwrap();
+    assert_eq!(set.packs().len(), 1);
+    assert_eq!(set.packs()[0].name, pack_name);
+    assert_eq!(set.unknown, vec!["README".to_string()]);
+    assert_eq!(reader.read_bytes(&hash(b"alpha")).unwrap(), b"alpha");
+    assert!(reader.has(&hash(b"bravo")).unwrap());
+    assert_eq!(reader.size(&hash(b"bravo")).unwrap(), 5);
+
+    // Non-file pack-named entries are still rejected as not a regular file,
+    // and symlinks are never followed.
+    assert!(set
+        .unreadable
+        .iter()
+        .any(|u| u.file_name == dir_pack && u.reason == "not a regular file"));
+    #[cfg(unix)]
+    assert!(set
+        .unreadable
+        .iter()
+        .any(|u| u.file_name == link_pack && u.reason == "not a regular file"));
+
+    // Unknown filenames that are not pack names never pay a metadata call.
+    let calls = observed_meta.lock().unwrap();
+    assert!(
+        !calls.iter().any(|rel| rel.ends_with("/README")),
+        "unexpected metadata call on non-pack entry: {calls:?}"
+    );
+}
+
+#[test]
+fn known_entry_kind_makes_no_metadata_calls() {
+    use std::sync::{Arc, Mutex};
+
+    let t = Temp::new();
+    t.put_pack(&[b"alpha"]);
+    let root = checkpoint_fs::PlatformRootedDir::open(&t.root).unwrap();
+    let listed = root.read_dir(PACK_DIR).unwrap().unwrap();
+    if listed
+        .iter()
+        .any(|e| e.kind == checkpoint_fs::EntryKind::Unknown)
+    {
+        return;
+    }
+
+    let observed_meta = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_clone = Arc::clone(&observed_meta);
+    let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+        observed_clone.lock().unwrap().push(rel.to_string());
+        Ok(())
+    });
+
+    let reader = t.reader_rooted();
+    let set = reader.pack_set().unwrap();
+    assert_eq!(set.packs().len(), 1);
+    assert!(
+        observed_meta.lock().unwrap().is_empty(),
+        "known d_type must make zero metadata calls, saw: {:?}",
+        observed_meta.lock().unwrap()
+    );
+}
+
+#[test]
+fn dt_unknown_metadata_failure_is_cannot_tell_not_damaged() {
+    let t = Temp::new();
+    let (_, good_name) = t.put_pack(&[b"good-object"]);
+    let (_, blocked_name) = t.put_pack(&[b"blocked-object"]);
+    let blocked_rel = format!("{PACK_DIR}/{blocked_name}.pack");
+    let blocked_file = format!("{blocked_name}.pack");
+
+    let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+    let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+        if rel == blocked_rel {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected EACCES on pack metadata",
+            ));
+        }
+        Ok(())
+    });
+
+    let reader = t.reader_rooted();
+    let set = reader.pack_set().unwrap();
+    assert_eq!(set.packs().len(), 1);
+    assert_eq!(set.packs()[0].name, good_name);
+    assert_eq!(set.unreadable.len(), 1);
+    assert_eq!(set.unreadable[0].file_name, blocked_file);
+    assert!(
+        set.unreadable[0].reason.starts_with("i/o error:"),
+        "metadata failure must classify as i/o error (cannot-tell), got: {}",
+        set.unreadable[0].reason
+    );
+
+    // Healthy sibling pack remains readable; missing/blocked object is cannot-tell.
+    assert_eq!(
+        reader.read_bytes(&hash(b"good-object")).unwrap(),
+        b"good-object"
+    );
+    let err = reader.read_bytes(&hash(b"blocked-object")).unwrap_err();
+    assert_eq!(err.code, "cas/object-unreadable");
+    assert_eq!(
+        reader.has(&hash(b"blocked-object")).unwrap_err().code,
+        "cas/object-unreadable"
+    );
+    assert_eq!(
+        reader.size(&hash(b"blocked-object")).unwrap_err().code,
+        "cas/object-unreadable"
+    );
+}
+
+#[test]
+fn dt_unknown_vanished_pack_is_skipped() {
+    let t = Temp::new();
+    let (_, pack_name) = t.put_pack(&[b"vanished"]);
+    let pack_rel = format!("{PACK_DIR}/{pack_name}.pack");
+
+    let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+    let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+        if rel == pack_rel {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        Ok(())
+    });
+
+    let set = t.reader_rooted().pack_set().unwrap();
+    assert!(set.packs().is_empty());
+    assert!(set.unreadable.is_empty());
+}

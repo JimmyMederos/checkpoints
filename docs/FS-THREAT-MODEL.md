@@ -290,9 +290,17 @@ never a crossing missed).
   `verbs/tests/load_verb.rs :: a_swapped_root_after_acquisition_refuses_before_any_effect`.
 - R3. Directory enumeration is streaming and safe under concurrent mutation:
   entries may appear or disappear, and an entry that vanished between listing
-  and open is ENOENT (absent), not damage. Tests: `fs/tests/torture.rs ::
+  and open is ENOENT (absent), not damage. Filesystems that do not populate
+  dirent types (`DT_UNKNOWN`: XFS `ftype=0`, some NFS and FUSE mounts) yield
+  `EntryKind::Unknown`; callers that decide by entry type must resolve
+  `Unknown` with a no-follow metadata call through the held authority or
+  directory handle (never by ambient path, and with no extra syscalls when
+  the kind is already known), surfacing metadata errors as unreadable /
+  cannot-tell rather than damage (HAZARDS H170). Tests: `fs/tests/torture.rs ::
   enumeration_under_concurrent_mutation_is_safe`; `fs/tests/listing_twice.rs`;
-  `fs/src/rooted/tests.rs :: bounded_enumeration_stops_reading_at_the_limit`.
+  `fs/src/rooted/tests.rs :: bounded_enumeration_stops_reading_at_the_limit`;
+  `cas/tests/packs.rs :: dt_unknown_packs_load_and_read_through_authority`;
+  `integrity/tests/verify/receipts.rs :: verify_under_dt_unknown_honors_retired_receipts_and_turns_metadata_failure_into_cannot_tell`.
 - R4. Reads stream under the §8 role budget for the call's purpose. Hashing,
   verification, capture, proof and restoration do not materialise whole objects
   as a `Vec<u8>` by default. Tests: `fs/tests/torture.rs ::

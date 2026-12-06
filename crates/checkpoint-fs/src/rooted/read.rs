@@ -19,6 +19,13 @@ impl<D: DirHandle> RootedDir<D> {
             Some(pair) => pair,
             None => return Ok(None),
         };
+        #[cfg(feature = "test-dt-unknown")]
+        if let Err(e) = crate::dt_unknown_test::before_metadata(rel) {
+            if is_absent(&e) {
+                return Ok(None);
+            }
+            return Err(io_err(e, "metadata", rel));
+        }
         match dir.symlink_metadata(OsStr::new(last)) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) if is_absent(&e) => Ok(None),
@@ -36,7 +43,7 @@ impl<D: DirHandle> RootedDir<D> {
             None => return Ok(None),
         };
         dir.entries()
-            .map(Some)
+            .map(|entries| Some(crate::rewrite_listing(entries)))
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
@@ -54,10 +61,10 @@ impl<D: DirHandle> RootedDir<D> {
             None => return Ok(None),
         };
         if let Some(entries) = dir.entries_whole() {
-            return Ok(Some((entries, true)));
+            return Ok(Some((crate::rewrite_listing(entries), true)));
         }
         dir.entries()
-            .map(|entries| Some((entries, false)))
+            .map(|entries| Some((crate::rewrite_listing(entries), false)))
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
@@ -137,16 +144,18 @@ impl<D: DirHandle> RootedDir<D> {
             Some(dir) => dir,
             None => return Ok(None),
         };
-        dir.entries_limited(budget.bytes).map(Some).map_err(|e| {
-            if e.kind() == io::ErrorKind::QuotaExceeded {
-                // The walk stopped AT the boundary: `limit + 1` is the
-                // count actually observed, not the directory's true
-                // (unknown) cardinality.
-                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
-            } else {
-                io_err(e, "read_dir", rel)
-            }
-        })
+        dir.entries_limited(budget.bytes)
+            .map(|entries| Some(crate::rewrite_listing(entries)))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::QuotaExceeded {
+                    // The walk stopped AT the boundary: `limit + 1` is the
+                    // count actually observed, not the directory's true
+                    // (unknown) cardinality.
+                    budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+                } else {
+                    io_err(e, "read_dir", rel)
+                }
+            })
     }
 
     /// A fresh handle to the root directory, the starting point of a
@@ -223,13 +232,15 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
         budget: ByteBudget,
     ) -> Result<Vec<DirEntryInfo>, CheckpointError> {
-        dir.entries_limited(budget.bytes).map_err(|e| {
-            if e.kind() == io::ErrorKind::QuotaExceeded {
-                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
-            } else {
-                io_err(e, "read_dir", rel)
-            }
-        })
+        dir.entries_limited(budget.bytes)
+            .map(crate::rewrite_listing)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::QuotaExceeded {
+                    budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+                } else {
+                    io_err(e, "read_dir", rel)
+                }
+            })
     }
 
     /// lstat the direct child `name` of `dir`, without following a terminal
@@ -241,6 +252,13 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<EntryMeta>, CheckpointError> {
+        #[cfg(feature = "test-dt-unknown")]
+        if let Err(e) = crate::dt_unknown_test::before_metadata(rel) {
+            if is_absent(&e) {
+                return Ok(None);
+            }
+            return Err(io_err(e, "metadata", rel));
+        }
         match dir.symlink_metadata(OsStr::new(name)) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) if is_absent(&e) => Ok(None),

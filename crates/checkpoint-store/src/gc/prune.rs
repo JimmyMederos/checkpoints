@@ -29,6 +29,7 @@ use std::collections::BTreeSet;
 use checkpoint_format::{iso_ms_utc, parse_plain_json, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir};
 
+use super::plan::resolve_entry_kind;
 use super::receipts::{append_row, valid_run, RECEIPT_BUDGET};
 
 /// Finished runs kept whole.
@@ -106,12 +107,18 @@ fn survey(
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut finished = Vec::new();
     for entry in entries {
-        if entry.kind != EntryKind::Dir {
+        if !matches!(entry.kind, EntryKind::Dir | EntryKind::Unknown) {
             continue;
         }
         let Some(run) = entry.name.to_str().filter(|run| valid_run(run)) else {
             continue;
         };
+        if entry.kind == EntryKind::Unknown {
+            match authority.metadata(&format!("gc/{run}"))? {
+                Some(meta) if meta.kind == EntryKind::Dir => {}
+                Some(_) | None => continue,
+            }
+        }
         // No done marker: unfinished, never ours to remove (and not counted).
         let Some(bytes) =
             authority.read_file_bounded(&format!("gc/{run}/done.json"), RECEIPT_BUDGET)?
@@ -285,21 +292,29 @@ fn removal_plan(
         let Some(name) = entry.name.to_str() else {
             return Ok(None);
         };
-        match entry.kind {
-            EntryKind::File => files.push(format!("{base}/{name}")),
+        let rel = format!("{base}/{name}");
+        let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
+            continue;
+        };
+        match entry_kind {
+            EntryKind::File => files.push(rel),
             EntryKind::Dir if matches!(name, "removals" | "head-removals") => {
-                let sub = format!("{base}/{name}");
-                let Some(inner) = authority.read_dir_bounded(&sub, ByteBudget::DIR_ENTRIES)? else {
+                let Some(inner) = authority.read_dir_bounded(&rel, ByteBudget::DIR_ENTRIES)? else {
                     continue;
                 };
                 for item in inner {
                     let Some(item_name) = item.name.to_str() else {
                         return Ok(None);
                     };
-                    if item.kind != EntryKind::File {
+                    let item_rel = format!("{rel}/{item_name}");
+                    let Some(item_kind) = resolve_entry_kind(authority, &item_rel, item.kind)?
+                    else {
+                        continue;
+                    };
+                    if item_kind != EntryKind::File {
                         return Ok(None);
                     }
-                    files.push(format!("{sub}/{item_name}"));
+                    files.push(item_rel);
                 }
             }
             _ => return Ok(None),
