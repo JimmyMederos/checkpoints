@@ -472,7 +472,12 @@ mod tests {
             assert!(refuse_on_macos(&parsed(words)).is_ok(), "{words:?}");
         }
         for option in ["--status", "--status="] {
-            let error = refuse_on_macos(&parsed(&["ws", "list", option])).unwrap_err();
+            // Dispatch retains the mode for platform admission even when
+            // the same option has invalid boolean syntax.
+            let argv = ["ws", "list", option].map(str::to_string);
+            let (parsed, boolean_error) = crate::args::parse_for_dispatch(&argv).unwrap();
+            assert_eq!(boolean_error.is_some(), option.ends_with('='));
+            let error = refuse_on_macos(&parsed).unwrap_err();
             assert_eq!(error.code, UNSUPPORTED_ON_MACOS);
             assert_eq!(error.detail.get("flag"), Some(&JsonValue::from("status")));
         }

@@ -140,14 +140,10 @@ pub(crate) fn open(
 fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     let (parsed, boolean_error) = args::parse_for_dispatch(argv)?;
     let help_requested = parsed.command == "help" || parsed.flag_bool("help");
-    if let Some(error) = boolean_error {
-        if !help_requested {
-            platform_scope::refuse_unsupported_verbs(&parsed)?;
-        }
-        return Err(error.into());
-    }
-
     if help_requested {
+        if let Some(error) = boolean_error {
+            return Err(error.into());
+        }
         // `ckpt help <command>`, or `ckpt <command> --help`.
         let topic: Vec<String> = if parsed.command == "help" {
             parsed.positional.clone()
@@ -165,8 +161,12 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         }
         return Ok(0);
     }
-    args::reject_unknown_flags(&parsed)?;
-    let known_command = help::reject_flags_the_command_does_not_take(&parsed)?;
+    let known_command = if boolean_error.is_none() {
+        args::reject_unknown_flags(&parsed)?;
+        help::reject_flags_the_command_does_not_take(&parsed)?
+    } else {
+        false
+    };
 
     // Registry commands have the same usage errors on every platform. Parse
     // the lock timeout first, as before, then check usage before the mode gate.
@@ -185,6 +185,10 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     // Verbs outside this platform's scope refuse from the command line
     // alone, before store discovery, a lock, or any look at a tree.
     platform_scope::refuse_unsupported_verbs(&parsed)?;
+
+    if let Some(error) = boolean_error {
+        return Err(error.into());
+    }
 
     if known_command && parsed.flag_bool("dry-run") && parsed.flag_bool("yes") {
         return Err(refusal(

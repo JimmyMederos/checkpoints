@@ -8,11 +8,8 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
     plan_inner(registry, request, true, false)
 }
 
-/// Plan a fresh `ws new` without creating Git scratch files.
+/// Plan a fresh `ws new` without writing in its project or store.
 pub fn preview(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
-    if request.resume != Resume::No {
-        return Err(fail("cli/usage", "--dry-run is only for a fresh ws new"));
-    }
     plan_inner(registry, request, true, true)
 }
 
@@ -22,8 +19,9 @@ pub fn preview(registry: &Registry, request: NewRequest) -> Result<NewPlan, Chec
 pub(crate) fn plan_source(
     registry: &Registry,
     request: NewRequest,
+    preview: bool,
 ) -> Result<NewPlan, CheckpointError> {
-    plan_inner(registry, request, false, false)
+    plan_inner(registry, request, false, preview)
 }
 
 fn plan_inner(
@@ -32,6 +30,12 @@ fn plan_inner(
     with_target: bool,
     preview: bool,
 ) -> Result<NewPlan, CheckpointError> {
+    if preview && request.resume != Resume::No {
+        return Err(fail(
+            "cli/usage",
+            "--dry-run takes no interrupted workspace recovery mode",
+        ));
+    }
     let started = Instant::now();
     validate_name(&request.name)?;
     let listing = registry.list()?;
@@ -256,24 +260,29 @@ fn plan_inner(
     // The attribute question goes to git on its own thread now (it costs
     // tens of milliseconds) and is answered after the tree walk and the
     // cache lookup.
-    let attr_tree = match (&repo, &fallback) {
-        (Some(repo), None) => {
-            Oid::from_hex(commit.as_bytes()).and_then(|oid| repo.commit_tree(&oid).ok())
-        }
+    let attr_check = match (&repo, &fallback) {
+        (Some(repo), None) => Oid::from_hex(commit.as_bytes())
+            .and_then(|oid| repo.commit_tree(&oid).ok())
+            .map(|tree| {
+                if preview {
+                    let common = project.join(&repo.location().common_dir_text);
+                    let mut protected = vec![request.store.as_path(), &common];
+                    if !with_target {
+                        // A recycle's source is checked before it chooses a workspace.
+                        protected.extend(
+                            listing
+                                .records
+                                .iter()
+                                .map(|r| Path::new(&r.path))
+                                .filter(|p| p.is_dir()),
+                        );
+                    }
+                    AttrCheck::start_preview(project, &protected, tree.to_hex())
+                } else {
+                    AttrCheck::start(project, &request.store, tree.to_hex())
+                }
+            }),
         _ => None,
-    };
-    let attr_check = match attr_tree {
-        Some(tree) if preview => {
-            if crate::git::version(project).is_none_or(|version| version < (2, 40)) {
-                return Err(fail(
-                    "cli/usage",
-                    "--dry-run needs Git 2.40 or newer to check checkout attributes without writing an index",
-                ));
-            }
-            Some(AttrCheck::start_from_tree(project, tree.to_hex()))
-        }
-        Some(tree) => Some(AttrCheck::start(project, &request.store, tree.to_hex())),
-        None => None,
     };
     // 2. The branch: a name git accepts, that no ref holds, that is not
     // the prefix or the extension of a ref (`agent` against `agent/x`),

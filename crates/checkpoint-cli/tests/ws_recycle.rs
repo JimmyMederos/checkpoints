@@ -16,6 +16,8 @@
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
 
+#[path = "cli/dry_run_snapshot.rs"]
+mod dry_run_snapshot;
 #[path = "cli/ws_new_support.rs"]
 mod support;
 

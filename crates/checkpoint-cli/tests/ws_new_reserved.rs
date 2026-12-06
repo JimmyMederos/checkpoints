@@ -115,7 +115,15 @@ fn a_recycle_is_not_refused_for_a_reserved_name() {
     write(&w.proj(), ".git.ckpt-new", "tracked\n");
     w.git(&w.proj(), &["add", "-A"]);
     w.git(&w.proj(), &["commit", "-q", "-m", "reserved"]);
-    let out = w.ckpt(&["ws", "new", "new", "--recycle-from", "old", "--json"]);
+    let out = w.ckpt(&[
+        "ws",
+        "new",
+        "new",
+        "--recycle-from",
+        "old",
+        "--dry-run",
+        "--json",
+    ]);
     assert!(
         !out.stdout.contains("ws/new-marker-tracked") && !out.stderr.contains("new-marker-tracked"),
         "{}{}",

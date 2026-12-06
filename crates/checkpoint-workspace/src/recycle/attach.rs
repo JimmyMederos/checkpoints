@@ -514,7 +514,14 @@ impl Run<'_> {
                     .collect()
             })
             .unwrap_or_default();
-        carried_roots_check(&self.tree_path, &common, &info.commit, &roots, &self.store)
+        carried_roots_check(
+            &self.tree_path,
+            &common,
+            &info.commit,
+            &roots,
+            &self.store,
+            None,
+        )
     }
 
     /// The last look at what lives only in the worktree's git state, right

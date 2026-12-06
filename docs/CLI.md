@@ -909,8 +909,8 @@ rescue: there is nothing to rescue.
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
                    [--path <dir>] [--sync] [--threads <n>] [--dry-run]
                    [--store <dir>] [--json]
-ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [--no-sync] [the flags above except --path and --dry-run]
-ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]
+ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]
+ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]
 ckpt ws new <name> --continue | --abandon
 ckpt ws path <name|id> [--json]
 ```
@@ -1123,10 +1123,12 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `checkpoint`, `imported`, `files`, `links`, `bytes`, `synced`, `resumed`,
   `index_prepared`, `git` (`{kind, detail, commands}`), `elapsed_ms` (an
   object of steps, `total` included) and `notes`. `--dry-run` prints the
-  plan (`target`, `rev`, `commit`, `branch`, `method`, `cached_checkpoint`)
-  and writes nothing. It applies to fresh creation and needs Git 2.40 or newer
-  to inspect checkout attributes for the Linux fast path. Recycling and
-  interrupted-run recovery refuse `--dry-run`.
+  plan for fresh creation (`target`, `rev`, `commit`, `branch`, `method`,
+  `cached_checkpoint`) or recycling. Git 2.40 and newer inspect checkout
+  attributes directly in the selected tree. Older Git uses a private index
+  in the system temp directory. A recycle preview also uses private system
+  temp space for Git's ignore checks. The project, workspace, Git directory
+  and store are left as they were. Interrupted-run recovery refuses `--dry-run`.
 
 ## Possibly torn workspaces: `ws verify`
 

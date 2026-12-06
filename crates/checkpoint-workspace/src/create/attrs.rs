@@ -22,11 +22,12 @@
 //! Every other value of `filter`, `ident`, `working-tree-encoding`, `eol`,
 //! `text` or `crlf` is a reason.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use checkpoint_gitread::MODE_LINK;
 
 use super::{git_run, new_hex, GitTree};
+use crate::git::{self, PreviewScratch};
 
 /// Why the fast path is off, in words for the output.
 pub type Reason = String;
@@ -237,10 +238,10 @@ pub fn checked_reason(attr: &str, value: &str, eol_crlf: bool) -> Option<Reason>
 /// Why a `git checkout` of `tree` could write something other than the raw
 /// blobs, or `None`. The configuration comes from `git config -l -z` (see
 /// [`parse_git_config`]); the attributes from git itself ([`AttrCheck`]:
-/// `git check-attr` over every path of the tree, through a private index or
-/// directly from the tree for a preview), so every source git reads (each
-/// `.gitattributes` of the tree, `info/attributes`, the global and system
-/// files, macros) is judged by git, on any git version (HAZARDS H145).
+/// `git check-attr` over every path of the tree). A preview uses `--source`
+/// on Git 2.40 and newer, or a private system-temp index on older Git.
+/// Git judges every attribute source (the tree's `.gitattributes` files,
+/// `info/attributes`, global and system files, macros) in either case (H145).
 pub(crate) fn checkout_transforms(
     project: &Path,
     common_dir: &Path,
@@ -291,18 +292,18 @@ const CONVERSION_ATTRIBUTES: [&str; 6] = [
 /// Every non-trivial answer (`path`, `attribute`, `value`) of `git
 /// check-attr --cached` for the conversion attributes over a tree's paths.
 type AttrAnswers = Vec<(String, String, String)>;
+type AttrWorker = std::thread::JoinHandle<Result<(usize, AttrAnswers), String>>;
 
-/// `git check-attr --cached` of every path of a tree, through a private
-/// index of exactly that tree (in the store's `tmp/`, removed after), on a
-/// thread of its own: [`Self::start`] begins with `git read-tree`,
-/// [`Self::send_paths`] hands it the paths, [`Self::answer`] waits.
+/// A background `git check-attr` over the selected tree. For an index-based
+/// check the worker begins with `git read-tree`; [`Self::send_paths`] hands
+/// it the paths and [`Self::answer`] waits.
 pub(crate) struct AttrCheck {
     paths: Option<std::sync::mpsc::Sender<Vec<u8>>>,
-    handle: std::thread::JoinHandle<Result<(usize, AttrAnswers), String>>,
+    handle: Option<AttrWorker>,
 }
 
 impl AttrCheck {
-    pub(super) fn start_from_tree(project: &Path, tree_hex: String) -> AttrCheck {
+    fn start_from_tree(project: &Path, tree_hex: String) -> AttrCheck {
         let (tx, rx) = std::sync::mpsc::channel();
         let project = project.to_path_buf();
         let handle = std::thread::spawn(move || {
@@ -326,7 +327,29 @@ impl AttrCheck {
         });
         AttrCheck {
             paths: Some(tx),
-            handle,
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) fn start_preview(
+        project: &Path,
+        protected: &[&Path],
+        tree_hex: String,
+    ) -> AttrCheck {
+        if git::version(project).is_some_and(|version| version >= (2, 40)) {
+            return Self::start_from_tree(project, tree_hex);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let project = project.to_path_buf();
+        let protected: Vec<PathBuf> = protected.iter().map(|path| path.to_path_buf()).collect();
+        let handle = std::thread::spawn(move || {
+            let paths: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
+            let scratch = PreviewScratch::new(&project, &paths)?;
+            Self::check_index(&project, &scratch.path().join("index"), &tree_hex, rx, true)
+        });
+        AttrCheck {
+            paths: Some(tx),
+            handle: Some(handle),
         }
     }
 
@@ -342,24 +365,37 @@ impl AttrCheck {
                 std::process::id(),
                 new_hex(8).map_err(|e| e.message)?
             ));
-            let result = (|| {
-                crate::git::run_on_index(&project, &index, None, &["read-tree", &tree_hex])
-                    .map_err(|e| e.reason())?;
-                let input = rx.recv().map_err(|_| "no paths were given".to_string())?;
-                let mut args = vec!["check-attr", "--cached", "--stdin", "-z"];
-                args.extend(CONVERSION_ATTRIBUTES);
-                let out = crate::git::run_on_index(&project, &index, Some(input), &args)
-                    .map_err(|e| e.reason())?;
-                Self::parse_answers(&out)
-            })();
+            let result = Self::check_index(&project, &index, &tree_hex, rx, false);
             let _ = std::fs::remove_file(&index);
             let _ = std::fs::remove_file(index.with_extension("tmp.lock"));
             result
         });
         AttrCheck {
             paths: Some(tx),
-            handle,
+            handle: Some(handle),
         }
+    }
+
+    fn check_index(
+        project: &Path,
+        index: &Path,
+        tree: &str,
+        paths: std::sync::mpsc::Receiver<Vec<u8>>,
+        preview: bool,
+    ) -> Result<(usize, AttrAnswers), String> {
+        let run = if preview {
+            git::run_preview_on_index
+        } else {
+            git::run_on_index
+        };
+        run(project, index, None, &["read-tree", tree]).map_err(|err| err.reason())?;
+        let input = paths
+            .recv()
+            .map_err(|_| "no paths were given".to_string())?;
+        let mut args = vec!["check-attr", "--cached", "--stdin", "-z"];
+        args.extend(CONVERSION_ATTRIBUTES);
+        let out = run(project, index, Some(input), &args).map_err(|err| err.reason())?;
+        Self::parse_answers(&out)
     }
 
     fn parse_answers(out: &[u8]) -> Result<(usize, AttrAnswers), String> {
@@ -396,10 +432,12 @@ impl AttrCheck {
         }
     }
 
-    fn answer(self, tree: &GitTree) -> Result<AttrAnswers, String> {
-        drop(self.paths);
+    fn answer(mut self, tree: &GitTree) -> Result<AttrAnswers, String> {
+        drop(self.paths.take());
         let (seen, answers) = self
             .handle
+            .take()
+            .expect("the check owns its worker")
             .join()
             .map_err(|_| "the attribute check panicked".to_string())??;
         let want = (tree.rows.len() + tree.gitlinks.len()) * CONVERSION_ATTRIBUTES.len();
@@ -407,6 +445,16 @@ impl AttrCheck {
             return Err(format!("it answered {seen} of {want} questions"));
         }
         Ok(answers)
+    }
+}
+
+impl Drop for AttrCheck {
+    fn drop(&mut self) {
+        drop(self.paths.take());
+        if let Some(handle) = self.handle.take() {
+            // Wait for private scratch cleanup even when a plan returns early.
+            let _ = handle.join();
+        }
     }
 }
 

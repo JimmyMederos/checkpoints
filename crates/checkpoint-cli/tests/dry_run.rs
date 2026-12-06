@@ -1,72 +1,21 @@
 //! Preview and refusal paths leave the project, Git metadata, workspaces and store intact.
 #![cfg(target_os = "linux")]
 
+#[path = "cli/dry_run_snapshot.rs"]
+mod dry_run_snapshot;
 #[path = "cli/ws_new_support.rs"]
 mod ws_new_support;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
-use checkpoint_format::{parse_json, sha256_hex, JsonValue};
+use checkpoint_format::{parse_json, JsonValue};
+use dry_run_snapshot::{snapshot, unchanged};
 use ws_new_support::World;
 use ws_sandbox::{get, json, text, Sandbox};
-
-#[derive(Debug, PartialEq, Eq)]
-enum Contents {
-    Directory,
-    File(String),
-    Link(PathBuf),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Entry {
-    path: PathBuf,
-    contents: Contents,
-    mode: u32,
-    modified: (i64, i64),
-}
-
-fn snapshot(root: &Path) -> Vec<Entry> {
-    fn walk(root: &Path, path: &Path, entries: &mut Vec<Entry>) {
-        let meta = fs::symlink_metadata(path).unwrap();
-        let contents = if meta.is_dir() {
-            for entry in fs::read_dir(path).unwrap() {
-                walk(root, &entry.unwrap().path(), entries);
-            }
-            Contents::Directory
-        } else if meta.is_symlink() {
-            Contents::Link(fs::read_link(path).unwrap())
-        } else {
-            Contents::File(sha256_hex(&fs::read(path).unwrap()))
-        };
-        entries.push(Entry {
-            path: path.strip_prefix(root).unwrap().to_owned(),
-            contents,
-            mode: meta.mode(),
-            // Directory mtime also catches scratch entries created and removed.
-            modified: (meta.mtime(), meta.mtime_nsec()),
-        });
-    }
-
-    let mut entries = Vec::new();
-    walk(root, root, &mut entries);
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    entries
-}
-
-fn unchanged(root: &Path, before: &[Entry], args: &[&str]) {
-    let after = snapshot(root);
-    assert!(
-        after == before,
-        "{args:?} changed the tree or the store\nfirst differing entry: {:?}\nentry counts: {} before, {} after",
-        before.iter().zip(&after).find(|(a, b)| a != b),
-        before.len(),
-        after.len(),
-    );
-}
 
 #[derive(Clone, Copy)]
 enum Expected<'a> {
@@ -133,18 +82,6 @@ fn mutating_commands_preview_or_refuse_without_writing() {
     use JsonValueCheck::{Bool, Present};
 
     let sb = Sandbox::new("dry-runs");
-    check_sandbox(
-        &sb,
-        &[
-            "ws",
-            "reclaim",
-            "--stale",
-            "--released-only",
-            "--dry-run",
-            "--json",
-        ],
-        Preview("dry_run", Bool(true)),
-    );
     let ready = sb.tree("ready");
     sb.adopt(&ready);
     let parked = sb.tree("parked");
@@ -304,7 +241,7 @@ fn file_recovery_dry_runs_preview_without_touching_the_interrupted_operation() {
 }
 
 #[test]
-fn workspace_creation_only_previews_fresh_runs_and_keeps_inline_paths() {
+fn workspace_creation_previews_keep_inline_paths_and_refuse_interrupted_runs() {
     use Expected::{Preview, Refusal};
     use JsonValueCheck::Bool;
 
@@ -341,16 +278,6 @@ fn workspace_creation_only_previews_fresh_runs_and_keeps_inline_paths() {
             "new",
             "interrupted",
             "--abandon",
-            "--dry-run",
-            "--json",
-        ],
-        &["ws", "new", "fresh", "--recycle", "--dry-run", "--json"],
-        &[
-            "ws",
-            "new",
-            "fresh",
-            "--recycle-from",
-            "old",
             "--dry-run",
             "--json",
         ],
@@ -392,4 +319,103 @@ fn a_save_records_the_entire_inline_message() {
     let doc = json(&out);
     let latest = &get(&doc, &["entries"]).as_array().unwrap()[0];
     assert_eq!(text(latest, &["message"]), "a=b");
+}
+
+#[test]
+fn stale_preview_judges_a_registered_workspace_without_writing() {
+    let sb = Sandbox::new("stale-preview");
+    let tree = sb.tree("agent");
+    let id = sb.adopt(&tree);
+    let args = ["ws", "reclaim", "--stale", "--dry-run", "--json"];
+    let before = snapshot(&sb.0);
+    let out = sb.ckpt(&args);
+    unchanged(&sb.0, &before, &args);
+    // Ambient processes may be uninspectable. That still produces a preview.
+    assert!(matches!(out.code, 0 | 3), "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(get(&doc, &["dry_run"]), &JsonValue::Bool(true));
+    let rows = get(&doc, &["workspaces"]).as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(text(&rows[0], &["workspace", "workspace_id"]), id);
+    assert!(get(&rows[0], &["verdict"]).as_str().is_some());
+}
+
+#[test]
+fn git_2_39_preview_checks_committed_attributes_with_a_private_index() {
+    let w = World::new("old-git-preview");
+    let project = w.proj();
+    let attributes = project.join(".gitattributes");
+    fs::write(&attributes, "*.md text eol=crlf\n").unwrap();
+    w.git(&project, &["add", ".gitattributes"]);
+    w.git(&project, &["commit", "-qm", "checkout uses CRLF"]);
+    fs::write(&attributes, "*.md text eol=lf\n").unwrap();
+    w.git(&project, &["config", "core.splitIndex", "true"]);
+
+    let path = std::env::var_os("PATH").unwrap();
+    let real_git = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let bin = w.base.join("bin");
+    let tmp = w.base.join("tmp");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&tmp).unwrap();
+    let stub = bin.join("git");
+    fs::write(
+        &stub,
+        r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        --version) printf 'git version 2.39.5\n'; exit 0 ;;
+        --source=*) exit 2 ;;
+        read-tree|check-attr)
+            case "${GIT_INDEX_FILE:-}" in "$TMPDIR/"*/index) ;; *) exit 3 ;; esac
+            test "$(stat -c %a "$(dirname "$GIT_INDEX_FILE")")" = 700 || exit 4
+            break
+            ;;
+    esac
+done
+exec "$CKPT_TEST_REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+        .unwrap()
+        .into_string()
+        .unwrap();
+    let args = ["ws", "new", "agent", "--dry-run", "--json"];
+    for (temp, expected_reason) in [
+        (tmp.as_path(), "eol=crlf"),
+        (
+            project.join(".git").as_path(),
+            "the system temp directory is inside",
+        ),
+    ] {
+        check(
+            &project,
+            &args,
+            Expected::Preview("dry_run", JsonValueCheck::Bool(true)),
+            || {
+                let out = w.ckpt_env(
+                    &[
+                        ("PATH", path.clone()),
+                        ("TMPDIR", temp.to_str().unwrap().to_string()),
+                        ("CKPT_TEST_REAL_GIT", real_git.to_str().unwrap().to_string()),
+                    ],
+                    &args,
+                );
+                assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+                let doc = out.json();
+                assert_eq!(ws_new_support::text(&doc, &["method"]), "git");
+                let reason = ws_new_support::text(&doc, &["fallback_reason"]);
+                assert!(reason.contains(expected_reason), "{reason}");
+                (out.code, out.stdout, out.stderr)
+            },
+        );
+    }
+    assert!(fs::read_dir(tmp).unwrap().next().is_none());
+    assert!(!w.base.join("proj.ws").exists());
 }
