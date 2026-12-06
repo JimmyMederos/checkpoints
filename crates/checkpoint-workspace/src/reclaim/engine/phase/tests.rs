@@ -287,3 +287,74 @@ fn the_reread_sees_the_record_as_it_is_now_not_as_planned() {
         err.message
     );
 }
+
+/// A rename into the trash that failed rolls back only a tree confirmed at
+/// its path. A tree moved, replaced or removed is "no longer at" it; a look
+/// that fails (here EACCES on the parent) is "could not be confirmed at" it.
+/// Either way the message says what the registry says now, never the plan's
+/// copy of the record.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_rename_rolls_back_only_a_tree_confirmed_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let ident = identity();
+    let sb = Sandbox::new("not-in-place");
+    let (registry, record) = sb.workspace(STATE_RECLAIMING, Some(info(OP, PHASE_INTENT, false)));
+    let run = Run::new(&registry, &ident, &record, OP);
+    let tree = sb.0.join("alpha");
+    let trash = || {
+        let parent = PlatformRootedDir::open(&sb.0).unwrap();
+        parent.ensure_dir_all(TRASH_DIR).unwrap();
+        let root = parent.open_child_root(TRASH_DIR).unwrap();
+        Trash {
+            parent,
+            name: "alpha".to_string(),
+            root,
+            op: OP.to_string(),
+            path: sb.0.join(TRASH_DIR).join(OP),
+        }
+    };
+    let checked = PlatformRootedDir::open(&tree).unwrap().identity();
+    let failed = refusal("ENOENT", "rename failed", JsonObject::new());
+    let message = |trash: &Trash| {
+        run.not_in_place(trash, checked, &record, &failed)
+            .map(|err| (err.code, err.message))
+    };
+
+    // Still there: the record may be put back to ready.
+    assert_eq!(message(&trash()), None);
+    // Replaced by another directory, then removed.
+    fs::rename(&tree, sb.0.join("alpha-moved")).unwrap();
+    fs::create_dir(&tree).unwrap();
+    for _ in 0..2 {
+        let (code, text) = message(&trash()).expect("not in place");
+        assert_eq!(code, "ws/trash-rename-failed");
+        assert!(
+            text.contains(&format!("is no longer at {}", record.path)),
+            "{text}"
+        );
+        assert!(text.contains("it says reclaiming"), "{text}");
+        assert!(!text.contains("left in place"), "{text}");
+        let _ = fs::remove_dir(&tree);
+    }
+    // The look itself fails: not taken for "gone". The registry (in the same
+    // directory) cannot be read either.
+    let held = trash();
+    fs::set_permissions(&sb.0, fs::Permissions::from_mode(0o000)).unwrap();
+    let as_root = fs::read_dir(&sb.0).is_ok();
+    let seen = message(&held);
+    fs::set_permissions(&sb.0, fs::Permissions::from_mode(0o755)).unwrap();
+    if !as_root {
+        let (_, text) = seen.expect("not confirmed");
+        assert!(
+            text.contains(&format!("could not be confirmed at {}", record.path)),
+            "{text}"
+        );
+        // Never the plan's copy: the registry, unreadable too, reads as
+        // holding no record (`missing`) or fails (`unreadable`).
+        assert!(
+            text.contains("it says missing") || text.contains("it says unreadable"),
+            "{text}"
+        );
+    }
+}

@@ -32,7 +32,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use checkpoint_format::error::{refusal, CheckpointError};
+use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::activity::{self, Activity};
 use checkpoint_workspace::reclaim::{
@@ -333,9 +333,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
         // One run per workspace: its reclaim lock is taken before anything
         // is written to it, and held until this action returns; under it the
         // record must still be the one judged (HAZARDS H170).
-        let held = registry
-            .reclaim_lock(&j.record.workspace_id)
-            .and_then(|lock| unchanged_since_judged(&registry, &j.record).map(|()| lock));
+        let held = crate::ws_reclaim_lock::hold_judged(&registry, &j.record);
         let result = match held {
             Err(err) => Err(err),
             Ok(_lock) => {
@@ -718,10 +716,7 @@ pub(crate) fn cmd_ws_move_back(
     let registry = crate::ws_reclaim_verbs::reclaim_registry(&opened.root, true)?;
     let _run_lock = registry.stale_run_lock()?;
     let record = registry.resolve(selector)?;
-    // Not while any reclaim of the workspace runs (HAZARDS H170); the record
-    // read again under the lock.
-    let _lock = registry.reclaim_lock(&record.workspace_id)?;
-    let record = registry.resolve(&record.workspace_id)?;
+    let (_lock, record) = crate::ws_reclaim_lock::hold(&registry, &record.workspace_id)?;
     let record = reclaim::move_back(&registry, record)?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(SCHEMA));
@@ -737,33 +732,6 @@ pub(crate) fn cmd_ws_move_back(
         stdout,
     )?;
     Ok(0)
-}
-
-/// Refuse `ws/stale-changed` when the record of `judged` is no longer the one
-/// that was judged (another run acted on it between the report and the lock).
-fn unchanged_since_judged(registry: &Registry, judged: &Record) -> Result<(), CheckpointError> {
-    let now = registry.resolve(&judged.workspace_id)?;
-    let key = |r: &Record| {
-        (
-            r.state.clone(),
-            r.marker_nonce.clone(),
-            r.reclaim
-                .as_ref()
-                .map(|i| (i.op.clone(), i.phase.clone(), i.delete_started)),
-        )
-    };
-    if key(&now) == key(judged) {
-        return Ok(());
-    }
-    Err(refusal(
-        "ws/stale-changed",
-        format!(
-            "{} changed after it was judged (it is {} now: another run acted on it); nothing \
-             was written",
-            judged.name, now.state
-        ),
-        JsonObject::new(),
-    ))
 }
 
 fn judge(
