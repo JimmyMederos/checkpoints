@@ -1,9 +1,9 @@
 //! Preflight and restore interrupted GC transitions; never resume deletion.
 
-use super::{pack_transition_rel, transition_rel, write_plain, PendingRun};
+use super::{line, pack_transition_rel, transition_rel, write_plain, PendingRun, RECEIPT_BUDGET};
 use crate::gc::plan::resolve_entry_kind;
 use checkpoint_format::error::refusal;
-use checkpoint_format::{iso_ms_utc, CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{iso_ms_utc, parse_plain_json, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir, PublishOptions};
 
 fn canonical_rel(kind: &str, id: &str) -> Option<String> {
@@ -38,7 +38,15 @@ pub(crate) fn recover_pending_transitions(
     // canonical pack path -> every stranded copy whose index matches its
     // name, in run order (the body is judged after every run is read)
     let mut pack_candidates: std::collections::BTreeMap<String, Vec<PackCopy>> = Default::default();
-    for run in pending {
+    // pending-run index -> blob ids dropped from finished (0-byte) packs
+    let mut finished_packs: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> =
+        Default::default();
+    // pending-run index -> (kind, id) of finished (0-byte) loose removals
+    let mut finished_loose: std::collections::BTreeMap<
+        usize,
+        std::collections::BTreeSet<(String, String)>,
+    > = Default::default();
+    for (run_index, run) in pending.iter().enumerate() {
         let mut expected = std::collections::BTreeSet::new();
         for decision in &run.decisions {
             if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
@@ -88,14 +96,14 @@ pub(crate) fn recover_pending_transitions(
                 ));
             }
         }
-        for name in &run.packs {
-            if !expected.insert(format!("pack-{name}")) {
+        for pack in &run.packs {
+            if !expected.insert(format!("pack-{}", pack.name)) {
                 return Err(refusal(
                     "gc/cannot-assess",
                     "a pending GC run claims the same pack more than once",
                     JsonObject::from([
                         ("run", JsonValue::from(run.run.as_str())),
-                        ("pack", JsonValue::from(name.as_str())),
+                        ("pack", JsonValue::from(pack.name.as_str())),
                     ]),
                 ));
             }
@@ -153,6 +161,10 @@ pub(crate) fn recover_pending_transitions(
                 continue;
             };
             if bytes.is_empty() {
+                finished_loose
+                    .entry(run_index)
+                    .or_default()
+                    .insert((kind.to_string(), id.to_string()));
                 continue;
             }
             let valid = match kind {
@@ -193,7 +205,8 @@ pub(crate) fn recover_pending_transitions(
                 }
             }
         }
-        for name in &run.packs {
+        for pack in &run.packs {
+            let name = &pack.name;
             let staged_rel = pack_transition_rel(&run.run, name);
             let Some(staged) = authority.open_regular_file(&staged_rel)? else {
                 continue;
@@ -203,7 +216,15 @@ pub(crate) fn recover_pending_transitions(
                 .map_err(|e| checkpoint_fs::error::io(e, "fstat", &staged_rel))?
                 .len();
             if len == 0 {
-                // Finished (truncated) transition: nothing to put back.
+                // Finished (truncated) transition: nothing to put back, but
+                // record the dropped objects so recovery preserves their
+                // swept provenance.
+                if !pack.dropped.is_empty() {
+                    finished_packs
+                        .entry(run_index)
+                        .or_default()
+                        .extend(pack.dropped.iter().cloned());
+                }
                 continue;
             }
             // A stranded old pack is put back only if it still is exactly
@@ -416,7 +437,205 @@ pub(crate) fn recover_pending_transitions(
     for plan in salvage_plan {
         salvaged_packs.push(salvage_pack(authority, plan, now)?);
     }
+    if !finished_packs.is_empty() || !finished_loose.is_empty() {
+        reconcile_finished_swept(authority, pending, &finished_packs, &finished_loose, now)?;
+    }
     Ok(salvaged_packs)
+}
+
+/// Write `checkpoint-gc-swept` (`present: true`) rows for objects whose
+/// removal transition finished (truncated to 0 bytes) before the interrupted
+/// run recorded them in `swept.jsonl` and that are no longer present on disk.
+/// Idempotent across repeated crashes and never claims an object that is still
+/// present (for example in another restored pack or a fresh save).
+fn reconcile_finished_swept(
+    authority: &PlatformRootedDir,
+    pending: &[PendingRun],
+    finished_packs: &std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>,
+    finished_loose: &std::collections::BTreeMap<
+        usize,
+        std::collections::BTreeSet<(String, String)>,
+    >,
+    now: f64,
+) -> Result<(), CheckpointError> {
+    let needs_packs = !finished_packs.is_empty()
+        || finished_loose
+            .values()
+            .any(|items| items.iter().any(|(kind, _)| kind == "blob"));
+    let present_packed = if needs_packs {
+        present_packed_hashes(authority)?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let at = iso_ms_utc(now as i64);
+    let mut run_indices: std::collections::BTreeSet<usize> = Default::default();
+    run_indices.extend(finished_packs.keys().copied());
+    run_indices.extend(finished_loose.keys().copied());
+
+    for run_index in run_indices {
+        let run = &pending[run_index];
+        let mut decision_bytes: std::collections::HashMap<(&str, &str), JsonValue> =
+            Default::default();
+        for decision in &run.decisions {
+            if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
+                continue;
+            }
+            let (Some(kind), Some(id)) = (
+                decision.get("kind").and_then(JsonValue::as_str),
+                decision.get("id").and_then(JsonValue::as_str),
+            ) else {
+                continue;
+            };
+            let bytes = decision.get("bytes").cloned().unwrap_or(JsonValue::Int(0));
+            decision_bytes.insert((kind, id), bytes);
+        }
+
+        let mut candidates: std::collections::BTreeSet<(String, String)> = Default::default();
+        if let Some(ids) = finished_packs.get(&run_index) {
+            for id in ids {
+                if decision_bytes.contains_key(&("blob", id.as_str())) {
+                    candidates.insert(("blob".to_string(), id.clone()));
+                }
+            }
+        }
+        if let Some(items) = finished_loose.get(&run_index) {
+            for (kind, id) in items {
+                if decision_bytes.contains_key(&(kind.as_str(), id.as_str())) {
+                    candidates.insert((kind.clone(), id.clone()));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let progress_rel = format!("gc/{}/swept.jsonl", run.run);
+        let mut existing_bytes = authority
+            .read_file_bounded(&progress_rel, RECEIPT_BUDGET)?
+            .unwrap_or_default();
+        let mut already_swept: std::collections::HashSet<(String, String)> = Default::default();
+        if !existing_bytes.is_empty() {
+            let text = std::str::from_utf8(&existing_bytes).map_err(|_| {
+                refusal(
+                    "json/invalid-utf8",
+                    "input is not valid UTF-8",
+                    JsonObject::from([("path", JsonValue::from(progress_rel.as_str()))]),
+                )
+            })?;
+            for raw in text.lines().filter(|l| !l.trim().is_empty()) {
+                let parsed = parse_plain_json(raw)?;
+                let object = parsed.as_object().ok_or_else(|| {
+                    refusal(
+                        "json/bad-shape",
+                        "a GC swept receipt row must be an object",
+                        JsonObject::from([("path", JsonValue::from(progress_rel.as_str()))]),
+                    )
+                })?;
+                if object.get("present") == Some(&JsonValue::Bool(true)) {
+                    if let (Some(kind), Some(id)) = (
+                        object.get("kind").and_then(JsonValue::as_str),
+                        object.get("id").and_then(JsonValue::as_str),
+                    ) {
+                        already_swept.insert((kind.to_string(), id.to_string()));
+                    }
+                }
+            }
+        }
+
+        let mut added = Vec::new();
+        for (kind, id) in candidates {
+            if already_swept.contains(&(kind.clone(), id.clone())) {
+                continue;
+            }
+            if let Some(rel) = canonical_rel(&kind, &id) {
+                if authority.metadata(&rel)?.is_some() {
+                    continue;
+                }
+            }
+            if kind == "blob"
+                && checkpoint_cas::pack::raw_from_hex(&id)
+                    .is_some_and(|raw| present_packed.contains(&raw))
+            {
+                continue;
+            }
+            let bytes = decision_bytes
+                .get(&(kind.as_str(), id.as_str()))
+                .cloned()
+                .unwrap_or(JsonValue::Int(0));
+            let row = JsonValue::Object(JsonObject::from([
+                ("record_type", JsonValue::from("checkpoint-gc-swept")),
+                ("run", JsonValue::from(run.run.as_str())),
+                ("kind", JsonValue::from(kind.as_str())),
+                ("id", JsonValue::from(id.as_str())),
+                ("bytes", bytes),
+                ("present", JsonValue::Bool(true)),
+                ("at", JsonValue::from(at.as_str())),
+            ]));
+            added.extend(line(row)?);
+        }
+        if added.is_empty() {
+            continue;
+        }
+        if !existing_bytes.is_empty() && !existing_bytes.ends_with(b"\n") {
+            existing_bytes.push(b'\n');
+        }
+        existing_bytes.extend(added);
+        authority.durable_write(&progress_rel, &existing_bytes, PublishOptions::DURABLE)?;
+    }
+    Ok(())
+}
+
+/// Every object hash held by the packs currently present in `objects/pack/`.
+fn present_packed_hashes(
+    authority: &PlatformRootedDir,
+) -> Result<std::collections::HashSet<checkpoint_cas::pack::RawHash>, CheckpointError> {
+    let mut present = std::collections::HashSet::new();
+    let dir = checkpoint_cas::pack::PACK_DIR;
+    let Some(entries) = authority.read_dir_bounded(dir, ByteBudget::DIR_ENTRIES)? else {
+        return Ok(present);
+    };
+    for entry in entries {
+        let name = entry.name.to_str().ok_or_else(|| {
+            refusal(
+                "gc/cannot-assess",
+                "objects/pack contains a non-UTF-8 entry during recovery",
+                JsonObject::from([("path", JsonValue::from(dir))]),
+            )
+        })?;
+        let rel = format!("{dir}/{name}");
+        let Some(stem) = checkpoint_cas::pack::pack_stem(name) else {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "objects/pack contains an unrecognized entry during recovery",
+                JsonObject::from([("path", JsonValue::from(rel))]),
+            ));
+        };
+        let Some(kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
+            continue;
+        };
+        if kind != EntryKind::File {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "objects/pack contains a non-regular entry during recovery",
+                JsonObject::from([("path", JsonValue::from(rel))]),
+            ));
+        }
+        let Some(file) = authority.open_regular_file(&rel)? else {
+            continue;
+        };
+        let pack =
+            checkpoint_cas::pack::PackFile::open(stem.to_string(), file).map_err(|error| {
+                refusal(
+                    "gc/cannot-assess",
+                    format!("objects/pack entry could not be read during recovery: {error}"),
+                    JsonObject::from([("path", JsonValue::from(rel))]),
+                )
+            })?;
+        for row in &pack.index.entries {
+            present.insert(row.hash);
+        }
+    }
+    Ok(present)
 }
 
 /// One index-valid stranded copy of a pack, from the run that claimed it.

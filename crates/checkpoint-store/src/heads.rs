@@ -461,8 +461,8 @@ impl<'a> HeadStore<'a> {
         let text = String::from_utf8(bytes).map_err(|_| {
             refusal(
                 "json/invalid-utf8",
-                "input is not valid UTF-8",
-                JsonObject::new(),
+                format!("{CURRENT_HEAD_FILE}: input is not valid UTF-8"),
+                JsonObject::from([("file", JsonValue::from(CURRENT_HEAD_FILE))]),
             )
         })?;
         Ok(Some(decode_current_head(&text)?))

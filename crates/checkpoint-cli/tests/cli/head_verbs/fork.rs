@@ -215,6 +215,117 @@ fn fork_slash_name_is_encoded_and_missing_targets_refuse() {
 }
 
 #[test]
+fn garbage_and_unreadable_current_head_are_honest_in_verify_heads_and_save() {
+    let world = World::new("current-head-honesty");
+    let current = world.cwd.join(".checkpoints/current-head.json");
+    let original = std::fs::read(&current).expect("read original current-head.json");
+
+    // Malformed JSON: verify is DAMAGED naming the file; heads and save refuse
+    // json/malformed naming the file too.
+    std::fs::write(&current, b"{garbage").expect("write garbage current-head.json");
+
+    let verify = run(&world.cwd, &["verify", "--store", ".checkpoints"]);
+    assert_eq!(verify.code, 1, "{}{}", verify.stdout, verify.stderr);
+    assert!(verify.stdout.contains("DAMAGED"), "{}", verify.stdout);
+    assert!(
+        verify.stdout.contains("current-head.json"),
+        "{}",
+        verify.stdout
+    );
+
+    let heads = run(&world.cwd, &["heads", "--store", ".checkpoints"]);
+    assert_eq!(heads.code, 1, "{}{}", heads.stdout, heads.stderr);
+    assert!(
+        heads.stderr.starts_with("REFUSED [json/malformed]"),
+        "{}",
+        heads.stderr
+    );
+    assert!(
+        heads.stderr.contains("current-head.json"),
+        "heads refusal must name current-head.json: {}",
+        heads.stderr
+    );
+
+    let save = run(
+        &world.cwd,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
+    assert_eq!(save.code, 1, "{}{}", save.stdout, save.stderr);
+    assert!(
+        save.stderr.starts_with("REFUSED [json/malformed]"),
+        "{}",
+        save.stderr
+    );
+    assert!(
+        save.stderr.contains("current-head.json"),
+        "save refusal must name current-head.json: {}",
+        save.stderr
+    );
+
+    // Restore valid pointer, then deny reads: verify reports CANNOT TELL (exit 3).
+    std::fs::write(&current, &original).expect("restore current-head.json");
+    #[cfg(unix)]
+    struct RestoreMode(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+    #[cfg(unix)]
+    let _restore = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        RestoreMode(current.clone())
+    };
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&current)
+            .expect("hold current-head.json exclusively")
+    };
+
+    if std::fs::read(&current).is_ok() {
+        eprintln!("SKIP-LOUD: current-head.json remained readable");
+        return;
+    }
+
+    let verify_ct = run(&world.cwd, &["verify", "--store", ".checkpoints"]);
+    assert_eq!(
+        verify_ct.code, 3,
+        "unreadable current-head.json must exit 3 (CANNOT TELL): {}{}",
+        verify_ct.stdout, verify_ct.stderr
+    );
+    assert!(
+        verify_ct.stdout.contains("CANNOT TELL"),
+        "{}",
+        verify_ct.stdout
+    );
+    assert!(
+        verify_ct.stdout.contains("current-head.json"),
+        "{}",
+        verify_ct.stdout
+    );
+    assert!(
+        !verify_ct.stdout.contains("DAMAGED"),
+        "{}",
+        verify_ct.stdout
+    );
+}
+
+#[test]
 fn fork_compiled_cli_prefers_a_head_over_the_same_record_prefix() {
     let world = World::new("fork-conflict-cli");
     let main = world.head("main").expect("main");

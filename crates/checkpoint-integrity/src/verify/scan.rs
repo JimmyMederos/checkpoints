@@ -14,8 +14,8 @@ use crate::jsval::field;
 use crate::receipts::StoreFs;
 
 use super::{
-    HEAD_BUDGET, OBJECT_BLOB, OBJECT_BUDGET, OBJECT_RECORD, VERIFY_CANNOT_TELL, VERIFY_DAMAGED,
-    VERIFY_INTACT, VERIFY_SCHEMA_VERSION,
+    CURRENT_HEAD_BUDGET, HEAD_BUDGET, OBJECT_BLOB, OBJECT_BUDGET, OBJECT_RECORD,
+    VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT, VERIFY_SCHEMA_VERSION,
 };
 /// `verify_store({store, registry, keyProvider, readData, now})`.
 ///
@@ -445,6 +445,60 @@ pub(super) fn verify_store(
         }
     }
 
+    // ===== Q2b. CURRENT-HEAD POINTER (OPTIONAL). =====
+    // Absent is fine (a fresh store has no current head yet); a present file
+    // must decode cleanly. Healthy stores record nothing here so counts and
+    // findings stay unchanged.
+    let current_head_file = checkpoint_format::layout::CURRENT_HEAD_FILE;
+    match fs.read_file(current_head_file, CURRENT_HEAD_BUDGET) {
+        Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+            Ok(text) => {
+                if let Err(error) = checkpoint_format::heads::decode_current_head(text) {
+                    recorder.record(
+                        classify_checkpoint_error(&error),
+                        JsonObject::from([
+                            ("q", JsonValue::from("current-head-readable")),
+                            ("kind", JsonValue::from("store")),
+                            ("id", JsonValue::from(current_head_file)),
+                            ("detail", JsonValue::from(reason_checkpoint(&error))),
+                        ]),
+                        true,
+                    );
+                }
+            }
+            Err(_) => {
+                recorder.record(
+                    VERIFY_DAMAGED,
+                    JsonObject::from([
+                        ("q", JsonValue::from("current-head-readable")),
+                        ("kind", JsonValue::from("store")),
+                        ("id", JsonValue::from(current_head_file)),
+                        (
+                            "detail",
+                            JsonValue::from(format!(
+                                "json/invalid-utf8: {current_head_file}: input is not valid UTF-8"
+                            )),
+                        ),
+                    ]),
+                    true,
+                );
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            recorder.record(
+                classify_checkpoint_error(&error),
+                JsonObject::from([
+                    ("q", JsonValue::from("current-head-readable")),
+                    ("kind", JsonValue::from("store")),
+                    ("id", JsonValue::from(current_head_file)),
+                    ("detail", JsonValue::from(reason_checkpoint(&error))),
+                ]),
+                true,
+            );
+        }
+    }
+
     // ===== Q3. THE JOURNAL. =====
     let mut journal_entries: JsonValue = JsonValue::Null;
     let mut journal_state = VERIFY_INTACT;
@@ -688,10 +742,11 @@ pub(super) fn verify_store(
     if let Some(set) = &pack_set {
         for bad in &set.unreadable {
             recorder.record(
-                if bad.reason.starts_with("i/o error") {
-                    VERIFY_CANNOT_TELL
-                } else {
-                    VERIFY_DAMAGED
+                match bad.cause {
+                    checkpoint_cas::pack::UnreadablePackCause::Io
+                    | checkpoint_cas::pack::UnreadablePackCause::Unsupported => VERIFY_CANNOT_TELL,
+                    checkpoint_cas::pack::UnreadablePackCause::Malformed
+                    | checkpoint_cas::pack::UnreadablePackCause::NotRegular => VERIFY_DAMAGED,
                 },
                 JsonObject::from([
                     ("q", JsonValue::from("pack-readable")),

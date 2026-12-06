@@ -197,13 +197,28 @@ pub fn decode_head(text: &str) -> Result<Head, CheckpointError> {
 /// name, like `HeadStore.current()`. Absence of the file is the caller's
 /// business (ENOENT vs. other errors is a store-lane distinction).
 pub fn decode_current_head(text: &str) -> Result<String, CheckpointError> {
-    let value = parse_json(text)?;
+    let file = crate::layout::CURRENT_HEAD_FILE;
+    let value = parse_json(text).map_err(|mut err| {
+        err.message = format!("{file}: {}", err.message);
+        err.detail.set("file", JsonValue::from(file));
+        err
+    })?;
     value
         .as_object()
         .and_then(|o| o.get("name"))
         .and_then(JsonValue::as_str)
         .map(str::to_string)
-        .ok_or_else(|| bad_shape("name", "a string"))
+        .ok_or_else(|| {
+            refusal(
+                "head/bad-shape",
+                format!("{file}: head field \"name\" must be a string"),
+                JsonObject::from([
+                    ("file", JsonValue::from(file)),
+                    ("field", JsonValue::from("name")),
+                    ("expected", JsonValue::from("a string")),
+                ]),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -319,10 +334,24 @@ mod tests {
             decode_current_head(r#"{"name":"main","updated_at":"t"}"#).unwrap(),
             "main"
         );
-        assert_eq!(
-            decode_current_head("{}").unwrap_err().code,
-            "head/bad-shape"
+        let bad_shape = decode_current_head("{}").unwrap_err();
+        assert_eq!(bad_shape.code, "head/bad-shape");
+        assert!(bad_shape.message.contains("current-head.json"));
+        let malformed = decode_current_head("{").unwrap_err();
+        assert_eq!(malformed.code, "json/malformed");
+        assert!(
+            malformed.message.contains("current-head.json"),
+            "got: {}",
+            malformed.message
         );
+        assert_eq!(
+            malformed.detail.get("file"),
+            Some(&JsonValue::from("current-head.json"))
+        );
+        // Other json/malformed messages stay unchanged.
+        let head_malformed = decode_head("{").unwrap_err();
+        assert_eq!(head_malformed.code, "json/malformed");
+        assert!(!head_malformed.message.contains("current-head.json"));
     }
 
     #[test]

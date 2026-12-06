@@ -484,8 +484,22 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   about the bytes. Tests: `integrity/tests/verify/evidence.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
   `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
 - A pack that is present but cannot be loaded makes "not found" cannot-tell,
-  never absent. Tests: `cas/tests/packs.rs :: torn_pack_is_cannot_tell_never_absent`;
-  `store/tests/verify_packs.rs :: a_torn_pack_is_reported_unreadable_and_its_objects_are_not_called_gone`.
+  never absent. For the pack itself (`pack-readable`), `UnreadablePackCause`
+  classifies `Io` (open, read, or metadata errors) and `Unsupported` (a newer
+  pack format version) as CANNOT-TELL, and `Malformed` (truncated, corrupt, or
+  invalid version 0) and `NotRegular` (directory, symlink, special file) as
+  DAMAGED. Tests: `cas/tests/packs.rs :: torn_pack_is_cannot_tell_never_absent`,
+  `mode_000_pack_on_typed_listing_records_io_error_not_damaged`,
+  `unsupported_pack_version_records_unsupported_cause`;
+  `store/tests/verify_packs.rs :: a_torn_pack_is_reported_unreadable_and_its_objects_are_not_called_gone`,
+  `verify_mode_000_pack_on_typed_listing_is_cannot_tell_not_damaged`,
+  `verify_unsupported_pack_version_is_cannot_tell_not_damaged`.
+- `current-head.json` is optional: absent is fine (no finding), an I/O or
+  budget failure reading it is CANNOT-TELL (`current-head-readable`), and
+  malformed JSON, invalid UTF-8, or wrong shape is DAMAGED naming
+  `current-head.json`. Tests: `integrity/tests/verify/evidence.rs ::
+  garbage_current_head_is_damaged_naming_the_file`,
+  `unreadable_current_head_is_cannot_tell_not_damaged`.
 
 ### 7.2 DAMAGED (a statement about the bytes)
 
@@ -827,7 +841,12 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   `written_at_ms`; an object's age is its **youngest** copy. To collect from a
   pack, GC writes a durable replacement pack of the survivors (re-hashed,
   timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
-  with a witnessed no-replace rename. Receipts stay per object. A survivor that
+  with a witnessed no-replace rename. Receipts stay per object; `gc/<run>/packs.jsonl`
+  also records each replaced pack's `dropped` blob hashes so recovery after a
+  crash between truncating an old pack and writing `swept.jsonl`
+  (`gc:pack-old-removed-rows-unwritten`) reconciles the missing `swept.jsonl`
+  rows for dropped objects no longer on disk before the run is closed or pruned
+  into `gc/receipt-overflow.jsonl`. A survivor that
   fails its re-hash refuses the sweep with nothing removed. Recovery puts a
   stranded old pack back after validating that its name equals its index hash
   and that its body keeps the index's commitments (every entry header, every
@@ -845,9 +864,11 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   `store/tests/crash_seams_gc.rs` (the `gc:pack-*` seams),
   `store/tests/gc/receipts.rs :: a_stranded_pack_whose_body_rotted_is_never_restored`.
 - Verify: a full verify re-hashes the first verifying copy; `--quick` answers
-  packed presence from the index. The report carries a `packs` key only for a
-  store with packs: `{count, objects, unreadable[], unknown[]}`. Tests:
-  `store/tests/verify_packs.rs`.
+  packed presence from the index. Unloadable packs are classified by
+  `UnreadablePackCause` (`Io` and newer `Unsupported` version -> CANNOT-TELL;
+  `Malformed` and `NotRegular` -> DAMAGED). The report carries a `packs` key
+  only for a store with packs: `{count, objects, unreadable[], unknown[]}`.
+  Tests: `store/tests/verify_packs.rs`.
 - Salvage (`checkpoint-salvage::pack`, independent of `checkpoint-cas`): uses
   the index when it loads, otherwise walks entries from the header and keeps
   every entry whose bytes re-hash to the header hash, reporting the pack as

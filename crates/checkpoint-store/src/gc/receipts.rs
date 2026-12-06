@@ -16,12 +16,19 @@ pub(crate) use sweep::sweep;
 
 pub(crate) const RECEIPT_BUDGET: ByteBudget = ByteBudget::custom("gc-receipt", 64 * 1024 * 1024);
 
+pub(crate) struct PendingPack {
+    pub name: String,
+    /// Blob hashes this run planned to drop from `name` (empty on legacy
+    /// `packs.jsonl` rows that did not carry `dropped`).
+    pub dropped: Vec<String>,
+}
+
 pub(crate) struct PendingRun {
     pub run: String,
     pub decisions: Vec<JsonObject>,
     /// Packs this run meant to replace (`packs.jsonl`): each may be stranded
     /// under `removals/pack-<name>` by a crash.
-    pub packs: Vec<String>,
+    pub packs: Vec<PendingPack>,
 }
 
 fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
@@ -202,8 +209,8 @@ pub(crate) fn pending_runs(
             })?;
             for raw in text.lines().filter(|line| !line.trim().is_empty()) {
                 let parsed = parse_plain_json(raw)?;
-                let name = parsed
-                    .as_object()
+                let object = parsed.as_object();
+                let name = object
                     .and_then(|row| row.get("pack"))
                     .and_then(JsonValue::as_str)
                     .filter(|name| checkpoint_cas::pack::raw_from_hex(name).is_some())
@@ -214,7 +221,36 @@ pub(crate) fn pending_runs(
                             JsonObject::from([("path", JsonValue::from(packs_rel.as_str()))]),
                         )
                     })?;
-                packs.push(name.to_string());
+                let mut dropped = Vec::new();
+                if let Some(raw_dropped) = object.and_then(|row| row.get("dropped")) {
+                    let items = raw_dropped.as_array().ok_or_else(|| {
+                        refusal(
+                            "gc/cannot-assess",
+                            "a GC pack row has a non-array dropped list",
+                            JsonObject::from([("path", JsonValue::from(packs_rel.as_str()))]),
+                        )
+                    })?;
+                    for item in items {
+                        let hash = item
+                            .as_str()
+                            .filter(|h| checkpoint_cas::pack::raw_from_hex(h).is_some())
+                            .ok_or_else(|| {
+                                refusal(
+                                    "gc/cannot-assess",
+                                    "a GC pack row dropped list contains an invalid blob hash",
+                                    JsonObject::from([(
+                                        "path",
+                                        JsonValue::from(packs_rel.as_str()),
+                                    )]),
+                                )
+                            })?;
+                        dropped.push(hash.to_string());
+                    }
+                }
+                packs.push(PendingPack {
+                    name: name.to_string(),
+                    dropped,
+                });
             }
         }
         pending.push(PendingRun {
