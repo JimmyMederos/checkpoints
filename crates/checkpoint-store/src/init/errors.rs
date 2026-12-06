@@ -60,13 +60,10 @@ pub(super) fn parent_swapped(root: &Path, parent: &Path) -> CheckpointError {
 /// child-root authority acquired through the pinned parent: the store-root
 /// name was swapped in between. Reuses the fs vocabulary of `RootedDir`'s
 /// revalidation arm.
-pub(super) fn root_identity_changed(root: &Path) -> CheckpointError {
+pub(super) fn root_identity_changed(root: &Path, when: &str) -> CheckpointError {
     checkpoint_format::error::refusal(
         "fs/root-identity-changed",
-        format!(
-            "store root {} changed identity between authority acquisition and publisher open",
-            root.display()
-        ),
+        format!("store root {} changed identity {when}", root.display()),
         JsonObject::from([("root", JsonValue::from(root.display().to_string()))]),
     )
 }

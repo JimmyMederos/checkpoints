@@ -4,7 +4,7 @@ use super::{
     current_name, head_rel, intent_rescue_heads, CloseCandidate, CloseKind, RescueOutcome,
     RescuePlan, Skipped, HEADS_FILE, HEAD_REMOVALS_DIR,
 };
-use crate::gc::receipts::{append_row, write_rows, PendingRun, RECEIPT_BUDGET};
+use crate::gc::receipts::{append_row, ensure_run_dir, write_rows, PendingRun, RECEIPT_BUDGET};
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{
@@ -83,7 +83,7 @@ pub(crate) fn close(
     }
     authority.revalidate_binding()?;
     let run_dir = format!("gc/{run}");
-    authority.ensure_dir_all(&run_dir)?;
+    ensure_run_dir(authority, &run_dir)?;
     authority.ensure_dir_all(&format!("{run_dir}/{HEAD_REMOVALS_DIR}"))?;
     let heads_rel = format!("{run_dir}/{HEADS_FILE}");
     // THE DECISIONS ARE DURABLE BEFORE ANY HEAD IS TOUCHED.

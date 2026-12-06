@@ -327,6 +327,10 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let days = config.workspace_rescue_days(&root_text)?;
         let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
         let pending = receipts::pending_runs(&authority)?;
+        #[cfg(unix)]
+        if !pending.is_empty() {
+            receipts::sync_receipt_parents(&authority)?;
+        }
         let salvaged_packs = receipts::recover_pending_transitions(&authority, &pending, now_ms())?;
         let run = receipts::new_run_id(now_ms())?;
         receipts::assert_run_free(&authority, &run)?;

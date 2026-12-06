@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+#[cfg(unix)]
+#[path = "tests/durability.rs"]
+mod durability;
+
 struct TempRoot(PathBuf);
 
 impl TempRoot {

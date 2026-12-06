@@ -255,7 +255,11 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read source directory") {
         let path = entry.expect("directory entry").path();
         if path.is_dir() {
-            rust_files(&path, out);
+            // A `tests/` directory under src holds unit-test submodules
+            // (split out of a `tests.rs`), which are skipped like it.
+            if path.file_name().is_some_and(|name| name != "tests") {
+                rust_files(&path, out);
+            }
         } else if path.file_name().is_some_and(|name| name != "tests.rs")
             && path.extension().is_some_and(|extension| extension == "rs")
         {

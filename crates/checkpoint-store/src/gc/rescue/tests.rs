@@ -117,6 +117,97 @@ fn skipped(outcome: &RescueOutcome) -> Vec<(&str, &str)> {
         .collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn gc_syncs_the_run_and_gc_directory_entries_before_receipts() {
+    use crate::gc::{garbage_collect, GcRequest};
+    use checkpoint_fs::{directory_sync_test::observe, HandleIdentity};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex};
+
+    for close_rescues in [false, true] {
+        for failure in [Some("gc"), Some("root"), None] {
+            let root = store("run-parent-sync");
+            let rescue = root.join("heads/pre-main-00.json");
+            if !close_rescues {
+                for index in 0..10 {
+                    std::fs::remove_file(root.join(format!("heads/pre-main-{index:02}.json")))
+                        .unwrap();
+                }
+            }
+            let root_id = PlatformRootedDir::open(&root).unwrap().identity();
+            let gc = root.join("gc");
+            assert!(!gc.exists());
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let hook = {
+                let gc = gc.clone();
+                let observed = Arc::clone(&observed);
+                observe(move |dir| {
+                    let Ok(meta) = std::fs::metadata(&gc) else {
+                        return Ok(());
+                    };
+                    let gc_id = HandleIdentity {
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                    };
+                    let mut observed = observed.lock().unwrap();
+                    let parent = match observed.as_slice() {
+                        [] if dir == gc_id => "gc",
+                        ["gc"] if dir == root_id && failure != Some("gc") => "root",
+                        _ => return Ok(()),
+                    };
+                    let run = std::fs::read_dir(&gc)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .path();
+                    assert_eq!(
+                        std::fs::read_dir(run).unwrap().count(),
+                        0,
+                        "before receipts"
+                    );
+                    observed.push(parent);
+                    if failure == Some(parent) {
+                        return Err(std::io::Error::from_raw_os_error(5)); // EIO
+                    }
+                    Ok(())
+                })
+            };
+            let result = garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+                project_id: None,
+            });
+            drop(hook);
+            let run = std::fs::read_dir(gc)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            if failure.is_some() {
+                assert_eq!(result.unwrap_err().code, "EIO");
+                assert_eq!(std::fs::read_dir(run).unwrap().count(), 0);
+                assert_eq!(rescue.exists(), close_rescues);
+            } else {
+                result.unwrap();
+                assert!(run.join("done.json").is_file());
+                assert_eq!(run.join(HEADS_FILE).is_file(), close_rescues);
+            }
+            assert_eq!(
+                *observed.lock().unwrap(),
+                if failure == Some("gc") {
+                    vec!["gc"]
+                } else {
+                    vec!["gc", "root"]
+                },
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_head_whose_tip_moved_since_the_plan_is_skipped_and_the_other_still_closes() {
     let (root, outcome) = closing_after("moved", |root| {
@@ -277,5 +368,54 @@ fn reconcile_settles_decisions_an_interrupted_run_never_recorded() {
             ),
         ]
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_to_update_pending_head_receipts_until_gc_syncs() {
+    use crate::gc::{garbage_collect, GcRequest};
+    use checkpoint_fs::directory_sync_test::observe;
+
+    let root = store("recovery-parent-sync");
+    let authority = PlatformRootedDir::open(&root).unwrap();
+    let reader = StoreReader::from_authority(&root, &authority).unwrap();
+    let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
+    authority.ensure_dir_all("gc/old-run").unwrap();
+    let rel = "gc/old-run/heads.jsonl";
+    write_rows(
+        &authority,
+        rel,
+        &[decision_row("old-run", &planned, 0, &planned.close[0])],
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("heads/pre-main-00.json")).unwrap();
+    let receipt = root.join(rel);
+    let before = std::fs::read(&receipt).unwrap();
+
+    let gc_id = PlatformRootedDir::open(&root.join("gc"))
+        .unwrap()
+        .identity();
+    let hook = observe(move |dir| {
+        if dir == gc_id {
+            return Err(std::io::Error::from_raw_os_error(5)); // EIO
+        }
+        Ok(())
+    });
+    let collect = || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+    };
+    assert_eq!(collect().unwrap_err().code, "EIO");
+    assert_eq!(std::fs::read(&receipt).unwrap(), before);
+    drop(hook);
+
+    collect().unwrap();
+    let after = std::fs::read_to_string(receipt).unwrap();
+    assert!(after.as_bytes().starts_with(&before));
+    assert!(after.contains("removed-by-interrupted-run"));
     std::fs::remove_dir_all(root).unwrap();
 }

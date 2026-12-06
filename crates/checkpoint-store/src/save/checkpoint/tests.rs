@@ -109,6 +109,55 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
     assert_eq!(third.record.id(), second.record.id());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unchanged_retry_requires_the_head_destination_to_sync() {
+    use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
+    use std::sync::{Arc, Mutex};
+
+    let store = Store::new("retry-head-sync");
+    let publisher = store.publisher();
+    checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
+    let head_path = store.head_path();
+    let before = std::fs::read(&head_path).unwrap();
+    let head_id = PlatformRootedDir::open(head_path.parent().unwrap())
+        .unwrap()
+        .identity();
+    let state = Arc::new(Mutex::new((true, 0)));
+    let _hook = {
+        let state = Arc::clone(&state);
+        observe(move |dir| {
+            if dir != head_id {
+                return Ok(());
+            }
+            assert_ne!(std::fs::read(&head_path).unwrap(), before, "head renamed");
+            let mut state = state.lock().unwrap();
+            state.1 += 1;
+            if state.0 {
+                return Err(std::io::Error::from_raw_os_error(5)); // EIO
+            }
+            Ok(())
+        })
+    };
+    let mut changed = args();
+    changed.lanes.push(("state".into(), JsonValue::Int(7)));
+    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &changed);
+
+    assert_eq!(save().unwrap_err().code, "EIO");
+    let renamed = std::fs::read(store.head_path()).unwrap();
+    assert_eq!(*state.lock().unwrap(), (true, 1));
+
+    assert_eq!(save().unwrap_err().code, "EIO");
+    assert_eq!(*state.lock().unwrap(), (true, 2));
+
+    state.lock().unwrap().0 = false;
+    let receipt = save().unwrap();
+    assert!(receipt.unchanged);
+    assert_eq!(receipt.head, store.head());
+    assert_eq!(std::fs::read(store.head_path()).unwrap(), renamed);
+    assert_eq!(*state.lock().unwrap(), (false, 3));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn source_sync_failure_leaves_the_head_durable_for_an_unchanged_retry() {

@@ -99,6 +99,25 @@ pub(crate) fn assert_run_free(
     Ok(())
 }
 
+pub(super) fn ensure_run_dir(
+    authority: &PlatformRootedDir,
+    run_dir: &str,
+) -> Result<(), CheckpointError> {
+    authority.ensure_dir_all(run_dir)?;
+    #[cfg(unix)]
+    sync_receipt_parents(authority)?;
+    Ok(())
+}
+
+/// Make runs discoverable after a crash. A previous attempt may have left
+/// either the run or gc/ itself visible before its entry reached disk.
+#[cfg(unix)]
+pub(super) fn sync_receipt_parents(authority: &PlatformRootedDir) -> Result<(), CheckpointError> {
+    authority.sync_directory("gc")?;
+    authority.sync_directory("")?;
+    Ok(())
+}
+
 pub(crate) fn new_run_id(now: f64) -> Result<String, CheckpointError> {
     let bytes = crate::rand::random_bytes(4)?;
     let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
