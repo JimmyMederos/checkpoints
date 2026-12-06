@@ -285,17 +285,21 @@ impl BlobReader {
             };
             let kind = match kind {
                 Ok(checkpoint_fs::EntryKind::Unknown) => {
-                    let Some(authority) = &self.authority else {
-                        unreachable!(
-                            "EntryKind::Unknown is only produced by rooted directory listings; \
-                             std::fs::DirEntry::file_type() resolves DT_UNKNOWN"
-                        );
-                    };
-                    match authority.metadata(&format!("{PACK_DIR}/{file_name}")) {
-                        Ok(Some(meta)) => Ok(meta.kind),
-                        // Merged away between the listing and metadata.
-                        Ok(None) => continue,
-                        Err(error) => Err(format!("i/o error: {error}")),
+                    // Only rooted listings report Unknown (std's
+                    // `DirEntry::file_type()` resolves DT_UNKNOWN itself), so
+                    // there is always an authority here. Without one the type
+                    // cannot be told, which is never a panic and never a path
+                    // lookup: the pack reads as unreadable (CANNOT TELL).
+                    match &self.authority {
+                        None => Err("i/o error: the entry's type was not reported".to_string()),
+                        Some(authority) => {
+                            match authority.metadata(&format!("{PACK_DIR}/{file_name}")) {
+                                Ok(Some(meta)) => Ok(meta.kind),
+                                // Merged away between the listing and metadata.
+                                Ok(None) => continue,
+                                Err(error) => Err(format!("i/o error: {error}")),
+                            }
+                        }
                     }
                 }
                 other => other,
