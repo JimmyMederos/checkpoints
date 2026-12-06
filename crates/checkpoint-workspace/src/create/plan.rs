@@ -267,16 +267,15 @@ fn plan_inner(
                 if preview {
                     let common = project.join(&repo.location().common_dir_text);
                     let mut protected = vec![request.store.as_path(), &common];
-                    if !with_target {
-                        // A recycle's source is checked before it chooses a workspace.
-                        protected.extend(
-                            listing
-                                .records
-                                .iter()
-                                .map(|r| Path::new(&r.path))
-                                .filter(|p| p.is_dir()),
-                        );
-                    }
+                    // No registered workspace may receive the preview's scratch,
+                    // whether a recycle may choose it or a fresh one sits beside it.
+                    protected.extend(
+                        listing
+                            .records
+                            .iter()
+                            .map(|r| Path::new(&r.path))
+                            .filter(|p| p.is_dir()),
+                    );
                     AttrCheck::start_preview(project, &protected, tree.to_hex())
                 } else {
                     AttrCheck::start(project, &request.store, tree.to_hex())

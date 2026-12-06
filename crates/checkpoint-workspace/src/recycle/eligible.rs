@@ -600,14 +600,11 @@ pub(super) fn root_not_ignored_by(
         }
     };
     let result = (|| {
-        if preview_scratch.is_some() {
-            // The input is the project's rules, so no Git template is needed.
-            git_run(&scratch, &["init", "-q", "--template="]).map_err(|e| cannot(e.reason()))?;
-            std::fs::create_dir_all(scratch.join(".git/info"))
-                .map_err(|e| cannot(e.to_string()))?;
-        } else {
-            git_run(&scratch, &["init", "-q"]).map_err(|e| cannot(e.reason()))?;
-        }
+        // The input is the project's rules only: a Git template's `info/exclude`
+        // or `config` is not one of them, so neither the preview nor the real
+        // run takes the template, and both judge the same rules.
+        git_run(&scratch, &["init", "-q", "--template="]).map_err(|e| cannot(e.reason()))?;
+        std::fs::create_dir_all(scratch.join(".git/info")).map_err(|e| cannot(e.to_string()))?;
         let mut dirs: BTreeSet<String> = BTreeSet::new();
         for root in roots {
             dirs.insert(String::new());
