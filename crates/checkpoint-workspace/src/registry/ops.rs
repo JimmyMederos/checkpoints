@@ -93,14 +93,10 @@ impl Registry {
         authority: &PlatformRootedDir,
         record: &Record,
     ) -> Result<(), CheckpointError> {
+        // Check the authority used for publication as well as the one used
+        // to acquire the store lock.
         #[cfg(target_os = "macos")]
-        if !matches!(authority.filesystem_type().as_deref(), Ok("apfs")) {
-            return Err(refusal(
-                "ws/unsupported-filesystem",
-                "workspace registry writes on macOS require an APFS store",
-                detail([]),
-            ));
-        }
+        checkpoint_store::init::require_apfs_store(authority)?;
         let mut bytes = canonical_bytes(&record.to_json())?;
         bytes.push(b'\n');
         authority.durable_write(
