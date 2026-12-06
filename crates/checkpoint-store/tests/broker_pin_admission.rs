@@ -47,7 +47,7 @@ fn mandatory_pin_registry_failure_precedes_pending_recovery_in_both_gc_routes() 
                 project_id: Some(support::PROJECT.to_string()),
             });
             assert!(result.is_err());
-            fixture.assert_unchanged(&before, consented.then_some(std::process::id()));
+            fixture.assert_unchanged(&before);
         }
     }
 }
@@ -78,6 +78,6 @@ fn normal_build_refuses_even_a_valid_empty_managed_registry_without_effects() {
         })
         .unwrap_err();
         assert_eq!(error.code, "broker/pins-unavailable");
-        fixture.assert_unchanged(&before, None);
+        fixture.assert_unchanged(&before);
     }
 }

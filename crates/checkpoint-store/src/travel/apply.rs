@@ -6,7 +6,9 @@ use checkpoint_history::records::RecordStoreReader;
 
 use crate::heads::{CreateOptions, HeadStore, MoveOptions};
 
-use super::plan::{assert_targets_survive, js_truthy, plan_head_state, StepAction};
+use super::plan::{
+    assert_targets_survive, js_truthy, plan_head_state, snapshot_current, StepAction,
+};
 
 /// One applied change as journaled/receipted (`{head, action[, at]}`; the
 /// current-pointer restore renders as `{head, action: "loaded"}`).
@@ -67,6 +69,34 @@ pub fn apply_head_state(
 ) -> Result<ApplyReceipt, CheckpointError> {
     let steps = plan_head_state(heads, heads_reader, state)?;
     assert_targets_survive(&steps, records, store_root)?;
+    let mut current_now = heads.current()?;
+    let mut set_current = None;
+    if let Some(current) = snapshot_current(state) {
+        // Ask about the spelling even if no pointer change would be needed.
+        // Resolve existence against the plan before applying any of it.
+        let exists_after = match steps.iter().find(|step| step.head == current) {
+            Some(step) => step.action != StepAction::Deleted,
+            None => match heads.exists(current) {
+                // After a forced deletion the old current spelling can be
+                // dangling. If its only alias is being removed by this
+                // replay, it will still be absent when the pointer is set.
+                Err(error)
+                    if error.code == "head/name-alias"
+                        && heads.folds_head_case()
+                        && steps.iter().any(|step| {
+                            step.action == StepAction::Deleted
+                                && step.head.eq_ignore_ascii_case(current)
+                        }) =>
+                {
+                    false
+                }
+                exists => exists?,
+            },
+        };
+        if exists_after && current_now.as_deref() != Some(current) {
+            set_current = Some(current);
+        }
+    }
 
     let mut applied = Vec::new();
     let empty_wanted = JsonObject::new();
@@ -110,22 +140,16 @@ pub fn apply_head_state(
         });
     }
 
-    // MUTANT:snapshot-drops-current analog: restore the pointer LAST, only
-    // when it differs and the target exists. Deliberately NOT
-    // part of assert_targets_survive (module doc §scope notes).
-    let mut current_now = heads.current()?;
-    if let Some(current) = state.get("current").and_then(JsonValue::as_str) {
-        if !current.is_empty() && heads.exists(current)? && current_now.as_deref() != Some(current)
-        {
-            heads.set_current(current)?;
-            applied.push(AppliedStep {
-                head: current.to_string(),
-                action: "loaded",
-                at: None,
-            });
-        }
+    // MUTANT:snapshot-drops-current analog: apply the planned pointer last.
+    if let Some(current) = set_current {
+        heads.set_current(current)?;
+        current_now = Some(current.to_string());
+        applied.push(AppliedStep {
+            head: current.to_string(),
+            action: "loaded",
+            at: None,
+        });
     }
-    current_now = heads.current()?;
     Ok(ApplyReceipt {
         applied,
         current: current_now,

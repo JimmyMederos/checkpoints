@@ -275,7 +275,8 @@ jobs:
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
   # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel
   # (macOS 15 is the supported floor), with the store and the CLI verbs
-  # macOS runs, including the workspace registry commands. Every binary in
+  # macOS runs (init, save, load, restore-files, history and reading verbs,
+  # and the workspace registry commands). Every binary in
   # scripts/macos-staged-tests.txt must run all the tests it lists, on both
   # volumes; a volume whose case or Unicode behaviour is not what it should
   # be fails the job before any test runs.
@@ -295,6 +296,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: apfs
+      # --tests builds every staged CLI target, including macos_history_scope.
       - name: Build staged APFS suites
         # checkpoint-cli --tests includes macos_ws_registry.
         run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-salvage -p checkpoint-cli --tests
