@@ -485,3 +485,115 @@ fn a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated() {
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
+
+#[test]
+fn verify_under_dt_unknown_honors_retired_receipts_and_turns_metadata_failure_into_cannot_tell() {
+    let store_copy = fixture_copy("single-files", "dt-unknown-receipts");
+    let (hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove blob");
+    drop_every_live_root(&store_copy);
+    forge_receipts(&store_copy, "blob", &hash);
+    std::fs::write(store_copy.join("gc").join("receipt-overflow.jsonl"), b"").expect("overflow");
+
+    let store = StoreReader::new(&store_copy);
+
+    // Part 1: DT_UNKNOWN run directory still explains the retired object.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), VERIFY_INTACT, "{verdict:?}");
+        let rows = findings(&verdict);
+        let row = rows
+            .iter()
+            .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
+            .expect("object-present row");
+        assert_eq!(
+            field(row, "gone").and_then(JsonValue::as_str),
+            Some("retired")
+        );
+    }
+
+    // Part 2: metadata failure on the DT_UNKNOWN run dir is CANNOT TELL, not DAMAGED.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(|rel| {
+            if rel == "gc/2026-01-30T00-00-00-000Z" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on gc run metadata",
+                ));
+            }
+            Ok(())
+        });
+        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL, "{verdict:?}");
+        let rows = findings(&verdict);
+        let row = rows
+            .iter()
+            .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
+            .expect("object-present row");
+        assert_eq!(
+            field(row, "state").and_then(JsonValue::as_str),
+            Some(VERIFY_CANNOT_TELL)
+        );
+        assert_eq!(
+            field(row, "gone").and_then(JsonValue::as_str),
+            Some("receipts-unreadable")
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn verify_orphan_scan_under_dt_unknown_reports_metadata_failure_as_cannot_tell() {
+    let store_copy = fixture_copy("single-files", "dt-unknown-orphans");
+    let orphan_bytes = b"an unreferenced orphan blob\n";
+    let orphan_hash = checkpoint_format::sha256_hex(orphan_bytes);
+    let shard = &orphan_hash[..2];
+    let shard_dir = store_copy.join("objects").join(shard);
+    std::fs::create_dir_all(&shard_dir).expect("shard dir");
+    std::fs::write(shard_dir.join(&orphan_hash), orphan_bytes).expect("orphan");
+
+    let store = StoreReader::new(&store_copy);
+
+    // Part 1: under DT_UNKNOWN, the shard resolves as a dir and the orphan is counted.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), VERIFY_INTACT, "{verdict:?}");
+        assert_eq!(
+            field(&verdict, "orphans")
+                .and_then(|o| field(o, "objects"))
+                .and_then(JsonValue::as_int),
+            Some(1)
+        );
+    }
+
+    // Part 2: metadata failure on the DT_UNKNOWN shard reports CANNOT TELL, not an orphan.
+    {
+        let blocked = format!("objects/{shard}");
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+            if rel == blocked {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on shard metadata",
+                ));
+            }
+            Ok(())
+        });
+        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL, "{verdict:?}");
+        let rows = findings(&verdict);
+        assert!(
+            rows.iter()
+                .any(|row| field(row, "q").and_then(JsonValue::as_str)
+                    == Some("objects-enumerable")
+                    && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)),
+            "expected objects-enumerable cannot-tell finding: {rows:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}

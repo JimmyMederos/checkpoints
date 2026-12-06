@@ -100,7 +100,16 @@ pub fn derive_emptied_directories(
             .iter()
             .filter(|c| {
                 let rel = format!("{dir}/{}", c.name.to_string_lossy());
-                if c.kind == EntryKind::Dir {
+                let is_dir = match c.kind {
+                    EntryKind::Dir => true,
+                    EntryKind::Unknown => match rooted.metadata(&rel) {
+                        Ok(Some(meta)) => meta.kind == EntryKind::Dir,
+                        Ok(None) => return false,
+                        Err(_) => return true,
+                    },
+                    _ => false,
+                };
+                if is_dir {
                     !emptied.contains(&rel)
                 } else {
                     if let Some((policy, doomed_keys, _)) = &keys {

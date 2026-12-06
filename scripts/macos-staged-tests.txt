@@ -41,7 +41,7 @@ checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10
-checkpoint-cas packs 8
+checkpoint-cas packs 13
 checkpoint-store lib 104
 checkpoint-store history_barrier 1
 checkpoint-store lock 11
@@ -56,7 +56,7 @@ checkpoint-store dedup_receipt_guards 11
 checkpoint-store idempotency_above_cap 3
 checkpoint-store broker_pin_admission 3
 checkpoint-store public_contract 6
-checkpoint-store verify_packs 7
+checkpoint-store verify_packs 9
 checkpoint-store cas_repair 8
 checkpoint-store entropy_seam 3
 checkpoint-store lock_takeover 1 cases

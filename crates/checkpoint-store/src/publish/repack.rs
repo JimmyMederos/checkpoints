@@ -96,14 +96,21 @@ fn walk_loose(
     shards.sort_by(|a, b| a.name.cmp(&b.name));
     for shard_entry in shards {
         let shard = shard_entry.name.to_string_lossy().into_owned();
-        if shard == "pack" && shard_entry.kind == EntryKind::Dir {
-            continue;
-        }
-        if !is_shard_name(&shard) || shard_entry.kind != EntryKind::Dir {
-            report.unrecognised.push(format!("objects/{shard}"));
-            continue;
-        }
         let shard_rel = format!("objects/{shard}");
+        let shard_kind = match shard_entry.kind {
+            EntryKind::Unknown => match root.metadata(&shard_rel)? {
+                Some(meta) => meta.kind,
+                None => continue,
+            },
+            other => other,
+        };
+        if shard == "pack" && shard_kind == EntryKind::Dir {
+            continue;
+        }
+        if !is_shard_name(&shard) || shard_kind != EntryKind::Dir {
+            report.unrecognised.push(shard_rel);
+            continue;
+        }
         let Some(mut entries) = root.read_dir_bounded(&shard_rel, ByteBudget::DIR_ENTRIES)? else {
             continue;
         };
@@ -111,7 +118,7 @@ fn walk_loose(
         for entry in entries {
             let name = entry.name.to_string_lossy().into_owned();
             let rel = format!("{shard_rel}/{name}");
-            let well_formed = entry.kind == EntryKind::File
+            let well_formed = matches!(entry.kind, EntryKind::File | EntryKind::Unknown)
                 && ContentHash::new(name.clone()).is_ok()
                 && name.starts_with(&shard);
             let meta = if well_formed {

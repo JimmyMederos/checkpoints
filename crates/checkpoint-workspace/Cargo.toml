@@ -20,3 +20,6 @@ checkpoint-gitread = { path = "../checkpoint-gitread" }
 # The holder-scan helper's path matching, shared so the unprivileged scan and
 # the privileged helper judge "holds the tree" by one rule (std-only crate).
 checkpoint-holder-scan = { path = "../checkpoint-holder-scan" }
+
+[dev-dependencies]
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }

@@ -148,12 +148,31 @@ pub(crate) fn find(authority: &PlatformRootedDir, now: f64) -> TmpReport {
             return report;
         }
     };
-    let mut names: Vec<String> = entries
-        .into_iter()
-        .filter(|entry| entry.kind == EntryKind::File)
-        .filter_map(|entry| entry.name.into_string().ok())
-        .filter(|name| is_engine_staging_name(name))
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        if !matches!(entry.kind, EntryKind::File | EntryKind::Unknown) {
+            continue;
+        }
+        let Ok(name) = entry.name.into_string() else {
+            continue;
+        };
+        if !is_engine_staging_name(&name) {
+            continue;
+        }
+        if entry.kind == EntryKind::Unknown {
+            match authority.metadata(&format!("tmp/{name}")) {
+                Ok(Some(meta)) if meta.kind == EntryKind::File => {}
+                Ok(Some(_)) | Ok(None) => continue,
+                Err(error) => {
+                    report
+                        .skipped
+                        .push((name, format!("unreadable: {}", error.code)));
+                    continue;
+                }
+            }
+        }
+        names.push(name);
+    }
     names.sort();
     for name in names {
         match authority.witness_regular_file(&format!("tmp/{name}")) {

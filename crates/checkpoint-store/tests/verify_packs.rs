@@ -230,3 +230,121 @@ fn packed_objects_nothing_references_count_as_orphans() {
     let _ = sha256_hex(&extra);
     let _: &Path = &fx.store;
 }
+
+#[test]
+fn verify_with_authority_under_dt_unknown_loads_packs_and_treats_metadata_error_as_cannot_tell() {
+    let fx = Fixture::new("dt-unknown");
+    let pack_file = fx
+        .pack()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let pack_rel = format!("objects/pack/{pack_file}");
+    let authority = checkpoint_fs::PlatformRootedDir::open(&fx.store).unwrap();
+
+    // Part 1: under DT_UNKNOWN, packs resolve via authority metadata and verify INTACT.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let store = StoreReader::from_authority(&fx.store, &authority).unwrap();
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state(&report), "intact", "{report:?}");
+        let packs = report
+            .as_object()
+            .unwrap()
+            .get("packs")
+            .and_then(JsonValue::as_object)
+            .unwrap();
+        assert_eq!(packs.get("count"), Some(&JsonValue::Int(1)));
+    }
+
+    // Part 2: metadata failure on the DT_UNKNOWN pack is CANNOT TELL, never DAMAGED.
+    {
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+            if rel == pack_rel {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on pack metadata",
+                ));
+            }
+            Ok(())
+        });
+        let store = StoreReader::from_authority(&fx.store, &authority).unwrap();
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state(&report), "cannot-tell", "{report:?}");
+        let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
+            panic!("findings is an array");
+        };
+        assert!(
+            rows.iter().any(|row| {
+                let obj = row.as_object().unwrap();
+                obj.get("q") == Some(&JsonValue::from("pack-readable"))
+                    && obj.get("state") == Some(&JsonValue::from("cannot-tell"))
+            }),
+            "expected pack-readable cannot-tell row: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| {
+                row.as_object().unwrap().get("state") != Some(&JsonValue::from("damaged"))
+            }),
+            "metadata failure must never report damaged: {rows:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_mode_000_pack_on_typed_listing_is_cannot_tell_not_damaged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let fx = Fixture::new("mode-000-typed");
+    let pack_path = fx.pack();
+    std::fs::set_permissions(&pack_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreMode(pack_path.clone());
+    if std::fs::File::open(&pack_path).is_ok() {
+        eprintln!(
+            "SKIP verify_mode_000_pack_on_typed_listing_is_cannot_tell_not_damaged: \
+             chmod 000 did not deny read (running as root or CAP_DAC_OVERRIDE)"
+        );
+        return;
+    }
+
+    let authority = checkpoint_fs::PlatformRootedDir::open(&fx.store).unwrap();
+    let stores = [
+        StoreReader::from_authority(&fx.store, &authority).unwrap(),
+        StoreReader::new(&fx.store),
+    ];
+    for store in stores {
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state(&report), "cannot-tell", "{report:?}");
+        let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
+            panic!("findings is an array");
+        };
+        assert!(
+            rows.iter().any(|row| {
+                let obj = row.as_object().unwrap();
+                obj.get("q") == Some(&JsonValue::from("pack-readable"))
+                    && obj.get("state") == Some(&JsonValue::from("cannot-tell"))
+                    && obj
+                        .get("detail")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|d| d.starts_with("i/o error:"))
+            }),
+            "expected pack-readable cannot-tell row with i/o error detail: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| {
+                row.as_object().unwrap().get("state") != Some(&JsonValue::from("damaged"))
+            }),
+            "mode-000 pack on a typed listing must report cannot-tell, never damaged: {rows:?}"
+        );
+    }
+}

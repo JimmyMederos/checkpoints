@@ -215,6 +215,22 @@ fn read_rows(fs: &StoreFs, rel: &str) -> Result<Vec<JsonValue>, CheckpointError>
     Ok(rows)
 }
 
+/// Could an entry directly under `gc/` be a sweep run directory?
+///
+/// The same name rule the store applies to run ids (`gc::receipts::valid_run`:
+/// non-empty ASCII `[A-Za-z0-9._-]`), less the one plain file the store keeps
+/// there, `receipt-overflow.jsonl`. Filtering `DT_UNKNOWN` entries by it before
+/// calling `metadata()` keeps the overflow ledger (and anything no run could be
+/// named) from costing a syscall or a false `receipts-unreadable` verdict, and
+/// never hides a directory the store would treat as a run.
+fn could_be_run_dir(name: &str) -> bool {
+    name != "receipt-overflow.jsonl"
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
 /// `explainMissingObject({paths, kind, id})` — read the answer off the
 /// receipts the sweep wrote BEFORE it unlinked anything.
 pub fn explain_missing_object(
@@ -246,8 +262,28 @@ pub fn explain_missing_object(
 
     let mut decision: Option<GoneExplanation> = None;
     for entry in &entries {
-        if entry.kind != EntryKind::Dir {
+        if !matches!(entry.kind, EntryKind::Dir | EntryKind::Unknown) {
             continue;
+        }
+        if entry.kind == EntryKind::Unknown {
+            let Some(name) = entry.name.to_str().filter(|name| could_be_run_dir(name)) else {
+                continue;
+            };
+            let run_dir = format!("{GC_RUNS_DIR}/{name}");
+            match fs.metadata(&run_dir) {
+                Ok(Some(meta)) if meta.kind == EntryKind::Dir => {}
+                Ok(Some(_)) | Ok(None) => continue,
+                Err(error) => {
+                    let detail = format!("{} reading {}", error.code, gc_abs.join(name).display());
+                    return GoneExplanation {
+                        state: GONE_UNREADABLE,
+                        run: Some(name.to_string()),
+                        at: JsonValue::Null,
+                        reason: JsonValue::Null,
+                        detail: Some(detail),
+                    };
+                }
+            }
         }
         let run = entry.name.to_string_lossy().into_owned();
         let run_rel = |file: &str| -> String {
@@ -507,5 +543,202 @@ mod tests {
             why_it_is_gone(&unreadable),
             "WHY IT IS GONE CANNOT BE DETERMINED here — this store's collection receipts could not be read (EACCES reading /store/gc), so retention is not being claimed."
         );
+    }
+
+    fn temp_store(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ckpt-receipts-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("gc")).unwrap();
+        root
+    }
+
+    #[test]
+    fn dt_unknown_gc_run_dir_explains_retired_object_and_never_follows_symlinks() {
+        let root = temp_store("dt-unknown-ok");
+        let hash = "a".repeat(64);
+        let run = root.join("gc").join("gc-20260130-abcd");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("swept.jsonl"),
+            format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true,\"at\":\"2026-01-30T00:00:00.000Z\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            run.join("decisions.jsonl"),
+            format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"verdict\":\"collectable\",\"reason\":\"beyond horizon\"}}\n"),
+        )
+        .unwrap();
+        // Regular file beside run dirs: must be resolved and skipped cleanly.
+        std::fs::write(root.join("gc").join("receipt-overflow.jsonl"), b"").unwrap();
+
+        #[cfg(unix)]
+        let linked_hash = {
+            let other_hash = "b".repeat(64);
+            let outside = root.join("outside-run");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(
+                outside.join("swept.jsonl"),
+                format!("{{\"kind\":\"blob\",\"id\":\"{other_hash}\",\"present\":true}}\n"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("gc").join("gc-linked")).unwrap();
+            other_hash
+        };
+
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let fs = StoreFs::open(&root);
+
+        let gone = explain_missing_object(&fs, &root, "blob", &hash);
+        assert_eq!(gone.state, GONE_RETIRED);
+        assert_eq!(gone.run.as_deref(), Some("gc-20260130-abcd"));
+
+        #[cfg(unix)]
+        {
+            let linked = explain_missing_object(&fs, &root, "blob", &linked_hash);
+            assert_eq!(
+                linked.state, GONE_UNEXPLAINED,
+                "a symlinked run dir under DT_UNKNOWN must never be followed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dt_unknown_gc_metadata_failure_is_unreadable_cannot_tell() {
+        let root = temp_store("dt-unknown-err");
+        let hash = "c".repeat(64);
+        let run = root.join("gc").join("gc-20260130-dead");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("swept.jsonl"),
+            format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true}}\n"),
+        )
+        .unwrap();
+
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(|rel| {
+            if rel == "gc/gc-20260130-dead" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on gc run metadata",
+                ));
+            }
+            Ok(())
+        });
+
+        let fs = StoreFs::open(&root);
+        let gone = explain_missing_object(&fs, &root, "blob", &hash);
+        assert_eq!(gone.state, GONE_UNREADABLE);
+        assert_eq!(gone.run.as_deref(), Some("gc-20260130-dead"));
+        assert!(gone.detail.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn known_gc_dir_kind_makes_no_metadata_calls() {
+        use std::sync::{Arc, Mutex};
+
+        let root = temp_store("known-no-meta");
+        let hash = "d".repeat(64);
+        let run = root.join("gc").join("gc-20260130-1111");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("swept.jsonl"),
+            format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true}}\n"),
+        )
+        .unwrap();
+
+        let fs = StoreFs::open(&root);
+        if fs
+            .read_dir(GC_RUNS_DIR)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == EntryKind::Unknown)
+        {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed_clone = Arc::clone(&observed);
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+            observed_clone.lock().unwrap().push(rel.to_string());
+            Ok(())
+        });
+
+        let gone = explain_missing_object(&fs, &root, "blob", &hash);
+        assert_eq!(gone.state, GONE_RETIRED);
+        assert!(
+            observed.lock().unwrap().is_empty(),
+            "known d_type must make zero metadata calls, saw: {:?}",
+            observed.lock().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dt_unknown_skips_non_run_shaped_files_without_metadata_calls() {
+        use std::sync::{Arc, Mutex};
+
+        let root = temp_store("dt-unknown-shape");
+        let hash = "e".repeat(64);
+        let run = root.join("gc").join("gc-20260130-abcd");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("swept.jsonl"),
+            format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true}}\n"),
+        )
+        .unwrap();
+        // The overflow ledger and a name no run could have (not ASCII
+        // `[A-Za-z0-9._-]`) are never resolved; a run-shaped plain file is
+        // resolved and then skipped as not a directory.
+        std::fs::write(root.join("gc").join("receipt-overflow.jsonl"), b"").unwrap();
+        std::fs::write(root.join("gc").join("notes txt"), b"x").unwrap();
+        std::fs::write(root.join("gc").join("notes.txt"), b"y").unwrap();
+
+        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed_clone = Arc::clone(&observed);
+        let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+        let _meta = checkpoint_fs::dt_unknown_test::on_metadata(move |rel| {
+            observed_clone.lock().unwrap().push(rel.to_string());
+            if matches!(rel, "gc/receipt-overflow.jsonl" | "gc/notes txt") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on non-run file",
+                ));
+            }
+            Ok(())
+        });
+
+        let fs = StoreFs::open(&root);
+        let gone = explain_missing_object(&fs, &root, "blob", &hash);
+        assert_eq!(gone.state, GONE_RETIRED);
+        assert_eq!(gone.run.as_deref(), Some("gc-20260130-abcd"));
+
+        // The run directory is resolved; the overflow ledger and a name no run
+        // could have never are. (Whether the run-shaped plain file is resolved
+        // depends on whether the platform's listing reports its type.)
+        let calls = observed.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|rel| rel == "gc/gc-20260130-abcd"),
+            "the run directory is resolved: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|rel| rel == "gc/receipt-overflow.jsonl" || rel == "gc/notes txt"),
+            "the overflow ledger and non-run names must never pay a metadata call: {calls:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
