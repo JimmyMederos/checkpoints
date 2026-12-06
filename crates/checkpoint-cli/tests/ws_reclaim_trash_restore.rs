@@ -458,3 +458,131 @@ fn a_history_blocker_cannot_move_back_a_tree_with_an_interrupted_restore() {
     assert!(!tree.exists());
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }
+
+#[test]
+fn ws_list_json_reports_quarantined_and_held_health() {
+    if !sudo_ok("list-json-quarantined-held") {
+        return;
+    }
+    let sb = Sandbox::new("list-json-quarantined-held");
+    let (id, held) = quarantined(&sb);
+
+    // Quarantined: original path is gone, but JSON health must say "quarantined", not "missing".
+    let out = sb.ckpt(&["ws", "list", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    let rows = get(&doc, &["workspaces"]).as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|w| text(w, &["workspace_id"]) == id)
+        .expect("quarantined workspace listed");
+    assert_eq!(text(row, &["state"]), "quarantined", "{row:?}");
+    assert_eq!(text(row, &["health"]), "quarantined", "{row:?}");
+    assert_eq!(text(row, &["live", "path"]), "missing", "{row:?}");
+    let human = sb.ckpt(&["ws", "list"]);
+    assert_eq!(human.code, 0, "{}{}", human.stdout, human.stderr);
+    assert!(human.stdout.contains("QUARANTINED"), "{}", human.stdout);
+
+    // Mutate a file in quarantine so the due purge holds the workspace.
+    fs::write(held.join("docs/notes.md"), "changed while quarantined\n").unwrap();
+    let (purge_out, purge_doc) = stale_yes(&sb, &["--purge-only"]);
+    assert_eq!(
+        purge_out.code, 0,
+        "{}{}",
+        purge_out.stdout, purge_out.stderr
+    );
+    assert_eq!(text(action(&purge_doc, "w1"), &["result"]), "held");
+
+    // Held: JSON health must say "held", not "missing".
+    let out = sb.ckpt(&["ws", "list", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    let rows = get(&doc, &["workspaces"]).as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|w| text(w, &["workspace_id"]) == id)
+        .expect("held workspace listed");
+    assert_eq!(text(row, &["state"]), "held", "{row:?}");
+    assert_eq!(text(row, &["health"]), "held", "{row:?}");
+    assert_eq!(text(row, &["live", "path"]), "missing", "{row:?}");
+    let human = sb.ckpt(&["ws", "list"]);
+    assert_eq!(human.code, 0, "{}{}", human.stdout, human.stderr);
+    assert!(human.stdout.contains("HELD"), "{}", human.stdout);
+}
+
+/// An action-time cannot-tell refusal other than `ws/cannot-tell` (here
+/// `ws/policy-unreadable`) must classify as `cannot_tell` and exit 3, never 0.
+/// Exercises the interrupted-quarantine path without needing sudo.
+#[test]
+fn stale_sweep_exits_cannot_tell_on_action_time_policy_unreadable() {
+    let sb = Sandbox::new("stale-action-policy-unreadable");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &["ws", "reclaim", "w1", "--yes"],
+    );
+    assert!(
+        crashed.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
+    // Mark the interrupted intent as belonging to a stale reclaim (`due_at`),
+    // so `ws reclaim --stale --yes` stages it as `interrupted` without running
+    // the activity scan during `judge()`, and hits `trash_policy()` at action time.
+    let record_path = sb.store().join("workspaces").join(format!("{id}.json"));
+    let mut record = checkpoint_format::parse_json(&fs::read_to_string(&record_path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    let mut reclaim = record.get("reclaim").unwrap().as_object().unwrap().clone();
+    reclaim.set("due_at", JsonValue::from("2026-01-01T00:00:00.000Z"));
+    record.set("reclaim", JsonValue::Object(reclaim));
+    fs::write(
+        &record_path,
+        checkpoint_format::canonical_bytes(&JsonValue::Object(record)).unwrap(),
+    )
+    .unwrap();
+
+    // Replace `.ckptignore` in the trashed tree with a directory so
+    // `policy::resolve` returns `ws/policy-unreadable` at action time.
+    let trashed = trashed_tree(&sb);
+    fs::remove_file(trashed.join(".ckptignore")).unwrap();
+    fs::create_dir(trashed.join(".ckptignore")).unwrap();
+
+    let out = sb.ckpt(&[
+        "ws", "reclaim", "--stale", "--yes", "--idle", "0s", "--json",
+    ]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    let act = action(&doc, "w1");
+    assert_eq!(text(act, &["action"]), "quarantine", "{act:?}");
+    assert_eq!(text(act, &["result"]), "cannot_tell", "{act:?}");
+    assert_eq!(text(act, &["code"]), "ws/policy-unreadable", "{act:?}");
+    assert!(trashed.join("src/lib.rs").is_file());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+}
+
+/// Same contract on the real due-purge path: an unreadable `.ckptignore`
+/// inside a quarantined tree causes `ws/policy-unreadable`, `cannot_tell`
+/// and exit 3.
+#[test]
+fn a_purge_exits_cannot_tell_on_unreadable_policy() {
+    if !sudo_ok("purge-policy-unreadable") {
+        return;
+    }
+    let sb = Sandbox::new("purge-policy-unreadable");
+    let (id, held) = quarantined(&sb);
+    fs::remove_file(held.join(".ckptignore")).unwrap();
+    fs::create_dir(held.join(".ckptignore")).unwrap();
+
+    let (out, doc) = stale_yes(&sb, &["--purge-only"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    let act = action(&doc, "w1");
+    assert_eq!(text(act, &["action"]), "purge", "{act:?}");
+    assert_eq!(text(act, &["result"]), "cannot_tell", "{act:?}");
+    assert_eq!(text(act, &["code"]), "ws/policy-unreadable", "{act:?}");
+    assert!(held.join("src/lib.rs").is_file());
+    assert_eq!(text(&sb.record(&id), &["state"]), "quarantined");
+}

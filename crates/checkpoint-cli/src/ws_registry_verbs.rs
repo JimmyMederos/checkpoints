@@ -22,8 +22,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
-    Record, Registry, MARKER_FILE, STATE_DAMAGED, STATE_PRESERVED, STATE_READY, STATE_RECLAIMED,
-    STATE_RECLAIMING,
+    Record, RecordState, Registry, MARKER_FILE, STATE_READY,
 };
 use checkpoint_workspace::{workspace_status, WorkspaceStatus};
 
@@ -191,19 +190,22 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
     lines
 }
 
-/// The one word `ws list` shows for a row: a record that is mid-reclaim or
-/// already reclaimed says so instead of reporting its (moved or deleted) path.
+/// The one word `ws list` shows for a row: any non-ready lifecycle state says
+/// so instead of reporting its (moved or deleted) path. Matched exhaustively
+/// over [`RecordState`] so a new state cannot silently fall through.
 fn row_health(row: &Row) -> &'static str {
-    match row.record.state.as_str() {
-        STATE_RECLAIMING => "reclaiming",
-        STATE_RECLAIMED => "reclaimed",
-        checkpoint_workspace::registry::STATE_RESTORING => "restoring",
-        checkpoint_workspace::registry::STATE_CREATING => "creating",
-        checkpoint_workspace::registry::STATE_RECYCLING => "recycling",
-        checkpoint_workspace::registry::STATE_RECYCLED => "recycled",
-        STATE_PRESERVED => "preserved",
-        STATE_DAMAGED => "damaged",
-        _ => health(&row.live),
+    match RecordState::parse(&row.record.state) {
+        Some(RecordState::Reclaiming) => "reclaiming",
+        Some(RecordState::Reclaimed) => "reclaimed",
+        Some(RecordState::Restoring) => "restoring",
+        Some(RecordState::Creating) => "creating",
+        Some(RecordState::Recycling) => "recycling",
+        Some(RecordState::Recycled) => "recycled",
+        Some(RecordState::Preserved) => "preserved",
+        Some(RecordState::Damaged) => "damaged",
+        Some(RecordState::Quarantined) => "quarantined",
+        Some(RecordState::Held) => "held",
+        Some(RecordState::Ready) | None => health(&row.live),
     }
 }
 
@@ -372,7 +374,10 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
 ///   "workspaces": [ {
 ///       <registry record without marker_nonce>,
 ///       "health": "ok" | "missing" | "not_a_directory" | "unreadable"
-///               | "marker_missing" | "marker_mismatch" | "marker_unreadable",
+///               | "marker_missing" | "marker_mismatch" | "marker_unreadable"
+///               | "creating" | "reclaiming" | "reclaimed" | "quarantined"
+///               | "held" | "restoring" | "recycling" | "recycled"
+///               | "preserved" | "damaged",
 ///       "torn_risk": null | "restarted" | "restart_unknown",  // see `ws verify`
 ///       "live": { "path": "ok"|"missing"|"not_a_directory"|"unreadable",
 ///                 "marker": "ok"|"missing"|"mismatch"|"unreadable"|"not_checked" },
@@ -458,18 +463,18 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         .max()
         .unwrap_or(0);
     for row in rows {
-        let word = match row.record.state.as_str() {
-            STATE_RECLAIMING => "RECLAIMING",
-            STATE_RECLAIMED => "RECLAIMED",
-            checkpoint_workspace::registry::STATE_RESTORING => "RESTORING",
-            checkpoint_workspace::registry::STATE_CREATING => "CREATING",
-            checkpoint_workspace::registry::STATE_RECYCLING => "RECYCLING",
-            checkpoint_workspace::registry::STATE_RECYCLED => "RECYCLED",
-            STATE_PRESERVED => "PRESERVED",
-            STATE_DAMAGED => "DAMAGED",
-            checkpoint_workspace::registry::STATE_QUARANTINED => "QUARANTINED",
-            checkpoint_workspace::registry::STATE_HELD => "HELD",
-            _ => health_text(health(&row.live)),
+        let word = match RecordState::parse(&row.record.state) {
+            Some(RecordState::Reclaiming) => "RECLAIMING",
+            Some(RecordState::Reclaimed) => "RECLAIMED",
+            Some(RecordState::Restoring) => "RESTORING",
+            Some(RecordState::Creating) => "CREATING",
+            Some(RecordState::Recycling) => "RECYCLING",
+            Some(RecordState::Recycled) => "RECYCLED",
+            Some(RecordState::Preserved) => "PRESERVED",
+            Some(RecordState::Damaged) => "DAMAGED",
+            Some(RecordState::Quarantined) => "QUARANTINED",
+            Some(RecordState::Held) => "HELD",
+            Some(RecordState::Ready) | None => health_text(health(&row.live)),
         };
         let line = format!(
             "  {:<name_width$}  {word:<17}{}",
@@ -800,4 +805,70 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         VerifyAction::Differs => 1,
         VerifyAction::Changed => 3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_with_state(state: &str, live: Liveness) -> Row {
+        Row {
+            record: Record {
+                workspace_id: "ws-0123456789abcdef".to_string(),
+                name: "w1".to_string(),
+                path: "/tmp/w1".to_string(),
+                project_id: Some("demo".to_string()),
+                base_checkpoint: None,
+                base_vcs_rev: None,
+                policy_hash: None,
+                backend: "adopted".to_string(),
+                state: state.to_string(),
+                created_at: "2026-11-01T00:00:00.000Z".to_string(),
+                last_seen_at: "2026-11-01T00:00:00.000Z".to_string(),
+                rescue_head: None,
+                released_at: None,
+                session: None,
+                marker_nonce: "nonce".to_string(),
+                reclaim: None,
+                restore: None,
+                create: None,
+                recycle: None,
+                recycled_from: None,
+            },
+            live,
+            status: None,
+        }
+    }
+
+    #[test]
+    fn row_health_and_text_word_cover_every_registry_state() {
+        let missing = Liveness {
+            path: PathState::Missing,
+            marker: MarkerState::NotChecked,
+        };
+        let listing = Listing {
+            records: Vec::new(),
+            damaged: Vec::new(),
+        };
+        for state in RecordState::ALL {
+            let row = row_with_state(state.as_str(), missing.clone());
+            let expected_json = if state == RecordState::Ready {
+                "missing"
+            } else {
+                state.as_str()
+            };
+            assert_eq!(row_health(&row), expected_json, "{state:?}");
+
+            let lines = list_lines(std::path::Path::new("/tmp/store"), &listing, &[row]);
+            let expected_word = expected_json.to_ascii_uppercase();
+            assert!(
+                lines[1].contains(&expected_word),
+                "{state:?}: expected {expected_word} in {:?}",
+                lines[1]
+            );
+        }
+
+        let unknown = row_with_state("future-state", missing);
+        assert_eq!(row_health(&unknown), "missing");
+    }
 }

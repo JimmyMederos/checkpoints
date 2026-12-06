@@ -52,6 +52,33 @@ pub fn home_in_passwd(text: &str, uid: u32) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn effective_uid_matches_the_processs_effective_uid() {
+        let uid = effective_uid().expect("unix process has an effective uid");
+        let output = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .expect("id -u");
+        assert!(output.status.success(), "{output:?}");
+        let expected: u32 = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(uid, expected);
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let euid: u32 = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|rest| rest.split_whitespace().nth(1))
+                .and_then(|field| field.parse().ok())
+                .expect("effective uid in /proc/self/status");
+            assert_eq!(uid, euid);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn directory_service_returns_an_existing_absolute_home_for_the_effective_uid() {

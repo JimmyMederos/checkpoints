@@ -658,6 +658,20 @@ case $rc in
 esac
 ```
 
+## Workspace listing: `ws list --json`
+
+Each entry in `workspaces` carries `state` (the recorded lifecycle state),
+`live` (`path` and `marker` liveness at the recorded path), and `health` (the
+one-word summary shown in text listings and UI views):
+
+- For a `ready` workspace (or an unrecognised state from a newer binary),
+  `health` reflects `live`: `ok`, `missing`, `not_a_directory`, `unreadable`,
+  `marker_missing`, `marker_mismatch`, or `marker_unreadable`.
+- For any non-ready lifecycle state, `health` reports that state instead of
+  calling the moved or absent path `missing`: `creating`, `reclaiming`,
+  `reclaimed`, `quarantined`, `held`, `restoring`, `recycling`, `recycled`,
+  `preserved`, or `damaged`.
+
 ## Workspace status and historical stat hints
 
 `ws status` and `ws list --status` compare current file bytes without loading,
@@ -823,7 +837,8 @@ the move, with the reason `ckpt-quarantine <workspace> <op>`, so `git
 worktree prune` keeps it while it waits; the purge removes the registration,
 and moving the tree back removes that lock (only that one). A worktree the
 user locked is never quarantined (`ws/worktree-locked`). `ckpt ws list`
-shows `QUARANTINED` (until when, and where) and `HELD` (and why).
+shows `QUARANTINED` (until when, and where) and `HELD` (and why), and
+`--json` reports `health` as `quarantined` and `held`.
 
 One reclaim of a workspace runs at a time. `ckpt ws reclaim <workspace>
 --yes`, each workspace `--stale --yes` acts on (purge included) and

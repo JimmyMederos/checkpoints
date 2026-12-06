@@ -78,6 +78,9 @@ mod own;
 mod reclaim_lock;
 mod records;
 mod release;
+mod state;
+
+pub use state::RecordState;
 
 use records::*;
 
