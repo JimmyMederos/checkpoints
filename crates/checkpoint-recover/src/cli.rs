@@ -153,15 +153,20 @@ Options:
                    does not search the directories above.
   --list           list the store's healthy records on stdout: id (first 12
                    characters), time, lanes. Stray non-record entries (such
-                   as .DS_Store) are skipped on stderr without failing;
-                   unreadable, corrupt, or unverified records and shards are
-                   reported on stderr as damaged and exit 1 while healthy
-                   records are still listed.
+                   as .DS_Store) are skipped on stderr (capped to the first
+                   few plus a count) without failing; valid records filed in
+                   the wrong shard are listed with a stderr warning (exit 0);
+                   unreadable, corrupt, unverified, or wrong-filename records
+                   and unreadable shards are reported on stderr as damaged
+                   and exit 1 while healthy records are still listed.
   --ref <id>       the checkpoint to recover: a full 64-hex id (read directly
-                   by sharded path without scanning other records) or any
-                   unique prefix of it (the serial ckpt prints works). The
-                   chosen record's schema, hashes, and filename/shard binding
-                   are verified; a damaged record or ambiguous prefix is
+                   by sharded path without scanning other records, falling
+                   back to other shards only after a miss) or any unique
+                   prefix of it (the serial ckpt prints works). Every chosen
+                   record's schema, hashes, and filename binding are verified;
+                   a valid record in the wrong shard is recovered with a
+                   stderr warning, while a damaged or wrong-filename record,
+                   an unreadable matching shard, or an ambiguous prefix is
                    refused.
   --out <dir>      write the files into <dir>, which must not exist yet and
                    must not be inside the store. Without --out it is a dry
@@ -250,8 +255,12 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
         return match StoreRoot::open(&store).and_then(|root| root.scan_records(&policy)) {
             Ok(listing) => {
                 print!("{}", store::render_list(&listing.rows));
-                for skipped in &listing.skipped {
-                    eprintln!("{skipped}");
+                eprint!(
+                    "{}",
+                    store::render_skipped(&listing.skipped, listing.skipped_total)
+                );
+                for warning in &listing.warnings {
+                    eprintln!("{warning}");
                 }
                 for damaged in &listing.damaged {
                     eprintln!("{damaged}");

@@ -325,7 +325,8 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
     assert!(stderr.contains("--budget dir-entries="), "{stderr}");
 
     // The operator raise path admits the same tree (raise-only discipline:
-    // the refusal above ran at the calibrated limit).
+    // the refusal above ran at the calibrated limit). Stray skip notices stay
+    // bounded rather than dumping 65k lines to stderr.
     let (code, stdout, stderr) = run_bin(
         &args,
         dir.path(),
@@ -333,6 +334,15 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
     );
     assert_eq!(code, 0, "raised override: {stderr}");
     assert!(stdout.contains(&aa_id[..12]), "{stdout}");
+    assert_eq!(
+        stderr.lines().count(),
+        checkpoint_recover::store::MAX_SKIPPED_SHOWN + 1,
+        "skipped notices must stay bounded: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{LIMIT} skipped in total")),
+        "missing total count: {stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------

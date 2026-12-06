@@ -13,7 +13,7 @@ mod record_swap;
 use record_swap::{Phase, RecordSwap};
 
 use super::common::{self, build_valid_record, files_lanes, put_manifest, put_record, TempDir};
-use super::support::{build_store, sentinel_record_json, SENTINEL};
+use super::support::{build_store, sentinel_valid_record, SENTINEL};
 
 // ---------------------------------------------------------------------------
 // Replacement races: a store component swapped for a symlink between
@@ -102,7 +102,8 @@ fn record_file_symlink_swap_race_never_serves_the_sentinel() {
     // The swapped-in record's bytes live ONLY outside the store.
     let outside = TempDir::new("race-record-sentinel");
     let sentinel = outside.path().join("record.json");
-    std::fs::write(&sentinel, sentinel_record_json()).unwrap();
+    let (sentinel_id, sentinel_json) = sentinel_valid_record();
+    std::fs::write(&sentinel, sentinel_json).unwrap();
     let sentinel_tree = common::tree_snapshot(outside.path());
 
     let root = StoreRoot::open(&store).expect("open store");
@@ -130,6 +131,12 @@ fn record_file_symlink_swap_race_never_serves_the_sentinel() {
         planted_err.message.contains("fs/type-mismatch"),
         "must refuse by no-follow before reading bytes: {planted_err}"
     );
+    assert!(
+        !planted_err.message.contains("record/misfiled")
+            && !planted_err.message.contains(&sentinel_id)
+            && !planted_err.message.contains(SENTINEL),
+        "must not have read the outside sentinel bytes: {planted_err}"
+    );
     attacker.advance();
     attacker.wait(Phase::Honest);
     assert_honest_record(
@@ -141,11 +148,23 @@ fn record_file_symlink_swap_race_never_serves_the_sentinel() {
     attacker.wait(Phase::Racing);
     for _ in 0..200 {
         // Active mutation promises no successful read. Empty listings and
-        // typed refusals are legitimate; any record returned must be ours.
-        if let Ok(rows) = root.list_records(&policy) {
-            assert_no_sentinel(&rows);
-            if !rows.is_empty() {
-                assert_honest_record(&rows, &honest_id, &honest);
+        // typed refusals are legitimate; any record returned must be ours,
+        // and any error must come from containment/absence rather than having
+        // followed the symlink and rejected the sentinel as `record/misfiled`.
+        match root.list_records(&policy) {
+            Ok(rows) => {
+                assert_no_sentinel(&rows);
+                if !rows.is_empty() {
+                    assert_honest_record(&rows, &honest_id, &honest);
+                }
+            }
+            Err(err) => {
+                assert!(
+                    !err.message.contains("record/misfiled")
+                        && !err.message.contains(&sentinel_id)
+                        && !err.message.contains(SENTINEL),
+                    "followed symlink reached record verification: {err}"
+                );
             }
         }
     }

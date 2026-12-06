@@ -42,13 +42,20 @@ File publication never replaces
 an occupied name; collisions are reported per-entry with exit 1. A failed run
 can leave a partial output, which is retained for inspection. Choose a new path
 for a retry. `--verify-only` creates no output and can inspect a checkpoint even
-when the supplied output path exists. A full 64-hex `--ref` reads its sharded
-record directly without scanning other records and verifies its schema major,
-content and integrity hashes, and filename/shard binding, refusing before
-creating `--out` if the chosen record itself is damaged. `--list` skips stray
-non-record entries (such as `.DS_Store`) on stderr without failing, lists
-healthy checkpoints on stdout, reports any unreadable, corrupt, or unverified
-records on stderr as damaged, and exits 1 when partial damage is present. Check
+when the supplied output path exists. Both full 64-hex and prefix `--ref`s
+verify the chosen record's schema major, content and integrity hashes, and
+filename binding (`record/misfiled`), refusing before creating `--out` if the
+chosen record is damaged or holds a different checkpoint id. A full 64-hex
+`--ref` reads its sharded path directly without scanning other records, falling
+back to other shards only after a miss; a cryptographically valid record whose
+filename matches its id but sits in the wrong shard stays recoverable (and is
+listed as healthy, exit 0) with a stderr warning naming both shards. A prefix
+`--ref` refuses if any matching shard directory cannot be read, skipping
+non-directory 2-hex entries with a note. `--list` skips stray non-record
+entries (such as `.DS_Store`, capped to the first few plus a total count) on
+stderr without failing, lists healthy checkpoints on stdout, reports any
+unreadable, corrupt, unverified, or wrong-filename records on stderr as
+damaged, and exits 1 when partial damage is present. Check
 the receipt and compare the recovered files before relying on them. Keep the
 original tree and Git repository: recovery reconstructs checkpoint files, not a
 Git repository.

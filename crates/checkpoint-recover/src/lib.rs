@@ -45,12 +45,17 @@
 //!    per-directory bound by sharding (same override path, same raise-only
 //!    discipline; an armed walk-role override is recorded on the receipt,
 //!    conditionally). Full 64-hex `--ref` ids read
-//!    `records/<id[..2]>/<id>.json` directly without scanning other records;
-//!    every chosen or listed healthy record passes `assert_supported_schema`,
-//!    `verify_record` (both `id` and `integrity`), and filename/shard binding
-//!    (`record/misfiled`). Prefix `--ref` and `--list` skip non-record stray
-//!    entries without failing and isolate unreadable or damaged records so
-//!    healthy checkpoints stay reachable.
+//!    `records/<id[..2]>/<id>.json` directly without scanning other records,
+//!    falling back to other shards only after a miss so a valid record moved
+//!    to the wrong shard stays recoverable with a warning. Every record
+//!    chosen by full or prefix `--ref`, or listed as healthy by `--list`,
+//!    passes `assert_supported_schema`, `verify_record` (both `id` and
+//!    `integrity`), and filename binding (`record/misfiled`). Prefix `--ref`
+//!    refuses if any matching shard directory cannot be read, skips
+//!    non-directory 2-hex entries with a note, and skips non-record stray
+//!    entries (bounded to the first few plus a total count) without failing;
+//!    `--list` isolates unreadable or damaged records so healthy checkpoints
+//!    stay reachable.
 //! 3. **setuid/setgid bits are stripped by default.** A recovered tree must
 //!    not hand the operator privileged executables minted by a store they
 //!    did not write. The sticky bit survives (it is not privilege
@@ -101,8 +106,8 @@
 //!   unknown/extra args tolerated), `path.resolve` semantics, and the
 //!   [`cli::run`] entry point (exit codes 0/1/2).
 //! - [`store`] — resilient record discovery (`--list` walk), direct/prefix
-//!   ref resolution with record verification (schema major, hashes, filename/
-//!   shard binding), and content-addressed blob reads
+//!   ref resolution with record verification (schema major, hashes, filename
+//!   binding, wrong-shard warnings), and content-addressed blob reads
 //!   (`BLOB CORRUPT: <hash> hashes to <actual>`).
 //! - [`recover`] — the recovery loop: manifest decode, per-entry file/link
 //!   handling with per-entry failure isolation, size/mode discipline, and

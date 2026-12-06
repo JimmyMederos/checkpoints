@@ -91,17 +91,85 @@ impl fmt::Display for SkippedEntry {
     }
 }
 
+/// Maximum number of individual `skipped:` stray-entry lines retained and
+/// printed before summarizing the remaining count.
+pub const MAX_SKIPPED_SHOWN: usize = 10;
+
 /// Complete result of a resilient `records/` scan (`--list`).
 #[derive(Debug, Clone, Default)]
 pub struct RecordListing {
     /// Verified healthy records, sorted stably by `String(ts)`.
     pub rows: Vec<RecordRow>,
-    /// Unreadable, corrupt, unverified, or misfiled records and shards,
-    /// sorted by `rel_path`.
+    /// Non-fatal warnings for healthy records that remain recoverable despite
+    /// a layout issue (such as a valid record filed in the wrong shard),
+    /// sorted deterministically.
+    pub warnings: Vec<String>,
+    /// Unreadable, corrupt, unverified, or wrong-filename records and
+    /// unreadable 2-hex shards, sorted by `rel_path`.
     pub damaged: Vec<DamagedRecord>,
-    /// Non-record-shaped stray entries skipped without failing, sorted by
-    /// `rel_path`.
+    /// Up to [`MAX_SKIPPED_SHOWN`] lexicographically first non-record-shaped
+    /// stray entries skipped without failing.
     pub skipped: Vec<SkippedEntry>,
+    /// Total number of stray entries skipped (may exceed `skipped.len()`).
+    pub skipped_total: usize,
+}
+
+/// Bounded, deterministic collector of skipped stray entries: keeps the
+/// lexicographically first [`MAX_SKIPPED_SHOWN`] entries plus the total count
+/// so huge stray directories never flood stderr or retain unbounded strings.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SkippedCollector {
+    shown: Vec<SkippedEntry>,
+    total: usize,
+}
+
+impl SkippedCollector {
+    pub(super) fn push(&mut self, rel_path: String, reason: impl Into<String>) {
+        self.total += 1;
+        let entry = SkippedEntry {
+            rel_path,
+            reason: reason.into(),
+        };
+        if self.shown.len() < MAX_SKIPPED_SHOWN {
+            self.shown.push(entry);
+            self.shown.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        } else if entry.rel_path < self.shown[MAX_SKIPPED_SHOWN - 1].rel_path {
+            self.shown[MAX_SKIPPED_SHOWN - 1] = entry;
+            self.shown.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<SkippedEntry>, usize) {
+        (self.shown, self.total)
+    }
+
+    pub(super) fn into_lines(self) -> Vec<String> {
+        let mut lines: Vec<String> = self.shown.iter().map(ToString::to_string).collect();
+        if self.total > self.shown.len() {
+            let omitted = self.total - self.shown.len();
+            lines.push(format!(
+                "skipped: ... and {omitted} more stray entries ({} skipped in total)",
+                self.total
+            ));
+        }
+        lines
+    }
+}
+
+/// Render bounded `skipped:` stray-entry lines for stderr (first
+/// [`MAX_SKIPPED_SHOWN`] plus a count line when more were skipped).
+pub fn render_skipped(skipped: &[SkippedEntry], total: usize) -> String {
+    let mut out = String::new();
+    for entry in skipped {
+        out.push_str(&format!("{entry}\n"));
+    }
+    if total > skipped.len() {
+        let omitted = total - skipped.len();
+        out.push_str(&format!(
+            "skipped: ... and {omitted} more stray entries ({total} skipped in total)\n"
+        ));
+    }
+    out
 }
 
 /// Result of resolving `--ref <reference>`: the verified record plus any
