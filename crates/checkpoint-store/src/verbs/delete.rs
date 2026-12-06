@@ -2,13 +2,13 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::{head_storage, name_is_current, StoreReader};
 
-use crate::lock::with_lock;
+use crate::journal::CommandJournal;
+use crate::lock::with_history_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
 use super::mutation::{
-    append_command, crash_point, head_state, heads_reader, heads_store, journal, lock_notice_rows,
-    VerbClock,
+    append_command, crash_point, head_state, heads_store, lock_notice_rows, VerbClock,
 };
 
 /// What [`delete_head`] hands back.
@@ -34,9 +34,10 @@ pub fn delete_head<F: VerbClock>(
     force: bool,
 ) -> Result<DeleteReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "delete-head", |lock| {
+    with_history_lock(&root, publisher.rooted(), "delete-head", |lock| {
         let heads = heads_store(publisher, now.clone());
-        let heads_r = heads_reader(publisher);
+        let reader = StoreReader::from_authority(&root, publisher.rooted())?;
+        let heads_r = &reader.heads;
 
         // The read comes FIRST: an absent name propagates head/missing
         // before any guard speaks.
@@ -48,7 +49,6 @@ pub fn delete_head<F: VerbClock>(
                 JsonObject::new(),
             )
         })?;
-        let reader = StoreReader::new(&root);
         let current = reader.heads.current().map_err(flatten)?;
         let all = heads_r.list().map_err(flatten)?;
 
@@ -91,17 +91,18 @@ pub fn delete_head<F: VerbClock>(
             .map(|bytes| JsonValue::Int(bytes as i64))
             .unwrap_or(JsonValue::Null);
 
-        let before = head_state(&heads_r, &[name])?;
+        let journal = CommandJournal::on_publisher(publisher, now.clone())?;
+        let before = head_state(heads_r, &[name])?;
         let deleted = heads.delete(name)?;
 
         crash_point("delete:head-removed-journal-unwritten");
 
         append_command(
-            &journal(&root, now.clone()),
+            &journal,
             "delete",
             format!("delete of head \"{name}\""),
             before,
-            head_state(&heads_r, &[name])?,
+            head_state(heads_r, &[name])?,
         )?;
 
         Ok(DeleteReceipt {

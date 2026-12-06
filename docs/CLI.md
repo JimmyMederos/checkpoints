@@ -47,9 +47,9 @@ lock or reads a tree. `ws new` there always checks out with git (the slower
 path), and a run that stops part way stays `creating` until it can be
 resumed on Windows.
 
-On macOS only `init`, `save`, `load`, `restore-files` and the commands that
-only read (`heads`,
-`log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
+On macOS only `init`, `save`, `load`, `restore-files`,
+`undo`, `redo`, `fork`, `delete`, `overwrite` and the commands that only read
+(`heads`, `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) are executed; every other command refuses
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree (its `--help` still prints). `checkpoint-recover --out` and

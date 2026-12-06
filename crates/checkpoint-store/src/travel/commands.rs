@@ -1,12 +1,12 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
-use checkpoint_history::records::{EntryState, RecordStoreReader};
+use checkpoint_history::records::EntryState;
 use checkpoint_history::{capture_provenance, StoreReader};
 
 use crate::heads::HeadStore;
 use crate::journal::{assert_reversible, describe_entry, CommandJournal};
-use crate::lock::with_lock;
+use crate::lock::with_history_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 use crate::verbs::{head_state, VerbClock};
@@ -19,10 +19,9 @@ use super::plan::js_truthy;
 /// the revived head name. This runs after snapshot application and before the
 /// rewind journal row is appended.
 fn resurrection_notices(
-    root: &std::path::Path,
+    reader: &StoreReader,
     receipt: &ApplyReceipt,
 ) -> Result<Vec<JsonObject>, CheckpointError> {
-    let reader = StoreReader::new(root);
     let mut notices = Vec::new();
     for step in &receipt.applied {
         if !matches!(step.action, "created" | "moved") {
@@ -46,7 +45,7 @@ fn resurrection_notices(
             continue;
         }
         let provenance = capture_provenance(
-            &reader,
+            reader,
             entry.record.as_ref().expect("present entry has record"),
         )
         .map_err(flatten)?;
@@ -98,12 +97,10 @@ pub fn undo<F: VerbClock>(
     escalate: bool,
 ) -> Result<UndoReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "undo", |_| {
-        let paths = publisher.paths();
+    with_history_lock(&root, publisher.rooted(), "undo", |_| {
         let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
-        let heads_reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
-        let records = RecordStoreReader::new(&paths.records_dir);
-        let journal = CommandJournal::new(&root).with_now_epoch_ms(now.clone());
+        let reader = StoreReader::from_authority(&root, publisher.rooted())?;
+        let journal = CommandJournal::on_publisher(publisher, now.clone())?;
 
         // ANTI-CRUTCH LAW: depth 1 is instant; a CONSECUTIVE undo
         // does not silently step further back — it hands over the journal so
@@ -163,9 +160,9 @@ pub fn undo<F: VerbClock>(
             )
         })?;
 
-        let receipt = apply_head_state(&heads, &heads_reader, &records, &root, &inverse)?;
+        let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &inverse)?;
         let tips = resurrection_tips(&receipt.applied);
-        let notices = resurrection_notices(&root, &receipt)?;
+        let notices = resurrection_notices(&reader, &receipt)?;
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -221,12 +218,10 @@ pub struct RedoReceipt {
 /// snapshot and journal the redo row.
 pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "redo", |_| {
-        let paths = publisher.paths();
+    with_history_lock(&root, publisher.rooted(), "redo", |_| {
         let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
-        let heads_reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
-        let records = RecordStoreReader::new(&paths.records_dir);
-        let journal = CommandJournal::new(&root).with_now_epoch_ms(now.clone());
+        let reader = StoreReader::from_authority(&root, publisher.rooted())?;
+        let journal = CommandJournal::on_publisher(publisher, now.clone())?;
 
         let target = journal.redo_target()?;
         let target = match target {
@@ -339,9 +334,9 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
                 )
             })?;
 
-        let receipt = apply_head_state(&heads, &heads_reader, &records, &root, &forward)?;
+        let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &forward)?;
         let tips = resurrection_tips(&receipt.applied);
-        let notices = resurrection_notices(&root, &receipt)?;
+        let notices = resurrection_notices(&reader, &receipt)?;
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));

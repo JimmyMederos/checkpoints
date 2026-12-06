@@ -4,13 +4,14 @@ use checkpoint_history::records::EntryState;
 use checkpoint_history::{capture_provenance, Resolution, StoreReader};
 
 use crate::heads::{CreateOptions, MoveOptions};
-use crate::lock::with_lock;
+use crate::journal::CommandJournal;
+use crate::lock::with_history_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
 use super::mutation::{
-    append_command, crash_point, head_state, heads_reader, heads_store, journal, lock_notice_rows,
-    records_reader, rescue_head_name, VerbClock, REWIND_CONFIRM_LIMIT,
+    append_command, crash_point, head_state, heads_store, lock_notice_rows, rescue_head_name,
+    VerbClock, REWIND_CONFIRM_LIMIT,
 };
 
 /// Arguments of [`overwrite_head`]. `reason` rides the head move
@@ -56,12 +57,12 @@ pub fn overwrite_head<F: VerbClock>(
     args: &OverwriteArgs<'_>,
 ) -> Result<OverwriteReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "overwrite", |lock| {
+    with_history_lock(&root, publisher.rooted(), "overwrite", |lock| {
         let heads = heads_store(publisher, now.clone());
-        let heads_r = heads_reader(publisher);
-        let records = records_reader(publisher);
 
-        let reader = StoreReader::new(&root);
+        let reader = StoreReader::from_authority(&root, publisher.rooted())?;
+        let heads_r = &reader.heads;
+        let records = &reader.records;
         let from = reader.resolve(Some(args.target_record)).map_err(flatten)?;
 
         // head/missing propagates before anything else about the move.
@@ -166,7 +167,8 @@ pub fn overwrite_head<F: VerbClock>(
         }
 
         // TWO head effects; the snapshot carries BOTH.
-        let before_state = head_state(&heads_r, &[args.name, &rescue])?;
+        let journal = CommandJournal::on_publisher(publisher, now.clone())?;
+        let before_state = head_state(heads_r, &[args.name, &rescue])?;
         let rescue_head = heads.create(
             &rescue,
             &losing_tip,
@@ -190,11 +192,11 @@ pub fn overwrite_head<F: VerbClock>(
         crash_point("overwrite:head-moved-journal-unwritten");
 
         append_command(
-            &journal(&root, now.clone()),
+            &journal,
             "overwrite",
             format!("overwrite of {}", args.name),
             before_state,
-            head_state(&heads_r, &[args.name, &rescue])?,
+            head_state(heads_r, &[args.name, &rescue])?,
         )?;
 
         let mut notices = lock_notice_rows(lock);

@@ -88,14 +88,14 @@ pub(super) fn take_guard(
 }
 
 impl StoreLock {
-    /// Plain-path contention read: like [`Self::read_owner`] but ALSO pins
+    /// Read the contended stamp and pin
     /// the inode the verdict was read from, so a later reclaim removes
     /// exactly that lock. The GC (authority-bound) path carries its own
     /// witness and gets `None` here.
     pub(super) fn observe_owner(
         &self,
     ) -> Result<(Option<OwnerStamp>, Option<checkpoint_fs::RemovalWitness>), CheckpointError> {
-        if self.authority.is_some() {
+        if self.gc_custody {
             return Ok((self.read_owner()?, None));
         }
         let unreadable = || OwnerStamp {
@@ -107,7 +107,7 @@ impl StoreLock {
             boot_id: None,
             unreadable: true,
         };
-        let authority = PlatformRootedDir::open(&self.root)?;
+        let authority = self.open_root()?;
         match authority.witness_regular_file(LOCK_FILE) {
             Ok(None) => Ok((None, None)),
             Ok(Some(witness)) => match witness.read_bounded(STAMP_BUDGET.bytes) {
@@ -130,7 +130,7 @@ impl StoreLock {
         &mut self,
         judged: Option<checkpoint_fs::RemovalWitness>,
     ) -> Result<bool, CheckpointError> {
-        if self.authority.is_some() {
+        if self.gc_custody {
             self.remove_lock_file()?;
             return Ok(true);
         }
@@ -147,7 +147,7 @@ impl StoreLock {
             ));
         };
         pause_point("lock:stale-judged-before-reclaim");
-        let authority = PlatformRootedDir::open(&self.root)?;
+        let authority = self.open_root()?;
         #[cfg(target_os = "macos")]
         if !self.bootstrap_admitted {
             crate::init::require_apfs_store(&authority)?;
@@ -181,13 +181,29 @@ impl StoreLock {
             authority.revalidate_binding()?;
             #[cfg(target_os = "macos")]
             crate::init::require_apfs_store(authority)?;
+            if self.gc_custody {
+                let _guard = take_guard(authority, self.guard_wait())?;
+                return if let Some(witness) =
+                    authority.create_file_exclusive_durable(LOCK_FILE, payload)?
+                {
+                    Ok(ClaimOutcome::Acquired(Some(witness)))
+                } else {
+                    Ok(ClaimOutcome::Held)
+                };
+            }
+            let staging = try_staging_name(default_source().as_ref(), "lock")?;
+            let options = PublishOptions::DURABLE;
+            let staged = authority.stage_named_publication("tmp", &staging, payload, options)?;
             let _guard = take_guard(authority, self.guard_wait())?;
-            return if let Some(witness) =
-                authority.create_file_exclusive_durable(LOCK_FILE, payload)?
-            {
-                Ok(ClaimOutcome::Acquired(Some(witness)))
-            } else {
-                Ok(ClaimOutcome::Held)
+            return match staged.promote_noreplace("", LOCK_FILE, options) {
+                Ok(_) => match authority.witness_regular_file(LOCK_FILE)? {
+                    Some(witness) if witness.read_bounded(STAMP_BUDGET.bytes)? == payload => {
+                        Ok(ClaimOutcome::Acquired(Some(witness)))
+                    }
+                    _ => Ok(ClaimOutcome::Held),
+                },
+                Err(error) if error.code == "EEXIST" => Ok(ClaimOutcome::Held),
+                Err(error) => Err(error),
             };
         }
         // Staging rides the platform-selected rooted authority: exclusive
@@ -257,13 +273,7 @@ impl StoreLock {
     /// `#readOwner`: absent = `None`; ANY read or
     /// parse failure = an UNREADABLE lock (fail-safe, never "no lock here").
     pub(super) fn read_owner(&self) -> Result<Option<OwnerStamp>, CheckpointError> {
-        let opened;
-        let authority = if let Some(authority) = &self.authority {
-            authority
-        } else {
-            opened = PlatformRootedDir::open(&self.root)?;
-            &opened
-        };
+        let authority = self.open_root()?;
         match authority.read_file_bounded(LOCK_FILE, STAMP_BUDGET) {
             Ok(None) => Ok(None),
             Ok(Some(bytes)) => Ok(Some(parse_stamp(&bytes))),
@@ -287,11 +297,6 @@ impl StoreLock {
         &self,
         judged: Option<&checkpoint_fs::RemovalWitness>,
     ) -> Option<u64> {
-        if self.authority.is_some() {
-            // An unreadable authority-bound lock is never reclaimed from
-            // ambient metadata; fail closed instead of crossing roots.
-            return None;
-        }
         // Age comes from the SAME pinned inode the reclaim will remove, not
         // from a by-name stat that could describe a replacement lock.
         let modified_ms = judged?.modified_ms();

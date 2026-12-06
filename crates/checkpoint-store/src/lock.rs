@@ -227,6 +227,7 @@ pub struct StoreLock {
     authority: Option<PlatformRootedDir>,
     #[cfg(target_os = "macos")]
     bootstrap_admitted: bool,
+    gc_custody: bool,
     lock_witness: Option<checkpoint_fs::RemovalWitness>,
     /// While a waiting acquire is running: when its budget ends. A guard
     /// wait is capped at what is left of it.
@@ -257,6 +258,7 @@ impl StoreLock {
             authority: None,
             #[cfg(target_os = "macos")]
             bootstrap_admitted: false,
+            gc_custody: false,
             lock_witness: None,
             deadline: None,
         })
@@ -268,7 +270,15 @@ impl StoreLock {
     ) -> Result<Self, CheckpointError> {
         let mut lock = Self::new(root)?;
         lock.authority = Some(authority.try_clone()?);
+        lock.gc_custody = true;
         Ok(lock)
+    }
+
+    fn open_root(&self) -> Result<PlatformRootedDir, CheckpointError> {
+        match &self.authority {
+            Some(authority) => authority.try_clone(),
+            None => PlatformRootedDir::open(&self.root),
+        }
     }
 
     /// Override the local host identity so tests can deterministically
@@ -479,18 +489,18 @@ impl StoreLock {
             self.push_not_ours_notice(&owner);
             return Ok(false);
         }
-        if self.authority.is_some() {
+        if self.gc_custody {
             self.remove_lock_file()?;
             return Ok(true);
         }
-        // PLAIN PATH: the name-level comparison above is only a pre-check —
+        // RELEASE: the name-level comparison above is only a pre-check —
         // between it and an unlink-by-name a slower contender (which judged
         // the previous lock stale) can swap in its own fresh lock, and a
         // by-name unlink would delete THAT holder's lock (two holders). So
         // removal is bound to the inode witnessed at claim time: its bytes
         // must still be our stamp, and the rename into the removal
         // transition re-checks that the name still denotes that same inode.
-        let authority = PlatformRootedDir::open(&self.root)?;
+        let authority = self.open_root()?;
         let witness = match self.lock_witness.take() {
             Some(witness) => Some(witness),
             None => authority.witness_regular_file(LOCK_FILE)?,
@@ -636,6 +646,17 @@ pub(crate) fn with_bootstrap_lock<T>(
         ..lock
     };
     with_prepared_lock(lock, "open-store", None, f)
+}
+
+pub(crate) fn with_history_lock<T>(
+    root: &Path,
+    authority: &PlatformRootedDir,
+    command: &str,
+    f: impl FnOnce(&StoreLock) -> Result<T, CheckpointError>,
+) -> Result<T, CheckpointError> {
+    let mut lock = StoreLock::new(root)?;
+    lock.authority = Some(authority.try_clone()?);
+    with_prepared_lock(lock, command, lock_wait(), f)
 }
 
 fn with_prepared_lock<T>(

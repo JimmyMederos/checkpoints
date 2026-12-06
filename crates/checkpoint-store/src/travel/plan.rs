@@ -235,11 +235,9 @@ pub fn assert_targets_survive(
                 (
                     "recover",
                     JsonValue::from(
-                        "the heavy surface is the one that navigates: `ckpt heads` lists \
-                         every save file that still exists and `ckpt journal --all` shows \
-                         the whole history. Retired undo history cannot be re-entered — what a \
-                         head still names is kept forever, and that is what is left to choose \
-                         from.",
+                        "Inspect this store's heads and full journal to choose a checkpoint \
+                         that a head still reaches. Retired undo history cannot be recovered \
+                         from this store.",
                     ),
                 ),
             ]),

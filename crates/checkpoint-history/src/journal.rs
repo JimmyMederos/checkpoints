@@ -174,7 +174,8 @@ pub struct JournalReader {
 }
 
 impl JournalReader {
-    pub(crate) fn from_authority(
+    /// Bind reads to a store root the caller already holds.
+    pub fn from_authority(
         authority: &checkpoint_fs::PlatformRootedDir,
         store_root: impl AsRef<Path>,
     ) -> Result<Self, checkpoint_format::CheckpointError> {

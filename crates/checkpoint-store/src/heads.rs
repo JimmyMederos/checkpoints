@@ -38,19 +38,16 @@
 //!
 //! # Durable-write discipline
 //!
-//! Every write flows through
+//! Head and current-pointer publication flows through
 //! `crate::record::durable_write_via_tmp_verified`: staging under the
 //! rooted authority's `tmp/`, exclusive create, file fsync, promote rename,
 //! destination-dir fsync — WITH a content expectation whose sha256 is
 //! computed from the bytes BEFORE staging, so each receipt certifies the
-//! promoted bytes at the final name.
+//! promoted bytes at the final name. Deletion unlinks through a held
+//! `heads/` handle and syncs that directory before the journal can advance.
 //!
 //! # Notes
 //!
-//! - **delete removal primitive**: checkpoint-fs exposes no unlink on its
-//!   rooted authority (the same gap `crate::lock` documents), so
-//!   the force-rm runs through `std::fs::remove_file` on a path INSIDE the
-//!   witnessed store root after the name gate and read-back.
 //! - **read validation**: a non-object head file
 //!   refuses typed `head/bad-shape`. Unknown extra fields ARE
 //!   preserved verbatim through moves/promotions, exactly like an object
@@ -159,15 +156,16 @@ impl<'a> HeadStore<'a> {
     /// A head is the file spelled EXACTLY by its name. Where `heads/` may
     /// fold case (case-insensitive APFS, NTFS), opening `heads/MAIN.json`
     /// finds `heads/main.json`: a read would hand head `main` to a caller
-    /// that asked for `MAIN`, and a write would replace it. So when the
-    /// directory may fold, a file found by its name counts only if that
+    /// that asked for `MAIN`, and a write would replace it. On macOS even
+    /// case-sensitive volumes can match normalized names. Where aliasing is
+    /// possible, a file found by its name counts only if that
     /// exact spelling is among the directory's entries; otherwise this
     /// refuses `head/name-alias`. The head's contents are not compared with
     /// its filename (STORE-FORMAT V10: that mismatch is never refused), and a
     /// directory that cannot fold is not listed at all.
     fn refuse_alias(&self, name: &str, rel: &str) -> Result<(), CheckpointError> {
         let rooted = self.publisher.rooted();
-        if !rooted.dir_name_semantics("heads").folds_boundaries() {
+        if !cfg!(target_os = "macos") && !rooted.dir_name_semantics("heads").folds_boundaries() {
             return Ok(());
         }
         let file = rel.strip_prefix("heads/").unwrap_or(rel);
@@ -180,9 +178,8 @@ impl<'a> HeadStore<'a> {
         Err(refusal(
             "head/name-alias",
             format!(
-                "head {name} would be the file of another head whose name differs only in \
-                 case: this filesystem treats the two names as one. Choose a name that \
-                 differs in more than case."
+                "head {name} resolves to a file with a different spelling on this filesystem. \
+                 Choose a name the filesystem treats as distinct."
             ),
             JsonObject::from([
                 ("name", JsonValue::from(name)),
@@ -432,22 +429,11 @@ impl<'a> HeadStore<'a> {
     /// the verbs journal around this, never inside it.
     pub fn delete(&self, name: &str) -> Result<JsonObject, CheckpointError> {
         let head = self.read_raw(name)?;
-        // Name gate already ran inside read_raw; resolve the witnessed path
-        // (fs-lane divergence: std remove_file, see module doc — the same
-        // precedent lock.rs set for hard_link/remove_file effects).
-        let target = self.publisher.paths().heads_dir.join(head_filename(name)?);
-        match std::fs::remove_file(&target) {
-            Ok(()) => {}
-            // rm(..., {force: true}): a vanished name is success.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(checkpoint_fs::error::io(
-                    e,
-                    "remove head",
-                    &target.display().to_string(),
-                ));
-            }
-        }
+        let root = self.publisher.rooted();
+        root.revalidate_binding()?;
+        let heads = root.open_child_root("heads")?;
+        heads.remove_entry(&head_filename(name)?)?;
+        heads.sync_held_directory()?;
         Ok(head)
     }
 

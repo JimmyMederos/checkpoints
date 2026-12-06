@@ -19,6 +19,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
+use checkpoint_reconcile::describe::interrupted_restore_advice_for_history;
 pub use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::restore_command::recorded_root_for_advice;
 use checkpoint_reconcile::{
@@ -147,7 +148,12 @@ fn blocked(
     prior: &RestoreIntent,
     store_root: &Path,
 ) -> CheckpointError {
-    let advice = interrupted_restore_advice(prior, &control_dir(store_root));
+    let control = control_dir(store_root);
+    let advice = if code == "head/interrupted-restore-present" {
+        interrupted_restore_advice_for_history(prior, &control)
+    } else {
+        interrupted_restore_advice(prior, &control)
+    };
     let mut detail = JsonObject::from([
         ("recover", JsonValue::from(advice.recover.as_str())),
         ("root", root_detail(&prior.root)),

@@ -22,7 +22,8 @@
 //! and `--sync` (Windows has no filesystem barrier to give it).
 //!
 //! On macOS the descriptor backend is new, and the gate is an allow list of
-//! whole verbs: `init`, `save`, `load`, `restore-files` and the verbs that
+//! whole verbs: `init`, `save`, `load`, `restore-files`, the history verbs
+//! (`undo`, `redo`, `fork`, `delete`, `overwrite`), and the verbs that
 //! only read the store or the tree (`heads`, `log`, `journal`, `show`,
 //! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
 //! and `restore-files` require an APFS destination and admit previews and
@@ -71,6 +72,11 @@ const MACOS_VERBS: &[&str] = &[
     "save",
     "load",
     "restore-files",
+    "undo",
+    "redo",
+    "fork",
+    "delete",
+    "overwrite",
     "heads",
     "log",
     "journal",
@@ -101,11 +107,6 @@ const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
         "workspace verbs create, replace and delete directory trees, and those safety \
          checks are proven on Linux only",
     ),
-    ("fork", MACOS_CHANGES_STORE),
-    ("delete", MACOS_CHANGES_STORE),
-    ("overwrite", MACOS_CHANGES_STORE),
-    ("undo", MACOS_CHANGES_STORE),
-    ("redo", MACOS_CHANGES_STORE),
     ("gc", MACOS_CHANGES_STORE),
     ("upgrade", MACOS_CHANGES_STORE),
 ];
@@ -114,7 +115,7 @@ const MACOS_WRITES_TREES: &str =
     "its file selection or publication path has not been reviewed for macOS";
 
 const MACOS_CHANGES_STORE: &str =
-    "changing heads, the journal or the store's objects on macOS is not reviewed yet";
+    "store-wide collection and migration have not been reviewed for macOS";
 
 const MACOS_GENERAL_WHY: &str = "it is not reviewed for macOS yet";
 
@@ -195,8 +196,8 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on macOS, `ckpt init`, `ckpt save`, `ckpt load`, `ckpt restore-files` and \
-                     the verbs that only read (heads, log, journal, show, graph, diff, \
+                    "on macOS, init, save, load, restore-files, undo, redo, fork, delete, \
+                     overwrite and the verbs that only read (heads, log, journal, show, graph, diff, \
                      size-report, verify, ids, reachability) run. Restore destinations must be APFS",
                 ),
             ),
@@ -371,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_runs_init_save_the_reading_verbs_and_apfs_restore_verbs() {
+    fn macos_runs_init_save_history_reading_and_apfs_restore_verbs() {
         for words in [
             &["init"][..],
             &["init", "--project", "webapp"],
@@ -381,6 +382,11 @@ mod tests {
             &["load", "main", "--dry-run"],
             &["restore-files", "main", "--yes"],
             &["restore-files", "main", "--dry-run"],
+            &["undo", "--escalate"],
+            &["redo"],
+            &["fork", "main", "side", "--load", "--yes"],
+            &["delete", "side", "--force"],
+            &["overwrite", "side", "main", "--yes"],
             &["heads"],
             &["log"],
             &["journal"],
@@ -408,11 +414,6 @@ mod tests {
             &["restore", "main"],
             &["materialize", "main", "--into", "x"],
             &["prove"],
-            &["fork", "x"],
-            &["delete", "x"],
-            &["overwrite", "x"],
-            &["undo"],
-            &["redo"],
             &["gc"],
             &["upgrade"],
             &["ws"],
