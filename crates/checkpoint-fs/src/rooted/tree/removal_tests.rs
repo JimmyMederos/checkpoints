@@ -18,6 +18,12 @@ thread_local! {
     static BEFORE_STEP: RefCell<Option<(&'static str, StepHook)>> = const { RefCell::new(None) };
 }
 
+fn arm_step(op: &'static str, action: impl FnOnce() -> io::Result<()> + 'static) {
+    BEFORE_STEP.with(|slot| {
+        assert!(slot.borrow_mut().replace((op, Box::new(action))).is_none());
+    });
+}
+
 pub(super) fn before_step(op: &str) -> io::Result<()> {
     let hook = BEFORE_STEP.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -54,15 +60,10 @@ impl Fixture {
         let root = PlatformRootedDir::open(&self.0).unwrap();
         let witness = root.witness_regular_file(CANONICAL).unwrap().unwrap();
         let path = self.0.clone();
-        BEFORE_STEP.with(|slot| {
-            *slot.borrow_mut() = Some((
-                op,
-                Box::new(move || {
-                    assert!(!path.join(CANONICAL).exists());
-                    assert_eq!(fs::read(path.join(QUARANTINE)).unwrap(), ORIGINAL);
-                    action(&path)
-                }),
-            ));
+        arm_step(op, move || {
+            assert!(!path.join(CANONICAL).exists());
+            assert_eq!(fs::read(path.join(QUARANTINE)).unwrap(), ORIGINAL);
+            action(&path)
         });
         let result = root.stage_witnessed_removal(CANONICAL, QUARANTINE, &witness);
         assert!(BEFORE_STEP.with(|slot| slot.borrow_mut().take().is_none()));
@@ -108,6 +109,44 @@ fn identity_read_failure_restores_the_witnessed_file() {
     assert_rolled_back("re-witness staged removal", rustix::io::Errno::IO, "EIO");
 }
 
+fn assert_rollback_sync_error(op: &'static str) {
+    let fixture = Fixture::new();
+    let error = fixture.fail_stage_at("verify staged removal", move |path| {
+        let path = path.to_path_buf();
+        arm_step(op, move || {
+            assert_eq!(fs::read(path.join(CANONICAL)).unwrap(), ORIGINAL);
+            assert!(!path.join(QUARANTINE).exists());
+            Err(rustix::io::Errno::IO.into())
+        });
+        Err(rustix::io::Errno::MFILE.into())
+    });
+    assert_eq!(error.code, "fs/removal-recovery-failed");
+    assert_eq!(error.detail.get("moved_back"), Some(&JsonValue::Bool(true)));
+    assert!(
+        error.message.starts_with(&format!(
+            "moved the file back to its original path {CANONICAL:?}, but durability could not be confirmed"
+        )),
+        "{error}"
+    );
+    assert!(error.message.contains(op), "{error}");
+    assert!(
+        error.message.ends_with("Rerun the operation to retry."),
+        "{error}"
+    );
+    assert_eq!(fs::read(fixture.0.join(CANONICAL)).unwrap(), ORIGINAL);
+    assert!(!fixture.0.join(QUARANTINE).exists());
+}
+
+#[test]
+fn rollback_source_sync_failure_reports_the_file_was_restored() {
+    assert_rollback_sync_error("sync removal rollback source");
+}
+
+#[test]
+fn rollback_target_sync_failure_reports_the_file_was_restored() {
+    assert_rollback_sync_error("sync removal rollback target");
+}
+
 #[test]
 fn rollback_reports_quarantine_and_preserves_a_reoccupied_address() {
     let fixture = Fixture::new();
@@ -116,6 +155,10 @@ fn rollback_reports_quarantine_and_preserves_a_reoccupied_address() {
         Err(rustix::io::Errno::IO.into())
     });
     assert_eq!(error.code, "fs/removal-recovery-failed");
+    assert_eq!(
+        error.detail.get("moved_back"),
+        Some(&JsonValue::Bool(false))
+    );
     assert!(error.message.contains(QUARANTINE), "{error}");
     assert_eq!(
         error.detail.get("staged"),

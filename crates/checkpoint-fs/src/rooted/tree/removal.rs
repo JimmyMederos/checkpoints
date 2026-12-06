@@ -129,7 +129,8 @@ impl<D: DirHandle> RootedDir<D> {
     /// durable transition name and verify the moved handle before returning.
     /// On a failure after the rename, restore the witnessed file through the
     /// held parents. If recovery fails, `fs/removal-recovery-failed` names
-    /// both paths and reports the staging and recovery errors.
+    /// both paths and reports the staging and recovery errors. Its `moved_back`
+    /// detail records whether the reverse rename succeeded.
     /// A crash after this step is recoverable with
     /// [`Self::restore_staged_removal`]; no pathname unlink has occurred.
     pub fn stage_witnessed_removal(
@@ -207,14 +208,14 @@ impl<D: DirHandle> RootedDir<D> {
             })?;
         checkpoint_format::seam::pause_point("fs:removal-renamed-before-verify");
         let verify = || {
-            stage_step("sync removal source parent", rel, || dir.sync_dir())?;
-            stage_step("sync staged-removal parent", staged_rel, || {
+            removal_step("sync removal source parent", rel, || dir.sync_dir())?;
+            removal_step("sync staged-removal parent", staged_rel, || {
                 staged_dir.sync_dir()
             })?;
-            let moved = stage_step("verify staged removal", staged_rel, || {
+            let moved = removal_step("verify staged removal", staged_rel, || {
                 staged_dir.open_file_write(staged_name)
             })?;
-            let identity = stage_step("re-witness staged removal", staged_rel, || {
+            let identity = removal_step("re-witness staged removal", staged_rel, || {
                 crate::backend::publication_identity(&moved)
             })?;
             if identity != witness.identity {
@@ -229,7 +230,7 @@ impl<D: DirHandle> RootedDir<D> {
             // The witness still pins the inode. Release the redundant handle
             // so recovery can reopen the staged name even after EMFILE.
             drop(current);
-            match undo_incomplete_removal(
+            let (message, recovery, moved_back) = match undo_incomplete_removal(
                 &dir,
                 name,
                 rel,
@@ -238,21 +239,36 @@ impl<D: DirHandle> RootedDir<D> {
                 staged_rel,
                 witness,
             ) {
-                Ok(()) => error,
-                Err(recovery) => refusal(
-                    "fs/removal-recovery-failed",
+                Ok(()) => return error,
+                Err(RollbackError::MoveBack(recovery)) => (
                     format!(
                         "could not restore {rel:?} from staged removal {staged_rel:?} \
                          ({recovery}) after staging failed ({error})"
                     ),
-                    JsonObject::from([
-                        ("path", JsonValue::from(rel)),
-                        ("staged", JsonValue::from(staged_rel)),
-                        ("stage_error", JsonValue::from(error.code)),
-                        ("recovery_error", JsonValue::from(recovery.code)),
-                    ]),
+                    recovery,
+                    false,
                 ),
-            }
+                Err(RollbackError::Sync(recovery)) => (
+                    format!(
+                        "moved the file back to its original path {rel:?}, but durability \
+                         could not be confirmed ({recovery}) after staging failed ({error}). \
+                         Rerun the operation to retry."
+                    ),
+                    recovery,
+                    true,
+                ),
+            };
+            refusal(
+                "fs/removal-recovery-failed",
+                message,
+                JsonObject::from([
+                    ("path", JsonValue::from(rel)),
+                    ("staged", JsonValue::from(staged_rel)),
+                    ("stage_error", JsonValue::from(error.code)),
+                    ("recovery_error", JsonValue::from(recovery.code)),
+                    ("moved_back", JsonValue::Bool(moved_back)),
+                ]),
+            )
         })
     }
 
@@ -494,7 +510,7 @@ impl<D: DirHandle> RootedDir<D> {
     }
 }
 
-fn stage_step<T>(
+fn removal_step<T>(
     op: &'static str,
     path: &str,
     action: impl FnOnce() -> io::Result<T>,
@@ -512,6 +528,11 @@ fn removal_identity_changed(path: &str) -> CheckpointError {
     )
 }
 
+enum RollbackError {
+    MoveBack(CheckpointError),
+    Sync(CheckpointError),
+}
+
 fn undo_incomplete_removal<D: DirHandle>(
     dir: &D,
     name: &OsStr,
@@ -520,27 +541,30 @@ fn undo_incomplete_removal<D: DirHandle>(
     staged_name: &OsStr,
     staged_rel: &str,
     witness: &RemovalWitness,
-) -> Result<(), CheckpointError> {
+) -> Result<(), RollbackError> {
     // Use a read-only reopen: recovery does not require the write access
     // needed for a StagedRemoval token.
-    let moved = staged_dir
-        .open_file(staged_name)
-        .map_err(|e| io_err(e, "open staged removal for rollback", staged_rel))?;
-    if !same_file(&moved, &witness.file)
-        .map_err(|e| io_err(e, "witness staged removal for rollback", staged_rel))?
-    {
-        return Err(removal_identity_changed(staged_rel));
+    let moved = staged_dir.open_file(staged_name).map_err(|e| {
+        RollbackError::MoveBack(io_err(e, "open staged removal for rollback", staged_rel))
+    })?;
+    if !same_file(&moved, &witness.file).map_err(|e| {
+        RollbackError::MoveBack(io_err(e, "witness staged removal for rollback", staged_rel))
+    })? {
+        return Err(RollbackError::MoveBack(removal_identity_changed(
+            staged_rel,
+        )));
     }
     staged_dir
         .rename_noreplace(staged_name, dir, name)
-        .map_err(|e| io_err(e, "roll back staged removal", rel))?;
-    let staged_sync = staged_dir
-        .sync_dir()
-        .map_err(|e| io_err(e, "sync removal rollback source", staged_rel));
-    let canonical_sync = dir
-        .sync_dir()
-        .map_err(|e| io_err(e, "sync removal rollback target", rel));
-    staged_sync.and(canonical_sync).map(|_| ())
+        .map_err(|e| RollbackError::MoveBack(io_err(e, "roll back staged removal", rel)))?;
+    let staged_sync = removal_step("sync removal rollback source", staged_rel, || {
+        staged_dir.sync_dir()
+    });
+    let canonical_sync = removal_step("sync removal rollback target", rel, || dir.sync_dir());
+    staged_sync
+        .and(canonical_sync)
+        .map(|_| ())
+        .map_err(RollbackError::Sync)
 }
 
 /// The protocol for a filesystem that cannot move a name aside: look at the
