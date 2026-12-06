@@ -21,12 +21,13 @@
 //! staging's mode does not keep another process from planting one there),
 //! and `--sync` (Windows has no filesystem barrier to give it).
 //!
-//! On macOS the descriptor backend is new, and the gate is an allow list of
-//! whole verbs: `init`, `save`, `load`, `restore-files` and the verbs that
+//! On macOS the descriptor backend is new, and the gate allows
+//! `init`, `save`, `load`, `restore-files` and the verbs that
 //! only read the store or the tree (`heads`, `log`, `journal`, `show`,
 //! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
 //! and `restore-files` require an APFS destination and admit previews and
-//! recovery. Every other verb refuses until its macOS review lands.
+//! recovery. Workspaces admit registry-only `list`, `path` and `release`.
+//! Every other verb or workspace mode refuses until its macOS review lands.
 //!
 //! The refusal is decided from the command line alone, ahead of store
 //! discovery, so it cannot be skipped by a store that has workspaces in it or
@@ -98,8 +99,7 @@ const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
     ),
     (
         "ws",
-        "workspace verbs create, replace and delete directory trees, and those safety \
-         checks are proven on Linux only",
+        "this workspace subcommand has not been reviewed for macOS",
     ),
     ("fork", MACOS_CHANGES_STORE),
     ("delete", MACOS_CHANGES_STORE),
@@ -117,6 +117,9 @@ const MACOS_CHANGES_STORE: &str =
     "changing heads, the journal or the store's objects on macOS is not reviewed yet";
 
 const MACOS_GENERAL_WHY: &str = "it is not reviewed for macOS yet";
+
+/// The macOS workspace subcommands and the extra flags each admits.
+const MACOS_WS_MODES: &[(&str, &[&str])] = &[("list", &[]), ("path", &[]), ("release", &["undo"])];
 
 /// The `ws` subcommands Windows runs.
 const WINDOWS_WS_SUBCOMMANDS: &[&str] = &["new", "list", "status", "path", "release", "verify"];
@@ -167,22 +170,36 @@ pub(crate) fn refuse_unsupported_verbs_on(
     }
 }
 
-/// macOS: an allow list of whole verbs.
+/// macOS: an allow list of verbs and workspace modes.
 fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
     let verb = parsed.command.as_str();
     if MACOS_VERBS.contains(&verb) {
         return Ok(());
     }
-    let why = MACOS_REFUSED_WHY
+    let mut why = MACOS_REFUSED_WHY
         .iter()
         .find(|(name, _)| *name == verb)
         .map_or(MACOS_GENERAL_WHY, |(_, why)| *why);
     let sub = (verb == "ws")
         .then(|| parsed.positional.first().map(String::as_str))
         .flatten();
-    let what = match sub {
-        Some(sub) => format!("`ckpt ws {sub}`"),
-        None => format!("`ckpt {verb}`"),
+    let flag = if let Some((_, modes)) = MACOS_WS_MODES.iter().find(|(name, _)| Some(*name) == sub)
+    {
+        let Some((flag, _)) = parsed.flags.iter().find(|(flag, _)| {
+            let flag = flag.as_str();
+            !crate::help::COMMON_FLAGS.contains(&flag) && flag != "help" && !modes.contains(&flag)
+        }) else {
+            return Ok(());
+        };
+        why = "this workspace mode has not been reviewed for macOS";
+        Some(flag.as_str())
+    } else {
+        None
+    };
+    let what = match (sub, flag) {
+        (Some(sub), Some(flag)) => format!("`ckpt ws {sub} --{flag}`"),
+        (Some(sub), None) => format!("`ckpt ws {sub}`"),
+        (None, _) => format!("`ckpt {verb}`"),
     };
     Err(refusal(
         UNSUPPORTED_ON_MACOS,
@@ -190,14 +207,15 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
         JsonObject::from([
             ("verb", JsonValue::from(verb)),
             ("subcommand", sub.map_or(JsonValue::Null, JsonValue::from)),
-            ("flag", JsonValue::Null),
+            ("flag", flag.map_or(JsonValue::Null, JsonValue::from)),
             ("platform", JsonValue::from("macos")),
             (
                 "hint",
                 JsonValue::from(
                     "on macOS, `ckpt init`, `ckpt save`, `ckpt load`, `ckpt restore-files` and \
                      the verbs that only read (heads, log, journal, show, graph, diff, \
-                     size-report, verify, ids, reachability) run. Restore destinations must be APFS",
+                     size-report, verify, ids, reachability) run. Workspace support includes plain \
+                     list, path and release with optional --undo. Restore destinations must be APFS",
                 ),
             ),
         ]),
@@ -417,7 +435,7 @@ mod tests {
             &["upgrade"],
             &["ws"],
             &["ws", "new", "a"],
-            &["ws", "list"],
+            &["ws", "list", "--status"],
         ] {
             let Ok(parsed) = parse_args(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
             else {
@@ -440,6 +458,24 @@ mod tests {
         let ws =
             refuse_unsupported_verbs_on(Platform::MacOs, &parsed(&["ws", "new", "a"])).unwrap_err();
         assert!(ws.message.contains("`ckpt ws new`"), "{}", ws.message);
+    }
+
+    #[test]
+    fn macos_workspace_modes_allow_only_registry_operations() {
+        for words in [
+            &["ws", "list"][..],
+            &["ws", "list", "--store=store", "--json"],
+            &["ws", "path", "agent"],
+            &["ws", "release", "agent"],
+            &["ws", "release", "agent", "--undo"],
+        ] {
+            assert!(refuse_on_macos(&parsed(words)).is_ok(), "{words:?}");
+        }
+        for option in ["--status", "--status="] {
+            let error = refuse_on_macos(&parsed(&["ws", "list", option])).unwrap_err();
+            assert_eq!(error.code, UNSUPPORTED_ON_MACOS);
+            assert_eq!(error.detail.get("flag"), Some(&JsonValue::from("status")));
+        }
     }
 
     #[test]

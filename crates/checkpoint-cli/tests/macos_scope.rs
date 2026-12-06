@@ -92,7 +92,6 @@ const REFUSED: &[&[&str]] = &[
     &["upgrade"],
     &["ws"],
     &["ws", "new", "agent"],
-    &["ws", "list"],
     &["ws", "reclaim", "agent", "--yes"],
 ];
 

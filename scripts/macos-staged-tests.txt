@@ -65,6 +65,7 @@ checkpoint-store crash_seams_packs 9 cases
 checkpoint-cli macos_scope 10
 # Also exercises the exFAT store admission, reads, and cross-volume saves.
 checkpoint-cli macos_restore_scope 14
+checkpoint-cli macos_ws_registry 7
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1

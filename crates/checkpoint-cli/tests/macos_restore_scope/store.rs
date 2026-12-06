@@ -1,6 +1,7 @@
 use super::{attach_exfat, crash, image_tests_enabled, Project};
 use crate::macos_support::{ckpt, listing, ok, one_image_test_at_a_time, Scratch};
 use checkpoint_format::{parse_json, JsonObject, JsonValue};
+use checkpoint_workspace::registry::{AdoptRequest, Registry};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,11 +110,22 @@ fn save_and_restore_leave_a_store_moved_to_exfat_untouched() {
     }
     let _images = one_image_test_at_a_time();
     let project = Project::new("store-save-exfat");
+    let workspace = project.scratch.0.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let record = Registry::open(&project.store)
+        .adopt(AdoptRequest {
+            tree: &workspace,
+            name: Some("exfat-workspace"),
+            project_id: Some("mac-restore"),
+        })
+        .unwrap()
+        .record;
     let mount = attach_exfat(&project.scratch);
     let store = move_store(&project, &mount.0);
     fs::write(project.tree.join("src/file"), b"new, unsaved bytes").unwrap();
     let before = listing(&store);
     let tree_before = listing(&project.tree);
+    let workspace_before = listing(&workspace);
     let store_text = store.to_str().unwrap();
     let root = project.tree.to_str().unwrap();
     assert_refusal(
@@ -133,8 +145,24 @@ fn save_and_restore_leave_a_store_moved_to_exfat_untouched() {
             &[verb, "main", "--yes", "--root", root, "--store", store_text],
         );
     }
+    let workspaces = ok(&project.tree, &["ws", "list", "--store", store_text]);
+    assert!(
+        workspaces.stdout.contains(&record.name),
+        "{}",
+        workspaces.stdout
+    );
+    let path = ok(
+        &project.tree,
+        &["ws", "path", &record.workspace_id, "--store", store_text],
+    );
+    assert_eq!(path.stdout, format!("{}\n", record.path));
+    let mut release = vec!["ws", "release", &record.workspace_id, "--store", store_text];
+    assert_refusal(&project.tree, &release);
+    release.push("--undo");
+    assert_refusal(&project.tree, &release);
     assert_eq!(listing(&store), before);
     assert_eq!(listing(&project.tree), tree_before);
+    assert_eq!(listing(&workspace), workspace_before);
 }
 
 #[test]

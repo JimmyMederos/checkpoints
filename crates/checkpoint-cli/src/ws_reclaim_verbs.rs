@@ -32,7 +32,9 @@ use checkpoint_workspace::reclaim::{
     ResumePlan, SaveOutcome, VcsReclaim,
 };
 use checkpoint_workspace::registry::{
-    Record, Registry, STATE_DAMAGED, STATE_PRESERVED, STATE_RECLAIMED, STATE_RECLAIMING,
+    Record, Registry, STATE_CREATING, STATE_DAMAGED, STATE_HELD, STATE_PRESERVED,
+    STATE_QUARANTINED, STATE_RECLAIMED, STATE_RECLAIMING, STATE_RECYCLED, STATE_RECYCLING,
+    STATE_RESTORING,
 };
 
 use crate::args::ParsedArgs;
@@ -778,6 +780,12 @@ fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
 pub(crate) fn state_note(record: &Record) -> Option<String> {
     match record.state.as_str() {
         STATE_PRESERVED => Some("PRESERVED: recovery archives retained; physical remnants may remain; no further deletion is allowed".to_string()),
+        STATE_RECLAIMING | STATE_RECLAIMED | STATE_CREATING | STATE_RESTORING
+        | STATE_RECYCLING | STATE_RECYCLED | STATE_QUARANTINED | STATE_HELD
+            if cfg!(target_os = "macos") =>
+        {
+            Some("Workspace recovery is unavailable on macOS. Keep any remaining tree and recovery artifacts.".to_string())
+        }
         // The linked prototype's commands are archived at tag
         // `archive/prototypes-2026-11-02` in the private archive (not on main).
         STATE_RECLAIMING if record.backend == "broker-linked-prototype" => Some("RECLAIMING: use the linked operation status and preserve commands; ordinary reclaim cannot resume this operation".to_string()),
@@ -811,7 +819,7 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
             "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
             record.name
         )),
-        checkpoint_workspace::registry::STATE_RECYCLING => {
+        STATE_RECYCLING => {
             let info = record.recycle.as_ref();
             let into = info.map_or("?", |i| i.into_name.as_str());
             Some(format!(
@@ -820,7 +828,7 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 info.map_or("?", |i| i.phase.as_str())
             ))
         }
-        checkpoint_workspace::registry::STATE_RECYCLED => {
+        STATE_RECYCLED => {
             let info = record.recycle.as_ref();
             Some(format!(
                 "recycled into `{}`; its rescue {}: `ckpt ws restore {} --to <dir>` brings it back",
@@ -830,7 +838,7 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 record.workspace_id
             ))
         }
-        checkpoint_workspace::registry::STATE_QUARANTINED => {
+        STATE_QUARANTINED => {
             let info = record.reclaim.as_ref();
             Some(format!(
                 "quarantined in {} until {}; then `ckpt ws reclaim --stale --yes` deletes it if it still matches its rescue; `ckpt ws reclaim {} --move-back` returns it now",
@@ -839,7 +847,7 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 record.name
             ))
         }
-        checkpoint_workspace::registry::STATE_HELD => Some(format!(
+        STATE_HELD => Some(format!(
             "HELD in {}: {}; nothing deletes it; `ckpt ws reclaim {} --move-back` returns it",
             record.reclaim.as_ref().map_or("", |i| i.trash_path.as_str()),
             record
@@ -870,17 +878,17 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 record.name
             ))
         }
-        checkpoint_workspace::registry::STATE_CREATING if cfg!(windows) => Some(format!(
+        STATE_CREATING if cfg!(windows) => Some(format!(
             "CREATING at {}: a `ws new` stopped part way; Windows cannot resume or undo it yet \
              (`--continue` and `--abandon` are Linux only); the name {} stays taken",
             record.path, record.name
         )),
-        checkpoint_workspace::registry::STATE_CREATING => Some(format!(
+        STATE_CREATING => Some(format!(
             "CREATING at {}: a `ws new` stopped part way; `ckpt ws new {} --continue` finishes \
              it, `--abandon` undoes it",
             record.path, record.name
         )),
-        checkpoint_workspace::registry::STATE_RESTORING => Some(format!(
+        STATE_RESTORING => Some(format!(
             "RESTORING to {}: a restore stopped part way (its rescue is held out of GC retention \
              until it ends); `ckpt ws restore {} --yes` finishes it, `--abandon` lets go of it",
             record

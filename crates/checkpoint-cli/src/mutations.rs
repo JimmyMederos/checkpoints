@@ -515,12 +515,17 @@ fn save_root(
         .or_else(|| registered_workspace(opened, &root, found, project_dir.as_deref()))
         .filter(|tree| !same_dir(tree));
     if let Some(tree) = marked {
+        let guidance = if cfg!(target_os = "macos") {
+            "Saving to a workspace's own head is unavailable on macOS."
+        } else {
+            "Use `ckpt ws save <name>` (`ckpt ws list` shows the names): \
+             it saves the tree onto the workspace's own head."
+        };
         return Err(refusal(
             "save/workspace-tree",
             format!(
                 "{} is a workspace tree (registered, or marked with {WORKSPACE_MARKER}). Saving it onto the \
-                 project's head would record the wrong directory there. Use `ckpt ws save <name>` \
-                 (`ckpt ws list` shows the names): it saves the tree onto the workspace's own head.",
+                 project's head would record the wrong directory there. {guidance}",
                 tree.display()
             ),
             JsonObject::from([("tree", JsonValue::from(tree.display().to_string()))]),

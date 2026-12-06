@@ -8,6 +8,116 @@ use super::support::{
 };
 
 #[test]
+fn workspace_registry_usage_refuses_before_discovery() {
+    let dir = tempdir("ws-registry-usage");
+    let store = dir.join("absent");
+    let refused = |tail: &[&str]| {
+        let args = [&["ws", "--json", "--lock-timeout=1"][..], tail].concat();
+        let out = run_cli_at(&store, 0.0, &args);
+        assert_eq!(out.code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        let doc = json_stdout(&out, "workspace registry usage");
+        assert_eq!(
+            field(&doc, "code").and_then(JsonValue::as_str),
+            Some("cli/usage")
+        );
+        doc
+    };
+    for (tail, unexpected) in [
+        (&["list", "extra"][..], "extra"),
+        (&["list", "--", "extra"][..], "extra"),
+        (&["path", "Agent", "extra"][..], "extra"),
+        (&["path", "Agent", "--", "extra"][..], "extra"),
+        (&["release", "Agent", "extra"][..], "extra"),
+        (&["release", "Agent", "--", "--undo"][..], "--undo"),
+    ] {
+        let doc = refused(tail);
+        let details = field(&doc, "details").unwrap();
+        assert_eq!(
+            field(details, "got").and_then(JsonValue::as_str),
+            Some(unexpected)
+        );
+    }
+    let bad_timeout = refused(&["list", "--lock-timeout=bad"]);
+    assert_eq!(
+        field(field(&bad_timeout, "details").unwrap(), "value").and_then(JsonValue::as_str),
+        Some("bad")
+    );
+    for invalid in ["extra", "--stale", "--stale="] {
+        assert_eq!(
+            bad_timeout,
+            refused(&["list", invalid, "--lock-timeout=bad"])
+        );
+    }
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn workspace_list_stale_preserves_boolean_parsing_and_output() {
+    let dir = tempdir("ws-list-stale");
+    let store = dir.join("store");
+    let init = run_cli_at(
+        &store,
+        0.0,
+        &[
+            "init",
+            "--project",
+            "registry-test",
+            "--root",
+            dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(init.code, 0, "{}{}", init.stdout, init.stderr);
+
+    for json in [false, true] {
+        let mut args = vec!["ws", "list", "--lock-timeout=1"];
+        if json {
+            args.push("--json");
+        }
+        let empty = run_cli_at(&store, 0.0, &[args.as_slice(), &["--stale="]].concat());
+        assert_eq!(empty.code, 0, "{}{}", empty.stdout, empty.stderr);
+        assert_eq!(empty.stderr, "");
+        if json {
+            let store =
+                checkpoint_format::stringify_json(&JsonValue::from(store.to_str().unwrap()))
+                    .unwrap();
+            assert_eq!(
+                empty.stdout,
+                format!("{{\n  \"schema\": 1,\n  \"store\": {store},\n  \"count\": 0,\n  \"workspaces\": [],\n  \"damaged\": []\n}}\n")
+            );
+        } else {
+            assert_eq!(
+                empty.stdout,
+                format!("0 workspace(s) registered in {}\n", store.display())
+            );
+        }
+
+        let bare = run_cli_at(&store, 0.0, &[args.as_slice(), &["--stale"]].concat());
+        assert_eq!(bare.code, 2, "{}{}", bare.stdout, bare.stderr);
+        assert_eq!(bare.stderr, "REFUSED [cli/usage] ws list --stale is not available yet (stale policy arrives with ws reclaim)\nhint: see `ckpt --help`\n");
+        if json {
+            assert_eq!(
+                bare.stdout,
+                r#"{
+  "ok": false,
+  "code": "cli/usage",
+  "message": "ws list --stale is not available yet (stale policy arrives with ws reclaim)",
+  "exit": 2,
+  "details": {
+    "got": "--stale"
+  }
+}
+"#
+            );
+        } else {
+            assert_eq!(bare.stdout, "");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn json_answers_match_the_corpus() {
     let corpus = corpus_dir();
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))

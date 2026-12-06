@@ -275,7 +275,7 @@ jobs:
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
   # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel
   # (macOS 15 is the supported floor), with the store and the CLI verbs
-  # macOS runs (init, save, load, restore-files and the reading verbs). Every binary in
+  # macOS runs, including the workspace registry commands. Every binary in
   # scripts/macos-staged-tests.txt must run all the tests it lists, on both
   # volumes; a volume whose case or Unicode behaviour is not what it should
   # be fails the job before any test runs.
@@ -296,14 +296,30 @@ jobs:
         with:
           key: apfs
       - name: Build staged APFS suites
+        # checkpoint-cli --tests includes macos_ws_registry.
         run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-salvage -p checkpoint-cli --tests
       - name: APFS volumes (case-insensitive, case-sensitive)
+        id: apfs-volumes
         run: |
           set -euo pipefail
+          create_image() {
+            local image=$1 fs=$2 volume=$3 output attempt
+            for attempt in 1 2 3 4 5; do
+              if output=$(hdiutil create -type SPARSE -size 2g -fs "$fs" -volname "$volume" "$image" 2>&1); then
+                printf '%s\n' "$output"
+                return 0
+              fi
+              printf '%s\n' "$output" >&2
+              # DiskImages can still be busy after the previous image was attached.
+              if [ "$attempt" -eq 5 ] || [[ "$output" != *"Resource busy"* ]]; then return 1; fi
+              rm -f -- "$image.sparseimage"
+              sleep "$((2 * attempt))"
+            done
+          }
           # Short mount points: a Unix socket path must stay under 104 bytes.
           for spec in "i:insensitive:APFS" "s:sensitive:Case-sensitive APFS"; do
             short=${spec%%:*}; rest=${spec#*:}; rule=${rest%%:*}; fs=${rest#*:}
-            hdiutil create -type SPARSE -size 2g -fs "$fs" -volname "ckpt-$short" "$RUNNER_TEMP/ckpt-$short"
+            create_image "$RUNNER_TEMP/ckpt-$short" "$fs" "ckpt-$short"
             hdiutil attach -owners on -nobrowse -mountpoint "/Volumes/ckpt-$short" "$RUNNER_TEMP/ckpt-$short.sparseimage"
             dir="/Volumes/ckpt-$short/t"
             mkdir "$dir"
@@ -322,5 +338,5 @@ jobs:
       - name: Staged suites on the case-insensitive volume
         run: scripts/macos-staged-tests.sh /Volumes/ckpt-i/t insensitive
       - name: Staged suites on the case-sensitive volume
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.apfs-volumes.outcome == 'success' }}
         run: scripts/macos-staged-tests.sh /Volumes/ckpt-s/t sensitive
