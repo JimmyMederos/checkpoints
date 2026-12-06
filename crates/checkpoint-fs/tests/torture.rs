@@ -471,12 +471,16 @@ fn enumeration_under_concurrent_mutation_is_safe() {
             iterations: &AtomicU64,
             vanished: &AtomicU64,
         ) {
-            // At least 600 ms and at least 11 rounds per backend: a slow
-            // runner (Intel macOS on a sparse disk image) takes longer for
-            // its rounds instead of failing thin; 30 s bounds a hang.
+            // At least 600 ms and at least 11 rounds per backend, and on
+            // until some listed entry has been seen to vanish: a slow runner
+            // (Intel macOS on a sparse disk image) can go 600 ms without the
+            // writer winning the race once, so it runs longer instead of
+            // failing thin; 30 s bounds a hang.
             let start = Instant::now();
             let mut rounds = 0u64;
-            while (start.elapsed() < Duration::from_millis(600) || rounds <= 10)
+            while (start.elapsed() < Duration::from_millis(600)
+                || rounds <= 10
+                || vanished.load(Ordering::Relaxed) == 0)
                 && start.elapsed() < Duration::from_secs(30)
             {
                 rounds += 1;

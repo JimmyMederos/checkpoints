@@ -81,11 +81,20 @@ fn rewrite_affected_packs(
         return Ok(());
     }
     let mut rows = Vec::new();
-    for &pack in drops.keys() {
+    for (&pack, drop) in drops {
+        let mut dropped: Vec<String> = drop
+            .iter()
+            .map(checkpoint_cas::pack::hex_from_raw)
+            .collect();
+        dropped.sort();
         rows.push(JsonValue::Object(JsonObject::from([
             ("record_type", JsonValue::from("checkpoint-gc-pack")),
             ("run", JsonValue::from(run)),
             ("pack", JsonValue::from(plan.packs[pack].name.as_str())),
+            (
+                "dropped",
+                JsonValue::Array(dropped.into_iter().map(JsonValue::from).collect()),
+            ),
         ])));
     }
     write_rows(authority, &format!("gc/{run}/packs.jsonl"), &rows)?;

@@ -93,7 +93,13 @@ use checkpoint_format::{
 
 pub mod pack;
 
-use pack::{pack_stem, raw_from_hex, PackFile, PackSet, RawHash, UnreadablePack, PACK_DIR};
+use pack::{
+    pack_stem, raw_from_hex, PackFile, PackSet, RawHash, UnreadablePack, UnreadablePackCause,
+    PACK_DIR,
+};
+
+type PackLoadError = (UnreadablePackCause, String);
+type ListedPackEntry = (String, Result<checkpoint_fs::EntryKind, PackLoadError>);
 
 /// The CAS read cap: `MAX_CAPTURE_FILE_BYTES` (256 MiB), the size at which
 /// capture refuses a file by name. No legitimate store holds a
@@ -242,7 +248,7 @@ impl BlobReader {
     }
 
     fn load_pack_set(&self, previous: Option<&PackSet>) -> Result<PackSet, CheckpointError> {
-        let mut entries: Vec<(String, Result<checkpoint_fs::EntryKind, String>)> = Vec::new();
+        let mut entries: Vec<ListedPackEntry> = Vec::new();
         if let Some(authority) = &self.authority {
             if let Some(listed) = authority.read_dir(PACK_DIR)? {
                 for entry in listed {
@@ -257,7 +263,7 @@ impl BlobReader {
                         let kind = match entry.file_type() {
                             Ok(t) => Ok(checkpoint_fs::EntryKind::from(t)),
                             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                            Err(e) => Err(format!("i/o error: {e}")),
+                            Err(e) => Err((UnreadablePackCause::Io, format!("i/o error: {e}"))),
                         };
                         entries.push((entry.file_name().to_string_lossy().into_owned(), kind));
                     }
@@ -272,7 +278,7 @@ impl BlobReader {
     fn load_pack_set_entries(
         &self,
         previous: Option<&PackSet>,
-        mut entries: Vec<(String, Result<checkpoint_fs::EntryKind, String>)>,
+        mut entries: Vec<ListedPackEntry>,
     ) -> PackSet {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut packs: Vec<Arc<PackFile>> = Vec::new();
@@ -291,13 +297,18 @@ impl BlobReader {
                     // cannot be told, which is never a panic and never a path
                     // lookup: the pack reads as unreadable (CANNOT TELL).
                     match &self.authority {
-                        None => Err("i/o error: the entry's type was not reported".to_string()),
+                        None => Err((
+                            UnreadablePackCause::Io,
+                            "i/o error: the entry's type was not reported".to_string(),
+                        )),
                         Some(authority) => {
                             match authority.metadata(&format!("{PACK_DIR}/{file_name}")) {
                                 Ok(Some(meta)) => Ok(meta.kind),
                                 // Merged away between the listing and metadata.
                                 Ok(None) => continue,
-                                Err(error) => Err(format!("i/o error: {error}")),
+                                Err(error) => {
+                                    Err((UnreadablePackCause::Io, format!("i/o error: {error}")))
+                                }
                             }
                         }
                     }
@@ -309,12 +320,17 @@ impl BlobReader {
                 Ok(_) => {
                     unreadable.push(UnreadablePack {
                         file_name,
+                        cause: UnreadablePackCause::NotRegular,
                         reason: "not a regular file".into(),
                     });
                     continue;
                 }
-                Err(reason) => {
-                    unreadable.push(UnreadablePack { file_name, reason });
+                Err((cause, reason)) => {
+                    unreadable.push(UnreadablePack {
+                        file_name,
+                        cause,
+                        reason,
+                    });
                     continue;
                 }
             }
@@ -327,39 +343,52 @@ impl BlobReader {
                     Ok(pack) => packs.push(Arc::new(pack)),
                     Err(error) => unreadable.push(UnreadablePack {
                         file_name,
+                        cause: error.cause(),
                         reason: error.to_string(),
                     }),
                 },
                 // Merged away between the listing and the open.
                 Ok(None) => {}
-                Err(reason) => unreadable.push(UnreadablePack { file_name, reason }),
+                Err((cause, reason)) => unreadable.push(UnreadablePack {
+                    file_name,
+                    cause,
+                    reason,
+                }),
             }
         }
         PackSet::from_parts(packs, unreadable, unknown)
     }
 
-    fn open_pack(&self, file_name: &str) -> Result<Option<File>, String> {
+    fn open_pack(&self, file_name: &str) -> Result<Option<File>, PackLoadError> {
         if let Some(authority) = &self.authority {
             return authority
                 .open_regular_file(&format!("{PACK_DIR}/{file_name}"))
                 .map_err(|e| {
                     if e.kind == checkpoint_format::ErrorKind::Io {
-                        format!("i/o error: {}", e.message)
+                        (UnreadablePackCause::Io, format!("i/o error: {}", e.message))
+                    } else if e.code == "fs/type-mismatch" {
+                        (UnreadablePackCause::NotRegular, e.message)
                     } else {
-                        e.message
+                        (UnreadablePackCause::Io, e.message)
                     }
                 });
         }
         let path = self.paths.objects_dir.join("pack").join(file_name);
         match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => Err("pack path is a symlink".into()),
+            Ok(m) if m.file_type().is_symlink() => Err((
+                UnreadablePackCause::NotRegular,
+                "pack path is a symlink".into(),
+            )),
+            Ok(m) if !m.file_type().is_file() => {
+                Err((UnreadablePackCause::NotRegular, "not a regular file".into()))
+            }
             Ok(_) => match File::open(&path) {
                 Ok(file) => Ok(Some(file)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(format!("i/o error: {e}")),
+                Err(e) => Err((UnreadablePackCause::Io, format!("i/o error: {e}"))),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("i/o error: {e}")),
+            Err(e) => Err((UnreadablePackCause::Io, format!("i/o error: {e}"))),
         }
     }
 
@@ -751,14 +780,24 @@ mod tests {
             vec![
                 (
                     pack_file.clone(),
-                    Err("i/o error: permission denied".into()),
+                    Err((
+                        UnreadablePackCause::Io,
+                        "i/o error: permission denied".into(),
+                    )),
                 ),
-                ("README".into(), Err("i/o error: permission denied".into())),
+                (
+                    "README".into(),
+                    Err((
+                        UnreadablePackCause::Io,
+                        "i/o error: permission denied".into(),
+                    )),
+                ),
             ],
         );
         assert_eq!(set.unknown, vec!["README".to_string()]);
         assert_eq!(set.unreadable.len(), 1);
         assert_eq!(set.unreadable[0].file_name, pack_file);
+        assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Io);
         assert!(
             set.unreadable[0].reason.starts_with("i/o error:"),
             "got: {}",

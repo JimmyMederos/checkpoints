@@ -271,14 +271,23 @@ impl HeadStoreReader {
             Some(bytes) => bytes,
             None => return Ok(CurrentHead::Absent),
         };
+        let file = if self.current_rel.is_empty() {
+            checkpoint_format::layout::CURRENT_HEAD_FILE
+        } else {
+            self.current_rel.as_str()
+        };
         let text = String::from_utf8(bytes).map_err(|_| {
             refusal(
                 "json/invalid-utf8",
-                "input is not valid UTF-8",
-                JsonObject::new(),
+                format!("{file}: input is not valid UTF-8"),
+                JsonObject::from([("file", JsonValue::from(file))]),
             )
         })?;
-        let value = checkpoint_format::parse_json(&text)?;
+        let value = checkpoint_format::parse_json(&text).map_err(|mut err| {
+            err.message = format!("{file}: {}", err.message);
+            err.detail.set("file", JsonValue::from(file));
+            err
+        })?;
         if value.is_null() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

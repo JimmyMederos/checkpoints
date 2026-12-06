@@ -430,3 +430,132 @@ fn a_record_filed_under_another_records_id_is_damaged_not_intact() {
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
+
+#[test]
+fn garbage_current_head_is_damaged_naming_the_file() {
+    let store_copy = fixture_copy("single-files", "bad-current-head");
+    let current_path = store_copy.join("current-head.json");
+    let store = StoreReader::new(&store_copy);
+
+    // Absent current-head.json is fine (healthy store, zero findings).
+    std::fs::remove_file(&current_path).expect("remove current-head.json");
+    let absent = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&absent), VERIFY_INTACT, "{absent:?}");
+    assert!(findings(&absent).is_empty(), "{absent:?}");
+
+    // Malformed JSON, wrong shape, and invalid UTF-8 are all DAMAGED naming the file.
+    for (label, bytes, expected_code) in [
+        ("malformed", b"{not json".as_slice(), "json/malformed: "),
+        ("bad-shape", b"{}".as_slice(), "head/bad-shape: "),
+        ("invalid-utf8", &[0xff][..], "json/invalid-utf8: "),
+    ] {
+        std::fs::write(&current_path, bytes).expect("write current-head.json");
+        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), VERIFY_DAMAGED, "{label}: {verdict:?}");
+        let rows = findings(&verdict);
+        assert!(
+            rows.iter().any(|row| {
+                field(row, "q").and_then(JsonValue::as_str) == Some("current-head-readable")
+                    && field(row, "id").and_then(JsonValue::as_str) == Some("current-head.json")
+                    && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)
+                    && field(row, "detail")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|d| {
+                            d.starts_with(expected_code) && d.contains("current-head.json")
+                        })
+            }),
+            "{label}: expected damaged current-head-readable row naming current-head.json: {rows:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn unreadable_current_head_is_cannot_tell_not_damaged() {
+    let store_copy = fixture_copy("single-files", "unreadable-current-head");
+    let current_path = store_copy.join("current-head.json");
+    let store = StoreReader::new(&store_copy);
+
+    // Budget breach (portable across every OS and privilege level): CANNOT TELL.
+    let huge = format!(
+        "{{\"name\":\"main\",\"pad\":\"{}\"}}",
+        "x".repeat(300 * 1024)
+    );
+    let original = std::fs::read(&current_path).expect("read original");
+    std::fs::write(&current_path, huge).expect("write oversized current-head.json");
+    let over = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&over), VERIFY_CANNOT_TELL, "{over:?}");
+    let over_rows = findings(&over);
+    assert!(
+        over_rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("current-head-readable")
+                && field(row, "id").and_then(JsonValue::as_str) == Some("current-head.json")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+        }),
+        "oversized current-head.json must be cannot-tell: {over_rows:?}"
+    );
+    assert!(
+        over_rows
+            .iter()
+            .all(|row| field(row, "state").and_then(JsonValue::as_str) != Some(VERIFY_DAMAGED)),
+        "budget breach must never be damaged: {over_rows:?}"
+    );
+    std::fs::write(&current_path, &original).expect("restore current-head.json");
+
+    // I/O read denial: mode 000 on Unix, exclusive non-shared open on Windows.
+    #[cfg(unix)]
+    struct RestoreMode(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+    #[cfg(unix)]
+    let _restore = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&current_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        RestoreMode(current_path.clone())
+    };
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&current_path)
+            .expect("hold current-head.json exclusively")
+    };
+
+    if std::fs::read(&current_path).is_ok() {
+        eprintln!("SKIP-LOUD: current-head.json remained readable (e.g. root / CAP_DAC_OVERRIDE)");
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+        return;
+    }
+
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL, "{verdict:?}");
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("current-head-readable")
+                && field(row, "id").and_then(JsonValue::as_str) == Some("current-head.json")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+        }),
+        "unreadable current-head.json must be cannot-tell: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| field(row, "state").and_then(JsonValue::as_str) != Some(VERIFY_DAMAGED)),
+        "unreadable current-head.json must never be damaged: {rows:?}"
+    );
+
+    #[cfg(windows)]
+    drop(_held);
+    #[cfg(unix)]
+    drop(_restore);
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}

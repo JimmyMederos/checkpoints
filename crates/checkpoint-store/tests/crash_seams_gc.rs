@@ -112,7 +112,9 @@ fn run_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 fn probe(root: &Path) {
-    std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
+    if std::env::var_os("CHECKPOINT_RS_NOW_MS").is_none() {
+        std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
+    }
     let _ = garbage_collect(GcRequest {
         root: root.to_path_buf(),
         consented: true,
@@ -696,6 +698,241 @@ fn double_crash_case(seam: &str, scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` truncates the old
+/// pack before any `swept.jsonl` rows are written. After cold recovery closes
+/// the interrupted run, a withheld record naming one of the dropped packed
+/// blobs must verify as `retired` (store `intact`), never `damaged` — both
+/// while the run directory stays and after receipt retention prunes it into
+/// `gc/receipt-overflow.jsonl`.
+fn pack_provenance_case() {
+    let root = fixture("pack-provenance");
+    let (_old_pack, orphans, survivor) = add_packed_garbage(&root, 2);
+    let dropped_id = &orphans[0];
+    let dropped_len = "packed orphan 0\n".len() as i64;
+
+    // A young unreferenced manifest + record naming `dropped_id`: withheld
+    // inside the 1-hour grace window while the old packed blob is collectable.
+    let manifest_bytes = format!(
+        "{{\"codec_version\":1,\"lane\":\"files\",\"payload\":{{\"captured_at\":\"2026-01-05T00:00:00.000Z\",\"entries\":[{{\"hash\":\"{dropped_id}\",\"kind\":\"file\",\"mode\":420,\"path\":\"orphan.txt\",\"size\":{dropped_len}}}],\"ignore\":{{\"patterns\":[],\"source\":null}},\"root_id\":\"conformance-files-root/full-lanes\",\"skipped\":[]}}}}"
+    );
+    let manifest_hash = checkpoint_format::sha256_hex(manifest_bytes.as_bytes());
+    let manifest_path = root
+        .join("objects")
+        .join(&manifest_hash[..2])
+        .join(&manifest_hash);
+    std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    std::fs::write(&manifest_path, manifest_bytes).unwrap();
+
+    let source_record = std::fs::read_dir(root.join("records"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let checkpoint_format::JsonValue::Object(mut withheld) =
+        checkpoint_format::parse_json(&std::fs::read_to_string(source_record).unwrap()).unwrap()
+    else {
+        unreachable!()
+    };
+    withheld.remove("id");
+    withheld.remove("integrity");
+    withheld.set("parents", checkpoint_format::JsonValue::Array(Vec::new()));
+    withheld.set(
+        "short_serial",
+        checkpoint_format::JsonValue::from("withheld-ref"),
+    );
+    withheld.set(
+        "lanes",
+        checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([(
+            "files",
+            checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+                ("codec_version", checkpoint_format::JsonValue::Int(1)),
+                (
+                    "manifest_hash",
+                    checkpoint_format::JsonValue::from(manifest_hash.as_str()),
+                ),
+            ])),
+        )])),
+    );
+    let withheld_id = checkpoint_format::records::compute_id(&withheld).unwrap();
+    withheld.set(
+        "id",
+        checkpoint_format::JsonValue::from(withheld_id.clone()),
+    );
+    let integrity = checkpoint_format::records::compute_integrity(&withheld).unwrap();
+    withheld.set("integrity", checkpoint_format::JsonValue::from(integrity));
+    let withheld_path = root
+        .join("records")
+        .join(withheld_id.shard())
+        .join(format!("{withheld_id}.json"));
+    std::fs::create_dir_all(withheld_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &withheld_path,
+        checkpoint_format::canonicalize(&checkpoint_format::JsonValue::Object(withheld)).unwrap(),
+    )
+    .unwrap();
+
+    // Clock = current wall time (so the freshly written record/manifest are
+    // inside the 1-hour grace window, while packed orphans at 1_000 ms are old).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let now_str = now_ms.to_string();
+
+    let key = checkpoint_integrity::envelope::StaticKeyProvider::new().insert(
+        "conformance-key",
+        "1",
+        &[0x03; 32],
+    );
+    let before = checkpoint_integrity::verify_store(
+        &checkpoint_history::StoreReader::new(&root),
+        Some(&key),
+        true,
+        || now_ms as f64,
+    )
+    .unwrap();
+    assert_eq!(
+        before
+            .as_object()
+            .unwrap()
+            .get("state")
+            .and_then(checkpoint_format::JsonValue::as_str),
+        Some("intact"),
+        "store starts intact: {before:?}"
+    );
+
+    // Crash after truncating the old pack and before writing swept.jsonl rows.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--probe", root.to_str().unwrap()])
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", "gc:pack-old-removed-rows-unwritten")
+        .env("CHECKPOINT_RS_NOW_MS", &now_str)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("CRASH-POINT gc:pack-old-removed-rows-unwritten"));
+    let runs = run_dirs(&root);
+    assert_eq!(runs.len(), 1);
+    let crashed_run = &runs[0];
+    assert!(!crashed_run.join("swept.jsonl").exists());
+
+    // Cold recovery closes the interrupted run.
+    std::env::remove_var("CHECKPOINT_ALLOW_CRASH_POINTS");
+    std::env::remove_var("CHECKPOINT_CRASH_AT");
+    std::env::set_var("CHECKPOINT_RS_NOW_MS", &now_str);
+    garbage_collect(GcRequest {
+        root: root.clone(),
+        consented: true,
+        project_id: None,
+    })
+    .unwrap();
+    assert!(crashed_run.join("done.json").is_file());
+    assert!(withheld_path.is_file(), "withheld record stayed on disk");
+    assert!(readable(&root, &survivor), "survivor stayed readable");
+    assert!(!readable(&root, dropped_id), "dropped orphan is gone");
+
+    // Verify must explain the missing blob referenced by the withheld record
+    // as retired (overall store INTACT), never DAMAGED.
+    let after = checkpoint_integrity::verify_store(
+        &checkpoint_history::StoreReader::new(&root),
+        Some(&key),
+        true,
+        || now_ms as f64,
+    )
+    .unwrap();
+    assert_eq!(
+        after
+            .as_object()
+            .unwrap()
+            .get("state")
+            .and_then(checkpoint_format::JsonValue::as_str),
+        Some("intact"),
+        "withheld record's dropped packed blob must be retired, not damaged: {after:?}"
+    );
+    let findings = after
+        .as_object()
+        .unwrap()
+        .get("findings")
+        .and_then(checkpoint_format::JsonValue::as_array)
+        .unwrap();
+    assert!(
+        findings.iter().any(|row| {
+            let obj = row.as_object().unwrap();
+            obj.get("id").and_then(checkpoint_format::JsonValue::as_str)
+                == Some(dropped_id.as_str())
+                && obj
+                    .get("state")
+                    .and_then(checkpoint_format::JsonValue::as_str)
+                    == Some("retired")
+                && obj
+                    .get("gone")
+                    .and_then(checkpoint_format::JsonValue::as_str)
+                    == Some("retired")
+        }),
+        "expected retired finding for {dropped_id}: {findings:?}"
+    );
+
+    // Run 8 more collections so receipt retention prunes `crashed_run` into
+    // `gc/receipt-overflow.jsonl`; provenance must survive pruning too.
+    for step in 1..=8u64 {
+        let step_ms = now_ms + step * 1_000;
+        std::env::set_var("CHECKPOINT_RS_NOW_MS", step_ms.to_string());
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap();
+    }
+    assert!(
+        !crashed_run.exists(),
+        "crashed run should be pruned after 8 newer runs"
+    );
+    let after_prune = checkpoint_integrity::verify_store(
+        &checkpoint_history::StoreReader::new(&root),
+        Some(&key),
+        true,
+        || (now_ms + 9_000) as f64,
+    )
+    .unwrap();
+    assert_eq!(
+        after_prune
+            .as_object()
+            .unwrap()
+            .get("state")
+            .and_then(checkpoint_format::JsonValue::as_str),
+        Some("intact"),
+        "provenance must survive receipt pruning: {after_prune:?}"
+    );
+    let findings = after_prune
+        .as_object()
+        .unwrap()
+        .get("findings")
+        .and_then(checkpoint_format::JsonValue::as_array)
+        .unwrap();
+    assert!(
+        findings.iter().any(|row| {
+            let obj = row.as_object().unwrap();
+            obj.get("id").and_then(checkpoint_format::JsonValue::as_str)
+                == Some(dropped_id.as_str())
+                && obj
+                    .get("state")
+                    .and_then(checkpoint_format::JsonValue::as_str)
+                    == Some("retired")
+                && obj
+                    .get("gone")
+                    .and_then(checkpoint_format::JsonValue::as_str)
+                    == Some("receipts-overflowed")
+        }),
+        "expected receipts-overflowed retired finding for {dropped_id}: {findings:?}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -733,5 +970,6 @@ fn main() {
             double_crash_case(seam, scale);
         }
     }
+    pack_provenance_case();
     println!("ok - all GC crash prefixes and cold resumes are truthful");
 }
