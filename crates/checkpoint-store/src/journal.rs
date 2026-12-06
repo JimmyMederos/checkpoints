@@ -17,9 +17,9 @@
 //!   removal must never walk the counter backwards into a seq a surviving
 //!   undo entry still points at (`target_seq` resolution would then reverse
 //!   A DIFFERENT COMMAND than the operator asked for).
-//! - The append itself is a plain appendFile-class write with NO fsync:
-//!   "the journal is a convenience, never the authority on store state" —
-//!   the heads are. This is deliberate.
+//! - Appends are rooted. On macOS they sync the file and its parent before
+//!   returning. The heads are the authority on store state: an interruption
+//!   between a head effect and the append can still leave the row absent.
 //! - **TORN-TAIL LAW**: a crash can tear only the LAST line. A torn
 //!   final line is tolerated AND REPORTED as data; a torn INTERIOR line
 //!   refuses `journal/torn-interior` — something rewrote this file, and that
@@ -42,14 +42,6 @@
 //!
 //! # Notes
 //!
-//! - **append primitive**: checkpoint-fs exposes no append primitive on its
-//!   rooted authority, so the append effect runs through
-//!   `std::fs::OpenOptions` append-mode on a path INSIDE the witnessed
-//!   store root after the directory is ensured — the same gap
-//!   `crate::lock` (hard_link) and `crate::heads` (force-rm) document. The
-//!   durable heal REWRITE does go through the authority's
-//!   [`PlatformRootedDir::durable_write`] (staging + fsync + rename +
-//!   dir-fsync), which is where durability actually matters.
 //! - **seq integrality**: a float-valued integer (`3.0`) would count as an
 //!   integer seq in ECMAScript; the counter counts only true `Int` seqs.
 //!   Rows written by this engine are always integer-valued, so this can only
@@ -61,11 +53,10 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::error::io as io_err;
-#[cfg(not(target_os = "macos"))]
-use checkpoint_fs::PlatformRootedDir;
-use checkpoint_fs::PublishOptions;
+use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+use checkpoint_history::JournalReader;
 
+use crate::publish::Publisher;
 use crate::record::flatten;
 
 /// The journal's file name (`path.join(storeRoot, "journal.jsonl")`).
@@ -86,6 +77,7 @@ pub use checkpoint_history::journal::{
 /// clock.
 pub struct CommandJournal {
     root: PathBuf,
+    authority: Option<PlatformRootedDir>,
     now_epoch_ms: Box<dyn Fn() -> u64 + Send>,
 }
 
@@ -95,6 +87,7 @@ impl CommandJournal {
     pub fn new(root: impl AsRef<Path>) -> Self {
         CommandJournal {
             root: root.as_ref().to_path_buf(),
+            authority: None,
             now_epoch_ms: Box::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -102,6 +95,18 @@ impl CommandJournal {
                     .unwrap_or_default()
             }),
         }
+    }
+
+    /// A history writer uses the same authority for the head durability
+    /// barrier and the journal it appends after that barrier.
+    pub(crate) fn for_history(
+        publisher: &Publisher,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<Self, CheckpointError> {
+        publisher.rooted().check_append_target(JOURNAL_FILE)?;
+        let mut journal = Self::new(&publisher.paths().root).with_now_epoch_ms(now);
+        journal.authority = Some(publisher.rooted().try_clone()?);
+        Ok(journal)
     }
 
     /// Inject the clock (tests stamp fixed ISO timestamps).
@@ -121,15 +126,18 @@ impl CommandJournal {
 
     /// The read nucleus this lane delegates to (bounded role budgets;
     /// lock-free like every read).
-    fn reader(&self) -> checkpoint_history::journal::JournalReader {
-        checkpoint_history::journal::JournalReader::new(&self.root)
+    fn reader(&self) -> Result<JournalReader, CheckpointError> {
+        match &self.authority {
+            Some(authority) => JournalReader::from_authority(authority, &self.root),
+            None => Ok(JournalReader::new(&self.root)),
+        }
     }
 
     /// Parse the log, tolerating the ONE torn line a crash can leave
     /// (`#scan`). Absent = empty; unreadable or torn-INTERIOR propagates —
     /// neither ever reads as a clean journal.
     pub fn scan(&self) -> Result<JournalScan, CheckpointError> {
-        self.reader().scan().map_err(flatten)
+        self.reader()?.scan().map_err(flatten)
     }
 
     /// Every parsed row (`entries`).
@@ -150,14 +158,38 @@ impl CommandJournal {
     /// Callers run this under the real store lock ([`crate::lock`]) — the
     /// verb wraps, the library does not.
     pub fn append(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
-        // ensureDir(path.dirname(this.#file)) — the store root itself.
-        #[cfg(target_os = "macos")]
-        let authority = crate::init::open_or_create_writable_store_root(&self.root)?;
-        #[cfg(not(target_os = "macos"))]
-        std::fs::create_dir_all(&self.root)
-            .map_err(|e| io_err(e, "ensure store root", &self.root.display().to_string()))?;
-
-        let scan = self.scan()?;
+        let opened;
+        let authority = match &self.authority {
+            Some(authority) => {
+                // Replay may already see the desired names after a rename
+                // or unlink whose sync failed. Sync both head directories
+                // even when this run skipped every head effect.
+                authority.sync_directory("heads")?;
+                authority.sync_directory("")?;
+                authority
+            }
+            None => {
+                #[cfg(target_os = "macos")]
+                {
+                    opened = crate::init::open_or_create_writable_store_root(&self.root)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    std::fs::create_dir_all(&self.root).map_err(|e| {
+                        checkpoint_fs::error::io(
+                            e,
+                            "ensure store root",
+                            &self.root.display().to_string(),
+                        )
+                    })?;
+                    opened = PlatformRootedDir::open(&self.root)?;
+                }
+                &opened
+            }
+        };
+        let scan = JournalReader::from_authority(authority, &self.root)?
+            .scan()
+            .map_err(flatten)?;
 
         // HEAL THE TORN TAIL BEFORE WRITING PAST IT: an append
         // would convert the tail tear into an interior tear permanently, so
@@ -167,8 +199,6 @@ impl CommandJournal {
         // to an EMPTY file, exactly like `${intact.join("\n")}\n`
         // collapsing to "".
         if scan.torn.is_some() {
-            #[cfg(not(target_os = "macos"))]
-            let authority = PlatformRootedDir::open(&self.root)?;
             let mut payload =
                 Vec::with_capacity(scan.intact.iter().map(|line| line.len() + 1).sum::<usize>());
             for line in &scan.intact {
@@ -176,11 +206,16 @@ impl CommandJournal {
                 payload.push(b'\n');
             }
             authority.durable_write(JOURNAL_FILE, &payload, PublishOptions::DURABLE)?;
+        } else if scan.unterminated_tail {
+            // The last line is intact (or blank). Keep the exact bytes and
+            // make the separator durable before appending the next row.
+            authority.append_regular_file(JOURNAL_FILE, b"\n", true)?;
         }
 
-        // Kill window: the heal rewrite LANDED but the new
-        // row is not yet appended. Post-mortem law: the journal is exactly
-        // the intact prefix — parseable, torn line gone, no half state.
+        // Kill window: tail repair (or the separator) LANDED but the new
+        // row is not yet appended. Post-mortem law: the journal is the
+        // intact prefix, every line terminated — parseable, a torn line gone,
+        // a blank tail kept as blank lines, no half state.
         crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);
 
         // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT: max existing
@@ -212,23 +247,9 @@ impl CommandJournal {
         }
         let row = JsonValue::Object(row);
 
-        // Appending a single line is atomic enough for a log whose worst
-        // failure is a torn tail: a half line is dropped by the
-        // scan (and healed above on the next write), and the journal is a
-        // convenience, never the authority on store state. NO fsync — the
-        // parity decision lives here.
-        #[cfg(target_os = "macos")]
-        authority.revalidate_binding()?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.file())
-            .map_err(|e| io_err(e, "open journal for append", JOURNAL_FILE))?;
         let mut bytes = canonical_bytes(&row)?;
         bytes.push(b'\n');
-        use std::io::Write as _;
-        file.write_all(&bytes)
-            .map_err(|e| io_err(e, "append journal line", JOURNAL_FILE))?;
+        authority.append_regular_file(JOURNAL_FILE, &bytes, cfg!(target_os = "macos"))?;
         Ok(row)
     }
 
@@ -238,33 +259,33 @@ impl CommandJournal {
     /// has not already been undone (`undoTarget`, :168–182) — undo marks
     /// `target_seq` undone, redo un-marks.
     pub fn undo_target(&self) -> Result<Option<JsonValue>, CheckpointError> {
-        self.reader().undo_target().map_err(flatten)
+        self.reader()?.undo_target().map_err(flatten)
     }
 
     /// The entry a `redo` would re-apply: the most recently undone command,
     /// the undo-stack pop (`redoTarget`, :185–197).
     pub fn redo_target(&self) -> Result<Option<JsonValue>, CheckpointError> {
-        self.reader().redo_target().map_err(flatten)
+        self.reader()?.redo_target().map_err(flatten)
     }
 
     /// ANTI-CRUTCH: was the previous journal entry itself an undo? If so,
     /// this undo is CONSECUTIVE and must escalate instead of stepping
     /// further back.
     pub fn is_consecutive_undo(&self) -> Result<bool, CheckpointError> {
-        self.reader().is_consecutive_undo().map_err(flatten)
+        self.reader()?.is_consecutive_undo().map_err(flatten)
     }
 
     /// ANTI-CRUTCH, the redo half: the real store commands that have run
     /// since the most recent rewind — once a command has run
     /// there is nothing legitimate left for redo to re-apply.
     pub fn intervening_commands(&self) -> Result<Vec<JsonValue>, CheckpointError> {
-        self.reader().intervening_commands().map_err(flatten)
+        self.reader()?.intervening_commands().map_err(flatten)
     }
 
     /// The picker an escalation hands over: recent COMMANDS only, newest
     /// first, rows `{seq, ts, command, summary, reversible}`, limit default
     /// 10. Deliberately NOT windowed.
     pub fn picker(&self, limit: Option<i64>) -> Result<Vec<JsonValue>, CheckpointError> {
-        self.reader().picker(limit).map_err(flatten)
+        self.reader()?.picker(limit).map_err(flatten)
     }
 }

@@ -24,3 +24,6 @@ base64 = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 subtle = { workspace = true }
+
+[dev-dependencies]
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }

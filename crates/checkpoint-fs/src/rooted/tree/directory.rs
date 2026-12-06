@@ -67,8 +67,22 @@ impl<D: DirHandle> RootedDir<D> {
     pub fn ensure_dir_all_with(
         &self,
         rel: &str,
-        mut before_create: impl FnMut(&D, &[String]) -> Result<(), CheckpointError>,
+        before_create: impl FnMut(&D, &[String]) -> Result<(), CheckpointError>,
         mut created: impl FnMut(&D, &[String]),
+    ) -> Result<(), CheckpointError> {
+        self.ensure_dir_all_inner(rel, before_create, |dir, path, did_create| {
+            if did_create {
+                created(dir, path);
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::rooted) fn ensure_dir_all_inner(
+        &self,
+        rel: &str,
+        mut before_create: impl FnMut(&D, &[String]) -> Result<(), CheckpointError>,
+        mut after_mkdir: impl FnMut(&D, &[String], bool) -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let components = validate_rel_path(rel)?;
         // FAST START: find the DEEPEST EXISTING prefix with one no-follow
@@ -112,12 +126,15 @@ impl<D: DirHandle> RootedDir<D> {
                 Err(e) if is_absent(&e) => {
                     let child_path = &components[..=index];
                     before_create(&dir, child_path)?;
-                    match dir.create_dir(name) {
-                        Ok(()) => created(&dir, child_path),
+                    let did_create = match dir.create_dir(name) {
+                        Ok(()) => {
+                            after_mkdir(&dir, child_path, true)?;
+                            true
+                        }
                         // Re-open and type-check the winner of a creation race.
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
                         Err(e) => return Err(io_err(e, "create_dir", rel)),
-                    }
+                    };
                     let child = self
                         .open_dir_step(&dir, name)
                         .map_err(|e| self.step_err(e, rel))?;
@@ -125,6 +142,9 @@ impl<D: DirHandle> RootedDir<D> {
                     // here too: the re-opened child is identity-checked
                     // before anything descends through it.
                     self.check_not_forbidden(&child, rel)?;
+                    if !did_create {
+                        after_mkdir(&dir, child_path, false)?;
+                    }
                     dir = child;
                 }
                 Err(e) => return Err(self.step_err(e, rel)),

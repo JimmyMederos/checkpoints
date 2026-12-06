@@ -3,8 +3,21 @@
 
 use super::*;
 
-/// Plan a recycle (reads only; writes nothing).
+/// Plan a recycle, using temporary Git files in the store.
 pub fn plan(registry: &Registry, request: RecycleRequest) -> Result<Planned, CheckpointError> {
+    plan_inner(registry, request, false)
+}
+
+/// Plan a recycle without writing in the project, workspace or store.
+pub fn preview(registry: &Registry, request: RecycleRequest) -> Result<Planned, CheckpointError> {
+    plan_inner(registry, request, true)
+}
+
+fn plan_inner(
+    registry: &Registry,
+    request: RecycleRequest,
+    preview: bool,
+) -> Result<Planned, CheckpointError> {
     let started = Instant::now();
     if request.new.path.is_some() {
         return Err(fail(
@@ -13,7 +26,7 @@ pub fn plan(registry: &Registry, request: RecycleRequest) -> Result<Planned, Che
              --recycle takes no --path",
         ));
     }
-    let source = crate::create::plan_source(registry, request.new.clone())?;
+    let source = crate::create::plan_source(registry, request.new.clone(), preview)?;
     let named = matches!(request.choice, Choice::Named(_));
     let nothing = |reason: String, considered: Vec<Considered>, notes: Vec<String>| {
         Ok(Planned::Nothing {
@@ -91,6 +104,7 @@ pub fn plan(registry: &Registry, request: RecycleRequest) -> Result<Planned, Che
             &source,
             &tree,
             request.sudo_scan,
+            preview,
             &mut steps,
         ) {
             Ok(found) => {
@@ -294,6 +308,7 @@ pub(super) fn deep_check(
     source: &NewPlan,
     new_tree: &GitTree,
     sudo_scan: bool,
+    preview: bool,
     steps: &mut Vec<(&'static str, u64)>,
 ) -> Result<Found, CheckpointError> {
     let tree = Path::new(&record.path);
@@ -359,16 +374,26 @@ pub(super) fn deep_check(
     {
         return Err(fail("ws/recycle-path-conflict", why));
     }
+    let protected = [
+        source.request.project_root.as_path(),
+        registry.store(),
+        &source.common_dir,
+    ];
     carried_roots_check(
         tree,
         &source.common_dir,
         &source.commit,
         &roots,
         registry.store(),
+        preview.then_some(protected.as_slice()),
     )?;
     // The tree's own configuration (its `config.worktree`, say) applies to
     // what a checkout in it writes: judged as `ws new` judges the project's.
-    let mut check = crate::create::AttrCheck::start(tree, registry.store(), new_tree.tree.to_hex());
+    let mut check = if preview {
+        crate::create::AttrCheck::start_preview(tree, &protected, new_tree.tree.to_hex())
+    } else {
+        crate::create::AttrCheck::start(tree, registry.store(), new_tree.tree.to_hex())
+    };
     check.send_paths(new_tree);
     if let Some(why) =
         crate::create::checkout_transforms(tree, &source.common_dir, new_tree, Some(check))
@@ -488,7 +513,8 @@ pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
 /// The first of `roots` that git would NOT ignore under `commit`'s rules:
 /// the commit's `.gitignore` files on the way to each root, the
 /// repository's `info/exclude` and the user's global excludes, asked of git
-/// itself (`check-ignore`) in a scratch repository in the store's `tmp/`.
+/// itself (`check-ignore`) in a scratch repository. A preview uses private
+/// system temp space; an acting run uses the store's `tmp/`.
 /// Every carried-forward root must be a real directory (`.ckptignore`
 /// matches by path, git's `dir/` patterns match only a directory, so a link
 /// or a file there can be ignored by one and not the other), and one git
@@ -502,6 +528,7 @@ pub(super) fn carried_roots_check(
     commit: &str,
     roots: &[String],
     store: &Path,
+    preview: Option<&[&Path]>,
 ) -> Result<(), CheckpointError> {
     for root in roots {
         match std::fs::symlink_metadata(tree.join(root)) {
@@ -529,7 +556,7 @@ pub(super) fn carried_roots_check(
             }
         }
     }
-    if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store)? {
+    if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store, preview)? {
         return Err(fail(
             "ws/recycle-root-not-ignored",
             format!(
@@ -547,6 +574,7 @@ pub(super) fn root_not_ignored_by(
     commit: &str,
     roots: &[String],
     store: &Path,
+    preview: Option<&[&Path]>,
 ) -> Result<Option<String>, CheckpointError> {
     if roots.is_empty() {
         return Ok(None);
@@ -557,12 +585,26 @@ pub(super) fn root_not_ignored_by(
             format!("whether git ignores the carried build output cannot be told: {why}"),
         )
     };
-    let scratch = store
-        .join("tmp")
-        .join(format!("recycle-ignore-{}", crate::create::new_hex(8)?));
-    std::fs::create_dir_all(&scratch).map_err(|e| cannot(e.to_string()))?;
+    let preview_scratch = preview
+        .map(|protected| crate::git::PreviewScratch::new(tree, protected))
+        .transpose()
+        .map_err(cannot)?;
+    let scratch = match &preview_scratch {
+        Some(temp) => temp.path().to_owned(),
+        None => {
+            let path = store
+                .join("tmp")
+                .join(format!("recycle-ignore-{}", crate::create::new_hex(8)?));
+            std::fs::create_dir_all(&path).map_err(|e| cannot(e.to_string()))?;
+            path
+        }
+    };
     let result = (|| {
-        git_run(&scratch, &["init", "-q"]).map_err(|e| cannot(e.reason()))?;
+        // The input is the project's rules only: a Git template's `info/exclude`
+        // or `config` is not one of them, so neither the preview nor the real
+        // run takes the template, and both judge the same rules.
+        git_run(&scratch, &["init", "-q", "--template="]).map_err(|e| cannot(e.reason()))?;
+        std::fs::create_dir_all(scratch.join(".git/info")).map_err(|e| cannot(e.to_string()))?;
         let mut dirs: BTreeSet<String> = BTreeSet::new();
         for root in roots {
             dirs.insert(String::new());
@@ -613,7 +655,9 @@ pub(super) fn root_not_ignored_by(
         }
         Ok(None)
     })();
-    let _ = std::fs::remove_dir_all(&scratch);
+    if preview_scratch.is_none() {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
     result
 }
 

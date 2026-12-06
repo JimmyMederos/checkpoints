@@ -184,6 +184,78 @@ pub(crate) fn run_on_index(
     run_full(root, &[], Some(index), input, args)
 }
 
+/// Run a preview's older-Git attribute check without updating auxiliary
+/// shared indexes in the repository, even when `core.splitIndex` is set.
+pub(crate) fn run_preview_on_index(
+    root: &Path,
+    index: &Path,
+    input: Option<Vec<u8>>,
+    args: &[&str],
+) -> Result<Vec<u8>, GitError> {
+    let out = run_raw(
+        root,
+        &["core.splitIndex=false"],
+        &[("GIT_NO_LAZY_FETCH", std::ffi::OsStr::new("1"))],
+        Some(index),
+        input,
+        args,
+    )?;
+    if out.code == 0 {
+        Ok(out.stdout)
+    } else {
+        Err(GitError::Failed { stderr: out.stderr })
+    }
+}
+
+/// A private preview directory. Resolve the system temp directory before
+/// creating anything, since TMPDIR can point into the project or store.
+pub(crate) struct PreviewScratch(std::path::PathBuf);
+
+impl PreviewScratch {
+    pub(crate) fn new(project: &Path, protected: &[&Path]) -> Result<Self, String> {
+        let git_dir =
+            run(project, &["rev-parse", "--absolute-git-dir"]).map_err(|err| err.reason())?;
+        let git_dir = std::path::PathBuf::from(crate::create::git_text(git_dir));
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|err| err.to_string())?;
+        for path in protected
+            .iter()
+            .copied()
+            .chain([project, git_dir.as_path()])
+        {
+            let path = path.canonicalize().map_err(|err| err.to_string())?;
+            if parent.starts_with(&path) {
+                return Err(
+                    "the system temp directory is inside the project, Git directory or store"
+                        .to_string(),
+                );
+            }
+        }
+        let name = crate::create::new_hex(16).map_err(|err| err.message)?;
+        let path = parent.join(format!("ckpt-ws-preview-{name}"));
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&path);
+        created.map_err(|err| err.to_string())?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PreviewScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) fn run_configured(
     root: &Path,
     config: &[&str],

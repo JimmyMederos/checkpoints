@@ -1,0 +1,50 @@
+//! The lock one reclaim of a workspace holds for its whole run (HAZARDS
+//! H170).
+
+use super::*;
+
+impl Registry {
+    /// The lock one reclaim of `workspace_id` holds from before its plan until
+    /// it returns (`workspaces/.reclaim-<id>.lock`): `ws reclaim <ws> --yes`,
+    /// each workspace a `ws reclaim --stale --yes` acts on (purge included),
+    /// and `--move-back`. A second run refuses `ws/busy` before it looks,
+    /// instead of resuming the first run's operation under it (HAZARDS
+    /// H170). Left in place when the run ends (see [`Self::create_lock`]).
+    ///
+    /// `ws restore` does not take it, nor a reclaim the restore lock: the two
+    /// act on disjoint record states (a reclaim from `ready`, `reclaiming`,
+    /// `quarantined` or `held`; a restore from `reclaimed` or `restoring`),
+    /// each transition a compare-and-swap under the store lock, and a reclaim
+    /// of a `reclaimed` workspace only reports it.
+    pub fn reclaim_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| reclaim_busy(workspace_id, &why);
+        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
+            return Err(busy("not a workspace id".to_string()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(format!(".reclaim-{workspace_id}.lock")))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+}
+
+/// `ws/busy` for a reclaim of `workspace_id` that another run holds.
+fn reclaim_busy(workspace_id: &str, why: &str) -> CheckpointError {
+    refusal(
+        "ws/busy",
+        format!(
+            "another reclaim of {workspace_id} is running ({why}); nothing was done. Wait for \
+             it, then look with `ckpt ws list`"
+        ),
+        detail([("workspace_id", JsonValue::from(workspace_id))]),
+    )
+}

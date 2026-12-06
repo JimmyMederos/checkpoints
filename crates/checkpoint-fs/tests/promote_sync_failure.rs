@@ -99,6 +99,9 @@ impl DirHandle for FailSyncDir {
 #[test]
 fn destination_sync_failure_propagates_typed_after_the_rename_completed() {
     let base = TempDir::new("promote-sync-fail");
+    // Pre-create the destination shard so mkdir-time parent syncing does not
+    // stop the promotion before the rename under test.
+    std::fs::create_dir_all(base.path().join("objects/2c")).unwrap();
     let root = RootedDir::<FailSyncDir>::open(base.path()).unwrap();
 
     // Positive control at the primitive level: staging does NOT touch

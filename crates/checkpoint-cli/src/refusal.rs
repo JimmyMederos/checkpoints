@@ -58,22 +58,12 @@ pub fn exit_code_for(code: &str) -> i32 {
 }
 
 /// Did the caller ask for `--json`? Decided from the raw arguments, so it
-/// also holds when the arguments themselves are what failed to parse. Mirrors
-/// `parse_args`: stops at a bare `--`, the last `--json` wins, and an empty
-/// inline value (`--json=`) is false.
+/// also holds when the arguments themselves are what failed to parse. A bare
+/// `--json` before the operand separator selects the JSON envelope.
 pub fn json_requested(argv: &[String]) -> bool {
-    let mut json = false;
-    for token in argv {
-        if token == "--" {
-            break;
-        }
-        if token == "--json" {
-            json = true;
-        } else if let Some(value) = token.strip_prefix("--json=") {
-            json = !value.is_empty();
-        }
-    }
-    json
+    argv.iter()
+        .take_while(|token| token.as_str() != "--")
+        .any(|token| token == "--json")
 }
 
 struct Report {
@@ -425,10 +415,10 @@ mod tests {
     fn json_is_requested_the_way_parse_args_reads_it() {
         assert!(json_requested(&argv(&["log", "--json"])));
         assert!(json_requested(&argv(&["--json", "log"])));
-        assert!(json_requested(&argv(&["log", "--json=1"])));
+        assert!(!json_requested(&argv(&["log", "--json=1"])));
         assert!(!json_requested(&argv(&["log"])));
         assert!(!json_requested(&argv(&["log", "--json="])));
-        assert!(!json_requested(&argv(&["log", "--json", "--json="])));
+        assert!(json_requested(&argv(&["log", "--json", "--json="])));
         assert!(json_requested(&argv(&["log", "--json=", "--json"])));
         // Operand text after a bare `--` is never a flag.
         assert!(!json_requested(&argv(&["take", "c1", "--", "--json"])));

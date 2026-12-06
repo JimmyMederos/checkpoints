@@ -292,11 +292,13 @@ fn verb_pause_surfaces_are_exact() {
         &[
             "ws-reclaim:deleting-recorded-before-delete",
             "ws-reclaim:contents-deleted-git-standing",
-            "ws-reclaim:intent-recorded-before-rename"
+            "ws-reclaim:intent-recorded-before-rename",
+            "ws-reclaim:locked-before-plan"
         ]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS
         .contains(&"ws-reclaim:deleting-recorded-before-delete"));
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"ws-reclaim:locked-before-plan"));
     assert_eq!(
         checkpoint_format::seam::GC_PAUSE_POINTS,
         &[

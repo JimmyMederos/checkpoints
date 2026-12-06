@@ -23,10 +23,7 @@ pub struct ParsedArgs {
 }
 
 impl ParsedArgs {
-    /// Adapts `flags.get(name)` for string-valued callers. Value-taking flags
-    /// refuse empty input, while boolean and unknown inline `--flag=` forms
-    /// preserve `Some("")` so ECMAScript falsiness remains observable. Bare
-    /// or absent flags return `None`; use [`Self::flag_bool`] for booleans.
+    /// The string value of a flag. Bare or absent flags return `None`.
     pub fn flag(&self, name: &str) -> Option<&str> {
         self.flags
             .iter()
@@ -37,15 +34,11 @@ impl ParsedArgs {
             })
     }
 
-    /// `Boolean(flags.get(name))` for the boolean flags.
+    /// Whether a boolean flag was passed.
     pub fn flag_bool(&self, name: &str) -> bool {
         self.flags
             .iter()
-            .find(|(flag, _)| flag == name)
-            .is_some_and(|(_, value)| match value {
-                FlagValue::Bare => true,
-                FlagValue::Value(value) => !value.is_empty(),
-            })
+            .any(|(flag, value)| flag == name && *value == FlagValue::Bare)
     }
 }
 
@@ -253,10 +246,20 @@ pub(crate) fn reject_unknown_flags(parsed: &ParsedArgs) -> Result<(), Checkpoint
 /// `parseArgs(argv)`. EVERYTHING AFTER A BARE `--` IS OPERAND TEXT, never a
 /// flag and never a ref.
 pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
+    let (parsed, boolean_error) = parse_for_dispatch(argv)?;
+    boolean_error.map_or(Ok(parsed), Err)
+}
+
+/// Keep the verb and flags available for the platform scope check even when
+/// a boolean has invalid syntax. The error must be checked before dispatch.
+pub(crate) fn parse_for_dispatch(
+    argv: &[String],
+) -> Result<(ParsedArgs, Option<CheckpointError>), CheckpointError> {
     let mut flags: Vec<(String, FlagValue)> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
     let mut rest: Vec<String> = Vec::new();
     let mut operands_only = false;
+    let mut boolean_error = None;
 
     let mut index = 0;
     while index < argv.len() {
@@ -283,25 +286,11 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
             continue;
         }
         let body = &token[2..];
-        let mut parts = body.splitn(2, '=');
-        let name = parts.next().unwrap_or("");
-        // Root and store paths must round-trip in the joined form used in
-        // restore advice. Other flags retain the ECMAScript split behavior.
-        let inline = parts.next().map(|value| {
-            if matches!(name, "root" | "store") {
-                value.to_string()
-            } else {
-                value
-                    .split_once('=')
-                    .map_or(value, |(first, _)| first)
-                    .to_string()
-            }
-        });
-        let takes_value = TAKES_VALUE.contains(&name);
-        if takes_value {
-            let value: Option<&str> = inline
-                .as_deref()
-                .or_else(|| argv.get(index + 1).map(String::as_str));
+        let (name, inline) = body
+            .split_once('=')
+            .map_or((body, None), |(name, value)| (name, Some(value)));
+        if TAKES_VALUE.contains(&name) {
+            let value = inline.or_else(|| argv.get(index + 1).map(String::as_str));
             // A following token that is itself a flag was never this flag's
             // value — accepting it swallows the next flag as well. The inline
             // form (--flag=--literal) stays available for a value that really
@@ -338,10 +327,19 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
                 FlagValue::Value(value.expect("checked above").to_string()),
             );
         } else {
+            if inline.is_some() && BOOLEAN_FLAGS.contains(&name) {
+                boolean_error.get_or_insert_with(|| {
+                    refusal(
+                        "cli/usage",
+                        format!("--{name} does not take a value"),
+                        JsonObject::from([("got", JsonValue::from(token))]),
+                    )
+                });
+            }
             set_flag(
                 &mut flags,
                 name,
-                inline.map_or(FlagValue::Bare, FlagValue::Value),
+                inline.map_or(FlagValue::Bare, |value| FlagValue::Value(value.to_string())),
             );
         }
         index += 1;
@@ -352,12 +350,15 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
         .cloned()
         .unwrap_or_else(|| "help".to_string());
     let positional = positional.into_iter().skip(1).collect();
-    Ok(ParsedArgs {
-        command,
-        positional,
-        flags,
-        rest,
-    })
+    Ok((
+        ParsedArgs {
+            command,
+            positional,
+            flags,
+            rest,
+        },
+        boolean_error,
+    ))
 }
 
 fn set_flag(flags: &mut Vec<(String, FlagValue)>, name: &str, value: FlagValue) {
@@ -389,26 +390,16 @@ mod tests {
     }
 
     #[test]
-    fn boolean_inline_values_preserve_javascript_truthiness_and_last_wins() {
-        let empty = args(&["gc", "--yes="]).unwrap();
-        assert!(!empty.flag_bool("yes"));
-        assert_eq!(empty.flags[0].1, FlagValue::Value(String::new()));
-
-        let falsy_last = args(&["gc", "--yes", "--yes="]).unwrap();
-        assert!(!falsy_last.flag_bool("yes"));
-        assert_eq!(falsy_last.flags.len(), 1);
-        assert_eq!(falsy_last.flags[0].1, FlagValue::Value(String::new()));
-        let truthy_last = args(&["gc", "--yes=", "--yes"]).unwrap();
-        assert!(truthy_last.flag_bool("yes"));
-        assert_eq!(
-            truthy_last.flags,
-            vec![("yes".to_string(), FlagValue::Bare)]
-        );
-        let nonempty = args(&["gc", "--yes=false"]).unwrap();
-        assert!(nonempty.flag_bool("yes"));
-
-        let accessor = args(&["gc", "--mystery=value", "--mystery"]).unwrap();
-        assert_eq!(accessor.flag("mystery"), None);
+    fn boolean_flags_refuse_inline_values_even_if_repeated() {
+        for flag in BOOLEAN_FLAGS {
+            for value in ["", "false", "true", "0"] {
+                let inline = format!("--{flag}={value}");
+                let bare = format!("--{flag}");
+                let err = args(&["gc", &inline, &bare]).unwrap_err();
+                assert_eq!(err.code, "cli/usage");
+                assert_eq!(err.detail.get("got"), Some(&JsonValue::from(inline)));
+            }
+        }
     }
 
     #[test]
@@ -461,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flags_become_boolean_true() {
+    fn bare_boolean_flags_are_present() {
         let parsed = args(&["verify", "--quick", "--json"]).unwrap();
         assert!(parsed.flag_bool("quick"));
         assert!(parsed.flag_bool("json"));
@@ -481,9 +472,9 @@ mod tests {
     }
 
     #[test]
-    fn a_second_equals_is_dropped_exactly_as_js_split() {
-        let parsed = args(&["log", "--limit=a=b"]).unwrap();
-        assert_eq!(parsed.flag("limit"), Some("a"));
+    fn an_inline_value_keeps_every_equals_after_the_first() {
+        let parsed = args(&["save", "--message=a=b"]).unwrap();
+        assert_eq!(parsed.flag("message"), Some("a=b"));
     }
 
     #[test]

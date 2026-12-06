@@ -75,6 +75,7 @@ use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, Getrand
 
 mod ops;
 mod own;
+mod reclaim_lock;
 mod records;
 mod release;
 

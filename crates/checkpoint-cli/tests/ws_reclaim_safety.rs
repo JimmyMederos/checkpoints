@@ -502,7 +502,7 @@ fn reclaim_paused(sb: &Sandbox, during: impl FnOnce()) -> ws_sandbox::Out {
 #[test]
 fn the_declared_ws_pause_points_are_exactly_the_one_these_suites_arm() {
     assert_eq!(
-        checkpoint_format::seam::WS_PAUSE_POINTS,
+        &checkpoint_format::seam::WS_PAUSE_POINTS[..3],
         &[PAUSE, PAUSE_GIT_STANDING, PAUSE_BEFORE_RENAME]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE));

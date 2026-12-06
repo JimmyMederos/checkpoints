@@ -355,12 +355,15 @@ retired ones.
   (dropped), and a torn **last** line (tolerated, reported as `torn`, healed on
   the next append). The rule reads raw bytes: an unterminated last line that is
   not valid UTF-8 (an append cut inside a character) is the torn line too;
-  invalid UTF-8 in a terminated line is `json/invalid-utf8`. A torn **interior**
+  invalid UTF-8 in a terminated line is `json/invalid-utf8`. If the final line
+  parses or is blank but lacks its newline, the writer preserves it and durably
+  adds the newline before appending on Linux, macOS and Windows. A torn **interior**
   line is DAMAGED, `journal/torn-interior`.
   Undo and redo consult only `kind` and `target_seq`, so unknown kinds pass
   through. **Format-locked acceptance.** Tests: `store/tests/journal_write.rs ::
   torn_last_line_tolerated_and_reported_as_data`, `torn_interior_refuses_journal_torn_interior`,
   `heal_before_append_converts_torn_tail_to_clean_parseable_journal`,
+  `append_terminates_a_complete_last_line_without_losing_history`,
   `heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one`,
   `a_torn_tail_cut_inside_a_character_is_tolerated_and_healed`,
   `invalid_utf8_in_a_terminated_line_still_refuses`;
@@ -403,12 +406,30 @@ retired ones.
 - W1. No multiple parents, no unknown parents, no timeline other than `default`.
 - W2. No `settings.chunking` in new configs.
 - W3. No knowingly stale FILES size metadata (V4).
-- W4. Every persisted write stages in `tmp/`, writes, fsyncs, renames, then
-  fsyncs the parent directory (POSIX; the directory fsync is a documented no-op
-  on Windows). Restore content writes are rename-only by design. Tests:
+- W4. Every persisted write stages in `tmp/`, writes, fsyncs, creates any
+  missing destination directory (fsyncing its held parent — such as `objects/`
+  or `records/` — immediately after `mkdir` on Linux and in `durable_write` on
+  macOS before anything is placed inside it, removing the empty directory if
+  that parent fsync fails), renames, then fsyncs the destination directory and
+  `tmp/` (POSIX; macOS promotions also sync destination ancestors; directory
+  fsync is a documented no-op on Windows). Once a shard directory exists,
+  subsequent new and reused publications (and interrupted-GC recovery retries)
+  sync only the destination directory and `tmp/` on Linux (plus destination
+  ancestors on macOS). **Residual window (Linux):** a shard whose creator
+  has not completed its parent fsync (killed, still in flight, or failed and
+  unable to remove the empty directory), followed by another process
+  publishing into that shard in the same boot and a power loss before anything
+  syncs `records/` or `objects/`, can lose that shard entry.
+  Restore content writes are rename-only by design. Tests:
   `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics`,
   `durable_promote_renames_staged_file_and_syncs`;
   `fs/tests/promote_sync_failure.rs :: destination_sync_failure_propagates_typed_after_the_rename_completed`;
+  `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`,
+  `publish_bytes_into_new_shard_syncs_objects_parent`,
+  `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`,
+  `interrupted_creation_after_mkdir_has_already_synced_shard_parent`,
+  `failed_parent_sync_at_mkdir_refuses_before_rename_and_retries_cleanly`;
+  `store/tests/gc/receipts.rs :: salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry`;
   `store/tests/crash_seams.rs` (kills at every seam).
 - W5. Journal rows are canonical, one per line, `seq = max(existing) + 1`
   seeded at 1. Tests: `store/tests/journal_write.rs ::
@@ -884,7 +905,10 @@ lists it as damaged and never rewrites it. A reclaim records for it
 first; only added to once a delete has begun), `reclaim.parent_identity`
 (`device:inode` of the tree's parent) and `reclaim.inside_workspace` (the
 live workspace it lay in, if any); its `note` is appended to, never
-replaced. A restore holds the advisory lock
+replaced. A reclaim holds the advisory lock
+`workspaces/.reclaim-<workspace_id>.lock` (an empty file, left in place) from
+before its plan until it returns: an ordinary reclaim, each workspace a stale
+run acts on, and `--move-back`. A restore holds the advisory lock
 `workspaces/.restore-<workspace_id>.lock` (an empty file) while it runs, and
 removes the head's rescue stamp (`rescue`, `reclaimed_at`) when it begins, so
 retention never closes a rescue that is being restored (it is stamped again

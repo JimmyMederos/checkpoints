@@ -509,3 +509,58 @@ fn the_other_way_out_of_a_policy_change_moves_the_tree_back_and_reclaims_afresh(
     assert!(!tree.exists());
     assert_eq!(text(&w.sb.record(&id), &["state"]), "reclaimed");
 }
+
+/// The same way out from every crash between the move into the trash and the
+/// first unlink, `deleting` recorded included (H170: the in-place resume took
+/// only an `intent` record as its own, so after `ws-reclaim:deleting-recorded-
+/// nothing-deleted` the fresh reclaim refused `ws/busy` and nothing got out).
+#[test]
+fn every_crash_before_the_first_unlink_keeps_the_policy_change_way_out() {
+    for seam in [
+        "ws-reclaim:renamed-to-trash-unverified",
+        "ws-reclaim:trash-verified-rescue-unstamped",
+        "ws-reclaim:rescue-stamped-deleting-unrecorded",
+        "ws-reclaim:deleting-recorded-nothing-deleted",
+    ] {
+        let w = World::new("policy-moveback-seams");
+        let tree = w.bare_tree("nu");
+        let id = w.sb.adopt(&tree);
+        let crashed = w.sb.ckpt_crash(seam, &["ws", "reclaim", "nu", "--yes"]);
+        assert_ne!(crashed.code, 0, "{seam}");
+        let record = w.sb.record(&id);
+        assert_eq!(text(&record, &["state"]), "reclaiming", "{seam}");
+        assert!(!get(&record, &["reclaim", "delete_started"])
+            .as_bool()
+            .unwrap_or(false));
+        let phase = if seam == "ws-reclaim:deleting-recorded-nothing-deleted" {
+            "deleting"
+        } else {
+            "intent"
+        };
+        assert_eq!(text(&record, &["reclaim", "phase"]), phase, "{seam}");
+        let trash = text(&record, &["reclaim", "trash_path"]).to_string();
+        fs::write(w.policy_file(), "docs/\n").unwrap();
+        let refused = w.sb.ckpt(&["ws", "reclaim", "nu", "--yes"]);
+        assert!(
+            refused.stderr.contains("ws/policy-changed"),
+            "{seam}: {}",
+            refused.stderr
+        );
+
+        // Follow the message: move the tree back, look, then reclaim again.
+        let moved = std::process::Command::new("mv")
+            .arg(&trash)
+            .arg(&tree)
+            .status()
+            .unwrap();
+        assert!(moved.success(), "{seam}");
+        let dry = w.sb.ckpt(&["ws", "reclaim", "nu", "--dry-run", "--json"]);
+        assert_eq!(dry.code, 0, "{seam}: {}{}", dry.stdout, dry.stderr);
+        // The fresh plan is made under the new policy (docs/ only).
+        assert_eq!(int(&json(&dry), &["ignored", "files"]), 1, "{seam}");
+        let done = w.sb.ckpt(&["ws", "reclaim", "nu", "--yes"]);
+        assert_eq!(done.code, 0, "{seam}: {}{}", done.stdout, done.stderr);
+        assert!(!tree.exists(), "{seam}");
+        assert_eq!(text(&w.sb.record(&id), &["state"]), "reclaimed", "{seam}");
+    }
+}

@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use checkpoint_format::CheckpointError;
 
@@ -19,6 +19,13 @@ impl<D: DirHandle> RootedDir<D> {
             Some(pair) => pair,
             None => return Ok(None),
         };
+        #[cfg(feature = "test-dt-unknown")]
+        if let Err(e) = crate::dt_unknown_test::before_metadata(rel) {
+            if is_absent(&e) {
+                return Ok(None);
+            }
+            return Err(io_err(e, "metadata", rel));
+        }
         match dir.symlink_metadata(OsStr::new(last)) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) if is_absent(&e) => Ok(None),
@@ -36,7 +43,7 @@ impl<D: DirHandle> RootedDir<D> {
             None => return Ok(None),
         };
         dir.entries()
-            .map(Some)
+            .map(|entries| Some(crate::rewrite_listing(entries)))
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
@@ -54,10 +61,10 @@ impl<D: DirHandle> RootedDir<D> {
             None => return Ok(None),
         };
         if let Some(entries) = dir.entries_whole() {
-            return Ok(Some((entries, true)));
+            return Ok(Some((crate::rewrite_listing(entries), true)));
         }
         dir.entries()
-            .map(|entries| Some((entries, false)))
+            .map(|entries| Some((crate::rewrite_listing(entries), false)))
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
@@ -88,6 +95,14 @@ impl<D: DirHandle> RootedDir<D> {
     /// closing the check-to-use window, C4/A3); every component is opened
     /// no-follow (C3). `Ok(None)` = absent.
     pub fn open_regular_file(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
+        self.open_regular_file_with(rel, false)
+    }
+
+    fn open_regular_file_with(
+        &self,
+        rel: &str,
+        write: bool,
+    ) -> Result<Option<std::fs::File>, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (dir, last) = match self.walk_parent(&components, rel)? {
             Some(pair) => pair,
@@ -102,7 +117,13 @@ impl<D: DirHandle> RootedDir<D> {
             Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(io_err(e, "inspect", rel)),
         }
-        let file = match dir.open_file(OsStr::new(last)) {
+        let name = OsStr::new(last);
+        let opened = if write {
+            dir.open_file_write(name)
+        } else {
+            dir.open_file(name)
+        };
+        let file = match opened {
             Ok(file) => file,
             Err(e) if is_absent(&e) => return Ok(None), // vanished since lstat (R3)
             Err(e) if nofollow_refused(&e) => {
@@ -116,6 +137,60 @@ impl<D: DirHandle> RootedDir<D> {
             return Err(type_mismatch(rel, "regular file", "special file"));
         }
         Ok(Some(file))
+    }
+
+    /// Check the same open and type rules as an append, without writing.
+    pub fn check_append_target(&self, rel: &str) -> Result<(), CheckpointError> {
+        self.open_append_target(rel).map(drop)
+    }
+
+    fn open_append_target(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
+        let file = self.open_regular_file_with(rel, true)?;
+        #[cfg(unix)]
+        if let Some(file) = &file {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+            if metadata.nlink() != 1 {
+                return Err(type_mismatch(
+                    rel,
+                    "singly linked regular file",
+                    "shared inode",
+                ));
+            }
+        }
+        Ok(file)
+    }
+
+    /// Append through this root. The caller must serialize writers across the
+    /// seek and write. An absent file is claimed exclusively and synced with
+    /// its parent. `sync` also makes appends to an existing file durable.
+    pub fn append_regular_file(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        sync: bool,
+    ) -> Result<(), CheckpointError> {
+        self.revalidate_binding()?;
+        let Some(mut file) = self.open_append_target(rel)? else {
+            if self.create_file_exclusive_durable(rel, bytes)?.is_some() {
+                return Ok(());
+            }
+            return Err(io_err(
+                io::ErrorKind::AlreadyExists.into(),
+                "create append file",
+                rel,
+            ));
+        };
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| io_err(e, "seek to append", rel))?;
+        file.write_all(bytes)
+            .map_err(|e| io_err(e, "append", rel))?;
+        if sync {
+            file.sync_all().map_err(|e| io_err(e, "sync append", rel))?;
+            // Cover a retry after a failed first-create directory sync too.
+            self.sync_directory(rel.rsplit_once('/').map_or("", |(parent, _)| parent))?;
+        }
+        Ok(())
     }
 
     /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
@@ -137,16 +212,18 @@ impl<D: DirHandle> RootedDir<D> {
             Some(dir) => dir,
             None => return Ok(None),
         };
-        dir.entries_limited(budget.bytes).map(Some).map_err(|e| {
-            if e.kind() == io::ErrorKind::QuotaExceeded {
-                // The walk stopped AT the boundary: `limit + 1` is the
-                // count actually observed, not the directory's true
-                // (unknown) cardinality.
-                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
-            } else {
-                io_err(e, "read_dir", rel)
-            }
-        })
+        dir.entries_limited(budget.bytes)
+            .map(|entries| Some(crate::rewrite_listing(entries)))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::QuotaExceeded {
+                    // The walk stopped AT the boundary: `limit + 1` is the
+                    // count actually observed, not the directory's true
+                    // (unknown) cardinality.
+                    budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+                } else {
+                    io_err(e, "read_dir", rel)
+                }
+            })
     }
 
     /// A fresh handle to the root directory, the starting point of a
@@ -223,13 +300,15 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
         budget: ByteBudget,
     ) -> Result<Vec<DirEntryInfo>, CheckpointError> {
-        dir.entries_limited(budget.bytes).map_err(|e| {
-            if e.kind() == io::ErrorKind::QuotaExceeded {
-                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
-            } else {
-                io_err(e, "read_dir", rel)
-            }
-        })
+        dir.entries_limited(budget.bytes)
+            .map(crate::rewrite_listing)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::QuotaExceeded {
+                    budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+                } else {
+                    io_err(e, "read_dir", rel)
+                }
+            })
     }
 
     /// lstat the direct child `name` of `dir`, without following a terminal
@@ -241,6 +320,13 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<EntryMeta>, CheckpointError> {
+        #[cfg(feature = "test-dt-unknown")]
+        if let Err(e) = crate::dt_unknown_test::before_metadata(rel) {
+            if is_absent(&e) {
+                return Ok(None);
+            }
+            return Err(io_err(e, "metadata", rel));
+        }
         match dir.symlink_metadata(OsStr::new(name)) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) if is_absent(&e) => Ok(None),

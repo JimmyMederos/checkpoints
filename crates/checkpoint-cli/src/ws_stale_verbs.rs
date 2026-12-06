@@ -191,10 +191,11 @@ pub(crate) fn cmd_ws_reclaim_stale(
     }
     let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
-    if dry_run && yes {
+    let purge_only = parsed.flag_bool("purge-only");
+    if purge_only && !yes {
         return Err(usage(
-            "--dry-run and --yes contradict each other: --dry-run changes nothing",
-            "--dry-run --yes".to_string(),
+            "--purge-only goes with --stale --yes",
+            "--purge-only".to_string(),
         ));
     }
     let age_flag = |flag: &str, default: Duration| -> Result<Duration, CliError> {
@@ -215,7 +216,6 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let released_only = parsed.flag_bool("released-only");
     let sudo_scan = parsed.flag_bool("sudo-scan");
     // Only finish quarantines that exist (a timer's run): no new tree is taken.
-    let purge_only = parsed.flag_bool("purge-only");
     let opened = resolve_store(parsed)?;
     // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
     // this run may be moving it, and the record is read through the hold
@@ -261,59 +261,58 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let mut any_unknown = cannot_tell;
     for j in &judged {
         let name = j.record.name.clone();
-        // A session systemd shows ended is recorded as the release it is,
-        // before the workspace is taken.
-        // The reclaim compares the record with what was judged when it
-        // writes its intent (finding 4): judged, with the ended session
-        // recorded as the release it is.
-        let mut judged_record = j.record.clone();
-        if let (Some(unit), "candidate") = (&j.ended_session, j.verdict()) {
-            if !purge_only {
-                match registry.end_session(&j.record.workspace_id, unit) {
-                    Ok(true) => judged_record.session = None,
-                    // Someone else changed the session since: not taken,
-                    // and said so.
-                    _ => {
-                        lines.push(format!(
-                            "  {:<11} {}: ws/stale-changed: its session changed after it was judged",
-                            "REFUSED", j.record.name
-                        ));
-                        actions.push(JsonValue::Object(JsonObject::from([
-                            ("workspace", JsonValue::from(j.record.name.as_str())),
-                            ("action", JsonValue::from("quarantine")),
-                            ("result", JsonValue::from("refused")),
-                            ("code", JsonValue::from("ws/stale-changed")),
-                        ])));
-                        continue;
+        let action = match j.verdict() {
+            "candidate" | "interrupted" if purge_only => continue,
+            "candidate" | "interrupted" => "quarantine",
+            "due" | "finish" => "purge",
+            _ => continue,
+        };
+        // One run per workspace: its reclaim lock is taken before anything
+        // is written to it, and held until this action returns; under it the
+        // record must still be the one judged (HAZARDS H170).
+        let held = crate::ws_reclaim_lock::hold_judged(&registry, &j.record);
+        let result = match held {
+            Err(err) => Err(err),
+            Ok(_lock) => {
+                // A session systemd shows ended is recorded as the release it
+                // is, before the workspace is taken.
+                // The reclaim compares the record with what was judged when it
+                // writes its intent (finding 4): judged, with the ended session
+                // recorded as the release it is.
+                let mut judged_record = j.record.clone();
+                if let (Some(unit), "candidate") = (&j.ended_session, j.verdict()) {
+                    match registry.end_session(&j.record.workspace_id, unit) {
+                        Ok(true) => judged_record.session = None,
+                        // Someone else changed the session since: not taken,
+                        // and said so.
+                        _ => {
+                            lines.push(format!(
+                                "  {:<11} {}: ws/stale-changed: its session changed after it was judged",
+                                "REFUSED", j.record.name
+                            ));
+                            actions.push(JsonValue::Object(JsonObject::from([
+                                ("workspace", JsonValue::from(j.record.name.as_str())),
+                                ("action", JsonValue::from("quarantine")),
+                                ("result", JsonValue::from("refused")),
+                                ("code", JsonValue::from("ws/stale-changed")),
+                            ])));
+                            continue;
+                        }
                     }
                 }
+                match j.verdict() {
+                    "candidate" => reclaim::plan(&registry, judged_record, &STALE_PLAN)
+                        .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
+                    "due" => reclaim::purge(&registry, &ident, j.record.clone(), &stale),
+                    "finish" => {
+                        reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
+                            .and_then(|plan| reclaim::execute(&registry, &ident, plan))
+                    }
+                    // "interrupted"
+                    _ => reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
+                        .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
+                }
             }
-        }
-        let outcome = match j.verdict() {
-            "candidate" | "interrupted" if purge_only => None,
-            "candidate" => Some((
-                "quarantine",
-                reclaim::plan(&registry, judged_record, &STALE_PLAN)
-                    .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
-            )),
-            "due" => Some((
-                "purge",
-                reclaim::purge(&registry, &ident, j.record.clone(), &stale),
-            )),
-            "finish" => Some((
-                "purge",
-                reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
-                    .and_then(|plan| reclaim::execute(&registry, &ident, plan)),
-            )),
-            "interrupted" => Some((
-                "quarantine",
-                reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
-                    .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
-            )),
-            _ => None,
-        };
-        let Some((action, result)) = outcome else {
-            continue;
         };
         let mut row = JsonObject::new();
         row.set("workspace", JsonValue::from(name.as_str()));
@@ -654,6 +653,7 @@ pub(crate) fn cmd_ws_move_back(
     let registry = crate::ws_reclaim_verbs::reclaim_registry(&opened.root, true)?;
     let _run_lock = registry.stale_run_lock()?;
     let record = registry.resolve(selector)?;
+    let (_lock, record) = crate::ws_reclaim_lock::hold(&registry, &record.workspace_id)?;
     let record = reclaim::move_back(&registry, record)?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(SCHEMA));

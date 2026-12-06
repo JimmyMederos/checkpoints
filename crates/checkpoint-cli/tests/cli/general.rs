@@ -54,7 +54,7 @@ fn workspace_registry_usage_refuses_before_discovery() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
-fn workspace_list_stale_preserves_boolean_parsing_and_output() {
+fn workspace_list_rejects_stale_switches_and_preserves_plain_list_output() {
     let dir = tempdir("ws-list-stale");
     let store = dir.join("store");
     let init = run_cli_at(
@@ -75,7 +75,7 @@ fn workspace_list_stale_preserves_boolean_parsing_and_output() {
         if json {
             args.push("--json");
         }
-        let empty = run_cli_at(&store, 0.0, &[args.as_slice(), &["--stale="]].concat());
+        let empty = run_cli_at(&store, 0.0, &args);
         assert_eq!(empty.code, 0, "{}{}", empty.stdout, empty.stderr);
         assert_eq!(empty.stderr, "");
         if json {
@@ -112,6 +112,22 @@ fn workspace_list_stale_preserves_boolean_parsing_and_output() {
             );
         } else {
             assert_eq!(bare.stdout, "");
+        }
+
+        let inline = run_cli_at(&store, 0.0, &[args.as_slice(), &["--stale="]].concat());
+        assert_eq!(inline.code, 2, "{}{}", inline.stdout, inline.stderr);
+        assert!(inline
+            .stderr
+            .contains("REFUSED [cli/usage] --stale does not take a value"));
+        if json {
+            let doc = json_stdout(&inline, "workspace list inline stale");
+            let details = field(&doc, "details").unwrap();
+            assert_eq!(
+                field(details, "got").and_then(JsonValue::as_str),
+                Some("--stale=")
+            );
+        } else {
+            assert!(inline.stdout.is_empty());
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

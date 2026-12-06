@@ -206,6 +206,14 @@ fn a_file_changed_in_quarantine_is_held_and_move_back_returns_it_with_the_change
     assert!(plain.stderr.contains("ws/stale-held"), "{}", plain.stderr);
     assert!(held.exists());
 
+    let before = snapshot(&held);
+    let dry = sb.ckpt(&["ws", "reclaim", "w1", "--move-back", "--dry-run"]);
+    assert_eq!(dry.code, 2, "{}{}", dry.stdout, dry.stderr);
+    assert!(dry.stderr.contains("cli/usage"), "{}", dry.stderr);
+    assert_eq!(snapshot(&held), before);
+    assert!(!tree.exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "held");
+
     let back = sb.ckpt(&["ws", "reclaim", "w1", "--move-back", "--json"]);
     assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
     assert_eq!(text(&json(&back), &["action"]), "moved-back");

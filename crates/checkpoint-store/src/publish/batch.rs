@@ -243,6 +243,10 @@ fn batch_options(hash_hex: &str, size: u64) -> PublishOptions<'_> {
 struct WorkerDone {
     /// Shard directories that gained a rename in this batch.
     shards: BTreeSet<String>,
+    /// Shard directories already ensured (with mkdir-time parent sync on Linux)
+    /// during this batch.
+    #[cfg(target_os = "linux")]
+    known_shards: HashSet<String>,
     /// Shard directories of objects relied on but not written; unlike
     /// `shards` they may have been removed meanwhile (a collection), which
     /// is the save's lock-time recheck to repair, not a failure here.
@@ -417,6 +421,11 @@ impl Publisher {
         done.pack_dir.track_staging_parent(&chunk[0].staged)?;
         for p in &chunk {
             done.shards.insert(p.hash.shard().to_string());
+            #[cfg(target_os = "linux")]
+            if done.known_shards.insert(p.hash.shard().to_string()) {
+                self.root
+                    .ensure_dir_all_for_publish(&format!("objects/{}", p.hash.shard()))?;
+            }
             #[cfg(target_os = "macos")]
             done.pack_dir.track_staging_parent(&p.staged)?;
         }

@@ -434,6 +434,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     // to be looked at one last time and `.git` has not been touched.
     "ws-reclaim:contents-deleted-git-standing",
     "ws-reclaim:intent-recorded-before-rename",
+    "ws-reclaim:locked-before-plan",
     // `ws new --recycle`: the tree is proven and staged; the last checks and
     // the clearing are next. Proven through the compiled CLI in
     // `crates/checkpoint-cli/tests/ws_recycle.rs` (see WS_RECYCLE_PAUSE_POINTS).
@@ -554,6 +555,11 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
     // proves the reclaim looks at the restore record again before it
     // renames the tree (docs/HAZARDS.md R13).
     "ws-reclaim:intent-recorded-before-rename",
+    // `ws reclaim <ws> --yes` holds the workspace's reclaim lock and has not
+    // made its plan: the record is still `ready`. A harness that starts a
+    // second reclaim, a stale reclaim or a `--move-back` here proves each
+    // refuses `ws/busy` and changes nothing (docs/HAZARDS.md H170).
+    "ws-reclaim:locked-before-plan",
 ];
 
 /// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file

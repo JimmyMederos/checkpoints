@@ -82,4 +82,50 @@ mod emptied_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn emptied_dirs_derive_parent_under_dt_unknown_and_keep_on_metadata_error() {
+        use checkpoint_fs::dt_unknown_test::{force_unknown_entries, on_metadata};
+
+        let dir =
+            std::env::temp_dir().join(format!("ckpt-emptied-dt-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("emptyline/leaf")).unwrap();
+        std::fs::write(dir.join("emptyline/leaf/gone.txt"), b"z").unwrap();
+        let auth = authority(&dir);
+        let doomed = vec!["emptyline/leaf/gone.txt".to_string()];
+
+        // Under DT_UNKNOWN, `emptyline/leaf` resolves as a dir and is in
+        // `emptied`, so its parent `emptyline` is also reported as emptied.
+        {
+            let _unknown = force_unknown_entries();
+            let (emptied, kept) = derive_emptied_directories(&auth, &doomed, &[]).unwrap();
+            assert_eq!(
+                emptied,
+                vec!["emptyline/leaf".to_string(), "emptyline".to_string()],
+                "kept: {kept:?}"
+            );
+            assert!(kept.is_empty(), "{kept:?}");
+        }
+
+        // On metadata failure for `emptyline/leaf`, fail-safe-by-design keeps
+        // the parent instead of reporting it as emptied.
+        {
+            let _unknown = force_unknown_entries();
+            let _meta = on_metadata(|rel| {
+                if rel == "emptyline/leaf" {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected EACCES on husk child metadata",
+                    ));
+                }
+                Ok(())
+            });
+            let (emptied, kept) = derive_emptied_directories(&auth, &doomed, &[]).unwrap();
+            assert_eq!(emptied, vec!["emptyline/leaf".to_string()]);
+            assert_eq!(kept, vec![("emptyline".to_string(), 1)]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -3,9 +3,14 @@
 
 use super::*;
 
-/// Plan `ws new` (reads only; writes nothing).
+/// Plan `ws new`, using a temporary Git index to check checkout attributes.
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
-    plan_inner(registry, request, true)
+    plan_inner(registry, request, true, false)
+}
+
+/// Plan a fresh `ws new` without writing in its project or store.
+pub fn preview(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
+    plan_inner(registry, request, true, true)
 }
 
 /// [`plan`] without a target: the revision, the branch, the repository, the
@@ -14,15 +19,23 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
 pub(crate) fn plan_source(
     registry: &Registry,
     request: NewRequest,
+    preview: bool,
 ) -> Result<NewPlan, CheckpointError> {
-    plan_inner(registry, request, false)
+    plan_inner(registry, request, false, preview)
 }
 
-pub(super) fn plan_inner(
+fn plan_inner(
     registry: &Registry,
     request: NewRequest,
     with_target: bool,
+    preview: bool,
 ) -> Result<NewPlan, CheckpointError> {
+    if preview && request.resume != Resume::No {
+        return Err(fail(
+            "cli/usage",
+            "--dry-run takes no interrupted workspace recovery mode",
+        ));
+    }
     let started = Instant::now();
     validate_name(&request.name)?;
     let listing = registry.list()?;
@@ -250,7 +263,24 @@ pub(super) fn plan_inner(
     let attr_check = match (&repo, &fallback) {
         (Some(repo), None) => Oid::from_hex(commit.as_bytes())
             .and_then(|oid| repo.commit_tree(&oid).ok())
-            .map(|tree| AttrCheck::start(project, &request.store, tree.to_hex())),
+            .map(|tree| {
+                if preview {
+                    let common = project.join(&repo.location().common_dir_text);
+                    let mut protected = vec![request.store.as_path(), &common];
+                    // No registered workspace may receive the preview's scratch,
+                    // whether a recycle may choose it or a fresh one sits beside it.
+                    protected.extend(
+                        listing
+                            .records
+                            .iter()
+                            .map(|r| Path::new(&r.path))
+                            .filter(|p| p.is_dir()),
+                    );
+                    AttrCheck::start_preview(project, &protected, tree.to_hex())
+                } else {
+                    AttrCheck::start(project, &request.store, tree.to_hex())
+                }
+            }),
         _ => None,
     };
     // 2. The branch: a name git accepts, that no ref holds, that is not
@@ -557,150 +587,6 @@ pub(super) fn finish_plan(
         plan_steps: steps,
         request,
     })
-}
-
-/// Why a `git checkout` of `tree` could write something other than the raw
-/// blobs, or `None`. The configuration comes from `git config -l -z` (see
-/// [`attrs::parse_git_config`]); the attributes from git itself ([`AttrCheck`]:
-/// `git check-attr --cached` over every path of the tree, through a private
-/// index of exactly that tree), so every source git reads (each
-/// `.gitattributes` of the tree, `info/attributes`, the global and system
-/// files, macros) is judged by git, on any git version (HAZARDS H145).
-pub(crate) fn checkout_transforms(
-    project: &Path,
-    common_dir: &Path,
-    tree: &GitTree,
-    attrs_asked: Option<AttrCheck>,
-) -> Option<String> {
-    if std::env::var_os("GIT_ATTR_SOURCE").is_some() {
-        return Some("GIT_ATTR_SOURCE is set".to_string());
-    }
-    let config = match git_run(project, &["config", "-l", "-z", "--includes"]) {
-        Ok(out) => attrs::parse_git_config(&String::from_utf8_lossy(&out), common_dir),
-        Err(err) => {
-            return Some(format!(
-                "git's configuration could not be read ({})",
-                err.reason()
-            ))
-        }
-    };
-    if let Some(why) = config.autocrlf.clone().or(config.other.clone()) {
-        return Some(why);
-    }
-    for (path, _, mode) in &tree.attributes {
-        if *mode == MODE_LINK {
-            return Some(format!("{path} is a symbolic link"));
-        }
-    }
-    let Some(check) = attrs_asked else {
-        return Some("git was not asked about the attributes".to_string());
-    };
-    match check.answer(tree) {
-        Ok(answers) => answers.iter().find_map(|(path, attr, value)| {
-            attrs::checked_reason(attr, value, config.eol_crlf).map(|why| format!("{path}: {why}"))
-        }),
-        Err(why) => Some(format!("git could not report the attributes ({why})")),
-    }
-}
-
-/// The attributes that change what a checkout writes, asked of git.
-pub(super) const CONVERSION_ATTRIBUTES: [&str; 6] = [
-    "filter",
-    "ident",
-    "working-tree-encoding",
-    "eol",
-    "text",
-    "crlf",
-];
-
-/// Every non-trivial answer (`path`, `attribute`, `value`) of `git
-/// check-attr --cached` for the conversion attributes over a tree's paths.
-pub(super) type AttrAnswers = Vec<(String, String, String)>;
-
-/// `git check-attr --cached` of every path of a tree, through a private
-/// index of exactly that tree (in the store's `tmp/`, removed after), on a
-/// thread of its own: [`Self::start`] begins with `git read-tree`,
-/// [`Self::send_paths`] hands it the paths, [`Self::answer`] waits.
-pub(crate) struct AttrCheck {
-    paths: Option<std::sync::mpsc::Sender<Vec<u8>>>,
-    handle: std::thread::JoinHandle<Result<(usize, AttrAnswers), String>>,
-}
-
-impl AttrCheck {
-    pub(crate) fn start(project: &Path, store: &Path, tree_hex: String) -> AttrCheck {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let project = project.to_path_buf();
-        let store = store.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            let tmp = store.join("tmp");
-            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-            let index = tmp.join(format!(
-                "wsnew-index-{:x}-{}.tmp",
-                std::process::id(),
-                new_hex(8).map_err(|e| e.message)?
-            ));
-            let result = (|| {
-                crate::git::run_on_index(&project, &index, None, &["read-tree", &tree_hex])
-                    .map_err(|e| e.reason())?;
-                let input = rx.recv().map_err(|_| "no paths were given".to_string())?;
-                let mut args = vec!["check-attr", "--cached", "--stdin", "-z"];
-                args.extend(CONVERSION_ATTRIBUTES);
-                let out = crate::git::run_on_index(&project, &index, Some(input), &args)
-                    .map_err(|e| e.reason())?;
-                let mut fields = out.split(|b| *b == 0);
-                let mut seen = 0usize;
-                let mut answers = Vec::new();
-                while let Some(path) = fields.next() {
-                    if path.is_empty() {
-                        break;
-                    }
-                    let (Some(attr), Some(value)) = (fields.next(), fields.next()) else {
-                        return Err("its output does not parse".to_string());
-                    };
-                    seen += 1;
-                    if value != b"unspecified" && value != b"unset" {
-                        answers.push((
-                            String::from_utf8_lossy(path).into_owned(),
-                            String::from_utf8_lossy(attr).into_owned(),
-                            String::from_utf8_lossy(value).into_owned(),
-                        ));
-                    }
-                }
-                Ok((seen, answers))
-            })();
-            let _ = std::fs::remove_file(&index);
-            let _ = std::fs::remove_file(index.with_extension("tmp.lock"));
-            result
-        });
-        AttrCheck {
-            paths: Some(tx),
-            handle,
-        }
-    }
-
-    pub(crate) fn send_paths(&mut self, tree: &GitTree) {
-        let mut input = Vec::with_capacity(tree.rows.len() * 48);
-        for path in tree.rows.iter().map(|r| &r.path).chain(&tree.gitlinks) {
-            input.extend_from_slice(path.as_bytes());
-            input.push(0);
-        }
-        if let Some(tx) = self.paths.take() {
-            let _ = tx.send(input);
-        }
-    }
-
-    fn answer(self, tree: &GitTree) -> Result<AttrAnswers, String> {
-        drop(self.paths);
-        let (seen, answers) = self
-            .handle
-            .join()
-            .map_err(|_| "the attribute check panicked".to_string())??;
-        let want = (tree.rows.len() + tree.gitlinks.len()) * CONVERSION_ATTRIBUTES.len();
-        if seen != want {
-            return Err(format!("it answered {seen} of {want} questions"));
-        }
-        Ok(answers)
-    }
 }
 
 /// The manifest `ws new` writes: the checkpoint's, with git's file modes

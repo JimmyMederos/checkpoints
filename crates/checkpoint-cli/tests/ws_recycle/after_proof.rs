@@ -243,31 +243,32 @@ fn a_commit_tracking_an_ignored_path_is_not_recycled_into() {
     assert_untouched(&w, &ws, &before, records);
 }
 
-/// `--dry-run` writes nothing and says what would happen.
 #[test]
-fn a_dry_run_writes_nothing() {
-    if !sudo_ok("a_dry_run_writes_nothing") {
+fn both_recycle_previews_leave_the_eligible_tree_git_and_store_untouched() {
+    if !sudo_ok("both_recycle_previews_leave_the_eligible_tree_git_and_store_untouched") {
         return;
     }
     let (w, c1, c2) = world("dry");
-    let ws = agent_day(&w, "agent-1", &c1);
-    let before = snapshot(&ws);
-    let records = w.records().len();
-    let doc = ok(
-        &w,
-        &[
-            "ws",
-            "new",
-            "agent-2",
-            "--recycle",
-            "--sudo-scan",
-            "--rev",
-            &c2,
-            "--dry-run",
-        ],
-    );
-    assert_eq!(text(&doc, &["action"]), "recycle");
-    assert_eq!(text(&doc, &["recycle_from", "name"]), "agent-1");
-    assert!(get(&doc, &["tool_state"]).as_array().unwrap().len() >= 2);
-    assert_untouched(&w, &ws, &before, records);
+    agent_day(&w, "agent-1", &c1);
+    let before = dry_run_snapshot::snapshot(&w.base);
+    for mode in [&["--recycle"][..], &["--recycle-from", "agent-1"]] {
+        let args = [
+            &[
+                "ws",
+                "new",
+                "agent-2",
+                "--rev",
+                &c2,
+                "--dry-run",
+                "--sudo-scan",
+            ][..],
+            mode,
+        ]
+        .concat();
+        let doc = ok(&w, &args);
+        assert_eq!(text(&doc, &["action"]), "recycle");
+        assert_eq!(text(&doc, &["recycle_from", "name"]), "agent-1");
+        assert!(get(&doc, &["tool_state"]).as_array().unwrap().len() >= 2);
+        dry_run_snapshot::unchanged(&w.base, &before, &args);
+    }
 }

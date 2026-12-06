@@ -1,7 +1,7 @@
 //! `ckpt ws restore`: the way back from `ckpt ws reclaim` (park, unpark).
 //!
 //! ```text
-//! ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]
+//! ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run | --yes]
 //!                                [--store <dir>] [--json]
 //! ckpt ws restore <name|id|path> --abandon
 //! ```
@@ -58,10 +58,11 @@ pub(crate) fn cmd_ws_restore(
     };
     let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
-    if dry_run && yes {
+    let abandon = parsed.flag_bool("abandon");
+    if abandon && (dry_run || parsed.flag("to").is_some() || parsed.flag("name").is_some()) {
         return Err(usage(
-            "--dry-run and --yes contradict each other: --dry-run changes nothing",
-            "--dry-run --yes".to_string(),
+            "--abandon takes no other option: it lets go of an unfinished restore",
+            String::new(),
         ));
     }
     let options = RestoreOptions {
@@ -74,7 +75,7 @@ pub(crate) fn cmd_ws_restore(
     let record = registry.resolve(selector)?;
     // One restore of a workspace at a time, held from before the plan is made
     // until the record is ready. A look only asks whether one is running.
-    let _lock = if yes || parsed.flag_bool("abandon") {
+    let _lock = if yes || abandon {
         Some(registry.restore_lock(&record.workspace_id)?)
     } else {
         registry.restore_running(&record.workspace_id)?;
@@ -82,13 +83,7 @@ pub(crate) fn cmd_ws_restore(
     };
     // The record as it is now that no other restore can be changing it.
     let record = registry.resolve(&record.workspace_id)?;
-    if parsed.flag_bool("abandon") {
-        if dry_run || parsed.flag("to").is_some() || parsed.flag("name").is_some() {
-            return Err(usage(
-                "--abandon takes no other option: it lets go of an unfinished restore",
-                String::new(),
-            ));
-        }
+    if abandon {
         let record = restore::abandon(&registry, &record)?;
         let mut doc = JsonObject::new();
         doc.set("schema", JsonValue::Int(restore::RESTORE_SCHEMA));

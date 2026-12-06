@@ -47,11 +47,9 @@ validation while ignoring that lock.
 The shared test fixture copies the committed conformance store, sets supported
 schema 2, and strands its live tip record, a valid blob and a valid pack in a
 pending run. All three canonical names are absent. Its normal empty lock guard
-and temporary directory already exist. The oracle compares every preexisting
-path and byte, and permits at most one newly added empty lock-release marker
-whose exact filename shape names the actual library/CLI child PID. Preview
-permits no addition. No temporary directory or preexisting marker is excluded;
-oracle controls reject nonempty, misplaced, extra or changed entries.
+and temporary directory already exist. The oracle compares every path and byte
+after preview and consented refusals. Oracle controls reject added, removed
+or changed entries, including lock-release files.
 
 Library coverage includes preview and consented calls for unsupported schema,
 tampered/malformed/missing configuration, foreign project, invalid rescue limit

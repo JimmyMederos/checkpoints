@@ -58,6 +58,7 @@ pub mod store;
 mod travel_verbs;
 mod upgrade_verb;
 mod ws_new_verb;
+mod ws_reclaim_lock;
 mod ws_reclaim_verbs;
 mod ws_registry_verbs;
 mod ws_restore_verbs;
@@ -76,7 +77,7 @@ use checkpoint_integrity::verify::{
 };
 use checkpoint_integrity::KeyProvider;
 
-use crate::args::{parse_args, ParsedArgs};
+use crate::args::ParsedArgs;
 use crate::emit::{emit, pretty};
 use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
 
@@ -138,9 +139,12 @@ pub(crate) fn open(
 }
 
 fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
-    let parsed = parse_args(argv)?;
-
-    if parsed.command == "help" || parsed.flag_bool("help") {
+    let (parsed, boolean_error) = args::parse_for_dispatch(argv)?;
+    let help_requested = parsed.command == "help" || parsed.flag_bool("help");
+    if help_requested {
+        if let Some(error) = boolean_error {
+            return Err(error.into());
+        }
         // `ckpt help <command>`, or `ckpt <command> --help`.
         let topic: Vec<String> = if parsed.command == "help" {
             parsed.positional.clone()
@@ -158,8 +162,12 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         }
         return Ok(0);
     }
-    args::reject_unknown_flags(&parsed)?;
-    help::reject_flags_the_command_does_not_take(&parsed)?;
+    let known_command = if boolean_error.is_none() {
+        args::reject_unknown_flags(&parsed)?;
+        help::reject_flags_the_command_does_not_take(&parsed)?
+    } else {
+        false
+    };
 
     // Registry commands have the same usage errors on every platform. Parse
     // the lock timeout first, as before, then check usage before the mode gate.
@@ -178,6 +186,19 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     // Verbs outside this platform's scope refuse from the command line
     // alone, before store discovery, a lock, or any look at a tree.
     platform_scope::refuse_unsupported_verbs(&parsed)?;
+
+    if let Some(error) = boolean_error {
+        return Err(error.into());
+    }
+
+    if known_command && parsed.flag_bool("dry-run") && parsed.flag_bool("yes") {
+        return Err(refusal(
+            "cli/usage",
+            "--dry-run and --yes contradict each other: --dry-run changes nothing",
+            JsonObject::from([("got", JsonValue::from("--dry-run --yes"))]),
+        )
+        .into());
+    }
 
     // Every verb that takes the store lock waits for it, this long. The
     // policy is the calling thread's, for the length of the command.

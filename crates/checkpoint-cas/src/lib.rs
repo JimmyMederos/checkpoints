@@ -242,15 +242,11 @@ impl BlobReader {
     }
 
     fn load_pack_set(&self, previous: Option<&PackSet>) -> Result<PackSet, CheckpointError> {
-        // (name, is a regular file)
-        let mut names: Vec<(String, bool)> = Vec::new();
+        let mut entries: Vec<(String, Result<checkpoint_fs::EntryKind, String>)> = Vec::new();
         if let Some(authority) = &self.authority {
-            if let Some(entries) = authority.read_dir(PACK_DIR)? {
-                for entry in entries {
-                    names.push((
-                        entry.name.to_string_lossy().into_owned(),
-                        entry.kind == checkpoint_fs::EntryKind::File,
-                    ));
+            if let Some(listed) = authority.read_dir(PACK_DIR)? {
+                for entry in listed {
+                    entries.push((entry.name.to_string_lossy().into_owned(), Ok(entry.kind)));
                 }
             }
         } else {
@@ -258,29 +254,69 @@ impl BlobReader {
                 Ok(dir) => {
                     for entry in dir {
                         let entry = entry.map_err(|e| pack_dir_unreadable(&e))?;
-                        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-                        names.push((entry.file_name().to_string_lossy().into_owned(), is_file));
+                        let kind = match entry.file_type() {
+                            Ok(t) => Ok(checkpoint_fs::EntryKind::from(t)),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => Err(format!("i/o error: {e}")),
+                        };
+                        entries.push((entry.file_name().to_string_lossy().into_owned(), kind));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(pack_dir_unreadable(&error)),
             }
         }
-        names.sort();
+        Ok(self.load_pack_set_entries(previous, entries))
+    }
+
+    fn load_pack_set_entries(
+        &self,
+        previous: Option<&PackSet>,
+        mut entries: Vec<(String, Result<checkpoint_fs::EntryKind, String>)>,
+    ) -> PackSet {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut packs: Vec<Arc<PackFile>> = Vec::new();
         let mut unreadable = Vec::new();
         let mut unknown = Vec::new();
-        for (file_name, is_file) in names {
+        for (file_name, kind) in entries {
             let Some(stem) = pack_stem(&file_name).map(str::to_string) else {
                 unknown.push(file_name);
                 continue;
             };
-            if !is_file {
-                unreadable.push(UnreadablePack {
-                    file_name,
-                    reason: "not a regular file".into(),
-                });
-                continue;
+            let kind = match kind {
+                Ok(checkpoint_fs::EntryKind::Unknown) => {
+                    // Only rooted listings report Unknown (std's
+                    // `DirEntry::file_type()` resolves DT_UNKNOWN itself), so
+                    // there is always an authority here. Without one the type
+                    // cannot be told, which is never a panic and never a path
+                    // lookup: the pack reads as unreadable (CANNOT TELL).
+                    match &self.authority {
+                        None => Err("i/o error: the entry's type was not reported".to_string()),
+                        Some(authority) => {
+                            match authority.metadata(&format!("{PACK_DIR}/{file_name}")) {
+                                Ok(Some(meta)) => Ok(meta.kind),
+                                // Merged away between the listing and metadata.
+                                Ok(None) => continue,
+                                Err(error) => Err(format!("i/o error: {error}")),
+                            }
+                        }
+                    }
+                }
+                other => other,
+            };
+            match kind {
+                Ok(checkpoint_fs::EntryKind::File) => {}
+                Ok(_) => {
+                    unreadable.push(UnreadablePack {
+                        file_name,
+                        reason: "not a regular file".into(),
+                    });
+                    continue;
+                }
+                Err(reason) => {
+                    unreadable.push(UnreadablePack { file_name, reason });
+                    continue;
+                }
             }
             if let Some(known) = previous.and_then(|p| p.packs().iter().find(|k| k.name == stem)) {
                 packs.push(Arc::clone(known));
@@ -299,14 +335,20 @@ impl BlobReader {
                 Err(reason) => unreadable.push(UnreadablePack { file_name, reason }),
             }
         }
-        Ok(PackSet::from_parts(packs, unreadable, unknown))
+        PackSet::from_parts(packs, unreadable, unknown)
     }
 
     fn open_pack(&self, file_name: &str) -> Result<Option<File>, String> {
         if let Some(authority) = &self.authority {
             return authority
                 .open_regular_file(&format!("{PACK_DIR}/{file_name}"))
-                .map_err(|e| e.message);
+                .map_err(|e| {
+                    if e.kind == checkpoint_format::ErrorKind::Io {
+                        format!("i/o error: {}", e.message)
+                    } else {
+                        e.message
+                    }
+                });
         }
         let path = self.paths.objects_dir.join("pack").join(file_name);
         match fs::symlink_metadata(&path) {
@@ -314,10 +356,10 @@ impl BlobReader {
             Ok(_) => match File::open(&path) {
                 Ok(file) => Ok(Some(file)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(format!("i/o error: {e}")),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(format!("i/o error: {e}")),
         }
     }
 
@@ -693,4 +735,34 @@ fn pack_dir_unreadable(error: &io::Error) -> CheckpointError {
             ("cause", JsonValue::from(error.to_string())),
         ]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_file_type_io_error_is_cannot_tell_not_damaged() {
+        let paths = checkpoint_format::layout(std::path::Path::new("/nonexistent-ckpt-test"));
+        let reader = BlobReader::new(&paths);
+        let pack_file = format!("{}.pack", "a".repeat(64));
+        let set = reader.load_pack_set_entries(
+            None,
+            vec![
+                (
+                    pack_file.clone(),
+                    Err("i/o error: permission denied".into()),
+                ),
+                ("README".into(), Err("i/o error: permission denied".into())),
+            ],
+        );
+        assert_eq!(set.unknown, vec!["README".to_string()]);
+        assert_eq!(set.unreadable.len(), 1);
+        assert_eq!(set.unreadable[0].file_name, pack_file);
+        assert!(
+            set.unreadable[0].reason.starts_with("i/o error:"),
+            "got: {}",
+            set.unreadable[0].reason
+        );
+    }
 }

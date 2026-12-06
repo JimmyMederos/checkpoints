@@ -72,6 +72,7 @@ const GUARD_FILE: &str = "restore.guard";
 /// The held `<store>/restore/` directory: the guard was locked in it, and the
 /// record is read (and, by a restore, written) through it.
 struct Control {
+    store: PlatformRootedDir,
     dir: PlatformRootedDir,
 }
 
@@ -109,6 +110,11 @@ pub struct SharedRestoreGuard {
 }
 
 impl SharedRestoreGuard {
+    /// The store authority from which the guarded control directory was opened.
+    pub fn store(&self) -> &PlatformRootedDir {
+        &self.control.store
+    }
+
     /// Read the restore record through the `restore/` directory this guard was
     /// taken in (never by path): what it says is what the held lock stands for.
     pub fn inspect_intent(&self) -> std::io::Result<RestoreInspection> {
@@ -200,7 +206,10 @@ fn control_dir(
         // failed. Recheck it before any exclusive holder relies on it.
         root.sync_held_directory().map_err(|e| at_entry(&e))?;
     }
-    Ok(Some(Control { dir }))
+    Ok(Some(Control {
+        store: root.try_clone()?,
+        dir,
+    }))
 }
 
 /// Open the guard file in `control` for `hold`, creating it if it was never

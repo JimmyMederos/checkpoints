@@ -258,10 +258,26 @@ pub fn interrupted_restore_advice(
     prior: &RestoreIntent,
     control_dir: &std::path::Path,
 ) -> BlockedAdvice {
-    with_control_store(control_dir, || interrupted_in_store(prior, control_dir))
+    with_control_store(control_dir, || {
+        interrupted_in_store(prior, control_dir, true)
+    })
 }
 
-fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdvice {
+/// Advice used by history commands, with copyable commands for this platform only.
+pub fn interrupted_restore_advice_for_history(
+    prior: &RestoreIntent,
+    control_dir: &Path,
+) -> BlockedAdvice {
+    with_control_store(control_dir, || {
+        interrupted_in_store(prior, control_dir, false)
+    })
+}
+
+fn interrupted_in_store(
+    prior: &RestoreIntent,
+    control_dir: &Path,
+    show_linux_example: bool,
+) -> BlockedAdvice {
     let root = recorded_root_for_advice(&prior.root);
     let destination = root.unwrap_or("the original destination whose spelling must be verified");
     let nothing_saved = prior.rescue_ref == crate::NOTHING_TO_RESCUE;
@@ -339,6 +355,12 @@ fn interrupted_in_store(prior: &RestoreIntent, control_dir: &Path) -> BlockedAdv
         \x20   On Windows, clear a read-only attribute or close the program that holds the file open.\n\
         \x20   On Linux, check write permissions for the file and its directory.";
     let recover = match &prior.lineage {
+        Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE && !show_linux_example => {
+            format!(
+                "On Linux, use the take verb with --continue and the original absolute store path.\n{}",
+                release_record(prior, control_dir, false),
+            )
+        }
         Some(_) if cfg!(target_os = "macos") && verb == super::VERB_TAKE => {
             let command = Resolution::Continue.render_for(verb, prior, &[], false);
             let instruction = command

@@ -317,6 +317,14 @@ fn an_interrupted_take_has_manual_recovery_on_macos() {
             checkpoint_reconcile::record_intent(&project.store.join("restore"), &intent).unwrap();
         }
         let before = listing(&project.tree);
+        let history = ckpt(&project.tree, &["undo", "--json"]);
+        assert_eq!(history.code, 1, "{}", history.stderr);
+        assert!(history.stderr.contains("head/interrupted-restore-present"));
+        assert!(history
+            .stdout
+            .contains("On Linux, use the take verb with --continue"));
+        assert!(!history.stdout.contains("ckpt take"), "{}", history.stdout);
+        assert_eq!(listing(&project.tree), before);
         for args in [
             &["restore-files", "main", "--dry-run", "--json"][..],
             &["load", "--continue", "--json"],
