@@ -158,8 +158,8 @@ pub const RECYCLE_ABANDONED: &str = "abandoned";
 /// The admin directory of a READY workspace's worktree registration that
 /// still carries the `ckpt <nonce>` lock of the run that made it (stopped
 /// between its ready record and its unlock). Reads only: the verbs that
-/// write (`ws run`, `ws release`, `ws reclaim`, `ws new --recycle`) remove it
-/// before they act; `ws list` and dry runs only say so (review round 9).
+/// write (`ws run`, `ws release` outside macOS, `ws reclaim`, `ws new --recycle`)
+/// remove it before they act; read-only views can report it (review round 9).
 pub fn leftover_lock(record: &Record) -> Option<PathBuf> {
     crate::restore::git::own_ready_lock(record)
 }
@@ -395,9 +395,15 @@ impl TornRisk {
             TornRisk::Restarted => "the machine has restarted since",
             TornRisk::RestartUnknown => "whether the machine restarted since cannot be told here",
         };
-        format!(
-            "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file a power loss              tore can look unmodified to git. `ckpt ws verify {selector}` checks every file"
-        )
+        let warning = format!(
+            "POSSIBLY TORN: this tree was created without a sync and {why}; \
+             a file torn by a power loss can look unmodified to git."
+        );
+        if cfg!(target_os = "macos") {
+            format!("{warning} Workspace verification is unavailable on macOS.")
+        } else {
+            format!("{warning} `ckpt ws verify {selector}` checks every file")
+        }
     }
 }
 

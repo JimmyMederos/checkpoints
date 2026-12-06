@@ -15,10 +15,11 @@ or `--sync`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`); ever
 `cli/unsupported-on-windows`. Windows also refuses trees
 containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
-(APFS, experimental) `init`, `save`, `load`, `restore-files` and the reading
-commands run. Store writes and restore destinations require APFS. A project
-on exFAT can be saved to an APFS store. Every other command refuses with
-`cli/unsupported-on-macos`.
+(APFS, experimental) `init`, `save`, `load`, `restore-files`, the reading
+commands, plain `ws list`, `ws path <name|id>` and `ws release` with optional
+`--undo` run. Store writes and restore destinations require APFS. A project
+on exFAT can be saved to an APFS store. Other commands and workspace modes
+refuse with `cli/unsupported-on-macos`.
 
 ## Limits
 
@@ -77,10 +78,10 @@ establish safety against concurrent writers or namespace mutation. See
 [the hazard register](HAZARDS.md#the-rescue-before-a-restore) before using
 `ws reclaim`, `load`, `take` or `restore-files`.
 
-The agent-box commands are outside this workflow too. They are Linux-only and
-experimental: `ws run` (an agent in a systemd user scope, released when the
-scope is gone; needs a user systemd), `ws release`, and `ws reclaim --stale`,
-which rescues trees that are idle, unused and (with `--released-only`)
+The agent-box commands are outside this workflow too. The experimental Linux
+commands include `ws run` (an agent in a systemd user scope, released when the
+scope is gone) and `ws reclaim --stale`, which rescues trees that are idle,
+unused and (with `--released-only`)
 released, quarantines them for a grace period, and deletes them only if they
 still match the rescue. A stale reclaim deletes trees. Its process scan (H107)
 and idle rule (H111) are open, its final delete carries the H76/H101 window

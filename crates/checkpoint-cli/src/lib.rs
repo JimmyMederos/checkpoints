@@ -160,6 +160,9 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     }
     args::reject_unknown_flags(&parsed)?;
     help::reject_flags_the_command_does_not_take(&parsed)?;
+    if parsed.command == "ws" && parsed.positional.first().is_some_and(|sub| sub == "list") {
+        ws_registry_verbs::validate_ws_list(&parsed)?;
+    }
 
     // Verbs outside this platform's scope refuse from the command line
     // alone, before store discovery, a lock, or any look at a tree.

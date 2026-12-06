@@ -56,6 +56,9 @@ fn runner_alive(runner: &str) -> bool {
 /// lives (from before its scope exists until its command returns), and
 /// after that while its scope holds a process.
 pub fn session_state(session: &Session) -> ScopeState {
+    if cfg!(target_os = "macos") {
+        return ScopeState::CannotTell("macOS cannot establish whether a systemd session ended".into());
+    }
     if session.runner.as_deref().is_some_and(runner_alive) {
         return ScopeState::Running { processes: 1 };
     }

@@ -260,7 +260,7 @@ pub(crate) struct Row {
     status: Option<Result<WorkspaceStatus, JsonObject>>,
 }
 
-pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+pub(crate) fn validate_ws_list(parsed: &ParsedArgs) -> Result<(), CliError> {
     if parsed.positional.len() > 1 {
         return Err(usage(
             "ws list takes no arguments",
@@ -269,10 +269,14 @@ pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     }
     if parsed.flag_bool("stale") {
         return Err(usage(
-            "ws list --stale is not available yet (stale policy arrives with ws reclaim)",
+            "ws list does not support --stale",
             "--stale".to_string(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let listing = registry.list()?;
@@ -360,6 +364,9 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
         .iter()
         .map(|row| {
             let mut object = public_record(&row.record);
+            if cfg!(target_os = "macos") && row.record.session.is_some() {
+                object.set("session_state", JsonValue::from("unknown"));
+            }
             object.set("health", JsonValue::from(row_health(row)));
             object.set(
                 "torn_risk",
@@ -450,6 +457,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         if let Some(risk) = row.record.torn_risk() {
             lines.push(format!("      {}", risk.line(&row.record.name)));
         }
+        #[cfg(not(target_os = "macos"))]
         if let Some(admin) = checkpoint_workspace::registry::leftover_lock(&row.record) {
             lines.push(format!(
                 "      ckpt's own lock is still on its worktree registration ({}): the run that \
@@ -483,6 +491,9 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
                 PathState::Unreadable(why) => {
                     lines.push(format!("      cannot read the path: {why}"))
                 }
+                PathState::Missing if cfg!(target_os = "macos") => lines.push(
+                    "      the path no longer exists; the record is kept".to_string(),
+                ),
                 PathState::Missing => lines.push(
                     "      the path no longer exists; the record is kept (re-adopt the tree if \
                      it moved)"
@@ -566,7 +577,11 @@ pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     };
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
-    let record = registry.resolve(&selector)?;
+    let record = if cfg!(target_os = "macos") {
+        registry.resolve_name_or_id(&selector)?
+    } else {
+        registry.resolve(&selector)?
+    };
     let doc = JsonValue::Object(JsonObject::from([
         ("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA)),
         ("name", JsonValue::from(record.name.as_str())),

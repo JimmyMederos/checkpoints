@@ -724,7 +724,8 @@ tree.",
         about: "\
 Lists registered workspaces with a cheap health check (path present, marker
 agrees). A vanished tree stays listed as MISSING. --status adds the full
-`ckpt ws status` of each present tree, which walks every tree.",
+`ckpt ws status` of each present tree, which walks every tree. On macOS,
+only the registry listing is available.",
         flags: &[
             ("--status", "include each tree's full status"),
             ("--stale", "not available yet"),
@@ -793,7 +794,9 @@ Records that the agent or person that owns a workspace is done with it.
 `ckpt ws reclaim --stale` treats that as the strongest sign the tree may be
 cleaned up; it still checks that the tree is idle and that no process uses
 it. --undo takes the release back. Only a ready workspace can be released.
-Changes the registry record only, never the tree.",
+On macOS, release and undo change only the APFS store's registry. Git
+worktree locks stay in place. Undo keeps any recorded systemd session and
+records that the workspace should be kept.",
         flags: &[("--undo", "the workspace is in use again: not released")],
         exit: "",
         examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],

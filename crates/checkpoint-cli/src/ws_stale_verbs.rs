@@ -11,7 +11,8 @@
 //!
 //! `ws release` records that the agent or person that owns a workspace is
 //! done with it, the strongest activity evidence the stale reclaim has;
-//! `--undo` takes it back. It changes the registry record only.
+//! `--undo` takes it back. On macOS, release only writes the registry;
+//! elsewhere it may also clear the ready workspace's own Git lock.
 //!
 //! `ws reclaim --stale --dry-run` looks at every registered workspace and
 //! says which ones a stale reclaim would take, which quarantined ones are
@@ -157,8 +158,16 @@ pub(crate) fn cmd_ws_release(
     );
     doc.set("workspace", JsonValue::Object(public_record(&record)));
     let line = match &record.released_at {
+        Some(at) if cfg!(target_os = "macos") => format!(
+            "released {} ({}) at {at} in the workspace registry",
+            record.name, record.workspace_id
+        ),
         Some(at) => format!(
             "released {} ({}) at {at}: a stale reclaim may take it once it is idle",
+            record.name, record.workspace_id
+        ),
+        None if cfg!(target_os = "macos") => format!(
+            "cleared the release of {} ({}) in the workspace registry",
             record.name, record.workspace_id
         ),
         None => format!(
@@ -166,7 +175,15 @@ pub(crate) fn cmd_ws_release(
             record.name, record.workspace_id
         ),
     };
-    emit(parsed, &JsonValue::Object(doc), &[line], stdout)?;
+    let mut lines = vec![line];
+    if cfg!(target_os = "macos") && undo && record.session.is_some() {
+        let note = "macOS cannot establish whether the recorded systemd session ended. \
+                    The session was preserved and your intent to keep the workspace was recorded.";
+        doc.set("session_state", JsonValue::from("unknown"));
+        doc.set("note", JsonValue::from(note));
+        lines.push(note.to_string());
+    }
+    emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(0)
 }
 
