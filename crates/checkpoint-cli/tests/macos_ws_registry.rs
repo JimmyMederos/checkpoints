@@ -152,11 +152,23 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let common = scratch.0.join("git-admin");
     let admin = common.join("worktrees/own");
     let other = common.join("worktrees/other");
+    let other_tree = scratch.0.join("other-tree");
     fs::create_dir_all(&admin).unwrap();
     fs::create_dir_all(&other).unwrap();
+    fs::create_dir(&other_tree).unwrap();
     fs::write(tree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
     fs::write(admin.join("gitdir"), tree.join(".git").to_str().unwrap()).unwrap();
     fs::write(admin.join("locked"), format!("ckpt {}\n", row.marker_nonce)).unwrap();
+    fs::write(
+        other_tree.join(".git"),
+        format!("gitdir: {}\n", other.display()),
+    )
+    .unwrap();
+    fs::write(
+        other.join("gitdir"),
+        other_tree.join(".git").to_str().unwrap(),
+    )
+    .unwrap();
     fs::write(other.join("locked"), "locked by the owner\n").unwrap();
     let mut value = row.to_json().into_object().unwrap();
     value.set(
@@ -181,7 +193,7 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
         Some(admin.canonicalize().unwrap())
     );
     let tree = Path::new(&row.path);
-    let before = (listing(tree), listing(&common));
+    let before = (listing(tree), listing(&other_tree), listing(&common));
 
     let first = ok(tree, &["ws", "release", &row.name]);
     assert!(first.stdout.contains("in the workspace registry"));
@@ -252,7 +264,10 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
         "{}",
         text.stdout
     );
-    assert_eq!((listing(tree), listing(&common)), before);
+    assert_eq!(
+        (listing(tree), listing(&other_tree), listing(&common)),
+        before
+    );
 }
 
 #[test]

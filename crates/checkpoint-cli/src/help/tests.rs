@@ -143,11 +143,11 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
         ),
         (
             include_str!("../ws_stale_verbs.rs"),
-            &["ws release", "ws reclaim", "ws run"],
+            &["ws reclaim", "ws run"],
         ),
         (
             include_str!("../ws_registry_verbs.rs"),
-            &["ws adopt", "ws list", "ws path"],
+            &["ws adopt", "ws list", "ws path", "ws release", "ws verify"],
         ),
         (include_str!("../ws_restore_verbs.rs"), &["ws restore"]),
         (include_str!("../ws_new_verb.rs"), &["ws new"]),
