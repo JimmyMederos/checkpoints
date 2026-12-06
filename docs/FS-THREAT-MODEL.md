@@ -39,7 +39,7 @@ cooperating agents and records its accepted limits there
 ([Agent-box reclaim](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model));
 the hostile-writer case was left to a separate-principal protected-leaf
 broker, whose design and prototype are archived at tag
-`archive/prototypes-2026-11-02` (not on main).
+`archive/prototypes-2026-11-02` in the private archive (not on main).
 
 - A1. **Hostile store contents.** Tampered or corrupt objects, records, configs,
   journals, locks. Detection is hash-based (STORE-FORMAT §4). The honest limit

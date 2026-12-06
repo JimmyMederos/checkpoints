@@ -1,6 +1,6 @@
 //! The hostile-repository marker test.
 //!
-//! The repository built by `scripts/mkhostile.sh` names a marker-writing
+//! The repository built by `tests/scripts/mkhostile.sh` names a marker-writing
 //! program at every place git can be told to run one: clean, smudge and
 //! process filters, `core.fsmonitor`, an `include.path` file with its own
 //! filter and fsmonitor, a submodule whose config names a filter, nine hook

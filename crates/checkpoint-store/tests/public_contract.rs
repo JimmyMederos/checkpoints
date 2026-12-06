@@ -151,7 +151,7 @@ fn store_owned_refusal_snapshot_is_exact() {
 
     let expected = BTreeSet::from([
         // Raised when a store carries broker pins (written by the broker
-        // prototype archived at tag `archive/prototypes-2026-11-02`).
+        // prototype archived at tag `archive/prototypes-2026-11-02` in the private archive).
         "broker/pins-unavailable",
         "cas/address-unverified",
         "cas/corrupt-object",

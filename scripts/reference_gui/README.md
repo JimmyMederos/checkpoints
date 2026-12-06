@@ -36,7 +36,7 @@ Linked prototype rows display the recorded worktree rescue; the current registry
 does not contain the common Git checkpoint ID. They direct the operator to the
 linked status journal and independent bundle recovery workflow of the linked
 prototype, which is not on main (it is archived at tag
-`archive/prototypes-2026-11-02`). The GUI does not expose those privileged
+`archive/prototypes-2026-11-02` in the private archive). The GUI does not expose those privileged
 commands or treat a file copy as usable Git.
 An unchanged save is reported without inventing a new checkpoint.
 Current files lists the reported checkpoint policy, protected metadata, excluded

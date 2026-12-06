@@ -1,6 +1,5 @@
 //! Atomic worktree registration for `ws new` (both paths) and `ws restore`
-//! (docs/HAZARDS.md H148, H155–H166; the design is
-//! `internal/design-atomic-registration-2026-11-05.md`, revisions 2 and 3).
+//! (docs/HAZARDS.md H148, H155–H166).
 //!
 //! ckpt never runs `git worktree add` or `git worktree repair`. It builds a
 //! private admin directory (P, under `<common>/ckpt-staging/<op>`) and the
