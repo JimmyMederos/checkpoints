@@ -801,7 +801,13 @@ adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
 run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
 purges due quarantines and takes no new tree: what a timer runs. One acting
 run (`--yes`, or `--move-back`) holds the store's stale-run lock at a time;
-another refuses with `ws/stale-busy` and does nothing. A purge under way is
+another refuses with `ws/stale-busy` and does nothing. Inside its loop, an
+acting run takes each workspace's reclaim lock (below) for that workspace's
+action only, and lets it go before the next. A workspace another reclaim
+holds gets a refused row (`ws/busy`) and is left as it was, and so does one
+whose record changed after it was judged (`ws/stale-changed`); neither
+changes the exit code. `--move-back` holds the workspace's reclaim lock for
+its whole run. A report without `--yes` takes no lock. A purge under way is
 in phase `purging`; one that stopped is purged again by the next run, with
 every check repeated, or moved back with `--move-back`. A purge never moves a
 tree back by itself: anything that stops it holds the tree. One whose delete
@@ -815,6 +821,13 @@ worktree prune` keeps it while it waits; the purge removes the registration,
 and moving the tree back removes that lock (only that one). A worktree the
 user locked is never quarantined (`ws/worktree-locked`). `ckpt ws list`
 shows `QUARANTINED` (until when, and where) and `HELD` (and why).
+
+One reclaim of a workspace runs at a time. `ckpt ws reclaim <workspace>
+--yes`, each workspace `--stale --yes` acts on (purge included) and
+`--move-back` hold the advisory lock `workspaces/.reclaim-<id>.lock` from
+before the plan until the run returns; a second one refuses with `ws/busy`,
+exit 1, before it looks, and changes nothing. A look (`--dry-run`, or a run
+without `--yes`) takes no lock (HAZARDS.md H170).
 
 An ordinary `ckpt ws reclaim <workspace>` refuses a quarantined workspace
 (`ws/quarantined`, with `due_at`) or a held one (`ws/stale-held`), and a run

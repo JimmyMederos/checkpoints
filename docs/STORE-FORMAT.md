@@ -905,7 +905,10 @@ lists it as damaged and never rewrites it. A reclaim records for it
 first; only added to once a delete has begun), `reclaim.parent_identity`
 (`device:inode` of the tree's parent) and `reclaim.inside_workspace` (the
 live workspace it lay in, if any); its `note` is appended to, never
-replaced. A restore holds the advisory lock
+replaced. A reclaim holds the advisory lock
+`workspaces/.reclaim-<workspace_id>.lock` (an empty file, left in place) from
+before its plan until it returns: an ordinary reclaim, each workspace a stale
+run acts on, and `--move-back`. A restore holds the advisory lock
 `workspaces/.restore-<workspace_id>.lock` (an empty file) while it runs, and
 removes the head's rescue stamp (`rescue`, `reclaimed_at`) when it begins, so
 retention never closes a rescue that is being restored (it is stamped again
