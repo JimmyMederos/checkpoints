@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_store::{CreateOptions, HeadStore, MoveOptions};
 
 const FIXED_MS: u64 = 1_787_000_000_000; // 2026-08-17T20:53:20.000Z
@@ -557,4 +557,214 @@ fn rescue_stamp_is_written_only_when_true_and_survives_move_and_promote() {
         value.as_object().unwrap().get("rescue"),
         Some(&JsonValue::Bool(true))
     );
+}
+
+#[test]
+fn restore_raw_preserves_every_field_byte_for_byte() {
+    let store = Store::new("restore-raw-exact");
+    let raw = JsonObject::from([
+        ("name", JsonValue::from("ws-0000000000000001")),
+        ("checkpoint_id", JsonValue::from(ID_B)),
+        ("promoted", JsonValue::Bool(false)),
+        ("forked_from", JsonValue::Null),
+        ("created_at", JsonValue::from("2026-07-01T10:00:00.000Z")),
+        ("updated_at", JsonValue::from("2026-07-15T12:00:00.000Z")),
+        ("previous_checkpoint_id", JsonValue::from(ID_A)),
+        ("last_move_reason", JsonValue::from("checkpoint")),
+        ("rescue", JsonValue::Bool(true)),
+        ("workspace", JsonValue::from("ws-0000000000000001")),
+        ("reclaimed_at", JsonValue::from("2026-07-15T12:00:00.000Z")),
+        ("extra_field", JsonValue::from("kept-verbatim")),
+    ]);
+    let expected = checkpoint_format::canonical_bytes(&JsonValue::Object(raw.clone())).unwrap();
+
+    store.with_heads(|heads| {
+        let restored = heads.restore_raw("ws-0000000000000001", &raw).unwrap();
+        assert_eq!(restored, raw);
+    });
+    assert_eq!(store.heads_bytes("ws-0000000000000001"), expected);
+}
+
+#[test]
+fn restore_raw_normalizes_mismatched_name_and_accepts_legacy_shapes() {
+    let store = Store::new("restore-raw-v10-legacy");
+    store.with_heads(|heads| {
+        // STORE-FORMAT V10: embedded `name` disagrees with target filename
+        // (e.g. `cp heads/main.json heads/backup.json`). `restore_raw` sets
+        // `name` to the target spelling and keeps every other field intact.
+        let v10 = JsonObject::from([
+            ("name", JsonValue::from("main")),
+            ("checkpoint_id", JsonValue::from(ID_A)),
+            ("promoted", JsonValue::Bool(false)),
+            ("forked_from", JsonValue::Null),
+            ("created_at", JsonValue::from("2026-07-01T10:00:00.000Z")),
+            ("updated_at", JsonValue::from("2026-07-15T12:00:00.000Z")),
+            ("extra_note", JsonValue::from("from-copy")),
+        ]);
+        let restored = heads.restore_raw("backup", &v10).unwrap();
+        assert_eq!(restored.get("name"), Some(&JsonValue::from("backup")));
+        assert_eq!(
+            restored.get("extra_note"),
+            Some(&JsonValue::from("from-copy"))
+        );
+
+        // Minimal head object accepted by main (no name, timestamps, promoted,
+        // or forked_from).
+        let minimal = JsonObject::from([("checkpoint_id", JsonValue::from(ID_B))]);
+        let restored_min = heads.restore_raw("minimal", &minimal).unwrap();
+        assert_eq!(restored_min.get("name"), Some(&JsonValue::from("minimal")));
+        assert_eq!(
+            restored_min.get("checkpoint_id"),
+            Some(&JsonValue::from(ID_B))
+        );
+
+        // Legacy/foreign shapes accepted by main: non-string embedded name,
+        // non-boolean promoted, non-string forked_from, null move fields.
+        let legacy = JsonObject::from([
+            ("name", JsonValue::Int(42)),
+            ("checkpoint_id", JsonValue::from(ID_A)),
+            ("promoted", JsonValue::Int(1)),
+            ("forked_from", JsonValue::Int(7)),
+            ("previous_checkpoint_id", JsonValue::Null),
+            ("last_move_reason", JsonValue::Null),
+        ]);
+        let restored_legacy = heads.restore_raw("legacy", &legacy).unwrap();
+        assert_eq!(
+            restored_legacy.get("name"),
+            Some(&JsonValue::from("legacy"))
+        );
+        assert_eq!(restored_legacy.get("promoted"), Some(&JsonValue::Int(1)));
+        assert_eq!(
+            restored_legacy.get("previous_checkpoint_id"),
+            Some(&JsonValue::Null)
+        );
+    });
+
+    let backup_text = String::from_utf8(store.heads_bytes("backup")).unwrap();
+    assert!(backup_text.contains("\"name\":\"backup\""), "{backup_text}");
+    assert!(
+        backup_text.contains("\"extra_note\":\"from-copy\""),
+        "{backup_text}"
+    );
+    let min_text = String::from_utf8(store.heads_bytes("minimal")).unwrap();
+    assert_eq!(
+        min_text,
+        format!("{{\"checkpoint_id\":\"{ID_B}\",\"name\":\"minimal\"}}")
+    );
+}
+
+#[test]
+fn restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget() {
+    let store = Store::new("restore-raw-checks");
+    let valid = |name: &str| {
+        JsonObject::from([
+            ("name", JsonValue::from(name)),
+            ("checkpoint_id", JsonValue::from(ID_A)),
+            ("promoted", JsonValue::Bool(false)),
+            ("forked_from", JsonValue::Null),
+            ("created_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
+            ("updated_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
+        ])
+    };
+
+    store.with_heads(|heads| {
+        // Invalid head name refuses head/bad-name.
+        assert_eq!(
+            heads
+                .restore_raw("bad name", &valid("bad name"))
+                .unwrap_err()
+                .code,
+            "head/bad-name"
+        );
+        // Bad checkpoint_id refuses record/bad-id.
+        let mut bad_id = valid("bad-id");
+        bad_id.set("checkpoint_id", JsonValue::from("not-a-record-id"));
+        assert_eq!(
+            heads.restore_raw("bad-id", &bad_id).unwrap_err().code,
+            "record/bad-id"
+        );
+        // Mistyped GC metadata (hand-edited heads) is restored exactly as
+        // written, never refused: the store reads these fields leniently
+        // everywhere, and main's undo restored such heads, so refusing them
+        // would leave undo at a dead end (review round 2 of #88).
+        for (i, (field, odd_val)) in [
+            ("rescue", JsonValue::from("yes")),
+            ("rescue", JsonValue::Null),
+            ("workspace", JsonValue::Int(1)),
+            ("workspace", JsonValue::Null),
+            ("reclaimed_at", JsonValue::Bool(true)),
+            ("reclaimed_at", JsonValue::Null),
+            ("reclaimed_at", JsonValue::from("not-a-timestamp")),
+            ("reclaimed_at", JsonValue::from("2026-08-17T20:53:20Z")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("odd-meta-{i}");
+            let mut odd = valid(&name);
+            odd.set(field, odd_val.clone());
+            let written = heads.restore_raw(&name, &odd).unwrap_or_else(|e| {
+                panic!("field {field} = {odd_val:?} must restore, got {}", e.code)
+            });
+            assert_eq!(
+                written.get(field),
+                Some(&odd_val),
+                "field {field} kept as written"
+            );
+            assert!(heads.exists(&name).unwrap());
+        }
+        // Oversized head (> 2 MiB) refuses fs/budget-exceeded before writing.
+        let mut huge = valid("huge");
+        huge.set("pad", JsonValue::from("x".repeat(2 * 1024 * 1024 + 64)));
+        assert_eq!(
+            heads.restore_raw("huge", &huge).unwrap_err().code,
+            "fs/budget-exceeded"
+        );
+        assert!(!heads.exists("huge").unwrap());
+
+        // Existing head refuses head/exists without clobbering.
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        let mut replacing = valid("main");
+        replacing.set("checkpoint_id", JsonValue::from(ID_B));
+        assert_eq!(
+            heads.restore_raw("main", &replacing).unwrap_err().code,
+            "head/exists"
+        );
+
+        // Case alias on folding filesystem refuses head/name-alias.
+        let folds = checkpoint_fs::name_semantics_at(&store.root.join("heads")).folds_boundaries();
+        if folds {
+            assert_eq!(
+                heads.restore_raw("MAIN", &valid("MAIN")).unwrap_err().code,
+                "head/name-alias"
+            );
+        }
+    });
+    assert!(String::from_utf8(store.heads_bytes("main"))
+        .unwrap()
+        .contains(ID_A));
+
+    // Unreadable heads directory must propagate, never clobber.
+    #[cfg(unix)]
+    if permissions_are_enforced() {
+        let original = store.heads_bytes("main");
+        std::fs::set_permissions(
+            store.root.join("heads"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        store.with_heads(|heads| {
+            let mut replacing = valid("main");
+            replacing.set("checkpoint_id", JsonValue::from(ID_B));
+            assert!(heads.restore_raw("main", &replacing).is_err());
+        });
+        std::fs::set_permissions(
+            store.root.join("heads"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(store.heads_bytes("main"), original);
+    }
 }

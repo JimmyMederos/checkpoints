@@ -8,6 +8,9 @@ use crate::value::{JsonObject, JsonValue};
 
 pub const DEFAULT_HEAD: &str = "main";
 
+/// Maximum length (in ASCII bytes/characters) of a valid head name.
+pub const MAX_HEAD_NAME_LEN: usize = 128;
+
 /// The exact rule string carried in the `head/bad-name` detail.
 const NAME_RULE: &str =
     "1-128 chars of [A-Za-z0-9._/-], starting alphanumeric, no '..', no '//', no trailing '/'";
@@ -18,7 +21,7 @@ pub fn assert_head_name(name: &str) -> Result<&str, CheckpointError> {
     let valid_pattern = {
         let mut chars = name.chars();
         matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
-            && name.len() <= 128
+            && name.len() <= MAX_HEAD_NAME_LEN
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))

@@ -42,12 +42,14 @@
 //!
 //! # Pinned decisions
 //!
-//! - **Snapshot volatile metadata**: planning acts ONLY on
-//!   `checkpoint_id`/`promoted`; a recreated head gets FRESH
-//!   `created_at`/`updated_at` from the injected clock (`create` stamps
-//!   both fresh). The stored json's old timestamps are NOT
-//!   resurrected. Pinned in tests/travel.rs
-//!   (`fresh_timestamps_on_recreate`).
+//! - **Snapshot fidelity on recreate**: planning acts ONLY on
+//!   `checkpoint_id`/`promoted` for existing heads, while recreating an
+//!   absent head restores the snapshot's raw head object (with `name` set to the
+//!   target spelling) through
+//!   [`crate::heads::HeadStore::restore_raw`] — preserving `workspace`,
+//!   `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move metadata,
+//!   and any extra fields (docs/HAZARDS.md H174). Pinned in
+//!   `tests/travel/restore_fields.rs`.
 //! - **Resurrection provenance**: resurrection notices run the shared
 //!   `capture_provenance` policy over every revived tip (created/moved) after
 //!   application and before journal append. This delegates to history's one

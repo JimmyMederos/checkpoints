@@ -1,5 +1,6 @@
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::heads::MAX_HEAD_NAME_LEN;
+use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 
@@ -137,18 +138,29 @@ pub(crate) fn append_command(
 
 /// `pre-<basis>-<MMDD>`, sanitized to `[A-Za-z0-9._/-]`, disambiguated with
 /// `-2`, `-3`, … up to the shared bound, refusing `head/name-exhausted`
-/// when every candidate is taken (`rescueHeadName`, :653–661). Basis is the
-/// head whose line the rescue preserves (an overwrite, a rewound save) or the
-/// verb that displaced the tree (`load`, `take`, `restore`, `abort`).
+/// when every candidate is taken. Basis is the head whose line the rescue
+/// preserves (an overwrite, a rewound save) or the verb that displaced the
+/// tree (`load`, `take`, `restore`, `abort`).
+///
+/// Any candidate that fits within [`MAX_HEAD_NAME_LEN`] (128) keeps its exact
+/// unhashed spelling (`pre-<basis>-<MMDD>` and any `-N` suffix that still fits).
+/// When a candidate would exceed 128 characters, the sanitized basis is
+/// deterministically shortened to a prefix plus an 8-hex SHA-256 tag of the
+/// original basis (with room for `-999`), keeping every candidate within the
+/// head-name limit and distinct across long bases sharing a prefix
+/// (docs/HAZARDS.md H174).
 pub fn rescue_head_name<F: VerbClock>(
     heads: &Heads<'_>,
     basis: &str,
     now: F,
 ) -> Result<String, CheckpointError> {
+    const PREFIX: &str = "pre-";
+    const HASH_TAG_LEN: usize = 8;
+
     let iso = crate::init::iso_ms_utc(now() as i64);
     // ISO ms UTC: YYYY-MM-DDTHH:MM:SS.mmmZ → [5..7] MM, [8..10] DD.
     let stamp = format!("{}{}", &iso[5..7], &iso[8..10]);
-    let base: String = format!("pre-{basis}-{stamp}")
+    let sanitized: String = basis
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-') {
@@ -158,20 +170,54 @@ pub fn rescue_head_name<F: VerbClock>(
             }
         })
         .collect();
-    if !heads.exists(&base)? {
-        return Ok(base);
+    let full_base = format!("{PREFIX}{sanitized}-{stamp}");
+    let short_base_cell = std::cell::OnceCell::new();
+    let short_base = || -> &str {
+        short_base_cell
+            .get_or_init(|| {
+                let max_suffix_len = format!("-{}", REWIND_CONFIRM_LIMIT - 1).len();
+                let max_basis_len =
+                    MAX_HEAD_NAME_LEN - PREFIX.len() - 1 - stamp.len() - max_suffix_len;
+                let hash = sha256_hex(basis.as_bytes());
+                let tag = &hash[..HASH_TAG_LEN];
+                let keep = (max_basis_len - 1 - HASH_TAG_LEN).min(sanitized.len());
+                let prefix = sanitized[..keep].trim_end_matches('/');
+                let basis_part = if prefix.is_empty() {
+                    tag.to_string()
+                } else {
+                    format!("{prefix}-{tag}")
+                };
+                format!("{PREFIX}{basis_part}-{stamp}")
+            })
+            .as_str()
+    };
+
+    let first = if full_base.len() <= MAX_HEAD_NAME_LEN {
+        full_base.as_str()
+    } else {
+        short_base()
+    };
+    if !heads.exists(first)? {
+        return Ok(first.to_string());
     }
+    let error_base = first.to_string();
     // for (counter = 2; counter < 1000; counter++).
     for counter in 2..REWIND_CONFIRM_LIMIT {
-        let candidate = format!("{base}-{counter}");
+        let suffix = format!("-{counter}");
+        let base_for_suffix = if full_base.len() + suffix.len() <= MAX_HEAD_NAME_LEN {
+            full_base.as_str()
+        } else {
+            short_base()
+        };
+        let candidate = format!("{base_for_suffix}{suffix}");
         if !heads.exists(&candidate)? {
             return Ok(candidate);
         }
     }
     Err(refusal(
         "head/name-exhausted",
-        format!("cannot derive a free rescue head name from {base}"),
-        JsonObject::from([("base", JsonValue::from(base))]),
+        format!("cannot derive a free rescue head name from {error_base}"),
+        JsonObject::from([("base", JsonValue::from(error_base))]),
     ))
 }
 

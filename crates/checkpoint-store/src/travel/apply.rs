@@ -4,7 +4,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::records::RecordStoreReader;
 
-use crate::heads::{CreateOptions, HeadStore, MoveOptions};
+use crate::heads::{HeadStore, MoveOptions};
 
 use super::plan::{
     assert_targets_survive, js_truthy, plan_head_state, snapshot_current, StepAction,
@@ -54,12 +54,15 @@ impl ApplyReceipt {
 
 /// Restore a head-state snapshot — the ONLY thing undo and redo ever do
 /// DECIDE ([`plan_head_state`]) → CHECK
-/// ([`assert_targets_survive`], before ANY write) → WRITE: create/move/
-/// delete/set_promoted through [`HeadStore`], then set_current iff the
-/// snapshot names a current head that exists and differs.
+/// ([`assert_targets_survive`], plus preflight validation of every recreated
+/// head object, before ANY write) → WRITE: restore_raw/move/delete/
+/// set_promoted through [`HeadStore`], then set_current iff the snapshot
+/// names a current head that exists and differs.
 ///
-/// Recreated heads get FRESH timestamps; moves ride
-/// `reason: "undo"`.
+/// Recreated heads are restored from the snapshot with `name` set to the
+/// target spelling (preserving `workspace`, `reclaimed_at`, `created_at`,
+/// `updated_at`, `rescue`, move metadata, and any unknown extra fields);
+/// moves ride `reason: "undo"`.
 pub fn apply_head_state(
     heads: &HeadStore<'_>,
     heads_reader: &HeadStoreReader,
@@ -98,8 +101,15 @@ pub fn apply_head_state(
         }
     }
 
-    let mut applied = Vec::new();
     let empty_wanted = JsonObject::new();
+    for step in &steps {
+        if step.action == StepAction::Created {
+            let wanted = step.wanted.as_ref().unwrap_or(&empty_wanted);
+            heads.check_restore_raw(&step.head, wanted)?;
+        }
+    }
+
+    let mut applied = Vec::new();
     for step in &steps {
         match step.action {
             StepAction::Deleted => {
@@ -107,19 +117,7 @@ pub fn apply_head_state(
             }
             StepAction::Created => {
                 let wanted = step.wanted.as_ref().unwrap_or(&empty_wanted);
-                let at = step.at.as_deref().unwrap_or_default();
-                heads.create(
-                    &step.head,
-                    at,
-                    &CreateOptions {
-                        promoted: js_truthy(wanted.get("promoted")),
-                        forked_from: wanted.get("forked_from").and_then(JsonValue::as_str),
-                        // The snapshot carries the raw head; replay the
-                        // rescue stamp so undo/redo cannot launder a rescue
-                        // head into an unbounded user head.
-                        rescue: wanted.get("rescue") == Some(&JsonValue::Bool(true)),
-                    },
-                )?;
+                heads.restore_raw(&step.head, wanted)?;
             }
             StepAction::Moved => {
                 heads.move_head(

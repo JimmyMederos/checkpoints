@@ -108,6 +108,7 @@ pub use config::{assert_store_ownership, decode_config, stamp_config, StoreConfi
 pub use error::{CheckpointError, ErrorKind};
 pub use heads::{
     assert_head_name, assert_tip_unmoved, decode_head, encode_uri_component, head_filename, Head,
+    MAX_HEAD_NAME_LEN,
 };
 pub use ids::{ContentHash, RecordId};
 pub use js::{

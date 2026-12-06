@@ -65,7 +65,9 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::{decode_current_head, head_filename};
 use checkpoint_format::layout::CURRENT_HEAD_FILE;
-use checkpoint_format::{canonical_bytes, parse_json, CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{
+    canonical_bytes, parse_json, CheckpointError, JsonObject, JsonValue, RecordId,
+};
 use checkpoint_fs::ByteBudget;
 
 use crate::publish::Publisher;
@@ -259,6 +261,72 @@ impl<'a> HeadStore<'a> {
     fn write_head(&self, rel: &str, head: &JsonObject) -> Result<(), CheckpointError> {
         let bytes = canonical_bytes(&JsonValue::Object(head.clone()))?;
         crate::record::durable_write_via_tmp_verified(self.publisher, rel, &bytes, HEAD_BUDGET)
+    }
+
+    /// Prepare and validate a raw head snapshot without touching disk. Sets
+    /// `name` to the target spelling (matching `create` and STORE-FORMAT V10,
+    /// where a head file's embedded `name` may disagree with its filename),
+    /// enforces a canonical `checkpoint_id`, encodes canonical JSON, and
+    /// enforces `HEAD_BUDGET`. Every other field (known or unknown, typed as
+    /// written) is kept as the snapshot holds it: the store reads `rescue`,
+    /// `workspace` and `reclaimed_at` leniently everywhere (GC treats a
+    /// mistyped one as absent or keeps the head as `malformed-head`), so
+    /// refusing them here would only leave undo at a dead end over a head
+    /// main restored.
+    fn prepare_raw_head(
+        name: &str,
+        rel: &str,
+        raw: &JsonObject,
+    ) -> Result<(JsonObject, Vec<u8>), CheckpointError> {
+        RecordId::from_json_field(raw.get("checkpoint_id"))?;
+        let mut head = raw.clone();
+        head.set("name", JsonValue::from(name));
+        let bytes = canonical_bytes(&JsonValue::Object(head.clone()))?;
+        if bytes.len() as u64 > HEAD_BUDGET.bytes {
+            return Err(checkpoint_fs::error::budget_exceeded(
+                rel,
+                HEAD_BUDGET.role,
+                bytes.len() as u64,
+                HEAD_BUDGET.bytes,
+            ));
+        }
+        Ok((head, bytes))
+    }
+
+    /// Preflight check for [`Self::restore_raw`] without touching disk, so
+    /// multi-head replay can refuse any malformed recreated snapshot before
+    /// writing any step.
+    pub(crate) fn check_restore_raw(
+        &self,
+        name: &str,
+        raw: &JsonObject,
+    ) -> Result<(), CheckpointError> {
+        let rel = self.rel_for(name)?;
+        Self::prepare_raw_head(name, &rel, raw)?;
+        Ok(())
+    }
+
+    /// Restore a raw head object from a snapshot (used by undo/redo when
+    /// recreating a head). Sets `name` to the target spelling (STORE-FORMAT
+    /// V10) and preserves every other field — `workspace`, `reclaimed_at`,
+    /// `created_at`, `updated_at`, `rescue`, move metadata, and any unknown
+    /// extra fields — while enforcing the name rule, absence/alias/unreadable
+    /// checks, canonical `checkpoint_id`, typed GC retention metadata,
+    /// canonical JSON, and `HEAD_BUDGET`.
+    pub fn restore_raw(&self, name: &str, raw: &JsonObject) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let (head, bytes) = Self::prepare_raw_head(name, &rel, raw)?;
+        // THE WRITE-PERMISSION ANSWER: proceed only when
+        // absence was genuinely observed; any unreadable state or alias propagates.
+        if self.exists(name)? {
+            return Err(refusal(
+                "head/exists",
+                format!("head {name} already exists"),
+                JsonObject::from([("name", JsonValue::from(name))]),
+            ));
+        }
+        crate::record::durable_write_via_tmp_verified(self.publisher, &rel, &bytes, HEAD_BUDGET)?;
+        Ok(head)
     }
 
     /// Mint a head at `checkpoint_id`

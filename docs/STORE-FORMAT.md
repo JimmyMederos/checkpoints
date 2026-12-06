@@ -400,6 +400,19 @@ retired ones.
   opens it and keeps writing loose objects to it (never a pack, so an older
   binary never meets one) until `ckpt upgrade` moves it (§11.6).
   Tests: `cli/tests/upgrade.rs :: the_fixture_really_is_a_loose_only_1x_store`.
+- V15. **Existing over-long head files (> 128 characters).** Writers never mint
+  a head name over 128 characters (`W9`), but readers listing or scanning
+  `heads/` (`HeadStoreReader::list`, `graph`, `roots`, `verify`) accept existing
+  over-long head files and never refuse to open a store because of one. GC
+  reports any existing stamped rescue head whose name falls outside the
+  head-name rule in `outside_bound` (`malformed-head`), leaves it in place, and
+  continues collecting eligible heads (including settling any interrupted
+  pending head decision without refusing `head/bad-name`). Operations that
+  address a head directly by name still enforce the 128-character head-name
+  rule (`head/bad-name`). Tests:
+  `store/tests/travel/rescue_names.rs :: existing_overlong_head_name_remains_readable_and_store_opens`,
+  `gc_skips_overlong_stamped_rescue_heads_without_wedging_store`;
+  `history/tests/store_behavior.rs :: existing_overlong_head_name_remains_readable_when_opening_store`.
 
 ## 6. Writer-side invariants (what this engine never mints)
 
@@ -442,6 +455,39 @@ retired ones.
   `store/unsupported-filesystem` before any write. Native coverage uses an
   exFAT image in `cli/tests/macos_restore_scope/store.rs`. External exFAT store
   support is tracked in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
+- W8. **Undo and redo head recreation preserves the full snapshot object.**
+  When `apply_head_state` recreates an absent head (undo of `delete`, redo of
+  `fork`, redo of a rescue-creating `overwrite` or rewound `checkpoint`, or
+  redo of an initial `checkpoint`), it restores the snapshot's raw head object
+  through `HeadStore::restore_raw` — setting `name` to the target spelling
+  (matching `create` and V10, so a head copied from another filename does not
+  block undo) while keeping `workspace`, `reclaimed_at`, `created_at`,
+  `updated_at`, `rescue`, move metadata, and unknown extra fields intact
+  (HAZARDS.md H174). Every recreated head is preflight-validated before any
+  write in the replay (head-name rule, canonical `checkpoint_id`, canonical
+  JSON, and `ByteBudget::HEAD`; `rescue`, `workspace` and `reclaimed_at` are
+  kept as written, since every reader treats a mistyped one leniently) and
+  checked for
+  absence, readability, and case aliasing before publication. Tests:
+  `store/tests/heads_write.rs :: restore_raw_preserves_every_field_byte_for_byte`,
+  `restore_raw_normalizes_mismatched_name_and_accepts_legacy_shapes`,
+  `restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget`;
+  `store/tests/travel/restore_fields.rs :: undo_delete_preserves_workspace_rescue_fields_and_gc_retention`,
+  `workspace_rescue_delete_undo_redo_undo_round_trip_is_byte_for_byte_equal`,
+  `fork_overwrite_and_checkpoint_undo_redo_preserve_exact_heads`,
+  `undo_delete_restores_v10_mismatched_name_and_legacy_shapes_without_blocking_stack`,
+  `apply_head_state_validates_recreated_head_before_any_write`.
+- W9. **Generated rescue head names stay within the 128-character limit.**
+  `rescue_head_name` produces `pre-<basis>-<MMDD>` (with `-2`..`-999` collision
+  suffixes). Every candidate that fits within `MAX_HEAD_NAME_LEN` (128)
+  characters keeps its exact unhashed spelling (including 116–119-character
+  bases whenever the candidate and any suffix still fit); only candidates that
+  would exceed 128 characters switch to the deterministic shortened base
+  `pre-<prefix>-<8-hex sha256(basis)>-<MMDD>` (trimming any trailing `/` before
+  the tag and leaving room for `-999`), keeping distinct long heads distinct
+  and deterministic (HAZARDS.md H174). Tests:
+  `store/tests/travel/rescue_names.rs :: long_head_rewound_save_and_overwrite_succeed_within_name_limit`,
+  `rescue_head_name_boundaries_uniqueness_determinism_and_exhaustion`.
 
 ## 7. Boundary: DAMAGED, NOT-A-STORE and CANNOT-TELL
 

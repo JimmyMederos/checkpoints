@@ -42,7 +42,7 @@
 //! restore exempt a workspace rescue exactly as they do any other.
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::heads::head_filename;
+use checkpoint_format::heads::{assert_head_name, head_filename};
 use checkpoint_format::{
     js_truthy, parse_iso_ms_utc, parse_json, CheckpointError, JsonObject, JsonValue,
 };
@@ -297,6 +297,13 @@ pub(crate) fn plan_with_pins(
             stamped -= 1;
             // (A pinned, current or in-flight head was exempted above, the
             // same way as an ordinary rescue.)
+            if assert_head_name(name).is_err() {
+                outside_bound.push(OutsideBound {
+                    name: name.to_string(),
+                    reason: "malformed-head",
+                });
+                continue;
+            }
             let (Some(checkpoint_id), Some(created_at), Some(since)) = (
                 object
                     .get("checkpoint_id")
@@ -321,6 +328,17 @@ pub(crate) fn plan_with_pins(
             } else {
                 workspace_retained += 1;
             }
+            continue;
+        }
+        if assert_head_name(name).is_err() {
+            // A stamped head whose name is outside the head-name rule (for
+            // example a legacy over-long rescue name > 128 chars) cannot be
+            // closed by name: report it outside the bound and keep it rather
+            // than wedging GC on every run.
+            outside_bound.push(OutsideBound {
+                name: name.to_string(),
+                reason: "malformed-head",
+            });
             continue;
         }
         let (Some(checkpoint_id), Some(created_at)) = (
