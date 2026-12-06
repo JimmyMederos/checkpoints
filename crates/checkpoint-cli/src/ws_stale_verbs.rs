@@ -191,10 +191,11 @@ pub(crate) fn cmd_ws_reclaim_stale(
     }
     let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
-    if dry_run && yes {
+    let purge_only = parsed.flag_bool("purge-only");
+    if purge_only && !yes {
         return Err(usage(
-            "--dry-run and --yes contradict each other: --dry-run changes nothing",
-            "--dry-run --yes".to_string(),
+            "--purge-only goes with --stale --yes",
+            "--purge-only".to_string(),
         ));
     }
     let age_flag = |flag: &str, default: Duration| -> Result<Duration, CliError> {
@@ -215,7 +216,6 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let released_only = parsed.flag_bool("released-only");
     let sudo_scan = parsed.flag_bool("sudo-scan");
     // Only finish quarantines that exist (a timer's run): no new tree is taken.
-    let purge_only = parsed.flag_bool("purge-only");
     let opened = resolve_store(parsed)?;
     // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
     // this run may be moving it, and the record is read through the hold

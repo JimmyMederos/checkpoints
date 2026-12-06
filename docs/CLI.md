@@ -231,6 +231,7 @@ and `ckpt show`.
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
+  `--dry-run` explicitly requests that preview.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
   directory held nothing to rescue. The refusal for an unfinished earlier restore
   (`restore/incomplete-restore-present`, from `load`, `take`, `restore-files`,
@@ -556,6 +557,11 @@ command does not take (`ckpt heads --state x`; `--head` and `--state` no longer
 exist anywhere) is `cli/unknown-flag`, exit 2. An argument that is not valid
 UTF-8 is `cli/argument-not-utf8`, exit 2: ckpt takes text arguments only, and
 nothing is done.
+
+Write boolean flags on their own (`--yes`, `--dry-run`). An inline value such
+as `--yes=false` or `--dry-run=` is `cli/usage`, exit 2. Value-taking flags keep
+everything after the first `=` (`--message=a=b` supplies `a=b`). On commands
+that take both `--dry-run` and `--yes`, choose one.
 
 ```
 $ ckpt bogus
@@ -904,8 +910,8 @@ rescue: there is nothing to rescue.
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
                    [--path <dir>] [--sync] [--threads <n>] [--dry-run]
                    [--store <dir>] [--json]
-ckpt ws new <name> --recycle [--sudo-scan] [--no-fallback] [--no-sync] [the flags above but --path]
-ckpt ws new <name> --recycle-from <workspace|slot> [--sudo-scan] [...]
+ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]
+ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]
 ckpt ws new <name> --continue | --abandon
 ckpt ws path <name|id> [--json]
 ```
@@ -1118,8 +1124,12 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `checkpoint`, `imported`, `files`, `links`, `bytes`, `synced`, `resumed`,
   `index_prepared`, `git` (`{kind, detail, commands}`), `elapsed_ms` (an
   object of steps, `total` included) and `notes`. `--dry-run` prints the
-  plan (`target`, `rev`, `commit`, `branch`, `method`, `cached_checkpoint`)
-  and writes nothing.
+  plan for fresh creation (`target`, `rev`, `commit`, `branch`, `method`,
+  `cached_checkpoint`) or recycling. Git 2.40 and newer inspect checkout
+  attributes directly in the selected tree. Older Git uses a private index
+  in the system temp directory. A recycle preview also uses private system
+  temp space for Git's ignore checks. The project, workspace, Git directory
+  and store are left as they were. Interrupted-run recovery refuses `--dry-run`.
 
 ## Possibly torn workspaces: `ws verify`
 
@@ -1404,7 +1414,7 @@ path, or a slot folder of `<project>.ws`).
 
 ## Bringing a workspace back: `ws restore`
 
-`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--files-only] [--dry-run] [--yes]`
+`ckpt ws restore <workspace> [--to <dir>] [--name <name>] [--files-only] [--dry-run | --yes]`
 is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 --stale`): park, then unpark. The protocol and its crash seams are in
 `checkpoint_workspace::restore`; the hazards are H139-H143 in

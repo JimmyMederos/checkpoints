@@ -125,7 +125,7 @@ mod run;
 mod stage;
 mod util;
 
-pub use eligible::{plan, tool_state_notes};
+pub use eligible::{plan, preview, tool_state_notes};
 pub use execute::execute;
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;

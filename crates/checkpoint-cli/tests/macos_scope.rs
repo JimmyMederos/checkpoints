@@ -80,14 +80,20 @@ fn init_save_and_every_reading_verb_run() {
 
 const REFUSED: &[&[&str]] = &[
     &["take", "main", "--", "README.md"],
+    &["take", "main", "--dry-run", "--yes", "--", "README.md"],
     &["restore", "main"],
     &["materialize", "main", "out"],
     &["prove"],
     &["gc"],
+    &["gc", "--dry-run", "--yes"],
+    &["gc", "--yes=false"],
     &["upgrade"],
     &["ws"],
     &["ws", "new", "agent"],
+    &["ws", "new", "agent", "--continue", "--dry-run"],
     &["ws", "reclaim", "agent", "--yes"],
+    &["ws", "reclaim", "--stale", "--move-back", "--dry-run"],
+    &["ws", "restore", "agent", "--abandon", "--dry-run"],
 ];
 
 #[test]
