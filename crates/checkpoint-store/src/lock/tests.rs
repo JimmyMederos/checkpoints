@@ -260,7 +260,7 @@ fn authority_release_never_deletes_a_same_stamp_replacement_inode() {
 }
 
 #[test]
-fn authority_release_retains_zero_byte_transition_evidence() {
+fn authority_release_unlinks_the_transition() {
     let root = TempRoot::new("authority-release-clean");
     std::fs::create_dir_all(root.path().join("tmp")).unwrap();
     let authority = checkpoint_fs::PlatformRootedDir::open(root.path()).unwrap();
@@ -268,16 +268,48 @@ fn authority_release_retains_zero_byte_transition_evidence() {
     lock.acquire("mine").unwrap();
     assert!(lock.release().unwrap());
     assert!(!root.path().join(LOCK_FILE).exists());
-    let transitions: Vec<_> = std::fs::read_dir(root.path().join("tmp"))
+    assert!(std::fs::read_dir(root.path().join("tmp"))
         .unwrap()
-        .map(|entry| entry.unwrap())
-        .collect();
-    assert_eq!(transitions.len(), 1);
-    assert!(transitions[0]
-        .file_name()
-        .to_string_lossy()
-        .starts_with("lock-release-"));
-    assert_eq!(transitions[0].metadata().unwrap().len(), 0);
+        .next()
+        .is_none());
+}
+
+#[test]
+fn reclaiming_a_hard_linked_lock_preserves_project_bytes() {
+    for mode in ["plain", "history", "gc"] {
+        let root = TempRoot::new(mode);
+        let store = root.path().join("store");
+        std::fs::create_dir_all(store.join("tmp")).unwrap();
+        let authority = PlatformRootedDir::open(&store).unwrap();
+        let mut lock = if mode == "gc" {
+            StoreLock::new_on_authority(&store, &authority).unwrap()
+        } else {
+            StoreLock::new(&store).unwrap()
+        };
+        if mode == "history" {
+            lock.authority = Some(authority);
+        }
+        let stamp = LockStamp {
+            pid: 0x7fff_fff0,
+            host: lock.host().to_owned(),
+            command: "dead".into(),
+            started_at: "2020-01-01T00:00:00.000Z".into(),
+        }
+        .canonical_bytes()
+        .unwrap();
+        let project_file = root.path().join("project-file");
+        std::fs::write(&project_file, &stamp).unwrap();
+        std::fs::hard_link(&project_file, store.join(LOCK_FILE)).unwrap();
+        lock.acquire("reclaimer").unwrap();
+        assert!(lock
+            .notices()
+            .iter()
+            .any(|n| n.kind == "stale-lock-reclaimed"));
+        assert_ne!(std::fs::read(store.join(LOCK_FILE)).unwrap(), stamp);
+        assert_eq!(std::fs::read(&project_file).unwrap(), stamp, "{mode}");
+        assert!(lock.release().unwrap());
+        assert_eq!(std::fs::read(&project_file).unwrap(), stamp, "{mode}");
+    }
 }
 
 #[test]

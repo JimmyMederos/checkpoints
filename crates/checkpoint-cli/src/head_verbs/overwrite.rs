@@ -12,7 +12,7 @@ use crate::store::CliError;
 pub(crate) fn cmd_overwrite(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
     // Held to the end of the command: no restore starts under it.
-    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open(
+    let restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open(
         &opened.root,
         "head/interrupted-restore-present",
     )?;
@@ -28,7 +28,7 @@ pub(crate) fn cmd_overwrite(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
             )
         })?;
     let name = &parsed.positional[0];
-    let publisher = Publisher::open(&opened.root)?;
+    let publisher = Publisher::from_authority(&opened.root, restore_hold.store())?;
     let receipt = overwrite_head(
         &publisher,
         now_epoch_ms,
