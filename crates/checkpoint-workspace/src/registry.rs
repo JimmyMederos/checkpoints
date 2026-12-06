@@ -97,6 +97,9 @@ pub const REGISTRY_SCHEMA: i64 = 1;
 pub const RESTORING_SCHEMA: i64 = 2;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";
+// Every `STATE_*` constant below needs a `RecordState` variant
+// (`registry/state.rs`): a state without one parses to `None` and `ws list`
+// shows the live path's health word for it instead of the state.
 pub const STATE_READY: &str = "ready";
 pub const STATE_RECLAIMING: &str = "reclaiming";
 pub const STATE_RECLAIMED: &str = "reclaimed";

@@ -814,7 +814,9 @@ and so does an interrupted restore into the quarantined tree
 be read; the run exits 3). A resumed quarantine also checks the record before
 freeing ignored output. Anything that stops a purge later holds it. A
 tree that matches is deleted as an ordinary reclaim finishes. The document
-adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
+adds `actions`; each action's `result` is `quarantined`, `purged`, `held`,
+`cannot_tell`, `refused`, or `unexpected` (the workspace ended in a state the
+sweep did not expect; the run exits 3). Without `--dry-run` or `--yes` the report is printed and the
 run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
 purges due quarantines and takes no new tree: what a timer runs. One acting
 run (`--yes`, or `--move-back`) holds the store's stale-run lock at a time;
