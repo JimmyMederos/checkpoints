@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_cas::pack::{encode_pack, PackIndex, PACK_DIR};
+use checkpoint_cas::pack::{encode_pack, PackIndex, UnreadablePackCause, PACK_DIR};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{layout, sha256_hex, ContentHash, StorePaths};
 
@@ -129,6 +129,7 @@ fn torn_pack_is_cannot_tell_never_absent() {
     let reader = t.reader_path();
     let set = reader.pack_set().unwrap();
     assert_eq!(set.unreadable.len(), 1);
+    assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Malformed);
     let err = reader.read_bytes(&hash(b"alpha")).unwrap_err();
     assert_eq!(err.code, "cas/object-unreadable");
     assert!(reader.has(&hash(b"alpha")).is_err());
@@ -211,15 +212,13 @@ fn dt_unknown_packs_load_and_read_through_authority() {
 
     // Non-file pack-named entries are still rejected as not a regular file,
     // and symlinks are never followed.
-    assert!(set
-        .unreadable
-        .iter()
-        .any(|u| u.file_name == dir_pack && u.reason == "not a regular file"));
+    assert!(set.unreadable.iter().any(|u| u.file_name == dir_pack
+        && u.cause == UnreadablePackCause::NotRegular
+        && u.reason == "not a regular file"));
     #[cfg(unix)]
-    assert!(set
-        .unreadable
-        .iter()
-        .any(|u| u.file_name == link_pack && u.reason == "not a regular file"));
+    assert!(set.unreadable.iter().any(|u| u.file_name == link_pack
+        && u.cause == UnreadablePackCause::NotRegular
+        && u.reason == "not a regular file"));
 
     // Unknown filenames that are not pack names never pay a metadata call.
     let calls = observed_meta.lock().unwrap();
@@ -286,9 +285,10 @@ fn dt_unknown_metadata_failure_is_cannot_tell_not_damaged() {
     assert_eq!(set.packs()[0].name, good_name);
     assert_eq!(set.unreadable.len(), 1);
     assert_eq!(set.unreadable[0].file_name, blocked_file);
+    assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Io);
     assert!(
         set.unreadable[0].reason.starts_with("i/o error:"),
-        "metadata failure must classify as i/o error (cannot-tell), got: {}",
+        "metadata failure must keep i/o error reason text, got: {}",
         set.unreadable[0].reason
     );
 
@@ -354,17 +354,50 @@ fn mode_000_pack_on_typed_listing_records_io_error_not_damaged() {
     }
 
     // Normal typed listing (no force_unknown_entries): both the authority and
-    // path readers must prefix `i/o error:` so verify classifies it as
-    // CANNOT TELL rather than DAMAGED.
+    // path readers must record UnreadablePackCause::Io (keeping the i/o error
+    // reason text) so verify classifies it as CANNOT TELL rather than DAMAGED.
     for reader in [t.reader_rooted(), t.reader_path()] {
         let set = reader.pack_set().unwrap();
         assert!(set.packs().is_empty());
         assert_eq!(set.unreadable.len(), 1);
         assert_eq!(set.unreadable[0].file_name, pack_file);
+        assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Io);
         assert!(
             set.unreadable[0].reason.starts_with("i/o error:"),
-            "expected i/o error prefix on mode-000 pack, got: {}",
+            "expected i/o error reason text on mode-000 pack, got: {}",
             set.unreadable[0].reason
         );
+    }
+}
+
+#[test]
+fn unsupported_pack_version_records_unsupported_cause() {
+    let t = Temp::new();
+    let (pack_path, pack_name) = t.put_pack(&[b"future-format"]);
+    let pack_file = format!("{pack_name}.pack");
+    let mut bytes = fs::read(&pack_path).unwrap();
+
+    // Version 2 (> PACK_VERSION): newer format -> Unsupported (CANNOT TELL).
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&pack_path, &bytes).unwrap();
+    for reader in [t.reader_rooted(), t.reader_path()] {
+        let set = reader.pack_set().unwrap();
+        assert!(set.packs().is_empty());
+        assert_eq!(set.unreadable.len(), 1);
+        assert_eq!(set.unreadable[0].file_name, pack_file);
+        assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Unsupported);
+        assert_eq!(set.unreadable[0].reason, "unsupported pack version 2");
+    }
+
+    // Version 0 (< PACK_VERSION): never a valid version -> Malformed (DAMAGED).
+    bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+    fs::write(&pack_path, &bytes).unwrap();
+    for reader in [t.reader_rooted(), t.reader_path()] {
+        let set = reader.pack_set().unwrap();
+        assert!(set.packs().is_empty());
+        assert_eq!(set.unreadable.len(), 1);
+        assert_eq!(set.unreadable[0].file_name, pack_file);
+        assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Malformed);
+        assert_eq!(set.unreadable[0].reason, "unsupported pack version 0");
     }
 }

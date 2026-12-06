@@ -225,7 +225,19 @@ and `ckpt show`.
   rescue). A head counts as one only by the `rescue` stamp ckpt wrote, never by
   its name, and only while nothing has been saved onto it since; a line says how
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
-  retention are unaffected.
+  retention are unaffected. If `current-head.json` is malformed JSON, `heads`
+  and `save` refuse `json/malformed` naming `current-head.json`.
+- **`verify`** checks records, heads, `current-head.json`, the journal, every
+  referenced object, and pack files, answering INTACT (exit 0), DAMAGED (exit 1),
+  or CANNOT TELL (exit 3) without modifying the store. For `current-head.json`,
+  absence is fine; invalid UTF-8, malformed JSON, or a non-object / missing string
+  `name` reports DAMAGED (`current-head-readable`, naming `current-head.json`);
+  an I/O or read-budget error reports CANNOT TELL. For packs under `objects/pack/`,
+  I/O errors and newer pack format versions report CANNOT TELL (`pack-readable`),
+  while truncated, corrupt, or non-regular entries report DAMAGED. Objects
+  retired by GC — including packed objects dropped before an interrupted run
+  wrote its `swept.jsonl` rows, once recovery finishes — read as `retired`, not
+  damage, unless a live record still reaches them.
 - **`ws adopt <path>`** requires the path (`cli/usage`, exit 2, when it is
   missing) and refuses the project directory itself, `ws/adopt-project-root`,
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`.

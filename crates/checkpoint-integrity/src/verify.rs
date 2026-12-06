@@ -66,6 +66,7 @@ const OBJECT_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
 /// never a statement about the bytes — a head that large would read and
 /// parse fine, so calling it damaged would be a false corruption verdict.
 const HEAD_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget::HEAD;
+const CURRENT_HEAD_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget::CURRENT_HEAD;
 
 /// Which verdict a bare errno spelling is: an fs condition we could not see
 /// past is cannot-tell; anything else is a statement about the bytes. Typed

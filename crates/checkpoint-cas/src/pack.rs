@@ -123,13 +123,25 @@ impl IndexEntry {
 #[derive(Debug)]
 pub enum PackError {
     Io(io::Error),
+    Unsupported(u32),
     Malformed(String),
+}
+
+impl PackError {
+    pub fn cause(&self) -> UnreadablePackCause {
+        match self {
+            PackError::Io(_) => UnreadablePackCause::Io,
+            PackError::Unsupported(_) => UnreadablePackCause::Unsupported,
+            PackError::Malformed(_) => UnreadablePackCause::Malformed,
+        }
+    }
 }
 
 impl std::fmt::Display for PackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PackError::Io(error) => write!(f, "i/o error: {error}"),
+            PackError::Unsupported(version) => write!(f, "unsupported pack version {version}"),
             PackError::Malformed(reason) => write!(f, "{reason}"),
         }
     }
@@ -262,6 +274,9 @@ impl PackIndex {
             return Err(malformed("bad header magic"));
         }
         let version = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
+        if version > PACK_VERSION {
+            return Err(PackError::Unsupported(version));
+        }
         if version != PACK_VERSION {
             return Err(malformed(format!("unsupported pack version {version}")));
         }
@@ -379,10 +394,24 @@ pub struct Loc {
     pub entry: IndexEntry,
 }
 
+/// Why a pack could not be loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadablePackCause {
+    /// An I/O or metadata error prevented reading the pack.
+    Io,
+    /// The pack header names a newer format version this build cannot read.
+    Unsupported,
+    /// The pack's bytes are truncated, corrupt, or fail structural checks.
+    Malformed,
+    /// The directory entry is not a regular file (for example a directory or symlink).
+    NotRegular,
+}
+
 /// A pack that is present but could not be loaded.
 #[derive(Debug, Clone)]
 pub struct UnreadablePack {
     pub file_name: String,
+    pub cause: UnreadablePackCause,
     pub reason: String,
 }
 

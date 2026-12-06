@@ -348,3 +348,58 @@ fn verify_mode_000_pack_on_typed_listing_is_cannot_tell_not_damaged() {
         );
     }
 }
+
+#[test]
+fn verify_unsupported_pack_version_is_cannot_tell_not_damaged() {
+    let fx = Fixture::new("unsupported-version");
+    let pack_path = fx.pack();
+    let mut bytes = std::fs::read(&pack_path).unwrap();
+
+    // A newer pack format version (2) cannot be read by this build: CANNOT TELL.
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    std::fs::write(&pack_path, &bytes).unwrap();
+    let authority = checkpoint_fs::PlatformRootedDir::open(&fx.store).unwrap();
+    for store in [
+        StoreReader::from_authority(&fx.store, &authority).unwrap(),
+        StoreReader::new(&fx.store),
+    ] {
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state(&report), "cannot-tell", "{report:?}");
+        let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
+            panic!("findings is an array");
+        };
+        assert!(
+            rows.iter().any(|row| {
+                let obj = row.as_object().unwrap();
+                obj.get("q") == Some(&JsonValue::from("pack-readable"))
+                    && obj.get("state") == Some(&JsonValue::from("cannot-tell"))
+                    && obj.get("detail") == Some(&JsonValue::from("unsupported pack version 2"))
+            }),
+            "expected pack-readable cannot-tell row for newer pack version: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| {
+                row.as_object().unwrap().get("state") != Some(&JsonValue::from("damaged"))
+            }),
+            "newer pack version must report cannot-tell, never damaged: {rows:?}"
+        );
+    }
+
+    // Version 0 never existed: malformed header -> DAMAGED.
+    bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&pack_path, &bytes).unwrap();
+    let report = fx.verify(true);
+    assert_eq!(state(&report), "damaged", "{report:?}");
+    let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
+        panic!("findings is an array");
+    };
+    assert!(
+        rows.iter().any(|row| {
+            let obj = row.as_object().unwrap();
+            obj.get("q") == Some(&JsonValue::from("pack-readable"))
+                && obj.get("state") == Some(&JsonValue::from("damaged"))
+                && obj.get("detail") == Some(&JsonValue::from("unsupported pack version 0"))
+        }),
+        "expected pack-readable damaged row for version 0: {rows:?}"
+    );
+}
