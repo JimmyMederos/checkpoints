@@ -48,7 +48,9 @@
 //!    refuses typed `store/parent-symlink` (never followed, dangling or
 //!    not) — and every missing component is then created THROUGH the held
 //!    handle one level at a time, each child re-opened as the next
-//!    no-follow, identity-witnessed authority before descending;
+//!    no-follow, identity-witnessed authority before descending. Init
+//!    syncs every parent during the walk, including parents of entries
+//!    already visible from a failed attempt;
 //! 2. the store root's PARENT directory is opened as a `PlatformRootedDir` and
 //!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
 //!    resolution);
@@ -71,7 +73,8 @@
 //!    child-root authority (`fs/root-identity-changed` otherwise), closing
 //!    the check-to-use window between creation and publication;
 //! 7. ALL layout creation (`objects/ records/ heads/ tmp/`) happens through
-//!    the publisher's pinned store-root handle, as before.
+//!    the publisher's pinned store-root handle, which is then synced before
+//!    config publication or a successful reopen.
 //!
 //! The bootstrap does not create missing ancestors with an ambient
 //! recursive ensure: that ambient mutation would let an attacker
@@ -260,6 +263,10 @@ pub fn init_store_with_probe(
         for dir in ["objects", "records", "heads", "tmp"] {
             rooted.ensure_dir_all(dir)?;
         }
+        // Confirm layout entries and any config already visible after a
+        // failed publication before relying on them.
+        #[cfg(unix)]
+        rooted.sync_directory("")?;
     }
 
     let root_str = root.display().to_string();
@@ -390,12 +397,6 @@ pub fn init_store_with_probe(
     // we just wrote decodes clean).
     let text = canonicalize(&JsonValue::Object(config_value))?;
     let config = decode_config(&text, &root_str)?;
-    #[cfg(unix)]
-    if !created {
-        // A visible config may be the result of a failed post-rename sync.
-        // Fresh and repaired configs already sync the root at publication.
-        publisher.rooted().sync_directory("")?;
-    }
     Ok(InitOutcome {
         store: InitializedStore { publisher, config },
         created,

@@ -61,7 +61,7 @@ fn double_init_returns_the_same_config_bytes() {
 
 #[cfg(unix)]
 #[test]
-fn fresh_init_requires_every_new_path_entry_to_sync_even_on_retry() {
+fn init_rechecks_visible_ancestors_before_publishing_config() {
     use checkpoint_fs::{directory_sync_test::observe, HandleIdentity};
     use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
@@ -71,55 +71,65 @@ fn fresh_init_requires_every_new_path_entry_to_sync_even_on_retry() {
     let outer = base.path().join("outer");
     let inner = outer.join("inner");
     let store = inner.join("store");
+    let config = store.join(STORE_FILE);
     let init = || init_store(&store, "proj", "root", || FIXED_MS);
     assert!(!outer.exists());
-    let parents = [base.path().to_path_buf(), outer, inner];
-    for (failure, expected) in [
-        (Some(0), &[0][..]),
-        (Some(0), &[0]),
-        (Some(1), &[0, 1]),
-        (Some(1), &[1]),
-        (Some(2), &[1, 2]),
-        (Some(2), &[2]),
-        (None, &[2]),
-    ] {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let hook = {
-            let observed = Arc::clone(&observed);
-            let parents = parents.clone();
-            let config = store.join(STORE_FILE);
-            observe(move |dir| {
-                for (index, path) in parents.iter().enumerate() {
-                    let Ok(meta) = std::fs::metadata(path) else {
-                        continue;
-                    };
-                    if dir
-                        == (HandleIdentity {
-                            device: meta.dev(),
-                            inode: meta.ino(),
-                        })
-                    {
-                        assert!(!config.exists(), "before config publication");
-                        observed.lock().unwrap().push(index);
-                        if failure == Some(index) {
-                            return Err(std::io::Error::from_raw_os_error(5)); // EIO
-                        }
-                    }
+    let state = Arc::new(Mutex::new((true, Vec::new())));
+    let _hook = {
+        let state = Arc::clone(&state);
+        let path = [
+            base.path().to_path_buf(),
+            outer.clone(),
+            inner,
+            store.clone(),
+        ];
+        let guard = store.join(crate::lock::GUARD_FILE);
+        observe(move |dir| {
+            for (index, path) in path.iter().enumerate() {
+                let Ok(meta) = std::fs::metadata(path) else {
+                    continue;
+                };
+                if dir
+                    != (HandleIdentity {
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                    })
+                {
+                    continue;
                 }
-                Ok(())
-            })
-        };
-        let result = init();
-        drop(hook);
-        assert_eq!(*observed.lock().unwrap(), expected);
-        if let Some(index) = failure {
-            assert_eq!(result.err().unwrap().code, "EIO");
-            assert_eq!(store.is_dir(), index == 2);
-            assert!(!store.join(STORE_FILE).exists());
-        } else {
-            assert!(result.unwrap().created);
-        }
+                let mut state = state.lock().unwrap();
+                // Exclude the store-root fsync from creating the lock guard.
+                if !guard.exists() {
+                    state.1.push(index);
+                }
+                if index == 0 && state.0 {
+                    return Err(std::io::Error::from_raw_os_error(5)); // EIO
+                }
+            }
+            Ok(())
+        })
+    };
+
+    assert_eq!(init().err().unwrap().code, "EIO");
+    assert!(!config.exists());
+    assert!(outer.is_dir(), "failed init leaves the newly created entry");
+    let other_file = outer.join("other-file");
+    std::fs::write(&other_file, b"from another writer").unwrap();
+    for _ in 0..2 {
+        assert_eq!(init().err().unwrap().code, "EIO");
+        assert!(!config.exists());
     }
+    assert_eq!(*state.lock().unwrap(), (true, vec![0, 0, 0]));
+
+    *state.lock().unwrap() = (false, Vec::new());
+    assert!(init().unwrap().created);
+    assert_eq!(*state.lock().unwrap(), (false, vec![0, 1, 2, 3]));
+    assert_eq!(std::fs::read(other_file).unwrap(), b"from another writer");
+
+    state.lock().unwrap().0 = true;
+    assert_eq!(init().err().unwrap().code, "EIO");
+    state.lock().unwrap().0 = false;
+    assert!(!init().unwrap().created);
 }
 
 #[cfg(unix)]

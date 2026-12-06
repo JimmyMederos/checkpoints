@@ -152,11 +152,7 @@ pub(super) fn acquire_store_root(
     // for the mount rule.
     let store = enter(&parent, name, seen.as_ref())?;
     #[cfg(unix)]
-    if parent.identity().device == store.identity().device {
-        // A retry can see the store even when its previous parent sync
-        // failed. An existing volume has its root on another filesystem.
-        parent.sync_held_directory()?;
-    }
+    parent.sync_held_directory()?;
     Ok(store)
 }
 
@@ -209,8 +205,9 @@ fn enter(
 ///    pinned parent, no-follow reopen that type-checks whatever won any
 ///    creation race) and the child is re-opened as the next authority
 ///    ([`PlatformRootedDir::open_child_root`]: no-follow on the name, identity
-///    witnessed). Sync the held parent of each newly created component
-///    before descending and dropping that handle;
+///    witnessed). Sync each held parent before descending and dropping
+///    it. Existing components may have been created by an init whose
+///    sync failed;
 /// 3. the resulting DIRECT-parent authority is returned. The caller's
 ///    post-pin re-witness (ambient lstat of the parent NAME against the
 ///    pinned identity) then covers swaps at ANY ancestor position, because
@@ -249,7 +246,7 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
     };
     let mut authority = PlatformRootedDir::open(&anchor_path)?;
     for component in &components {
-        authority = match authority.metadata(component)? {
+        let child = match authority.metadata(component)? {
             Some(meta) => match meta.kind {
                 EntryKind::Dir => enter(&authority, component, Some(&meta))?,
                 EntryKind::Symlink => return Err(store_parent_symlink(parent_path)),
@@ -261,30 +258,14 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, Che
                     ))
                 }
             },
-            None => create_ancestor(&authority, component)?,
+            None => {
+                authority.ensure_dir_all(component)?;
+                enter(&authority, component, None)?
+            }
         };
+        #[cfg(unix)]
+        authority.sync_held_directory()?;
+        authority = child;
     }
     Ok(authority)
-}
-
-fn create_ancestor(
-    parent: &PlatformRootedDir,
-    name: &str,
-) -> Result<PlatformRootedDir, CheckpointError> {
-    let mut created = false;
-    parent.ensure_dir_all_with(name, |_, _| Ok(()), |_, _| created = true)?;
-    let child = enter(parent, name, None)?;
-    if let Err(error) = parent.sync_held_directory() {
-        // Leave a retry an absent component to create and sync again. Only
-        // try to remove our own empty directory if its name still matches.
-        if created
-            && parent
-                .open_child_root(name)
-                .is_ok_and(|current| current.identity() == child.identity())
-        {
-            let _ = parent.remove_empty_dir(name);
-        }
-        return Err(error);
-    }
-    Ok(child)
 }
