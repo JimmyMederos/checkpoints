@@ -310,12 +310,15 @@ never a crossing missed).
   directory exists, subsequent new and reused publications on Linux sync only
   the destination shard and `tmp/` (reused publications and interrupted-GC
   recovery retries sync the destination directory and `tmp/` on Linux, plus
-  destination ancestors on macOS). **Residual window (Linux):** if a process is
-  hard-killed (`SIGKILL`) between `mkdir` of a new shard and its immediate
-  parent fsync, another process publishes into that shard in the same boot, and
-  a power loss occurs before anything else syncs `records/` or `objects/`, the
-  shard directory entry can be lost (after a reboot, any visible shard was read
-  back from disk).
+  destination ancestors on macOS). **Residual window (Linux):** a shard whose creator
+  has not completed its parent fsync (killed, still in flight, or failed and
+  unable to remove the empty directory) can be published into by another
+  process in the same boot; a power loss before anything else syncs `records/`
+  or `objects/` can then lose the shard directory entry (after a reboot, any
+  visible shard was read back from disk). The cleanup `rmdir` after a failed
+  parent fsync removes only an empty directory, by name through the held
+  parent; if it fails too, the directory stays and later publications take
+  the fast path, the same window.
   On Linux and macOS, a store promotion also syncs the held source parent.
   A same-directory rename needs one parent barrier. A batch shares each
   staging-parent barrier across loose objects and packs and waits for it
@@ -688,8 +691,8 @@ test and example sites, with comments and string literals skipped.
 | boundary | protocol | evidence |
 |---|---|---|
 | record, head, config, manifest write | stage in `tmp/`, write, fsync, create any missing destination directory and fsync its parent immediately after `mkdir` (e.g. `records/` or `objects/`; Linux residual window: hard kill between `mkdir` and parent fsync, same-boot reuse by another process, then power loss before that parent syncs), rename, fsync destination and `tmp/` (R5; macOS promotions also sync destination ancestors) | `store/tests/crash_seams.rs`, `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`, `publish_bytes_into_new_shard_syncs_objects_parent`, `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`, `interrupted_creation_after_mkdir_has_already_synced_shard_parent`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
-| loose object publish | stage exclusively, fsync, sync `objects/` immediately after `mkdir` when creating a new shard, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
-| pack publish | stage in `tmp/`, fsync, sync `objects/` immediately after `mkdir` when creating `objects/pack/`, no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
+| loose object publish | stage exclusively, fsync, sync `objects/` immediately after `mkdir` when creating a new shard (Linux; macOS syncs ancestors after the rename), promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
+| pack publish | stage in `tmp/`, fsync, sync `objects/` immediately after `mkdir` when creating `objects/pack/` (Linux), no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |

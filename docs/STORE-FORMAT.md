@@ -412,10 +412,11 @@ retired ones.
   fsync is a documented no-op on Windows). Once a shard directory exists,
   subsequent new and reused publications (and interrupted-GC recovery retries)
   sync only the destination directory and `tmp/` on Linux (plus destination
-  ancestors on macOS). **Residual window (Linux):** a process hard-killed
-  between `mkdir` of a new shard and its immediate parent fsync, followed by
-  another process publishing into that shard in the same boot and a power loss
-  before anything syncs `records/` or `objects/`, can lose that shard entry.
+  ancestors on macOS). **Residual window (Linux):** a shard whose creator
+  has not completed its parent fsync (killed, still in flight, or failed and
+  unable to remove the empty directory), followed by another process
+  publishing into that shard in the same boot and a power loss before anything
+  syncs `records/` or `objects/`, can lose that shard entry.
   Restore content writes are rename-only by design. Tests:
   `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics`,
   `durable_promote_renames_staged_file_and_syncs`;

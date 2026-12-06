@@ -349,8 +349,9 @@ impl Publisher {
 
     /// Make a finished pack durable and visible: fsync the file, then
     /// rename it no-replace into `objects/pack/`. `seams` selects the
-    /// batch's crash seams (`save:pack-*`). The directory fsync is the
-    /// caller's, once per batch ([`Publisher::sync_pack_dirs`]).
+    /// batch's crash seams (`save:pack-*`). The rename parents' fsync is the
+    /// caller's, once per batch ([`Publisher::sync_pack_dirs`]); on Linux,
+    /// creating `objects/pack/` here syncs `objects/` at `mkdir` time.
     pub(super) fn finalize_pack(
         &self,
         pack: FinishedPack<'_>,
