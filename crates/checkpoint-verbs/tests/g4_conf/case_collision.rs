@@ -176,8 +176,8 @@ fn case_collision_control_plans_ok_keeping_both_distinct() {
 /// only in case are TWO DISTINCT FILES, each restored BYTE-CORRECT against
 /// ITS OWN digest, through the real executor and the real CAS reader.
 ///
-/// The POSIX leg exercises distinct names. Windows folds case, and the
-/// conservative macOS policy also refuses pairs on either APFS image.
+/// The POSIX leg exercises distinct names. The staged `macos_restore_names`
+/// suite covers this behavior and case-folding refusals on native APFS.
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn case_collision_stays_distinct_on_case_sensitive_platforms() {

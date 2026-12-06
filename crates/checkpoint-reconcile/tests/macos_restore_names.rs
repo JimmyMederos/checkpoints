@@ -14,8 +14,9 @@ use checkpoint_fs::StdRootedDir;
 use checkpoint_reconcile::announce::{ManifestEntry as Write, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_reconcile::{
-    plan_reconcile, Conflict, Effect, LiveTreeAuthority, ManifestEntry, ObservedEntry,
-    ReconcilePolicy, RescueDigests, RescueRef, RescueSink, TreeManifest, TreeObservation,
+    materialize_new_tree, plan_reconcile, Conflict, Effect, FreshOptions, LiveTreeAuthority,
+    ManifestEntry, ObservedEntry, ReconcilePolicy, RescueDigests, RescueRef, RescueSink,
+    TreeManifest, TreeObservation,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,11 +75,13 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let fixture = Self::create(tree);
-        assert!(StdRootedDir::open(&fixture.tree)
-            .unwrap()
-            .apfs_name_policy()
-            .expect("test directory must be APFS")
-            .folds_case());
+        assert!(
+            StdRootedDir::open(&fixture.tree)
+                .unwrap()
+                .apfs_name_policy()
+                .is_some(),
+            "test directory must be APFS"
+        );
         fixture
     }
 
@@ -91,12 +94,16 @@ impl Fixture {
         fs::write(tree.join("delete-me"), b"unsaved target data").unwrap();
         let mut fixture = Self::open(tree);
         fixture.owns_tree = true;
-        let blob_path = fixture
-            .blobs
-            .path_for(&ContentHash::new(sha256_hex(RESTORED)).unwrap());
-        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
-        fs::write(blob_path, RESTORED).unwrap();
+        fixture.add_blob(RESTORED);
         fixture
+    }
+
+    fn add_blob(&self, bytes: &[u8]) {
+        let blob_path = self
+            .blobs
+            .path_for(&ContentHash::new(sha256_hex(bytes)).unwrap());
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        fs::write(blob_path, bytes).unwrap();
     }
 
     fn open(tree: PathBuf) -> Self {
@@ -255,25 +262,33 @@ impl RescueSink for Fixture {
 }
 
 fn write(path: &str) -> Write {
+    write_bytes(path, RESTORED)
+}
+
+fn write_bytes(path: &str, bytes: &[u8]) -> Write {
     Write::File {
         path: path.into(),
-        digest: sha256_hex(RESTORED),
-        size: RESTORED.len() as u64,
+        digest: sha256_hex(bytes),
+        size: bytes.len() as u64,
         mode: None,
     }
 }
 
 fn manifest(paths: &[&str]) -> TreeManifest {
+    manifest_with_bytes(paths.iter().map(|&path| (path, RESTORED)))
+}
+
+fn manifest_with_bytes<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> TreeManifest {
     TreeManifest::new(
         None,
         Vec::new(),
         None,
-        paths
-            .iter()
-            .map(|path| ManifestEntry::File {
-                path: (*path).into(),
-                hash: Some(sha256_hex(RESTORED)),
-                size: Some(RESTORED.len() as u64),
+        files
+            .into_iter()
+            .map(|(path, bytes)| ManifestEntry::File {
+                path: path.into(),
+                hash: Some(sha256_hex(bytes)),
+                size: Some(bytes.len() as u64),
                 mode: None,
             })
             .collect(),
@@ -282,15 +297,52 @@ fn manifest(paths: &[&str]) -> TreeManifest {
 }
 
 #[test]
+fn fresh_tree_case_pairs_follow_the_staging_volume() {
+    let fixture = Fixture::new("fresh-case");
+    fs::write(fixture.tree.join("Case-Probe"), b"probe").unwrap();
+    let native_folds = fixture.tree.join("case-probe").is_file();
+    let files = [
+        ("README", RESTORED),
+        ("readme", b"different bytes\0".as_slice()),
+    ];
+    fixture.add_blob(files[1].1);
+    let before = snapshot(&fixture.tree);
+    let parent = StdRootedDir::open(&fixture.tree).unwrap();
+    let result = materialize_new_tree(
+        &parent,
+        "destination",
+        &manifest_with_bytes(files),
+        &fixture.blobs,
+        &FreshOptions::default(),
+    );
+    let destination = fixture.tree.join("destination");
+    if native_folds {
+        assert_eq!(result.unwrap_err().code, "files/apfs-name-collision");
+        assert_eq!(snapshot(&fixture.tree), before);
+    } else {
+        let report = result.unwrap();
+        assert_eq!(report.files, 2);
+        assert!(report.staging_left.is_none());
+        for (path, bytes) in files {
+            assert_eq!(fs::read(destination.join(path)).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
 fn canonical_aliases_refuse_before_rescue() {
     let fixture = Fixture::new("canonical");
-    for paths in [
+    let folds = fixture.authority.apfs_names().unwrap().folds_case();
+    let pairs = [
         ["Café", "Cafe\u{301}"],
         ["Café/a", "Cafe\u{301}/b"],
         ["Café", "Cafe\u{301}/b"],
         ["a\u{200d}b", "ab"],
-        ["Straße", "STRASSE"],
-    ] {
+    ];
+    for paths in pairs
+        .into_iter()
+        .chain(folds.then_some(["Straße", "STRASSE"]))
+    {
         let error = plan_reconcile(
             &manifest(&paths),
             &TreeObservation::empty(),
@@ -308,20 +360,7 @@ fn canonical_aliases_refuse_before_rescue() {
 #[test]
 fn case_pairs_follow_the_apfs_volume() {
     let fixture = Fixture::new("case");
-    let error = plan_reconcile(
-        &manifest(&["Widget", "widget"]),
-        &TreeObservation::empty(),
-        &fixture.policy(),
-    )
-    .unwrap_err();
-    assert_eq!(error.code, "files/apfs-name-collision");
-    fixture.assert_refuses(
-        &fixture.plan(vec![write("Widget"), write("widget")], &["delete-me"]),
-        error.code,
-    );
-
     fs::write(fixture.tree.join("Widget"), b"old bytes").unwrap();
-    fs::write(fixture.tree.join("other"), b"old bytes").unwrap();
     let native_folds = fixture.tree.join("widget").is_file();
     match std::env::var("CKPT_TEST_APFS_CASE").as_deref() {
         Ok("sensitive") => assert!(!native_folds),
@@ -329,24 +368,48 @@ fn case_pairs_follow_the_apfs_volume() {
         Err(_) => {}
         Ok(other) => panic!("unexpected staged APFS case rule {other}"),
     }
-    let plan = fixture.plan(vec![write("widget"), write("Other")], &[]);
+    assert_eq!(
+        fixture.authority.apfs_names().unwrap().folds_case(),
+        native_folds
+    );
+
+    let files = [
+        ("README", RESTORED),
+        ("readme", b"different bytes\0".as_slice()),
+    ];
+    fixture.add_blob(files[1].1);
+    let reconciliation = plan_reconcile(
+        &manifest_with_bytes(files),
+        &TreeObservation::empty(),
+        &fixture.policy(),
+    );
+    let writes = files.map(|(path, bytes)| write_bytes(path, bytes));
+    let plan = fixture.plan(writes.to_vec(), &["delete-me"]);
     if native_folds {
-        fixture.execute(&plan);
-        assert_eq!(
-            snapshot(&fixture.tree).get("Widget"),
-            Some(&Node::File(RESTORED.to_vec()))
-        );
-        assert!(!snapshot(&fixture.tree).contains_key("widget"));
-        assert_eq!(
-            snapshot(&fixture.tree).get("other"),
-            Some(&Node::File(RESTORED.to_vec()))
-        );
-        assert!(!snapshot(&fixture.tree).contains_key("Other"));
+        let error = reconciliation.unwrap_err();
+        assert_eq!(error.code, "files/apfs-name-collision");
+        fixture.assert_refuses(&plan, error.code);
+
+        fs::write(fixture.tree.join("other"), b"old bytes").unwrap();
+        let alias = fixture.plan(vec![write("widget"), write("Other")], &[]);
+        fixture.execute(&alias);
+        let after = snapshot(&fixture.tree);
+        assert_eq!(after.get("Widget"), Some(&Node::File(RESTORED.to_vec())));
+        assert!(!after.contains_key("widget"));
+        assert_eq!(after.get("other"), Some(&Node::File(RESTORED.to_vec())));
+        assert!(!after.contains_key("Other"));
     } else {
-        fixture.assert_refuses(&plan, "restore/apfs-name-unproven");
-        let exact = fixture.plan(vec![write("Widget")], &[]);
-        fixture.execute(&exact);
-        assert_eq!(fs::read(fixture.tree.join("Widget")).unwrap(), RESTORED);
+        let planned = reconciliation.unwrap();
+        assert!(matches!(
+            planned.effects.as_slice(),
+            [Effect::CreateFile { path: upper, .. }, Effect::CreateFile { path: lower, .. }]
+                if upper == "README" && lower == "readme"
+        ));
+        fixture.execute(&plan);
+        for (path, bytes) in files {
+            assert_eq!(fs::read(fixture.tree.join(path)).unwrap(), bytes);
+        }
+        assert!(!fixture.tree.join("delete-me").exists());
     }
 }
 
@@ -354,12 +417,21 @@ fn case_pairs_follow_the_apfs_volume() {
 fn protected_aliases_are_never_effects() {
     let fixture = Fixture::new("protected");
     let floor = "Café";
-    let aliases = [
-        ".G\u{200d}IT/config",
-        ".CHECKPOINT-WORKSPACE",
-        ".Check\u{200d}points/heads/main.json",
-        "Cafe\u{301}/state",
-    ];
+    let aliases = if fixture.authority.apfs_names().unwrap().folds_case() {
+        [
+            ".G\u{200d}IT/config",
+            ".CHECKPOINT-WORKSPACE",
+            ".Check\u{200d}points/heads/main.json",
+            "Cafe\u{301}/state",
+        ]
+    } else {
+        [
+            ".g\u{200d}it/config",
+            ".checkpoint-\u{200d}workspace",
+            ".check\u{200d}points/heads/main.json",
+            "Cafe\u{301}/state",
+        ]
+    };
     let mut policy = fixture.policy();
     policy.floor_prefixes = vec![floor.into()];
     let plan = plan_reconcile(&manifest(&aliases), &TreeObservation::empty(), &policy).unwrap();
@@ -426,7 +498,17 @@ fn selectors_and_execution_use_the_same_equivalence() {
         specials: Vec::new(),
     };
     let mut policy = fixture.policy();
-    let selectors = vec!["CAFÉ".into()];
+    let folds = policy.apfs_names.unwrap().folds_case();
+    assert_eq!(
+        checkpoint_capture::in_selection_for(&["CAFÉ".into()], stored_path, policy.apfs_names),
+        folds
+    );
+    let (selector, ignore) = if folds {
+        ("CAFÉ", "/CAFE\u{301}/*.TMP")
+    } else {
+        ("Café", "/Cafe\u{301}/*.tmp")
+    };
+    let selectors = vec![selector.into()];
     policy.scope = Some(selectors.clone());
     assert!(checkpoint_capture::in_selection_for(
         &selectors,
@@ -434,7 +516,7 @@ fn selectors_and_execution_use_the_same_equivalence() {
         policy.apfs_names
     ));
     let entries = manifest(&[stored_path, "outside.txt"]).entries().to_vec();
-    let source = TreeManifest::new(None, vec!["/CAFE\u{301}/*.TMP".into()], None, entries).unwrap();
+    let source = TreeManifest::new(None, vec![ignore.into()], None, entries).unwrap();
     let plan = plan_reconcile(&source, &observed, &policy).unwrap();
     assert!(
         matches!(plan.effects.as_slice(), [Effect::WriteFile { path, .. }] if path == stored_path)
@@ -667,9 +749,10 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
     use std::os::unix::fs::MetadataExt;
 
     const ROOT: &str = "CKPT_APFS_RESTORE_RACE_ROOT";
+    const EXACT: &str = "Café";
     if let Some(root) = std::env::var_os(ROOT) {
         let fixture = Fixture::open(PathBuf::from(root));
-        let plan = fixture.plan(vec![write("widget")], &["delete-me"]);
+        let plan = fixture.plan(vec![write(EXACT)], &["delete-me"]);
         let token = confirm_plan(
             &fixture.authority,
             &plan,
@@ -702,8 +785,9 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
     fs::write(fixture.tree.join("case-probe"), b"probe").unwrap();
     let native_folds = fixture.tree.join("CASE-PROBE").is_file();
     fs::remove_file(fixture.tree.join("case-probe")).unwrap();
+    let alias = if native_folds { "CAFÉ" } else { "Cafe\u{301}" };
     if native_folds {
-        fs::write(fixture.tree.join("widget"), b"before").unwrap();
+        fs::write(fixture.tree.join(EXACT), b"before").unwrap();
     }
     let signal = fixture.store.join("pause-signal");
     let release = fixture.store.join("pause-release");
@@ -732,22 +816,18 @@ fn late_exact_rename_or_vacant_collision_refuses_at_the_write() {
     assert!(fixture.store.join("restore/restore-intent.json").is_file());
     // Avoid filesystems treating a case-only rename as a no-op.
     if native_folds {
-        let inode = fs::metadata(fixture.tree.join("widget")).unwrap().ino();
-        fs::rename(fixture.tree.join("widget"), fixture.tree.join("swap-name")).unwrap();
-        fs::rename(fixture.tree.join("swap-name"), fixture.tree.join("Widget")).unwrap();
-        assert_eq!(
-            fs::metadata(fixture.tree.join("Widget")).unwrap().ino(),
-            inode
-        );
+        let inode = fs::metadata(fixture.tree.join(EXACT)).unwrap().ino();
+        fs::rename(fixture.tree.join(EXACT), fixture.tree.join("swap-name")).unwrap();
+        fs::rename(fixture.tree.join("swap-name"), fixture.tree.join(alias)).unwrap();
+        assert_eq!(fs::metadata(fixture.tree.join(alias)).unwrap().ino(), inode);
     } else {
-        fs::write(fixture.tree.join("Widget"), b"before").unwrap();
-        assert!(!fixture.tree.join("widget").exists());
+        fs::write(fixture.tree.join(alias), b"before").unwrap();
     }
     fs::write(&release, b"continue").unwrap();
     assert_restore_child_succeeded(&mut child, &stderr);
     let nodes = snapshot(&fixture.tree);
-    assert_eq!(nodes.get("Widget"), Some(&Node::File(b"before".to_vec())));
-    assert!(!nodes.contains_key("widget"));
+    assert_eq!(nodes.get(alias), Some(&Node::File(b"before".to_vec())));
+    assert!(!nodes.contains_key(EXACT));
     assert!(
         !nodes.contains_key("delete-me"),
         "the race was after the second preflight"

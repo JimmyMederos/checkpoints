@@ -77,10 +77,7 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
         &root.join(live).join("ignored-sibling"),
         b"leave out of rescue",
     );
-    write_file(
-        &root.join("PRIVATE/notes"),
-        b"leave private notes out of rescue",
-    );
+    write_file(&root.join("PRIVATE/notes"), b"case-variant private notes");
     let preview = take(&store, &root, &entry, true).unwrap();
     assert_eq!(preview.taking, [entry.as_str()]);
 
@@ -113,10 +110,10 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
     }));
     assert!(manifest.contains("another-file"));
     assert!(!manifest.contains(&format!("{live}/ignored-sibling")));
-    assert!(!manifest.contains("PRIVATE/notes"));
+    assert_eq!(manifest.contains("PRIVATE/notes"), !folds);
     assert_eq!(
         fs::read(root.join("PRIVATE/notes")).unwrap(),
-        b"leave private notes out of rescue"
+        b"case-variant private notes"
     );
     assert_eq!(
         manifest.ignore_patterns(),
@@ -137,6 +134,29 @@ fn absolute_selectors_accept_only_a_prefix_that_opens_the_held_root() {
 
     let canonical_alias = base.0.join("Cafe\u{301}/selected");
     let preview = take(&store, &root, canonical_alias.to_str().unwrap(), true).unwrap();
+    assert_eq!(preview.taking, ["selected"]);
+
+    std::os::unix::fs::symlink(".", root.join("again")).unwrap();
+    let recursive_alias = base.0.join("Cafe\u{301}/again");
+    let missing = take(&store, &root, recursive_alias.to_str().unwrap(), true).unwrap_err();
+    assert_eq!(missing.code, "take/path-not-in-checkpoint");
+    let selectors = missing.detail.get("missing").unwrap().as_array().unwrap();
+    assert_eq!(
+        selectors[0]
+            .as_object()
+            .unwrap()
+            .get("selector")
+            .unwrap()
+            .as_str(),
+        Some("again")
+    );
+
+    let outer = base.0.join("outer");
+    fs::create_dir(&outer).unwrap();
+    let alias = outer.join("alternate-ancestor");
+    std::os::unix::fs::symlink(&base.0, &alias).unwrap();
+    let selector = alias.join("Café/selected");
+    let preview = take(&store, &root, selector.to_str().unwrap(), true).unwrap();
     assert_eq!(preview.taking, ["selected"]);
 
     let upper = base.0.join("CAFÉ");

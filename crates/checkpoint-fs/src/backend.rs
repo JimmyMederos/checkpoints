@@ -796,6 +796,11 @@ pub trait DirHandle: Sized {
         NameSemantics::PLATFORM
     }
 
+    /// The APFS name policy identified from this held directory, if available.
+    fn apfs_name_policy(&self) -> Option<crate::apfs::ApfsNamePolicy> {
+        None
+    }
+
     /// Witness the identity of this handle (R2).
     fn identity(&self) -> io::Result<HandleIdentity>;
 
@@ -835,8 +840,7 @@ impl std::fmt::Display for PlatformGap {
 impl std::error::Error for PlatformGap {}
 
 /// The descriptor backend: `*at` syscalls relative to held descriptors
-/// through rustix, no unsafe. Linux selects it; on macOS it is built and
-/// tested (the `fs` suites) but not yet selected as [`crate::PlatformDir`].
+/// through rustix. Linux and macOS select it as [`crate::PlatformDir`].
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "std_impl.rs"]
 pub mod std_impl;

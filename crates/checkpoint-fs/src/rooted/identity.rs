@@ -10,17 +10,14 @@ use crate::path::validate_rel_path;
 
 use super::{no_xdev_err, open_subdir_err, RootedDir};
 
-#[cfg(target_os = "macos")]
-impl crate::StdRootedDir {
+impl<D: DirHandle> RootedDir<D> {
     /// Read the APFS name policy from the held directory, without creating
     /// probe entries or reopening the directory by path. An unidentified
     /// or non-APFS volume has no APFS policy.
     pub fn apfs_name_policy(&self) -> Option<crate::apfs::ApfsNamePolicy> {
         self.root.apfs_name_policy()
     }
-}
 
-impl<D: DirHandle> RootedDir<D> {
     pub fn open(path: &Path) -> Result<Self, CheckpointError> {
         let root =
             D::open_root(path).map_err(|e| io_err(e, "open root", &path.display().to_string()))?;
