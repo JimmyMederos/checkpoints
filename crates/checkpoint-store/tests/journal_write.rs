@@ -194,7 +194,7 @@ fn append_terminates_a_complete_last_line_without_losing_history() {
         assert!(scan.unterminated_tail);
         assert!(scan.torn.is_none());
         let original = parse_json(line).unwrap();
-        assert_eq!(scan.rows, [original.clone()]);
+        assert_eq!(scan.rows.as_slice(), std::slice::from_ref(&original));
 
         let appended = journal.append(&command("new row", true)).unwrap();
         assert_eq!(field(&appended, "seq").as_int(), Some(42));
@@ -205,7 +205,7 @@ fn append_terminates_a_complete_last_line_without_losing_history() {
         let after = std::fs::read_to_string(journal.file()).unwrap();
         assert!(after.starts_with(&format!("{existing}\n")), "{after}");
         assert!(after.ends_with('\n'));
-        assert_eq!(journal.undo_target().unwrap(), Some(appended.clone()));
+        assert_eq!(journal.undo_target().unwrap().as_ref(), Some(&appended));
         let scan = journal.scan().unwrap();
         assert_eq!(scan.rows, [original, appended]);
         assert!(scan.torn.is_none());

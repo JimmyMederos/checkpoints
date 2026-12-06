@@ -26,8 +26,8 @@
 //! (`undo`, `redo`, `fork`, `delete`, `overwrite`), and the verbs that
 //! only read the store or the tree (`heads`, `log`, `journal`, `show`,
 //! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
-//! and `restore-files` require an APFS destination and admit previews and
-//! recovery. Every other verb refuses until its macOS review lands.
+//! and `restore-files` admit previews and recovery on APFS destinations.
+//! Store writes require APFS. Every other verb refuses until its macOS review lands.
 //!
 //! The refusal is decided from the command line alone, ahead of store
 //! discovery, so it cannot be skipped by a store that has workspaces in it or
@@ -198,7 +198,8 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 JsonValue::from(
                     "on macOS, init, save, load, restore-files, undo, redo, fork, delete, \
                      overwrite and the verbs that only read (heads, log, journal, show, graph, diff, \
-                     size-report, verify, ids, reachability) run. Restore destinations must be APFS",
+                     size-report, verify, ids, reachability) run. Store writes and restore \
+                     destinations require APFS",
                 ),
             ),
         ]),

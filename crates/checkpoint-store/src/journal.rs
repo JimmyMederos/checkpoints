@@ -176,12 +176,12 @@ impl CommandJournal {
                 #[cfg(not(target_os = "macos"))]
                 {
                     std::fs::create_dir_all(&self.root).map_err(|e| {
-                    checkpoint_fs::error::io(
-                        e,
-                        "ensure store root",
-                        &self.root.display().to_string(),
-                    )
-                })?;
+                        checkpoint_fs::error::io(
+                            e,
+                            "ensure store root",
+                            &self.root.display().to_string(),
+                        )
+                    })?;
                     opened = PlatformRootedDir::open(&self.root)?;
                 }
                 &opened

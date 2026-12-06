@@ -75,8 +75,8 @@ network filesystems (NFS, SMB, some FUSE mounts): they may silently fail to
 exclude another writer. Keep a store on a local disk; to work on one tree from
 several machines, give each machine its own store.
 
-On macOS, store writes require an APFS volume. `init`, `save` and other
-operations that write to the store refuse with
+On macOS, store writes require an APFS volume. `init`, `save`, the history
+commands and other store writers refuse with
 `store/unsupported-filesystem` (exit 1) before changing anything if the held
 directory reports another filesystem or its type cannot be read. With
 `--json`, `details.filesystem` contains the reported type or `null` when
