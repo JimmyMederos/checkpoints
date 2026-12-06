@@ -253,7 +253,7 @@ pub fn plan(
     options: &ReclaimOptions,
 ) -> Result<Plan, CheckpointError> {
     // Written by the linked-worktree prototype (archived at tag
-    // `archive/prototypes-2026-11-02`, not on main). Its operations are only resolvable
+    // `archive/prototypes-2026-11-02` in the private archive, not on main). Its operations are only resolvable
     // by that prototype's own tools; ordinary reclaim must never plan or
     // resume one. Keep this guard: users may have registries it wrote.
     if record.backend == "broker-linked-prototype" {

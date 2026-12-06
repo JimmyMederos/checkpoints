@@ -1,7 +1,7 @@
 //! Fail-closed admission for the broker pin registry.
 //!
 //! The broker prototype that wrote these pins is not on main (it is archived
-//! at tag `archive/prototypes-2026-11-02`), but a store touched by one of its builds may
+//! at tag `archive/prototypes-2026-11-02` in the private archive), but a store touched by one of its builds may
 //! still carry them. Every build on main detects that state and refuses GC:
 //! collecting without honouring the pins could delete content they retain.
 //! Keep this detection even though nothing here writes pins.

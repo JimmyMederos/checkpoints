@@ -162,7 +162,7 @@ pub fn execute(
         Plan::Fresh(plan) => &plan.record,
         Plan::Resume(plan) => &plan.record,
     };
-    // Written by the linked-worktree prototype (archived at tag `archive/prototypes-2026-11-02`,
+    // Written by the linked-worktree prototype (archived at tag `archive/prototypes-2026-11-02` in the private archive,
     // not on main); only its own tools resolve its operations, so ordinary reclaim never plans
     // or resumes one. Keep this guard: users may have registries it wrote.
     if record.backend == "broker-linked-prototype" {

@@ -17,7 +17,7 @@ use support::{write, World};
 /// planning, on both paths, before anything is recorded: the project's
 /// tracked file is untouched and the name stays free. On this
 /// case-sensitive filesystem another spelling of the marker is a different
-/// file, so it is kept as it is (Tiwaz review of PR #15).
+/// file, so it is kept as it is (review of PR #15).
 #[test]
 fn a_commit_tracking_a_name_ckpt_writes_is_refused_on_both_paths() {
     for (tag, name, slow) in [

@@ -19,7 +19,7 @@ new tree. Medians exclude the untimed warm-up round.
 - `ckpt`: release build of `main` at `8e788ac`, rustc 1.98.1, sha256
   `8b299b506820e991abf301fc34ec958c03e7e8166a19703332f50f32cb61ab28`.
 - Quiet-machine protocol: each timed batch held an exclusive `flock` on a
-  lock file that another agent's cargo builds take shared, so no build ran
+  lock file that other cargo builds on the machine take shared, so no build ran
   during a batch. Load average sat between 2 and 5 during the kernel
   batches, mostly the benchmark's own IO wait, and about 1.4 for cargo. The
   Windows host was not otherwise controlled.
@@ -180,7 +180,7 @@ file here.
 0.5–2 s on cargo and 5–25 s on the kernel. ckpt's stalls land in its tree
 barrier (synced) or in the registration (`--no-sync`). `cp -a` stalls just
 as badly. IO pressure (avg300) was 6.7% after kernel batch 1 and 18% after
-batch 2. Batch 2 started right after the other agent's `cargo test`
+batch 2. Batch 2 started right after another `cargo test`
 released the lock, with load at 4.4. The disk is mounted with `discard`, so
 deleting each round's tree also issues discards; whether that contributes is
 untested.
@@ -192,8 +192,8 @@ percent in the write-heavy arms. Cargo, at 21 rounds, resolves about 5–10%.
 
 ## Raw samples and re-running
 
-Raw samples are kept outside the repository, in WSL under
-`/home/jimmy/bench/runs/`:
+Raw samples are kept outside the repository, in a runs directory
+inside WSL:
 
 - kernel: `ckpt-bench-wsnew.PpIMnE` (batch 1, with strace) and
   `ckpt-bench-wsnew.ixok3U` (batch 2);

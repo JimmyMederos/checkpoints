@@ -112,7 +112,7 @@ A future migration must demonstrate all of the following before use:
 These are still open design and qualification requirements. No migration or
 broker is on main: the broker proposal, its prototype, the legacy migration
 witnesses' write-up and the in-memory migration model are archived at tag
-`archive/prototypes-2026-11-02`. The legacy receipt-scanning regression tests stay
+`archive/prototypes-2026-11-02` in the private archive. The legacy receipt-scanning regression tests stay
 (`checkpoint-store` and `checkpoint-cli` `tests/gc_namespace.rs`), and current
 GC still refuses a store that carries a broker pin marker or registry
 (`checkpoint-store/tests/broker_pin_admission.rs`).

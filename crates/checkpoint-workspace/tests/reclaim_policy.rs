@@ -86,7 +86,7 @@ fn a_plan_without_a_status_cannot_start_a_reclaim_and_nothing_is_touched() {
 }
 
 /// A registry entry written by the linked-worktree prototype (archived at tag
-/// `archive/prototypes-2026-11-02`, not on main) is refused by ordinary
+/// `archive/prototypes-2026-11-02` in the private archive, not on main) is refused by ordinary
 /// reclaim in planning and in execution, whatever its state, and nothing is
 /// touched. Users may have registries a prototype build wrote.
 #[test]

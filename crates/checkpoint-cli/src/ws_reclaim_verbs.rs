@@ -779,7 +779,7 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
     match record.state.as_str() {
         STATE_PRESERVED => Some("PRESERVED: recovery archives retained; physical remnants may remain; no further deletion is allowed".to_string()),
         // The linked prototype's commands are archived at tag
-        // `archive/prototypes-2026-11-02` (not on main).
+        // `archive/prototypes-2026-11-02` in the private archive (not on main).
         STATE_RECLAIMING if record.backend == "broker-linked-prototype" => Some("RECLAIMING: use the linked operation status and preserve commands; ordinary reclaim cannot resume this operation".to_string()),
         STATE_RECLAIMING
             if record
