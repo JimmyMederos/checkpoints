@@ -722,10 +722,9 @@ tree.",
         summary: "every registered workspace, with a health check",
         usage: &["ckpt ws list [--status] [--store <dir>] [--json]"],
         about: "\
-Lists registered workspaces with a cheap health check (path present, marker
-agrees). A vanished tree stays listed as MISSING. --status adds the full
-`ckpt ws status` of each present tree, which walks every tree. On macOS,
-only the registry listing is available.",
+Lists registered workspaces and checks their path and marker. A vanished
+tree stays listed as MISSING. --status walks each present tree and is
+unavailable on macOS.",
         flags: &[
             ("--status", "include each tree's full status"),
             ("--stale", "not available yet"),
@@ -790,13 +789,11 @@ session). Exits with the command's exit code.",
         summary: "say a workspace's agent is done with it",
         usage: &["ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"],
         about: "\
-Records that the agent or person that owns a workspace is done with it.
-`ckpt ws reclaim --stale` treats that as the strongest sign the tree may be
-cleaned up; it still checks that the tree is idle and that no process uses
-it. --undo takes the release back. Only a ready workspace can be released.
-On macOS, release and undo change only the APFS store's registry. Git
-worktree locks stay in place. Undo keeps any recorded systemd session and
-records that the workspace should be kept.",
+Records that a ready workspace is no longer in use. Stale reclaim treats
+release as activity evidence and still checks idleness and process use.
+--undo takes the release back. On macOS these modes update only the APFS
+registry. Git worktree locks stay in place. Undo preserves imported
+systemd sessions and records the user's intent to keep the workspace.",
         flags: &[("--undo", "the workspace is in use again: not released")],
         exit: "",
         examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],

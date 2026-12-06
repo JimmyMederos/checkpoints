@@ -183,7 +183,8 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
     let sub = (verb == "ws")
         .then(|| parsed.positional.first().map(String::as_str))
         .flatten();
-    let flag = if let Some((_, modes)) = MACOS_WS_MODES.iter().find(|(name, _)| Some(*name) == sub) {
+    let flag = if let Some((_, modes)) = MACOS_WS_MODES.iter().find(|(name, _)| Some(*name) == sub)
+    {
         let Some((flag, _)) = parsed.flags.iter().find(|(flag, _)| {
             let flag = flag.as_str();
             !crate::help::COMMON_FLAGS.contains(&flag) && flag != "help" && !modes.contains(&flag)

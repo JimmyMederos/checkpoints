@@ -1,18 +1,12 @@
-//! `ckpt ws release` and `ckpt ws reclaim --stale` (docs/HAZARDS.md,
+//! `ckpt ws reclaim --stale` (docs/HAZARDS.md,
 //! "Agent-box reclaim").
 //!
 //! ```text
-//! ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]
 //! ckpt ws reclaim --stale (--dry-run | --yes) [--idle <age>] [--grace <age>]
 //!                 [--released-only] [--sudo-scan] [--purge-only]
 //!                 [--store <dir>] [--json]
 //! ckpt ws reclaim <name|id|path> --move-back [--store <dir>] [--json]
 //! ```
-//!
-//! `ws release` records that the agent or person that owns a workspace is
-//! done with it, the strongest activity evidence the stale reclaim has;
-//! `--undo` takes it back. On macOS, release only writes the registry;
-//! elsewhere it may also clear the ready workspace's own Git lock.
 //!
 //! `ws reclaim --stale --dry-run` looks at every registered workspace and
 //! says which ones a stale reclaim would take, which quarantined ones are
@@ -111,80 +105,6 @@ fn age(duration: Duration) -> String {
     } else {
         format!("{s}s")
     }
-}
-
-// ---------------------------------------------------------------------
-// ws release
-// ---------------------------------------------------------------------
-
-pub(crate) fn cmd_ws_release(
-    parsed: &ParsedArgs,
-    stdout: &mut impl Write,
-) -> Result<i32, CliError> {
-    let selector = match parsed.positional.len() {
-        2 => parsed.positional[1].as_str(),
-        n if n < 2 => {
-            return Err(usage(
-                "ws release takes the workspace to release: a name, an id or a path",
-                String::new(),
-            ))
-        }
-        _ => {
-            return Err(usage(
-                "ws release takes exactly one workspace",
-                parsed.positional[2..].join(" "),
-            ))
-        }
-    };
-    let undo = parsed.flag_bool("undo");
-    let opened = resolve_store(parsed)?;
-    let registry = Registry::open(&opened.root);
-    let record = registry.resolve(selector)?;
-    // Taking a release back also takes back the release an ended session
-    // implies (PR #37 review, finding 2).
-    if undo {
-        if let Some(current) = &record.session {
-            if session::session_state(current) == ScopeState::Ended {
-                registry.clear_ended_session(&record.workspace_id, &current.unit)?;
-            }
-        }
-    }
-    let record = registry.set_released(&record.workspace_id, !undo)?;
-    let mut doc = JsonObject::new();
-    doc.set("schema", JsonValue::Int(SCHEMA));
-    doc.set(
-        "action",
-        JsonValue::from(if undo { "unreleased" } else { "released" }),
-    );
-    doc.set("workspace", JsonValue::Object(public_record(&record)));
-    let line = match &record.released_at {
-        Some(at) if cfg!(target_os = "macos") => format!(
-            "released {} ({}) at {at} in the workspace registry",
-            record.name, record.workspace_id
-        ),
-        Some(at) => format!(
-            "released {} ({}) at {at}: a stale reclaim may take it once it is idle",
-            record.name, record.workspace_id
-        ),
-        None if cfg!(target_os = "macos") => format!(
-            "cleared the release of {} ({}) in the workspace registry",
-            record.name, record.workspace_id
-        ),
-        None => format!(
-            "{} ({}) is in use again: not released",
-            record.name, record.workspace_id
-        ),
-    };
-    let mut lines = vec![line];
-    if cfg!(target_os = "macos") && undo && record.session.is_some() {
-        let note = "macOS cannot establish whether the recorded systemd session ended. \
-                    The session was preserved and your intent to keep the workspace was recorded.";
-        doc.set("session_state", JsonValue::from("unknown"));
-        doc.set("note", JsonValue::from(note));
-        lines.push(note.to_string());
-    }
-    emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
-    Ok(0)
 }
 
 // ---------------------------------------------------------------------

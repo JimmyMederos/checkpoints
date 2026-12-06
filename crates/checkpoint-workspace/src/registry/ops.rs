@@ -136,7 +136,11 @@ impl Registry {
         self.resolve_selector(selector, false)
     }
 
-    fn resolve_selector(&self, selector: &str, allow_path: bool) -> Result<Record, CheckpointError> {
+    fn resolve_selector(
+        &self,
+        selector: &str,
+        allow_path: bool,
+    ) -> Result<Record, CheckpointError> {
         let listing = self.list()?;
         if let Some(record) = listing.records.iter().find(|r| r.workspace_id == selector) {
             return Ok(record.clone());
@@ -185,7 +189,11 @@ impl Registry {
                 }
             }
         }
-        let kinds = if allow_path { "id, name or path" } else { "id or name" };
+        let kinds = if allow_path {
+            "id, name or path"
+        } else {
+            "id or name"
+        };
         Err(refusal(
             "ws/no-such-workspace",
             format!("no workspace is registered as `{selector}` (by {kinds})"),
@@ -666,56 +674,6 @@ impl Registry {
             Ok(true)
         })?;
         Ok(wrote)
-    }
-
-    /// Mark a ready workspace released (`released`) or in use again, under
-    /// the store lock. Only a `ready` record can change: a reclaim in
-    /// progress or done owns the record's lifecycle. Releasing twice keeps
-    /// the first time.
-    pub fn set_released(
-        &self,
-        workspace_id: &str,
-        released: bool,
-    ) -> Result<Record, CheckpointError> {
-        let (record, ()) = self.update("ws release", workspace_id, |record| {
-            if record.state != STATE_READY {
-                let mut details = detail([
-                    ("workspace_id", JsonValue::from(record.workspace_id.as_str())),
-                    ("state", JsonValue::from(record.state.as_str())),
-                ]);
-                if cfg!(target_os = "macos") {
-                    use checkpoint_reconcile::restore_command::{render, with_recovery_store};
-                    let hint = with_recovery_store(&self.store, || {
-                        render("ws list", None, None, &["--json"], Default::default())
-                            .describe(|code| format!("Inspect the registry with {code}."))
-                    });
-                    details.set("hint", JsonValue::from(hint));
-                }
-                return Err(refusal(
-                    "ws/not-ready",
-                    format!(
-                        "workspace {} is {}, not ready: only a ready workspace can be released or taken back",
-                        record.name, record.state
-                    ),
-                    details,
-                ));
-            }
-            // The Git admin path needs a rooted unlink before macOS can use it.
-            #[cfg(not(target_os = "macos"))]
-            let _ = crate::restore::git::clear_own_ready_lock(record);
-            if !released {
-                record.released_at = None;
-            } else if record.released_at.is_none() {
-                record.released_at = Some(now_iso());
-            }
-            // A running session's end follows the latest word: kept after
-            // `--undo`, a release again after `ws release`.
-            if let Some(session) = record.session.as_mut() {
-                session.keep = !released;
-            }
-            Ok(())
-        })?;
-        Ok(record)
     }
 
     /// Register an existing working tree. See the module docs for what it
