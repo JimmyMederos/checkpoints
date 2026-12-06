@@ -89,6 +89,17 @@ fn utf16_cmp(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
+pub(crate) fn resolve_entry_kind(
+    authority: &PlatformRootedDir,
+    rel: &str,
+    kind: EntryKind,
+) -> Result<Option<EntryKind>, CheckpointError> {
+    match kind {
+        EntryKind::Unknown => Ok(authority.metadata(rel)?.map(|meta| meta.kind)),
+        other => Ok(Some(other)),
+    }
+}
+
 fn bad_inventory(path: &str, found: &str) -> CheckpointError {
     refusal(
         "gc/cannot-assess",
@@ -123,22 +134,21 @@ fn inventory_kind(
             .name
             .to_str()
             .ok_or_else(|| bad_inventory(dir, "non-UTF-8 shard"))?;
+        let shard_rel = format!("{dir}/{shard}");
+        let shard_kind = resolve_entry_kind(authority, &shard_rel, shard_entry.kind)?
+            .ok_or_else(|| bad_inventory(&shard_rel, "vanished shard"))?;
         // Packs are inventoried by `inventory_packs`, not as a shard.
-        if dir == "objects" && shard == "pack" && shard_entry.kind == EntryKind::Dir {
+        if dir == "objects" && shard == "pack" && shard_kind == EntryKind::Dir {
             continue;
         }
         if shard.len() != 2
             || !shard
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || shard_entry.kind != EntryKind::Dir
+            || shard_kind != EntryKind::Dir
         {
-            return Err(bad_inventory(
-                &format!("{dir}/{shard}"),
-                shard_entry.kind.describe(),
-            ));
+            return Err(bad_inventory(&shard_rel, shard_kind.describe()));
         }
-        let shard_rel = format!("{dir}/{shard}");
         let Some(mut entries) = authority.read_dir_bounded(&shard_rel, ByteBudget::DIR_ENTRIES)?
         else {
             return Err(bad_inventory(&shard_rel, "vanished shard"));
@@ -149,11 +159,11 @@ fn inventory_kind(
                 .name
                 .to_str()
                 .ok_or_else(|| bad_inventory(&shard_rel, "non-UTF-8 name"))?;
-            if entry.kind != EntryKind::File {
-                return Err(bad_inventory(
-                    &format!("{shard_rel}/{name}"),
-                    entry.kind.describe(),
-                ));
+            let rel = format!("{shard_rel}/{name}");
+            let entry_kind = resolve_entry_kind(authority, &rel, entry.kind)?
+                .ok_or_else(|| bad_inventory(&rel, "vanished candidate"))?;
+            if entry_kind != EntryKind::File {
+                return Err(bad_inventory(&rel, entry_kind.describe()));
             }
             let id = match kind {
                 ObjectKind::Record => {
@@ -174,9 +184,8 @@ fn inventory_kind(
                     .into_string(),
             };
             if &id[..2] != shard {
-                return Err(bad_inventory(&format!("{shard_rel}/{name}"), "wrong shard"));
+                return Err(bad_inventory(&rel, "wrong shard"));
             }
-            let rel = format!("{shard_rel}/{name}");
             // Opened and closed again right here: an inventory of N loose
             // files must not hold N descriptors.
             let Some(witness) = authority.witness_regular_file(&rel)? else {
@@ -219,8 +228,10 @@ fn inventory_packs(authority: &PlatformRootedDir) -> Result<Vec<PlannedPack>, Ch
         let Some(stem) = pack_stem(name).map(str::to_string) else {
             return Err(bad_inventory(&rel, "not a pack file name"));
         };
-        if entry.kind != EntryKind::File {
-            return Err(bad_inventory(&rel, entry.kind.describe()));
+        let entry_kind = resolve_entry_kind(authority, &rel, entry.kind)?
+            .ok_or_else(|| bad_inventory(&rel, "vanished pack"))?;
+        if entry_kind != EntryKind::File {
+            return Err(bad_inventory(&rel, entry_kind.describe()));
         }
         let Some(witness) = authority.witness_regular_file(&rel)? else {
             return Err(bad_inventory(&rel, "vanished pack"));

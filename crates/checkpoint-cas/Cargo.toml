@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
+
+[dev-dependencies]
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }

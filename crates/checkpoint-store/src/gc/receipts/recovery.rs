@@ -1,6 +1,7 @@
 //! Preflight and restore interrupted GC transitions; never resume deletion.
 
 use super::{pack_transition_rel, transition_rel, write_plain, PendingRun};
+use crate::gc::plan::resolve_entry_kind;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{iso_ms_utc, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir, PublishOptions};
@@ -109,14 +110,18 @@ pub(crate) fn recover_pending_transitions(
                         JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
                     )
                 })?;
-                if entry.kind != EntryKind::File || !expected.contains(name) {
+                let rel = format!("{removals_rel}/{name}");
+                let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
+                    continue;
+                };
+                if entry_kind != EntryKind::File || !expected.contains(name) {
                     return Err(refusal(
                         "gc/cannot-assess",
                         "a pending GC run contains an unexplained removal transition",
                         JsonObject::from([
                             ("run", JsonValue::from(run.run.as_str())),
                             ("name", JsonValue::from(name)),
-                            ("kind", JsonValue::from(entry.kind.describe())),
+                            ("kind", JsonValue::from(entry_kind.describe())),
                         ]),
                     ));
                 }
@@ -237,7 +242,11 @@ pub(crate) fn recover_pending_transitions(
                         JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
                     )
                 })?;
-                if entry.kind != EntryKind::File || !expected.contains(name) {
+                let rel = format!("{removals_rel}/{name}");
+                let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
+                    continue;
+                };
+                if entry_kind != EntryKind::File || !expected.contains(name) {
                     return Err(refusal(
                         "gc/cannot-assess",
                         "a pending GC run gained an unexplained removal transition during recovery",

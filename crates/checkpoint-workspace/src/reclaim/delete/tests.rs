@@ -247,3 +247,103 @@ fn a_name_that_is_not_utf8_fails_loudly_and_removes_nothing_else_silently() {
     assert_eq!(err.code, "ws/delete-failed");
     assert!(root.join(odd).exists(), "it is still there, not skipped");
 }
+
+#[test]
+fn dt_unknown_refuses_store_and_bare_repo_that_appeared_in_ignored_dir() {
+    use checkpoint_fs::dt_unknown_test::{force_unknown_entries, on_metadata};
+
+    // 1. A Checkpoints store created inside an ignored dir after plan must be
+    //    refused even when directory listings return DT_UNKNOWN.
+    {
+        let temp = Temp::new("dt-unknown-store");
+        let root = temp.path().join("tree");
+        let store = root.join("target/sneaky-store");
+        for sub in ["heads", "records", "objects"] {
+            std::fs::create_dir_all(store.join(sub)).unwrap();
+        }
+        std::fs::write(store.join("store.json"), b"{}").unwrap();
+        std::fs::write(store.join("heads/main.json"), b"{}").unwrap();
+        let full = Known {
+            ignored: ["target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let _unknown = force_unknown_entries();
+        let err = remove_known(&dir, &full.ignored_only(), &mut |_| {}).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify", "{}", err.message);
+        assert!(store.join("store.json").exists());
+        assert!(store.join("heads/main.json").exists());
+    }
+
+    // 2. A bare Git repository inside an ignored dir must also be refused under DT_UNKNOWN.
+    {
+        let temp = Temp::new("dt-unknown-bare");
+        let root = temp.path().join("tree");
+        let bare = root.join("target/sneaky-bare");
+        for sub in ["objects", "refs"] {
+            std::fs::create_dir_all(bare.join(sub)).unwrap();
+        }
+        std::fs::write(bare.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let full = Known {
+            ignored: ["target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let _unknown = force_unknown_entries();
+        let err = remove_known(&dir, &full.ignored_only(), &mut |_| {}).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify", "{}", err.message);
+        assert!(bare.join("HEAD").exists());
+    }
+
+    // 3. Metadata failure on a store sentinel under DT_UNKNOWN fails closed
+    //    ("might be a store"), refusing rather than deleting.
+    {
+        let temp = Temp::new("dt-unknown-fail-closed");
+        let root = temp.path().join("tree");
+        let store = root.join("target/maybe-store");
+        for sub in ["heads", "records", "objects"] {
+            std::fs::create_dir_all(store.join(sub)).unwrap();
+        }
+        std::fs::write(store.join("store.json"), b"{}").unwrap();
+        let full = Known {
+            ignored: ["target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let _unknown = force_unknown_entries();
+        let _meta = on_metadata(|rel| {
+            if rel == "heads" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES on store sentinel metadata",
+                ));
+            }
+            Ok(())
+        });
+        let err = remove_known(&dir, &full.ignored_only(), &mut |_| {}).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify", "{}", err.message);
+        assert!(store.join("store.json").exists());
+        assert!(store.join("heads").exists());
+    }
+
+    // 4. A decoy where `heads` is a regular file (not a directory) is resolved
+    //    accurately under DT_UNKNOWN and deleted rather than falsely refused.
+    {
+        let temp = Temp::new("dt-unknown-decoy");
+        let root = temp.path().join("tree");
+        let decoy = root.join("target/not-a-store");
+        for sub in ["records", "objects"] {
+            std::fs::create_dir_all(decoy.join(sub)).unwrap();
+        }
+        std::fs::write(decoy.join("store.json"), b"{}").unwrap();
+        std::fs::write(decoy.join("heads"), b"plain file, not a dir").unwrap();
+        let full = Known {
+            ignored: ["target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let _unknown = force_unknown_entries();
+        remove_known(&dir, &full.ignored_only(), &mut |_| {}).unwrap();
+        assert!(!root.join("target").exists(), "decoy ignored dir removed");
+    }
+}

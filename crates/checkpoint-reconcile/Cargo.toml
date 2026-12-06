@@ -22,7 +22,7 @@ checkpoint-capture = { path = "../checkpoint-capture" }
 sha2.workspace = true
 
 [dev-dependencies]
-checkpoint-fs = { path = "../checkpoint-fs", features = ["test-apfs-key-count", "test-directory-sync"] }
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-apfs-key-count", "test-directory-sync", "test-dt-unknown"] }
 
 [[test]]
 name = "pause_seams_materialize"

@@ -499,6 +499,73 @@ fn held_is_rescued(
     Ok(())
 }
 
+/// Does `dir` look like a Checkpoints store (`store.json`, `heads/`, `records/`,
+/// `objects/`) or a bare Git repository (`HEAD`, `objects/`, `refs/`)?
+///
+/// When a filesystem reports `EntryKind::Unknown` (`DT_UNKNOWN`), sentinel
+/// entries are resolved through the held `dir` handle (no-follow) only when
+/// every sentinel name of one of the two shapes is present, keeping ordinary
+/// ignored directories at zero extra syscalls. If a sentinel's metadata cannot
+/// be read, fail closed ("might be a store") so reclaim refuses rather than
+/// deletes.
+fn looks_like_store_or_bare_repo(
+    dir: &PlatformRootedDir,
+    entries: &[checkpoint_fs::DirEntryInfo],
+) -> bool {
+    let mut has_store_json = false;
+    let mut has_heads = false;
+    let mut has_records = false;
+    let mut has_objects = false;
+    let mut has_head = false;
+    let mut has_refs = false;
+    for entry in entries {
+        match entry.name.to_str() {
+            Some("store.json") => has_store_json = true,
+            Some("heads") => has_heads = true,
+            Some("records") => has_records = true,
+            Some("objects") => has_objects = true,
+            Some("HEAD") => has_head = true,
+            Some("refs") => has_refs = true,
+            _ => {}
+        }
+    }
+    let may_be_store = has_store_json && has_heads && has_records && has_objects;
+    let may_be_bare = has_head && has_objects && has_refs;
+    if !may_be_store && !may_be_bare {
+        return false;
+    }
+
+    let is_sentinel = |name: &str| {
+        (may_be_store && matches!(name, "store.json" | "heads" | "records" | "objects"))
+            || (may_be_bare && matches!(name, "HEAD" | "objects" | "refs"))
+    };
+
+    let mut resolved: Vec<(&str, bool)> = Vec::new();
+    for entry in entries {
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        if !is_sentinel(name) {
+            continue;
+        }
+        let is_dir = match entry.kind {
+            EntryKind::Dir => true,
+            EntryKind::Unknown => match dir.metadata(name) {
+                Ok(Some(meta)) => meta.kind == EntryKind::Dir,
+                // Gone since the listing: no longer part of a store or repo.
+                Ok(None) => continue,
+                // Cannot confirm what this sentinel is: fail closed so reclaim
+                // refuses rather than deletes what might be a store or bare repo.
+                Err(_) => return true,
+            },
+            _ => false,
+        };
+        resolved.push((name, is_dir));
+    }
+    crate::observe::looks_like_store(resolved.iter().copied())
+        || crate::observe::looks_like_bare_repo(resolved.iter().copied())
+}
+
 fn remove_into(
     dir: &PlatformRootedDir,
     shown: &str,
@@ -515,18 +582,14 @@ fn remove_into(
     }
     // A Checkpoints store that appeared beneath an ignored root after the plan
     // looked: its checkpoints exist nowhere else.
-    if inherited == Region::Ignored && !known.unrestricted && {
-        let named = || {
-            entries
-                .iter()
-                .filter_map(|e| Some((e.name.to_str()?, e.kind == EntryKind::Dir)))
-        };
-        crate::observe::looks_like_store(named()) || crate::observe::looks_like_bare_repo(named())
-    } {
+    if inherited == Region::Ignored
+        && !known.unrestricted
+        && looks_like_store_or_bare_repo(dir, &entries)
+    {
         return Err(changed(
             shown.trim_start_matches('/'),
-            "is a Checkpoints store or a bare repository inside an ignored directory, and \
-             appeared after the plan found none",
+            "is, or could not be confirmed not to be, a Checkpoints store or a bare \
+             repository inside an ignored directory, and appeared after the plan found none",
         ));
     }
     for entry in entries {

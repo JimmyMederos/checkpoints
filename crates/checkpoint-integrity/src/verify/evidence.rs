@@ -480,10 +480,13 @@ pub(super) fn count_orphans(
             // RootedDir would refuse to follow it anyway.
             let is_dir = match entry.kind {
                 checkpoint_fs::EntryKind::Dir => true,
-                checkpoint_fs::EntryKind::Unknown => matches!(
-                    fs.metadata(&child_rel),
-                    Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir
-                ),
+                checkpoint_fs::EntryKind::Unknown => match fs.metadata(&child_rel) {
+                    Ok(Some(meta)) => meta.kind == checkpoint_fs::EntryKind::Dir,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        return Some(format!("{} reading {}", error.code, child_abs.display()));
+                    }
+                },
                 _ => false,
             };
             if is_dir {

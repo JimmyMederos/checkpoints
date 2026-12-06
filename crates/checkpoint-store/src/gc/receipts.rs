@@ -138,7 +138,7 @@ pub(crate) fn pending_runs(
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut pending = Vec::new();
     for entry in entries {
-        if entry.kind != EntryKind::Dir {
+        if !matches!(entry.kind, EntryKind::Dir | EntryKind::Unknown) {
             continue;
         }
         let run = entry.name.to_str().ok_or_else(|| {
@@ -148,6 +148,12 @@ pub(crate) fn pending_runs(
                 JsonObject::from([("run", JsonValue::Null)]),
             )
         })?;
+        if entry.kind == EntryKind::Unknown {
+            match authority.metadata(&format!("gc/{run}"))? {
+                Some(meta) if meta.kind == EntryKind::Dir => {}
+                Some(_) | None => continue,
+            }
+        }
         if !valid_run(run) {
             return Err(refusal(
                 "gc/bad-run-id",
