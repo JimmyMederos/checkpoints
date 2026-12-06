@@ -5,8 +5,7 @@ use std::sync::Arc;
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::recover::recover;
 
-use super::common::{self, put_blob, put_manifest, put_record, record_json, TempDir};
-use super::support::ID;
+use super::common::{self, mint_record, put_blob, put_manifest, TempDir};
 
 // ---------------------------------------------------------------------------
 // The mode is fchmod'd onto the STAGING
@@ -41,7 +40,7 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
         .collect::<Vec<_>>()
         .join(",");
     let manifest = put_manifest(&store, &format!("[{entries}]"));
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let store_tree = common::tree_snapshot(&store);
 
     let out = dir.path().join("rebuilt");
@@ -81,7 +80,7 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
 
     for iteration in 0..RECOVERIES {
         let outcome =
-            recover(&store, ID, Some(&out), false, &policy, false).expect("recovery runs");
+            recover(&store, &id, Some(&out), false, &policy, false).expect("recovery runs");
         assert!(
             outcome.exit_code == 0 || outcome.exit_code == 1,
             "exit {}",
@@ -114,7 +113,7 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
     // The honest outcome is intact too: one quiesced recovery (no live
     // attacker — the last swap could have landed after the final raced
     // recovery) republishes every entry with its manifest mode (0o640).
-    let outcome = recover(&store, ID, Some(&out), false, &policy, false).expect("final recovery");
+    let outcome = recover(&store, &id, Some(&out), false, &policy, false).expect("final recovery");
     assert_eq!(outcome.exit_code, 0, "{:?}", outcome.receipt);
     for index in 0..ENTRY_COUNT {
         let published = sweep.join(format!("f{index:02}.txt"));

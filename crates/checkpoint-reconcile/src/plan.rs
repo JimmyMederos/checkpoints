@@ -66,7 +66,7 @@ use std::{cell::RefCell, collections::HashMap};
 
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 
-use crate::glob::is_ignored;
+use crate::glob::is_pruned_or_ignored;
 use crate::manifest::{ManifestEntry, ObservedEntry, TreeManifest, TreeObservation, MODE_MASK};
 use crate::policy::{BoundaryPolicy, ReconcilePolicy};
 use crate::text::utf16_cmp;
@@ -712,10 +712,13 @@ pub fn plan_reconcile(
     let observed = dest.index();
     let folded = DestinationMatcher::new(policy, source, dest);
     let mut claimed = std::collections::HashSet::new();
-    let apfs_ignore = policy.apfs_names.map(|apfs| {
-        checkpoint_capture::IgnoreSet::explicit(None, source.ignore_patterns().to_vec())
-            .for_apfs(apfs)
-    });
+    let ignore = {
+        let set = checkpoint_capture::IgnoreSet::explicit(None, source.ignore_patterns().to_vec());
+        match policy.apfs_names {
+            Some(apfs) => set.for_apfs(apfs),
+            None => set,
+        }
+    };
 
     // --- pass 1: every manifest entry, in manifest order
     for entry in source.entries() {
@@ -848,6 +851,7 @@ pub fn plan_reconcile(
     // so the resulting plan is deterministic.
     let mut dest_paths: Vec<&str> = dest.entries.iter().map(|e| e.path()).collect();
     dest_paths.sort_by(|a, b| utf16_cmp(a, b));
+    let mut ignored_dirs: HashMap<&str, bool> = HashMap::new();
 
     for rel in dest_paths {
         // Protected check comes FIRST, before manifest membership
@@ -883,11 +887,10 @@ pub fn plan_reconcile(
             None => continue,
         };
         // The ignore set captured WITH THE MANIFEST — never the machine's
-        // current configuration.
-        if apfs_ignore.as_ref().map_or_else(
-            || is_ignored(rel, source.ignore_patterns()),
-            |ignore| checkpoint_capture::is_ignored(rel, ignore),
-        ) {
+        // current configuration. Check ancestor directories top-down the way
+        // the capture walker prunes them, so the planner never deletes beneath
+        // an ignored directory even independently of the matcher's tail.
+        if is_pruned_or_ignored(rel, &ignore, &mut ignored_dirs) {
             summary.protected += 1;
             conflicts.push(Conflict::ProtectedByIgnore {
                 path: rel.to_string(),

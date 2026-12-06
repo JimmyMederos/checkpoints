@@ -44,7 +44,23 @@
 //!    `walk-record-bytes` roles, so a hostile store cannot defeat a
 //!    per-directory bound by sharding (same override path, same raise-only
 //!    discipline; an armed walk-role override is recorded on the receipt,
-//!    conditionally).
+//!    conditionally). Full 64-hex `--ref` ids read
+//!    `records/<id[..2]>/<id>.json` directly without scanning other records,
+//!    falling back to other directories one level under `records/` and
+//!    top-level `records/<id>.json` only after a miss, a damaged direct copy,
+//!    or a plain non-directory at `records/<id[..2]>`, so a valid copy in any
+//!    scanned location stays recoverable with a warning. Every record chosen
+//!    by full or prefix `--ref`, or listed as healthy by `--list`, passes
+//!    `assert_supported_schema`, `verify_record` (both `id` and `integrity`),
+//!    and filename binding (`record/misfiled`). Prefix `--ref` scans candidate
+//!    names across every real directory one level under `records/` plus
+//!    top-level `<64-hex>.json` files (without reading unrelated records),
+//!    refuses if any top-level directory cannot be read, is a symlink, or has
+//!    a non-UTF-8 name, skips plain non-record entries and malformed `.json`
+//!    names via the capped `skipped:` collector without failing, and refuses
+//!    ambiguous prefixes; `--list` scans the same one-level directories and
+//!    top-level `<64-hex>.json` files and isolates unreadable or damaged
+//!    records so healthy checkpoints stay reachable.
 //! 3. **setuid/setgid bits are stripped by default.** A recovered tree must
 //!    not hand the operator privileged executables minted by a store they
 //!    did not write. The sticky bit survives (it is not privilege
@@ -94,8 +110,9 @@
 //! - [`cli`] — the Map-based argument parser (value-less flags = `"true"`,
 //!   unknown/extra args tolerated), `path.resolve` semantics, and the
 //!   [`cli::run`] entry point (exit codes 0/1/2).
-//! - [`store`] — record discovery (`--list` walk), ref resolution (exact,
-//!   else unique prefix, else refusal), and content-addressed blob reads
+//! - [`store`] — resilient record discovery (`--list` walk), direct/prefix
+//!   ref resolution with record verification (schema major, hashes, filename
+//!   binding, wrong-shard warnings), and content-addressed blob reads
 //!   (`BLOB CORRUPT: <hash> hashes to <actual>`).
 //! - [`recover`] — the recovery loop: manifest decode, per-entry file/link
 //!   handling with per-entry failure isolation, size/mode discipline, and
@@ -136,13 +153,24 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverError {
     pub message: String,
+    /// Non-fatal resolution warnings gathered before the failure (for example,
+    /// which wrong-shard record copy was chosen before a later manifest or
+    /// output error), so callers can still print them before reporting the
+    /// failure.
+    pub warnings: Vec<String>,
 }
 
 impl RecoverError {
     pub fn new(message: impl Into<String>) -> Self {
         RecoverError {
             message: message.into(),
+            warnings: Vec::new(),
         }
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
     }
 }
 

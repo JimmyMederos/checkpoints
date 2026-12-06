@@ -470,3 +470,50 @@ fn a_path_under_a_folding_directory_is_judged_by_folded_boundaries() {
         "steam/.git/hooks/x"
     ));
 }
+
+/// Issue #62: line terminators in file or directory names never bypass
+/// manifest ignore rules during restore planning, while unignored strays with
+/// line terminators are still planned as deletes.
+#[test]
+fn ignored_paths_with_line_terminators_are_protected_never_deleted() {
+    let source = TreeManifest::new(
+        None,
+        vec![
+            "secret".to_string(),
+            "/anchored".to_string(),
+            "*.key".to_string(),
+            ".env".to_string(),
+            "secretname".to_string(),
+            "a/**/deep".to_string(),
+        ],
+        None,
+        vec![],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("secret/plain", 1, Some('a'), None),
+        ofile("secret/a\nb", 1, Some('a'), None),
+        ofile("secret/r\rc", 1, Some('a'), None),
+        ofile("secret/u\u{2028}v", 1, Some('a'), None),
+        ofile("secret/p\u{2029}q", 1, Some('a'), None),
+        ofile("anchored/sub\ndir/leaf", 1, Some('a'), None),
+        ofile("d\nx/app.key", 1, Some('b'), None),
+        ofile("d\rx/.env", 1, Some('b'), None),
+        ofile("d\u{2028}x/secretname", 1, Some('b'), None),
+        ofile("a/x\u{2029}y/deep/z\nw", 1, Some('b'), None),
+        ofile("stray\nfile.txt", 1, Some('c'), None),
+        ofile("secretive/a\nb", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    let deletes: Vec<&str> = plan
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Delete { path, .. } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletes, vec!["secretive/a\nb", "stray\nfile.txt"]);
+    assert_eq!(plan.summary.protected, 10);
+    assert_eq!(plan.summary.deletes, 2);
+}
