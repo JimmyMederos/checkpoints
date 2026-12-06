@@ -46,21 +46,21 @@
 //!    discipline; an armed walk-role override is recorded on the receipt,
 //!    conditionally). Full 64-hex `--ref` ids read
 //!    `records/<id[..2]>/<id>.json` directly without scanning other records,
-//!    falling back to other directories under `records/` only after a miss, a
-//!    damaged direct copy, or a plain non-directory at `records/<id[..2]>` so
-//!    a valid record in another directory stays recoverable with a warning.
-//!    Every record chosen by full or prefix `--ref`, or listed as healthy by
-//!    `--list`, passes `assert_supported_schema`, `verify_record` (both `id`
-//!    and `integrity`), and filename binding (`record/misfiled`). Prefix
-//!    `--ref` scans candidate names across every real directory directly under
-//!    `records/` (one level deep, without reading unrelated records) so a
-//!    misplaced record sharing a prefix is never hidden, refuses if any
-//!    directory cannot be read or is a symlink, skips plain non-directory
-//!    entries, malformed `.json` names, and non-record stray entries via the
-//!    capped `skipped:` collector without failing, and refuses ambiguous
-//!    prefixes; `--list` scans every real directory directly under `records/`
-//!    and isolates unreadable or damaged records so healthy checkpoints stay
-//!    reachable.
+//!    falling back to other directories one level under `records/` and
+//!    top-level `records/<id>.json` only after a miss, a damaged direct copy,
+//!    or a plain non-directory at `records/<id[..2]>`, so a valid copy in any
+//!    scanned location stays recoverable with a warning. Every record chosen
+//!    by full or prefix `--ref`, or listed as healthy by `--list`, passes
+//!    `assert_supported_schema`, `verify_record` (both `id` and `integrity`),
+//!    and filename binding (`record/misfiled`). Prefix `--ref` scans candidate
+//!    names across every real directory one level under `records/` plus
+//!    top-level `<64-hex>.json` files (without reading unrelated records),
+//!    refuses if any top-level directory cannot be read, is a symlink, or has
+//!    a non-UTF-8 name, skips plain non-record entries and malformed `.json`
+//!    names via the capped `skipped:` collector without failing, and refuses
+//!    ambiguous prefixes; `--list` scans the same one-level directories and
+//!    top-level `<64-hex>.json` files and isolates unreadable or damaged
+//!    records so healthy checkpoints stay reachable.
 //! 3. **setuid/setgid bits are stripped by default.** A recovered tree must
 //!    not hand the operator privileged executables minted by a store they
 //!    did not write. The sticky bit survives (it is not privilege

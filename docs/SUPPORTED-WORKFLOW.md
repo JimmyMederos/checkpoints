@@ -45,30 +45,34 @@ for a retry. `--verify-only` creates no output and can inspect a checkpoint even
 when the supplied output path exists. Both full 64-hex and prefix `--ref`s
 verify the chosen record's schema major, content and integrity hashes, and
 filename binding (`record/misfiled`), refusing before creating `--out` if the
-chosen record is damaged (with no valid copy in another directory) or holds a
-different checkpoint id. A full 64-hex `--ref` reads its sharded path directly
-without scanning other records, falling back to every other real directory
-directly under `records/` (one level deep, including renamed or backup
-directories such as `records/4c copy/` or `records/backup/`) only after a miss,
-a damaged direct copy, or a plain non-directory at its shard; a
-cryptographically valid record whose filename matches its id in another
-directory stays recoverable (and is listed as healthy, exit 0) with a stderr
-warning naming the locations (printed before any later recovery error as well).
-A prefix `--ref` gathers candidate names across every real directory directly
-under `records/` (one level deep, without reading unrelated records) so a
-misplaced record sharing the prefix is never hidden, refuses if any directory
-cannot be read or any top-level entry is a symlink, skips plain non-directory
-entries and malformed `.json` names via bounded `skipped:` notices, and refuses
-ambiguous prefixes. `--list` walks every real directory directly under
-`records/` (one level deep), skips stray non-record entries (such as
-`.DS_Store`, capped to the first few plus a total count) on stderr without
-failing, lists healthy checkpoints on stdout, reports any unreadable, corrupt,
-unverified, or wrong-filename records on stderr as damaged, and exits 1 when
-partial damage is present. Note that `--list` reports a plain file occupying a
-2-hex shard name (such as `records/4c`) or a malformed `.json` filename inside
-a directory (such as `records/4c/<UPPERCASE>.json`) as damaged and exits 1,
-whereas `--ref` skips those same entries with a bounded `skipped:` note on
-stderr so healthy checkpoints remain recoverable. Check
+chosen record is damaged (with no valid copy in another scanned location) or
+holds a different checkpoint id. A full 64-hex `--ref` reads its sharded path
+directly without scanning other records, falling back to every other real
+directory one level under `records/` (including renamed or backup directories
+such as `records/4c copy/` or `records/backup/`) and top-level
+`records/<id>.json` only after a miss, a damaged direct copy, or a plain
+non-directory at its shard; a cryptographically valid record whose filename
+matches its id in one of those locations stays recoverable (and is listed as
+healthy, exit 0) with a stderr warning naming the locations (printed before any
+later recovery error as well). A prefix `--ref` scans candidate names across
+every real directory one level under `records/` plus top-level
+`records/<64-hex>.json` files (without reading unrelated records), refuses if
+any top-level directory cannot be read, is a symlink, or has a non-UTF-8 name,
+skips plain non-record entries and malformed `.json` names via bounded
+`skipped:` notices, and refuses ambiguous prefixes. Nested subdirectories
+deeper than one level are not recursed (matching base), and directories whose
+names fail cross-platform path validation (such as colons or trailing dots)
+refuse `fs/path-invalid` on record read. `--list` walks the same one-level
+directories and top-level `<64-hex>.json` files, skips stray non-record entries
+(such as `.DS_Store`, capped to the first few plus a total count) on stderr
+without failing, lists healthy checkpoints on stdout, reports any unreadable,
+corrupt, unverified, wrong-filename, or non-UTF-8 directory entries on stderr
+as damaged, and exits 1 when partial damage is present. Note that `--list`
+reports a plain file occupying a 2-hex shard name (such as `records/4c`) or a
+malformed `.json` filename inside a directory (such as
+`records/4c/<UPPERCASE>.json`) as damaged and exits 1, whereas `--ref` skips
+those same entries with a bounded `skipped:` note on stderr so healthy
+checkpoints remain recoverable. Check
 the receipt and compare the recovered files before relying on them. Keep the
 original tree and Git repository: recovery reconstructs checkpoint files, not a
 Git repository.

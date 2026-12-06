@@ -10,15 +10,16 @@
 //! 4. filename binding (`verified_id == filename stem`, else `record/misfiled`).
 //!
 //! A cryptographically valid record whose filename matches its verified id but
-//! sits in the wrong directory directly under `records/` (whether another
-//! 2-hex shard like `records/00/` or a renamed/backup directory like
-//! `records/4c copy/` or `records/backup/`) stays recoverable: it is returned
-//! (and listed as healthy, exit 0) with a stderr warning naming both the actual
-//! directory and expected shard.
+//! sits outside its canonical 2-hex shard — in another directory directly under
+//! `records/` (one level deep, such as `records/00/`, `records/4c copy/`, or
+//! `records/backup/`) or directly at the top of `records/` (`records/<id>.json`)
+//! — stays recoverable: it is returned (and listed as healthy, exit 0) with a
+//! stderr warning naming both its actual location and expected shard.
 
 mod resolve;
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 
 use checkpoint_format::records::{assert_supported_schema, verify_record};
 use checkpoint_format::{parse_json_bytes, CheckpointError, ErrorKind, JsonValue};
@@ -26,9 +27,9 @@ use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformDir};
 
 use super::{
-    absent_member_error, cannot_read_records, fs_read_error, is_hex_shard, js_display,
-    require_address, row_from_object, DamagedRecord, RecordListing, RecordRow, SkippedCollector,
-    StoreRoot, WalkTracker,
+    absent_member_error, cannot_read_records, fs_read_error, is_hex_address, is_hex_shard,
+    js_display, require_address, row_from_object, DamagedRecord, RecordListing, RecordRow,
+    SkippedCollector, StoreRoot, WalkTracker,
 };
 use crate::{slice12, RecoverError};
 
@@ -59,12 +60,38 @@ pub(super) fn parse_and_verify_record(
     Ok(row_from_object(verified_id, &object))
 }
 
+/// If `name` is `<64-lowercase-hex>.json`, return the 64-hex record id.
+fn top_level_record_id(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".json")?;
+    is_hex_address(stem).then_some(stem)
+}
+
 fn wrong_shard_warning(id: &str, actual_shard: &str, rel_path: &str) -> String {
-    format!(
-        "warning: {} ({rel_path}): filed in shard {actual_shard:?}, expected {:?}",
-        slice12(id),
-        &id[..2]
-    )
+    if actual_shard.is_empty() {
+        format!(
+            "warning: {} ({rel_path}): filed at the top of records/, expected shard {:?}",
+            slice12(id),
+            &id[..2]
+        )
+    } else {
+        format!(
+            "warning: {} ({rel_path}): filed in shard {actual_shard:?}, expected {:?}",
+            slice12(id),
+            &id[..2]
+        )
+    }
+}
+
+fn non_utf8_dir_error(records_dir: &str, name: &OsStr, kind: EntryKind) -> RecoverError {
+    let lossy = name.to_string_lossy();
+    let what = match kind {
+        EntryKind::Dir => "directory",
+        EntryKind::Symlink => "symlink",
+        _ => "entry",
+    };
+    RecoverError::new(format!(
+        "fs/path-invalid: {records_dir}/{lossy}: non-UTF-8 {what} name cannot be scanned safely"
+    ))
 }
 
 fn plain_non_dir_reason(kind: EntryKind) -> Option<&'static str> {
@@ -167,30 +194,88 @@ impl StoreRoot {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn scan_one_record_file(
+        &self,
+        policy: &BudgetPolicy,
+        walk: &mut WalkTracker,
+        shard_name: &str,
+        id: &str,
+        record_rel: String,
+        record_display: &str,
+        rows: &mut Vec<RecordRow>,
+        seen_valid_ids: &mut HashSet<String>,
+        warnings: &mut Vec<String>,
+        damaged: &mut Vec<DamagedRecord>,
+    ) -> Result<(), RecoverError> {
+        let bytes = match self
+            .root
+            .read_file_bounded(&record_rel, policy.apply(ByteBudget::RECORD))
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                walk.accept_record(0, record_display)?;
+                damaged.push(DamagedRecord {
+                    id: Some(id.to_string()),
+                    rel_path: record_rel,
+                    error: absent_member_error("read", record_display).message,
+                });
+                return Ok(());
+            }
+            Err(err) => {
+                walk.accept_record(0, record_display)?;
+                damaged.push(DamagedRecord {
+                    id: Some(id.to_string()),
+                    rel_path: record_rel,
+                    error: fs_read_error(&err, "read", record_display).message,
+                });
+                return Ok(());
+            }
+        };
+        walk.accept_record(bytes.len(), record_display)?;
+        match parse_and_verify_record(id, &bytes) {
+            Ok(row) => {
+                if shard_name != &id[..2] {
+                    warnings.push(wrong_shard_warning(id, shard_name, &record_rel));
+                }
+                if seen_valid_ids.insert(row.id.clone()) {
+                    rows.push(row);
+                }
+            }
+            Err(err) => damaged.push(DamagedRecord {
+                id: Some(id.to_string()),
+                rel_path: record_rel,
+                error: err.message,
+            }),
+        }
+        Ok(())
+    }
+
     /// Resilient `<store>/records` walk used by `--list`:
     ///
     /// - Missing, unreadable, or non-directory `records/`, and any traversal
     ///   budget exhaustion (`dir-entries`, `walk-*`), fail fatally (`Err`).
     /// - Every real directory directly under `records/` (one level deep,
     ///   whether named as a 2-hex shard or renamed such as `records/4c copy/`
-    ///   or `records/backup/`) is scanned as a possible shard.
-    /// - Stray non-directory files directly under `records/` with non-2-hex
-    ///   names (such as `.DS_Store` or `README.txt`) and non-record entries
-    ///   inside directories (non-`.json` files, nested subdirectories, or macOS
-    ///   `._*` AppleDouble dotfiles) are recorded via [`SkippedCollector`]
-    ///   without failing.
-    /// - Valid records filed outside their canonical 2-hex shard remain healthy
-    ///   and recoverable: they appear in `rows` (deduplicated by verified id
-    ///   when the same id appears in multiple directories) with a stderr
-    ///   warning naming both the actual directory and expected shard, and do
-    ///   not mark the listing damaged.
-    /// - Unreadable or symlinked entries directly under `records/`, plain
-    ///   non-directory files occupying a 2-hex shard name (such as a file at
-    ///   `records/4c`), malformed `.json` record filenames (refused before
-    ///   path construction), unreadable/symlinked/oversized record files, and
-    ///   records that fail JSON parsing, schema major, `verify_record`, or
-    ///   filename binding are recorded in `damaged`, while all healthy records
-    ///   still appear in `rows`.
+    ///   or `records/backup/`) and any top-level `records/<64-hex>.json` plain
+    ///   record file is scanned.
+    /// - Stray non-directory files directly under `records/` with non-2-hex,
+    ///   non-record names (such as `.DS_Store` or `README.txt`) and non-record
+    ///   entries inside directories (non-`.json` files, nested subdirectories,
+    ///   or macOS `._*` AppleDouble dotfiles) are recorded via
+    ///   [`SkippedCollector`] without failing.
+    /// - Valid records filed outside their canonical 2-hex shard (in another
+    ///   directory directly under `records/` or at the top of `records/`)
+    ///   remain healthy and recoverable: they appear in `rows` (deduplicated
+    ///   by verified id) with a stderr warning naming both their actual
+    ///   location and expected shard, and do not mark the listing damaged.
+    /// - Unreadable, symlinked, or non-UTF-8 directories directly under
+    ///   `records/`, plain non-directory files occupying a 2-hex shard name
+    ///   (such as a file at `records/4c`), malformed `.json` record filenames
+    ///   (refused before path construction), unreadable/symlinked/oversized
+    ///   record files, and records that fail JSON parsing, schema major,
+    ///   `verify_record`, or filename binding are recorded in `damaged`, while
+    ///   all healthy records still appear in `rows`.
     pub fn scan_records(&self, policy: &BudgetPolicy) -> Result<RecordListing, RecoverError> {
         let records_dir = format!("{}/records", self.display.display());
         let mut walk = WalkTracker::new(policy);
@@ -206,10 +291,16 @@ impl StoreRoot {
 
         for entry in entries {
             let Some(shard_name) = entry.name.to_str() else {
-                skipped.push(
-                    format!("records/{}", entry.name.to_string_lossy()),
-                    "non-UTF-8 entry name",
-                );
+                let lossy_rel = format!("records/{}", entry.name.to_string_lossy());
+                if matches!(entry.kind, EntryKind::File | EntryKind::Other) {
+                    skipped.push(lossy_rel, "non-UTF-8 non-directory entry");
+                } else {
+                    damaged.push(DamagedRecord {
+                        id: None,
+                        rel_path: lossy_rel,
+                        error: non_utf8_dir_error(&records_dir, &entry.name, entry.kind).message,
+                    });
+                }
                 continue;
             };
             let shard_rel = format!("records/{shard_name}");
@@ -235,7 +326,20 @@ impl StoreRoot {
                             &shard_rel,
                             &err,
                         ) {
-                            if is_hex_shard(shard_name) {
+                            if let Some(id) = top_level_record_id(shard_name) {
+                                self.scan_one_record_file(
+                                    policy,
+                                    &mut walk,
+                                    "",
+                                    id,
+                                    shard_rel,
+                                    &shard_display,
+                                    &mut rows,
+                                    &mut seen_valid_ids,
+                                    &mut warnings,
+                                    &mut damaged,
+                                )?;
+                            } else if is_hex_shard(shard_name) {
                                 // A plain file occupying a 2-hex shard slot is
                                 // reported damaged by `--list` (N3).
                                 damaged.push(DamagedRecord {
@@ -301,46 +405,18 @@ impl StoreRoot {
                     });
                     continue;
                 }
-                let bytes = match self
-                    .root
-                    .read_file_bounded(&record_rel, policy.apply(ByteBudget::RECORD))
-                {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => {
-                        walk.accept_record(0, &record_display)?;
-                        damaged.push(DamagedRecord {
-                            id: Some(id.to_string()),
-                            rel_path: record_rel,
-                            error: absent_member_error("read", &record_display).message,
-                        });
-                        continue;
-                    }
-                    Err(err) => {
-                        walk.accept_record(0, &record_display)?;
-                        damaged.push(DamagedRecord {
-                            id: Some(id.to_string()),
-                            rel_path: record_rel,
-                            error: fs_read_error(&err, "read", &record_display).message,
-                        });
-                        continue;
-                    }
-                };
-                walk.accept_record(bytes.len(), &record_display)?;
-                match parse_and_verify_record(id, &bytes) {
-                    Ok(row) => {
-                        if shard_name != &id[..2] {
-                            warnings.push(wrong_shard_warning(id, shard_name, &record_rel));
-                        }
-                        if seen_valid_ids.insert(row.id.clone()) {
-                            rows.push(row);
-                        }
-                    }
-                    Err(err) => damaged.push(DamagedRecord {
-                        id: Some(id.to_string()),
-                        rel_path: record_rel,
-                        error: err.message,
-                    }),
-                }
+                self.scan_one_record_file(
+                    policy,
+                    &mut walk,
+                    shard_name,
+                    id,
+                    record_rel,
+                    &record_display,
+                    &mut rows,
+                    &mut seen_valid_ids,
+                    &mut warnings,
+                    &mut damaged,
+                )?;
             }
         }
 

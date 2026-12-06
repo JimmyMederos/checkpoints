@@ -3,25 +3,29 @@
 //! Full 64-lowercase-hex `--ref` ids read `records/<id[..2]>/<id>.json`
 //! directly without scanning `records/`, falling back to probing `<id>.json` in
 //! every other real directory directly under `records/` (one level deep,
-//! matching base) only after a direct miss, a damaged direct copy, or a plain
-//! non-directory at `records/<id[..2]>`.
+//! matching base) and directly at `records/<id>.json` only after a direct miss,
+//! a damaged direct copy, or a plain non-directory at `records/<id[..2]>`.
 //!
 //! Prefix `--ref` lookups gather candidate filenames from every real directory
 //! directly under `records/` (one level deep, names-only listing without
-//! reading unrelated records) so a misplaced record sharing a prefix with a
+//! reading unrelated records) plus any top-level `records/<64-hex>.json` plain
+//! files, so a misplaced record in either location sharing a prefix with a
 //! properly filed record is never hidden. They refuse if any directory cannot
-//! be read or any top-level entry is a symlink, skip plain non-directory
-//! entries and malformed `.json` names through the capped `skipped:` collector,
-//! deduplicate copies of the same 64-hex id across directories (canonical shard
-//! first), and refuse whenever more than one distinct checkpoint id matches.
+//! be read, is a symlink, or has a non-UTF-8 name, skip plain non-record
+//! non-directory entries and malformed `.json` names through the capped
+//! `skipped:` collector, deduplicate copies of the same 64-hex id across
+//! locations (canonical shard first), and refuse whenever more than one
+//! distinct checkpoint id matches.
 
 use std::collections::BTreeMap;
 
 use checkpoint_format::{CheckpointError, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
-use checkpoint_fs::{ByteBudget, DirEntryInfo, PlatformDir};
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformDir};
 
-use super::{parse_and_verify_record, wrong_shard_warning};
+use super::{
+    non_utf8_dir_error, parse_and_verify_record, top_level_record_id, wrong_shard_warning,
+};
 use crate::store::{
     absent_member_error, fs_read_error, is_hex_address, require_address, ResolvedRecord,
     SkippedCollector, StoreRoot, WalkTracker,
@@ -40,6 +44,22 @@ fn damaged_copy_recovered_warning(
     )
 }
 
+fn unread_extra_copy_warning(id: &str, actual_shard: &str, rel_path: &str) -> String {
+    if actual_shard.is_empty() {
+        format!(
+            "warning: {} ({rel_path}): another file named for this id at the top of records/ (not read), expected shard {:?}",
+            slice12(id),
+            &id[..2]
+        )
+    } else {
+        format!(
+            "warning: {} ({rel_path}): another file named for this id in shard {actual_shard:?} (not read), expected {:?}",
+            slice12(id),
+            &id[..2]
+        )
+    }
+}
+
 fn is_symlink_or_budget_error(err: &CheckpointError) -> bool {
     err.code == "fs/budget-exceeded"
         || (err.code == "fs/type-mismatch"
@@ -51,6 +71,7 @@ fn is_symlink_or_budget_error(err: &CheckpointError) -> bool {
 }
 
 /// One 64-hex record filename matched during a prefix scan.
+/// `shard` is `""` when the file sits directly at `records/<id>.json`.
 struct Candidate {
     shard: String,
     id: String,
@@ -58,7 +79,7 @@ struct Candidate {
     display: String,
 }
 
-/// Captured direct-copy damage preserved when probing other directories for a
+/// Captured direct-copy damage preserved when probing other locations for a
 /// valid copy of the same id (D3).
 struct DirectDamage {
     rel: String,
@@ -67,7 +88,7 @@ struct DirectDamage {
 }
 
 /// Order copies of the same record id deterministically: canonical shard
-/// (`shard == &id[..2]`) first, then other directories in lexicographic order.
+/// (`shard == &id[..2]`) first, then other locations in lexicographic order.
 fn sort_id_copies(id: &str, copies: &mut [Candidate]) {
     let expected = &id[..2];
     copies.sort_by(|a, b| {
@@ -85,14 +106,15 @@ impl StoreRoot {
     ///   without enumerating `records/`. Only on a miss, a damaged direct copy,
     ///   or a plain non-directory at `records/<id[..2]>` do they fall back to
     ///   probing `<id>.json` in every other real directory directly under
-    ///   `records/` (recovering a valid copy with a warning naming the
-    ///   locations).
+    ///   `records/` and directly at `records/<id>.json` (recovering a valid
+    ///   copy with a warning naming the locations).
     /// - Shorter lowercase-hex prefixes gather candidate filenames across every
     ///   real directory directly under `records/` (one level deep, names-only
-    ///   listing), refusing whenever any directory cannot be read or any
-    ///   top-level entry is a symlink, skipping plain non-directory entries and
-    ///   malformed `.json` filenames via the capped `skipped:` collector, and
-    ///   refusing when more than one distinct checkpoint id matches.
+    ///   listing) plus any top-level `records/<64-hex>.json` plain files,
+    ///   refusing whenever any directory cannot be read, is a symlink, or has a
+    ///   non-UTF-8 name, skipping plain non-record entries and malformed
+    ///   `.json` filenames via the capped `skipped:` collector, and refusing
+    ///   when more than one distinct checkpoint id matches.
     /// - Non-hex references confirm `records/` is readable and refuse with
     ///   `no record matching <reference>` without constructing any path.
     pub fn resolve_record(
@@ -126,8 +148,8 @@ impl StoreRoot {
                 }),
                 Err(err) => {
                     // D3: if the canonical copy is damaged, check other
-                    // directories under `records/` for a valid copy of the same
-                    // id before refusing.
+                    // directories under `records/` and top-level `records/<id>.json`
+                    // for a valid copy of the same id before refusing.
                     let direct_err = RecoverError::new(format!(
                         "record {} ({rel}) is damaged: {}",
                         slice12(id),
@@ -150,7 +172,7 @@ impl StoreRoot {
                 if let Some(reason) = self.non_symlink_non_dir_reason(&shard_rel, &err) {
                     // `records/<shard>` is a plain non-directory (not a
                     // symlink); note it under `skipped:` on the shard path
-                    // itself and probe other directories for `<id>.json`.
+                    // itself and probe other locations for `<id>.json`.
                     return self.find_record_in_other_shards(
                         policy,
                         id,
@@ -166,8 +188,9 @@ impl StoreRoot {
     /// Fallback for a full 64-hex `--ref` whose canonical path missed, hit a
     /// damaged direct copy, or hit a plain non-directory at `records/<shard>`:
     /// probe `<id>.json` in every other real directory directly under
-    /// `records/` (one level deep). Runs only after the direct path fails to
-    /// verify, preserving the zero-scan fast path on ordinary stores.
+    /// `records/` (one level deep) and at top-level `records/<id>.json`. Runs
+    /// only after the direct path fails to verify, preserving the zero-scan
+    /// fast path on ordinary stores.
     fn find_record_in_other_shards(
         &self,
         policy: &BudgetPolicy,
@@ -191,12 +214,18 @@ impl StoreRoot {
             };
 
         let mut other_entries: Vec<String> = Vec::new();
+        let mut first_shard_error: Option<RecoverError> = None;
         for entry in entries {
             let Some(name) = entry.name.to_str() else {
-                skipped.push(
-                    format!("records/{}", entry.name.to_string_lossy()),
-                    "non-UTF-8 entry name",
-                );
+                if matches!(entry.kind, EntryKind::File | EntryKind::Other) {
+                    skipped.push(
+                        format!("records/{}", entry.name.to_string_lossy()),
+                        "non-UTF-8 non-directory entry",
+                    );
+                } else if first_shard_error.is_none() {
+                    first_shard_error =
+                        Some(non_utf8_dir_error(&records_dir, &entry.name, entry.kind));
+                }
                 continue;
             };
             if name != expected_shard {
@@ -207,17 +236,38 @@ impl StoreRoot {
 
         let file_name = format!("{id}.json");
         let mut first_alt_damage: Option<(String, String, RecoverError)> = None;
-        let mut first_shard_error: Option<RecoverError> = None;
 
         for shard_name in other_entries {
             let shard_rel = format!("records/{shard_name}");
             let shard_display = format!("{records_dir}/{shard_name}");
-            let shard_handle =
+            let (actual_shard, alt_rel, alt_display) =
                 match self
                     .root
                     .walk_open_dir(&records_handle, &shard_name, &shard_rel)
                 {
-                    Ok(Some(dir)) => dir,
+                    Ok(Some(shard_handle)) => {
+                        walk.visit_dir(&shard_display)?;
+                        let alt_rel = format!("{shard_rel}/{file_name}");
+                        let alt_display = format!("{shard_display}/{file_name}");
+                        // Probe presence through the opened directory handle first
+                        // so a directory whose name fails `validate_rel_path` (e.g.
+                        // trailing dot) does not error unless `<id>.json` actually
+                        // sits inside it.
+                        match self.root.walk_metadata(&shard_handle, &file_name, &alt_rel) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => continue,
+                            Err(err) => {
+                                walk.accept_record(0, &alt_display)?;
+                                if first_alt_damage.is_none() {
+                                    let mapped = fs_read_error(&err, "read", &alt_display);
+                                    let reason = mapped.message.clone();
+                                    first_alt_damage = Some((alt_rel, reason, mapped));
+                                }
+                                continue;
+                            }
+                        }
+                        (shard_name.as_str(), alt_rel, alt_display)
+                    }
                     Ok(None) => {
                         if first_shard_error.is_none() {
                             first_shard_error =
@@ -232,14 +282,23 @@ impl StoreRoot {
                             &shard_rel,
                             &err,
                         ) {
-                            skipped.push(shard_rel, reason);
-                            continue;
-                        }
-                        if err.code == "fs/type-mismatch" {
-                            // A symlinked directory (not a plain non-directory)
-                            // is a containment violation: refuse immediately
-                            // and never follow the link. If we entered fallback
-                            // from a damaged direct copy, mention both (N4).
+                            if shard_name == file_name {
+                                // Top-level `records/<id>.json` plain file: probe
+                                // and verify it just like an other-shard copy.
+                                ("", shard_rel, shard_display)
+                            } else if top_level_record_id(&shard_name).is_some() {
+                                // Top-level record file for a different id.
+                                continue;
+                            } else {
+                                skipped.push(shard_rel, reason);
+                                continue;
+                            }
+                        } else if err.code == "fs/type-mismatch" {
+                            // A symlinked directory or top-level symlink (not a
+                            // plain non-directory) is a containment violation:
+                            // refuse immediately and never follow the link. If we
+                            // entered fallback from a damaged direct copy, mention
+                            // both (N4).
                             let symlink_err = fs_read_error(&err, "scandir", &shard_display);
                             if let Some(damage) = direct_damage {
                                 return Err(RecoverError::new(format!(
@@ -248,34 +307,16 @@ impl StoreRoot {
                                 )));
                             }
                             return Err(symlink_err);
+                        } else {
+                            if first_shard_error.is_none() {
+                                first_shard_error =
+                                    Some(fs_read_error(&err, "scandir", &shard_display));
+                            }
+                            continue;
                         }
-                        if first_shard_error.is_none() {
-                            first_shard_error =
-                                Some(fs_read_error(&err, "scandir", &shard_display));
-                        }
-                        continue;
                     }
                 };
-            walk.visit_dir(&shard_display)?;
 
-            let alt_rel = format!("{shard_rel}/{file_name}");
-            let alt_display = format!("{shard_display}/{file_name}");
-            // Probe presence through the opened directory handle first so a
-            // directory whose name fails `validate_rel_path` (e.g. trailing
-            // dot) does not error unless `<id>.json` actually sits inside it.
-            match self.root.walk_metadata(&shard_handle, &file_name, &alt_rel) {
-                Ok(Some(_)) => {}
-                Ok(None) => continue,
-                Err(err) => {
-                    walk.accept_record(0, &alt_display)?;
-                    if first_alt_damage.is_none() {
-                        let mapped = fs_read_error(&err, "read", &alt_display);
-                        let reason = mapped.message.clone();
-                        first_alt_damage = Some((alt_rel, reason, mapped));
-                    }
-                    continue;
-                }
-            }
             let bytes = match self
                 .root
                 .read_file_bounded(&alt_rel, policy.apply(ByteBudget::RECORD))
@@ -298,7 +339,7 @@ impl StoreRoot {
             walk.accept_record(bytes.len(), &alt_display)?;
             match parse_and_verify_record(id, &bytes) {
                 Ok(row) => {
-                    let mut warnings = vec![wrong_shard_warning(id, &shard_name, &alt_rel)];
+                    let mut warnings = vec![wrong_shard_warning(id, actual_shard, &alt_rel)];
                     if let Some(damage) = &direct_damage {
                         warnings.push(damaged_copy_recovered_warning(
                             id,
@@ -363,18 +404,23 @@ impl StoreRoot {
         let mut first_shard_error: Option<RecoverError> = None;
 
         // S1 + B1: scan candidate filenames across EVERY real directory
-        // directly under `records/` (one level deep, whatever its name) so a
-        // valid record in another shard or a renamed/backup directory is never
-        // hidden by a properly filed record sharing the same prefix.
+        // directly under `records/` (one level deep, whatever its name) plus
+        // any top-level `records/<64-hex>.json` plain file, refusing if any
+        // top-level directory is unreadable, symlinked, or non-UTF-8.
         let (records_handle, entries) =
             self.open_records_and_list(&records_dir, dir_budget, &mut walk)?;
         let mut entry_names: Vec<String> = Vec::new();
         for entry in entries {
             let Some(name) = entry.name.to_str() else {
-                skipped.push(
-                    format!("records/{}", entry.name.to_string_lossy()),
-                    "non-UTF-8 entry name",
-                );
+                if matches!(entry.kind, EntryKind::File | EntryKind::Other) {
+                    skipped.push(
+                        format!("records/{}", entry.name.to_string_lossy()),
+                        "non-UTF-8 non-directory entry",
+                    );
+                } else if first_shard_error.is_none() {
+                    first_shard_error =
+                        Some(non_utf8_dir_error(&records_dir, &entry.name, entry.kind));
+                }
                 continue;
             };
             entry_names.push(name.to_string());
@@ -393,14 +439,15 @@ impl StoreRoot {
             &mut first_shard_error,
         )?;
 
-        // B2 / S1: refuse whenever any scanned directory could not be read or
-        // any top-level entry is a symlink, regardless of candidate count.
+        // B2 / S1 / B1(b): refuse whenever any scanned directory could not be
+        // read, is non-UTF-8, or any top-level entry is a symlink, regardless
+        // of candidate count.
         if let Some(err) = first_shard_error {
             return Err(err);
         }
 
         // Group candidates by 64-hex id so duplicate copies of the SAME
-        // checkpoint across directories resolve deterministically (canonical
+        // checkpoint across locations resolve deterministically (canonical
         // first, falling back to a valid copy if canonical is damaged) rather
         // than refusing the same id as ambiguous.
         let mut by_id: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
@@ -472,12 +519,10 @@ impl StoreRoot {
                                 ));
                             }
                             for extra in &copies[idx + 1..] {
-                                warnings.push(format!(
-                                    "warning: {} ({}): another file named for this id in shard {:?} (not read), expected {:?}",
-                                    slice12(&extra.id),
-                                    extra.rel,
-                                    extra.shard,
-                                    &extra.id[..2]
+                                warnings.push(unread_extra_copy_warning(
+                                    &extra.id,
+                                    &extra.shard,
+                                    &extra.rel,
                                 ));
                             }
                             warnings.sort();
@@ -582,9 +627,20 @@ impl StoreRoot {
                         &shard_rel,
                         &err,
                     ) {
-                        // A plain non-directory directly under `records/`
-                        // cannot hold shard records; skip it with a capped
-                        // `skipped:` note.
+                        // B1(a): a plain file directly under `records/`
+                        // named `<64-hex>.json` is a misplaced record
+                        // candidate rather than a skipped stray file.
+                        if let Some(id) = top_level_record_id(shard_name) {
+                            if id.starts_with(reference) {
+                                candidates.push(Candidate {
+                                    shard: String::new(),
+                                    id: id.to_string(),
+                                    rel: shard_rel,
+                                    display: shard_display,
+                                });
+                            }
+                            continue;
+                        }
                         skipped.push(shard_rel, reason);
                         continue;
                     }

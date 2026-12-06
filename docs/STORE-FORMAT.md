@@ -695,51 +695,56 @@ would reopen it.
   `records/`, so stray files or damaged records elsewhere cannot block
   recovery; only after a direct miss, a damaged direct copy, or a plain
   non-directory at `records/<id[..2]>` does it fall back to probing
-  `<id>.json` in every other real directory directly under `records/` (one
-  level deep, whatever its name — including renamed/backup directories such as
-  `records/4c copy/` or `records/backup/`, refusing immediately on any
-  symlinked top-level entry and naming both the damaged direct copy and the
-  symlink when fallback started from direct damage). Every record chosen by
-  full or prefix `--ref` or listed as healthy by `--list` passes strict JSON
-  parsing, `assert_supported_schema` (major 1), `verify_record` (`id` and
-  `integrity`), and filename binding (`record/misfiled`: a file named for one
-  id holding a different record is refused); a damaged chosen record (with no
-  valid copy in another directory) refuses before `--out` is created. A
-  cryptographically valid record whose filename matches its verified id but
-  sits in another directory directly under `records/` stays recoverable on full
-  `--ref`, prefix `--ref`, and `--list`, emitting a stderr warning naming both
-  the actual directory and expected shard (naming both copies when a damaged
-  direct copy fell back to a valid copy, and still printing resolution warnings
-  on stderr before any later post-resolution error); in `--list` it does not
-  count as damage (exit 0 when no other record is damaged) because the
-  checkpoint is intact and only misfiled. Prefix `--ref` gathers candidate
-  filenames across every real directory directly under `records/` (one level
-  deep, names-only listing without reading unrelated records) so a misplaced
-  record sharing the prefix is never hidden by a properly filed record, refuses
-  whenever any directory cannot be read or any top-level entry is a symlink
-  regardless of candidate count, skips plain non-directory entries
-  (`fs/type-mismatch`, not symlinks), malformed `.json` names, and non-record
-  stray entries via the capped `skipped:` collector (first 10 plus a total
-  count), deduplicates copies of the same 64-hex id across directories
-  (canonical shard first, noting any unread extra file named for that id), and
-  refuses ambiguous prefixes naming multiple distinct checkpoints (marking
-  damaged candidates). `--list` walks every real directory directly under
-  `records/` (one level deep), skips stray non-record entries (such as
-  `.DS_Store` or `._*` AppleDouble dotfiles, bounded to the first 10 plus a
-  total count) on stderr without failing (exit 0 when no record is damaged),
-  lists healthy records (deduplicated by verified id) on stdout, reports each
-  unreadable, corrupt, unverified, or wrong-filename record or unreadable or
-  symlinked directory on stderr as damaged with its reason, and exits 1 when
-  any damaged entry is present (matching recover's 0/1/2 exit-code contract).
-  Intentional asymmetry between `--list` and `--ref`: `--list` reports a plain
-  regular file occupying a 2-hex shard name (such as `records/4c`) or a
-  malformed `.json` filename inside a directory (such as
-  `records/4c/<UPPERCASE>.json`) as damaged and exits 1, while `--ref` skips
-  those same entries with a bounded `skipped:` note on stderr so recovery of
-  healthy checkpoints is not blocked. Tests: `recover/tests/damaged_records.rs`
-  (including `damaged_records/fallback_and_prefix.rs` and
-  `damaged_records/renamed_shards.rs`, all twenty) and
-  `recover/tests/hostile/symlinks.rs ::
+  `<id>.json` across every other real directory one level under `records/`
+  (whatever its name — including renamed/backup directories such as
+  `records/4c copy/` or `records/backup/`) and directly at top-level
+  `records/<id>.json` (refusing immediately on any symlinked top-level entry
+  and naming both the damaged direct copy and the symlink when fallback started
+  from direct damage). Every record chosen by full or prefix `--ref` or listed
+  as healthy by `--list` passes strict JSON parsing, `assert_supported_schema`
+  (major 1), `verify_record` (`id` and `integrity`), and filename binding
+  (`record/misfiled`: a file named for one id holding a different record is
+  refused); a damaged chosen record (with no valid copy in another scanned
+  location) refuses before `--out` is created. A cryptographically valid record
+  whose filename matches its verified id but sits in another one-level
+  directory under `records/` or directly at `records/<id>.json` stays
+  recoverable on full `--ref`, prefix `--ref`, and `--list`, emitting a stderr
+  warning naming both its actual location and expected shard (naming both
+  copies when a damaged direct copy fell back to a valid copy, and still
+  printing resolution warnings on stderr before any later post-resolution
+  error); in `--list` it does not count as damage (exit 0 when no other record
+  is damaged) because the checkpoint is intact and only misfiled. Prefix
+  `--ref` scans candidate filenames across one directory level under `records/`
+  (every real directory directly under `records/`, names-only listing without
+  reading unrelated records) plus top-level `records/<64-hex>.json` plain
+  files, refuses whenever any top-level directory cannot be read, is a symlink,
+  or has a non-UTF-8 name regardless of candidate count, skips plain non-record
+  non-directory entries (`fs/type-mismatch`, not symlinks), malformed `.json`
+  names, and non-record stray entries via the capped `skipped:` collector
+  (first 10 plus a total count), deduplicates copies of the same 64-hex id
+  across scanned locations (canonical shard first, noting any unread extra file
+  named for that id), and refuses ambiguous prefixes naming multiple distinct
+  checkpoints (marking damaged candidates). Nested subdirectories deeper than
+  one level under `records/` are not recursed (matching base), and directories
+  whose names fail cross-platform path validation (such as colons or trailing
+  dots) refuse `fs/path-invalid` on record read. `--list` walks the same
+  one-level directories and top-level `records/<64-hex>.json` files, skips
+  stray non-record entries (such as `.DS_Store` or `._*` AppleDouble dotfiles,
+  bounded to the first 10 plus a total count) on stderr without failing (exit 0
+  when no record is damaged), lists healthy records (deduplicated by verified
+  id) on stdout, reports each unreadable, corrupt, unverified, or
+  wrong-filename record or unreadable, symlinked, or non-UTF-8 directory on
+  stderr as damaged with its reason, and exits 1 when any damaged entry is
+  present (matching recover's 0/1/2 exit-code contract). Intentional asymmetry
+  between `--list` and `--ref`: `--list` reports a plain regular file occupying
+  a 2-hex shard name (such as `records/4c`) or a malformed `.json` filename
+  inside a directory (such as `records/4c/<UPPERCASE>.json`) as damaged and
+  exits 1, while `--ref` skips those same entries with a bounded `skipped:`
+  note on stderr so recovery of healthy checkpoints is not blocked. Tests:
+  `recover/tests/damaged_records.rs` (including
+  `damaged_records/fallback_and_prefix.rs` and
+  `damaged_records/renamed_shards.rs`, all twenty-two on Linux / twenty-one on
+  other platforms) and `recover/tests/hostile/symlinks.rs ::
   symlinked_other_shard_refuses_full_id_fallback_and_never_follows`.
 
 ## 10. Role budgets

@@ -161,16 +161,18 @@ Options:
                    and exit 1 while healthy records are still listed.
   --ref <id>       the checkpoint to recover: a full 64-hex id (read directly
                    by sharded path without scanning other records, falling
-                   back to other directories under records/ only on a miss or
-                   damaged direct copy) or any unique prefix of it (the serial
-                   ckpt prints works; scans candidate names across every real
-                   directory directly under records/ without reading unrelated
-                   records). Every chosen record's schema, hashes, and
-                   filename binding are verified; a valid record in the wrong
-                   directory is recovered with a stderr warning, while a
-                   damaged or wrong-filename record (with no valid copy
-                   elsewhere), an unreadable or symlinked directory on a
-                   prefix scan, or an ambiguous prefix is refused.
+                   back to other directories under records/ and top-level
+                   records/<id>.json only on a miss or damaged direct copy) or
+                   any unique prefix of it (the serial ckpt prints works;
+                   scans candidate names across every real directory one level
+                   under records/ plus top-level <id>.json files without
+                   reading unrelated records). Every chosen record's schema,
+                   hashes, and filename binding are verified; a valid record
+                   outside its canonical shard is recovered with a stderr
+                   warning, while a damaged or wrong-filename record (with no
+                   valid copy elsewhere), an unreadable, symlinked, or
+                   non-UTF-8 directory on a prefix scan, or an ambiguous
+                   prefix is refused.
   --out <dir>      write the files into <dir>, which must not exist yet and
                    must not be inside the store. Without --out it is a dry
                    run: every file is read and checked, the receipt is
