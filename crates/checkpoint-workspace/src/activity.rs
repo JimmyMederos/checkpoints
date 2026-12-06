@@ -208,18 +208,10 @@ fn note_unreadable(activity: &mut Activity, path: &str) {
     }
 }
 
-/// The effective uid of this process, read from the owner of `/proc/self`
-/// (the crate forbids `unsafe`, so no `geteuid`). `None` where there is no
-/// `/proc`: ownership is then not judged.
+/// The effective uid of this process (`geteuid(2)` on Unix); `None` elsewhere.
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> Option<u32> {
-    None
+    checkpoint_fs::account::effective_uid()
 }
 
 // "Is this path the tree or under it" and "the path column of a maps line"

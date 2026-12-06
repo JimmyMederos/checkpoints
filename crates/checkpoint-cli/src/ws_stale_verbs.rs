@@ -34,7 +34,7 @@ use checkpoint_workspace::reclaim::{
     self, public_record, Plan, ReclaimOptions, StaleOptions, VcsReclaim,
 };
 use checkpoint_workspace::registry::{
-    liveness, Record, Registry, STATE_HELD, STATE_QUARANTINED, STATE_READY,
+    liveness, Record, Registry, STATE_HELD, STATE_QUARANTINED, STATE_READY, STATE_RECLAIMED,
 };
 use checkpoint_workspace::session::{self, ScopeState};
 
@@ -314,69 +314,9 @@ pub(crate) fn cmd_ws_reclaim_stale(
                 }
             }
         };
-        let mut row = JsonObject::new();
-        row.set("workspace", JsonValue::from(name.as_str()));
-        row.set("action", JsonValue::from(action));
-        match result {
-            Ok(report) => {
-                // What the record now says, never what was intended.
-                let done = match report.record.state.as_str() {
-                    "quarantined" => "quarantined",
-                    "reclaimed" if action == "purge" => "purged",
-                    other => {
-                        any_unknown = true;
-                        lines.push(format!(
-                            "  UNEXPECTED  {name}: the {action} ended with the workspace {other}"
-                        ));
-                        "unexpected"
-                    }
-                };
-                row.set("result", JsonValue::from(done));
-                row.set("bytes_freed", count(report.bytes_freed));
-                row.set(
-                    "rescue_checkpoint",
-                    report
-                        .rescue_checkpoint
-                        .as_deref()
-                        .map_or(JsonValue::Null, JsonValue::from),
-                );
-                let due = report
-                    .record
-                    .reclaim
-                    .as_ref()
-                    .and_then(|i| i.due_at.clone())
-                    .unwrap_or_default();
-                lines.push(if done == "purged" {
-                    format!(
-                        "  PURGED      {name}: matched its rescue and was deleted ({} freed)",
-                        bytes(report.bytes_freed as f64)
-                    )
-                } else {
-                    format!(
-                        "  QUARANTINED {name}: {} of build output freed; the rest waits until {due}",
-                        bytes(report.bytes_freed as f64)
-                    )
-                });
-            }
-            Err(err) => {
-                let result = match err.code {
-                    "ws/stale-held" => "held",
-                    "ws/cannot-tell" => "cannot_tell",
-                    _ => "refused",
-                };
-                // An interrupted restore in the tree needs a person: never exit 0 (R20).
-                any_unknown |= result == "cannot_tell" || err.code == "ws/restore-interrupted-here";
-                row.set("result", JsonValue::from(result));
-                row.set("code", JsonValue::from(err.code));
-                row.set("message", JsonValue::from(err.message.as_str()));
-                lines.push(format!(
-                    "  {:<11} {name}: {}: {}",
-                    result.to_uppercase(),
-                    err.code,
-                    err.message
-                ));
-            }
-        }
+        let (row, line, unknown) = record_action_outcome(&name, action, result);
+        any_unknown |= unknown;
+        lines.push(line);
         actions.push(JsonValue::Object(row));
     }
     if actions.is_empty() {
@@ -389,6 +329,87 @@ pub(crate) fn cmd_ws_reclaim_stale(
     }
     emit(parsed, &doc, &lines, stdout)?;
     Ok(if any_unknown { 3 } else { 0 })
+}
+
+/// Record one stale-sweep action's JSON row and single human line. Returns
+/// `(row, line, is_unknown)` where `is_unknown` makes the sweep exit 3.
+fn record_action_outcome(
+    name: &str,
+    action: &str,
+    result: Result<reclaim::ReclaimReport, checkpoint_format::CheckpointError>,
+) -> (JsonObject, String, bool) {
+    let mut row = JsonObject::new();
+    row.set("workspace", JsonValue::from(name));
+    row.set("action", JsonValue::from(action));
+    match result {
+        Ok(report) => {
+            // What the record now says, never what was intended.
+            let due = report
+                .record
+                .reclaim
+                .as_ref()
+                .and_then(|i| i.due_at.as_deref())
+                .unwrap_or_default();
+            let (done, line, unknown) = match report.record.state.as_str() {
+                STATE_QUARANTINED => (
+                    "quarantined",
+                    format!(
+                        "  QUARANTINED {name}: {} of build output freed; the rest waits until {due}",
+                        bytes(report.bytes_freed as f64)
+                    ),
+                    false,
+                ),
+                STATE_RECLAIMED if action == "purge" => (
+                    "purged",
+                    format!(
+                        "  PURGED      {name}: matched its rescue and was deleted ({} freed)",
+                        bytes(report.bytes_freed as f64)
+                    ),
+                    false,
+                ),
+                other => (
+                    "unexpected",
+                    format!(
+                        "  UNEXPECTED  {name}: the {action} ended with the workspace {other}"
+                    ),
+                    true,
+                ),
+            };
+            row.set("result", JsonValue::from(done));
+            row.set("bytes_freed", count(report.bytes_freed));
+            row.set(
+                "rescue_checkpoint",
+                report
+                    .rescue_checkpoint
+                    .as_deref()
+                    .map_or(JsonValue::Null, JsonValue::from),
+            );
+            (row, line, unknown)
+        }
+        Err(err) => {
+            let result = if err.code == "ws/stale-held" {
+                "held"
+            } else if reclaim::CANNOT_TELL_CODES.contains(&err.code)
+                || crate::refusal::exit_code_for(err.code) == 3
+            {
+                "cannot_tell"
+            } else {
+                "refused"
+            };
+            // An interrupted restore in the tree needs a person: never exit 0 (R20).
+            let unknown = result == "cannot_tell" || err.code == "ws/restore-interrupted-here";
+            row.set("result", JsonValue::from(result));
+            row.set("code", JsonValue::from(err.code));
+            row.set("message", JsonValue::from(err.message.as_str()));
+            let line = format!(
+                "  {:<11} {name}: {}: {}",
+                result.to_uppercase(),
+                err.code,
+                err.message
+            );
+            (row, line, unknown)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1170,26 +1191,4 @@ fn stale_lines(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ages_need_a_number_and_a_unit() {
-        assert_eq!(parse_age("24h"), Some(Duration::from_secs(86_400)));
-        assert_eq!(parse_age("0s"), Some(Duration::ZERO));
-        assert_eq!(parse_age("90m"), Some(Duration::from_secs(5_400)));
-        assert_eq!(parse_age("7d"), Some(Duration::from_secs(604_800)));
-        for bad in ["", "24", "h", "1.5h", "-1h", "24hours", "2w", " 1h"] {
-            assert_eq!(parse_age(bad), None, "{bad}");
-        }
-        assert_eq!(parse_age("99999999999999999999d"), None);
-    }
-
-    #[test]
-    fn ages_read_as_the_two_largest_units() {
-        assert_eq!(age(Duration::from_secs(40)), "40s");
-        assert_eq!(age(Duration::from_secs(5 * 60 + 3)), "5m 3s");
-        assert_eq!(age(Duration::from_secs(5 * 3600 + 12 * 60)), "5h 12m");
-        assert_eq!(age(Duration::from_secs(3 * 86_400 + 4 * 3600)), "3d 4h");
-    }
-}
+mod tests;
