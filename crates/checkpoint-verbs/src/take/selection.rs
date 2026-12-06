@@ -130,11 +130,14 @@ pub(super) fn normalize_selectors(
 }
 
 /// An absolute selector can reach the root through ancestors with different
-/// name rules or through a symlink. Find the prefix by identity and keep the
-/// suffix as typed. The selected entry itself may still need to be created.
+/// name rules or through a symlink. The first matching prefix marks where
+/// the selector enters the held root, even if a later symlink returns to it.
+/// The selected entry itself may still need to be created.
 fn relative_to_held_root<'a>(path: &'a Path, held: &LiveTreeAuthority) -> Option<&'a Path> {
-    let prefix = path
-        .ancestors()
+    let prefixes: Vec<_> = path.ancestors().collect();
+    let prefix = prefixes
+        .into_iter()
+        .rev()
         .find(|prefix| held.assert_root_path(prefix).is_ok())?;
     path.strip_prefix(prefix).ok()
 }
@@ -389,18 +392,26 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
 
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let temp =
+                std::env::temp_dir().join(format!("ckpt-take-{label}-{}", std::process::id()));
+            fs::create_dir(&temp).unwrap();
+            Self(temp)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn an_alternate_ancestor_can_open_the_held_root_for_a_missing_leaf() {
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let temp = std::env::temp_dir().join(format!("ckpt-take-prefix-{}", std::process::id()));
-        fs::create_dir(&temp).unwrap();
-        let scratch = Scratch(temp);
+        let scratch = Scratch::new("prefix");
         let host = scratch.0.join("HostDir");
         let root = host.join("Mount/Project");
         fs::create_dir_all(&root).unwrap();
@@ -422,5 +433,31 @@ mod tests {
         let different = scratch.0.join("elsewhere/Mount/Project");
         fs::create_dir_all(&different).unwrap();
         assert!(relative_to_held_root(&different.join("README"), &held).is_none());
+    }
+
+    #[test]
+    fn a_symlink_back_to_the_held_root_does_not_widen_a_selector() {
+        let scratch = Scratch::new("return-to-root");
+        let root = scratch.0.join("Café");
+        fs::create_dir(&root).unwrap();
+        symlink(".", root.join("again")).unwrap();
+        let alternate = scratch.0.join("Cafe\u{301}");
+        symlink(&root, &alternate).unwrap();
+        let held = LiveTreeAuthority::from_rooted(
+            checkpoint_fs::StdRootedDir::open(&root).unwrap(),
+            &root,
+        )
+        .unwrap();
+        assert_eq!(
+            relative_to_held_root(&alternate, &held),
+            Some(Path::new(""))
+        );
+
+        let requested = alternate.join("again");
+        let selector = relative_to_held_root(&requested, &held).unwrap();
+        assert_eq!(selector, Path::new("again"));
+        let selectors = [selector.to_str().unwrap().to_owned()];
+        assert!(in_selection_for(&selectors, "again/README", None));
+        assert!(!in_selection_for(&selectors, "ordinary", None));
     }
 }

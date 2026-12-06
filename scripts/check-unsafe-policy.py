@@ -21,8 +21,9 @@ UNSAFE_COUNTS = {
     "crates/checkpoint-store/tests/save_journey.rs": 1,
 }
 
-# Match literals before identifiers. Preserve an opaque token for each literal
-# so a string cannot join tokens on either side. Rust block comments nest.
+# This guard errs toward rejecting code. Adjust the source or the allowlist
+# when a false rejection occurs. Match literals before identifiers and keep
+# an opaque token for each literal so it cannot join tokens on either side.
 LEXEME = re.compile(
     r'''
     (?P<block>/\*) | (?P<line>//[^\n]*)
@@ -36,20 +37,47 @@ LEXEME = re.compile(
     re.VERBOSE,
 )
 BLOCK_EDGE = re.compile(r"/\*|\*/")
+# Shebang detection skips Rust whitespace and ordinary comments. Doc
+# comments are significant when deciding whether a `[` begins an attribute.
+SHEBANG_TRIVIA = re.compile(
+    r"[ \t\n\r\v\f\u0085\u200e\u200f\u2028\u2029]+"
+    r"|//(?!!|/(?!/))[^\n]*"
+    r"|(?P<block>/\*(?!!|\*(?![*/])))"
+)
+
+
+def block_comment_end(source, cursor):
+    depth = 1
+    for edge in BLOCK_EDGE.finditer(source, cursor):
+        depth += 1 if edge.group() == "/*" else -1
+        if depth == 0:
+            return edge.end()
+    return None
+
+
+def strip_shebang(source):
+    if not source.startswith("#!"):
+        return source
+    cursor = 2
+    while match := SHEBANG_TRIVIA.match(source, cursor):
+        cursor = match.end()
+        if match.group("block"):
+            cursor = block_comment_end(source, cursor)
+            if cursor is None:
+                break
+    if cursor is not None and source.startswith("[", cursor):
+        return source
+    return source.partition("\n")[2]
 
 
 def tokens(source):
+    source = strip_shebang(source.removeprefix("\ufeff").replace("\r\n", "\n"))
     cursor = 0
     while match := LEXEME.search(source, cursor):
         cursor = match.end()
         if match.group("block"):
-            depth = 1
-            for edge in BLOCK_EDGE.finditer(source, cursor):
-                depth += 1 if edge.group() == "/*" else -1
-                if depth == 0:
-                    cursor = edge.end()
-                    break
-            else:
+            cursor = block_comment_end(source, cursor)
+            if cursor is None:
                 raise ValueError("unterminated Rust block comment")
         elif match.group("raw"):
             close = '"' + match.group("fence")
@@ -103,6 +131,20 @@ def check_source(path, code):
 
 
 def self_test():
+    quoted_shebang = '#!/bin/tool "open\nunsafe fn extra() {}\nconst TEXT: &str = "x";'
+    assert list(check_source("src/fixture.rs", list(tokens(quoted_shebang)))) == [
+        "src/fixture.rs: found 1 unsafe uses, expected 0"
+    ]
+    assert list(tokens('#!/bin/tool unsafe\nfn safe() {}')).count("unsafe") == 0
+    # A lone CR stays on the shebang line. Only a CRLF pair ends that line.
+    quoted_after_cr = '\ufeff#!/bin/tool\r"open\r\nunsafe fn extra() {}\nconst TEXT: &str = "x";'
+    assert list(tokens(quoted_after_cr)).count("unsafe") == 1
+    assert list(tokens("#! /* nested /* comment */ here */\n[deny(unsafe_code)]")) == list(
+        tokens("#![deny(unsafe_code)]")
+    )
+    doc_shebang = "#!/*!\nunsafe fn extra() {}\n// */\n#[allow(dead_code)] fn safe() {}"
+    assert list(tokens(doc_shebang)).count("unsafe") == 1
+
     multiline_approved = """
         #[
             allow(
@@ -144,7 +186,7 @@ def main():
         for source in sorted((root / directory).rglob("*.rs")):
             path = source.relative_to(root).as_posix()
             seen.add(path)
-            code = list(tokens(source.read_text(encoding="utf-8")))
+            code = list(tokens(source.read_bytes().decode("utf-8")))
             failures.extend(check_source(path, code))
             if path == "checkpoint-conformance/src/lib.rs" or re.fullmatch(
                 r"crates/[^/]+/src/lib\.rs", path

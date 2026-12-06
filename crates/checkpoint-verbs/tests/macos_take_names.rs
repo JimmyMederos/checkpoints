@@ -136,6 +136,21 @@ fn absolute_selectors_accept_only_a_prefix_that_opens_the_held_root() {
     let preview = take(&store, &root, canonical_alias.to_str().unwrap(), true).unwrap();
     assert_eq!(preview.taking, ["selected"]);
 
+    std::os::unix::fs::symlink(".", root.join("again")).unwrap();
+    let recursive_alias = base.0.join("Cafe\u{301}/again");
+    let missing = take(&store, &root, recursive_alias.to_str().unwrap(), true).unwrap_err();
+    assert_eq!(missing.code, "take/path-not-in-checkpoint");
+    let selectors = missing.detail.get("missing").unwrap().as_array().unwrap();
+    assert_eq!(
+        selectors[0]
+            .as_object()
+            .unwrap()
+            .get("selector")
+            .unwrap()
+            .as_str(),
+        Some("again")
+    );
+
     let outer = base.0.join("outer");
     fs::create_dir(&outer).unwrap();
     let alias = outer.join("alternate-ancestor");
