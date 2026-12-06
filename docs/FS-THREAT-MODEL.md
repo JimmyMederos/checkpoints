@@ -608,7 +608,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `syncfs`
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
   no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
-  `restore-files`, the reading verbs, plain `ws list`, exact-name-or-ID `ws path`
+  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`,
+  the reading verbs, plain `ws list`, exact-name-or-ID `ws path`
   and `ws release` with optional `--undo`. Release writes the ready workspace's
   registry record under the store lock through a held APFS authority. Git
   worktree locks stay in place and imported systemd session liveness remains
@@ -666,8 +667,8 @@ test and example sites, with comments and string literals skipped.
 | record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync directory | `store/tests/crash_seams.rs`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
 | loose object publish | stage exclusively, fsync, promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
 | pack publish | stage in `tmp/`, fsync, no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
-| journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
-| lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
+| journal append | append through the held root after the head directory barriers for history commands, including retries. The journal file and its parent sync on macOS. A torn **last** line is healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
+| lock acquire and release | staging plus a rooted no-replace rename for history, exclusive rooted claim for GC, staging plus `link()` for other callers. The guard serializes changes to the lock name. Reclaim and release move and unlink the witnessed entry without changing the inode contents | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |
 | restore content writes | rename-only atomicity; one `syncfs` before `complete` (H132) | `verbs/tests/crash_seams_restore.rs` |
 | restore intent | durable rewrite per phase | `verbs/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed` |

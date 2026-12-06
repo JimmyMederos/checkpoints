@@ -4,13 +4,14 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::{capture_provenance, Resolution, StoreReader};
 
 use crate::heads::CreateOptions;
-use crate::lock::with_lock;
+use crate::journal::CommandJournal;
+use crate::lock::with_history_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
 use super::mutation::{
-    append_command, crash_point, default_fork_name, head_state, heads_reader, heads_store, journal,
-    lock_notice_rows, records_reader, VerbClock,
+    append_command, crash_point, default_fork_name, head_state, heads_store, lock_notice_rows,
+    VerbClock,
 };
 
 /// Arguments of [`fork`]: the target reference (head, full id, short serial,
@@ -59,24 +60,24 @@ pub fn fork<F: VerbClock>(
     if let Some(explicit) = args.new_name {
         head_filename(explicit)?;
     }
-    with_lock(&root, "fork", |lock| {
+    with_history_lock(&root, publisher.rooted(), "fork", |lock| {
         // Pause seam: lock HELD, head NOT yet created — the window in which
         // every other racer must observe `lock/held` (this pins the
         // lock-loss path). Inert without both arming env vars.
         crate::seam::pause_point("fork:under-lock-pre-create");
         let heads = heads_store(publisher, now.clone());
-        let heads_r = heads_reader(publisher);
-        let records = records_reader(publisher);
 
         // Composite resolution is deliberately inside the mutation lock:
         // head names win over record serials and cannot go stale before use.
-        let reader = StoreReader::new(&root);
+        let reader = StoreReader::from_authority(&root, publisher.rooted())?;
+        let heads_r = &reader.heads;
+        let records = &reader.records;
         let from = reader
             .resolve((!args.at_record.is_empty()).then_some(args.at_record))
             .map_err(flatten)?;
         let name = match args.new_name {
             Some(explicit) => explicit.to_string(),
-            None => default_fork_name(&heads, &records, &from.id, now.clone())?,
+            None => default_fork_name(&heads, records, &from.id, now.clone())?,
         };
         let record_id = RecordId::new(from.id.clone())?;
         let record = records.read(&record_id).map_err(flatten)?;
@@ -129,7 +130,8 @@ pub fn fork<F: VerbClock>(
             ));
         }
 
-        let before = head_state(&heads_r, &[&name])?;
+        let journal = CommandJournal::for_history(publisher, now.clone())?;
+        let before = head_state(heads_r, &[&name])?;
         let head = heads.create(
             &name,
             from.id.as_str(),
@@ -152,11 +154,11 @@ pub fn fork<F: VerbClock>(
 
         // Summary: `from.head ?? record.short_serial`.
         append_command(
-            &journal(&root, now.clone()),
+            &journal,
             "fork",
             format!("fork of {subject} into \"{name}\""),
             before,
-            head_state(&heads_r, &[&name])?,
+            head_state(heads_r, &[&name])?,
         )?;
 
         let mut notices = lock_notice_rows(lock);

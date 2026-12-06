@@ -343,6 +343,23 @@ impl Publisher {
         Publisher::open_with_entropy_and_probe(root, default_source(), Arc::new(()))
     }
 
+    /// Keep the same store authority as an already-held restore guard.
+    pub fn from_authority(
+        root: &Path,
+        authority: &PlatformRootedDir,
+    ) -> Result<Self, CheckpointError> {
+        authority.assert_path_binding(root)?;
+        #[cfg(target_os = "macos")]
+        crate::init::require_apfs_store(authority)?;
+        Ok(Self::from_rooted(
+            root,
+            authority.try_clone()?,
+            default_source(),
+            Arc::new(()),
+            Arc::new(PlatformIdentity),
+        ))
+    }
+
     /// [`Publisher::open`] with an INJECTED ENTROPY SOURCE for staging-name
     /// minting — the test seam of the fail-closed entropy law. The public
     /// contract is identical; production uses [`Publisher::open`], which

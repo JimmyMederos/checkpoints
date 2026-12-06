@@ -919,6 +919,6 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 
 mod advice;
 pub use advice::{
-    interrupted_restore_advice, release_record_by_hand, unreadable_intent_advice, BlockedAdvice,
-    Resolution,
+    interrupted_restore_advice, interrupted_restore_advice_for_history, release_record_by_hand,
+    unreadable_intent_advice, BlockedAdvice, Resolution,
 };

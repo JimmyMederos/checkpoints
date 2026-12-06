@@ -52,10 +52,6 @@ impl OwnedChild {
         Self(Some(command.spawn().expect("spawn compiled ckpt")))
     }
 
-    fn id(&self) -> u32 {
-        self.0.as_ref().unwrap().id()
-    }
-
     fn exited(&mut self) -> bool {
         self.0
             .as_mut()
@@ -112,9 +108,8 @@ impl Drop for OwnedChild {
     }
 }
 
-fn run(fixture: &Fixture, consented: bool, project: &str) -> (u32, Output) {
-    let child = OwnedChild::spawn(&mut command(fixture, consented, project));
-    (child.id(), child.finish())
+fn run(fixture: &Fixture, consented: bool, project: &str) -> Output {
+    OwnedChild::spawn(&mut command(fixture, consented, project)).finish()
 }
 
 fn assert_refusal(output: &Output, code: &str) {
@@ -150,9 +145,9 @@ fn initial_refusal(issue: Issue) {
         let fixture = Fixture::new();
         issue.apply(&fixture);
         let before = fixture.inventory();
-        let (pid, output) = run(&fixture, consented, issue.project());
+        let output = run(&fixture, consented, issue.project());
         assert_refusal(&output, issue.code(true));
-        fixture.assert_unchanged(&before, consented.then_some(pid));
+        fixture.assert_unchanged(&before);
     }
 }
 
@@ -185,7 +180,7 @@ initial_refusal_case!(invalid_rescue_age_preserves_pending_transitions, RescueAg
 #[test]
 fn supported_consented_cli_recovers_all_pending_object_kinds() {
     let fixture = Fixture::new();
-    let (_, output) = run(&fixture, true, PROJECT);
+    let output = run(&fixture, true, PROJECT);
     assert!(output.status.success(), "supported GC failed: {output:?}");
     let value = parse_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
     assert_eq!(
@@ -203,9 +198,9 @@ fn supported_preview_refuses_incomplete_roots_without_recovering() {
     let before = fixture.inventory();
     // The main head's record is stranded. Preview cannot produce a complete
     // mark and must refuse rather than quietly repairing the store first.
-    let (_, output) = run(&fixture, false, PROJECT);
+    let output = run(&fixture, false, PROJECT);
     assert_refusal(&output, "gc/cannot-assess");
-    fixture.assert_unchanged(&before, None);
+    fixture.assert_unchanged(&before);
 }
 
 /// Signal/release paths are outside the checkpoint store so a GC inventory
@@ -298,11 +293,10 @@ fn changed_after_cli_validation(issue: Issue) {
     assert!(!rendezvous.root.starts_with(&fixture.root));
     let before = fixture.inventory();
     let mut child = rendezvous.start(&fixture);
-    let pid = child.id();
     rendezvous.await_engagement(&mut child);
     // Reaching this library seam proves crate::open already accepted the
     // original CLI configuration/project. No recovery occurs before this seam.
-    fixture.assert_unchanged(&before, None);
+    fixture.assert_unchanged(&before);
     match issue {
         Issue::Unsupported => issue.apply(&fixture),
         Issue::ForeignProject => {
@@ -325,7 +319,7 @@ fn changed_after_cli_validation(issue: Issue) {
     fs::write(&rendezvous.release, b"release").unwrap();
     let output = child.finish();
     assert_refusal(&output, issue.code(true));
-    fixture.assert_unchanged(&changed, Some(pid));
+    fixture.assert_unchanged(&changed);
 }
 
 #[test]

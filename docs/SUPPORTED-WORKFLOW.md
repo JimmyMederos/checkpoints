@@ -15,7 +15,8 @@ or `--sync`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`); ever
 `cli/unsupported-on-windows`. Windows also refuses trees
 containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
-(APFS, experimental) `init`, `save`, `load`, `restore-files`, the reading
+(APFS, experimental) `init`, `save`, `load`, `restore-files`,
+`undo`, `redo`, `fork`, `delete`, `overwrite`, the reading
 commands, plain `ws list`, `ws path <name|id>` and `ws release` with optional
 `--undo` run. Store writes and restore destinations require APFS. A project
 on exFAT can be saved to an APFS store. Other commands and workspace modes
