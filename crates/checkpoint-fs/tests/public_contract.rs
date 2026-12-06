@@ -213,6 +213,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/platform-unavailable",
         "fs/promote-unverified",
         "fs/removal-recovery-conflict",
+        "fs/removal-recovery-failed",
         "fs/removal-transition-exists",
         "fs/replaced-half-done",
         "fs/root-identity-changed",

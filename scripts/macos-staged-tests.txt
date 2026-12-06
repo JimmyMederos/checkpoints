@@ -16,7 +16,7 @@ checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 10
 checkpoint-fs name_semantics 7
 checkpoint-fs macos_name_admission 4
-checkpoint-fs lib 55
+checkpoint-fs lib 61
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
 checkpoint-fs removal_witness 7
@@ -49,7 +49,7 @@ checkpoint-store read_back 6
 checkpoint-store save_journey 7
 checkpoint-store heads_write 14
 checkpoint-store journal_write 17
-checkpoint-store batched_publish 5
+checkpoint-store batched_publish 6
 checkpoint-store packed_publish 12
 checkpoint-store dedup_receipt_guards 11
 checkpoint-store idempotency_above_cap 3

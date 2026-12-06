@@ -1,9 +1,10 @@
 use std::ffi::OsStr;
-use std::io::{self};
+use std::io;
 
-use checkpoint_format::CheckpointError;
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
-use crate::backend::{DirHandle, EntryKind};
+use crate::backend::{same_file, DirHandle, EntryKind};
 use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
@@ -12,6 +13,10 @@ use super::super::{
     hold_existing, is_absent, nofollow_refused, ExistingGuard, Held, RemovalWitness, RootedDir,
     StagedRemoval,
 };
+
+#[cfg(all(test, unix))]
+#[path = "removal_tests.rs"]
+mod tests;
 
 impl<D: DirHandle> RootedDir<D> {
     /// Atomically claim a previously absent file through this authority.
@@ -122,6 +127,9 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Atomically move the witnessed canonical file to a caller-declared
     /// durable transition name and verify the moved handle before returning.
+    /// On a failure after the rename, restore the witnessed file through the
+    /// held parents. If recovery fails, `fs/removal-recovery-failed` names
+    /// both paths and reports the staging and recovery errors.
     /// A crash after this step is recoverable with
     /// [`Self::restore_staged_removal`]; no pathname unlink has occurred.
     pub fn stage_witnessed_removal(
@@ -179,9 +187,10 @@ impl<D: DirHandle> RootedDir<D> {
                 )]),
             ));
         }
-        let _keep_witness_alive = &witness.file;
+        let name = OsStr::new(last);
+        let staged_name = OsStr::new(staged_last);
         checkpoint_format::seam::pause_point("fs:removal-identity-checked-before-rename");
-        dir.rename_noreplace(OsStr::new(last), &staged_dir, OsStr::new(staged_last))
+        dir.rename_noreplace(name, &staged_dir, staged_name)
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
                     checkpoint_format::error::refusal(
@@ -197,64 +206,54 @@ impl<D: DirHandle> RootedDir<D> {
                 }
             })?;
         checkpoint_format::seam::pause_point("fs:removal-renamed-before-verify");
-        dir.sync_dir()
-            .map_err(|e| io_err(e, "sync removal source parent", rel))?;
-        staged_dir
-            .sync_dir()
-            .map_err(|e| io_err(e, "sync staged-removal parent", staged_rel))?;
-        let moved = staged_dir
-            .open_file_write(OsStr::new(staged_last))
-            .map_err(|e| io_err(e, "verify staged removal", staged_rel))?;
-        let moved_identity = crate::backend::publication_identity(&moved)
-            .map_err(|e| io_err(e, "re-witness staged removal", staged_rel))?;
-        if moved_identity != witness.identity {
-            match dir.symlink_metadata(OsStr::new(last)) {
-                Ok(_) => {
-                    return Err(checkpoint_format::error::refusal(
-                    "fs/removal-recovery-conflict",
-                    format!(
-                        "the canonical name {rel:?} was recreated while a mismatched removal transition remained"
-                    ),
-                    checkpoint_format::JsonObject::from([
-                        ("path", checkpoint_format::JsonValue::from(rel)),
-                        ("staged", checkpoint_format::JsonValue::from(staged_rel)),
-                    ]),
-                ));
-                }
-                Err(error) if is_absent(&error) => {}
-                Err(error) => return Err(io_err(error, "inspect removal rollback", rel)),
+        let verify = || {
+            stage_step("sync removal source parent", rel, || dir.sync_dir())?;
+            stage_step("sync staged-removal parent", staged_rel, || {
+                staged_dir.sync_dir()
+            })?;
+            let moved = stage_step("verify staged removal", staged_rel, || {
+                staged_dir.open_file_write(staged_name)
+            })?;
+            let identity = stage_step("re-witness staged removal", staged_rel, || {
+                crate::backend::publication_identity(&moved)
+            })?;
+            if identity != witness.identity {
+                return Err(removal_identity_changed(staged_rel));
             }
-            staged_dir
-                .rename_noreplace(OsStr::new(staged_last), &dir, OsStr::new(last))
-                .map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        checkpoint_format::error::refusal(
-                            "fs/removal-recovery-conflict",
-                            format!("both {rel:?} and staged removal {staged_rel:?} exist"),
-                            checkpoint_format::JsonObject::from([
-                                ("path", checkpoint_format::JsonValue::from(rel)),
-                                ("staged", checkpoint_format::JsonValue::from(staged_rel)),
-                            ]),
-                        )
-                    } else {
-                        io_err(e, "roll back mismatched removal transition", rel)
-                    }
-                })?;
-            dir.sync_dir()
-                .map_err(|e| io_err(e, "sync removal rollback", rel))?;
-            return Err(checkpoint_format::error::refusal(
-                "fs/file-identity-changed",
-                format!("refusing to remove {rel:?}: the renamed entry was not the witnessed file"),
-                checkpoint_format::JsonObject::from([(
-                    "path",
-                    checkpoint_format::JsonValue::from(rel),
-                )]),
-            ));
-        }
-        Ok(Some(StagedRemoval {
-            file: moved,
-            identity: moved_identity,
-        }))
+            Ok(Some(StagedRemoval {
+                file: moved,
+                identity,
+            }))
+        };
+        verify().map_err(|error| {
+            // The witness still pins the inode. Release the redundant handle
+            // so recovery can reopen the staged name even after EMFILE.
+            drop(current);
+            match undo_incomplete_removal(
+                &dir,
+                name,
+                rel,
+                &staged_dir,
+                staged_name,
+                staged_rel,
+                witness,
+            ) {
+                Ok(()) => error,
+                Err(recovery) => refusal(
+                    "fs/removal-recovery-failed",
+                    format!(
+                        "could not restore {rel:?} from staged removal {staged_rel:?} \
+                         ({recovery}) after staging failed ({error})"
+                    ),
+                    JsonObject::from([
+                        ("path", JsonValue::from(rel)),
+                        ("staged", JsonValue::from(staged_rel)),
+                        ("stage_error", JsonValue::from(error.code)),
+                        ("recovery_error", JsonValue::from(recovery.code)),
+                    ]),
+                ),
+            }
+        })
     }
 
     /// Finish a previously verified transition. The staged name lives under
@@ -493,6 +492,55 @@ impl<D: DirHandle> RootedDir<D> {
         dir.remove_dir(OsStr::new(last))
             .map_err(|e| io_err(e, "rmdir", rel))
     }
+}
+
+fn stage_step<T>(
+    op: &'static str,
+    path: &str,
+    action: impl FnOnce() -> io::Result<T>,
+) -> Result<T, CheckpointError> {
+    #[cfg(all(test, unix))]
+    tests::before_step(op).map_err(|e| io_err(e, op, path))?;
+    action().map_err(|e| io_err(e, op, path))
+}
+
+fn removal_identity_changed(path: &str) -> CheckpointError {
+    refusal(
+        "fs/file-identity-changed",
+        format!("staged removal {path:?} no longer denotes the witnessed file"),
+        JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
+fn undo_incomplete_removal<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    rel: &str,
+    staged_dir: &D,
+    staged_name: &OsStr,
+    staged_rel: &str,
+    witness: &RemovalWitness,
+) -> Result<(), CheckpointError> {
+    // Use a read-only reopen: recovery does not require the write access
+    // needed for a StagedRemoval token.
+    let moved = staged_dir
+        .open_file(staged_name)
+        .map_err(|e| io_err(e, "open staged removal for rollback", staged_rel))?;
+    if !same_file(&moved, &witness.file)
+        .map_err(|e| io_err(e, "witness staged removal for rollback", staged_rel))?
+    {
+        return Err(removal_identity_changed(staged_rel));
+    }
+    staged_dir
+        .rename_noreplace(staged_name, dir, name)
+        .map_err(|e| io_err(e, "roll back staged removal", rel))?;
+    let staged_sync = staged_dir
+        .sync_dir()
+        .map_err(|e| io_err(e, "sync removal rollback source", staged_rel));
+    let canonical_sync = dir
+        .sync_dir()
+        .map_err(|e| io_err(e, "sync removal rollback target", rel));
+    staged_sync.and(canonical_sync).map(|_| ())
 }
 
 /// The protocol for a filesystem that cannot move a name aside: look at the

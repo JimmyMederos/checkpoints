@@ -242,8 +242,8 @@ jobs:
   # macOS compiles every target and runs the tests that need no particular
   # volume on the runner's own disk. The tests of the descriptor backend, the
   # store and the macOS CLI scope run on purpose-made APFS volumes in the job
-  # below (test-macos-apfs); checkpoint-fs's rooted replace and legacy-removal
-  # unit tests run there, so they are skipped here.
+  # below (test-macos-apfs), including checkpoint-fs's rooted replacement and
+  # removal unit tests.
   test-macos:
     name: test (macos, build + backend-independent tests)
     runs-on: macos-latest
@@ -266,6 +266,7 @@ jobs:
             -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
             -p checkpoint-capture \
             -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
+            --skip rooted::tree::removal::tests:: \
             || status=1
           cargo test --locked -p checkpoint-reconcile --lib \
             execute::apfs::tests:: || status=1
