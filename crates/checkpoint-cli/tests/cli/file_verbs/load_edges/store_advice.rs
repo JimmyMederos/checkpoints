@@ -122,3 +122,120 @@ fn unreadable_advice_identifies_the_rescue_before_releasing_the_record() {
         "{advice}"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_advice_withholds_a_lossy_recorded_destination() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = TempDir::new("legacy-lossy-root");
+    initialize(&temp.0);
+    let root = temp.0.join(OsStr::from_bytes(b"work-\xff"));
+    let lookalike = temp.0.join("work-�");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&lookalike).unwrap();
+    fs::write(root.join("one.txt"), b"the original tree").unwrap();
+    fs::write(lookalike.join("one.txt"), b"keep the lookalike").unwrap();
+    let store = temp.0.join(".checkpoints");
+    let control = store.join("restore");
+    let out = run_crash(
+        &root,
+        "restore:mid-write",
+        &[
+            "load",
+            "main",
+            "--store",
+            store.to_str().unwrap(),
+            "--accept-different-root",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT restore:mid-write"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let checkpoint_reconcile::RestoreInspection::Incomplete(mut intent) =
+        checkpoint_reconcile::inspect_intent(&control).unwrap()
+    else {
+        panic!("the interrupted load must have an intent");
+    };
+    assert_eq!(intent.root, lookalike.to_str().unwrap());
+    intent.lineage = None;
+    checkpoint_reconcile::record_intent(&control, &intent).unwrap();
+    let out = run(&temp.0, &["load", "--continue", "--json"]);
+    let advice = recover(&out);
+    assert!(
+        advice.contains("verifying the original destination independently")
+            && advice.contains("absolute path with --root"),
+        "{advice}"
+    );
+    assert!(
+        !out.stdout.contains(lookalike.to_str().unwrap())
+            && !advice.contains("ckpt load pre-load-"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(
+        fs::read(lookalike.join("one.txt")).unwrap(),
+        b"keep the lookalike"
+    );
+}
+
+#[test]
+fn unreadable_advice_allows_retry_after_an_empty_destination() {
+    let temp = TempDir::new("unreadable-empty-destination");
+    initialize(&temp.0);
+    let destination = temp.0.join("work");
+    fs::remove_file(destination.join("one.txt")).unwrap();
+    let store = temp.0.join(".checkpoints");
+    let control = store.join("restore");
+    let args = [
+        "load",
+        "main",
+        "--store",
+        store.to_str().unwrap(),
+        "--root",
+        destination.to_str().unwrap(),
+        "--yes",
+        "--confirm-unusual",
+    ];
+    let crash = run_crash(&temp.0, "restore:rescued-nothing-deleted", &args);
+    assert!(
+        crash
+            .stdout
+            .contains("CRASH-POINT restore:rescued-nothing-deleted"),
+        "{}{}",
+        crash.stdout,
+        crash.stderr
+    );
+    let checkpoint_reconcile::RestoreInspection::Incomplete(intent) =
+        checkpoint_reconcile::inspect_intent(&control).unwrap()
+    else {
+        panic!("the interrupted load must have an intent");
+    };
+    assert_eq!(intent.rescue_ref, checkpoint_reconcile::NOTHING_TO_RESCUE);
+    let record = control.join("restore-intent.json");
+    fs::write(&record, b"{").unwrap();
+    let advice = recover(&run(&temp.0, &["load", "--continue", "--json"]));
+    for detail in [
+        "no rescue head for this interruption",
+        "destination started empty",
+        "move ",
+        "Rerun the original load or restore-files verb",
+        "--dry-run",
+        "--yes",
+        "absolute --store and --root",
+    ] {
+        assert!(advice.contains(detail), "{detail:?} missing from {advice}");
+    }
+    let kept = control.join("restore-intent.json.kept");
+    fs::rename(record, &kept).unwrap();
+    let retried = run(&destination, &args);
+    assert_eq!(retried.code, 0, "{}{}", retried.stdout, retried.stderr);
+    assert_eq!(fs::read(kept).unwrap(), b"{");
+    assert_eq!(fs::read(destination.join("one.txt")).unwrap(), b"saved\n");
+}

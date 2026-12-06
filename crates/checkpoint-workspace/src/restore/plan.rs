@@ -62,7 +62,8 @@ pub fn plan(
                 ))
             }
             STATE_DAMAGED => {
-                let files = checkpoint_reconcile::restore_command::preview_in_empty_dir(
+                let files = checkpoint_reconcile::restore_command::preview_in_store_empty_dir(
+                    registry.store(),
                     record.rescue_head.as_deref().unwrap_or("<head>"),
                 );
                 return Err(fail(

@@ -19,6 +19,7 @@ use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 pub use checkpoint_reconcile::describe::Resolution;
+use checkpoint_reconcile::restore_command::recorded_root_for_advice;
 use checkpoint_reconcile::{
     inspect_intent_in_store, interrupted_restore_advice, release_record_by_hand,
     unreadable_intent_advice, Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
@@ -85,6 +86,15 @@ fn display_root(root: &str) -> &str {
     root.strip_prefix(r"\\?\").unwrap_or(root)
 }
 
+fn root_label(root: &str) -> &str {
+    recorded_root_for_advice(root)
+        .unwrap_or("the original destination whose spelling must be verified")
+}
+
+fn root_detail(root: &str) -> JsonValue {
+    recorded_root_for_advice(root).map_or(JsonValue::Null, JsonValue::from)
+}
+
 fn control_dir(store_root: &Path) -> PathBuf {
     store_root.join("restore")
 }
@@ -134,7 +144,7 @@ fn blocked(
     let advice = interrupted_restore_advice(prior, &control_dir(store_root));
     let mut detail = JsonObject::from([
         ("recover", JsonValue::from(advice.recover.as_str())),
-        ("root", JsonValue::from(prior.root.as_str())),
+        ("root", root_detail(&prior.root)),
         ("phase", JsonValue::from(prior.phase.as_str())),
         ("rescue_ref", JsonValue::from(prior.rescue_ref.as_str())),
         (
@@ -342,7 +352,7 @@ pub fn open_restore(
             "restore/nothing-to-resolve",
             format!(
                 "The last restore into {} finished at {}. Nothing was changed. {description}",
-                display_root(&done.root),
+                root_label(&done.root),
                 done.finished_at.as_deref().unwrap_or("an unrecorded time"),
             ),
             JsonObject::new(),
@@ -384,7 +394,7 @@ pub fn open_restore(
                     format!(
                         "the interrupted restore in this store was a `{other}` (into {}, moving \
                          to \"{}\"). {hint} Nothing was changed",
-                        display_root(&prior.root),
+                        root_label(&prior.root),
                         lineage.target.target_ref,
                     ),
                     JsonObject::from([
@@ -431,11 +441,11 @@ pub fn check_root_exists(
              renamed or deleted). If it was moved, put it back at that path. {retry} If it is \
              gone for good, the record cannot be resolved and keeps blocking saves and every \
              restore until it is moved aside. {}. Nothing was changed",
-            root.display(),
+            root_label(&open.intent.root),
             open.by_hand,
         ),
         JsonObject::from([
-            ("root", JsonValue::from(open.intent.root.as_str())),
+            ("root", root_detail(&open.intent.root)),
             ("recover", JsonValue::from(open.by_hand.as_str())),
         ]),
     ))
@@ -813,14 +823,14 @@ pub fn bind_root(
                  directory and no other. If the old directory was only moved, move it back to \
                  that path. If it is gone for good, the record keeps blocking `ckpt save` and \
                  every restore until it is moved aside. {}. Nothing was changed",
-                display_root(&prior.root),
+                root_label(&prior.root),
                 run.by_hand.as_deref().unwrap_or(
                     "By hand: move restore/restore-intent.json in the store aside (rename it, \
                      keep it)"
                 ),
             ),
             JsonObject::from([
-                ("root", JsonValue::from(prior.root.as_str())),
+                ("root", root_detail(&prior.root)),
                 ("recorded_identity", JsonValue::from(prior.root_id.as_str())),
                 ("identity", JsonValue::from(now)),
                 (

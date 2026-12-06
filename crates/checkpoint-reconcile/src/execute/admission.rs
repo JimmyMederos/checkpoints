@@ -59,7 +59,11 @@ pub(crate) fn blocked_by_record(
                 advice.what,
                 JsonObject::from([
                     ("recover", JsonValue::from(advice.recover)),
-                    ("root", JsonValue::from(prior.root.as_str())),
+                    (
+                        "root",
+                        crate::restore_command::recorded_root_for_advice(&prior.root)
+                            .map_or(JsonValue::Null, JsonValue::from),
+                    ),
                     ("phase", JsonValue::from(prior.phase.as_str())),
                     ("rescue_ref", JsonValue::from(prior.rescue_ref.as_str())),
                     (

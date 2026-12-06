@@ -84,16 +84,18 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         thresholds: RESTORE_THRESHOLDS,
         run: &RestoreRun::default(),
     })?;
-    let recover = preview_hint(
-        "restore-files",
-        positional_ref,
-        None,
-        Destination {
-            root: Some(Root::for_preview(&root_raw)),
-            accept_different_root: parsed.flag_bool("accept-different-root"),
-            ..Destination::default()
-        },
-    );
+    let recover = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
+        preview_hint(
+            "restore-files",
+            positional_ref,
+            None,
+            Destination {
+                root: Some(Root::for_preview(&root_raw)),
+                accept_different_root: parsed.flag_bool("accept-different-root"),
+                ..Destination::default()
+            },
+        )
+    });
     present(parsed, &outcome, &recover, None, stdout)
 }
 

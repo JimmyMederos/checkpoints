@@ -64,16 +64,12 @@ pub(crate) fn resolution_flag(
         || parsed.flag("root").is_some()
         || parsed.flag("at").is_some()
     {
-        let command = resolution.render(verb, &[], false);
-        let preview = resolution.render(verb, &["--dry-run"], false);
-        let subject = command
-            .code()
-            .unwrap_or_else(|| resolution.flag().to_owned());
-        let hint = preview.describe(|code| format!("{code} shows what it would do"));
+        let flag = resolution.flag();
         return Err(usage(format!(
-            "{subject} takes no <ref>, paths, --root or --at: the record of the \
+            "{flag} takes no <ref>, paths, --root or --at: the record of the \
              interrupted restore says what it was moving to and into which directory. \
-             {hint}"
+             To preview recovery, use the {verb} verb with {flag}, --dry-run, and the \
+             original store's absolute path with --store."
         )));
     }
     Ok(Some(resolution))

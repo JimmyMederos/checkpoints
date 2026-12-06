@@ -47,7 +47,7 @@ pub fn with_invocation<T>(
 /// Bind the store already selected by the caller for recovery advice.
 pub fn with_recovery_store<T>(store: &Path, run: impl FnOnce() -> T) -> T {
     let mut invocation = INVOCATION.with(|current| current.borrow().clone());
-    invocation.recovery_store = Some(std::path::absolute(store).unwrap_or_else(|_| store.into()));
+    invocation.recovery_store = Some(store.into());
     with_context(invocation, run)
 }
 
@@ -166,16 +166,15 @@ fn render_with_invocation(
     destination: Destination<'_>,
     invocation: &Invocation,
 ) -> RestoreCommand {
-    let store = invocation
+    let store_path = invocation
         .recovery_store
         .as_deref()
-        .map(Path::as_os_str)
-        .or(invocation.store.as_deref());
-    let root = destination.root.map(|root| match root {
-        Root::Explicit(path) | Root::WorkingDirectory(path) | Root::Recorded(path) => {
-            path.as_os_str()
-        }
-        Root::Template(name) => OsStr::new(name),
+        .or_else(|| invocation.store.as_deref().map(Path::new));
+    let store = store_path.and_then(absolute_argument);
+    let root = destination.root.and_then(|root| match root {
+        Root::Explicit(path) | Root::WorkingDirectory(path) => absolute_argument(path),
+        Root::Recorded(path) => exact_recorded_path(path).then(|| path.to_path_buf()),
+        Root::Template(name) => Some(PathBuf::from(name)),
     });
     let at = destination.at.filter(|value| !value.is_empty());
     let accept_different_root = destination.accept_different_root
@@ -188,7 +187,12 @@ fn render_with_invocation(
         };
         match reference.filter(|reference| !reference.is_empty()) {
             Some(reference) if printable(reference) => {
-                guidance.push_str(&format!(" for checkpoint “{reference}”"));
+                let kind = if verb.starts_with("ws ") {
+                    "workspace"
+                } else {
+                    "checkpoint"
+                };
+                guidance.push_str(&format!(" for {kind} “{reference}”"));
             }
             _ if action.is_some() => guidance.push_str(" for the recorded interruption"),
             Some(_) => guidance.push_str(" for the checkpoint you originally selected"),
@@ -214,50 +218,28 @@ fn render_with_invocation(
                 guidance.push_str(", supplying the original --at selector");
             }
         }
-        match destination.root {
-            Some(Root::WorkingDirectory(_)) => {
-                guidance.push_str(" from the directory you originally ran it in");
+        match (destination.root, root.as_deref().and_then(printable_path)) {
+            (Some(Root::Template(name)), _) => {
+                let directory = if name == "<empty dir>" { "the empty directory" } else { "the intended destination" };
+                guidance.push_str(&format!(", supplying the absolute path of {directory} with --root"));
             }
-            Some(Root::Recorded(_)) => {
-                guidance.push_str(", passing the recorded destination's absolute path with --root");
-            }
-            Some(Root::Template(root)) if printable(root) => {
-                guidance.push_str(&format!(", setting --root to {root}"));
-            }
-            Some(Root::Template(_)) => guidance.push_str(", supplying the intended --root"),
-            _ => {}
+            (Some(_), Some(path)) => guidance.push_str(&format!(", setting --root to the absolute path “{path}”")),
+            (Some(Root::Recorded(_)), None) => guidance.push_str(", verifying the original destination independently and supplying its absolute path with --root"),
+            (Some(Root::WorkingDirectory(_)), None) => guidance.push_str(", supplying the absolute path of the original working directory with --root"),
+            (Some(Root::Explicit(_)), None) => guidance.push_str(", supplying the original destination's absolute path with --root"),
+            (None, _) => {}
         }
-        match (
-            matches!(destination.root, Some(Root::Explicit(_))),
-            invocation.store.is_some(),
-        ) {
-            (true, true) => {
-                guidance.push_str(", passing exactly the same --root and --store paths you used")
-            }
-            (true, false) => guidance.push_str(", passing the same --root path you used"),
-            (false, true) => guidance.push_str(", passing exactly the same --store path you used"),
-            (false, false) => {}
-        }
-        if store.is_some() || matches!(destination.root, Some(Root::Recorded(_))) {
-            if !matches!(destination.root, Some(Root::WorkingDirectory(_))) {
-                guidance.push_str(". Stay in the directory where you got the refusal");
-                if invocation.store.is_none() {
-                    guidance.push_str(" to select the same store");
-                }
-            }
-            guidance.push_str(
-                ". If you change directories, pass the original store's absolute path with --store",
-            );
+        if let Some(path) = store.as_deref().and_then(printable_path) {
+            guidance.push_str(&format!(", setting --store to the absolute path “{path}”"));
+        } else if store_path.is_some() || matches!(destination.root, Some(Root::Recorded(_))) {
+            guidance.push_str(", supplying the original store's absolute path with --store");
         }
         guidance.push_str(". Some arguments cannot be printed safely here.");
         RestoreCommand(Suggestion::Guidance(guidance))
     };
-    if invocation
-        .recovery_store
-        .as_ref()
-        .is_some_and(|path| !path.is_absolute())
-        || matches!(destination.root, Some(Root::Recorded(path)) if !path.is_absolute()
-            || store.is_none_or(|store| !Path::new(store).is_absolute()))
+    if (store_path.is_some() && store.is_none())
+        || (destination.root.is_some() && root.is_none())
+        || (matches!(destination.root, Some(Root::Recorded(_))) && store.is_none())
     {
         return fallback();
     }
@@ -280,9 +262,9 @@ fn render_with_invocation(
         shell.push_str(action);
     }
 
-    for (flag, path) in [("store", store), ("root", root)] {
+    for (flag, path) in [("store", store.as_deref()), ("root", root.as_deref())] {
         if let Some(path) = path {
-            let Some(path) = path.to_str() else {
+            let Some(path) = printable_path(path) else {
                 return fallback();
             };
             shell.push_str(&format!(" --{flag}={}", shell_quote(path)));
@@ -306,6 +288,27 @@ fn render_with_invocation(
     } else {
         RestoreCommand(Suggestion::Copyable(shell))
     }
+}
+
+fn absolute_argument(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    Some(checkpoint_fs::lexical_resolve(&absolute))
+}
+
+fn printable_path(path: &Path) -> Option<&str> {
+    path.to_str().filter(|path| printable(path))
+}
+
+fn exact_recorded_path(path: &Path) -> bool {
+    // Older intents wrote the root with to_string_lossy. The replacement
+    // character in a recorded spelling cannot prove what was on disk.
+    path.is_absolute() && printable_path(path).is_some_and(|path| !path.contains('\u{fffd}'))
+}
+
+/// A record's root can be described only when its spelling is unambiguous.
+pub fn recorded_root_for_advice(root: &str) -> Option<&str> {
+    let root = root.strip_prefix(r"\\?\").unwrap_or(root);
+    exact_recorded_path(Path::new(root)).then_some(root)
 }
 
 fn printable(value: &str) -> bool {
@@ -337,5 +340,9 @@ pub fn preview_in_empty_dir(reference: &str) -> String {
             ..Destination::default()
         },
     );
-    command.describe(str::to_owned)
+    command.describe(|code| format!("replace the --root value with the absolute path of an empty directory, then run {code}"))
+}
+
+pub fn preview_in_store_empty_dir(store: &Path, reference: &str) -> String {
+    with_recovery_store(store, || preview_in_empty_dir(reference))
 }

@@ -187,6 +187,13 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         checkpoint_cli::args::parse_args(&args).unwrap()
     }
 
+    let windows_store = r"C:\Users\Taylor's Folder\.checkpoints";
+    let quoted = checkpoint_format::shell_quote(windows_store);
+    assert_eq!(
+        parse_shell(&format!("ckpt load main --store={quoted}")).flag("store"),
+        Some(windows_store)
+    );
+
     let paths: &[&[u8]] = &[
         b"has space",
         b"apostrophe's",
@@ -204,6 +211,8 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
     for bytes in paths {
         let value = OsStr::from_bytes(bytes);
         let valid = value.to_str().unwrap();
+        let absolute = checkpoint_fs::lexical_resolve(Path::new(value));
+        let absolute = absolute.to_str().unwrap();
         let destination = || Destination {
             root: Some(Root::Explicit(Path::new(value))),
             at: Some("01234567"),
@@ -225,7 +234,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             let workspace_preview = preview_in_empty_dir("rescue-head");
             assert!(assert_command(
                 commands(&workspace_preview)[0],
-                valid,
+                absolute,
                 Some("<empty dir>"),
                 "restore-files"
             )
@@ -233,14 +242,14 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             for verb in ["load", "restore-files"] {
                 let hint = preview_hint(verb, Some("main"), None, destination());
                 let command = commands(&hint)[0];
-                let parsed = assert_command(command, valid, Some(valid), verb);
+                let parsed = assert_command(command, absolute, Some(absolute), verb);
                 assert_eq!(parsed.flag("at"), Some("01234567"));
                 assert!(parsed.flag_bool("dry-run") && parsed.flag_bool("accept-different-root"));
                 for resolution in [Resolution::Continue, Resolution::Abort] {
                     for flags in [&[][..], &["--dry-run"], &["--yes"]] {
                         let command = resolution.render(verb, flags, true);
                         let marked = command.code().unwrap();
-                        let parsed = assert_command(commands(&marked)[0], valid, None, verb);
+                        let parsed = assert_command(commands(&marked)[0], absolute, None, verb);
                         assert!(parsed.flag_bool(&resolution.flag()[2..]));
                         for flag in flags {
                             assert!(parsed.flag_bool(&flag[2..]));
@@ -303,16 +312,22 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 intent.lineage = None;
                 let legacy = interrupted_restore_advice(&intent, &control).recover;
                 let legacy_commands = commands(&legacy);
-                assert_eq!(legacy_commands.len(), 2, "{legacy}");
                 assert_command(
                     legacy_commands[0],
                     store,
                     Some("<where the directory is now>"),
                     "restore-files",
                 );
-                let parsed = assert_command(legacy_commands[1], store, Some(recorded_root), "load");
-                assert_eq!(parsed.positional, ["pre-load-1206"]);
-                assert!(parsed.flag_bool("yes"));
+                if recorded_root.contains('�') {
+                    assert_eq!(legacy_commands.len(), 1, "{legacy}");
+                    assert!(legacy.contains("verifying the original destination independently"));
+                } else {
+                    assert_eq!(legacy_commands.len(), 2, "{legacy}");
+                    let parsed =
+                        assert_command(legacy_commands[1], store, Some(recorded_root), "load");
+                    assert_eq!(parsed.positional, ["pre-load-1206"]);
+                    assert!(parsed.flag_bool("yes"));
+                }
 
                 let unreadable = unreadable_intent_advice("test record", &control).recover;
                 let unreadable_commands = commands(&unreadable);
@@ -342,8 +357,13 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 ));
                 let command = commands(&hint)[0];
                 let parsed = parse_shell(command);
-                assert_eq!(parsed.flag("store"), Some(store.as_str()), "{command:?}");
-                assert_eq!(parsed.flag("root"), Some(value), "{command:?}");
+                let cwd = std::fs::canonicalize(&temp.0).unwrap();
+                assert_eq!(
+                    parsed.flag("store"),
+                    checkpoint_fs::lexical_resolve(&cwd.join(&store)).to_str(),
+                    "{command:?}"
+                );
+                assert_eq!(parsed.flag("root"), cwd.join(value).to_str(), "{command:?}");
                 assert!(parsed.flag_bool("dry-run") && parsed.flag_bool("accept-different-root"));
                 run_printed_command(&temp.0, command);
             }
@@ -384,10 +404,13 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 no_command(hint, arguments);
             };
             for (root, instruction) in [
-                (Root::Explicit(&root), "same --root path you used"),
+                (
+                    Root::Explicit(&root),
+                    "original destination's absolute path with --root",
+                ),
                 (
                     Root::WorkingDirectory(&root),
-                    "from the directory you originally ran it in",
+                    "absolute path of the original working directory with --root",
                 ),
             ] {
                 preview_has(
@@ -401,7 +424,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
             with_invocation(Some(value), false, false, || {
                 preview_has(
                     &hinted(Destination::default()),
-                    &["same --store path you used"],
+                    &["original store's absolute path with --store"],
                 );
                 no_command(
                     &preview_in_empty_dir("rescue"),
@@ -410,7 +433,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         "checkpoint “rescue”",
                         "--dry-run",
                         "--accept-different-root",
-                        "same --store path you used",
+                        "original store's absolute path with --store",
                     ],
                 );
                 let advice =
@@ -422,7 +445,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         "--all",
                         "load verb",
                         "--yes",
-                        "same --store path you used",
+                        "original store's absolute path with --store",
                     ],
                 );
                 for resolution in [Resolution::Continue, Resolution::Abort] {
@@ -432,7 +455,11 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         let plain = suggestion.plain();
                         no_command(
                             &plain,
-                            &[name, resolution.flag(), "same --store path you used"],
+                            &[
+                                name,
+                                resolution.flag(),
+                                "original store's absolute path with --store",
+                            ],
                         );
                         no_command(&plain, flags);
                     }
@@ -457,8 +484,8 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 &hint,
                 &[
                     "--accept-different-root",
-                    "from the directory you originally ran it in",
-                    "same --store path you used",
+                    "absolute path of the original working directory with --root",
+                    "setting --store to the absolute path",
                 ],
             );
             if let Some(root) = root.to_str() {
@@ -475,7 +502,10 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 ));
                 preview_has(
                     &hint,
-                    &["--accept-different-root", "same --root path you used"],
+                    &[
+                        "--accept-different-root",
+                        "original destination's absolute path with --root",
+                    ],
                 );
                 initialize(&unsafe_store_dir);
                 let store = unsafe_store_dir.join(".checkpoints");
@@ -496,7 +526,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                     &hint,
                     &[
                         "--accept-different-root",
-                        "same --root and --store paths you used",
+                        "setting --root to the absolute path",
                     ],
                 );
             }
@@ -582,7 +612,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 action,
                 mode,
                 "--accept-different-root",
-                "same --store path you used",
+                "original store's absolute path with --store",
             ],
         );
         assert!(!hint.contains("restore-files"), "{hint}");
@@ -600,13 +630,20 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                 "load verb for checkpoint “{}” with --yes",
                 intent.rescue_head.as_deref().unwrap()
             ),
-            "the recorded destination's absolute path with --root",
-            "same --store path you used",
-            "Stay in the directory where you got the refusal",
-            "If you change directories, pass the original store's absolute path with --store",
+            "verifying the original destination independently and supplying its absolute path with --root",
+            "the original store's absolute path with --store",
         ],
     );
-    assert!(!legacy.contains("same --root"), "{legacy}");
+    assert!(!legacy.contains("Stay in the directory"), "{legacy}");
+}
+
+fn test_command_cwd(path: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        // CreateProcess receives this path. canonicalize adds a verbatim prefix.
+        path.to_path_buf()
+    } else {
+        std::fs::canonicalize(path).unwrap()
+    }
 }
 
 #[test]
@@ -617,6 +654,13 @@ fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
     std::fs::create_dir_all(temp.0.join(root)).unwrap();
     std::fs::write(temp.0.join(root).join("one.txt"), b"working bytes").unwrap();
     let before = tree_bytes(&temp.0);
+    let cwd = test_command_cwd(&temp.0);
+    let store_arg = checkpoint_format::shell_quote(cwd.join(".checkpoints").to_str().unwrap());
+    let root_arg = checkpoint_format::shell_quote(
+        checkpoint_fs::lexical_resolve(&cwd.join(root))
+            .to_str()
+            .unwrap(),
+    );
 
     for (verb, refusal) in [
         ("load", "ceremony/confirmation-required"),
@@ -645,7 +689,7 @@ fn restore_confirmation_hints_keep_the_spelled_root_and_its_override() {
         let command = hint.split('`').nth(1).unwrap();
         assert_eq!(
             command,
-            format!("ckpt {verb} main --root='{root}' --accept-different-root --dry-run")
+            format!("ckpt {verb} main --store={store_arg} --root={root_arg} --accept-different-root --dry-run")
         );
         #[cfg(unix)]
         run_printed_command(&temp.0, command);
@@ -664,6 +708,13 @@ fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
     assert_eq!(saved.code, 0, "{}", saved.stderr);
     std::fs::create_dir(temp.0.join("--dest=work")).unwrap();
     let before = tree_bytes(&temp.0);
+    let cwd = test_command_cwd(&temp.0);
+    let store_arg = checkpoint_format::shell_quote(
+        cwd.join("store=other project/.checkpoints")
+            .to_str()
+            .unwrap(),
+    );
+    let root_arg = checkpoint_format::shell_quote(cwd.join("--dest=work").to_str().unwrap());
     for verb in ["load", "restore-files"] {
         let hint = recover(&run(
             &temp.0,
@@ -678,7 +729,7 @@ fn restore_hints_replay_the_explicit_store_and_a_root_starting_with_dashes() {
             ],
         ));
         let command = hint.split('`').nth(1).unwrap();
-        assert_eq!(command, format!("ckpt {verb} main --store='./store=other project/.checkpoints' --root='--dest=work' --accept-different-root --dry-run"));
+        assert_eq!(command, format!("ckpt {verb} main --store={store_arg} --root={root_arg} --accept-different-root --dry-run"));
         #[cfg(unix)]
         assert!(run_printed_command(&temp.0, &format!("{command} --json")).contains("selected.txt"));
         assert_eq!(tree_bytes(&temp.0), before);

@@ -537,7 +537,7 @@ fn a_file_written_after_the_last_verification_stops_the_delete_and_is_rescued_on
         out.stderr
     );
     assert!(
-        out.stderr.contains("ckpt ws reclaim alpha --yes"),
+        out.stderr.contains("ckpt ws reclaim alpha --store=") && out.stderr.contains("--yes"),
         "the message gives the command that finishes it: {}",
         out.stderr
     );
