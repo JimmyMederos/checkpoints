@@ -286,6 +286,42 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(())
     }
 
+    /// Unlink a verified transition without modifying its inode, which may
+    /// still be reachable by another hard link.
+    pub fn unlink_staged_removal(
+        &self,
+        staged_rel: &str,
+        staged: &StagedRemoval,
+    ) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(staged_rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, staged_rel)? else {
+            return Ok(());
+        };
+        let name = OsStr::new(last);
+        // Windows needs a handle with DELETE access that shares writes with
+        // the handle already held by the transition.
+        #[cfg(windows)]
+        let opened = dir.open_entry_for_removal(name);
+        #[cfg(not(windows))]
+        let opened = dir.open_file_for_removal(name);
+        match opened {
+            Ok(file) => {
+                let matches = same_file(&file, &staged.file)
+                    .map_err(|e| io_err(e, "witness staged unlink", staged_rel))?;
+                if !matches {
+                    return Err(removal_identity_changed(staged_rel));
+                }
+                dir.remove_opened_file(name, &file)
+                    .map_err(|e| io_err(e, "unlink staged removal", staged_rel))?;
+            }
+            Err(e) if is_absent(&e) => {}
+            Err(e) => return Err(io_err(e, "open staged removal for unlink", staged_rel)),
+        }
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync staged unlink", staged_rel))?;
+        Ok(())
+    }
+
     /// Restore a crash-stranded transition to its canonical name before a
     /// fresh mark. If both names exist, refuse rather than overwrite either.
     pub fn restore_staged_removal(

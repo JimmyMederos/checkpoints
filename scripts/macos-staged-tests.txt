@@ -42,7 +42,8 @@ checkpoint-capture state_lane 10
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10
 checkpoint-cas packs 8
-checkpoint-store lib 103
+checkpoint-store lib 104
+checkpoint-store history_barrier 1
 checkpoint-store lock 11
 checkpoint-store lock_guard 4
 checkpoint-store read_back 6

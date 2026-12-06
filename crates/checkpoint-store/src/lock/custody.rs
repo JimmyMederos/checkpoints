@@ -163,8 +163,7 @@ impl StoreLock {
         let _guard = take_guard(&authority, self.guard_wait())?;
         match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
             Ok(Some(staged)) => {
-                authority.finish_staged_removal(&staged)?;
-                let _ = authority.remove_entry(&transition);
+                authority.unlink_staged_removal(&transition, &staged)?;
                 Ok(true)
             }
             Ok(None) => Ok(false),
@@ -347,11 +346,7 @@ impl StoreLock {
                         JsonObject::new(),
                     )
                 })?;
-            authority.finish_staged_removal(&staged)?;
-            // Retain the zero-byte transition as truthful release evidence.
-            // Re-resolving this attacker-visible temporary name for cleanup
-            // could delete a replacement entry rather than the witnessed
-            // lock inode.
+            authority.unlink_staged_removal(&transition, &staged)?;
             return Ok(());
         }
         // The plain path removes through `release` / `reclaim_judged`, both

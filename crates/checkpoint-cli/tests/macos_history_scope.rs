@@ -262,33 +262,46 @@ fn history_commands_respect_the_volume_case_rule() {
         assert_eq!(project.snapshot(), before);
     }
 
-    // Undo takes no head operand. Import a journal whose last inverse names
-    // MAIN to exercise the alias check on the snapshot replay path.
+    // Undo takes no head operand. Supply imported inverse snapshots that
+    // check an existing alias, resolve one as current after creating another
+    // head, or would introduce aliases that do not yet exist on disk.
     let reader = project.read();
-    let mut rows = reader.journal.entries().unwrap();
-    let last = rows.last_mut().unwrap();
-    let inverse = field(last, "inverse");
-    let head = field(field(inverse, "heads"), "main").clone();
-    let mut inverse = inverse.as_object().unwrap().clone();
-    inverse.set(
-        "heads",
-        JsonValue::Object(JsonObject::from([("MAIN", head)])),
-    );
-    let mut command = last.as_object().unwrap().clone();
-    command.set("inverse", JsonValue::Object(inverse));
-    *last = JsonValue::Object(command);
-    let journal: Vec<u8> = rows
-        .iter()
-        .flat_map(|row| {
-            let mut bytes = canonical_bytes(row).unwrap();
-            bytes.push(b'\n');
-            bytes
-        })
-        .collect();
-    fs::write(reader.journal.file(), journal).unwrap();
-    let before = project.snapshot();
-    project.refuses(&["undo"], "head/name-alias");
-    assert_eq!(project.snapshot(), before);
+    let original = reader.journal.entries().unwrap();
+    let inverse = field(original.last().unwrap(), "inverse")
+        .as_object()
+        .unwrap();
+    let head = field(inverse.get("heads").unwrap(), "main").clone();
+    for (names, current) in [
+        (&["MAIN"][..], "main"),
+        (&["side"][..], "MAIN"),
+        (&["side"][..], "SIDE"),
+        (&["side", "SIDE"][..], "main"),
+    ] {
+        let mut rows = original.clone();
+        let last = rows.last_mut().unwrap();
+        let mut inverse = inverse.clone();
+        let mut snapshot_heads = JsonObject::new();
+        for name in names {
+            snapshot_heads.set(*name, head.clone());
+        }
+        inverse.set("heads", JsonValue::Object(snapshot_heads));
+        inverse.set("current", JsonValue::from(current));
+        let mut command = last.as_object().unwrap().clone();
+        command.set("inverse", JsonValue::Object(inverse));
+        *last = JsonValue::Object(command);
+        let journal: Vec<u8> = rows
+            .iter()
+            .flat_map(|row| {
+                let mut bytes = canonical_bytes(row).unwrap();
+                bytes.push(b'\n');
+                bytes
+            })
+            .collect();
+        fs::write(reader.journal.file(), journal).unwrap();
+        let before = project.snapshot();
+        project.refuses(&["undo"], "head/name-alias");
+        assert_eq!(project.snapshot(), before, "{names:?}, current {current}");
+    }
     assert_eq!(project.tip("main"), second);
 }
 
@@ -306,9 +319,18 @@ fn unicode_head_names_are_rejected_in_both_normalization_forms() {
     let variant = project.store.join("heads/K.json");
     fs::copy(project.store.join("heads/main.json"), &variant).unwrap();
     let before = project.snapshot();
-    let code = if variant.with_file_name("K.json").exists() {
+    let alias = variant.with_file_name("K.json");
+    let code = if cfg!(target_os = "macos") {
+        use std::os::unix::fs::MetadataExt;
+        let exact = fs::metadata(&variant).unwrap();
+        let normalized = fs::metadata(&alias).expect("K.json must resolve to K.json on APFS");
+        assert_eq!(
+            (exact.dev(), exact.ino()),
+            (normalized.dev(), normalized.ino())
+        );
         "head/name-alias"
     } else {
+        assert!(!alias.exists());
         "head/missing"
     };
     project.refuses(&["delete", "K", "--force"], code);

@@ -91,7 +91,7 @@ pub fn delete_head<F: VerbClock>(
             .map(|bytes| JsonValue::Int(bytes as i64))
             .unwrap_or(JsonValue::Null);
 
-        let journal = CommandJournal::on_publisher(publisher, now.clone())?;
+        let journal = CommandJournal::for_history(publisher, now.clone())?;
         let before = head_state(heads_r, &[name])?;
         let deleted = heads.delete(name)?;
 

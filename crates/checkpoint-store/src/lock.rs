@@ -534,11 +534,7 @@ impl StoreLock {
         };
         match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
             Ok(Some(staged)) => {
-                authority.finish_staged_removal(&staged)?;
-                // The transition is a zero-byte husk by now; unlink it
-                // best-effort so per-command releases do not litter tmp/.
-                // (Failure only leaves the husk; the lock is already gone.)
-                let _ = authority.remove_entry(&transition);
+                authority.unlink_staged_removal(&transition, &staged)?;
                 Ok(true)
             }
             // Vanished, or the name now denotes a DIFFERENT inode: not ours

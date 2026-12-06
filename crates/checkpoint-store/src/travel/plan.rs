@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use checkpoint_format::error::refusal;
@@ -88,6 +89,27 @@ pub fn plan_head_state(
         .get("heads")
         .and_then(JsonValue::as_object)
         .unwrap_or(&empty);
+    if heads.folds_head_case() {
+        // A lookup cannot detect two aliases if both names are absent. The
+        // head schema is ASCII, so comparing the planned spellings covers
+        // those collisions, including one referenced by the current pointer.
+        let mut spellings = HashMap::new();
+        let current = snapshot_current(state);
+        for name in wanted_heads.iter().map(|(name, _)| name).chain(current) {
+            if let Some(other) = spellings.insert(name.to_ascii_lowercase(), name) {
+                if other != name {
+                    return Err(refusal(
+                        "head/name-alias",
+                        format!("snapshot head {name:?} aliases {other:?} on this filesystem"),
+                        JsonObject::from([
+                            ("name", JsonValue::from(name)),
+                            ("alias_of", JsonValue::from(other)),
+                        ]),
+                    ));
+                }
+            }
+        }
+    }
     for (name, wanted) in wanted_heads.iter() {
         let exists = heads.exists(name)?;
         match wanted {
@@ -156,6 +178,13 @@ pub fn plan_head_state(
         }
     }
     Ok(steps)
+}
+
+pub(super) fn snapshot_current(state: &JsonObject) -> Option<&str> {
+    state
+        .get("current")
+        .and_then(JsonValue::as_str)
+        .filter(|name| !name.is_empty())
 }
 
 /// A create/move cannot enter the plan without a canonical record identity.

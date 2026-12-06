@@ -210,9 +210,9 @@ impl Fixture {
         }
     }
 
-    pub fn assert_unchanged(&self, before: &Inventory, lock_pid: Option<u32>) {
+    pub fn assert_unchanged(&self, before: &Inventory) {
         self.assert_stranded();
-        check_inventory(before, &self.inventory(), lock_pid).unwrap();
+        check_inventory(before, &self.inventory()).unwrap();
     }
 
     pub fn assert_recovered(&self) {
@@ -229,13 +229,7 @@ impl Drop for Fixture {
     }
 }
 
-/// Lock release can retain exactly one new empty transition. Never exempt a
-/// directory, an existing path, another process's marker, or nonempty bytes.
-fn check_inventory(
-    before: &Inventory,
-    after: &Inventory,
-    lock_pid: Option<u32>,
-) -> Result<(), String> {
+fn check_inventory(before: &Inventory, after: &Inventory) -> Result<(), String> {
     for (path, bytes) in before {
         if after.get(path) != Some(bytes) {
             return Err(format!(
@@ -244,87 +238,26 @@ fn check_inventory(
             ));
         }
     }
-    let extras: Vec<_> = after
-        .iter()
-        .filter(|(path, _)| !before.contains_key(*path))
-        .collect();
-    if extras.is_empty() {
-        return Ok(());
-    }
-    let Some(pid) = lock_pid else {
-        return Err("preview added store paths".to_owned());
-    };
-    if extras.len() != 1 {
-        return Err(format!(
-            "unexpected added paths: {:?}",
-            extras.iter().map(|(p, _)| p).collect::<Vec<_>>()
-        ));
-    }
-    let (path, value) = extras[0];
-    let prefix = format!("lock-release-{pid:x}-");
-    let suffix = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_prefix(&prefix))
-        .and_then(|n| n.strip_suffix(".tmp"));
-    let named_release = suffix.is_some_and(|n| {
-        n.len() == 16
-            && n.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    });
-    if path.parent() != Some(Path::new("tmp")) || !named_release || value.as_deref() != Some(&[]) {
-        return Err(format!(
-            "unexpected added path or nonempty release marker: {}",
-            path.display()
-        ));
+    if let Some(path) = after.keys().find(|path| !before.contains_key(*path)) {
+        return Err(format!("unexpected added path: {}", path.display()));
     }
     Ok(())
 }
 
 #[test]
 fn inventory_guard_does_not_hide_other_changes() {
-    let pid = 42;
-    let prior_marker = PathBuf::from("tmp/lock-release-2a-ffffffffffffffff.tmp");
+    let existing = PathBuf::from("objects/blob");
     let marker = PathBuf::from("tmp/lock-release-2a-0000000000000000.tmp");
-    let before = Inventory::from([
-        (PathBuf::from("tmp"), None),
-        (PathBuf::from("objects/blob"), Some(b"original".to_vec())),
-        (prior_marker.clone(), Some(Vec::new())),
-    ]);
-    assert!(check_inventory(&before, &before, None).is_ok());
-    let mut allowed = before.clone();
-    allowed.insert(marker.clone(), Some(Vec::new()));
-    assert!(check_inventory(&before, &allowed, Some(pid)).is_ok());
-    assert!(check_inventory(&before, &allowed, None).is_err());
-    assert!(check_inventory(&before, &allowed, Some(pid + 1)).is_err());
-    for (name, value) in [
-        (marker.clone(), Some(b"not empty".to_vec())),
-        (marker.clone(), None),
-        (PathBuf::from("tmp/unrelated"), Some(Vec::new())),
-        (
-            PathBuf::from("objects/lock-release-2a-0000000000000000.tmp"),
-            Some(Vec::new()),
-        ),
-        (
-            PathBuf::from("tmp/lock-release-2a-short.tmp"),
-            Some(Vec::new()),
-        ),
-    ] {
-        let mut changed = before.clone();
-        changed.insert(name, value);
-        assert!(check_inventory(&before, &changed, Some(pid)).is_err());
-    }
-    let mut second = allowed.clone();
-    second.insert(
-        PathBuf::from("tmp/lock-release-2a-1111111111111111.tmp"),
-        Some(Vec::new()),
-    );
-    assert!(check_inventory(&before, &second, Some(pid)).is_err());
-    for path in [prior_marker, PathBuf::from("objects/blob")] {
-        let mut changed = allowed.clone();
-        changed.insert(path.clone(), Some(b"changed".to_vec()));
-        assert!(check_inventory(&before, &changed, Some(pid)).is_err());
-        changed.remove(&path);
-        assert!(check_inventory(&before, &changed, Some(pid)).is_err());
-    }
+    let before = Inventory::from([(existing.clone(), Some(b"original".to_vec()))]);
+    assert!(check_inventory(&before, &before).is_ok());
+
+    let mut changed = before.clone();
+    changed.insert(marker, Some(Vec::new()));
+    assert!(check_inventory(&before, &changed).is_err());
+
+    let mut changed = before.clone();
+    changed.insert(existing.clone(), Some(b"changed".to_vec()));
+    assert!(check_inventory(&before, &changed).is_err());
+    changed.remove(&existing);
+    assert!(check_inventory(&before, &changed).is_err());
 }

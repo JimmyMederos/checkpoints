@@ -26,8 +26,9 @@
 //! The plan decides from CURRENT on-disk state vs the snapshot:
 //! existed-before-and-missing-now → recreate; missing-before-and-present-now
 //! → delete; pointing-elsewhere → move (`reason: "undo"`); promotion flips
-//! restored. The current pointer is restored only when it differs AND the
-//! named head exists.
+//! restored. Before those writes, validate the snapshot names and resolve
+//! the current pointer against the planned heads. The pointer is restored
+//! only when it differs and the named head will exist.
 //!
 //! # Crash seams: NONE INSIDE THE APPLICATION WINDOW
 //!

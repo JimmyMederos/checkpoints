@@ -130,7 +130,7 @@ pub fn fork<F: VerbClock>(
             ));
         }
 
-        let journal = CommandJournal::on_publisher(publisher, now.clone())?;
+        let journal = CommandJournal::for_history(publisher, now.clone())?;
         let before = head_state(heads_r, &[&name])?;
         let head = heads.create(
             &name,

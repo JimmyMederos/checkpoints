@@ -153,6 +153,15 @@ impl<'a> HeadStore<'a> {
         Ok(format!("heads/{}", head_filename(name)?))
     }
 
+    /// Whether planned ASCII head names must be compared without case.
+    pub(crate) fn folds_head_case(&self) -> bool {
+        let root = self.publisher.rooted();
+        root.apfs_name_policy().map_or_else(
+            || root.dir_name_semantics("heads").folds_boundaries(),
+            |policy| policy.folds_case(),
+        )
+    }
+
     /// A head is the file spelled EXACTLY by its name. Where `heads/` may
     /// fold case (case-insensitive APFS, NTFS), opening `heads/MAIN.json`
     /// finds `heads/main.json`: a read would hand head `main` to a caller

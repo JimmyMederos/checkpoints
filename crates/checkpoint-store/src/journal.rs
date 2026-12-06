@@ -97,7 +97,9 @@ impl CommandJournal {
         }
     }
 
-    pub(crate) fn on_publisher(
+    /// A history writer uses the same authority for the head durability
+    /// barrier and the journal it appends after that barrier.
+    pub(crate) fn for_history(
         publisher: &Publisher,
         now: impl Fn() -> u64 + Send + 'static,
     ) -> Result<Self, CheckpointError> {
@@ -158,7 +160,14 @@ impl CommandJournal {
     pub fn append(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
         let opened;
         let authority = match &self.authority {
-            Some(authority) => authority,
+            Some(authority) => {
+                // Replay may already see the desired names after a rename
+                // or unlink whose sync failed. Sync both head directories
+                // even when this run skipped every head effect.
+                authority.sync_directory("heads")?;
+                authority.sync_directory("")?;
+                authority
+            }
             None => {
                 #[cfg(target_os = "macos")]
                 {
