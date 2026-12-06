@@ -6,7 +6,6 @@
 mod macos_support;
 
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
