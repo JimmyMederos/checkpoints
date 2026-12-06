@@ -12,8 +12,8 @@ use checkpoint_recover::store::{RecordRow, StoreRoot};
 mod record_swap;
 use record_swap::{Phase, RecordSwap};
 
-use super::common::{self, put_manifest, put_record, record_json, TempDir};
-use super::support::{build_store, sentinel_record_json, ID, SENTINEL};
+use super::common::{self, build_valid_record, files_lanes, put_manifest, put_record, TempDir};
+use super::support::{build_store, sentinel_valid_record, SENTINEL};
 
 // ---------------------------------------------------------------------------
 // Replacement races: a store component swapped for a symlink between
@@ -88,19 +88,29 @@ fn record_file_symlink_swap_race_never_serves_the_sentinel() {
     let dir = TempDir::new("race-record");
     let store = dir.path().join(".checkpoints");
     let manifest = put_manifest(&store, "[]");
-    let honest = record_json(&manifest);
-    put_record(&store, ID, &honest);
-    let record_path = store.join("records").join("aa").join(format!("{ID}.json"));
+    let (honest_id, honest) = build_valid_record(
+        "2026-08-21T02:00:01.000Z",
+        files_lanes(&manifest),
+        Some("0042"),
+        &[],
+    );
+    put_record(&store, &honest_id, &honest);
+    let record_path = store
+        .join("records")
+        .join(&honest_id[..2])
+        .join(format!("{honest_id}.json"));
     // The swapped-in record's bytes live ONLY outside the store.
     let outside = TempDir::new("race-record-sentinel");
     let sentinel = outside.path().join("record.json");
-    std::fs::write(&sentinel, sentinel_record_json()).unwrap();
+    let (sentinel_id, sentinel_json) = sentinel_valid_record();
+    std::fs::write(&sentinel, sentinel_json).unwrap();
     let sentinel_tree = common::tree_snapshot(outside.path());
 
     let root = StoreRoot::open(&store).expect("open store");
     let policy = BudgetPolicy::new();
     assert_honest_record(
         &root.list_records(&policy).expect("honest preflight"),
+        &honest_id,
         &honest,
     );
     let attacker = RecordSwap::spawn(record_path.clone(), sentinel.clone());
@@ -116,31 +126,52 @@ fn record_file_symlink_swap_race_never_serves_the_sentinel() {
     if let Ok(rows) = &planted {
         assert_no_sentinel(rows);
     }
+    let planted_err = planted.expect_err("a held outside-record symlink must be refused");
     assert!(
-        planted.is_err(),
-        "a held outside-record symlink must be refused"
+        planted_err.message.contains("fs/type-mismatch"),
+        "must refuse by no-follow before reading bytes: {planted_err}"
+    );
+    assert!(
+        !planted_err.message.contains("record/misfiled")
+            && !planted_err.message.contains(&sentinel_id)
+            && !planted_err.message.contains(SENTINEL),
+        "must not have read the outside sentinel bytes: {planted_err}"
     );
     attacker.advance();
     attacker.wait(Phase::Honest);
     assert_honest_record(
         &root.list_records(&policy).expect("held honest read"),
+        &honest_id,
         &honest,
     );
     attacker.advance();
     attacker.wait(Phase::Racing);
     for _ in 0..200 {
         // Active mutation promises no successful read. Empty listings and
-        // typed refusals are legitimate; any record returned must be ours.
-        if let Ok(rows) = root.list_records(&policy) {
-            assert_no_sentinel(&rows);
-            if !rows.is_empty() {
-                assert_honest_record(&rows, &honest);
+        // typed refusals are legitimate; any record returned must be ours,
+        // and any error must come from containment/absence rather than having
+        // followed the symlink and rejected the sentinel as `record/misfiled`.
+        match root.list_records(&policy) {
+            Ok(rows) => {
+                assert_no_sentinel(&rows);
+                if !rows.is_empty() {
+                    assert_honest_record(&rows, &honest_id, &honest);
+                }
+            }
+            Err(err) => {
+                assert!(
+                    !err.message.contains("record/misfiled")
+                        && !err.message.contains(&sentinel_id)
+                        && !err.message.contains(SENTINEL),
+                    "followed symlink reached record verification: {err}"
+                );
             }
         }
     }
     assert!(attacker.finish() > 0, "no free-running swap completed");
     assert_honest_record(
         &root.list_records(&policy).expect("honest final read"),
+        &honest_id,
         &honest,
     );
     assert!(
@@ -159,10 +190,10 @@ fn assert_no_sentinel(rows: &[RecordRow]) {
     }
 }
 
-fn assert_honest_record(rows: &[RecordRow], honest: &str) {
+fn assert_honest_record(rows: &[RecordRow], honest_id: &str, honest: &str) {
     assert_no_sentinel(rows);
     assert_eq!(rows.len(), 1, "the honest record must actually be listed");
-    assert_eq!(rows[0].id, ID);
+    assert_eq!(rows[0].id, honest_id);
     let expected = checkpoint_format::parse::parse_json_bytes(honest.as_bytes()).unwrap();
     assert_eq!(
         checkpoint_format::JsonValue::Object(rows[0].record.clone()),
@@ -206,7 +237,7 @@ fn record_swap_restores_and_joins_when_the_reader_panics_in_any_phase() {
 
 #[test]
 fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
-    let (dir, _manifest) = build_store();
+    let (dir, id, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     let readme_hash = checkpoint_format::sha256_hex(b"top level\n");
     let blob = store
@@ -225,7 +256,7 @@ fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
     let mut ok_runs = 0;
     for iteration in 0..100 {
         let out = dir.path().join(format!("rebuilt-{iteration}"));
-        if let Ok(outcome) = recover(&store, ID, Some(&out), false, &policy, false) {
+        if let Ok(outcome) = recover(&store, &id, Some(&out), false, &policy, false) {
             ok_runs += 1;
             // Exit 0 (real blob read) or 1 (swap contained and counted)
             // are both honest; what must NEVER happen is sentinel bytes
@@ -249,7 +280,7 @@ fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
     assert!(ok_runs > 0, "the race never let an honest read through");
     assert!(!is_symlink(&blob), "the real blob must be back in place");
     let out = dir.path().join("quiescent");
-    let outcome = recover(&store, ID, Some(&out), false, &policy, false).unwrap();
+    let outcome = recover(&store, &id, Some(&out), false, &policy, false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(
         std::fs::read(out.join("readme.md")).unwrap(),

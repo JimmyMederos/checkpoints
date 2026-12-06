@@ -1,7 +1,5 @@
-use super::common::{put_blob, put_manifest, put_record, record_json, TempDir};
-use super::support::{
-    assert_never_served, run_bin, sentinel_record_json, store_args, ID, SENTINEL,
-};
+use super::common::{mint_record, put_blob, put_manifest, TempDir};
+use super::support::{assert_never_served, run_bin, sentinel_record_json, store_args, SENTINEL};
 
 // ---------------------------------------------------------------------------
 // Malformed content addresses: typed refusal BEFORE path construction.
@@ -45,16 +43,12 @@ fn malformed_manifest_hash_is_refused_before_path_construction() {
     // path were ever built from it, the sentinel bytes would be read.
     let secret = dir.path().join("secret.txt");
     std::fs::write(&secret, SENTINEL).unwrap();
-    put_record(
-        &store,
-        ID,
-        "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{\"files\":{\"codec_version\":1,\"manifest_hash\":\"../../secret.txt\"}},\"short_serial\":\"0042\"}",
-    );
+    let id = mint_record(&store, "../../secret.txt");
     let args = store_args(&store);
     let args: Vec<&str> = args
         .iter()
         .map(String::as_str)
-        .chain(["--ref", ID])
+        .chain(["--ref", &id])
         .collect();
     let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
@@ -77,14 +71,14 @@ fn malformed_entry_hash_is_counted_typed() {
             "[{{\"path\":\"evil.bin\",\"kind\":\"file\",\"size\":6,\"hash\":\"a/b/c\"}},{{\"path\":\"deep.txt\",\"kind\":\"file\",\"size\":13,\"hash\":\"{good}\"}}]"
         ),
     );
-    put_record(&store, ID, &record_json(&manifest));
+    let id = mint_record(&store, &manifest);
     let out = dir.path().join("rebuilt");
     let args = store_args(&store);
     let out_s = out.display().to_string();
     let args: Vec<&str> = args
         .iter()
         .map(String::as_str)
-        .chain(["--ref", ID, "--out", &out_s])
+        .chain(["--ref", &id, "--out", &out_s])
         .collect();
     let (code, stdout, _stderr) = run_bin(&args, dir.path(), &[]);
     assert_eq!(code, 1, "{stdout}");
