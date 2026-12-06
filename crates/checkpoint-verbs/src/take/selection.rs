@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_reconcile::LiveTreeAuthority;
-use checkpoint_store::Publisher;
 
 use crate::plan::{
     boundary_string, floors_inside_root_for, near_misses_for, realize_restore_boundaries,
@@ -301,14 +301,11 @@ pub(super) fn select_entries(
 /// Reference resolution: a HEAD NAME first, then a record id / hex
 /// serial prefix.
 pub(super) fn resolve_reference(
-    publisher: &Publisher,
+    store: &StorePaths,
     reference: &str,
 ) -> Result<ResolvedReference, checkpoint_format::CheckpointError> {
     use checkpoint_history::heads::HeadStoreReader;
-    let reader = HeadStoreReader::new(
-        &publisher.paths().heads_dir,
-        &publisher.paths().current_file,
-    );
+    let reader = HeadStoreReader::new(&store.heads_dir, &store.current_file);
     if reader.exists(reference).map_err(flatten)? {
         let head = reader.read(reference).map_err(flatten)?;
         let id = checkpoint_format::RecordId::from_json_field(
@@ -320,7 +317,7 @@ pub(super) fn resolve_reference(
             head: Some(reference.to_string()),
         });
     }
-    let id = RecordStoreReader::new(&publisher.paths().records_dir)
+    let id = RecordStoreReader::new(&store.records_dir)
         .resolve(reference)
         .map_err(flatten)?;
     Ok(ResolvedReference {
@@ -333,22 +330,19 @@ pub(super) fn resolve_reference(
 /// `<head>@<record-id>` when a head currently names the resolved record;
 /// `None` for raw serial/id takes (they pin no tip).
 pub(super) fn head_witness(
-    publisher: &Publisher,
+    store: &StorePaths,
     reference: &str,
     resolved_id: &str,
 ) -> Result<Option<String>, checkpoint_format::CheckpointError> {
     use checkpoint_history::heads::HeadStoreReader;
-    let reader = HeadStoreReader::new(
-        &publisher.paths().heads_dir,
-        &publisher.paths().current_file,
-    );
+    let reader = HeadStoreReader::new(&store.heads_dir, &store.current_file);
     if !reader.exists(reference).map_err(flatten)? {
         return Ok(None);
     }
     let head = reader.read(reference).map_err(flatten)?;
     let points_here = json_field_str(&head, "checkpoint_id").is_some_and(|id| id == resolved_id);
     if points_here {
-        Ok(Some(witness_source(&publisher.paths().root, reference)?))
+        Ok(Some(witness_source(&store.root, reference)?))
     } else {
         Ok(None)
     }

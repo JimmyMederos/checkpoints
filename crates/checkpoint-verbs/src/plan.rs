@@ -174,7 +174,12 @@ pub(crate) fn near_misses_for(
 /// (A restore already holds a tip record, so reaching this means the store
 /// changed underneath it or is damaged.)
 pub fn captured_paths(publisher: &Publisher) -> Result<CapturedPaths, CheckpointError> {
-    let paths = publisher.paths();
+    captured_store_paths(publisher.paths())
+}
+
+pub(crate) fn captured_store_paths(
+    paths: &checkpoint_format::layout::StorePaths,
+) -> Result<CapturedPaths, CheckpointError> {
     if let Err(e) = std::fs::metadata(&paths.records_dir) {
         if e.kind() == std::io::ErrorKind::NotFound {
             return Err(error::refusal(
@@ -304,10 +309,29 @@ pub fn build_restore_plan(
     scope: Option<Vec<String>>,
     accept_different_root: bool,
 ) -> Result<PlannedRestore, CheckpointError> {
+    plan_restore(
+        files_payload,
+        target_root,
+        authority,
+        store_root_real,
+        floor_paths,
+        scope,
+        accept_different_root,
+    )
+}
+
+pub(crate) fn plan_restore(
+    files_payload: &JsonValue,
+    target_root: &Path,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
+    store_root_real: Option<&Path>,
+    floor_paths: Vec<PathBuf>,
+    scope: Option<Vec<String>>,
+    accept_different_root: bool,
+) -> Result<PlannedRestore, CheckpointError> {
     // AUTHORITY-BOUND PLANNING: the caller acquires its
     // LiveTreeAuthority FIRST and hands the owned handle here — the plan
     // is derived from the SAME witnessed directory execution will own.
-    // The publisher pins WHICH store the payload came from.
     // The checkpoint side: decoded, C5-validated, scope-checked upstream.
     let manifest = TreeManifest::from_payload(files_payload)?;
 

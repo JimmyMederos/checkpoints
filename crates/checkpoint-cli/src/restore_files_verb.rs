@@ -6,15 +6,17 @@ use std::io::Write;
 use std::path::Path;
 
 use checkpoint_format::error::refusal;
+use checkpoint_format::layout::layout;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_reconcile::announce::{
     render_announcement, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS,
 };
 use checkpoint_reconcile::consequence_json::{announcement_json, assessment_json};
 use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
-use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::RestoreRun;
-use checkpoint_verbs::restore_files::{restore_files, RestoreFilesOutcome, RestoreFilesRequest};
+use checkpoint_verbs::restore_files::{
+    restore_files_from_store, RestoreFilesFromStore, RestoreFilesOutcome,
+};
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
@@ -65,14 +67,13 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         Some(root) => std::path::PathBuf::from(root),
         None => std::env::current_dir()?,
     };
-    let publisher = Publisher::open(&opened.root)?;
 
     // Composite resolution is the history owner's exact `readLane` prelude:
     // current/default for null, then head-first, then record id/serial.
     let resolved = opened.store.resolve(positional_ref).map_err(flatten)?;
     let target_root = checkpoint_capture::walk::lexical_resolve(&root_raw);
-    let outcome = restore_files(&RestoreFilesRequest {
-        publisher: &publisher,
+    let outcome = restore_files_from_store(&RestoreFilesFromStore {
+        store: &layout(&opened.root),
         source_id: &resolved.id,
         source_head: resolved.head.as_deref(),
         reference: positional_ref.unwrap_or(""),

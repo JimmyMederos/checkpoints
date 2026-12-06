@@ -76,13 +76,13 @@ exclude another writer. Keep a store on a local disk; to work on one tree from
 several machines, give each machine its own store.
 
 On macOS, store writes require an APFS volume. `init`, `save` and other
-commands that acquire a store publisher refuse with
+operations that write to the store refuse with
 `store/unsupported-filesystem` (exit 1) before changing anything if the held
 directory reports another filesystem or its type cannot be read. With
 `--json`, `details.filesystem` contains the reported type or `null` when
-unknown. Reading commands such as `heads`, `log`, `show` and `verify` can
-still inspect existing stores on other volumes. A project on exFAT can be
-saved into an APFS store. Support for stores on external exFAT drives is
+unknown. Read-only restore previews and commands such as `heads`, `log`,
+`show` and `verify` can still use existing stores on other volumes. A project
+on exFAT can be saved into an APFS store. Support for stores on external exFAT drives is
 planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
 
 ## Which store, and which directory

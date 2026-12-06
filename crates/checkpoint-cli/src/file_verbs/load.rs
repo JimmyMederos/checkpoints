@@ -1,9 +1,10 @@
 use std::io::Write;
 
+use checkpoint_format::layout::layout;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_store::Publisher;
-use checkpoint_verbs::load::{load_save_file, LoadOutcome, Notice};
+use checkpoint_verbs::interrupted::RestoreRun;
+use checkpoint_verbs::load::{load_from_store, LoadOutcome, Notice};
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
@@ -106,15 +107,14 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         return super::cmd_resolve(parsed, "load", resolution, stdout);
     }
     let (opened, _) = crate::open(parsed)?;
-    let publisher = Publisher::open(&opened.root)?;
     let root = parsed
         .flag("root")
         .map(std::path::PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
     let head = parsed.positional.first().map(String::as_str).unwrap_or("");
     let outcome = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
-        load_save_file(
-            &publisher,
+        load_from_store(
+            &layout(&opened.root),
             now_epoch_ms,
             head,
             Some(&root),
@@ -124,6 +124,7 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
             parsed.flag_bool("accept-different-root"),
             parsed.flag_bool("dry-run"),
             DEFAULT_DELETE_THRESHOLDS,
+            &RestoreRun::default(),
         )
     })?;
     render_load(parsed, &outcome, None, stdout)

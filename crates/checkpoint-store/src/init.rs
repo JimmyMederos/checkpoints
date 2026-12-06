@@ -119,7 +119,9 @@ mod errors;
 use authority::acquire_store_root;
 pub(crate) use authority::normalize_absolute_lexical;
 #[cfg(target_os = "macos")]
-pub(crate) use authority::{open_or_create_writable_store_root, require_apfs_store};
+pub(crate) use authority::open_or_create_writable_store_root;
+#[cfg(target_os = "macos")]
+pub use authority::require_apfs_store;
 pub use config::new_kdf_settings;
 use config::{fresh_config, needs_bootstrap, write_config};
 use errors::{config_unstamped, json_invalid_utf8, kdf_salt_missing, root_identity_changed};
@@ -176,6 +178,11 @@ pub trait InitAuthorityProbe {
     /// witnessed, BEFORE the parent name is re-witnessed and the store-root
     /// component is validated/created.
     fn on_parent_pinned(&self, _parent: &Path) {}
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn filesystem_type(&self, root: &checkpoint_fs::PlatformRootedDir) -> std::io::Result<String> {
+        root.filesystem_type()
+    }
 
     #[cfg(test)]
     fn on_layout_synced(&self) {}
@@ -254,7 +261,7 @@ pub fn init_store_with_probe(
     // ("a/../store") would fail its ambient open on components the
     // normalization legitimately erased. The identity cross-check below
     // still proves both opens saw the same directory.
-    let publisher = Publisher::open(&normalized)?;
+    let publisher = Publisher::open_after_init_admission(&normalized)?;
     // Close the check-to-use window between creating/opening the store root
     // through the parent authority and the publisher's own root open (§4):
     // a name swapped in between must not redirect publication.
@@ -319,72 +326,69 @@ pub fn init_store_with_probe(
             // The 5 s wait is this loop's (config re-read between
             // attempts), not the verbs' `--lock-timeout`: each attempt is a
             // single, immediate try.
-            let outcome =
-                crate::lock::with_lock_waiting(&paths.root, "open-store", None, |_lock| {
-                    // RE-READ UNDER THE LOCK. Whoever held it before us may have
-                    // just created this store, and THEIR config is the
-                    // authoritative one
-                    // (MUTANT:bootstrap-stale-read).
-                    let mut current = load(&publisher)?;
-                    let mut wrote = false;
-                    if needs_bootstrap(current.as_ref()) {
-                        let has_records = {
-                            let reader = checkpoint_history::records::RecordStoreReader::new(
-                                &paths.records_dir,
-                            );
-                            !reader.list_ids().map_err(flatten)?.is_empty()
-                        };
-                        match current.take() {
-                            None => {
-                                // No config to be found. That is a fresh store
-                                // only if nothing else is here: otherwise it is a
-                                // store that LOST its config, and a new one would
-                                // carry a new KDF salt, making every sealed ENV
-                                // value keyed to the old salt unreadable for good.
-                                refuse_unless_only_an_unfinished_init(&paths.root, &root_str)?;
-                                current = Some(write_config(
-                                    &publisher,
-                                    &fresh_config(project_id, root_id, now_epoch_ms())?,
-                                )?);
-                                wrote = true;
-                            }
-                            Some(mut config) => {
-                                // A missing KDF salt is only safe to mint on a store that
-                                // has never written a checkpoint.
-                                let salt_missing = !config
+            let outcome = crate::lock::with_bootstrap_lock(&paths.root, |_lock| {
+                // RE-READ UNDER THE LOCK. Whoever held it before us may have
+                // just created this store, and THEIR config is the
+                // authoritative one
+                // (MUTANT:bootstrap-stale-read).
+                let mut current = load(&publisher)?;
+                let mut wrote = false;
+                if needs_bootstrap(current.as_ref()) {
+                    let has_records = {
+                        let reader =
+                            checkpoint_history::records::RecordStoreReader::new(&paths.records_dir);
+                        !reader.list_ids().map_err(flatten)?.is_empty()
+                    };
+                    match current.take() {
+                        None => {
+                            // No config to be found. That is a fresh store
+                            // only if nothing else is here: otherwise it is a
+                            // store that LOST its config, and a new one would
+                            // carry a new KDF salt, making every sealed ENV
+                            // value keyed to the old salt unreadable for good.
+                            refuse_unless_only_an_unfinished_init(&paths.root, &root_str)?;
+                            current = Some(write_config(
+                                &publisher,
+                                &fresh_config(project_id, root_id, now_epoch_ms())?,
+                            )?);
+                            wrote = true;
+                        }
+                        Some(mut config) => {
+                            // A missing KDF salt is only safe to mint on a store that
+                            // has never written a checkpoint.
+                            let salt_missing = !config
+                                .get("settings")
+                                .and_then(JsonValue::as_object)
+                                .is_some_and(|settings| settings.contains_key("env_key_kdf"));
+                            if salt_missing {
+                                if has_records {
+                                    return Err(kdf_salt_missing(&root_str));
+                                }
+                                let mut settings = config
                                     .get("settings")
                                     .and_then(JsonValue::as_object)
-                                    .is_some_and(|settings| settings.contains_key("env_key_kdf"));
-                                if salt_missing {
-                                    if has_records {
-                                        return Err(kdf_salt_missing(&root_str));
-                                    }
-                                    let mut settings = config
-                                        .get("settings")
-                                        .and_then(JsonValue::as_object)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    settings
-                                        .set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
-                                    config.set("settings", JsonValue::Object(settings));
-                                    config = write_config(&publisher, &config)?;
-                                    wrote = true;
-                                }
-                                // Bring a pre-integrity store under the hash — but ONLY if
-                                // it has no records yet.
-                                if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
-                                    if has_records {
-                                        return Err(config_unstamped(&root_str));
-                                    }
-                                    config = write_config(&publisher, &config)?;
-                                    wrote = true;
-                                }
-                                current = Some(config);
+                                    .cloned()
+                                    .unwrap_or_default();
+                                settings.set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
+                                config.set("settings", JsonValue::Object(settings));
+                                config = write_config(&publisher, &config)?;
+                                wrote = true;
                             }
+                            // Bring a pre-integrity store under the hash — but ONLY if
+                            // it has no records yet.
+                            if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
+                                if has_records {
+                                    return Err(config_unstamped(&root_str));
+                                }
+                                config = write_config(&publisher, &config)?;
+                                wrote = true;
+                            }
+                            current = Some(config);
                         }
                     }
-                    Ok((current, wrote))
-                });
+                }
+                Ok((current, wrote))
+            });
             match outcome {
                 Ok((config, wrote)) => {
                     current = config;

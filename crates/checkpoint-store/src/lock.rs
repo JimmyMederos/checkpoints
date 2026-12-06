@@ -225,6 +225,8 @@ pub struct StoreLock {
     payload: Option<Vec<u8>>,
     notices: Vec<LockNotice>,
     authority: Option<PlatformRootedDir>,
+    #[cfg(target_os = "macos")]
+    bootstrap_admitted: bool,
     lock_witness: Option<checkpoint_fs::RemovalWitness>,
     /// While a waiting acquire is running: when its budget ends. A guard
     /// wait is capped at what is left of it.
@@ -253,6 +255,8 @@ impl StoreLock {
             payload: None,
             notices: Vec::new(),
             authority: None,
+            #[cfg(target_os = "macos")]
+            bootstrap_admitted: false,
             lock_witness: None,
             deadline: None,
         })
@@ -618,7 +622,28 @@ pub fn with_lock_waiting<T>(
     wait: Option<Duration>,
     f: impl FnOnce(&StoreLock) -> Result<T, CheckpointError>,
 ) -> Result<T, CheckpointError> {
-    let mut lock = StoreLock::new(root)?;
+    with_prepared_lock(StoreLock::new(root)?, command, wait, f)
+}
+
+pub(crate) fn with_bootstrap_lock<T>(
+    root: &Path,
+    f: impl FnOnce(&StoreLock) -> Result<T, CheckpointError>,
+) -> Result<T, CheckpointError> {
+    let lock = StoreLock::new(root)?;
+    #[cfg(target_os = "macos")]
+    let lock = StoreLock {
+        bootstrap_admitted: true,
+        ..lock
+    };
+    with_prepared_lock(lock, "open-store", None, f)
+}
+
+fn with_prepared_lock<T>(
+    mut lock: StoreLock,
+    command: &str,
+    wait: Option<Duration>,
+    f: impl FnOnce(&StoreLock) -> Result<T, CheckpointError>,
+) -> Result<T, CheckpointError> {
     lock.acquire_waiting(command, wait)?;
     // Every save and head change holds the store lock while it works: the
     // window in which a restore that starts now must be kept out by the

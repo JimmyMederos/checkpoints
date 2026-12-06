@@ -74,10 +74,15 @@ pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, Checkpo
 /// Store writes need the exclusive rename and directory durability that APFS
 /// provides. Ask the actual held directory, since the path can cross a mount.
 #[cfg(target_os = "macos")]
-pub(crate) fn require_apfs_store(root: &PlatformRootedDir) -> Result<(), CheckpointError> {
+pub fn require_apfs_store(root: &PlatformRootedDir) -> Result<(), CheckpointError> {
+    check_apfs_store(root.filesystem_type())
+}
+
+#[cfg(target_os = "macos")]
+fn check_apfs_store(filesystem_type: std::io::Result<String>) -> Result<(), CheckpointError> {
     use checkpoint_format::{error::refusal, JsonObject, JsonValue};
 
-    let (description, filesystem) = match root.filesystem_type() {
+    let (description, filesystem) = match filesystem_type {
         Ok(name) if name == "apfs" => return Ok(()),
         Ok(name) if !name.is_empty() => (
             format!("the store filesystem is {name:?}"),
@@ -148,11 +153,25 @@ pub(super) fn acquire_store_root(
     // the target volume. An existing store root can be a mount itself.
     #[cfg(target_os = "macos")]
     let mut ancestors = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut pending_admission = expected.is_none();
+    #[cfg(target_os = "macos")]
+    let mut admit = |root: &PlatformRootedDir| {
+        // Stop at the deepest existing directory. A newly created child
+        // is entered without crossing a mount, so it inherits admission.
+        if std::mem::take(&mut pending_admission) {
+            #[cfg(test)]
+            return check_apfs_store(probe.filesystem_type(root));
+            #[cfg(not(test))]
+            return require_apfs_store(root);
+        }
+        Ok(())
+    };
     let parent = acquire_parent_authority(
         &parent_path,
         expected.is_none(),
         #[cfg(target_os = "macos")]
-        ParentSync::Defer(&mut ancestors),
+        ParentSync::Defer(&mut ancestors, &mut admit),
     )?;
     let pinned_identity = parent.identity();
 
@@ -200,7 +219,7 @@ pub(super) fn acquire_store_root(
         },
         None if expected.is_none() => {
             #[cfg(target_os = "macos")]
-            require_apfs_store(&parent)?;
+            admit(&parent)?;
             parent.ensure_dir_all(name)?;
             None
         }
@@ -218,7 +237,7 @@ pub(super) fn acquire_store_root(
     }
     #[cfg(target_os = "macos")]
     {
-        require_apfs_store(&store)?;
+        admit(&store)?;
         // Reopen and verify the ancestor chain with a bounded number of
         // descriptors. Only the identity of each directory was retained.
         let parent_at_name =
@@ -234,7 +253,10 @@ pub(super) fn acquire_store_root(
 
 #[cfg(target_os = "macos")]
 enum ParentSync<'a> {
-    Defer(&'a mut Vec<HandleIdentity>),
+    Defer(
+        &'a mut Vec<HandleIdentity>,
+        &'a mut dyn FnMut(&PlatformRootedDir) -> Result<(), CheckpointError>,
+    ),
     Verify(std::slice::Iter<'a, HandleIdentity>),
 }
 
@@ -347,7 +369,9 @@ fn acquire_parent_authority(
             },
             None if create_missing => {
                 #[cfg(target_os = "macos")]
-                require_apfs_store(&authority)?;
+                if let ParentSync::Defer(_, admit) = &mut sync {
+                    admit(&authority)?;
+                }
                 authority.ensure_dir_all(component)?;
                 enter(&authority, component, None)?
             }
@@ -361,7 +385,7 @@ fn acquire_parent_authority(
         };
         #[cfg(target_os = "macos")]
         match &mut sync {
-            ParentSync::Defer(ancestors) => ancestors.push(authority.identity()),
+            ParentSync::Defer(ancestors, _) => ancestors.push(authority.identity()),
             ParentSync::Verify(ancestors) => {
                 if ancestors.next().copied() != Some(authority.identity()) {
                     return Err(root_identity_changed(

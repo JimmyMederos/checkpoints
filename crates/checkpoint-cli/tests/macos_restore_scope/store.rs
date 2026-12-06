@@ -1,4 +1,4 @@
-use super::{attach_exfat, image_tests_enabled, Project};
+use super::{attach_exfat, crash, image_tests_enabled, Project};
 use crate::macos_support::{ckpt, listing, ok, one_image_test_at_a_time, Scratch};
 use checkpoint_format::{parse_json, JsonObject, JsonValue};
 use std::fs;
@@ -121,6 +121,13 @@ fn save_and_restore_leave_a_store_moved_to_exfat_untouched() {
         &["save", "--root", root, "--store", store_text],
     );
     for verb in ["load", "restore-files"] {
+        let preview = ok(
+            &project.tree,
+            &[verb, "main", "--dry-run", "--store", store_text],
+        );
+        assert!(preview.stdout.contains("src/file"), "{}", preview.stdout);
+        assert_eq!(listing(&store), before);
+        assert_eq!(listing(&project.tree), tree_before);
         assert_refusal(
             &project.tree,
             &[verb, "main", "--yes", "--root", root, "--store", store_text],
@@ -128,6 +135,32 @@ fn save_and_restore_leave_a_store_moved_to_exfat_untouched() {
     }
     assert_eq!(listing(&store), before);
     assert_eq!(listing(&project.tree), tree_before);
+}
+
+#[test]
+fn recovery_previews_read_a_store_moved_to_exfat() {
+    if !image_tests_enabled("recovery_previews_read_a_store_moved_to_exfat") {
+        return;
+    }
+    let _images = one_image_test_at_a_time();
+    for verb in ["load", "restore-files"] {
+        let project = Project::new(verb);
+        fs::write(project.tree.join("src/file"), b"new, unsaved bytes").unwrap();
+        crash(&project, verb, "main", "restore:mid-write");
+        let mount = attach_exfat(&project.scratch);
+        let store = move_store(&project, &mount.0);
+        let store_text = store.to_str().unwrap();
+        let store_before = listing(&store);
+        let tree_before = listing(&project.tree);
+        for resolution in ["--continue", "--abort"] {
+            ok(
+                &project.tree,
+                &[verb, resolution, "--dry-run", "--store", store_text],
+            );
+            assert_eq!(listing(&store), store_before);
+            assert_eq!(listing(&project.tree), tree_before);
+        }
+    }
 }
 
 #[test]
@@ -156,6 +189,13 @@ fn read_only_commands_run_on_a_store_moved_to_exfat() {
     ] {
         ok(&project.tree, &[verb, "--store", store_text]);
     }
+    let preview = checkpoint_store::upgrade_store(&checkpoint_store::UpgradeRequest {
+        root: store.clone(),
+        dry_run: true,
+        repack: true,
+    })
+    .unwrap();
+    assert!(preview.dry_run);
     assert_eq!(listing(&store), before);
 }
 
@@ -212,4 +252,26 @@ fn store_lock_and_journal_writes_refuse_exfat_before_creating_a_root() {
         .unwrap_err();
     assert_eq!(error.code, "store/unsupported-filesystem");
     assert!(listing(&base).is_empty());
+}
+
+#[test]
+fn restore_guard_checks_the_volume_before_creating_any_entries() {
+    use checkpoint_verbs::restore_guard::RestoreGuard;
+
+    if !image_tests_enabled("restore_guard_checks_the_volume_before_creating_any_entries") {
+        return;
+    }
+    let _images = one_image_test_at_a_time();
+    let scratch = Scratch::new("restore-guard-exfat");
+    let mount = attach_exfat(&scratch);
+    let store = mount.0.join("store");
+    fs::create_dir(&store).unwrap();
+    RestoreGuard::probe(&store).unwrap();
+    for result in [
+        RestoreGuard::acquire(&store).map(drop),
+        RestoreGuard::acquire_shared(&store).map(drop),
+    ] {
+        assert_eq!(result.unwrap_err().code, "store/unsupported-filesystem");
+        assert!(listing(&store).is_empty());
+    }
 }
