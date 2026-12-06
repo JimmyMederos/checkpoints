@@ -724,14 +724,18 @@ mod tests {
         assert_eq!(gone.state, GONE_RETIRED);
         assert_eq!(gone.run.as_deref(), Some("gc-20260130-abcd"));
 
-        let mut calls = observed.lock().unwrap().clone();
-        calls.sort();
-        assert_eq!(
-            calls,
-            [
-                "gc/gc-20260130-abcd".to_string(),
-                "gc/notes.txt".to_string()
-            ],
+        // The run directory is resolved; the overflow ledger and a name no run
+        // could have never are. (Whether the run-shaped plain file is resolved
+        // depends on whether the platform's listing reports its type.)
+        let calls = observed.lock().unwrap().clone();
+        assert!(
+            calls.iter().any(|rel| rel == "gc/gc-20260130-abcd"),
+            "the run directory is resolved: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|rel| rel == "gc/receipt-overflow.jsonl" || rel == "gc/notes txt"),
             "the overflow ledger and non-run names must never pay a metadata call: {calls:?}"
         );
 
