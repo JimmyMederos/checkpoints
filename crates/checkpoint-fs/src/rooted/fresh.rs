@@ -173,7 +173,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Sync each proper ancestor of `rel`, deepest first, through the
     /// guarded walk. These directories contain the path's directory entries.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub fn sync_ancestor_directories(&self, mut rel: &str) -> Result<bool, CheckpointError> {
         let mut synced = true;
         // The entry for a newly created directory lives in its parent.
@@ -184,55 +184,46 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(synced)
     }
 
-    /// Ensure `rel` exists and return the parents of any directories this call
-    /// created (shallowest first) so callers can sync them after publication.
-    /// If another writer created the missing chain after the caller observed
-    /// absence, fall back to all proper ancestors of `rel`.
+    /// Ensure `rel` exists for a durable publication, fsyncing each created
+    /// directory's held parent immediately after `mkdir` succeeds (and after
+    /// verifying a directory created concurrently by an `AlreadyExists` race),
+    /// before descending into or placing anything in the new directory.
+    ///
+    /// If the parent fsync fails after this call created the directory, the
+    /// empty directory is removed via `rmdir` so a retry re-runs `mkdir` and
+    /// its parent barrier rather than skipping it. Existing directories incur
+    /// zero extra fsyncs.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn ensure_dir_all_for_publish(
-        &self,
-        rel: &str,
-    ) -> Result<Vec<String>, CheckpointError> {
-        let mut created_parents = Vec::new();
-        self.ensure_dir_all_with(
+    pub fn ensure_dir_all_for_publish(&self, rel: &str) -> Result<bool, CheckpointError> {
+        let mut synced = true;
+        self.ensure_dir_all_inner(
             rel,
             |_, _| Ok(()),
-            |_, path| {
-                created_parents.push(path[..path.len() - 1].join("/"));
+            |parent, path, created| {
+                let (name, ancestors) = path.split_last().expect("mkdir has a child name");
+                let parent_rel = ancestors.join("/");
+                let label = if parent_rel.is_empty() {
+                    "<root>"
+                } else {
+                    parent_rel.as_str()
+                };
+                match parent.sync_dir() {
+                    Ok(did_sync) => {
+                        synced &= did_sync;
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if created {
+                            // Remove the empty directory this call just created
+                            // so a retry does not treat an unsynced shard as
+                            // already durable. rmdir only removes empty dirs.
+                            let _ = parent.remove_dir(OsStr::new(name));
+                        }
+                        Err(io_err(err, "sync dir", label))
+                    }
+                }
             },
         )?;
-        if created_parents.is_empty() {
-            let mut cur = rel;
-            while !cur.is_empty() {
-                cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
-                created_parents.push(cur.to_string());
-            }
-            created_parents.reverse();
-        }
-        Ok(created_parents)
-    }
-
-    /// Sync the parent of each directory created during a publication, deepest
-    /// first, through the authority's guarded walk. Empty when every directory
-    /// already existed (zero extra syscalls on the hot path).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn sync_created_parents(&self, parents: &[String]) -> Result<bool, CheckpointError> {
-        let mut synced = true;
-        for parent in parents.iter().rev() {
-            let dir = if parent.is_empty() {
-                self.root_handle_clone()?
-            } else {
-                let components = validate_rel_path(parent)?;
-                self.walk(&components, parent)?.ok_or_else(|| {
-                    io_err(
-                        io::Error::from(io::ErrorKind::NotFound),
-                        "open directory to sync",
-                        parent,
-                    )
-                })?
-            };
-            synced &= dir.sync_dir().map_err(|e| io_err(e, "sync dir", parent))?;
-        }
         Ok(synced)
     }
 }

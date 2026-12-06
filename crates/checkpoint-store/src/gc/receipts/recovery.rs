@@ -461,15 +461,15 @@ fn salvage_pack(
                 ]),
             ));
         };
-        // Let promote_noreplace create missing shard directories so it tracks
-        // and syncs their parent directories before returning.
+        // Let promote_noreplace create missing shard directories so it syncs
+        // their parent at mkdir time before renaming the salvaged file in.
         match authority
             .stage_publication("tmp", "gc-salvage", &bytes, PublishOptions::DURABLE)?
             .promote_noreplace(&parent, &id, PublishOptions::DURABLE)
         {
             Ok(_) => {}
             // Filled meanwhile: the address names the content, but its
-            // directory entry and shard parent may still need syncing.
+            // destination directory and staging parent may still need syncing.
             Err(error) if is_already_exists_code(error.code) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 reused_parents.insert(parent);
@@ -547,8 +547,9 @@ fn entry_bytes_verified(
 }
 
 /// Confirm directory durability for canonical targets already visible from an
-/// interrupted recovery attempt (or concurrent publish), including any parent
-/// directories that may have been created before the earlier failure.
+/// interrupted recovery attempt (or concurrent publish): sync each destination
+/// directory and `tmp/` (plus destination ancestors on macOS, where promotions
+/// sync ancestors after rename rather than at mkdir time).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sync_reused_targets(
     authority: &PlatformRootedDir,
@@ -557,26 +558,10 @@ fn sync_reused_targets(
     if parents.is_empty() {
         return Ok(());
     }
-    let mut ancestors = std::collections::BTreeSet::new();
     for parent in parents {
         authority.sync_directory(parent)?;
-        let mut rel = parent.as_str();
-        while !rel.is_empty() {
-            rel = rel.rsplit_once('/').map_or("", |(up, _)| up);
-            ancestors.insert(rel.to_string());
-        }
-    }
-    let mut ordered: Vec<&str> = ancestors.iter().map(String::as_str).collect();
-    ordered.sort_by_key(|rel| {
-        let depth = if rel.is_empty() {
-            0
-        } else {
-            rel.matches('/').count() + 1
-        };
-        std::cmp::Reverse(depth)
-    });
-    for ancestor in ordered {
-        authority.sync_directory(ancestor)?;
+        #[cfg(target_os = "macos")]
+        authority.sync_ancestor_directories(parent)?;
     }
     authority.sync_directory_if_present("tmp")?;
     Ok(())

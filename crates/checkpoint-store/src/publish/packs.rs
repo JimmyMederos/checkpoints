@@ -367,7 +367,12 @@ impl Publisher {
             crate::seam::crash_point("save:pack-synced-unrenamed");
         }
         if state.created.is_none() {
-            state.created = Some(self.root.metadata(PACK_DIR)?.is_none());
+            let absent = self.root.metadata(PACK_DIR)?.is_none();
+            #[cfg(target_os = "linux")]
+            if absent {
+                self.root.ensure_dir_all_for_publish(PACK_DIR)?;
+            }
+            state.created = Some(absent);
         }
         let file_name = format!("{}.pack", pack.name);
         self.promote_pack(

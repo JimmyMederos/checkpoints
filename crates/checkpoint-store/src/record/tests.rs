@@ -432,20 +432,26 @@ fn mint_into_new_shard_syncs_records_parent() {
     use std::sync::{Arc, Mutex};
 
     let root = TempRoot::new("new-record-shard-sync");
+    let records_dir = root.0.join("records");
+    let tmp_dir = root.0.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
+    let tmp_id = StdRootedDir::open(&tmp_dir).unwrap().identity();
     let publisher = root.publisher();
     let writer = RecordWriter::new(&publisher);
     let args = MintArgs::new("p", "r", "2026-08-20T00:00:00.000Z");
     let id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
-    let records_dir = root.0.join("records");
     let shard_dir = records_dir.join(id.shard());
     assert!(!shard_dir.exists());
-    let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
 
+    let owner = std::thread::current().id();
     let synced = Arc::new(Mutex::new(Vec::new()));
     let _hook = observe({
         let synced = Arc::clone(&synced);
         move |dir| {
-            synced.lock().unwrap().push(dir);
+            if std::thread::current().id() == owner {
+                synced.lock().unwrap().push(dir);
+            }
             Ok(())
         }
     });
@@ -453,19 +459,7 @@ fn mint_into_new_shard_syncs_records_parent() {
     let minted = writer.mint(&args).unwrap();
     assert!(minted.created);
     let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
-    let synced = synced.lock().unwrap();
-    let shard_pos = synced
-        .iter()
-        .position(|&dir| dir == shard_id)
-        .expect("new record shard must be synced");
-    let records_pos = synced
-        .iter()
-        .position(|&dir| dir == records_id)
-        .expect("records/ parent must be synced when creating a new shard");
-    assert!(
-        shard_pos < records_pos,
-        "shard must be synced before records/ parent: {synced:?}"
-    );
+    assert_eq!(*synced.lock().unwrap(), vec![records_id, shard_id, tmp_id]);
 }
 
 #[cfg(target_os = "linux")]
@@ -477,8 +471,11 @@ fn publish_bytes_into_new_shard_syncs_objects_parent() {
 
     let root = TempRoot::new("new-object-shard-sync");
     let objects_dir = root.0.join("objects");
+    let tmp_dir = root.0.join("tmp");
     std::fs::create_dir_all(&objects_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
     let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let tmp_id = StdRootedDir::open(&tmp_dir).unwrap().identity();
     let publisher = root.publisher();
 
     let bytes = b"payload into brand new shard";
@@ -486,11 +483,14 @@ fn publish_bytes_into_new_shard_syncs_objects_parent() {
     let shard_dir = objects_dir.join(&expected_hash[..2]);
     assert!(!shard_dir.exists());
 
+    let owner = std::thread::current().id();
     let synced = Arc::new(Mutex::new(Vec::new()));
     let _hook = observe({
         let synced = Arc::clone(&synced);
         move |dir| {
-            synced.lock().unwrap().push(dir);
+            if std::thread::current().id() == owner {
+                synced.lock().unwrap().push(dir);
+            }
             Ok(())
         }
     });
@@ -498,99 +498,227 @@ fn publish_bytes_into_new_shard_syncs_objects_parent() {
     let receipt = publisher.publish_bytes("blob", bytes).unwrap();
     assert!(!receipt.deduped);
     let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
-    let synced = synced.lock().unwrap();
-    let shard_pos = synced
-        .iter()
-        .position(|&dir| dir == shard_id)
-        .expect("new object shard must be synced");
-    let objects_pos = synced
-        .iter()
-        .position(|&dir| dir == objects_id)
-        .expect("objects/ parent must be synced when creating a new shard");
-    assert!(
-        shard_pos < objects_pos,
-        "shard must be synced before objects/ parent: {synced:?}"
-    );
+    assert_eq!(*synced.lock().unwrap(), vec![objects_id, shard_id, tmp_id]);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn publishing_into_existing_shard_causes_no_extra_parent_sync() {
+fn publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create() {
     use checkpoint_fs::directory_sync_test::observe;
     use checkpoint_fs::StdRootedDir;
     use std::sync::{Arc, Mutex};
 
-    let root = TempRoot::new("existing-shard-no-parent-sync");
+    let root = TempRoot::new("fsync-counts-matrix");
     let records_dir = root.0.join("records");
     let objects_dir = root.0.join("objects");
     let tmp_dir = root.0.join("tmp");
     std::fs::create_dir_all(&objects_dir).unwrap();
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
-    let args = MintArgs::new("p", "r", "2026-08-20T00:00:01.000Z");
-    let record_id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
-    let record_shard_dir = records_dir.join(record_id.shard());
-    std::fs::create_dir_all(&record_shard_dir).unwrap();
-
-    let bytes = b"payload into existing shard";
-    let object_hash = sha256_hex(bytes);
-    let object_shard_dir = objects_dir.join(&object_hash[..2]);
-    std::fs::create_dir_all(&object_shard_dir).unwrap();
-
     let root_id = StdRootedDir::open(&root.0).unwrap().identity();
     let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
     let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
-    let record_shard_id = StdRootedDir::open(&record_shard_dir).unwrap().identity();
-    let object_shard_id = StdRootedDir::open(&object_shard_dir).unwrap().identity();
+    let tmp_id = StdRootedDir::open(&tmp_dir).unwrap().identity();
 
     let publisher = root.publisher();
     let writer = RecordWriter::new(&publisher);
 
+    let rec1 = MintArgs::new("p", "r", "2026-08-20T00:00:01.000Z");
+    let rec1_id = compute_id(&rec1.draft(RESERVED_TIMELINE_ID)).unwrap();
+    let mut rec2_ts = String::new();
+    for i in 1u32..10_000 {
+        let candidate = format!("2026-08-20T00:00:01.{i:03}Z");
+        let probe = MintArgs::new("p", "r", &candidate);
+        if compute_id(&probe.draft(RESERVED_TIMELINE_ID))
+            .unwrap()
+            .shard()
+            == rec1_id.shard()
+        {
+            rec2_ts = candidate;
+            break;
+        }
+    }
+    assert!(!rec2_ts.is_empty(), "found sibling record in same shard");
+    let rec2 = MintArgs::new("p", "r", &rec2_ts);
+
+    let obj1 = b"first blob for fsync count matrix".to_vec();
+    let obj1_hash = sha256_hex(&obj1);
+    let obj2 = (1u32..10_000)
+        .map(|i| format!("sibling blob #{i}").into_bytes())
+        .find(|bytes| sha256_hex(bytes)[..2] == obj1_hash[..2])
+        .expect("found sibling blob in same shard");
+
+    let owner = std::thread::current().id();
     let synced = Arc::new(Mutex::new(Vec::new()));
     let _hook = observe({
         let synced = Arc::clone(&synced);
         move |dir| {
-            synced.lock().unwrap().push(dir);
+            if std::thread::current().id() == owner {
+                synced.lock().unwrap().push(dir);
+            }
             Ok(())
         }
     });
+    let take = || std::mem::take(&mut *synced.lock().unwrap());
 
-    assert!(writer.mint(&args).unwrap().created);
-    assert!(!publisher.publish_bytes("blob", bytes).unwrap().deduped);
+    // 1. mint creating a new shard: records/, shard, tmp (3 fsyncs = main + 1).
+    assert!(writer.mint(&rec1).unwrap().created);
+    let rec_shard_id = StdRootedDir::open(&records_dir.join(rec1_id.shard()))
+        .unwrap()
+        .identity();
+    assert_eq!(take(), vec![records_id, rec_shard_id, tmp_id]);
 
-    let synced = synced.lock().unwrap();
-    assert!(synced.contains(&record_shard_id));
-    assert!(synced.contains(&object_shard_id));
-    assert!(
-        !synced.contains(&records_id),
-        "existing record shard must not sync records/"
-    );
-    assert!(
-        !synced.contains(&objects_id),
-        "existing object shard must not sync objects/"
-    );
-    assert!(
-        !synced.contains(&root_id),
-        "existing shards must not sync store root"
-    );
+    // 2. mint new record into existing shard: shard, tmp (2 fsyncs = main).
+    assert!(writer.mint(&rec2).unwrap().created);
+    assert_eq!(take(), vec![rec_shard_id, tmp_id]);
+
+    // 3. mint reused record in existing shard: shard, tmp (2 fsyncs = main).
+    assert!(!writer.mint(&rec1).unwrap().created);
+    assert_eq!(take(), vec![rec_shard_id, tmp_id]);
+
+    // 4. publish_bytes creating a new shard: objects/, shard, tmp (3 fsyncs = main + 1).
+    assert!(!publisher.publish_bytes("blob", &obj1).unwrap().deduped);
+    let obj_shard_id = StdRootedDir::open(&objects_dir.join(&obj1_hash[..2]))
+        .unwrap()
+        .identity();
+    assert_eq!(take(), vec![objects_id, obj_shard_id, tmp_id]);
+
+    // 5. publish_bytes new object into existing shard: shard, tmp (2 fsyncs = main).
+    assert!(!publisher.publish_bytes("blob", &obj2).unwrap().deduped);
+    assert_eq!(take(), vec![obj_shard_id, tmp_id]);
+
+    // 6. publish_bytes reused object in existing shard: shard, tmp (2 fsyncs = main).
+    assert!(publisher.publish_bytes("blob", &obj1).unwrap().deduped);
+    let reused = take();
+    assert_eq!(reused, vec![obj_shard_id, tmp_id]);
+    assert!(!reused.contains(&root_id));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn reused_publication_syncs_shard_parent_after_failed_parent_sync() {
+fn interrupted_creation_after_mkdir_has_already_synced_shard_parent() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::{PublishOptions, StdRootedDir};
+    use std::sync::{Arc, Mutex};
+
+    let root = TempRoot::new("interrupted-after-mkdir");
+    let records_dir = root.0.join("records");
+    let objects_dir = root.0.join("objects");
+    let tmp_dir = root.0.join("tmp");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
+    let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let tmp_id = StdRootedDir::open(&tmp_dir).unwrap().identity();
+    let publisher = root.publisher();
+    let writer = RecordWriter::new(&publisher);
+
+    let owner = std::thread::current().id();
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let _hook = observe({
+        let synced = Arc::clone(&synced);
+        move |dir| {
+            if std::thread::current().id() == owner {
+                synced.lock().unwrap().push(dir);
+            }
+            Ok(())
+        }
+    });
+    let take = || std::mem::take(&mut *synced.lock().unwrap());
+
+    // (a) Interrupted promotion into a new records/<hh> shard: inject a rename
+    //     failure (EISDIR via a blocker directory planted in on_pre_promote)
+    //     after mkdir and verify records/ was already synced.
+    let args = MintArgs::new("p", "r", "2026-08-20T00:00:03.000Z");
+    let rec_id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
+    let rec_shard_rel = format!("records/{}", rec_id.shard());
+    let rec_final = format!("{}.json", rec_id.as_str());
+    let rec_blocker = records_dir.join(rec_id.shard()).join(&rec_final);
+    assert!(!records_dir.join(rec_id.shard()).exists());
+
+    let staged = publisher
+        .rooted()
+        .stage_publication("tmp", "record", b"{}", PublishOptions::DURABLE)
+        .unwrap();
+    let err = staged
+        .promote(
+            &rec_shard_rel,
+            &rec_final,
+            PublishOptions {
+                on_pre_promote: Some(&|| {
+                    std::fs::create_dir(&rec_blocker).unwrap();
+                }),
+                ..PublishOptions::DURABLE
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "EISDIR", "{err}");
+    assert_eq!(take(), vec![records_id]);
+    std::fs::remove_dir(&rec_blocker).unwrap();
+
+    // A later mint into the now-existing shard needs only shard + tmp.
+    assert!(writer.mint(&args).unwrap().created);
+    let rec_shard_id = StdRootedDir::open(&records_dir.join(rec_id.shard()))
+        .unwrap()
+        .identity();
+    assert_eq!(take(), vec![rec_shard_id, tmp_id]);
+
+    // (b) Same for a new objects/<hh> shard.
+    let bytes = b"payload for interrupted object shard mkdir";
+    let obj_hash = sha256_hex(bytes);
+    let obj_shard_rel = format!("objects/{}", &obj_hash[..2]);
+    let obj_blocker = objects_dir.join(&obj_hash[..2]).join(&obj_hash);
+    assert!(!objects_dir.join(&obj_hash[..2]).exists());
+
+    let staged = publisher
+        .rooted()
+        .stage_publication("tmp", "blob", bytes, PublishOptions::DURABLE)
+        .unwrap();
+    let err = staged
+        .promote(
+            &obj_shard_rel,
+            &obj_hash,
+            PublishOptions {
+                on_pre_promote: Some(&|| {
+                    std::fs::create_dir(&obj_blocker).unwrap();
+                }),
+                ..PublishOptions::DURABLE
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "EISDIR", "{err}");
+    assert_eq!(take(), vec![objects_id]);
+    std::fs::remove_dir(&obj_blocker).unwrap();
+
+    assert!(!publisher.publish_bytes("blob", bytes).unwrap().deduped);
+    let obj_shard_id = StdRootedDir::open(&objects_dir.join(&obj_hash[..2]))
+        .unwrap()
+        .identity();
+    assert_eq!(take(), vec![obj_shard_id, tmp_id]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_parent_sync_at_mkdir_refuses_before_rename_and_retries_cleanly() {
     use checkpoint_fs::directory_sync_test::observe;
     use checkpoint_fs::StdRootedDir;
     use std::io;
     use std::sync::{Arc, Mutex};
 
-    // (a) RecordWriter::mint retry after EIO on records/
+    // (a) RecordWriter::mint retry after EIO on records/ at mkdir time
     {
         let root = TempRoot::new("retry-records-parent");
         let records_dir = root.0.join("records");
+        let tmp_dir = root.0.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
         let records_id = StdRootedDir::open(&records_dir).unwrap().identity();
+        let tmp_id = StdRootedDir::open(&tmp_dir).unwrap().identity();
         let publisher = root.publisher();
         let writer = RecordWriter::new(&publisher);
         let args = MintArgs::new("p", "r", "2026-08-20T00:00:02.000Z");
+        let id = compute_id(&args.draft(RESERVED_TIMELINE_ID)).unwrap();
+        let shard_dir = records_dir.join(id.shard());
 
         let attempts = Arc::new(AtomicU64::new(0));
         let hook = observe({
@@ -604,31 +732,42 @@ fn reused_publication_syncs_shard_parent_after_failed_parent_sync() {
             }
         });
         assert_eq!(writer.mint(&args).unwrap_err().code, "EIO");
-        // Retry sees the visible record and must still sync records/.
+        assert!(
+            !shard_dir.exists(),
+            "empty shard removed on parent-sync EIO"
+        );
         assert_eq!(writer.mint(&args).unwrap_err().code, "EIO");
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         drop(hook);
 
+        let owner = std::thread::current().id();
         let synced = Arc::new(Mutex::new(Vec::new()));
         let _hook = observe({
             let synced = Arc::clone(&synced);
             move |dir| {
-                synced.lock().unwrap().push(dir);
+                if std::thread::current().id() == owner {
+                    synced.lock().unwrap().push(dir);
+                }
                 Ok(())
             }
         });
-        assert!(!writer.mint(&args).unwrap().created);
-        assert!(synced.lock().unwrap().contains(&records_id));
+        assert!(writer.mint(&args).unwrap().created);
+        let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+        assert_eq!(*synced.lock().unwrap(), vec![records_id, shard_id, tmp_id]);
     }
 
-    // (b) publish_bytes retry after EIO on objects/
+    // (b) publish_bytes retry after EIO on objects/ at mkdir time
     {
         let root = TempRoot::new("retry-objects-parent");
         let objects_dir = root.0.join("objects");
+        let tmp_dir = root.0.join("tmp");
         std::fs::create_dir_all(&objects_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
         let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+        let tmp_id = StdRootedDir::open(&tmp_dir).unwrap().identity();
         let publisher = root.publisher();
         let bytes = b"retry payload after objects parent eio";
+        let shard_dir = objects_dir.join(&sha256_hex(bytes)[..2]);
 
         let attempts = Arc::new(AtomicU64::new(0));
         let hook = observe({
@@ -645,7 +784,10 @@ fn reused_publication_syncs_shard_parent_after_failed_parent_sync() {
             publisher.publish_bytes("blob", bytes).unwrap_err().code,
             "EIO"
         );
-        // Retry hits dedup and must still sync objects/.
+        assert!(
+            !shard_dir.exists(),
+            "empty shard removed on parent-sync EIO"
+        );
         assert_eq!(
             publisher.publish_bytes("blob", bytes).unwrap_err().code,
             "EIO"
@@ -653,15 +795,19 @@ fn reused_publication_syncs_shard_parent_after_failed_parent_sync() {
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         drop(hook);
 
+        let owner = std::thread::current().id();
         let synced = Arc::new(Mutex::new(Vec::new()));
         let _hook = observe({
             let synced = Arc::clone(&synced);
             move |dir| {
-                synced.lock().unwrap().push(dir);
+                if std::thread::current().id() == owner {
+                    synced.lock().unwrap().push(dir);
+                }
                 Ok(())
             }
         });
-        assert!(publisher.publish_bytes("blob", bytes).unwrap().deduped);
-        assert!(synced.lock().unwrap().contains(&objects_id));
+        assert!(!publisher.publish_bytes("blob", bytes).unwrap().deduped);
+        let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+        assert_eq!(*synced.lock().unwrap(), vec![objects_id, shard_id, tmp_id]);
     }
 }

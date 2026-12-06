@@ -841,7 +841,7 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
         panic!("expected a single-object shard in fixture");
     };
 
-    // (a) Clean salvage into a new shard syncs the shard before objects/.
+    // (a) Clean salvage into a new shard syncs objects/ at mkdir time, before the shard.
     {
         let root = fixture();
         let (intact, intact_path, shard_dir) = absent_reachable_shard(&root);
@@ -854,11 +854,14 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
         let objects_id = StdRootedDir::open(&root.join("objects"))
             .unwrap()
             .identity();
+        let owner = std::thread::current().id();
         let synced = Arc::new(Mutex::new(Vec::new()));
         let _hook = observe({
             let synced = Arc::clone(&synced);
             move |dir| {
-                synced.lock().unwrap().push(dir);
+                if std::thread::current().id() == owner {
+                    synced.lock().unwrap().push(dir);
+                }
                 Ok(())
             }
         });
@@ -866,24 +869,24 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
         gc_once(&root).unwrap();
         let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
         let synced = synced.lock().unwrap();
-        let shard_pos = synced
-            .iter()
-            .position(|&dir| dir == shard_id)
-            .expect("salvaged shard must be synced");
         let objects_pos = synced
             .iter()
             .position(|&dir| dir == objects_id)
             .expect("objects/ parent must be synced for new salvaged shard");
-        assert!(shard_pos < objects_pos);
+        let shard_pos = synced
+            .iter()
+            .position(|&dir| dir == shard_id)
+            .expect("salvaged shard must be synced");
+        assert!(objects_pos < shard_pos);
         assert_eq!(std::fs::read(&intact_path).unwrap(), intact);
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // (b) EIO on objects/ blocks both the first salvage and a retry where the
-    //     salvaged file is already visible, until objects/ actually syncs.
+    // (b) EIO on objects/ at mkdir time refuses before rename (cleaning up the
+    //     empty shard) so retries still cross the objects/ barrier.
     {
         let root = fixture();
-        let (intact, target, _shard_dir) = absent_reachable_shard(&root);
+        let (intact, target, shard_dir) = absent_reachable_shard(&root);
         let doomed = b"rotted entry for retry test\n".to_vec();
         let (good, name) = checkpoint_cas::pack::encode_pack(&[(&intact, 1_000), (&doomed, 1_000)]);
         let mut rotted = good;
@@ -906,26 +909,80 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
         });
 
         assert_eq!(gc_once(&root).unwrap_err().code, "EIO");
-        assert_eq!(std::fs::read(&target).unwrap(), intact);
+        assert!(!target.exists());
+        assert!(!shard_dir.exists());
         assert!(!root.join("gc/gc-salvage-retry/done.json").exists());
 
-        // Retry sees the visible target and must still refuse while objects/ fails.
         assert_eq!(gc_once(&root).unwrap_err().code, "EIO");
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         drop(hook);
 
+        let owner = std::thread::current().id();
         let synced = Arc::new(Mutex::new(Vec::new()));
         let _hook = observe({
             let synced = Arc::clone(&synced);
             move |dir| {
-                synced.lock().unwrap().push(dir);
+                if std::thread::current().id() == owner {
+                    synced.lock().unwrap().push(dir);
+                }
                 Ok(())
             }
         });
         gc_once(&root).unwrap();
-        assert!(synced.lock().unwrap().contains(&objects_id));
+        let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+        let synced = synced.lock().unwrap();
+        let objects_pos = synced.iter().position(|&d| d == objects_id).unwrap();
+        let shard_pos = synced.iter().position(|&d| d == shard_id).unwrap();
+        assert!(objects_pos < shard_pos);
         assert_eq!(std::fs::read(&target).unwrap(), intact);
         assert!(root.join("gc/gc-salvage-retry/done.json").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // (c) EIO on the shard itself (after rename) leaves the salvaged file
+    //     visible; retry re-syncs the shard without extra objects/ syncs.
+    {
+        let root = fixture();
+        let (intact, target, shard_dir) = absent_reachable_shard(&root);
+        let doomed = b"rotted entry for shard-retry test\n".to_vec();
+        let (good, name) = checkpoint_cas::pack::encode_pack(&[(&intact, 1_000), (&doomed, 1_000)]);
+        let mut rotted = good;
+        rotted[header + entry_header + intact.len() + entry_header] ^= 0xff;
+        strand_pack(&root, "gc-salvage-shard-retry", &name, &rotted);
+
+        let objects_id = StdRootedDir::open(&root.join("objects"))
+            .unwrap()
+            .identity();
+        let fail_shard = shard_dir.clone();
+        let hook = observe(move |dir| {
+            if let Ok(opened) = StdRootedDir::open(&fail_shard) {
+                if dir == opened.identity() {
+                    return Err(io::Error::from_raw_os_error(5)); // EIO
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(gc_once(&root).unwrap_err().code, "EIO");
+        assert_eq!(std::fs::read(&target).unwrap(), intact);
+        drop(hook);
+
+        let shard_id = StdRootedDir::open(&shard_dir).unwrap().identity();
+        let owner = std::thread::current().id();
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let _hook = observe({
+            let synced = Arc::clone(&synced);
+            move |dir| {
+                if std::thread::current().id() == owner {
+                    synced.lock().unwrap().push(dir);
+                }
+                Ok(())
+            }
+        });
+        gc_once(&root).unwrap();
+        let synced = synced.lock().unwrap();
+        assert!(synced.contains(&shard_id));
+        assert!(!synced.contains(&objects_id));
+        assert!(root.join("gc/gc-salvage-shard-retry/done.json").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
