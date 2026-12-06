@@ -335,6 +335,9 @@ fn imported_interrupted_workspace_reports_guidance_without_macos_recovery_comman
             text.stdout
         );
         assert!(!text.stdout.contains("ckpt ws"), "{}", text.stdout);
+        let listed = json(&ok(&scratch.0, &["ws", "list", "--json"]));
+        let listed_row = &field(&listed, "workspaces").as_array().unwrap()[0];
+        assert_eq!(field(listed_row, "health").as_str(), Some(state));
         let refused = ckpt(&scratch.0, &["ws", "release", &row.name, "--json"]);
         assert_refusal(&refused, 1, "ws/not-ready");
         assert_eq!(listing(&store.join("workspaces")), before);

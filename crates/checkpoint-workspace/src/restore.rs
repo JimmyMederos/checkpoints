@@ -467,7 +467,7 @@ fn owned_by_me(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let me = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        let me = checkpoint_fs::account::effective_uid();
         std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && Some(m.uid()) == me)
     }
     #[cfg(not(unix))]
@@ -607,7 +607,7 @@ fn parent_blocker(parent: &Path) -> Option<Blocker> {
     {
         use std::os::unix::fs::MetadataExt;
         let mode = meta.mode();
-        let me = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        let me = checkpoint_fs::account::effective_uid();
         let foreign_owner = me.is_some_and(|me| meta.uid() != me && meta.uid() != 0);
         let world_renames = mode & 0o002 != 0 && mode & 0o1000 == 0;
         if foreign_owner || world_renames {
