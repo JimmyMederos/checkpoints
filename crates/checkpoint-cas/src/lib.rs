@@ -285,20 +285,17 @@ impl BlobReader {
             };
             let kind = match kind {
                 Ok(checkpoint_fs::EntryKind::Unknown) => {
-                    if let Some(authority) = &self.authority {
-                        match authority.metadata(&format!("{PACK_DIR}/{file_name}")) {
-                            Ok(Some(meta)) => Ok(meta.kind),
-                            // Merged away between the listing and metadata.
-                            Ok(None) => continue,
-                            Err(error) => Err(format!("i/o error: {error}")),
-                        }
-                    } else {
-                        let path = self.paths.objects_dir.join("pack").join(&file_name);
-                        match fs::symlink_metadata(&path) {
-                            Ok(meta) => Ok(checkpoint_fs::EntryKind::from(meta.file_type())),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                            Err(e) => Err(format!("i/o error: {e}")),
-                        }
+                    let Some(authority) = &self.authority else {
+                        unreachable!(
+                            "EntryKind::Unknown is only produced by rooted directory listings; \
+                             std::fs::DirEntry::file_type() resolves DT_UNKNOWN"
+                        );
+                    };
+                    match authority.metadata(&format!("{PACK_DIR}/{file_name}")) {
+                        Ok(Some(meta)) => Ok(meta.kind),
+                        // Merged away between the listing and metadata.
+                        Ok(None) => continue,
+                        Err(error) => Err(format!("i/o error: {error}")),
                     }
                 }
                 other => other,

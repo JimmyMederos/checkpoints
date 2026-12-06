@@ -190,6 +190,178 @@ fn gc_receipt_prune_works_under_dt_unknown() {
 }
 
 #[test]
+fn gc_receipt_prune_records_metadata_failure_as_skipped_without_failing_sweep() {
+    use checkpoint_fs::dt_unknown_test::on_metadata;
+
+    // Part 1: metadata failure on an old run directory during survey skips
+    // that run without failing the completed sweep, and still prunes healthy
+    // overflow runs.
+    {
+        let root = support::fixture();
+        let (orphan_record, orphan_blob) = support::add_orphans(&root);
+        for i in 0..10 {
+            let run = format!("gc-2026010100000{i}000-0000000{i}");
+            let dir = root.join("gc").join(&run);
+            std::fs::create_dir_all(dir.join("removals")).unwrap();
+            let fake_hash = format!("{i:064x}");
+            std::fs::write(
+                dir.join("swept.jsonl"),
+                format!(
+                    "{{\"kind\":\"blob\",\"id\":\"{fake_hash}\",\"present\":true,\"bytes\":12}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("done.json"),
+                format!(
+                    "{{\"record_type\":\"checkpoint-gc-run\",\"run\":\"{run}\",\"finished_at\":\"2026-01-01T00:00:{i:02}.000Z\"}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("gc/receipt-overflow.jsonl"), b"").unwrap();
+        let blocked_run = "gc-20260101000000000-00000000";
+        let blocked_rel = format!("gc/{blocked_run}");
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let _unknown = force_unknown_entries();
+        let _meta = on_metadata(move |rel| {
+            // pending_runs() scans gc/ once before the sweep (call 0); inject
+            // EACCES on the post-sweep prune::survey() lookup (call 1+).
+            if rel == blocked_rel && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES during prune survey",
+                ));
+            }
+            Ok(())
+        });
+
+        let outcome = gc(&root, true);
+        assert!(!orphan_record.exists(), "sweep must have run and succeeded");
+        assert!(!orphan_blob.exists(), "sweep must have run and succeeded");
+        assert!(
+            root.join("gc").join(blocked_run).is_dir(),
+            "unreadable run must stay untouched"
+        );
+        let retention = outcome
+            .payload
+            .get("sweep")
+            .and_then(JsonValue::as_object)
+            .and_then(|s| s.get("receipt_retention"))
+            .and_then(JsonValue::as_object)
+            .unwrap();
+        let skipped = retention
+            .get("skipped")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            skipped.iter().any(|row| {
+                let obj = row.as_object().unwrap();
+                obj.get("run") == Some(&JsonValue::from(blocked_run))
+                    && obj.get("reason") == Some(&JsonValue::from("unreadable-receipts"))
+            }),
+            "expected survey metadata error to be recorded as skipped: {retention:?}"
+        );
+        let pruned = retention
+            .get("pruned")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            pruned.len(),
+            2,
+            "healthy overflow runs must still be pruned: {retention:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Part 2: metadata failure inside removal_plan on an overflow run's child
+    // records that run as skipped (untouched, unledgered) without failing gc,
+    // while pruning healthy sibling overflow runs.
+    {
+        let root = support::fixture();
+        for i in 0..9 {
+            let run = format!("gc-2026010100000{i}000-0000000{i}");
+            let dir = root.join("gc").join(&run);
+            std::fs::create_dir_all(dir.join("removals")).unwrap();
+            let fake_hash = format!("{i:064x}");
+            std::fs::write(
+                dir.join("swept.jsonl"),
+                format!(
+                    "{{\"kind\":\"blob\",\"id\":\"{fake_hash}\",\"present\":true,\"bytes\":12}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("removals").join(format!("blob-{fake_hash}")), b"").unwrap();
+            std::fs::write(
+                dir.join("done.json"),
+                format!(
+                    "{{\"record_type\":\"checkpoint-gc-run\",\"run\":\"{run}\",\"finished_at\":\"2026-01-01T00:00:{i:02}.000Z\"}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        let blocked_run = "gc-20260101000000000-00000000";
+        let blocked_child = format!("gc/{blocked_run}/removals/blob-{:064x}", 0);
+
+        let _unknown = force_unknown_entries();
+        let _meta = on_metadata(move |rel| {
+            if rel == blocked_child {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected EACCES during removal_plan",
+                ));
+            }
+            Ok(())
+        });
+
+        let outcome = gc(&root, true);
+        assert!(
+            root.join("gc").join(blocked_run).is_dir(),
+            "run whose removal_plan failed must stay intact"
+        );
+        let retention = outcome
+            .payload
+            .get("sweep")
+            .and_then(JsonValue::as_object)
+            .and_then(|s| s.get("receipt_retention"))
+            .and_then(JsonValue::as_object)
+            .unwrap();
+        let skipped = retention
+            .get("skipped")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            skipped.iter().any(|row| {
+                let obj = row.as_object().unwrap();
+                obj.get("run") == Some(&JsonValue::from(blocked_run))
+                    && obj.get("reason") == Some(&JsonValue::from("unreadable-receipts"))
+            }),
+            "expected removal_plan metadata error to be recorded as skipped: {retention:?}"
+        );
+        let pruned = retention
+            .get("pruned")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            pruned,
+            &vec![JsonValue::from("gc-20260101000001000-00000001")],
+            "healthy sibling overflow run must still be pruned: {retention:?}"
+        );
+        let ledger_text = std::fs::read_to_string(root.join("gc/receipt-overflow.jsonl")).unwrap();
+        assert!(
+            !ledger_text.contains(blocked_run),
+            "skipped run must not be ledgered"
+        );
+        assert!(
+            ledger_text.contains("gc-20260101000001000-00000001"),
+            "pruned sibling run must be ledgered"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
 fn gc_tmp_sweep_works_under_dt_unknown() {
     let root = support::fixture();
     let tmp = root.join("tmp");

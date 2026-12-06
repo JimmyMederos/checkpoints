@@ -358,11 +358,24 @@ mod tests {
             .expect("regular head file lists under DT_UNKNOWN");
         assert_eq!(listed.len(), 1);
 
-        // A directory named *.json must still surface EISDIR (cannot-tell),
-        // not fs/type-mismatch (damaged), even under DT_UNKNOWN.
+        // A directory named *.json must still surface the same EISDIR error
+        // as on a typed listing (cannot-tell), not fs/type-mismatch (damaged),
+        // even under DT_UNKNOWN.
         std::fs::create_dir(heads_dir.join("bogus.json")).unwrap();
         let err = reader.list().expect_err("dir named *.json must error");
+        let expected = Error::from(eisdir());
+        assert_eq!(err.code_string(), expected.code_string(), "got: {err:?}");
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.raw_os_error() == eisdir().raw_os_error()),
+            "expected eisdir Io error, got: {err:?}"
+        );
+        #[cfg(unix)]
         assert_eq!(err.code_string(), "EISDIR", "got: {err:?}");
+        drop(_unknown);
+        let typed_err = reader
+            .list()
+            .expect_err("typed listing must also error on dir named *.json");
+        assert_eq!(err.code_string(), typed_err.code_string());
 
         let _ = std::fs::remove_dir_all(&root);
     }

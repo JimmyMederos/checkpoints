@@ -114,9 +114,19 @@ fn survey(
             continue;
         };
         if entry.kind == EntryKind::Unknown {
-            match authority.metadata(&format!("gc/{run}"))? {
-                Some(meta) if meta.kind == EntryKind::Dir => {}
-                Some(_) | None => continue,
+            if format!("gc/{run}") == OVERFLOW_LEDGER {
+                continue;
+            }
+            match authority.metadata(&format!("gc/{run}")) {
+                Ok(Some(meta)) if meta.kind == EntryKind::Dir => {}
+                Ok(Some(_)) | Ok(None) => continue,
+                Err(_) => {
+                    skipped.push(PruneSkip {
+                        run: run.to_string(),
+                        reason: "unreadable-receipts",
+                    });
+                    continue;
+                }
             }
         }
         // No done marker: unfinished, never ours to remove (and not counted).
@@ -384,12 +394,22 @@ pub(crate) fn prune(
                 continue;
             }
         };
-        let Some(files) = removal_plan(authority, run)? else {
-            outcome.skipped.push(PruneSkip {
-                run: run.to_string(),
-                reason: "unexpected-entry",
-            });
-            continue;
+        let files = match removal_plan(authority, run) {
+            Ok(Some(files)) => files,
+            Ok(None) => {
+                outcome.skipped.push(PruneSkip {
+                    run: run.to_string(),
+                    reason: "unexpected-entry",
+                });
+                continue;
+            }
+            Err(_) => {
+                outcome.skipped.push(PruneSkip {
+                    run: run.to_string(),
+                    reason: "unreadable-receipts",
+                });
+                continue;
+            }
         };
         // THE LEDGER ROW IS DURABLE BEFORE THE FIRST UNLINK. A row already
         // there (a crash after it, before removal finished) is not repeated:

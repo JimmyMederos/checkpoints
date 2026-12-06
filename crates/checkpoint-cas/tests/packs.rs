@@ -327,3 +327,44 @@ fn dt_unknown_vanished_pack_is_skipped() {
     assert!(set.packs().is_empty());
     assert!(set.unreadable.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn mode_000_pack_on_typed_listing_records_io_error_not_damaged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let t = Temp::new();
+    let (pack_path, pack_name) = t.put_pack(&[b"alpha"]);
+    let pack_file = format!("{pack_name}.pack");
+    fs::set_permissions(&pack_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreMode(pack_path.clone());
+    if fs::File::open(&pack_path).is_ok() {
+        eprintln!(
+            "SKIP mode_000_pack_on_typed_listing_records_io_error_not_damaged: \
+             chmod 000 did not deny read (running as root or CAP_DAC_OVERRIDE)"
+        );
+        return;
+    }
+
+    // Normal typed listing (no force_unknown_entries): both the authority and
+    // path readers must prefix `i/o error:` so verify classifies it as
+    // CANNOT TELL rather than DAMAGED.
+    for reader in [t.reader_rooted(), t.reader_path()] {
+        let set = reader.pack_set().unwrap();
+        assert!(set.packs().is_empty());
+        assert_eq!(set.unreadable.len(), 1);
+        assert_eq!(set.unreadable[0].file_name, pack_file);
+        assert!(
+            set.unreadable[0].reason.starts_with("i/o error:"),
+            "expected i/o error prefix on mode-000 pack, got: {}",
+            set.unreadable[0].reason
+        );
+    }
+}

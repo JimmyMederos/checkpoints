@@ -296,7 +296,9 @@ never a crossing missed).
   `Unknown` with a no-follow metadata call through the held authority or
   directory handle (never by ambient path, and with no extra syscalls when
   the kind is already known), surfacing metadata errors as unreadable /
-  cannot-tell rather than damage (HAZARDS H172). Tests: `fs/tests/torture.rs ::
+  cannot-tell on verify paths, an error/refusal or recorded skip on
+  store-maintenance paths, or a fail-closed refusal on reclaim store guards —
+  never as damage or silent deletion (HAZARDS H172). Tests: `fs/tests/torture.rs ::
   enumeration_under_concurrent_mutation_is_safe`; `fs/tests/listing_twice.rs`;
   `fs/src/rooted/tests.rs :: bounded_enumeration_stops_reading_at_the_limit`;
   `cas/tests/packs.rs :: dt_unknown_packs_load_and_read_through_authority`;
