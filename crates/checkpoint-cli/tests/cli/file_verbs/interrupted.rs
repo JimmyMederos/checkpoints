@@ -2,7 +2,9 @@
 //! review, F1; docs/HAZARDS.md W4). Real binary, both OSes: the interruption is
 //! made with the existing crash seam, so it is the record a real stop leaves.
 
-use super::support::{initialize, json, run, run_crash, tree_bytes, Outcome, TempDir};
+use super::support::{
+    initialize, json, run, run_crash, run_with_env, tree_bytes, Outcome, TempDir,
+};
 
 const SAVE: [&str; 6] = ["save", "--root", "./work", "--store", ".checkpoints", "-m"];
 
@@ -356,4 +358,169 @@ fn the_override_refusals_name_the_flags() {
         out.stderr
     );
     assert!(out.stderr.contains("--confirm-unusual"), "{}", out.stderr);
+}
+
+fn pad_intent_over_budget(path: &std::path::Path) {
+    use std::io::Write;
+
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let current = std::fs::metadata(path).unwrap().len();
+    assert!(current <= LIMIT);
+    let mut remaining = (LIMIT - current + 1) as usize;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    let chunk = vec![b' '; 1024 * 1024];
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        file.write_all(&chunk[..take]).unwrap();
+        remaining -= take;
+    }
+    file.flush().unwrap();
+    assert_eq!(std::fs::metadata(path).unwrap().len(), LIMIT + 1);
+}
+
+/// Issue #60: an existing `restore-intent.json` larger than the 64 MiB read
+/// budget used to fail every command with a bare `restore/intent-inspect-failed`
+/// and no recovery advice, while ignoring `CHECKPOINT_RS_BUDGET_OVERRIDES`.
+/// Now it maps to `Unreadable` with the move-aside advice (and the override
+/// hint), and raising `restore-intent` lets the oversized record be read.
+#[test]
+fn an_oversized_restore_record_shows_move_aside_advice_and_reads_with_budget_override() {
+    let override_env = [("CHECKPOINT_RS_BUDGET_OVERRIDES", "restore-intent=128MiB")];
+
+    // 1. Oversized incomplete intent (crashed at restore:rescued-nothing-deleted).
+    {
+        let temp = interrupted_project("oversized-incomplete");
+        let record = temp.0.join(".checkpoints/restore/restore-intent.json");
+        pad_intent_over_budget(&record);
+
+        let save_out = save(&temp.0, "blocked by oversized intent");
+        assert_eq!(save_out.code, 1, "{}{}", save_out.stdout, save_out.stderr);
+        assert!(
+            save_out.stderr.contains("save/interrupted-restore-present"),
+            "{}",
+            save_out.stderr
+        );
+        assert!(
+            !save_out.stderr.contains("restore/intent-inspect-failed"),
+            "{}",
+            save_out.stderr
+        );
+        assert!(
+            save_out.stderr.contains("move this record aside"),
+            "{}",
+            save_out.stderr
+        );
+        assert!(
+            save_out.stderr.contains("restore-intent.json"),
+            "{}",
+            save_out.stderr
+        );
+        assert!(
+            save_out.stderr.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+            "{}",
+            save_out.stderr
+        );
+
+        for args in [
+            vec!["load", "main", "--root", "./work", "--dry-run"],
+            vec!["load", "--continue", "--dry-run"],
+            vec!["load", "--abort", "--dry-run"],
+        ] {
+            let out = run(&temp.0, &args);
+            assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("restore/intent-unreadable"),
+                "{args:?}: {}",
+                out.stderr
+            );
+            assert!(
+                out.stderr.contains("move this record aside"),
+                "{args:?}: {}",
+                out.stderr
+            );
+            assert!(
+                out.stderr.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+                "{args:?}: {}",
+                out.stderr
+            );
+        }
+
+        // JSON envelope shape stays `restore/intent-unreadable` with `details.recover`.
+        let machine = run(&temp.0, &["load", "--continue", "--dry-run", "--json"]);
+        assert_eq!(machine.code, 1, "{}", machine.stderr);
+        let doc = json(&machine);
+        let obj = doc.as_object().expect("json refusal envelope");
+        assert_eq!(
+            obj.get("code").and_then(|v| v.as_str()),
+            Some("restore/intent-unreadable")
+        );
+        let recover = obj
+            .get("details")
+            .and_then(|v| v.as_object())
+            .and_then(|d| d.get("recover"))
+            .and_then(|v| v.as_str())
+            .expect("details.recover");
+        assert!(recover.contains("move this record aside"), "{recover}");
+        assert!(recover.contains("restore-intent.json"), "{recover}");
+
+        // Raising the `restore-intent` budget via env lets the record be read.
+        for args in [
+            vec!["load", "--continue", "--dry-run"],
+            vec!["load", "--abort", "--dry-run"],
+        ] {
+            let out = run_with_env(&temp.0, &args, &override_env);
+            assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+        }
+        let mut save_args = SAVE.to_vec();
+        save_args.push("still blocked as incomplete");
+        let save_with_env = run_with_env(&temp.0, &save_args, &override_env);
+        assert_eq!(
+            save_with_env.code, 1,
+            "{}{}",
+            save_with_env.stdout, save_with_env.stderr
+        );
+        assert!(
+            save_with_env
+                .stderr
+                .contains("save/interrupted-restore-present"),
+            "{}",
+            save_with_env.stderr
+        );
+        assert!(
+            save_with_env.stderr.contains("ckpt load --continue"),
+            "with override, save reads the real interrupted record: {}",
+            save_with_env.stderr
+        );
+    }
+
+    // 2. Oversized Complete record: blocked under default budget, readable
+    // (and unblocks `save`) when `CHECKPOINT_RS_BUDGET_OVERRIDES` raises it.
+    {
+        let temp = TempDir::new("oversized-complete");
+        initialize(&temp.0);
+        std::fs::write(temp.0.join("work/one.txt"), b"changed before load\n").unwrap();
+        let loaded = run(&temp.0, &LOAD_YES);
+        assert_eq!(loaded.code, 0, "{}{}", loaded.stdout, loaded.stderr);
+        let record = temp.0.join(".checkpoints/restore/restore-intent.json");
+        assert!(record.exists());
+        pad_intent_over_budget(&record);
+
+        std::fs::write(temp.0.join("work/one.txt"), b"new work after complete\n").unwrap();
+        let blocked = save(&temp.0, "blocked without override");
+        assert_eq!(blocked.code, 1, "{}{}", blocked.stdout, blocked.stderr);
+        assert!(
+            blocked.stderr.contains("move this record aside"),
+            "{}",
+            blocked.stderr
+        );
+
+        let mut save_args = SAVE.to_vec();
+        save_args.push("allowed with override");
+        let unblocked = run_with_env(&temp.0, &save_args, &override_env);
+        assert_eq!(
+            unblocked.code, 0,
+            "{}{}",
+            unblocked.stdout, unblocked.stderr
+        );
+    }
 }
