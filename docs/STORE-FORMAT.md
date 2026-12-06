@@ -464,9 +464,10 @@ retired ones.
   block undo) while keeping `workspace`, `reclaimed_at`, `created_at`,
   `updated_at`, `rescue`, move metadata, and unknown extra fields intact
   (HAZARDS.md H174). Every recreated head is preflight-validated before any
-  write in the replay (head-name rule, canonical `checkpoint_id`, typed
-  optional `rescue`/`workspace` and `parse_iso_ms_utc`-validated
-  `reclaimed_at`, canonical JSON, and `ByteBudget::HEAD`) and checked for
+  write in the replay (head-name rule, canonical `checkpoint_id`, canonical
+  JSON, and `ByteBudget::HEAD`; `rescue`, `workspace` and `reclaimed_at` are
+  kept as written, since every reader treats a mistyped one leniently) and
+  checked for
   absence, readability, and case aliasing before publication. Tests:
   `store/tests/heads_write.rs :: restore_raw_preserves_every_field_byte_for_byte`,
   `restore_raw_normalizes_mismatched_name_and_accepts_legacy_shapes`,

@@ -66,7 +66,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::heads::{decode_current_head, head_filename};
 use checkpoint_format::layout::CURRENT_HEAD_FILE;
 use checkpoint_format::{
-    canonical_bytes, parse_iso_ms_utc, parse_json, CheckpointError, JsonObject, JsonValue, RecordId,
+    canonical_bytes, parse_json, CheckpointError, JsonObject, JsonValue, RecordId,
 };
 use checkpoint_fs::ByteBudget;
 
@@ -84,17 +84,6 @@ fn workspace_mismatch(name: &str, other: &str) -> CheckpointError {
         JsonObject::from([
             ("name", JsonValue::from(name)),
             ("workspace", JsonValue::from(other)),
-        ]),
-    )
-}
-
-fn bad_head_shape(field: &str, expected: &str) -> CheckpointError {
-    refusal(
-        "head/bad-shape",
-        format!("head field {field:?} must be {expected}"),
-        JsonObject::from([
-            ("field", JsonValue::from(field)),
-            ("expected", JsonValue::from(expected)),
         ]),
     )
 }
@@ -277,37 +266,19 @@ impl<'a> HeadStore<'a> {
     /// Prepare and validate a raw head snapshot without touching disk. Sets
     /// `name` to the target spelling (matching `create` and STORE-FORMAT V10,
     /// where a head file's embedded `name` may disagree with its filename),
-    /// enforces a canonical `checkpoint_id`, validates GC-retention metadata
-    /// (`rescue`, `workspace`, and `reclaimed_at` via `parse_iso_ms_utc`),
-    /// encodes canonical JSON, and enforces `HEAD_BUDGET`. All other fields
-    /// (known or unknown) are preserved verbatim.
+    /// enforces a canonical `checkpoint_id`, encodes canonical JSON, and
+    /// enforces `HEAD_BUDGET`. Every other field (known or unknown, typed as
+    /// written) is kept as the snapshot holds it: the store reads `rescue`,
+    /// `workspace` and `reclaimed_at` leniently everywhere (GC treats a
+    /// mistyped one as absent or keeps the head as `malformed-head`), so
+    /// refusing them here would only leave undo at a dead end over a head
+    /// main restored.
     fn prepare_raw_head(
         name: &str,
         rel: &str,
         raw: &JsonObject,
     ) -> Result<(JsonObject, Vec<u8>), CheckpointError> {
         RecordId::from_json_field(raw.get("checkpoint_id"))?;
-        if let Some(rescue) = raw.get("rescue") {
-            if !matches!(rescue, JsonValue::Bool(_)) {
-                return Err(bad_head_shape("rescue", "a boolean"));
-            }
-        }
-        if let Some(workspace) = raw.get("workspace") {
-            if workspace.as_str().is_none() {
-                return Err(bad_head_shape("workspace", "a string"));
-            }
-        }
-        if let Some(reclaimed_at) = raw.get("reclaimed_at") {
-            if !reclaimed_at
-                .as_str()
-                .is_some_and(|text| parse_iso_ms_utc(text).is_some())
-            {
-                return Err(bad_head_shape(
-                    "reclaimed_at",
-                    "an ISO-8601 UTC timestamp string",
-                ));
-            }
-        }
         let mut head = raw.clone();
         head.set("name", JsonValue::from(name));
         let bytes = canonical_bytes(&JsonValue::Object(head.clone()))?;

@@ -683,24 +683,35 @@ fn restore_raw_enforces_name_exists_alias_unreadable_shape_and_budget() {
             heads.restore_raw("bad-id", &bad_id).unwrap_err().code,
             "record/bad-id"
         );
-        // Non-boolean rescue, non-string workspace, and non-string or
-        // unparseable reclaimed_at refuse head/bad-shape.
-        for (field, bad_val) in [
+        // Mistyped GC metadata (hand-edited heads) is restored exactly as
+        // written, never refused: the store reads these fields leniently
+        // everywhere, and main's undo restored such heads, so refusing them
+        // would leave undo at a dead end (review round 2 of #88).
+        for (i, (field, odd_val)) in [
             ("rescue", JsonValue::from("yes")),
+            ("rescue", JsonValue::Null),
             ("workspace", JsonValue::Int(1)),
+            ("workspace", JsonValue::Null),
             ("reclaimed_at", JsonValue::Bool(true)),
-            ("reclaimed_at", JsonValue::from("")),
+            ("reclaimed_at", JsonValue::Null),
             ("reclaimed_at", JsonValue::from("not-a-timestamp")),
             ("reclaimed_at", JsonValue::from("2026-08-17T20:53:20Z")),
-            ("reclaimed_at", JsonValue::from("2026-02-31T00:00:00.000Z")),
-        ] {
-            let mut bad = valid("bad-meta");
-            bad.set(field, bad_val);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("odd-meta-{i}");
+            let mut odd = valid(&name);
+            odd.set(field, odd_val.clone());
+            let written = heads.restore_raw(&name, &odd).unwrap_or_else(|e| {
+                panic!("field {field} = {odd_val:?} must restore, got {}", e.code)
+            });
             assert_eq!(
-                heads.restore_raw("bad-meta", &bad).unwrap_err().code,
-                "head/bad-shape",
-                "field {field}"
+                written.get(field),
+                Some(&odd_val),
+                "field {field} kept as written"
             );
+            assert!(heads.exists(&name).unwrap());
         }
         // Oversized head (> 2 MiB) refuses fs/budget-exceeded before writing.
         let mut huge = valid("huge");

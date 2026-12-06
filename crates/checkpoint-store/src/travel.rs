@@ -44,7 +44,8 @@
 //!
 //! - **Snapshot fidelity on recreate**: planning acts ONLY on
 //!   `checkpoint_id`/`promoted` for existing heads, while recreating an
-//!   absent head restores the snapshot's raw head object verbatim through
+//!   absent head restores the snapshot's raw head object (with `name` set to the
+//!   target spelling) through
 //!   [`crate::heads::HeadStore::restore_raw`] — preserving `workspace`,
 //!   `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move metadata,
 //!   and any extra fields (docs/HAZARDS.md H174). Pinned in

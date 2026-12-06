@@ -1,11 +1,10 @@
 //! Issue #70 / HAZARDS H174:
 //! 1. Undo/redo head recreation restores the snapshot's raw head object
-//!    verbatim through `HeadStore::restore_raw`, preserving `workspace`,
+//!    (with `name` set to the target spelling) through `HeadStore::restore_raw`, preserving `workspace`,
 //!    `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move metadata, and
 //!    any extra fields, while validating every recreated head before writing.
-//! 2. `rescue_head_name` shortens long bases deterministically so generated
-//!    names (including `-2..-999` collision suffixes) never exceed the 128-char
-//!    head-name limit, while existing over-long head files remain readable.
+//! 2. Existing over-long head files remain readable (the rescue-name bound
+//!    itself is tested in `rescue_names.rs`).
 
 use std::sync::Mutex;
 
@@ -568,62 +567,15 @@ fn apply_head_state_validates_recreated_head_before_any_write() {
         ])
     };
 
-    let cases: Vec<(&str, JsonObject, &str)> = vec![
-        (
-            "bad-rescue-type",
-            {
-                let mut h = valid_base("bad-rescue");
-                h.set("rescue", JsonValue::from("true"));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "bad-workspace-type",
-            {
-                let mut h = valid_base("bad-ws");
-                h.set("workspace", JsonValue::Int(7));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "bad-reclaimed-at-type",
-            {
-                let mut h = valid_base("bad-reclaimed");
-                h.set("reclaimed_at", JsonValue::Bool(true));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "unparseable-reclaimed-at",
-            {
-                let mut h = valid_base("bad-reclaimed-ts");
-                h.set("reclaimed_at", JsonValue::from("not-a-timestamp"));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "impossible-calendar-reclaimed-at",
-            {
-                let mut h = valid_base("bad-reclaimed-feb31");
-                h.set("reclaimed_at", JsonValue::from("2026-02-31T00:00:00.000Z"));
-                h
-            },
-            "head/bad-shape",
-        ),
-        (
-            "oversized-head",
-            {
-                let mut h = valid_base("too-big");
-                h.set("padding", JsonValue::from("x".repeat(2 * 1024 * 1024 + 64)));
-                h
-            },
-            "fs/budget-exceeded",
-        ),
-    ];
+    let cases: Vec<(&str, JsonObject, &str)> = vec![(
+        "oversized-head",
+        {
+            let mut h = valid_base("too-big");
+            h.set("padding", JsonValue::from("x".repeat(2 * 1024 * 1024 + 64)));
+            h
+        },
+        "fs/budget-exceeded",
+    )];
 
     for (label, bad_head, expected_code) in cases {
         let before_heads = store.head_names_on_disk();
