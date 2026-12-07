@@ -35,10 +35,16 @@ pub enum RescuedEntry<'a> {
 /// so that a hundred thousand rows are two allocations, not three hundred
 /// thousand small ones that would pin the memory of the payload they were
 /// read from (measured: 50 MB of peak working set at 100k files).
+///
+/// `path_at`/`path_len` always keep the original rescued spelling; when
+/// `case_insensitive` is enabled, `key_at`/`key_len` hold its NTFS-folded
+/// lookup key (sharing `path_at`/`path_len` whenever folding is a no-op).
 #[derive(Debug, Clone)]
 struct Row {
     path_at: u32,
     path_len: u32,
+    key_at: u32,
+    key_len: u32,
     /// `u32::MAX` marks a file; otherwise the link target's length.
     target_len: u32,
     target_at: u32,
@@ -46,19 +52,21 @@ struct Row {
     size: u64,
 }
 
-/// The rescue's table, sorted by path for lookup.
+/// The rescue's table, sorted by lookup key for binary search.
 #[derive(Debug, Clone, Default)]
 pub struct RescueDigests {
     arena: String,
     rows: Vec<Row>,
     ignore: Option<checkpoint_capture::IgnoreSet>,
+    case_insensitive: bool,
 }
 
-/// Windows compares names without regard to case; the table is keyed by the
-/// folded name there, so a plan that spells a path differently from the walk
-/// still finds the file the rescue holds.
-fn key(path: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(windows) {
+/// Key a path under the table's comparison rule: exact on case-sensitive
+/// volumes (and on APFS, where bindings resolve every path to its listed
+/// spelling), or NTFS-folded on other case-insensitive volumes (Windows NTFS,
+/// Linux vfat/exFAT/SMB/ntfs3/casefold ext4; docs/HAZARDS.md H179).
+fn key(path: &str, case_insensitive: bool) -> std::borrow::Cow<'_, str> {
+    if case_insensitive {
         std::borrow::Cow::Owned(checkpoint_fs::ntfs::fold_for_ntfs(path))
     } else {
         std::borrow::Cow::Borrowed(path)
@@ -94,10 +102,24 @@ impl RescueDigests {
         &self.arena[row.path_at as usize..(row.path_at + row.path_len) as usize]
     }
 
-    /// The table of a FILES payload (the `entries` the capture recorded). A
-    /// row that cannot be read is left out, which makes its path unrescued:
-    /// refused, never trusted.
+    fn row_key(&self, row: &Row) -> &str {
+        &self.arena[row.key_at as usize..(row.key_at + row.key_len) as usize]
+    }
+
+    /// The table of a FILES payload (the `entries` the capture recorded),
+    /// using the host platform's default case rule (`cfg!(windows)`). Callers
+    /// with a destination authority should prefer [`Self::from_payload_for`]
+    /// so non-APFS case-insensitive volumes on Linux (vfat, exFAT, SMB, ntfs3,
+    /// casefold ext4) also match case variants. A row that cannot be read is
+    /// left out, which makes its path unrescued: refused, never trusted.
     pub fn from_payload(payload: &JsonValue) -> Self {
+        Self::from_payload_for(payload, cfg!(windows))
+    }
+
+    /// Like [`Self::from_payload`], with explicit case folding for non-APFS
+    /// case-insensitive destinations (`authority.apfs_names().is_none() &&
+    /// authority.name_semantics().case_insensitive`; docs/HAZARDS.md H179).
+    pub fn from_payload_for(payload: &JsonValue, case_insensitive: bool) -> Self {
         let ignore = payload
             .as_object()
             .and_then(|obj| obj.get("ignore"))
@@ -125,6 +147,7 @@ impl RescueDigests {
         else {
             return Self {
                 ignore,
+                case_insensitive,
                 ..Self::empty()
             };
         };
@@ -161,13 +184,24 @@ impl RescueDigests {
                 },
                 _ => continue,
             };
-            let path = key(path);
             let before = arena.len();
             let (Ok(path_at), Ok(path_len)) = (u32::try_from(before), u32::try_from(path.len()))
             else {
                 continue;
             };
-            arena.push_str(&path);
+            arena.push_str(path);
+            let folded = key(path, case_insensitive);
+            let (key_at, key_len) = if folded.as_ref() == path {
+                (path_at, path_len)
+            } else {
+                let (Ok(at), Ok(len)) = (u32::try_from(arena.len()), u32::try_from(folded.len()))
+                else {
+                    arena.truncate(before);
+                    continue;
+                };
+                arena.push_str(&folded);
+                (at, len)
+            };
             let (target_at, target_len) = match target {
                 None => (0, u32::MAX),
                 Some(target) => {
@@ -184,22 +218,62 @@ impl RescueDigests {
             rows.push(Row {
                 path_at,
                 path_len,
+                key_at,
+                key_len,
                 target_len,
                 target_at,
                 digest,
                 size,
             });
         }
-        let path_of =
-            |row: &Row| &arena[row.path_at as usize..(row.path_at + row.path_len) as usize];
-        rows.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
+        sort_rows(&arena, &mut rows);
         rows.shrink_to_fit();
         arena.shrink_to_fit();
         Self {
             arena,
             rows,
             ignore,
+            case_insensitive,
         }
+    }
+
+    /// Re-key this table for the destination's case rule when a custom
+    /// [`crate::RescueSink`] built it with [`Self::from_payload`]. No-op when
+    /// the table already matches `case_insensitive`.
+    pub(crate) fn with_case_folding(mut self, case_insensitive: bool) -> Self {
+        if self.case_insensitive == case_insensitive {
+            return self;
+        }
+        if case_insensitive {
+            let mut next_rows = Vec::with_capacity(self.rows.len());
+            for mut row in self.rows {
+                let orig = &self.arena[row.path_at as usize..(row.path_at + row.path_len) as usize];
+                let folded = checkpoint_fs::ntfs::fold_for_ntfs(orig);
+                if folded == orig {
+                    row.key_at = row.path_at;
+                    row.key_len = row.path_len;
+                } else {
+                    let (Ok(at), Ok(len)) =
+                        (u32::try_from(self.arena.len()), u32::try_from(folded.len()))
+                    else {
+                        continue;
+                    };
+                    self.arena.push_str(&folded);
+                    row.key_at = at;
+                    row.key_len = len;
+                }
+                next_rows.push(row);
+            }
+            self.rows = next_rows;
+        } else {
+            for row in &mut self.rows {
+                row.key_at = row.path_at;
+                row.key_len = row.path_len;
+            }
+        }
+        sort_rows(&self.arena, &mut self.rows);
+        self.case_insensitive = case_insensitive;
+        self
     }
 
     /// Digest a tree as a rescue of it would record it, without keeping a
@@ -219,6 +293,11 @@ impl RescueDigests {
             }
         }
         let rooted = checkpoint_fs::PlatformRootedDir::open(root)?;
+        let case_insensitive = !cfg!(target_os = "macos")
+            && rooted
+                .name_semantics()
+                .or(checkpoint_fs::NameSemantics::PLATFORM)
+                .case_insensitive;
         let outcome = checkpoint_capture::payload::capture_files(
             root,
             &rooted,
@@ -226,17 +305,34 @@ impl RescueDigests {
             &mut HashOnly,
             &(),
         )?;
-        Ok(Self::from_payload(&outcome.payload))
+        Ok(Self::from_payload_for(&outcome.payload, case_insensitive))
     }
 
     /// What the rescue holds at `path`, if anything.
     pub fn get(&self, path: &str) -> Option<RescuedEntry<'_>> {
-        let wanted = key(path);
-        let at = self
+        let wanted = key(path, self.case_insensitive);
+        let start = self
             .rows
-            .binary_search_by(|row| self.row_path(row).cmp(wanted.as_ref()))
-            .ok()?;
-        let row = &self.rows[at];
+            .partition_point(|row| self.row_key(row) < wanted.as_ref());
+        let first = self.rows.get(start)?;
+        if self.row_key(first) != wanted.as_ref() {
+            return None;
+        }
+        let row = if self
+            .rows
+            .get(start + 1)
+            .is_some_and(|next| self.row_key(next) == wanted.as_ref())
+        {
+            // Multiple rescued entries share this coarse folded key (e.g. `k`
+            // and `\u{212A}` on a volume finer than NTFS folding): match only
+            // the exact spelling rather than guessing between two distinct files.
+            self.rows[start..]
+                .iter()
+                .take_while(|row| self.row_key(row) == wanted.as_ref())
+                .find(|row| self.row_path(row) == path)?
+        } else {
+            first
+        };
         Some(if row.target_len == u32::MAX {
             RescuedEntry::File {
                 digest: &row.digest,
@@ -309,6 +405,12 @@ impl RescueDigests {
                 candidate != path && checkpoint_fs::ntfs::fold_for_ntfs(candidate) == folded
             })
     }
+}
+
+fn sort_rows(arena: &str, rows: &mut [Row]) {
+    let key_of = |row: &Row| &arena[row.key_at as usize..(row.key_at + row.key_len) as usize];
+    let path_of = |row: &Row| &arena[row.path_at as usize..(row.path_at + row.path_len) as usize];
+    rows.sort_unstable_by(|a, b| (key_of(a), path_of(a)).cmp(&(key_of(b), path_of(b))));
 }
 
 fn apfs_same_path(policy: checkpoint_fs::apfs::ApfsNamePolicy, a: &str, b: &str) -> bool {
@@ -401,5 +503,134 @@ mod tests {
         let table =
             RescueDigests::from_payload(&payload(vec![file("Dir/README.md", &"ab".repeat(32), 1)]));
         assert!(table.get("dir/readme.md").is_some());
+    }
+
+    #[test]
+    fn folded_lookup_matches_case_variants_when_case_insensitive_off_apfs() {
+        let hash_f = "ab".repeat(32);
+        let hash_g = "cd".repeat(32);
+        let raw = payload(vec![
+            file("SUB/f.txt", &hash_f, 7),
+            JsonObject::from([
+                ("path", JsonValue::from("SUB/ln")),
+                ("kind", JsonValue::from("link")),
+                ("target", JsonValue::from("elsewhere")),
+            ]),
+            file("\u{391}\u{3a3}/g.txt", &hash_g, 3),
+        ]);
+
+        let folded = RescueDigests::from_payload_for(&raw, true);
+        assert_eq!(
+            folded.get("Sub/f.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xab; 32],
+                size: 7,
+            })
+        );
+        assert_eq!(
+            folded.get("sub/F.TXT"),
+            Some(RescuedEntry::File {
+                digest: &[0xab; 32],
+                size: 7,
+            })
+        );
+        assert_eq!(
+            folded.get("Sub/ln"),
+            Some(RescuedEntry::Link {
+                target: "elsewhere",
+            })
+        );
+        // NTFS fold pairs final capital sigma with both small sigmas.
+        assert_eq!(
+            folded.get("\u{3b1}\u{3c3}/g.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xcd; 32],
+                size: 3,
+            })
+        );
+        assert_eq!(
+            folded.get("\u{3b1}\u{3c2}/g.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xcd; 32],
+                size: 3,
+            })
+        );
+        assert!(folded.get("Sub/missing.txt").is_none());
+        // Original spelling stays intact for diagnostics.
+        assert_eq!(
+            folded.find_case_variant("Sub/f.txt", true, None),
+            Some("SUB/f.txt")
+        );
+
+        // Re-keying an exact table (e.g. from a custom RescueSink) yields the same matches.
+        let converted = RescueDigests::from_payload_for(&raw, false).with_case_folding(true);
+        assert_eq!(converted.get("Sub/f.txt"), folded.get("Sub/f.txt"));
+        assert_eq!(
+            converted.get("\u{3b1}\u{3c2}/g.txt"),
+            folded.get("\u{3b1}\u{3c2}/g.txt")
+        );
+    }
+
+    #[test]
+    fn exact_lookup_keeps_case_variants_distinct_when_case_sensitive() {
+        let hash_upper = "ab".repeat(32);
+        let hash_mixed = "cd".repeat(32);
+        let raw = payload(vec![
+            file("SUB/f.txt", &hash_upper, 7),
+            file("Sub/f.txt", &hash_mixed, 9),
+            file("Dir/README.md", &hash_upper, 1),
+        ]);
+
+        let exact = RescueDigests::from_payload_for(&raw, false);
+        assert_eq!(
+            exact.get("SUB/f.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xab; 32],
+                size: 7,
+            })
+        );
+        assert_eq!(
+            exact.get("Sub/f.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xcd; 32],
+                size: 9,
+            })
+        );
+        assert!(exact.get("sub/f.txt").is_none());
+        assert!(exact.get("dir/readme.md").is_none());
+        assert!(exact.get("Dir/README.md").is_some());
+
+        // Switching a folded table back to exact restores exact-only matching.
+        let round_trip = RescueDigests::from_payload_for(&raw, true).with_case_folding(false);
+        assert_eq!(round_trip.get("SUB/f.txt"), exact.get("SUB/f.txt"));
+        assert_eq!(round_trip.get("Sub/f.txt"), exact.get("Sub/f.txt"));
+        assert!(round_trip.get("dir/readme.md").is_none());
+    }
+
+    #[test]
+    fn coarse_fold_collision_accepts_only_exact_spelling_and_never_guesses() {
+        let hash_k = "11".repeat(32);
+        let hash_kelvin = "22".repeat(32);
+        let raw = payload(vec![
+            file("k", &hash_k, 1),
+            file("\u{212A}", &hash_kelvin, 2),
+        ]);
+        let table = RescueDigests::from_payload_for(&raw, true);
+        assert_eq!(
+            table.get("k"),
+            Some(RescuedEntry::File {
+                digest: &[0x11; 32],
+                size: 1,
+            })
+        );
+        assert_eq!(
+            table.get("\u{212A}"),
+            Some(RescuedEntry::File {
+                digest: &[0x22; 32],
+                size: 2,
+            })
+        );
+        // Neither exact spelling matches `K`, so lookup refuses to guess.
+        assert!(table.get("K").is_none());
     }
 }

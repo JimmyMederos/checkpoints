@@ -100,8 +100,16 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         })?;
 
         // What the capture read, per path: the restore compares each file it
-        // deletes or replaces with this (docs/HAZARDS.md S2-1).
-        let digests = Some(RescueDigests::from_payload(&outcome.payload));
+        // deletes or replaces with this (docs/HAZARDS.md S2-1, H179). Off APFS,
+        // case-insensitive destinations (Windows NTFS, Linux vfat/exFAT/SMB/
+        // ntfs3/casefold ext4) fold keys so manifest spellings find the rescue
+        // row recorded under the on-disk spelling.
+        let case_insensitive =
+            authority.apfs_names().is_none() && authority.name_semantics().case_insensitive;
+        let digests = Some(RescueDigests::from_payload_for(
+            &outcome.payload,
+            case_insensitive,
+        ));
 
         // The rescue is a copy of what the restore may delete or overwrite,
         // taken with the same scope the restore works in. A capture that holds

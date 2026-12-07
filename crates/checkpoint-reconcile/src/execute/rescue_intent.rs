@@ -2,13 +2,22 @@
 //! line may run before the rescue exists, and the intent is written BEFORE
 //! anything is unlinked.
 
+use std::collections::{HashMap, HashSet};
+
 use checkpoint_format::{CheckpointError, JsonObject};
+use checkpoint_fs::ntfs::fold_for_ntfs;
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformRootedDir};
 
 use super::admission::{VerifiedFresh, WitnessedRescue};
 use super::{now_iso, refuse, RestoreContext, Site};
-use crate::announce::Announcement;
+use crate::announce::{Announcement, ManifestEntry};
 use crate::describe::{Lineage, RescueNote, RestoreIntent, RestorePhase};
 use crate::RescueSink;
+
+/// Per-directory listing budget for the required-path walk: the same 1 Mi
+/// entries the rescue capture and the APFS probe allow, so the walk never
+/// refuses a directory the capture itself would read.
+const LIST_BUDGET: ByteBudget = ByteBudget::custom("dir-entries", 1024 * 1024);
 
 /// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. Every
 /// run takes its own: a run that carried an earlier process's rescue could
@@ -36,10 +45,17 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         )
     })?;
     checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
-    let required = site
-        .apfs
-        .map(|bindings| bindings.required_rescue_paths())
-        .unwrap_or_default();
+    let case_insensitive_non_apfs =
+        site.apfs.is_none() && site.authority.name_semantics().case_insensitive;
+    let extra_required_paths = if case_insensitive_non_apfs {
+        non_apfs_required_rescue_paths(site.rooted, &site.plan.entries, site.skipped_writes)?
+    } else {
+        Vec::new()
+    };
+    let required: Vec<&str> = match site.apfs {
+        Some(bindings) => bindings.required_rescue_paths(),
+        None => extra_required_paths.iter().map(String::as_str).collect(),
+    };
     let r = rescue.capture_from_authority(site.authority, &required)?;
     let (rescue_ref, rescue_head, rescue_id) = (r.ref_, r.head, r.id);
     if rescue_ref.is_empty() {
@@ -52,8 +68,10 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     // A directory that held nothing has nothing a restore could lose, and
     // every path in it is "created after the rescue".
     let digests = match r.digests {
-        Some(digests) => digests,
-        None if rescue_ref == crate::NOTHING_TO_RESCUE => crate::RescueDigests::empty(),
+        Some(digests) => digests.with_case_folding(case_insensitive_non_apfs),
+        None if rescue_ref == crate::NOTHING_TO_RESCUE => {
+            crate::RescueDigests::empty().with_case_folding(case_insensitive_non_apfs)
+        }
         // The sink took a copy but cannot say what is in it. The restore
         // would have to delete and replace on trust: it does not start.
         None => {
@@ -72,7 +90,211 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         head: rescue_head,
         id: rescue_id,
         digests,
+        extra_required_paths,
     })
+}
+
+/// On-disk files and symlinks exposed to writable manifest entries on a
+/// case-insensitive destination off APFS (Windows NTFS, Linux vfat/exFAT/SMB/
+/// ntfs3/casefold ext4; docs/HAZARDS.md H179). Passing their on-disk spellings
+/// as required rescue paths ensures the rescue walk descends into an ignored
+/// directory such as `build/` to capture an existing `build/x` that a folded
+/// write `Build/x` (or a later `--abort`) will open, while leaving ignored
+/// siblings untouched and out of the rescue.
+fn non_apfs_required_rescue_paths(
+    rooted: &PlatformRootedDir,
+    entries: &[ManifestEntry],
+    skipped_writes: &HashSet<&str>,
+) -> Result<Vec<String>, CheckpointError> {
+    let mut cache: HashMap<String, Option<DirListing>> = HashMap::new();
+    let mut paths: Vec<String> = Vec::new();
+    for entry in entries {
+        let rel = entry.path();
+        if skipped_writes.contains(rel) {
+            continue;
+        }
+        if let Some(on_disk) = resolve_on_disk_leaf(rooted, rel, &mut cache)? {
+            paths.push(on_disk);
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+struct DirListing {
+    entries: Vec<(String, EntryKind)>,
+    exact: HashMap<String, usize>,
+    folded: Option<HashMap<String, Vec<usize>>>,
+}
+
+impl DirListing {
+    fn from_raw(raw: Vec<DirEntryInfo>) -> Self {
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut exact = HashMap::with_capacity(raw.len());
+        for item in raw {
+            let Some(name) = item.name.to_str() else {
+                continue;
+            };
+            let idx = entries.len();
+            exact.insert(name.to_string(), idx);
+            entries.push((name.to_string(), item.kind));
+        }
+        Self {
+            entries,
+            exact,
+            folded: None,
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        rooted: &PlatformRootedDir,
+        parent: &str,
+        part: &str,
+    ) -> Result<Option<(&str, EntryKind)>, CheckpointError> {
+        if let Some(&idx) = self.exact.get(part) {
+            let (name, kind) = &self.entries[idx];
+            return Ok(Some((name.as_str(), *kind)));
+        }
+        let folded = self.folded.get_or_insert_with(|| {
+            let mut map: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.entries.len());
+            for (idx, (name, _)) in self.entries.iter().enumerate() {
+                map.entry(fold_for_ntfs(name)).or_default().push(idx);
+            }
+            map
+        });
+        let key = fold_for_ntfs(part);
+        let Some(indices) = folded.get(&key) else {
+            return Ok(None);
+        };
+        match indices.as_slice() {
+            [] => Ok(None),
+            [idx] => {
+                let (name, kind) = &self.entries[*idx];
+                Ok(Some((name.as_str(), *kind)))
+            }
+            many => disambiguate(rooted, parent, part, &self.entries, many),
+        }
+    }
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn entry_identity(
+    rooted: &PlatformRootedDir,
+    path: &str,
+) -> Result<Option<(u64, u64)>, CheckpointError> {
+    let meta = match rooted.metadata(path) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Ok(None),
+        Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(meta
+        .facts
+        .and_then(|facts| Some((facts.device?, facts.inode?))))
+}
+
+fn disambiguate<'a>(
+    rooted: &PlatformRootedDir,
+    parent: &str,
+    part: &str,
+    entries: &'a [(String, EntryKind)],
+    indices: &[usize],
+) -> Result<Option<(&'a str, EntryKind)>, CheckpointError> {
+    let requested = join_rel(parent, part);
+    if let Some(target_id) = entry_identity(rooted, &requested)? {
+        let mut matched = None;
+        for &idx in indices {
+            let (name, kind) = &entries[idx];
+            if entry_identity(rooted, &join_rel(parent, name))? == Some(target_id) {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some((name.as_str(), *kind));
+            }
+        }
+        return Ok(matched);
+    }
+    // No identity to compare: the metadata omits StatFacts (Windows), or the
+    // manifest spelling itself does not resolve. Fall back to a unique ASCII
+    // case-insensitive match when coarse Unicode folding grouped several
+    // distinct entries together (e.g. `k` and `\u{212A}`). A wrong pick only
+    // adds a path to the rescue; it never removes one.
+    let mut ascii_matches = indices
+        .iter()
+        .map(|&idx| &entries[idx])
+        .filter(|(name, _)| name.eq_ignore_ascii_case(part));
+    match (ascii_matches.next(), ascii_matches.next()) {
+        (Some((name, kind)), None) => Ok(Some((name.as_str(), *kind))),
+        _ => Ok(None),
+    }
+}
+
+fn load_dir_listing(
+    rooted: &PlatformRootedDir,
+    parent: &str,
+) -> Result<Option<DirListing>, CheckpointError> {
+    let raw = if parent.is_empty() {
+        let root_handle = rooted.walk_root()?;
+        Some(rooted.walk_list(&root_handle, ".", LIST_BUDGET)?)
+    } else {
+        match rooted.read_dir_bounded(parent, LIST_BUDGET) {
+            Ok(Some(list)) => Some(list),
+            Ok(None) => None,
+            Err(e) if e.code == "fs/type-mismatch" => None,
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(raw.map(DirListing::from_raw))
+}
+
+fn resolve_on_disk_leaf(
+    rooted: &PlatformRootedDir,
+    rel: &str,
+    cache: &mut HashMap<String, Option<DirListing>>,
+) -> Result<Option<String>, CheckpointError> {
+    let mut parent = String::new();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if !cache.contains_key(&parent) {
+            let loaded = load_dir_listing(rooted, &parent)?;
+            cache.insert(parent.clone(), loaded);
+        }
+        let Some(listing) = cache.get_mut(&parent).and_then(Option::as_mut) else {
+            return Ok(None);
+        };
+        let Some((matched_name, raw_kind)) = listing.lookup(rooted, &parent, part)? else {
+            return Ok(None);
+        };
+        let next = join_rel(&parent, matched_name);
+        let kind = if raw_kind == EntryKind::Unknown {
+            match rooted.metadata(&next) {
+                Ok(Some(meta)) => meta.kind,
+                Ok(None) => return Ok(None),
+                Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            raw_kind
+        };
+        if parts.peek().is_some() {
+            if kind != EntryKind::Dir {
+                return Ok(None);
+            }
+            parent = next;
+        } else {
+            return Ok(matches!(kind, EntryKind::File | EntryKind::Symlink).then_some(next));
+        }
+    }
+    Ok(None)
 }
 
 /// Phase 3 — durable evidence, minted bound to this run's own confirmation
@@ -256,6 +478,7 @@ mod name_the_rescue_tests {
             head: Some("pre-load-1022".to_string()),
             id: None,
             digests: crate::RescueDigests::empty(),
+            extra_required_paths: Vec::new(),
         }
     }
 
@@ -292,5 +515,354 @@ mod name_the_rescue_tests {
             name_the_rescue(error("it stops here"), &none, false).message,
             "it stops here"
         );
+    }
+}
+
+#[cfg(test)]
+mod non_apfs_required_tests {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    use checkpoint_capture::payload::MemorySink;
+    use checkpoint_capture::{CaptureRequest, IgnoreSet};
+    use checkpoint_format::{sha256_hex, JsonValue};
+    use checkpoint_fs::{NameSemantics, PlatformRootedDir};
+
+    use super::non_apfs_required_rescue_paths;
+    use crate::announce::ManifestEntry;
+    use crate::{LiveTreeAuthority, RescueDigests};
+    // Only the executor test below, which does not run on macOS (APFS).
+    #[cfg(not(target_os = "macos"))]
+    use {
+        crate::announce::DEFAULT_DELETE_THRESHOLDS,
+        crate::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan},
+        crate::{RescueRef, RescueSink},
+        checkpoint_format::CheckpointError,
+    };
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(tag: &str) -> Scratch {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-required-rescue-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn write_entry(path: &str, bytes: &[u8]) -> ManifestEntry {
+        ManifestEntry::File {
+            path: path.to_string(),
+            digest: sha256_hex(bytes),
+            size: bytes.len() as u64,
+            mode: None,
+        }
+    }
+
+    fn non_apfs_ci_authority(root: &Path) -> LiveTreeAuthority {
+        let rooted = PlatformRootedDir::open(root).unwrap();
+        let authority = LiveTreeAuthority::from_rooted(rooted, root).unwrap();
+        LiveTreeAuthority {
+            names: NameSemantics {
+                case_insensitive: true,
+                ..authority.names
+            },
+            apfs_names: None,
+            native_apfs: false,
+            ..authority
+        }
+    }
+
+    fn write_rel(root: &Path, rel: &str, bytes: &[u8]) {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(full, bytes).unwrap();
+    }
+
+    #[test]
+    fn non_apfs_required_rescue_paths_resolves_on_disk_leaves_without_following_links() {
+        let dir = scratch("resolve");
+        let root = dir.0.join("tree");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write_rel(&outside, "x", b"outside-secret");
+
+        write_rel(&root, "build/x", b"local-precious");
+        write_rel(&root, "build/sibling.txt", b"ignored-sibling");
+        write_rel(&root, "build/sub/Y", b"deep-folded");
+        write_rel(&root, "foo.tmp", b"leaf-folded");
+        write_rel(&root, "exact.txt", b"exact");
+        write_rel(&root, "a_dir/child", b"inside-dir");
+        write_rel(&root, "a_file", b"file-at-parent");
+        write_rel(&root, "skipped/file", b"boundary");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("sym_dir")).unwrap();
+            std::os::unix::fs::symlink("exact.txt", root.join("a_link")).unwrap();
+        }
+
+        let entries = vec![
+            write_entry("Build/x", b"ckpt"),
+            write_entry("Build/Sub/y", b"ckpt"),
+            write_entry("Foo.TMP", b"ckpt"),
+            write_entry("exact.txt", b"ckpt"),
+            write_entry("A_Dir", b"ckpt"),
+            write_entry("A_File/child", b"ckpt"),
+            write_entry("Sym_Dir/x", b"ckpt"),
+            write_entry("A_Link", b"ckpt"),
+            write_entry("absent/file", b"ckpt"),
+            write_entry("skipped/file", b"ckpt"),
+        ];
+        let skipped = HashSet::from(["skipped/file"]);
+        let rooted = PlatformRootedDir::open(&root).unwrap();
+        let required = non_apfs_required_rescue_paths(&rooted, &entries, &skipped).unwrap();
+
+        let mut expected = vec![
+            "build/sub/Y".to_string(),
+            "build/x".to_string(),
+            "exact.txt".to_string(),
+            "foo.tmp".to_string(),
+        ];
+        #[cfg(unix)]
+        expected.push("a_link".to_string());
+        expected.sort();
+        assert_eq!(required, expected);
+
+        // Also works when listings report DT_UNKNOWN (EntryKind::Unknown).
+        let required_dt_unknown = {
+            let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+            non_apfs_required_rescue_paths(&rooted, &entries, &skipped).unwrap()
+        };
+        assert_eq!(required_dt_unknown, expected);
+    }
+
+    #[test]
+    fn required_on_disk_leaves_rescue_ignored_folded_writes_and_skip_siblings() {
+        let dir = scratch("capture");
+        let root = dir.0.join("tree");
+        write_rel(&root, ".ckptignore", b"build/\n*.tmp\n");
+        write_rel(&root, "build/x", b"local-precious");
+        write_rel(&root, "build/sibling.txt", b"ignored-sibling");
+        write_rel(&root, "foo.tmp", b"local-tmp");
+        write_rel(&root, "other.tmp", b"ignored-tmp");
+        write_rel(&root, "keep.txt", b"kept");
+
+        let authority = non_apfs_ci_authority(&root);
+        let entries = vec![
+            write_entry("Build/x", b"from-checkpoint"),
+            write_entry("Foo.TMP", b"from-checkpoint"),
+            write_entry("keep.txt", b"from-checkpoint"),
+        ];
+        let required =
+            non_apfs_required_rescue_paths(authority.rooted(), &entries, &HashSet::new()).unwrap();
+        assert_eq!(required, vec!["build/x", "foo.tmp", "keep.txt"]);
+
+        let req_refs: Vec<&str> = required.iter().map(String::as_str).collect();
+        let request = CaptureRequest {
+            ignore: Some(IgnoreSet::from_text("build/\n*.tmp\n")),
+            ..CaptureRequest::default()
+        };
+        let mut sink = MemorySink::default();
+        let outcome = authority
+            .capture_rescue_files(request, &req_refs, &mut sink)
+            .unwrap();
+        let digests = RescueDigests::from_payload_for(&outcome.payload, true);
+
+        // Folded manifest spellings match the rescued on-disk leaves.
+        assert!(digests.get("Build/x").is_some());
+        assert!(digests.get("build/x").is_some());
+        assert!(digests.get("Foo.TMP").is_some());
+        assert!(digests.get("keep.txt").is_some());
+        // Ignored siblings were NOT pulled into the rescue.
+        assert!(digests.get("build/sibling.txt").is_none());
+        assert!(digests.get("other.tmp").is_none());
+        // The original ignore patterns stay recorded verbatim in the rescue payload.
+        let patterns: Vec<&str> = outcome
+            .payload
+            .as_object()
+            .and_then(|o| o.get("ignore"))
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.get("patterns"))
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert_eq!(patterns, vec!["build/", "*.tmp"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_apfs_execute_passes_required_leaves_to_sink_and_refuses_pre_intent_if_missed() {
+        struct IgnoringSink;
+        impl RescueSink for IgnoringSink {
+            fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+                Ok(RescueRef {
+                    ref_: "pre-restore@1".into(),
+                    head: Some("pre-restore".into()),
+                    id: None,
+                    digests: Some(RescueDigests::scan(root)?),
+                })
+            }
+        }
+
+        struct HonoringSink {
+            ignore: IgnoreSet,
+        }
+        impl RescueSink for HonoringSink {
+            fn capture(&self, _root: &Path) -> Result<RescueRef, CheckpointError> {
+                unreachable!("execute calls capture_from_authority")
+            }
+
+            fn capture_from_authority(
+                &self,
+                authority: &LiveTreeAuthority,
+                required: &[&str],
+            ) -> Result<RescueRef, CheckpointError> {
+                let mut sink = MemorySink::default();
+                let outcome = authority.capture_rescue_files(
+                    CaptureRequest {
+                        ignore: Some(self.ignore.clone()),
+                        ..CaptureRequest::default()
+                    },
+                    required,
+                    &mut sink,
+                )?;
+                let case_insensitive =
+                    authority.apfs_names().is_none() && authority.name_semantics().case_insensitive;
+                Ok(RescueRef {
+                    ref_: "pre-restore@2".into(),
+                    head: Some("pre-restore".into()),
+                    id: None,
+                    digests: Some(RescueDigests::from_payload_for(
+                        &outcome.payload,
+                        case_insensitive,
+                    )),
+                })
+            }
+        }
+
+        let dir = scratch("execute-required");
+        let tree = dir.0.join("tree");
+        let store = dir.0.join("store");
+        let control = store.join("restore");
+        std::fs::create_dir_all(&control).unwrap();
+        write_rel(&tree, ".ckptignore", b"build/\n");
+        write_rel(&tree, "build/x", b"local-precious");
+        write_rel(&tree, "build/sibling.txt", b"ignored-sibling");
+        write_rel(&tree, "stray.txt", b"doomed");
+
+        let restored = b"from-checkpoint";
+        let digest = sha256_hex(restored);
+        let shard = store.join("objects").join(&digest[..2]);
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join(&digest), restored).unwrap();
+        let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
+
+        // 1. A sink that ignores `required` skips `build/x`: executor refuses
+        // pre-intent before deleting `stray.txt` or writing restore-intent.json.
+        let authority = non_apfs_ci_authority(&tree);
+        let folded_plan = RestorePlan {
+            delete_paths: vec!["stray.txt".into()],
+            entries: vec![write_entry("Build/x", restored)],
+            source_tip: None,
+            store_root_real: None,
+            floor_paths: vec![],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![],
+            root_override: None,
+        };
+        let token = confirm_plan(
+            &authority,
+            &folded_plan,
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+            true,
+        )
+        .unwrap();
+        let err = execute_restore(
+            &authority,
+            &folded_plan,
+            &ExecuteArgs {
+                control_dir: control.clone(),
+                control: None,
+                dry_run: false,
+            },
+            Some(&token),
+            Some(&IgnoringSink),
+            Some(&blobs),
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "restore/changed-after-rescue", "{}", err.message);
+        assert!(
+            err.message
+                .contains("the rescue did not capture \"build/x\"")
+                && err.message.contains(".ckptignore")
+                && err.message.contains("Nothing was changed"),
+            "{}",
+            err.message
+        );
+        assert_eq!(std::fs::read(tree.join("stray.txt")).unwrap(), b"doomed");
+        assert_eq!(
+            std::fs::read(tree.join("build/x")).unwrap(),
+            b"local-precious"
+        );
+        assert!(!control.join("restore-intent.json").exists());
+
+        // 2. A sink that honors `required` (like StoreRescue) captures `build/x`
+        // even under `build/`, so restoring (or `--abort`ing) `build/x` completes
+        // cleanly while leaving `build/sibling.txt` untouched.
+        let exact_plan = RestorePlan {
+            delete_paths: vec!["stray.txt".into()],
+            entries: vec![write_entry("build/x", restored)],
+            ..folded_plan
+        };
+        let token = confirm_plan(
+            &authority,
+            &exact_plan,
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+            true,
+        )
+        .unwrap();
+        let outcome = execute_restore(
+            &authority,
+            &exact_plan,
+            &ExecuteArgs {
+                control_dir: control.clone(),
+                control: None,
+                dry_run: false,
+            },
+            Some(&token),
+            Some(&HonoringSink {
+                ignore: IgnoreSet::from_text("build/\n"),
+            }),
+            Some(&blobs),
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+        )
+        .unwrap();
+        assert_eq!(outcome.deleted, vec!["stray.txt"]);
+        assert_eq!(outcome.written, vec!["build/x"]);
+        assert_eq!(std::fs::read(tree.join("build/x")).unwrap(), restored);
+        assert_eq!(
+            std::fs::read(tree.join("build/sibling.txt")).unwrap(),
+            b"ignored-sibling"
+        );
+        assert!(!tree.join("stray.txt").exists());
     }
 }
