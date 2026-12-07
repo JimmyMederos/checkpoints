@@ -406,7 +406,7 @@ fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
         .find(|name| name.starts_with("pre-restore-"))
         .expect("rescue head was created")
         .to_string();
-    let paths = checkpoint_format::layout::layout(&sb.store());
+    let paths = checkpoint_format::layout::layout(sb.store());
     let head_val =
         checkpoint_history::heads::HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
             .read(&rescue_head)
