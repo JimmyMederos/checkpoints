@@ -171,29 +171,25 @@ pub(crate) fn home_dirs() -> Vec<Home> {
 }
 
 /// The spelling a Windows home keeps when it exists but cannot be
-/// canonicalized. A verbatim drive or UNC spelling (`\\?\C:\`,
-/// `\\?\UNC\server\share\`) is turned into its plain equivalent, which names
-/// the same directory, and a plain spelling is normalized with Windows' own
-/// lexical rules (`..`, `.`, separators) so its parent is the directory the
-/// walk will reach. Any other verbatim or device spelling (a volume GUID path,
-/// `\\?\Volume{...}\`) has no plain equivalent and is kept exactly as given.
-/// Nothing is ever resolved against the working directory: a spelling that is
-/// not fully qualified (relative, drive-relative `C:x`, root-relative `\x`) is
-/// not kept.
+/// canonicalized. A verbatim spelling (`\\?\C:\...`, `\\?\UNC\...`,
+/// `\\?\Volume{GUID}\...`) is kept exactly as given: Windows opens it without
+/// normalizing it, so stripping its prefix could name a different directory
+/// (`\\?\...\alice.` is a directory `alice.`, but `...\alice.` opens `alice`).
+/// The reversible drive and UNC prefixes are only set aside while comparing,
+/// in `windows_plain_key`. A plain spelling is normalized with Windows' own
+/// lexical rules (`..`, `.`, separators, trailing dots), as Windows opens it,
+/// so its parent is the directory the walk will reach. Nothing is ever
+/// resolved against the working directory: a spelling that is not fully
+/// qualified (relative, drive-relative `C:x`, root-relative `\x`) is not kept.
 #[cfg(windows)]
 fn windows_fallback_home(candidate: &Path) -> Option<PathBuf> {
     if !candidate.is_absolute() || !candidate.is_dir() {
         return None;
     }
-    let plain = strip_windows_verbatim(candidate.to_str()?);
-    if plain.starts_with(r"\\?\") || plain.starts_with(r"\\.\") {
+    if candidate.to_str()?.starts_with(r"\\?\") {
         return Some(candidate.to_path_buf());
     }
-    let plain = PathBuf::from(plain.into_owned());
-    if !plain.is_absolute() {
-        return None;
-    }
-    std::path::absolute(plain).ok()
+    std::path::absolute(candidate).ok()
 }
 
 /// The identity of a directory: device and inode (volume serial and file
@@ -657,19 +653,27 @@ mod tests {
         // `redirect\..` is resolved lexically, as Windows opens it.
         let dotted = PathBuf::from(format!(r"{root}\redirect\..\Profiles\alice"));
         assert_eq!(windows_fallback_home(&dotted).unwrap(), plain_home);
-        // A verbatim drive spelling is kept by its plain equivalent.
+        // A verbatim spelling is kept exactly.
         let verbatim = std::fs::canonicalize(&home).unwrap();
-        let kept = windows_fallback_home(&verbatim).unwrap();
-        assert!(
-            !kept.to_str().unwrap().starts_with(r"\\?\"),
-            "{}",
+        assert_eq!(windows_fallback_home(&verbatim).unwrap(), verbatim);
+        // `alice.` and `alice` are different directories: the verbatim
+        // spelling of `alice.` keeps naming `alice.`, never `alice`.
+        let dotted_name = PathBuf::from(format!(r"\\?\{root}\Profiles\alice."));
+        std::fs::create_dir(&dotted_name).unwrap();
+        let kept = windows_fallback_home(&dotted_name).unwrap();
+        assert_eq!(kept, dotted_name);
+        assert_ne!(
+            identity(&kept),
+            identity(&home),
+            "{} must not be alice",
             kept.display()
         );
-        assert!(kept.is_absolute(), "{}", kept.display());
-        // A volume GUID spelling has no plain equivalent: it is kept exactly,
-        // never rebased under the working directory.
-        let volume = volume_guid_spelling(&home);
-        assert_eq!(windows_fallback_home(&volume).unwrap(), volume);
+        assert!(!windows_path_matches(&home, Some(&verbatim), &kept, false));
+        // A volume GUID spelling (on a local drive-letter volume) is kept
+        // exactly, never rebased under the working directory.
+        if let Some(volume) = volume_guid_spelling(&home) {
+            assert_eq!(windows_fallback_home(&volume).unwrap(), volume);
+        }
         // A relative, drive-relative, root-relative or missing home is not kept.
         assert!(windows_fallback_home(Path::new(r"Profiles\alice")).is_none());
         let drive_relative = format!("{}Profiles", &root[..2]);
@@ -679,22 +683,36 @@ mod tests {
     }
 
     /// The `\\?\Volume{GUID}\...` spelling of an existing directory on a
-    /// drive-letter volume.
+    /// local drive-letter volume, or `None` when the directory is not on one
+    /// (a UNC temporary directory).
     #[cfg(windows)]
-    fn volume_guid_spelling(dir: &Path) -> PathBuf {
+    fn volume_guid_spelling(dir: &Path) -> Option<PathBuf> {
         let plain = strip_windows_verbatim(std::fs::canonicalize(dir).unwrap().to_str().unwrap())
             .into_owned();
+        let bytes = plain.as_bytes();
+        if !(bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\')
+        {
+            return None;
+        }
         let drive = &plain[..3];
         let out = std::process::Command::new("mountvol")
             .arg(drive)
             .arg("/L")
             .output()
             .unwrap();
-        let volume = String::from_utf8(out.stdout).unwrap().trim().to_string();
-        assert!(volume.starts_with(r"\\?\Volume{"), "mountvol: {volume}");
+        let volume = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            out.status.success() && volume.starts_with(r"\\?\Volume{"),
+            "mountvol {drive} /L: {:?}, stdout {volume:?}, stderr {:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         let spelled = PathBuf::from(format!("{volume}{}", &plain[3..]));
         assert!(spelled.is_dir(), "{}", spelled.display());
-        spelled
+        Some(spelled)
     }
 
     #[test]
@@ -797,6 +815,25 @@ mod tests {
             Some(Path::new(r"\\?\C:\Profiles")),
             Path::new(r"\\?\Volume{0e1d}\Profiles"),
             fallback,
+        ));
+    }
+
+    #[test]
+    fn a_retained_verbatim_home_keeps_a_trailing_dot_name_distinct() {
+        // A home kept as `\\?\UNC\...\alice.` is compared by its folded
+        // plain key, which keeps the trailing dot: `alice` is not that home.
+        let home = Path::new(r"\\?\UNC\server\share\Profiles\alice.");
+        assert!(!windows_path_matches(
+            Path::new(r"\\server\share\Profiles\alice"),
+            Some(Path::new(r"\\?\UNC\server\share\Profiles\alice")),
+            home,
+            false,
+        ));
+        assert!(windows_path_matches(
+            Path::new(r"\\server\share\profiles"),
+            None,
+            Path::new(r"\\?\UNC\server\share\Profiles"),
+            false,
         ));
     }
 
