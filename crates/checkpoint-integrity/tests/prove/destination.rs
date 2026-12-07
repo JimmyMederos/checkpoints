@@ -125,6 +125,53 @@ fn prove_temporary_scratch_goes_unless_kept() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+#[cfg(unix)]
+#[test]
+fn prove_temporary_scratch_is_created_with_mode_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let corpus = corpus_dir();
+    let work = tempdir("temporary-scratch-mode");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+
+    let first = prove_checkpoint(&store, None, None, true, None, || 0.0).expect("prove 1");
+    let first_target = field(&first, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target 1")
+        .to_string();
+    let first_mode = std::fs::symlink_metadata(&first_target)
+        .expect("stat 1")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        first_mode, 0o700,
+        "temporary prove scratch must be owner-only (0700), got {first_mode:#o}"
+    );
+
+    let second = prove_checkpoint(&store, None, None, true, None, || 0.0).expect("prove 2");
+    let second_target = field(&second, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target 2")
+        .to_string();
+    assert_ne!(
+        first_target, second_target,
+        "each temporary scratch must be freshly and uniquely created"
+    );
+    let second_mode = std::fs::symlink_metadata(&second_target)
+        .expect("stat 2")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(second_mode, 0o700);
+
+    let _ = std::fs::remove_dir_all(&first_target);
+    let _ = std::fs::remove_dir_all(&second_target);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// The first manifest file path of a fixture store (for sabotage).
 fn first_file_path(store: &StoreReader) -> String {
     let head = store.heads.read("main").expect("head");

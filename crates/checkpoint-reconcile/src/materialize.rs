@@ -74,8 +74,6 @@
 //! A chmod of an absent path is `ChmodSkipped` (C8), not a failure. Stop-on-first-failure holds across the whole
 //! sequence; the report keeps one outcome per effect, in PLAN order.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{HandleIdentity, RootedDir, SymlinkOutcome};
@@ -124,6 +122,9 @@ pub struct ScratchMaterializeAuthority<D: DirHandle> {
     name: String,
     /// Identity of the parent handle, witnessed at acquisition.
     identity: HandleIdentity,
+    /// Held handle to the scratch directory itself, acquired no-follow at
+    /// construction (`open_child_root` or `create_private_dir`).
+    scratch: RootedDir<D>,
 }
 
 impl<D: DirHandle> ScratchMaterializeAuthority<D> {
@@ -133,7 +134,7 @@ impl<D: DirHandle> ScratchMaterializeAuthority<D> {
     /// refused `reconcile/scratch-not-empty` (mirroring
     /// `prove/target-not-empty`).
     pub fn from_directory(parent: RootedDir<D>, name: &str) -> Result<Self, CheckpointError> {
-        checkpoint_fs::validate_rel_path(name)?;
+        let components = checkpoint_fs::validate_rel_path(name)?;
         let identity = parent.identity();
         match parent.read_dir(name)? {
             None => {
@@ -146,42 +147,65 @@ impl<D: DirHandle> ScratchMaterializeAuthority<D> {
                 }
             }
         }
+        let mut scratch = parent.open_child_root(&components[0])?;
+        for component in &components[1..] {
+            scratch = scratch.open_child_root(component)?;
+        }
+        let entries = scratch.root_entries()?;
+        if !entries.is_empty() {
+            return Err(scratch_not_empty(name, &entries));
+        }
         Ok(Self {
             parent,
             name: name.to_string(),
             identity,
+            scratch,
         })
     }
 
-    /// Create a fresh, uniquely-named scratch directory under `parent` and
-    /// acquire authority over it. The name is
-    /// `{prefix}-{pid}-{16 lowercase hex}`; the loop re-tries on collision.
+    /// Create a fresh, uniquely-named, private (0700 on Unix) scratch
+    /// directory under `parent` exclusively and acquire authority over it.
+    /// The name is `{prefix}-{pid}-{16 lowercase hex}` (OS randomness via
+    /// [`RootedDir::create_private_dir`]); the loop retries on `EEXIST`.
     pub fn create_fresh(
         parent: RootedDir<D>,
         prefix: &str,
     ) -> Result<(String, Self), CheckpointError> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        checkpoint_fs::validate_rel_path(prefix)?;
-        let identity = parent.identity();
-        loop {
-            let candidate = format!(
-                "{prefix}-{:x}-{:016x}",
-                std::process::id(),
-                fresh_entropy(&COUNTER)
-            );
-            if parent.metadata(&candidate)?.is_some() {
-                continue;
-            }
-            parent.ensure_dir_all(&candidate)?;
-            return Ok((
-                candidate.clone(),
-                Self {
-                    parent,
-                    name: candidate,
-                    identity,
-                },
+        let components = checkpoint_fs::validate_rel_path(prefix)?;
+        if components.len() != 1 {
+            return Err(checkpoint_fs::error::path_invalid(
+                prefix,
+                "scratch prefix must be a single component",
             ));
         }
+        let identity = parent.identity();
+        for _ in 0..64 {
+            match parent.create_private_dir(prefix) {
+                Ok((name, scratch)) => {
+                    return Ok((
+                        name.clone(),
+                        Self {
+                            parent,
+                            name,
+                            identity,
+                            scratch,
+                        },
+                    ));
+                }
+                Err(err) if err.code == "EEXIST" => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let (name, scratch) = parent.create_private_dir(prefix)?;
+        Ok((
+            name.clone(),
+            Self {
+                parent,
+                name,
+                identity,
+                scratch,
+            },
+        ))
     }
 
     /// The witnessed parent identity, for callers that audit authority.
@@ -193,21 +217,13 @@ impl<D: DirHandle> ScratchMaterializeAuthority<D> {
     pub fn name(&self) -> &str {
         &self.name
     }
-}
 
-fn fresh_entropy(counter: &AtomicU64) -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let tick = counter.fetch_add(1, Ordering::Relaxed);
-    // xorshift mix; uniqueness within a process comes from the counter,
-    // across processes from pid and nanos.
-    let mut x = nanos ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    x
+    /// The held authority over the scratch directory itself, so callers
+    /// (such as `prove` read-back) inspect the directory written into without
+    /// reopening it by path.
+    pub fn scratch(&self) -> &RootedDir<D> {
+        &self.scratch
+    }
 }
 
 fn scratch_not_empty(name: &str, entries: &[checkpoint_fs::DirEntryInfo]) -> CheckpointError {
@@ -407,13 +423,7 @@ fn apply_one<D: DirHandle, S: ?Sized + BlobSource>(
 ) -> EntryOutcome {
     into_entry_outcome(
         effect.path().to_string(),
-        apply_effect_internal(
-            &authority.parent,
-            authority.name.as_str(),
-            source,
-            core_options,
-            effect,
-        ),
+        apply_effect_internal(&authority.scratch, "", source, core_options, effect),
     )
 }
 
@@ -436,24 +446,25 @@ fn materialize_driver<D: DirHandle>(
             JsonObject::from([("scratch", JsonValue::Str(authority.name.clone()))]),
         ));
     }
-    // Emptiness is an acquisition invariant; re-check it so a plant between
-    // acquisition and use is a typed refusal, not a silent overwrite.
-    match authority.parent.read_dir(&authority.name)? {
-        None => {
-            return Err(error::refusal(
-                "reconcile/scratch-no-longer-empty",
-                "the scratch directory vanished between acquisition and use",
-                JsonObject::from([("scratch", JsonValue::Str(authority.name.clone()))]),
-            ));
-        }
-        Some(entries) if !entries.is_empty() => {
-            let mut err = scratch_not_empty(&authority.name, &entries);
-            err.code = "reconcile/scratch-no-longer-empty";
-            err.message =
-                "scratch directory is no longer empty; refusing to materialize into it".to_string();
-            return Err(err);
-        }
-        Some(_) => {}
+    authority.scratch.revalidate()?;
+    // Emptiness is an acquisition invariant; re-check it on the bound
+    // scratch handle (and confirm the name still exists in the parent) so a
+    // plant or deletion between acquisition and use is a typed refusal, not
+    // a silent overwrite.
+    if authority.parent.metadata(&authority.name)?.is_none() {
+        return Err(error::refusal(
+            "reconcile/scratch-no-longer-empty",
+            "the scratch directory vanished between acquisition and use",
+            JsonObject::from([("scratch", JsonValue::Str(authority.name.clone()))]),
+        ));
+    }
+    let entries = authority.scratch.root_entries()?;
+    if !entries.is_empty() {
+        let mut err = scratch_not_empty(&authority.name, &entries);
+        err.code = "reconcile/scratch-no-longer-empty";
+        err.message =
+            "scratch directory is no longer empty; refusing to materialize into it".to_string();
+        return Err(err);
     }
 
     // THE ONE EFFECT ENGINE: every constructive effect below applies through
@@ -534,34 +545,28 @@ fn materialize_driver<D: DirHandle>(
 
         let effect = &plan.effects[index];
         let outcome = match effect {
-            Effect::Delete { path, .. } => {
-                match authority.parent.metadata(&join(&authority.name, path))? {
-                    None => EntryOutcome::AlreadyAbsent { path: path.clone() },
-                    Some(_) => {
-                        stopped = true;
-                        EntryOutcome::Failed {
-                            path: path.clone(),
-                            error: error::refusal(
-                                "reconcile/scratch-delete-unsupported",
-                                "the plan asks to delete an entry present in the scratch; \
-                                 a scratch directory cannot have entries deleted from it",
-                                JsonObject::from([("path", JsonValue::Str(path.clone()))]),
-                            ),
-                        }
+            Effect::Delete { path, .. } => match authority.scratch.metadata(path)? {
+                None => EntryOutcome::AlreadyAbsent { path: path.clone() },
+                Some(_) => {
+                    stopped = true;
+                    EntryOutcome::Failed {
+                        path: path.clone(),
+                        error: error::refusal(
+                            "reconcile/scratch-delete-unsupported",
+                            "the plan asks to delete an entry present in the scratch; \
+                             a scratch directory cannot have entries deleted from it",
+                            JsonObject::from([("path", JsonValue::Str(path.clone()))]),
+                        ),
                     }
                 }
-            }
+            },
             Effect::Chmod { path, mode } => apply(&MaterializeEffect::SetMode {
                 path: path.clone(),
                 mode: *mode,
             }),
             Effect::CreateLink { path, target } | Effect::RewriteLink { path, target, .. } => {
                 let parent = path.rsplit_once('/').map(|(parent, _)| parent);
-                match parent.map(|parent| {
-                    authority
-                        .parent
-                        .ensure_dir_all(&join(&authority.name, parent))
-                }) {
+                match parent.map(|parent| authority.scratch.ensure_dir_all(parent)) {
                     Some(Err(error)) => EntryOutcome::Failed {
                         path: path.clone(),
                         error,
@@ -629,11 +634,6 @@ fn file_effect(effect: &Effect) -> Option<MaterializeEffect> {
     }
 }
 
-/// Join scratch name and effect path into one root-relative path.
-fn join(scratch: &str, rel: &str) -> String {
-    format!("{scratch}/{rel}")
-}
-
 /// Map one engine outcome/failure onto the scratch report's own vocabulary.
 /// Every field and refusal travels verbatim — the engine publishes; this
 /// driver reports (Written carries `expected_*` from the plan's claims, and
@@ -671,5 +671,131 @@ fn into_entry_outcome(
             path: failure.path,
             error: failure.error,
         },
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod create_fresh_tests {
+    use super::ScratchMaterializeAuthority;
+    use checkpoint_fs::backend::{self, DirEntryInfo, DirHandle, EntryMeta, HandleIdentity};
+    use checkpoint_fs::RootedDir;
+    use std::cell::RefCell;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static ATTEMPTS: RefCell<Vec<(String, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct ExclusiveProbeDir(backend::std_impl::StdDir);
+
+    impl DirHandle for ExclusiveProbeDir {
+        fn open_root(path: &Path) -> io::Result<Self> {
+            backend::std_impl::StdDir::open_root(path).map(ExclusiveProbeDir)
+        }
+        fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir(name).map(ExclusiveProbeDir)
+        }
+        fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir_no_xdev(name).map(ExclusiveProbeDir)
+        }
+        fn open_file(&self, name: &OsStr) -> io::Result<File> {
+            self.0.open_file(name)
+        }
+        fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+            self.0.symlink_metadata(name)
+        }
+        fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+            self.0.read_link(name)
+        }
+        fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
+            self.0.entries()
+        }
+        fn create_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.create_dir(name)
+        }
+        fn create_dir_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+            let first = ATTEMPTS.with(|attempts| {
+                let mut attempts = attempts.borrow_mut();
+                attempts.push((name.to_string_lossy().into_owned(), mode));
+                attempts.len() == 1
+            });
+            if first {
+                // Simulate another local user pre-creating the candidate name
+                // before our exclusive mkdirat: creation must fail EEXIST and
+                // retry with a fresh name rather than reusing the pre-existing
+                // directory.
+                self.0.create_dir(name)?;
+            }
+            self.0.create_dir_with_mode(name, mode)
+        }
+        fn create_staging(&self, name: &OsStr) -> io::Result<File> {
+            self.0.create_staging(name)
+        }
+        fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+            self.0.rename(from, &dest_dir.0, to)
+        }
+        fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_file(name)
+        }
+        fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_dir(name)
+        }
+        fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+            self.0.create_symlink(target, name)
+        }
+        fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+            self.0.chmod(name, mode)
+        }
+        fn sync_dir(&self) -> io::Result<bool> {
+            self.0.sync_dir()
+        }
+        fn identity(&self) -> io::Result<HandleIdentity> {
+            self.0.identity()
+        }
+    }
+
+    #[test]
+    fn create_fresh_is_exclusive_mode_0700_and_retries_on_collision() {
+        ATTEMPTS.with(|attempts| attempts.borrow_mut().clear());
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-reconcile-create-fresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let parent = RootedDir::<ExclusiveProbeDir>::open(&base).unwrap();
+        let (name, auth) =
+            ScratchMaterializeAuthority::create_fresh(parent, "checkpoint-prove").unwrap();
+
+        let attempts = ATTEMPTS.with(|attempts| attempts.borrow().clone());
+        assert_eq!(attempts.len(), 2, "must retry after EEXIST collision");
+        assert!(
+            attempts.iter().all(|(_, mode)| *mode == 0o700),
+            "every mkdir must request 0700: {attempts:?}"
+        );
+        assert_ne!(attempts[0].0, attempts[1].0);
+        assert_eq!(name, attempts[1].0, "must not reuse the colliding name");
+        assert!(name.starts_with("checkpoint-prove-"));
+
+        let mode = std::fs::symlink_metadata(base.join(&name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "fresh scratch directory must be mode 0700");
+        assert_eq!(
+            auth.scratch().identity(),
+            RootedDir::<backend::std_impl::StdDir>::open(&base.join(&name))
+                .unwrap()
+                .identity()
+        );
+
+        drop(auth);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

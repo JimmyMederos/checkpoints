@@ -1,7 +1,9 @@
 use std::path::{Component, Path, PathBuf};
 
 use checkpoint_format::value::{JsonObject, JsonValue};
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::error::{refusal, Error};
+use checkpoint_reconcile::ScratchMaterializeAuthority;
 
 use super::{ResolvedTarget, TARGET_INSIDE_STORE, TARGET_NOT_EMPTY};
 /// Where to rehearse. A non-empty target is
@@ -16,23 +18,27 @@ pub(super) fn resolve_target(
     store_root: &Path,
 ) -> Result<ResolvedTarget, Error> {
     let Some(into) = into else {
-        // mkdtemp("checkpoint-prove-"): a fresh temporary directory nobody
-        // else can be using. The name is minted here (not by the authority)
-        // so the result can name it before authority acquisition.
-        let parent = std::env::temp_dir();
-        let name = fresh_name("checkpoint-prove");
-        let path = parent.join(&name);
+        // Exclusive private (0700 on Unix) temporary scratch created through
+        // `ScratchMaterializeAuthority::create_fresh` so files restored from a
+        // private workspace are never readable by other local users in a
+        // shared temp directory, and read-back uses the same held handle.
+        let parent_path = lexical_resolve(&std::env::temp_dir())?;
         // N-1: the minted scratch runs the SAME canonicalized inside-store
         // refusal as an operator-named --into. TMPDIR pointed inside the
         // store would otherwise write checkpoint-prove-* INTO the store root
         // — and --keep would leave it there — so "the store is only ever
         // READ" holds for both branches or neither.
-        assert_not_inside_store(&path, store_root)?;
-        std::fs::create_dir_all(&path)?;
+        assert_not_inside_store(&parent_path, store_root)?;
+        let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
+        let (name, authority) =
+            ScratchMaterializeAuthority::create_fresh(parent, "checkpoint-prove")
+                .map_err(Error::Checkpoint)?;
+        let path = parent_path.join(&name);
         return Ok(ResolvedTarget {
             display: path.display().to_string(),
             path,
             temporary: true,
+            authority,
         });
     };
 
@@ -81,10 +87,32 @@ pub(super) fn resolve_target(
         }
         Err(err) => return Err(err.into()),
     }
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "prove target has no parent directory",
+            ))
+        })?
+        .to_path_buf();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "prove target has no final component",
+            ))
+        })?;
+    let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
+    let authority =
+        ScratchMaterializeAuthority::from_directory(parent, &name).map_err(Error::Checkpoint)?;
     Ok(ResolvedTarget {
         display,
         path,
         temporary: false,
+        authority,
     })
 }
 
@@ -173,21 +201,4 @@ fn canonicalize_lenient(path: &Path) -> Result<PathBuf, Error> {
             Err(err) => return Err(err.into()),
         }
     }
-}
-
-/// A unique scratch name under the OS temp dir: `{prefix}-{pid:x}-{16 hex}`,
-/// the same construction `ScratchMaterializeAuthority::create_fresh` uses.
-fn fresh_name(prefix: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut x = nanos ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    format!("{prefix}-{:x}-{x:016x}", std::process::id())
 }

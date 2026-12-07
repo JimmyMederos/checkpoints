@@ -1,12 +1,9 @@
-use std::path::Path;
-
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
-use checkpoint_history::error::Error;
 use checkpoint_reconcile::{EntryOutcome, ManifestEntry, TreeManifest, MODE_MASK};
 
-use super::{ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES};
+use super::{ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES};
 /// The read-back tally: rows plus the `files`/`links`/`bytes` counters
 /// with their exact increment points.
 pub(super) struct ReadBack {
@@ -28,22 +25,18 @@ const READBACK_CHUNK: usize = 64;
 
 pub(super) fn read_back(
     manifest: &TreeManifest,
-    target: &ResolvedTarget,
+    root: &PlatformRootedDir,
     accounts: &std::collections::HashMap<&str, &EntryOutcome>,
-) -> Result<ReadBack, Error> {
-    // A second handle over the same directory: the write authority is
-    // consumed by the materializer, and read-back gets its own contained
-    // root rather than reaching into private state.
-    let root = PlatformRootedDir::open(&target.path).map_err(Error::Checkpoint)?;
-    // Contiguous chunks are read and hashed concurrently, then concatenated
-    // IN MANIFEST ORDER: the rows and the counters are exactly what the
-    // sequential loop produced (every entry's verdict depends only on its
-    // own bytes on disk).
+) -> ReadBack {
+    // Contiguous chunks are read and hashed concurrently through the held
+    // scratch handle, then concatenated IN MANIFEST ORDER: the rows and the
+    // counters are exactly what the sequential loop produced (every entry's
+    // verdict depends only on its own bytes on disk).
     let chunks: Vec<&[ManifestEntry]> = manifest.entries().chunks(READBACK_CHUNK).collect();
     let parts = checkpoint_reconcile::parallel_map(
         &chunks,
         checkpoint_reconcile::default_write_threads(),
-        |chunk| read_back_chunk(&root, chunk, target, accounts),
+        |chunk| read_back_chunk(root, chunk, accounts),
     );
     let mut merged = ReadBack {
         rows: Vec::new(),
@@ -57,14 +50,13 @@ pub(super) fn read_back(
         merged.links += part.links;
         merged.bytes += part.bytes;
     }
-    Ok(merged)
+    merged
 }
 
 /// The sequential read-back of one contiguous run of manifest entries.
 fn read_back_chunk(
     root: &PlatformRootedDir,
     entries: &[ManifestEntry],
-    target: &ResolvedTarget,
     accounts: &std::collections::HashMap<&str, &EntryOutcome>,
 ) -> ReadBack {
     let mut rows = Vec::new();
@@ -87,19 +79,15 @@ fn read_back_chunk(
                 ManifestEntry::Link { path, target } => (path.as_str(), target.as_str()),
                 ManifestEntry::File { .. } => unreachable!("the else of a File match"),
             };
-            rows.push(prove_link(
-                path,
-                claimed,
-                accounts.get(path).copied(),
-                &target.path,
-            ));
+            rows.push(prove_link(root, path, claimed, accounts.get(path).copied()));
             continue;
         };
 
-        // The lstat: absence is the entry NOT COMING BACK (the failure
-        // this verb exists to catch); anything else is a question it could
-        // not answer. Neither becomes a pass.
-        match root.metadata(path) {
+        // The lstat through the held scratch handle: absence is the entry NOT
+        // COMING BACK (the failure this verb exists to catch); anything else
+        // is a question it could not answer. Neither becomes a pass. On Unix
+        // the same handle-relative lstat carries the masked mode bits.
+        let meta = match root.metadata(path) {
             Ok(None) => {
                 rows.push(row(&[
                     ("path", JsonValue::from(path.as_str())),
@@ -111,7 +99,7 @@ fn read_back_chunk(
                 ]));
                 continue;
             }
-            Ok(Some(_)) => {}
+            Ok(Some(meta)) => meta,
             Err(error) => {
                 rows.push(row(&[
                     ("path", JsonValue::from(path.as_str())),
@@ -123,56 +111,8 @@ fn read_back_chunk(
                 ]));
                 continue;
             }
-        }
-
-        // The mode half of the lstat (see the module docs for why this
-        // one read leaves the handle layer). Done BEFORE the hash so a
-        // vanished file lands exactly where an lstat failure lands.
-        #[cfg(unix)]
-        let mut observed_mode: Option<u32> = None;
-        // Off-Unix the mode read answers nothing, so there is nothing to
-        // assign: a constant None keeps the later verdict code uniform.
-        #[cfg(not(unix))]
-        let observed_mode: Option<u32> = None;
-        if mode.is_some() && mode_observable {
-            match std::fs::symlink_metadata(target.path.join(path)) {
-                #[cfg(unix)]
-                Ok(metadata) => {
-                    use std::os::unix::fs::PermissionsExt;
-                    observed_mode = Some(metadata.permissions().mode() & MODE_MASK);
-                }
-                // Mode observability is a POSIX affordance: off-Unix this
-                // read answers nothing and the file counts as unenforceable
-                // (same verdict checkpoint-fs carries for its mode legs).
-                #[cfg(not(unix))]
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    rows.push(row(&[
-                        ("path", JsonValue::from(path.as_str())),
-                        ("state", JsonValue::from(ENTRY_MISSING)),
-                        (
-                            "detail",
-                            JsonValue::from("the restore did not produce this file"),
-                        ),
-                    ]));
-                    continue;
-                }
-                Err(error) => {
-                    rows.push(row(&[
-                        ("path", JsonValue::from(path.as_str())),
-                        ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
-                        (
-                            "detail",
-                            JsonValue::from(format!(
-                                "{} reading it back",
-                                checkpoint_format::os_code(&error)
-                            )),
-                        ),
-                    ]));
-                    continue;
-                }
-            }
-        }
+        };
+        let observed_mode = meta.mode.map(|m| m & MODE_MASK);
         files += 1;
 
         // A file that landed and cannot be read is cannot-tell, never a
@@ -275,10 +215,10 @@ fn read_back_chunk(
 /// disk; the materializer's account is consulted first ONLY so an effect
 /// the rehearsal could not exercise is named rather than guessed at.
 fn prove_link(
+    root: &PlatformRootedDir,
     path: &str,
     claimed: &str,
     outcome: Option<&EntryOutcome>,
-    scratch: &Path,
 ) -> JsonValue {
     match outcome {
         Some(EntryOutcome::Linked { .. }) => {}
@@ -313,54 +253,89 @@ fn prove_link(
             ]);
         }
     }
-    // `readlink(full)`: one bare read_link on the authority-owned
-    // scratch path — the same justified exception as the mode lstat (module
-    // docs). The entry path is C5-validated and the terminal component is
-    // never followed (A5).
-    match std::fs::read_link(scratch.join(path)) {
-        Ok(actual) => {
-            let actual = actual.to_string_lossy().into_owned();
-            if actual == claimed {
-                row(&[
-                    ("path", JsonValue::from(path)),
-                    ("state", JsonValue::from(ENTRY_MATCHED)),
-                    ("kind", JsonValue::from("link")),
-                ])
-            } else {
-                row(&[
-                    ("path", JsonValue::from(path)),
-                    ("state", JsonValue::from(ENTRY_WRONG_BYTES)),
-                    ("kind", JsonValue::from("link")),
-                    ("expected", JsonValue::from(claimed)),
-                    ("actual", JsonValue::from(actual.as_str())),
-                    (
-                        "detail",
-                        JsonValue::from("the restored link points somewhere else"),
-                    ),
-                ])
-            }
+    #[cfg(not(windows))]
+    match root.symlink_target(path) {
+        Ok(Some(actual)) => link_target_verdict(path, claimed, &actual),
+        Ok(None) => link_missing(path),
+        Err(error) => link_cannot_tell(path, &readback_code(&error)),
+    }
+    #[cfg(windows)]
+    prove_link_windows(root, path, claimed)
+}
+
+fn link_target_verdict(path: &str, claimed: &str, actual: &str) -> JsonValue {
+    if actual == claimed {
+        row(&[
+            ("path", JsonValue::from(path)),
+            ("state", JsonValue::from(ENTRY_MATCHED)),
+            ("kind", JsonValue::from("link")),
+        ])
+    } else {
+        row(&[
+            ("path", JsonValue::from(path)),
+            ("state", JsonValue::from(ENTRY_WRONG_BYTES)),
+            ("kind", JsonValue::from("link")),
+            ("expected", JsonValue::from(claimed)),
+            ("actual", JsonValue::from(actual)),
+            (
+                "detail",
+                JsonValue::from("the restored link points somewhere else"),
+            ),
+        ])
+    }
+}
+
+fn link_missing(path: &str) -> JsonValue {
+    row(&[
+        ("path", JsonValue::from(path)),
+        ("state", JsonValue::from(ENTRY_MISSING)),
+        ("kind", JsonValue::from("link")),
+        (
+            "detail",
+            JsonValue::from("the restore did not produce this link"),
+        ),
+    ])
+}
+
+fn link_cannot_tell(path: &str, code: &str) -> JsonValue {
+    row(&[
+        ("path", JsonValue::from(path)),
+        ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
+        ("kind", JsonValue::from("link")),
+        (
+            "detail",
+            JsonValue::from(format!("{code} reading the restored link")),
+        ),
+    ])
+}
+
+/// On Windows `WinDir::read_link` is not implemented yet (HAZARDS W10):
+/// confirm existence and kind through the held handle first, then read the
+/// link target from the handle's own resolved path (`held_path`).
+#[cfg(windows)]
+fn prove_link_windows(root: &PlatformRootedDir, path: &str, claimed: &str) -> JsonValue {
+    match root.metadata(path) {
+        Ok(None) => return link_missing(path),
+        Ok(Some(meta)) if meta.kind != checkpoint_fs::EntryKind::Symlink => {
+            return link_cannot_tell(path, "EINVAL");
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => row(&[
-            ("path", JsonValue::from(path)),
-            ("state", JsonValue::from(ENTRY_MISSING)),
-            ("kind", JsonValue::from("link")),
-            (
-                "detail",
-                JsonValue::from("the restore did not produce this link"),
-            ),
-        ]),
-        Err(error) => row(&[
-            ("path", JsonValue::from(path)),
-            ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
-            ("kind", JsonValue::from("link")),
-            (
-                "detail",
-                JsonValue::from(format!(
-                    "{} reading the restored link",
-                    checkpoint_format::os_code(&error)
-                )),
-            ),
-        ]),
+        Ok(Some(_)) => {}
+        Err(error) => return link_cannot_tell(path, &readback_code(&error)),
+    }
+    let mut full = match root.held_path() {
+        Ok(Some(base)) => base,
+        Ok(None) => {
+            return link_cannot_tell(path, checkpoint_fs::error::link_unsupported(path).code)
+        }
+        Err(error) => return link_cannot_tell(path, &readback_code(&error)),
+    };
+    for component in path.split('/') {
+        full.push(component);
+    }
+    match std::fs::read_link(&full) {
+        Ok(actual) => link_target_verdict(path, claimed, &actual.to_string_lossy()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => link_missing(path),
+        Err(error) => link_cannot_tell(path, &checkpoint_format::os_code(&error)),
     }
 }
 
