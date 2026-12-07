@@ -169,6 +169,24 @@ fn corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named() {
         assert_eq!(get_str(blob, "code"), "cas/corrupt-object", "{tag}");
         let actual = get_str(blob, "actual_hash");
         assert_eq!(actual, checkpoint_format::sha256_hex(&bytes), "{tag}");
+        // A damaged referenced blob must flip reachability.complete to false
+        // while keeping the blob marked in reachability.objects.
+        let reach = get(&report, "reachability");
+        assert_eq!(get(reach, "complete"), &JsonValue::Bool(false), "{tag}");
+        assert_eq!(get_str(reach, "reason"), "object-unreadable", "{tag}");
+        let detail = get(reach, "detail");
+        assert_eq!(get_str(detail, "kind"), "blob", "{tag}");
+        assert_eq!(get_str(detail, "id"), content_hash.as_str(), "{tag}");
+        assert_eq!(get_str(detail, "code"), "cas/corrupt-object", "{tag}");
+        let expected_key = format!("blob:{content_hash}");
+        assert!(
+            get(reach, "objects")
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| get_str(o, "key") == expected_key),
+            "{tag}: damaged referenced blob must remain marked in reachability.objects"
+        );
         // Corrupt bytes are never served: reconstruction excludes the blob.
         let dest = TempDir::new(&format!("{tag}-dest"));
         let (code, report) = run_binary(temp.path(), Some(dest.path()));
@@ -180,6 +198,29 @@ fn corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named() {
         let receipt = get(&report, "receipt");
         assert!(get(receipt, "excluded_count").as_int().unwrap() >= 1);
     }
+}
+
+#[test]
+fn unreferenced_damaged_blob_keeps_reachability_complete() {
+    let temp = TempDir::new("orphan-damaged-blob");
+    let _ = mint_store(temp.path());
+    // Plant a corrupt blob at a valid address that NO root reaches.
+    let fake_hash = "ab".repeat(32);
+    write_member(
+        temp.path(),
+        &format!("objects/ab/{fake_hash}"),
+        b"corrupt unreferenced bytes",
+    );
+
+    let (code, report) = run_binary(temp.path(), None);
+    assert_eq!(code, 1);
+    assert_eq!(verdict_of(&report), "damaged");
+    let reach = get(&report, "reachability");
+    assert_eq!(
+        get(reach, "complete"),
+        &JsonValue::Bool(true),
+        "an unreferenced damaged blob must not poison reachability completeness"
+    );
 }
 
 #[test]

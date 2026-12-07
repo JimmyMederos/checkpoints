@@ -211,11 +211,6 @@ fn assert_matches_ground_truth(name: &str, report: &JsonValue, expected: &JsonVa
         "reachable",
     );
     let my_reach = get(report, "reachability");
-    assert_eq!(
-        get(my_reach, "complete").as_bool(),
-        get(expected_reach, "complete").as_bool(),
-        "{name}: reachability complete"
-    );
     if get(expected_reach, "complete").as_bool() == Some(true) {
         let expected_keys: BTreeSet<String> = get(expected_reach, "objects")
             .as_array()
@@ -229,8 +224,56 @@ fn assert_matches_ground_truth(name: &str, report: &JsonValue, expected: &JsonVa
             .iter()
             .filter_map(|o| get_str(o, "key").map(str::to_string))
             .collect();
+        // Deliberate safe-direction divergence from the engine's reachability
+        // walk (which only stats blobs without rehashing content): salvage
+        // authenticates every blob during scan and marks a damaged referenced
+        // blob as an incomplete walk (`object-unreadable` / `cas/corrupt-object`)
+        // because reconstruction excludes damaged blobs, while still keeping
+        // the blob in `reachability.objects`.
+        let damaged_reachable: BTreeSet<String> = damaged_blob_ids
+            .iter()
+            .filter(|id| expected_keys.contains(&format!("blob:{id}")))
+            .cloned()
+            .collect();
+        if damaged_reachable.is_empty() {
+            assert_eq!(
+                get(my_reach, "complete").as_bool(),
+                Some(true),
+                "{name}: reachability complete"
+            );
+        } else {
+            assert_eq!(
+                get(my_reach, "complete").as_bool(),
+                Some(false),
+                "{name}: damaged referenced blob must flip reachability complete to false"
+            );
+            assert_eq!(
+                get_str(my_reach, "reason"),
+                Some("object-unreadable"),
+                "{name}: damaged referenced blob reason"
+            );
+            let my_damaged_reasons: BTreeSet<String> = get(my_reach, "reasons")
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    get_str(r, "reason") == Some("object-unreadable")
+                        && get_str(get(r, "detail"), "code") == Some("cas/corrupt-object")
+                })
+                .filter_map(|r| get_str(get(r, "detail"), "id").map(str::to_string))
+                .collect();
+            assert_eq!(
+                my_damaged_reasons, damaged_reachable,
+                "{name}: damaged referenced blobs recorded in reachability reasons"
+            );
+        }
         assert_eq!(my_keys, expected_keys, "{name}: reachable object key set");
     } else {
+        assert_eq!(
+            get(my_reach, "complete").as_bool(),
+            Some(false),
+            "{name}: reachability complete"
+        );
         assert_eq!(
             get_str(my_reach, "reason"),
             get_str(expected_reach, "reason"),
