@@ -88,13 +88,41 @@ fn passwd_path() -> PathBuf {
     checkpoint_format::seam::test_passwd_file().unwrap_or_else(|| PathBuf::from("/etc/passwd"))
 }
 
+/// A home directory and where its spelling came from. `canonical` is false
+/// only for a Windows home that exists but whose final path could not be
+/// read: it is kept by its own spelling and is always compared by the folded
+/// fallback, whatever its prefix says (docs/HAZARDS.md H182).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Home {
+    pub(crate) path: PathBuf,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    canonical: bool,
+}
+
+impl Home {
+    pub(crate) fn canonical(path: PathBuf) -> Self {
+        Self {
+            path,
+            canonical: true,
+        }
+    }
+
+    #[cfg(windows)]
+    fn fallback(path: PathBuf) -> Self {
+        Self {
+            path,
+            canonical: false,
+        }
+    }
+}
+
 /// The home directories this process could be said to have, resolved to real
 /// existing directories: `$HOME`, the account database's entry for the
 /// effective user, and on Windows the profile directory. All of them count as
 /// home, so a wrong or missing `$HOME` (cron, systemd, CI, `sudo`) does not
 /// turn the real home directory into an ordinary project. Empty means home
 /// could not be told at all.
-pub(crate) fn home_dirs() -> Vec<PathBuf> {
+pub(crate) fn home_dirs() -> Vec<Home> {
     let mut raw: Vec<PathBuf> = Vec::new();
     for var in ["HOME", "USERPROFILE"] {
         if let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) {
@@ -114,23 +142,24 @@ pub(crate) fn home_dirs() -> Vec<PathBuf> {
         #[cfg(target_os = "macos")]
         raw.extend(checkpoint_fs::account::home_from_directory_service(uid));
     }
-    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut homes: Vec<Home> = Vec::new();
     for candidate in raw {
         match std::fs::canonicalize(&candidate) {
             Ok(real) => {
-                if real.is_dir() && !homes.contains(&real) {
-                    homes.push(real);
+                if real.is_dir() && !homes.iter().any(|home| home.path == real) {
+                    homes.push(Home::canonical(real));
                 }
             }
             // A Windows home that exists but whose final path cannot be read
             // (an SMB share that refuses the normalization query) still bounds
-            // discovery: keep its lexically normalized plain spelling,
-            // compared by the plain fallback in `windows_path_matches` (H182).
+            // discovery: keep its own absolute spelling, marked as not
+            // canonical so `windows_path_matches` compares it by the folded
+            // fallback (H182).
             #[cfg(windows)]
             Err(_) => {
-                if let Some(plain) = windows_fallback_home(&candidate) {
-                    if !homes.contains(&plain) {
-                        homes.push(plain);
+                if let Some(kept) = windows_fallback_home(&candidate) {
+                    if !homes.iter().any(|home| home.path == kept) {
+                        homes.push(Home::fallback(kept));
                     }
                 }
             }
@@ -142,16 +171,28 @@ pub(crate) fn home_dirs() -> Vec<PathBuf> {
 }
 
 /// The spelling a Windows home keeps when it exists but cannot be
-/// canonicalized. It is normalized with Windows' own lexical rules (`..`,
-/// `.`, separators) so its parent is the directory the walk will reach, and
-/// it never keeps a `\\?\` prefix, so `windows_path_matches` never mistakes
-/// it for a canonical path and always compares it by the folded fallback.
+/// canonicalized. A verbatim drive or UNC spelling (`\\?\C:\`,
+/// `\\?\UNC\server\share\`) is turned into its plain equivalent, which names
+/// the same directory, and a plain spelling is normalized with Windows' own
+/// lexical rules (`..`, `.`, separators) so its parent is the directory the
+/// walk will reach. Any other verbatim or device spelling (a volume GUID path,
+/// `\\?\Volume{...}\`) has no plain equivalent and is kept exactly as given.
+/// Nothing is ever resolved against the working directory: a spelling that is
+/// not fully qualified (relative, drive-relative `C:x`, root-relative `\x`) is
+/// not kept.
 #[cfg(windows)]
 fn windows_fallback_home(candidate: &Path) -> Option<PathBuf> {
     if !candidate.is_absolute() || !candidate.is_dir() {
         return None;
     }
-    let plain = PathBuf::from(strip_windows_verbatim(candidate.to_str()?).into_owned());
+    let plain = strip_windows_verbatim(candidate.to_str()?);
+    if plain.starts_with(r"\\?\") || plain.starts_with(r"\\.\") {
+        return Some(candidate.to_path_buf());
+    }
+    let plain = PathBuf::from(plain.into_owned());
+    if !plain.is_absolute() {
+        return None;
+    }
     std::path::absolute(plain).ok()
 }
 
@@ -182,16 +223,25 @@ fn same_directory(a: &Path, b: &Path) -> bool {
         }
 }
 
+/// Drop a verbatim prefix only where the plain spelling names the same
+/// directory: `\\?\C:\...` becomes `C:\...` and `\\?\UNC\server\...` becomes
+/// `\\server\...`. Any other verbatim spelling (`\\?\Volume{...}\`) is
+/// returned unchanged, since removing its prefix would leave a relative path.
 #[cfg(any(windows, test))]
 fn strip_windows_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if rest.len() >= 4
-            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
-            && rest.as_bytes()[3] == b'\\'
-        {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\' {
             return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
         }
-        return std::borrow::Cow::Borrowed(rest);
+        // `\\?\C:` alone names the volume device, not its root directory.
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return std::borrow::Cow::Borrowed(rest);
+        }
     }
     std::borrow::Cow::Borrowed(path)
 }
@@ -212,41 +262,52 @@ fn windows_plain_key(path: &str) -> String {
     checkpoint_fs::ntfs::fold_for_ntfs(&key)
 }
 
-/// Compare a walked Windows directory against a canonicalized home or
-/// home-parent path without relying on `(volume_serial, file_index)` (which
-/// can collide across SMB shares; docs/HAZARDS.md H182). When `canonicalize`
-/// succeeded, compare the canonical paths; when it failed, fall back to
-/// comparing the plain path against `target` with any `\\?\` prefix stripped,
-/// case-insensitively.
+/// Compare a walked Windows directory against a home or home-parent path
+/// without relying on `(volume_serial, file_index)` (which can collide across
+/// SMB shares; docs/HAZARDS.md H182). `target_canonical` says whether the
+/// target came from `canonicalize` (it is never inferred from its prefix).
+/// When both sides are canonical, compare them exactly; otherwise compare
+/// them case-insensitively with any reversible drive or UNC `\\?\` prefix
+/// stripped.
 #[cfg(any(windows, test))]
-fn windows_path_matches(candidate: &Path, candidate_canon: Option<&Path>, target: &Path) -> bool {
+fn windows_path_matches(
+    candidate: &Path,
+    candidate_canon: Option<&Path>,
+    target: &Path,
+    target_canonical: bool,
+) -> bool {
     // Both sides canonical: compare exactly. Canonical names carry the
     // directory's real spelling, and a case-sensitive NTFS directory can hold
     // two names that differ only by case, so folding here could stop the walk
     // at a sibling of the home parent.
-    let target_canonical = target.to_str().is_some_and(|t| t.starts_with(r"\\?\"));
     if let (Some(canon), true) = (candidate_canon, target_canonical) {
         return canon == target;
     }
-    let effective = candidate_canon.unwrap_or(candidate);
-    if effective == target {
-        return true;
+    let folded_equal = |spelling: &Path| {
+        spelling == target
+            || match (spelling.to_str(), target.to_str()) {
+                (Some(a), Some(b)) => windows_plain_key(a) == windows_plain_key(b),
+                _ => false,
+            }
+    };
+    if !target_canonical {
+        // A target kept by its own spelling (a volume GUID path, say) may
+        // match the walked spelling where the canonical one names the volume
+        // by drive letter: either is enough to stop the walk.
+        return candidate_canon.is_some_and(folded_equal) || folded_equal(candidate);
     }
-    match (effective.to_str(), target.to_str()) {
-        (Some(a), Some(b)) => windows_plain_key(a) == windows_plain_key(b),
-        _ => false,
-    }
+    folded_equal(candidate_canon.unwrap_or(candidate))
 }
 
 #[cfg(windows)]
 fn windows_matches_any(
     candidate: &Path,
     candidate_canon: Option<&Path>,
-    targets: &[&Path],
+    targets: &[(&Path, bool)],
 ) -> bool {
-    targets
-        .iter()
-        .any(|target| windows_path_matches(candidate, candidate_canon, target))
+    targets.iter().any(|&(target, canonical)| {
+        windows_path_matches(candidate, candidate_canon, target, canonical)
+    })
 }
 
 #[cfg(unix)]
@@ -289,13 +350,20 @@ fn top_of_filesystem(dir: &Path, parent: &Path) -> Option<Stopped> {
 }
 
 /// Walk up from `start` (an absolute directory) looking for a `.checkpoints`.
-pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError> {
-    let home_parents: Vec<&Path> = homes.iter().filter_map(|home| home.parent()).collect();
+pub(crate) fn search(start: &Path, homes: &[Home]) -> Result<Search, CliError> {
+    #[cfg(not(windows))]
+    let home_parents: Vec<&Path> = homes.iter().filter_map(|home| home.path.parent()).collect();
+    // On Windows each boundary carries whether its spelling is canonical.
     #[cfg(windows)]
-    let homes_with_parent: Vec<&Path> = homes
+    let home_parents: Vec<(&Path, bool)> = homes
         .iter()
-        .filter(|home| home.parent().is_some())
-        .map(PathBuf::as_path)
+        .filter_map(|home| home.path.parent().map(|parent| (parent, home.canonical)))
+        .collect();
+    #[cfg(windows)]
+    let homes_with_parent: Vec<(&Path, bool)> = homes
+        .iter()
+        .filter(|home| home.path.parent().is_some())
+        .map(|home| (home.path.as_path(), home.canonical))
         .collect();
     let mut dir = start.to_path_buf();
     // On Windows, lazily cache `canonicalize(&dir)` so each walked directory is
@@ -393,13 +461,15 @@ pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError
 /// store, not the store of every directory below it: a new project that has
 /// not been `init`ed would otherwise save, undo, delete and collect in it
 /// without a word. It is used from the directory it is in, or when stated.
-pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[PathBuf]) -> Option<CliError> {
+pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[Home]) -> Option<CliError> {
     if found.holder == cwd {
         return None;
     }
     // Home is compared by identity, not path: a bind mount of the home
     // directory somewhere else is the same store for the same catch-all.
-    let is_home = homes.iter().any(|home| same_directory(home, &found.holder));
+    let is_home = homes
+        .iter()
+        .any(|home| same_directory(&home.path, &found.holder));
     // The root of the filesystem catches everything below it. The root of
     // some other mounted volume does not: a project on its own volume, or a
     // Docker bind of the working directory, holds an ordinary store, used
@@ -560,7 +630,7 @@ mod tests {
         std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
         std::fs::create_dir_all(t.0.join("home/work/app")).unwrap();
         let home = t.0.join("home");
-        let homes = vec![home.clone()];
+        let homes = vec![Home::canonical(home.clone())];
         match search(&t.0.join("home/work/app"), &homes).unwrap() {
             Search::NotFound { stopped, .. } => {
                 assert_eq!(stopped, Stopped::AboveHome(t.0.clone()))
@@ -577,7 +647,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_windows_fallback_home_is_lexically_normalized_and_never_verbatim() {
+    fn a_windows_fallback_home_keeps_only_a_fully_qualified_spelling() {
         let t = Temp::new("fallback-home");
         let home = t.0.join("Profiles").join("alice");
         std::fs::create_dir_all(&home).unwrap();
@@ -587,7 +657,7 @@ mod tests {
         // `redirect\..` is resolved lexically, as Windows opens it.
         let dotted = PathBuf::from(format!(r"{root}\redirect\..\Profiles\alice"));
         assert_eq!(windows_fallback_home(&dotted).unwrap(), plain_home);
-        // A verbatim spelling is kept plain, so it is compared by the fallback.
+        // A verbatim drive spelling is kept by its plain equivalent.
         let verbatim = std::fs::canonicalize(&home).unwrap();
         let kept = windows_fallback_home(&verbatim).unwrap();
         assert!(
@@ -595,18 +665,48 @@ mod tests {
             "{}",
             kept.display()
         );
-        // A relative or missing home is not kept.
+        assert!(kept.is_absolute(), "{}", kept.display());
+        // A volume GUID spelling has no plain equivalent: it is kept exactly,
+        // never rebased under the working directory.
+        let volume = volume_guid_spelling(&home);
+        assert_eq!(windows_fallback_home(&volume).unwrap(), volume);
+        // A relative, drive-relative, root-relative or missing home is not kept.
         assert!(windows_fallback_home(Path::new(r"Profiles\alice")).is_none());
+        let drive_relative = format!("{}Profiles", &root[..2]);
+        assert!(windows_fallback_home(Path::new(&drive_relative)).is_none());
+        assert!(windows_fallback_home(Path::new(r"\Profiles\alice")).is_none());
         assert!(windows_fallback_home(&t.0.join("missing")).is_none());
+    }
+
+    /// The `\\?\Volume{GUID}\...` spelling of an existing directory on a
+    /// drive-letter volume.
+    #[cfg(windows)]
+    fn volume_guid_spelling(dir: &Path) -> PathBuf {
+        let plain = strip_windows_verbatim(std::fs::canonicalize(dir).unwrap().to_str().unwrap())
+            .into_owned();
+        let drive = &plain[..3];
+        let out = std::process::Command::new("mountvol")
+            .arg(drive)
+            .arg("/L")
+            .output()
+            .unwrap();
+        let volume = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        assert!(volume.starts_with(r"\\?\Volume{"), "mountvol: {volume}");
+        let spelled = PathBuf::from(format!("{volume}{}", &plain[3..]));
+        assert!(spelled.is_dir(), "{}", spelled.display());
+        spelled
     }
 
     #[test]
     fn windows_home_boundary_matching_handles_canonical_and_plain_fallback() {
+        let canonical = true;
+        let fallback = false;
         // Canonical path matches canonicalized home parent directly.
         assert!(windows_path_matches(
             Path::new(r"C:\Users"),
             Some(Path::new(r"\\?\C:\Users")),
             Path::new(r"\\?\C:\Users"),
+            canonical,
         ));
         // Two canonical paths are compared exactly: a case-sensitive NTFS
         // directory can hold `Profiles` and `profiles` side by side.
@@ -614,6 +714,7 @@ mod tests {
             Path::new(r"C:\work\profiles"),
             Some(Path::new(r"\\?\C:\work\profiles")),
             Path::new(r"\\?\C:\work\Profiles"),
+            canonical,
         ));
         // A home kept by its plain spelling (its canonical path could not be
         // read) is matched by the folded comparison.
@@ -621,12 +722,14 @@ mod tests {
             Path::new(r"\\server\share\users"),
             Some(Path::new(r"\\?\UNC\server\share\users")),
             Path::new(r"\\SERVER\Share\Users"),
+            fallback,
         ));
         // Distinct SMB servers never collide even if file ids could.
         assert!(!windows_path_matches(
             Path::new(r"\\server1\share\Users"),
             Some(Path::new(r"\\?\UNC\server1\share\Users")),
             Path::new(r"\\?\UNC\server2\share\Users"),
+            canonical,
         ));
         // Fallback when `canonicalize` fails strips `\\?\` (and `\\?\UNC\`)
         // and compares case-insensitively.
@@ -634,32 +737,84 @@ mod tests {
             Path::new(r"c:\users"),
             None,
             Path::new(r"\\?\C:\Users"),
+            canonical,
         ));
         assert!(windows_path_matches(
             Path::new("c:/users/"),
             None,
             Path::new(r"\\?\C:\Users"),
+            canonical,
         ));
         assert!(windows_path_matches(
             Path::new(r"\\SERVER\Share\Users"),
             None,
             Path::new(r"\\?\UNC\server\share\users"),
+            canonical,
         ));
         assert!(windows_path_matches(
             Path::new(r"C:\"),
             None,
             Path::new(r"\\?\C:\"),
+            canonical,
         ));
         assert!(!windows_path_matches(
             Path::new(r"C:\Other"),
             None,
             Path::new(r"\\?\C:\Users"),
+            canonical,
         ));
         assert!(!windows_path_matches(
             Path::new(r"C:\Users"),
             None,
             Path::new(r"\\?\Volume{0e1d}\Users"),
+            canonical,
         ));
+        // A volume GUID home kept by its own spelling is not canonical, even
+        // though it starts with `\\?\`: it is compared by the folded key, and
+        // its prefix is never stripped into a relative `Volume{...}` path.
+        assert!(windows_path_matches(
+            Path::new(r"\\?\Volume{0e1d}\profiles"),
+            Some(Path::new(r"\\?\Volume{0e1d}\profiles")),
+            Path::new(r"\\?\Volume{0E1D}\Profiles"),
+            fallback,
+        ));
+        assert!(!windows_path_matches(
+            Path::new(r"Volume{0e1d}\Profiles"),
+            None,
+            Path::new(r"\\?\Volume{0e1d}\Profiles"),
+            fallback,
+        ));
+        assert!(!windows_path_matches(
+            Path::new(r"C:\Profiles"),
+            Some(Path::new(r"\\?\C:\Profiles")),
+            Path::new(r"\\?\Volume{0e1d}\Profiles"),
+            fallback,
+        ));
+        // The walked spelling is enough when the canonical one names the
+        // volume by drive letter.
+        assert!(windows_path_matches(
+            Path::new(r"\\?\Volume{0e1d}\Profiles"),
+            Some(Path::new(r"\\?\C:\Profiles")),
+            Path::new(r"\\?\Volume{0e1d}\Profiles"),
+            fallback,
+        ));
+    }
+
+    #[test]
+    fn only_reversible_verbatim_prefixes_are_stripped() {
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\Users"), r"C:\Users");
+        assert_eq!(strip_windows_verbatim(r"\\?\c:\"), r"c:\");
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\u"),
+            r"\\server\share\u"
+        );
+        // A volume GUID path or a bare volume device keeps its prefix.
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\Volume{0e1d}\Users"),
+            r"\\?\Volume{0e1d}\Users"
+        );
+        assert_eq!(strip_windows_verbatim(r"\\?\C:"), r"\\?\C:");
+        assert_eq!(strip_windows_verbatim(r"C:\Users"), r"C:\Users");
     }
 
     #[cfg(windows)]
@@ -684,7 +839,7 @@ mod tests {
             canonical_home.display()
         );
 
-        let homes = [canonical_home];
+        let homes = [Home::canonical(canonical_home)];
         // Starting from a plain path inside home stops before home's parent.
         match search(&plain_start, &homes).unwrap() {
             Search::NotFound { stopped, .. } => {
@@ -727,7 +882,7 @@ mod tests {
             store: PathBuf::from(holder).join(".checkpoints"),
             workspace_tree: None,
         };
-        let homes = vec![PathBuf::from("/home/u")];
+        let homes = vec![Home::canonical(PathBuf::from("/home/u"))];
         let refused = |holder: &str, cwd: &str| {
             home_store_refusal(&found(holder), Path::new(cwd), &homes).is_some()
         };
