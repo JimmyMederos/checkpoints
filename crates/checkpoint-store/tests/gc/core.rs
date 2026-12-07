@@ -517,6 +517,7 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
         (outcome, run, 0usize)
     };
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let (outcome, run, dir_sync_count) = run_dir_syncs;
     let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
     assert_eq!(
