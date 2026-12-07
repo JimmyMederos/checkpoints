@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{canonicalize, JsonObject, JsonValue};
 
 use super::support::BIN;
 
@@ -654,4 +654,72 @@ fn the_json_hint_is_only_offered_when_json_was_not_asked_for() {
         "{:?}",
         text.stderr
     );
+}
+
+#[test]
+fn gc_refuses_a_bad_record_id_that_collides_with_an_old_journal_walk_key() {
+    let fixture = Fixture::new("gc-journal-nul");
+    let store = fixture.project().join(".checkpoints");
+    let head = checkpoint_format::parse_json(
+        &std::fs::read_to_string(store.join("heads/main.json")).unwrap(),
+    )
+    .unwrap();
+    let head = head.as_object().unwrap();
+    let valid_id = head
+        .get("checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let bad_id = format!("{valid_id}\0journal:save:valid");
+    let snapshot = |name, id: &str| {
+        JsonValue::Object(JsonObject::from([(
+            "heads",
+            JsonValue::Object(JsonObject::from([(
+                name,
+                JsonValue::Object(JsonObject::from([("checkpoint_id", JsonValue::from(id))])),
+            )])),
+        )]))
+    };
+    // Forward is visited first. Its old NUL-delimited key matched the
+    // inverse root's key, so the walk skipped validation of the bad ID.
+    let row = JsonValue::Object(JsonObject::from([
+        ("seq", JsonValue::Int(1)),
+        ("kind", JsonValue::from("command")),
+        ("command", JsonValue::from("save")),
+        ("ts", head.get("updated_at").unwrap().clone()),
+        ("inverse", snapshot("broken", &bad_id)),
+        ("forward", snapshot("valid\0journal:save:broken", valid_id)),
+    ]));
+    let journal = store.join("journal.jsonl");
+    let journal_bytes = format!("{}\n", canonicalize(&row).unwrap());
+    std::fs::write(&journal, &journal_bytes).unwrap();
+
+    let preview = fixture.run(&["gc", "--dry-run", "--json"]);
+    assert_eq!(preview.code, 1, "{}{}", preview.stdout, preview.stderr);
+    let refusal = checkpoint_format::parse_json(preview.stdout.trim()).unwrap();
+    let response = refusal.as_object().unwrap();
+    assert_eq!(
+        response.get("code").and_then(JsonValue::as_str),
+        Some("gc/cannot-assess")
+    );
+    let details = response
+        .get("details")
+        .and_then(JsonValue::as_object)
+        .unwrap();
+    assert_eq!(
+        details.get("reason").and_then(JsonValue::as_str),
+        Some("record-unreadable")
+    );
+    let record = details
+        .get("detail")
+        .and_then(JsonValue::as_object)
+        .unwrap();
+    assert_eq!(
+        record.get("id").and_then(JsonValue::as_str),
+        Some(bad_id.as_str())
+    );
+    assert_eq!(
+        record.get("code").and_then(JsonValue::as_str),
+        Some("record/bad-id")
+    );
+    assert_eq!(std::fs::read_to_string(journal).unwrap(), journal_bytes);
 }
