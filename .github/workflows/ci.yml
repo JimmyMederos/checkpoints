@@ -175,6 +175,9 @@ jobs:
           cargo build --locked --release -p checkpoint-cli -p checkpoint-recover --bins
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_rehearse.py' -v
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_summarize.py' -v
+      - name: Guard dist binary against test seams
+        shell: bash
+        run: scripts/check-dist-no-test-seams.sh
       - name: Fail if any test skipped
         shell: bash
         run: |

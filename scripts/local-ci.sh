@@ -145,6 +145,11 @@ rehearsal() {
             && python3 -I -m unittest discover -s scripts/real_workflows -p 'test_summarize.py' -v"
 }
 
+dist_seam_guard() {
+    cargo_ build --locked --profile dist -p checkpoint-cli --bin ckpt || return 1
+    scripts/check-dist-no-test-seams.sh "${CARGO_TARGET_DIR:-target}/dist/ckpt"
+}
+
 linux_setup() {
     local uid
     sudo -n true || { echo "passwordless sudo is required"; return 1; }
@@ -207,6 +212,7 @@ if [ "$linux" = 1 ]; then
     step "test (linux): no SKIPPED, privileged tests ran" skips.log no_skips_and_privileged_ran
     step "test (linux): reference workbench views" reference.log reference_views
     step "test (linux): rehearsal controls" rehearsal.log rehearsal
+    step "test (linux): dist binary has no test seams" dist-seams.log dist_seam_guard
 fi
 if [ "$macos" = 1 ]; then
     step "clippy (macos, compile only)" clippy-macos.log \
