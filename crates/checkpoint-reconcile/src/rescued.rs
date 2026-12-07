@@ -505,4 +505,133 @@ mod tests {
             RescueDigests::from_payload(&payload(vec![file("Dir/README.md", &"ab".repeat(32), 1)]));
         assert!(table.get("dir/readme.md").is_some());
     }
+
+    #[test]
+    fn folded_lookup_matches_case_variants_when_case_insensitive_off_apfs() {
+        let hash_f = "ab".repeat(32);
+        let hash_g = "cd".repeat(32);
+        let raw = payload(vec![
+            file("SUB/f.txt", &hash_f, 7),
+            JsonObject::from([
+                ("path", JsonValue::from("SUB/ln")),
+                ("kind", JsonValue::from("link")),
+                ("target", JsonValue::from("elsewhere")),
+            ]),
+            file("\u{391}\u{3a3}/g.txt", &hash_g, 3),
+        ]);
+
+        let folded = RescueDigests::from_payload_for(&raw, true);
+        assert_eq!(
+            folded.get("Sub/f.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xab; 32],
+                size: 7,
+            })
+        );
+        assert_eq!(
+            folded.get("sub/F.TXT"),
+            Some(RescuedEntry::File {
+                digest: &[0xab; 32],
+                size: 7,
+            })
+        );
+        assert_eq!(
+            folded.get("Sub/ln"),
+            Some(RescuedEntry::Link {
+                target: "elsewhere",
+            })
+        );
+        // NTFS fold pairs final capital sigma with both small sigmas.
+        assert_eq!(
+            folded.get("\u{3b1}\u{3c3}/g.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xcd; 32],
+                size: 3,
+            })
+        );
+        assert_eq!(
+            folded.get("\u{3b1}\u{3c2}/g.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xcd; 32],
+                size: 3,
+            })
+        );
+        assert!(folded.get("Sub/missing.txt").is_none());
+        // Original spelling stays intact for diagnostics.
+        assert_eq!(
+            folded.find_case_variant("Sub/f.txt", true, None),
+            Some("SUB/f.txt")
+        );
+
+        // Re-keying an exact table (e.g. from a custom RescueSink) yields the same matches.
+        let converted = RescueDigests::from_payload_for(&raw, false).with_case_folding(true);
+        assert_eq!(converted.get("Sub/f.txt"), folded.get("Sub/f.txt"));
+        assert_eq!(
+            converted.get("\u{3b1}\u{3c2}/g.txt"),
+            folded.get("\u{3b1}\u{3c2}/g.txt")
+        );
+    }
+
+    #[test]
+    fn exact_lookup_keeps_case_variants_distinct_when_case_sensitive() {
+        let hash_upper = "ab".repeat(32);
+        let hash_mixed = "cd".repeat(32);
+        let raw = payload(vec![
+            file("SUB/f.txt", &hash_upper, 7),
+            file("Sub/f.txt", &hash_mixed, 9),
+            file("Dir/README.md", &hash_upper, 1),
+        ]);
+
+        let exact = RescueDigests::from_payload_for(&raw, false);
+        assert_eq!(
+            exact.get("SUB/f.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xab; 32],
+                size: 7,
+            })
+        );
+        assert_eq!(
+            exact.get("Sub/f.txt"),
+            Some(RescuedEntry::File {
+                digest: &[0xcd; 32],
+                size: 9,
+            })
+        );
+        assert!(exact.get("sub/f.txt").is_none());
+        assert!(exact.get("dir/readme.md").is_none());
+        assert!(exact.get("Dir/README.md").is_some());
+
+        // Switching a folded table back to exact restores exact-only matching.
+        let round_trip = RescueDigests::from_payload_for(&raw, true).with_case_folding(false);
+        assert_eq!(round_trip.get("SUB/f.txt"), exact.get("SUB/f.txt"));
+        assert_eq!(round_trip.get("Sub/f.txt"), exact.get("Sub/f.txt"));
+        assert!(round_trip.get("dir/readme.md").is_none());
+    }
+
+    #[test]
+    fn coarse_fold_collision_accepts_only_exact_spelling_and_never_guesses() {
+        let hash_k = "11".repeat(32);
+        let hash_kelvin = "22".repeat(32);
+        let raw = payload(vec![
+            file("k", &hash_k, 1),
+            file("\u{212A}", &hash_kelvin, 2),
+        ]);
+        let table = RescueDigests::from_payload_for(&raw, true);
+        assert_eq!(
+            table.get("k"),
+            Some(RescuedEntry::File {
+                digest: &[0x11; 32],
+                size: 1,
+            })
+        );
+        assert_eq!(
+            table.get("\u{212A}"),
+            Some(RescuedEntry::File {
+                digest: &[0x22; 32],
+                size: 2,
+            })
+        );
+        // Neither exact spelling matches `K`, so lookup refuses to guess.
+        assert!(table.get("K").is_none());
+    }
 }

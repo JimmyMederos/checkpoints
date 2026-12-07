@@ -630,6 +630,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #65 item 1: on a case-insensitive destination off APFS (e.g.
+    /// Linux vfat/exFAT/SMB/ntfs3/casefold ext4 or Windows NTFS), a rescue
+    /// table built with `case_insensitive = true` accepts a case-variant path
+    /// whose bytes match and reports `changed` (not `not-rescued`) if edited
+    /// after rescue; with `case_insensitive = false`, exact-name refusal is
+    /// unchanged.
+    #[test]
+    fn folded_rescue_table_accepts_case_variant_and_catches_late_edit() {
+        let dir = scratch("folded-check");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, b"edited-before-rescue").unwrap();
+        let make_payload = |rel: &str, bytes: &[u8]| {
+            let hex: String = digest_of_bytes(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            JsonValue::Object(JsonObject::from([(
+                "entries",
+                JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from(rel)),
+                    ("kind", JsonValue::from("file")),
+                    ("hash", JsonValue::from(hex)),
+                    ("size", JsonValue::Int(bytes.len() as i64)),
+                ]))]),
+            )]))
+        };
+        let raw = make_payload("SUB/f.txt", b"edited-before-rescue");
+        let folded = RescueDigests::from_payload_for(&raw, true);
+        let exact = RescueDigests::from_payload_for(&raw, false);
+
+        let file = std::fs::File::open(&path).unwrap();
+        let intent = sample_intent();
+        let control = Path::new("/store/restore");
+        let ci_advice = AdviceContext {
+            resolve_with: "Run `ckpt restore-files --continue`.",
+            intent: Some((&intent, control)),
+            case_insensitive: true,
+            apfs: None,
+        };
+        assert!(check(&folded, "Sub/f.txt", Existing::File(&file), "replace", ci_advice).is_ok());
+
+        // An edit after rescue still refuses with `changed`, never `case-mismatch`.
+        std::fs::write(&path, b"edited-after-rescue!").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let changed = check(&folded, "Sub/f.txt", Existing::File(&file), "replace", ci_advice)
+            .unwrap_err();
+        assert_eq!(changed.code, "restore/changed-after-rescue");
+        assert_eq!(
+            changed.detail.get("reason").and_then(JsonValue::as_str),
+            Some("changed"),
+            "{}",
+            changed.message
+        );
+
+        // Case-sensitive volume: exact-name table refuses `Sub/f.txt` as `not-rescued`.
+        std::fs::write(&path, b"edited-before-rescue").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let exact_err = verdict_with_intent(&exact, "Sub/f.txt", Existing::File(&file), false, None);
+        assert_eq!(
+            exact_err.detail.get("reason").and_then(JsonValue::as_str),
+            Some("not-rescued"),
+            "{}",
+            exact_err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn nothing_there_and_a_directory_need_no_rescue() {
         assert_eq!(

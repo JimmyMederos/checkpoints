@@ -134,3 +134,68 @@ fn take_through_a_directory_renamed_by_case_converges_too() {
         second.text()
     );
 }
+
+/// Issue #65 item 2 (docs/HAZARDS.md H179): restoring a checkpoint with
+/// `Build/x` and `.ckptignore` `build/` over an existing ignored `build/` on
+/// Windows NTFS must rescue `build/x` (without pulling ignored siblings into
+/// the rescue), replace it cleanly instead of stopping mid-write, and allow
+/// restoring the rescue head back over `build/x`.
+#[test]
+fn restoring_folded_write_over_ignored_dir_rescues_leaf_and_leaves_siblings() {
+    let scratch = Scratch::new("folded-write-ignored-dir");
+    let proj = scratch.path("proj");
+    std::fs::create_dir_all(proj.join("Build")).unwrap();
+    std::fs::write(proj.join(".ckptignore"), "build/\n").unwrap();
+    std::fs::write(proj.join("Build").join("x"), "from-checkpoint").unwrap();
+    std::fs::write(proj.join("keep.txt"), "kept").unwrap();
+    must_succeed(ckpt(&proj, &["init"]));
+    let saved = must_succeed(ckpt(&proj, &["save", "-m", "one"]));
+    let id = saved.stdout.split_whitespace().nth(1).unwrap().to_string();
+
+    // Rename `Build` -> `build` (which matches `.ckptignore`), modify `build/x`,
+    // add an ignored sibling and an unignored stray.
+    std::fs::rename(proj.join("Build"), proj.join("tmp-build")).unwrap();
+    std::fs::rename(proj.join("tmp-build"), proj.join("build")).unwrap();
+    std::fs::write(proj.join("build").join("x"), "local-precious").unwrap();
+    std::fs::write(proj.join("build").join("sibling.txt"), "ignored-sibling").unwrap();
+    std::fs::write(proj.join("stray.txt"), "stray").unwrap();
+
+    let restored = must_succeed(ckpt(
+        &proj,
+        &["restore-files", &id, "--yes", "--confirm-unusual", "--json"],
+    ));
+    let json = checkpoint_format::parse_json(&restored.stdout).unwrap();
+    let rescue_head = json
+        .as_object()
+        .and_then(|o| o.get("rescue_head"))
+        .and_then(checkpoint_format::JsonValue::as_str)
+        .expect("rescue_head recorded")
+        .to_string();
+
+    assert_eq!(read(proj.join("build").join("x")), "from-checkpoint");
+    assert_eq!(
+        read(proj.join("build").join("sibling.txt")),
+        "ignored-sibling"
+    );
+    assert!(!proj.join("stray.txt").exists());
+
+    // Restoring the rescue head (whose manifest names `build/x` while keeping
+    // `.ckptignore` `build/`) recovers `local-precious` and keeps `sibling.txt`.
+    must_succeed(ckpt(
+        &proj,
+        &["restore-files", &rescue_head, "--yes", "--confirm-unusual"],
+    ));
+    assert_eq!(read(proj.join("build").join("x")), "local-precious");
+    assert_eq!(
+        read(proj.join("build").join("sibling.txt")),
+        "ignored-sibling"
+    );
+
+    // `take` of `Build/x` over ignored `build/x` succeeds too.
+    must_succeed(ckpt(&proj, &["take", &id, "--yes", "--", "Build/x"]));
+    assert_eq!(read(proj.join("build").join("x")), "from-checkpoint");
+    assert_eq!(
+        read(proj.join("build").join("sibling.txt")),
+        "ignored-sibling"
+    );
+}

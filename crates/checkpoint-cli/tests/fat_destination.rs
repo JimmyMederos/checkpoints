@@ -216,3 +216,309 @@ fn a_casefold_directory_below_a_posix_root_protects_its_git() {
         "reported as skipped:\n{all}"
     );
 }
+
+/// Issue #65 item 1 (docs/HAZARDS.md H179): on a real vfat loop mount,
+/// restoring a tree with `Sub/f.txt`, renaming `Sub` to `SUB`, editing the
+/// file, and restoring again used to refuse `restore/changed-after-rescue`
+/// because `RescueDigests` folded case only under `cfg!(windows)`.
+#[test]
+fn a_restore_onto_fat_after_case_only_dir_rename_succeeds() {
+    let test = "a_restore_onto_fat_after_case_only_dir_rename_succeeds";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.vfat") {
+        println!("SKIPPED (needs mkfs.vfat): {test}");
+        eprintln!("SKIPPED (needs mkfs.vfat): {test}");
+        return;
+    }
+    let sb = Sandbox::new("fat-case-rename");
+    let project = sb.project();
+    write(&project, "Sub/f.txt", "saved\n");
+    write(&project, "Sub/g.txt", "unchanged\n");
+    let saved = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+
+    let fat = sb.0.join("fat");
+    std::fs::create_dir_all(&fat).unwrap();
+    let img = sb.0.join("fat.img");
+    let user = ws_sandbox::user_name();
+    let fat_s = fat.to_str().unwrap();
+    let restore = sb.ckpt_as_user_sh(
+        &[],
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            fat_s,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let script = format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 32M {img} && mkfs.vfat {img} >/dev/null && \
+         mount -o loop,uid={uid},gid={gid} {img} {fat} || exit 99\n\
+         echo STEP1-BEGIN; {restore}; echo STEP1-END\n\
+         sudo -n -u {user} sh -c 'mv {fat}/Sub {fat}/tmp-sub && mv {fat}/tmp-sub {fat}/SUB && printf \"edited\\n\" > {fat}/SUB/f.txt' || exit 98\n\
+         echo STEP2-BEGIN; {restore}; echo STEP2-END\n\
+         echo STEP3-BEGIN; {restore}; echo STEP3-END\n\
+         echo CONTENT-F; cat {fat}/SUB/f.txt; echo CONTENT-END\n\
+         echo CONTENT-G; cat {fat}/SUB/g.txt; echo CONTENT-G-END\n\
+         echo RC=0\n",
+        img = sh_quote(img.to_str().unwrap()),
+        fat = sh_quote(fat_s),
+        uid = id("-u"),
+        gid = id("-g"),
+        user = sh_quote(&user),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(rc, 0, "{all}");
+    for step in ["STEP1", "STEP2", "STEP3"] {
+        let block = all
+            .split(&format!("{step}-BEGIN"))
+            .nth(1)
+            .and_then(|rest| rest.split(&format!("{step}-END")).next())
+            .unwrap_or("");
+        assert!(
+            block.contains("RC=0") && !block.contains("restore/changed-after-rescue"),
+            "{step} failed:\n{all}"
+        );
+    }
+    let step3 = all
+        .split("STEP3-BEGIN")
+        .nth(1)
+        .and_then(|rest| rest.split("STEP3-END").next())
+        .unwrap_or("");
+    assert!(
+        step3.contains("deleted 0 file(s), wrote 0 "),
+        "restore did not converge on vfat:\n{all}"
+    );
+    let content_f = all
+        .split("CONTENT-F\n")
+        .nth(1)
+        .and_then(|rest| rest.split("CONTENT-END").next())
+        .unwrap_or("");
+    assert_eq!(content_f, "saved\n", "{all}");
+    let content_g = all
+        .split("CONTENT-G\n")
+        .nth(1)
+        .and_then(|rest| rest.split("CONTENT-G-END").next())
+        .unwrap_or("");
+    assert_eq!(content_g, "unchanged\n", "{all}");
+}
+
+/// Issue #65 item 2 (docs/HAZARDS.md H179): restoring a Linux-made checkpoint
+/// carrying `Build/x` and `.ckptignore` `build/` onto a case-insensitive vfat
+/// volume holding an ignored `build/x` and `build/sibling.txt` rescues
+/// `build/x`, replaces it cleanly, leaves `build/sibling.txt` untouched and
+/// out of the rescue, and can restore the rescue head back over `build/x`.
+#[test]
+fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
+    let test = "a_restore_onto_fat_rescues_folded_write_inside_ignored_dir";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.vfat") {
+        println!("SKIPPED (needs mkfs.vfat): {test}");
+        eprintln!("SKIPPED (needs mkfs.vfat): {test}");
+        return;
+    }
+    let sb = Sandbox::new("fat-folded-ignore");
+    let project = sb.project();
+    write(&project, ".ckptignore", "build/\n");
+    write(&project, "Build/x", "from-checkpoint\n");
+    write(&project, "keep.txt", "kept\n");
+    let saved = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+
+    let fat = sb.0.join("fat");
+    std::fs::create_dir_all(&fat).unwrap();
+    let img = sb.0.join("fat.img");
+    let user = ws_sandbox::user_name();
+    let fat_s = fat.to_str().unwrap();
+    let restore = sb.ckpt_as_user_sh(
+        &[],
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            fat_s,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let script = format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 32M {img} && mkfs.vfat {img} >/dev/null && \
+         mount -o loop,uid={uid},gid={gid} {img} {fat} || exit 99\n\
+         sudo -n -u {user} sh -c 'mkdir -p {fat}/build && printf \"local-precious\\n\" > {fat}/build/x && \
+         printf \"ignored-sibling\\n\" > {fat}/build/sibling.txt && printf \"stray\\n\" > {fat}/stray.txt' || exit 98\n\
+         echo RESTORE-BEGIN; {restore}; echo RESTORE-END\n\
+         echo X-BEGIN; cat {fat}/build/x; echo X-END\n\
+         echo SIBLING-BEGIN; cat {fat}/build/sibling.txt; echo SIBLING-END\n\
+         echo STRAY-EXISTS; test -e {fat}/stray.txt && echo YES || echo NO\n\
+         echo RC=0\n",
+        img = sh_quote(img.to_str().unwrap()),
+        fat = sh_quote(fat_s),
+        uid = id("-u"),
+        gid = id("-g"),
+        user = sh_quote(&user),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(rc, 0, "{all}");
+    let restore_block = all
+        .split("RESTORE-BEGIN")
+        .nth(1)
+        .and_then(|rest| rest.split("RESTORE-END").next())
+        .unwrap_or("");
+    assert!(
+        restore_block.contains("RC=0") && !restore_block.contains("restore/changed-after-rescue"),
+        "{all}"
+    );
+    let x = all
+        .split("X-BEGIN\n")
+        .nth(1)
+        .and_then(|rest| rest.split("X-END").next())
+        .unwrap_or("");
+    assert_eq!(x, "from-checkpoint\n", "{all}");
+    let sibling = all
+        .split("SIBLING-BEGIN\n")
+        .nth(1)
+        .and_then(|rest| rest.split("SIBLING-END").next())
+        .unwrap_or("");
+    assert_eq!(sibling, "ignored-sibling\n", "{all}");
+    assert!(all.contains("STRAY-EXISTS\nNO\n"), "{all}");
+
+    // Confirm the rescue head captured `build/x` ("local-precious\n") and
+    // NOT `build/sibling.txt`, while preserving `build/` in its ignore set.
+    let heads = sb.ckpt(&["heads", "--all", "--json"]);
+    assert_eq!(heads.code, 0, "{}", heads.stderr);
+    let rescue_head = ws_sandbox::json(&heads)
+        .as_object()
+        .and_then(|o| o.get("heads"))
+        .and_then(checkpoint_format::JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_object()?.get("name")?.as_str())
+        .find(|name| name.starts_with("pre-restore-"))
+        .expect("rescue head was created")
+        .to_string();
+    let paths = checkpoint_format::layout::layout(&sb.store());
+    let head_val =
+        checkpoint_history::heads::HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
+            .read(&rescue_head)
+            .unwrap();
+    let rec_id = checkpoint_format::RecordId::from_json_field(
+        head_val.as_object().and_then(|o| o.get("checkpoint_id")),
+    )
+    .unwrap();
+    let record = checkpoint_history::records::RecordStoreReader::new(&paths.records_dir)
+        .read(&rec_id)
+        .unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&paths);
+    let payload = checkpoint_history::lanes::read_manifest(
+        &blobs,
+        &checkpoint_history::lanes::LaneRegistryReader::engine_lanes(),
+        &record,
+        checkpoint_history::lanes::FILES_LANE,
+    )
+    .unwrap();
+    let manifest = checkpoint_reconcile::TreeManifest::from_payload(&payload).unwrap();
+    let expected_hash = checkpoint_format::sha256_hex(b"local-precious\n");
+    assert!(
+        manifest.entries().iter().any(|entry| matches!(
+            entry,
+            checkpoint_reconcile::ManifestEntry::File { path, hash, .. }
+                if path == "build/x" && hash.as_deref() == Some(expected_hash.as_str())
+        )),
+        "rescue must hold build/x with its pre-restore bytes: {:?}",
+        manifest.entries()
+    );
+    assert!(
+        !manifest.contains("build/sibling.txt"),
+        "ignored sibling must stay out of rescue: {:?}",
+        manifest.entries()
+    );
+    assert_eq!(manifest.ignore_patterns(), ["build/"]);
+
+    // Restoring the rescue head back onto the same vfat image recovers
+    // `build/x` ("local-precious\n") and `stray.txt`, while keeping
+    // `build/sibling.txt` untouched, and `take` of `Build/x` overwrites it
+    // cleanly too.
+    let restore_rescue = sb.ckpt_as_user_sh(
+        &[],
+        &[
+            "restore-files",
+            &rescue_head,
+            "--root",
+            fat_s,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let take_x = sb.ckpt_as_user_sh(
+        &[],
+        &[
+            "take",
+            "main",
+            "--root",
+            fat_s,
+            "--accept-different-root",
+            "--yes",
+            "--",
+            "Build/x",
+        ],
+    );
+    let roundtrip = format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         mount -o loop,uid={uid},gid={gid} {img} {fat} || exit 99\n\
+         echo ABORT-BEGIN; {restore_rescue}; echo ABORT-END\n\
+         echo X1-BEGIN; cat {fat}/build/x; echo X1-END\n\
+         echo SIB1-BEGIN; cat {fat}/build/sibling.txt; echo SIB1-END\n\
+         echo STRAY1-BEGIN; cat {fat}/stray.txt; echo STRAY1-END\n\
+         echo TAKE-BEGIN; {take_x}; echo TAKE-END\n\
+         echo X2-BEGIN; cat {fat}/build/x; echo X2-END\n\
+         echo SIB2-BEGIN; cat {fat}/build/sibling.txt; echo SIB2-END\n\
+         echo RC=0\n",
+        img = sh_quote(img.to_str().unwrap()),
+        fat = sh_quote(fat_s),
+        uid = id("-u"),
+        gid = id("-g"),
+    );
+    let (rc, all2) = script_result(&in_private_mounts(&roundtrip));
+    assert_eq!(rc, 0, "{all2}");
+    for step in ["ABORT", "TAKE"] {
+        let block = all2
+            .split(&format!("{step}-BEGIN"))
+            .nth(1)
+            .and_then(|rest| rest.split(&format!("{step}-END")).next())
+            .unwrap_or("");
+        assert!(
+            block.contains("RC=0") && !block.contains("restore/changed-after-rescue"),
+            "{step} failed:\n{all2}"
+        );
+    }
+    let slice = |start: &str, end: &str| {
+        all2.split(start)
+            .nth(1)
+            .and_then(|rest| rest.split(end).next())
+            .unwrap_or("")
+    };
+    assert_eq!(slice("X1-BEGIN\n", "X1-END"), "local-precious\n", "{all2}");
+    assert_eq!(
+        slice("SIB1-BEGIN\n", "SIB1-END"),
+        "ignored-sibling\n",
+        "{all2}"
+    );
+    assert_eq!(slice("STRAY1-BEGIN\n", "STRAY1-END"), "stray\n", "{all2}");
+    assert_eq!(slice("X2-BEGIN\n", "X2-END"), "from-checkpoint\n", "{all2}");
+    assert_eq!(
+        slice("SIB2-BEGIN\n", "SIB2-END"),
+        "ignored-sibling\n",
+        "{all2}"
+    );
+}
