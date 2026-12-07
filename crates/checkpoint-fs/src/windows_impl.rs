@@ -505,10 +505,10 @@ fn child_path(dir: &WinDir, name: &OsStr) -> io::Result<OsString> {
 /// opens for write, or reports where a path leads.
 ///
 /// A bare one-component target is asked of the pinned handle itself with
-/// no-follow lstat (a link target stays the file default). Other shapes
-/// (`..`, nested, `/`-separated, or absolute) resolve lexically against the
-/// verbatim handle path (`\\?\` disables Win32 normalization; H182), and a
-/// metadata read returns only one is-directory bit.
+/// no-follow lstat (a link target stays the file default). Plain relative
+/// targets (`..`, `a\b`, `a/b`) resolve lexically against the verbatim handle
+/// path (`\\?\` disables Win32 normalization; H182); prefixed or rooted targets
+/// keep `Path::join` so Win32 normalization applies.
 fn target_is_directory(dir: &WinDir, target: &OsStr) -> bool {
     let path = Path::new(target);
     let mut components = path.components();
@@ -524,7 +524,7 @@ fn target_is_directory(dir: &WinDir, target: &OsStr) -> bool {
     }
     handle_path(&dir.file)
         .ok()
-        .and_then(|parent| crate::ntfs::resolve_verbatim_target(&parent, target))
+        .and_then(|parent| crate::ntfs::resolve_target_for_kind_check(&parent, target))
         .is_some_and(|resolved| std::fs::metadata(resolved).is_ok_and(|m| m.is_dir()))
 }
 

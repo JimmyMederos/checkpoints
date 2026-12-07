@@ -152,21 +152,63 @@ fn same_directory(a: &Path, b: &Path) -> bool {
         }
 }
 
-/// Does `candidate` name any directory in `targets`, by path equality first
-/// and then by directory identity (`(dev, ino)` / Windows volume serial +
-/// file index)? Pre-computed target identities avoid reopening each target
-/// on every step upward.
-fn matches_any_directory(candidate: &Path, targets: &[(&Path, Option<(u64, u64)>)]) -> bool {
-    if targets.iter().any(|(path, _)| *path == candidate) {
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest.len() >= 4
+            && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
+            && rest.as_bytes()[3] == b'\\'
+        {
+            return std::borrow::Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(any(windows, test))]
+fn windows_plain_key(path: &str) -> String {
+    let stripped = strip_windows_verbatim(path);
+    let normalized = stripped.replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    let key = if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    checkpoint_fs::ntfs::fold_for_ntfs(&key)
+}
+
+/// Compare a walked Windows directory against a canonicalized home or
+/// home-parent path without relying on `(volume_serial, file_index)` (which
+/// can collide across SMB shares; docs/HAZARDS.md H182). When `canonicalize`
+/// succeeded, compare the canonical paths; when it failed, fall back to
+/// comparing the plain path against `target` with any `\\?\` prefix stripped,
+/// case-insensitively.
+#[cfg(any(windows, test))]
+fn windows_path_matches(candidate: &Path, candidate_canon: Option<&Path>, target: &Path) -> bool {
+    let effective = candidate_canon.unwrap_or(candidate);
+    if effective == target {
         return true;
     }
-    if !targets.iter().any(|(_, id)| id.is_some()) {
-        return false;
+    match (effective.to_str(), target.to_str()) {
+        (Some(a), Some(b)) => windows_plain_key(a) == windows_plain_key(b),
+        _ => false,
     }
-    let Some(id) = identity(candidate) else {
-        return false;
-    };
-    targets.iter().any(|(_, target_id)| *target_id == Some(id))
+}
+
+#[cfg(windows)]
+fn windows_matches_any(
+    candidate: &Path,
+    candidate_canon: Option<&Path>,
+    targets: &[&Path],
+) -> bool {
+    targets
+        .iter()
+        .any(|target| windows_path_matches(candidate, candidate_canon, target))
 }
 
 #[cfg(unix)]
@@ -210,22 +252,19 @@ fn top_of_filesystem(dir: &Path, parent: &Path) -> Option<Stopped> {
 
 /// Walk up from `start` (an absolute directory) looking for a `.checkpoints`.
 pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError> {
-    // Compare by directory identity, as `home_store_refusal` does: on Windows
-    // `home_dirs()` canonicalizes homes to verbatim `\\?\C:\...` paths while
-    // `current_dir()` returns plain `C:\...` (or 8.3 / differently cased)
-    // paths, so path equality alone misses `$HOME`'s parent (docs/HAZARDS.md
-    // H182).
-    let home_parents: Vec<(&Path, Option<(u64, u64)>)> = homes
-        .iter()
-        .filter_map(|home| home.parent())
-        .map(|parent| (parent, identity(parent)))
-        .collect();
-    let home_dirs: Vec<(&Path, Option<(u64, u64)>)> = homes
+    let home_parents: Vec<&Path> = homes.iter().filter_map(|home| home.parent()).collect();
+    #[cfg(windows)]
+    let homes_with_parent: Vec<&Path> = homes
         .iter()
         .filter(|home| home.parent().is_some())
-        .map(|home| (home.as_path(), identity(home)))
+        .map(PathBuf::as_path)
         .collect();
     let mut dir = start.to_path_buf();
+    // On Windows, lazily cache `canonicalize(&dir)` so each walked directory is
+    // canonicalized at most once and nothing is probed when `.checkpoints` sits
+    // in `start` itself (docs/HAZARDS.md H182).
+    #[cfg(windows)]
+    let mut dir_canon: Option<Option<PathBuf>> = None;
     let mut workspace_tree: Option<PathBuf> = None;
     loop {
         if workspace_tree.is_none() && std::fs::symlink_metadata(dir.join(WORKSPACE_MARKER)).is_ok()
@@ -258,7 +297,26 @@ pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError
                 workspace_tree,
             });
         };
-        if matches_any_directory(&parent, &home_parents) {
+        #[cfg(not(windows))]
+        if home_parents.contains(&parent.as_path()) {
+            return Ok(Search::NotFound {
+                start: start.to_path_buf(),
+                stopped: Stopped::AboveHome(parent),
+                workspace_tree,
+            });
+        }
+        #[cfg(windows)]
+        let parent_canon = if home_parents.is_empty() && homes_with_parent.is_empty() {
+            None
+        } else {
+            Some(std::fs::canonicalize(&parent).ok())
+        };
+        #[cfg(windows)]
+        if windows_matches_any(
+            &parent,
+            parent_canon.as_ref().and_then(Option::as_deref),
+            &home_parents,
+        ) {
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped: Stopped::AboveHome(parent),
@@ -272,12 +330,22 @@ pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError
                 workspace_tree,
             });
         }
-        if matches_any_directory(&dir, &home_dirs) {
-            return Ok(Search::NotFound {
-                start: start.to_path_buf(),
-                stopped: Stopped::AboveHome(parent),
-                workspace_tree,
-            });
+        #[cfg(windows)]
+        if !homes_with_parent.is_empty() {
+            let cur_canon = dir_canon
+                .get_or_insert_with(|| std::fs::canonicalize(&dir).ok())
+                .as_deref();
+            if windows_matches_any(&dir, cur_canon, &homes_with_parent) {
+                return Ok(Search::NotFound {
+                    start: start.to_path_buf(),
+                    stopped: Stopped::AboveHome(parent),
+                    workspace_tree,
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            dir_canon = parent_canon;
         }
         dir = parent;
     }
@@ -469,43 +537,58 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn the_walk_stops_above_home_by_identity_when_reached_through_another_path() {
-        let t = Temp::new("home-identity");
-        let real = t.0.join("real");
-        std::fs::create_dir_all(real.join(".checkpoints")).unwrap();
-        std::fs::create_dir_all(real.join("home/work/app")).unwrap();
-        std::fs::create_dir_all(real.join("sibling/app")).unwrap();
-        let alias = t.0.join("alias");
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-
-        let homes = vec![real.join("home")];
-        // Parent of home reached via an alternate path with the same identity.
-        match search(&alias.join("home/work/app"), &homes).unwrap() {
-            Search::NotFound { stopped, .. } => {
-                assert_eq!(stopped, Stopped::AboveHome(alias.clone()))
-            }
-            other => panic!("climbed above aliased home parent: {other:?}"),
-        }
-        // Sibling under the aliased parent stops at the same boundary too.
-        match search(&alias.join("sibling/app"), &homes).unwrap() {
-            Search::NotFound { stopped, .. } => {
-                assert_eq!(stopped, Stopped::AboveHome(alias.clone()))
-            }
-            other => panic!("climbed above aliased sibling parent: {other:?}"),
-        }
-        // Home itself aliased under an unrelated parent still stops above home.
-        let other = t.0.join("other");
-        std::fs::create_dir_all(other.join(".checkpoints")).unwrap();
-        let home_link = other.join("home-link");
-        std::os::unix::fs::symlink(real.join("home"), &home_link).unwrap();
-        match search(&home_link.join("work/app"), &homes).unwrap() {
-            Search::NotFound { stopped, .. } => {
-                assert_eq!(stopped, Stopped::AboveHome(other.clone()))
-            }
-            other => panic!("climbed out of aliased home: {other:?}"),
-        }
+    fn windows_home_boundary_matching_handles_canonical_and_plain_fallback() {
+        // Canonical path matches canonicalized home parent directly.
+        assert!(windows_path_matches(
+            Path::new(r"C:\Users"),
+            Some(Path::new(r"\\?\C:\Users")),
+            Path::new(r"\\?\C:\Users"),
+        ));
+        // Case differences on canonical paths still match.
+        assert!(windows_path_matches(
+            Path::new(r"c:\users"),
+            Some(Path::new(r"\\?\c:\users")),
+            Path::new(r"\\?\C:\Users"),
+        ));
+        // Distinct SMB servers never collide even if file ids could.
+        assert!(!windows_path_matches(
+            Path::new(r"\\server1\share\Users"),
+            Some(Path::new(r"\\?\UNC\server1\share\Users")),
+            Path::new(r"\\?\UNC\server2\share\Users"),
+        ));
+        // Fallback when `canonicalize` fails strips `\\?\` (and `\\?\UNC\`)
+        // and compares case-insensitively.
+        assert!(windows_path_matches(
+            Path::new(r"c:\users"),
+            None,
+            Path::new(r"\\?\C:\Users"),
+        ));
+        assert!(windows_path_matches(
+            Path::new("c:/users/"),
+            None,
+            Path::new(r"\\?\C:\Users"),
+        ));
+        assert!(windows_path_matches(
+            Path::new(r"\\SERVER\Share\Users"),
+            None,
+            Path::new(r"\\?\UNC\server\share\users"),
+        ));
+        assert!(windows_path_matches(
+            Path::new(r"C:\"),
+            None,
+            Path::new(r"\\?\C:\"),
+        ));
+        assert!(!windows_path_matches(
+            Path::new(r"C:\Other"),
+            None,
+            Path::new(r"\\?\C:\Users"),
+        ));
+        assert!(!windows_path_matches(
+            Path::new(r"C:\Users"),
+            None,
+            Path::new(r"\\?\Volume{0e1d}\Users"),
+        ));
     }
 
     #[cfg(windows)]

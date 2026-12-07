@@ -351,20 +351,16 @@ fn split_verbatim_parent(parent: &[u16]) -> Option<(&[u16], Vec<&[u16]>)> {
     Some((&parent[..prefix_end], segments))
 }
 
-fn apply_lexical_part<'a>(part: &'a [u16], segments: &mut Vec<&'a [u16]>) {
-    if part.is_empty() || part == [DOT] {
-        return;
-    }
-    if part == [DOT, DOT] {
-        segments.pop();
-    } else {
-        segments.push(part);
-    }
-}
-
 fn apply_lexical<'a>(rest: &'a [u16], segments: &mut Vec<&'a [u16]>) {
     for part in rest.split(|&u| is_win_sep(u)) {
-        apply_lexical_part(part, segments);
+        if part.is_empty() || part == [DOT] {
+            continue;
+        }
+        if part == [DOT, DOT] {
+            segments.pop();
+        } else {
+            segments.push(part);
+        }
     }
 }
 
@@ -383,8 +379,9 @@ fn join_verbatim(prefix: &[u16], segments: &[&[u16]]) -> Vec<u16> {
     out
 }
 
-/// Lexically resolve a symlink `target` against a verbatim Windows `parent`
-/// directory path (`\\?\C:\...`, `\\?\UNC\host\share\...`, or
+/// Lexically resolve a plain relative symlink `target` (no prefix, no root —
+/// e.g. `..`, `.\dir`, `..\real-dir`, `a/b`, `../real-dir`) against a verbatim
+/// Windows `parent` directory path (`\\?\C:\...`, `\\?\UNC\host\share\...`, or
 /// `\\?\Volume{...}\...`) for the read-only Windows symlink kind check
 /// (docs/HAZARDS.md H182).
 ///
@@ -395,90 +392,51 @@ fn join_verbatim(prefix: &[u16], segments: &[&[u16]]) -> Vec<u16> {
 /// UTF-16 code units preserves every Windows `OsStr` without loss and stays
 /// testable on every OS.
 ///
-/// Returns `None` when `target` is empty, contains NUL, is drive-relative
-/// (`C:foo`, which depends on per-drive cwd), is a malformed UNC path, or when
-/// a relative target is paired with a non-verbatim `parent`.
-pub fn resolve_verbatim_target_wide(parent: &[u16], target: &[u16]) -> Option<Vec<u16>> {
+/// Returns `None` when `target` is empty, contains NUL, has a root or prefix
+/// (those keep `Path::join`'s exact Win32 lookup), or when `parent` is not a
+/// recognized verbatim path.
+pub fn resolve_verbatim_relative_wide(parent: &[u16], target: &[u16]) -> Option<Vec<u16>> {
     if target.is_empty() || target.contains(&0) {
         return None;
     }
-    // Already verbatim (`\\?\...`) or device namespace (`\\.\...`).
-    if target.len() >= 4
-        && target[0] == BACKSLASH
-        && target[1] == BACKSLASH
-        && (target[2] == QUESTION || target[2] == DOT)
-        && target[3] == BACKSLASH
-    {
-        return Some(target.to_vec());
-    }
-    // UNC target (`\\host\share\...` or `//host/share/...`).
-    if target.len() >= 2 && is_win_sep(target[0]) && is_win_sep(target[1]) {
-        let mut parts = target[2..].split(|&u| is_win_sep(u));
-        let host = parts.next()?;
-        let share = parts.next()?;
-        if host.is_empty() || share.is_empty() {
-            return None;
-        }
-        let mut prefix = Vec::with_capacity(8 + host.len() + 1 + share.len());
-        prefix.extend_from_slice(&[
-            BACKSLASH,
-            BACKSLASH,
-            QUESTION,
-            BACKSLASH,
-            b'U' as u16,
-            b'N' as u16,
-            b'C' as u16,
-            BACKSLASH,
-        ]);
-        prefix.extend_from_slice(host);
-        prefix.push(BACKSLASH);
-        prefix.extend_from_slice(share);
-        let mut segments = Vec::new();
-        for part in parts {
-            apply_lexical_part(part, &mut segments);
-        }
-        return Some(join_verbatim(&prefix, &segments));
-    }
-    // Drive-letter target (`C:\...`, `C:/...`; drive-relative `C:foo` returns None).
-    if target.len() >= 2 && is_ascii_alpha(target[0]) && target[1] == COLON {
-        if !target.get(2).copied().is_some_and(is_win_sep) {
-            return None;
-        }
-        let prefix = [
-            BACKSLASH,
-            BACKSLASH,
-            QUESTION,
-            BACKSLASH,
-            ascii_upper(target[0]),
-            COLON,
-        ];
-        let mut segments = Vec::new();
-        apply_lexical(&target[3..], &mut segments);
-        return Some(join_verbatim(&prefix, &segments));
-    }
-    // Root-relative target on `parent`'s volume (`\foo` or `/foo`).
     if is_win_sep(target[0]) {
-        let (prefix, _) = split_verbatim_parent(parent)?;
-        let mut segments = Vec::new();
-        apply_lexical(&target[1..], &mut segments);
-        return Some(join_verbatim(prefix, &segments));
+        return None;
     }
-    // Relative target (`..`, `.`, `..\dir`, `a/b`, ...).
+    if target.len() >= 2 && is_ascii_alpha(target[0]) && target[1] == COLON {
+        return None;
+    }
     let (prefix, mut segments) = split_verbatim_parent(parent)?;
     apply_lexical(target, &mut segments);
     Some(join_verbatim(prefix, &segments))
 }
 
-/// Windows `Path` wrapper around [`resolve_verbatim_target_wide`].
+/// Resolve a symlink `target` against its parent's verbatim handle path for
+/// the read-only Windows directory-kind check (docs/HAZARDS.md H182).
+///
+/// Plain relative targets (`Path::components()` has no `Prefix` or `RootDir`)
+/// are resolved lexically against the verbatim parent so `..`, `.`, and `/`
+/// work under `\\?\`. Every other shape (absolute, including trailing-dot
+/// spellings like `C:\work\real-dir.`, UNC, drive-relative `C:foo`,
+/// root-relative `\foo`, and explicit `\\?\` targets) keeps `Path::join`'s
+/// exact lookup so Win32 normalization still applies.
 #[cfg(windows)]
-pub(crate) fn resolve_verbatim_target(
+pub(crate) fn resolve_target_for_kind_check(
     parent: &std::path::Path,
     target: &std::ffi::OsStr,
 ) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Component;
+
+    let path = std::path::Path::new(target);
+    let is_plain_relative = path
+        .components()
+        .all(|c| !matches!(c, Component::Prefix(_) | Component::RootDir));
+    if !is_plain_relative {
+        return Some(parent.join(path));
+    }
     let parent_wide: Vec<u16> = parent.as_os_str().encode_wide().collect();
     let target_wide: Vec<u16> = target.encode_wide().collect();
-    resolve_verbatim_target_wide(&parent_wide, &target_wide)
+    resolve_verbatim_relative_wide(&parent_wide, &target_wide)
         .map(|wide| std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide)))
 }
 
@@ -740,15 +698,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_verbatim_target_lexically_normalizes_relative_and_rooted_targets() {
+    fn resolve_verbatim_relative_normalizes_plain_relative_targets_only() {
         let resolve = |parent: &str, target: &str| -> Option<String> {
             let p: Vec<u16> = parent.encode_utf16().collect();
             let t: Vec<u16> = target.encode_utf16().collect();
-            resolve_verbatim_target_wide(&p, &t).map(|w| String::from_utf16(&w).unwrap())
+            resolve_verbatim_relative_wide(&p, &t).map(|w| String::from_utf16(&w).unwrap())
         };
 
         let parent = r"\\?\C:\Users\alice\proj\nested";
-        // Relative `..`, `.`, backslash, forward slash, and mixed separators.
+        // Plain relative targets: `..`, `.`, backslash, forward slash, and mixed.
         assert_eq!(
             resolve(parent, "..").as_deref(),
             Some(r"\\?\C:\Users\alice\proj")
@@ -781,44 +739,6 @@ mod tests {
         );
         assert_eq!(resolve(r"\\?\C:\", "..").as_deref(), Some(r"\\?\C:\"));
 
-        // Root-relative targets anchor at the parent's volume.
-        assert_eq!(
-            resolve(parent, r"\Windows\System32").as_deref(),
-            Some(r"\\?\C:\Windows\System32")
-        );
-        assert_eq!(
-            resolve(parent, "/Users/alice/../bob").as_deref(),
-            Some(r"\\?\C:\Users\bob")
-        );
-        assert_eq!(resolve(parent, "/").as_deref(), Some(r"\\?\C:\"));
-
-        // Absolute drive, UNC, and verbatim targets ignore `parent`.
-        assert_eq!(
-            resolve(parent, r"d:/work/a/../b").as_deref(),
-            Some(r"\\?\D:\work\b")
-        );
-        assert_eq!(resolve(parent, r"c:\").as_deref(), Some(r"\\?\C:\"));
-        assert_eq!(
-            resolve(parent, r"\\server\share\a\..\b").as_deref(),
-            Some(r"\\?\UNC\server\share\b")
-        );
-        assert_eq!(
-            resolve(parent, "//server/share/sub/dir").as_deref(),
-            Some(r"\\?\UNC\server\share\sub\dir")
-        );
-        assert_eq!(
-            resolve(parent, r"\\server\share\..\..").as_deref(),
-            Some(r"\\?\UNC\server\share\")
-        );
-        assert_eq!(
-            resolve(parent, r"\\?\E:\verbatim\dir").as_deref(),
-            Some(r"\\?\E:\verbatim\dir")
-        );
-        assert_eq!(
-            resolve(parent, r"\\.\C:\device").as_deref(),
-            Some(r"\\.\C:\device")
-        );
-
         // UNC and Volume-GUID parents.
         let unc_parent = r"\\?\UNC\host\share\proj\nested";
         assert_eq!(
@@ -830,35 +750,44 @@ mod tests {
             Some(r"\\?\UNC\host\share\")
         );
         assert_eq!(
-            resolve(unc_parent, "/other").as_deref(),
-            Some(r"\\?\UNC\host\share\other")
-        );
-        assert_eq!(
             resolve(r"\\?\Volume{0e1d}\a\b", "../c").as_deref(),
             Some(r"\\?\Volume{0e1d}\a\c")
         );
 
-        // Empty, NUL, drive-relative, malformed UNC, and non-verbatim parents refuse.
-        assert_eq!(resolve(parent, ""), None);
-        assert_eq!(resolve(parent, "a\0b"), None);
-        assert_eq!(resolve(parent, "C:relative"), None);
-        assert_eq!(resolve(parent, "C:"), None);
-        assert_eq!(resolve(parent, r"\\"), None);
-        assert_eq!(resolve(parent, r"\\server"), None);
-        assert_eq!(resolve(parent, "///foo/bar"), None);
+        // Non-plain-relative targets (rooted, prefixed, empty, NUL) and
+        // non-verbatim parents return None.
+        for rejected in [
+            "",
+            "a\0b",
+            r"C:\work\dir",
+            r"C:\work\real-dir.",
+            "C:foo",
+            "C:",
+            r"\foo",
+            "/foo",
+            r"\\server\share\x",
+            r"\\?\E:\verbatim\dir",
+            r"\\.\C:\device",
+        ] {
+            assert_eq!(
+                resolve(parent, rejected),
+                None,
+                "{rejected:?} must not be lexically resolved"
+            );
+        }
         assert_eq!(resolve(r"C:\not-verbatim", ".."), None);
         assert_eq!(resolve(r"\\?\UNC\onlyhost", ".."), None);
         assert_eq!(resolve(r"\\?\UNC", ".."), None);
     }
 
     #[test]
-    fn resolve_verbatim_target_preserves_unpaired_utf16_surrogates() {
+    fn resolve_verbatim_relative_preserves_unpaired_utf16_surrogates() {
         let mut parent: Vec<u16> = r"\\?\C:\root\nested".encode_utf16().collect();
         parent.push(b'\\' as u16);
         parent.push(0xD800);
         let mut target: Vec<u16> = r"..\".encode_utf16().collect();
         target.push(0xDC00);
-        let resolved = resolve_verbatim_target_wide(&parent, &target).unwrap();
+        let resolved = resolve_verbatim_relative_wide(&parent, &target).unwrap();
         let mut expected: Vec<u16> = r"\\?\C:\root\nested\".encode_utf16().collect();
         expected.push(0xDC00);
         assert_eq!(resolved, expected);

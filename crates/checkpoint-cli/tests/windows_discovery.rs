@@ -1,7 +1,9 @@
 //! Windows store discovery: the walk starts from plain `current_dir()`
 //! (`C:\...`) while `home_dirs()` canonicalizes `%USERPROFILE%` to a verbatim
 //! `\\?\C:\...` path (docs/HAZARDS.md H182, issue #72). The stop above home
-//! compares by directory identity so a store in home's parent is never adopted.
+//! compares canonical paths lazily (falling back to stripped plain paths
+//! case-insensitively) so a store in home's parent is never adopted while
+//! user-facing output stays plain.
 
 #![cfg(windows)]
 
