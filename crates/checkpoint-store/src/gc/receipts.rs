@@ -161,6 +161,27 @@ pub(crate) struct SweptRows {
 /// mid-append can cut the last line, even mid-codepoint), while refusing any
 /// invalid INTERIOR line.
 pub(crate) fn parse_swept_rows(bytes: &[u8], rel: &str) -> Result<SweptRows, CheckpointError> {
+    parse_swept_rows_from(bytes, rel, false)
+}
+
+/// [`parse_swept_rows`] for a PENDING run (no `done.json`): everything from
+/// the first bad line onward is treated as torn. After a power loss, a
+/// filesystem may leave zero-filled gaps anywhere in unsynced appended data
+/// (XFS, NTFS valid-data-length), not only at the end. Recovery rebuilds
+/// every row it drops from `decisions.jsonl` and the `removals/` markers, so
+/// a pending run is never refused for that. Finished runs stay strict.
+pub(crate) fn parse_pending_swept_rows(
+    bytes: &[u8],
+    rel: &str,
+) -> Result<SweptRows, CheckpointError> {
+    parse_swept_rows_from(bytes, rel, true)
+}
+
+fn parse_swept_rows_from(
+    bytes: &[u8],
+    rel: &str,
+    pending: bool,
+) -> Result<SweptRows, CheckpointError> {
     let non_empty: Vec<&[u8]> = bytes
         .split(|&byte| byte == b'\n')
         .filter(|slice| !slice.iter().all(u8::is_ascii_whitespace))
@@ -169,7 +190,7 @@ pub(crate) fn parse_swept_rows(bytes: &[u8], rel: &str) -> Result<SweptRows, Che
     let mut intact_lines = Vec::with_capacity(non_empty.len());
     let mut torn_tail = false;
     for (index, raw) in non_empty.iter().enumerate() {
-        let is_last = index + 1 == non_empty.len();
+        let is_last = pending || index + 1 == non_empty.len();
         let text = match std::str::from_utf8(raw) {
             Ok(text) => text.trim_end_matches('\r'),
             Err(_) if is_last => {
@@ -642,6 +663,15 @@ mod tests {
         // Interior malformed JSON must refuse.
         let interior_json = b"{\"bad\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";
         assert!(super::parse_swept_rows(interior_json, rel).is_err());
+
+        // A pending run treats everything from an interior tear onward as
+        // torn (power loss can zero-fill unsynced appends out of order).
+        let gap = b"{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n\0\0\0\n{\"kind\":\"blob\",\"id\":\"b\",\"present\":true}\n";
+        assert!(super::parse_swept_rows(gap, rel).is_err());
+        let pending = super::parse_pending_swept_rows(gap, rel).unwrap();
+        assert!(pending.torn_tail);
+        assert_eq!(pending.intact_lines.len(), 1);
+        assert!(pending.intact_lines[0].contains("\"a\""));
 
         // Interior invalid UTF-8 must refuse.
         let interior_utf8 = b"\xff\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";

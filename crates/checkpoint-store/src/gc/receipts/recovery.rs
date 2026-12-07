@@ -1,7 +1,7 @@
 //! Preflight and restore interrupted GC transitions; never resume deletion.
 
 use super::{
-    line, pack_transition_rel, parse_swept_rows, transition_rel, write_plain, PendingRun,
+    line, pack_transition_rel, parse_pending_swept_rows, transition_rel, write_plain, PendingRun,
     RECEIPT_BUDGET,
 };
 use crate::gc::plan::resolve_entry_kind;
@@ -516,7 +516,7 @@ fn reconcile_finished_swept(
         let existing_bytes = authority
             .read_file_bounded(&progress_rel, RECEIPT_BUDGET)?
             .unwrap_or_default();
-        let swept = parse_swept_rows(&existing_bytes, &progress_rel)?;
+        let swept = parse_pending_swept_rows(&existing_bytes, &progress_rel)?;
         let mut already_swept: std::collections::HashSet<(String, String)> = Default::default();
         for object in &swept.rows {
             if object.get("present") == Some(&JsonValue::Bool(true)) {

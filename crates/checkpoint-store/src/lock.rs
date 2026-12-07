@@ -468,8 +468,13 @@ impl StoreLock {
             return Ok(false);
         }
         self.held = false;
-        if let Some(authority) = &self.authority {
-            authority.revalidate_binding()?;
+        // A store root that moved after the work finished must not turn the
+        // verb's finished work into an error: leave our own complete stamp
+        // in place, say so, and let the next claimant reclaim it once this
+        // process has exited (the same deferral as a busy guard below).
+        if let Some(Err(error)) = self.authority.as_ref().map(|a| a.revalidate_binding()) {
+            self.defer_release(&error);
+            return Ok(false);
         }
         let owner = self.read_owner()?;
         let own = self.stamp.clone();
