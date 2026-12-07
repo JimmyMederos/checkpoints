@@ -239,3 +239,76 @@ fn a_workspace_rescue_with_an_unreadable_age_is_reported_not_closed() {
     assert!(head_exists(&root, "ws-00000000000000dd"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn an_invalid_clock_refuses_before_recovery_or_closing_workspace_rescues() {
+    let root = fixture();
+    let fresh = days_before_clock(1);
+    write_workspace_head(&root, "00000000000000ee", Some(&fresh), &fresh, false);
+
+    // Plant a pending GC run so we also prove invalid clocks refuse BEFORE
+    // pending-run recovery touches gc/.
+    let pending_run = root.join("gc/pending-run");
+    std::fs::create_dir_all(&pending_run).unwrap();
+    let decision = JsonValue::Object(JsonObject::from([
+        ("record_type", JsonValue::from("checkpoint-gc-decision")),
+        ("run", JsonValue::from("pending-run")),
+        ("kind", JsonValue::from("record")),
+        ("id", JsonValue::from(TIP)),
+        ("bytes", JsonValue::Int(1)),
+        ("age_ms", JsonValue::Int(4_000_000)),
+        ("verdict", JsonValue::from("collectable")),
+        ("reason", JsonValue::from("pending decision")),
+        ("swept", JsonValue::Bool(false)),
+    ]));
+    std::fs::write(
+        pending_run.join("decisions.jsonl"),
+        format!("{}\n", checkpoint_format::canonicalize(&decision).unwrap()),
+    )
+    .unwrap();
+
+    for bad_clock in ["inf", "-inf", "NaN", "not-a-number", "-1", "-0.5"] {
+        for consented in [false, true] {
+            let err = super::support::with_clock(bad_clock, || {
+                checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+                    root: root.clone(),
+                    consented,
+                    project_id: None,
+                })
+                .unwrap_err()
+            });
+            assert_eq!(
+                err.code, "gc/cannot-assess",
+                "clock={bad_clock} consented={consented}: {err:?}"
+            );
+            assert_eq!(
+                err.detail.get("reason"),
+                Some(&JsonValue::from("invalid-clock")),
+                "clock={bad_clock} consented={consented}: {err:?}"
+            );
+            assert!(
+                head_exists(&root, "ws-00000000000000ee"),
+                "clock={bad_clock} consented={consented} must not close the workspace rescue"
+            );
+            assert!(
+                !pending_run.join("done.json").exists(),
+                "clock={bad_clock} consented={consented} must not recover or close the pending run"
+            );
+            let runs: Vec<_> = std::fs::read_dir(root.join("gc"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                runs,
+                vec!["pending-run"],
+                "clock={bad_clock} consented={consented} must not mint a new run dir"
+            );
+        }
+    }
+
+    // Boundary: epoch 0 (`0.0`) is finite and non-negative, so GC accepts it.
+    let zero_preview = gc(&root, false, "0");
+    assert!(names(&rescue_report(&zero_preview), "will_close").is_empty());
+    assert!(head_exists(&root, "ws-00000000000000ee"));
+    std::fs::remove_dir_all(root).unwrap();
+}
