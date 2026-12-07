@@ -593,8 +593,7 @@ fn note_blob_ref(scan: &StoreScan, walk: &mut Reachability, hash: &str, label: &
         .iter()
         .find(|b| {
             b.state == State::Authentic
-                && (b.filed_hash.as_deref() == Some(hash)
-                    || b.actual_hash.as_deref() == Some(hash))
+                && (b.filed_hash.as_deref() == Some(hash) || b.actual_hash.as_deref() == Some(hash))
         })
         .or_else(|| {
             scan.blobs.iter().find(|b| {
