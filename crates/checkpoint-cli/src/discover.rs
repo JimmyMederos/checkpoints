@@ -152,6 +152,23 @@ fn same_directory(a: &Path, b: &Path) -> bool {
         }
 }
 
+/// Does `candidate` name any directory in `targets`, by path equality first
+/// and then by directory identity (`(dev, ino)` / Windows volume serial +
+/// file index)? Pre-computed target identities avoid reopening each target
+/// on every step upward.
+fn matches_any_directory(candidate: &Path, targets: &[(&Path, Option<(u64, u64)>)]) -> bool {
+    if targets.iter().any(|(path, _)| *path == candidate) {
+        return true;
+    }
+    if !targets.iter().any(|(_, id)| id.is_some()) {
+        return false;
+    }
+    let Some(id) = identity(candidate) else {
+        return false;
+    };
+    targets.iter().any(|(_, target_id)| *target_id == Some(id))
+}
+
 #[cfg(unix)]
 fn device(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -193,7 +210,21 @@ fn top_of_filesystem(dir: &Path, parent: &Path) -> Option<Stopped> {
 
 /// Walk up from `start` (an absolute directory) looking for a `.checkpoints`.
 pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError> {
-    let home_parents: Vec<&Path> = homes.iter().filter_map(|home| home.parent()).collect();
+    // Compare by directory identity, as `home_store_refusal` does: on Windows
+    // `home_dirs()` canonicalizes homes to verbatim `\\?\C:\...` paths while
+    // `current_dir()` returns plain `C:\...` (or 8.3 / differently cased)
+    // paths, so path equality alone misses `$HOME`'s parent (docs/HAZARDS.md
+    // H182).
+    let home_parents: Vec<(&Path, Option<(u64, u64)>)> = homes
+        .iter()
+        .filter_map(|home| home.parent())
+        .map(|parent| (parent, identity(parent)))
+        .collect();
+    let home_dirs: Vec<(&Path, Option<(u64, u64)>)> = homes
+        .iter()
+        .filter(|home| home.parent().is_some())
+        .map(|home| (home.as_path(), identity(home)))
+        .collect();
     let mut dir = start.to_path_buf();
     let mut workspace_tree: Option<PathBuf> = None;
     loop {
@@ -227,7 +258,7 @@ pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError
                 workspace_tree,
             });
         };
-        if home_parents.contains(&parent.as_path()) {
+        if matches_any_directory(&parent, &home_parents) {
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped: Stopped::AboveHome(parent),
@@ -238,6 +269,13 @@ pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped,
+                workspace_tree,
+            });
+        }
+        if matches_any_directory(&dir, &home_dirs) {
+            return Ok(Search::NotFound {
+                start: start.to_path_buf(),
+                stopped: Stopped::AboveHome(parent),
                 workspace_tree,
             });
         }
@@ -343,7 +381,7 @@ mod tests {
     struct Temp(PathBuf);
 
     impl Temp {
-        fn new(tag: &str) -> Temp {
+        fn fresh_path(tag: &str) -> PathBuf {
             let path = std::env::temp_dir().join(format!(
                 "ckpt-discover-{tag}-{}-{}-{}",
                 std::process::id(),
@@ -360,7 +398,16 @@ mod tests {
                     .unwrap_or(0)
             ));
             std::fs::create_dir(&path).unwrap();
-            Temp(std::fs::canonicalize(path).unwrap())
+            path
+        }
+
+        fn new(tag: &str) -> Temp {
+            Temp(std::fs::canonicalize(Self::fresh_path(tag)).unwrap())
+        }
+
+        #[cfg(windows)]
+        fn new_plain(tag: &str) -> Temp {
+            Temp(Self::fresh_path(tag))
         }
     }
 
@@ -420,6 +467,92 @@ mod tests {
             found(search(&t.0.join("home/work/app"), &homes).unwrap()).holder,
             home
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_walk_stops_above_home_by_identity_when_reached_through_another_path() {
+        let t = Temp::new("home-identity");
+        let real = t.0.join("real");
+        std::fs::create_dir_all(real.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(real.join("home/work/app")).unwrap();
+        std::fs::create_dir_all(real.join("sibling/app")).unwrap();
+        let alias = t.0.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let homes = vec![real.join("home")];
+        // Parent of home reached via an alternate path with the same identity.
+        match search(&alias.join("home/work/app"), &homes).unwrap() {
+            Search::NotFound { stopped, .. } => {
+                assert_eq!(stopped, Stopped::AboveHome(alias.clone()))
+            }
+            other => panic!("climbed above aliased home parent: {other:?}"),
+        }
+        // Sibling under the aliased parent stops at the same boundary too.
+        match search(&alias.join("sibling/app"), &homes).unwrap() {
+            Search::NotFound { stopped, .. } => {
+                assert_eq!(stopped, Stopped::AboveHome(alias.clone()))
+            }
+            other => panic!("climbed above aliased sibling parent: {other:?}"),
+        }
+        // Home itself aliased under an unrelated parent still stops above home.
+        let other = t.0.join("other");
+        std::fs::create_dir_all(other.join(".checkpoints")).unwrap();
+        let home_link = other.join("home-link");
+        std::os::unix::fs::symlink(real.join("home"), &home_link).unwrap();
+        match search(&home_link.join("work/app"), &homes).unwrap() {
+            Search::NotFound { stopped, .. } => {
+                assert_eq!(stopped, Stopped::AboveHome(other.clone()))
+            }
+            other => panic!("climbed out of aliased home: {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_walk_from_a_plain_path_stops_above_a_canonicalized_home() {
+        let t = Temp::new_plain("home-plain");
+        std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("home").join("work").join("app")).unwrap();
+        std::fs::create_dir_all(t.0.join("sibling").join("app")).unwrap();
+
+        let plain_home = t.0.join("home");
+        let plain_start = plain_home.join("work").join("app");
+        let canonical_home = std::fs::canonicalize(&plain_home).unwrap();
+        assert!(
+            !plain_start.to_string_lossy().starts_with(r"\\?\"),
+            "start must be a plain path: {}",
+            plain_start.display()
+        );
+        assert!(
+            canonical_home.to_string_lossy().starts_with(r"\\?\"),
+            "home_dirs() canonicalizes to a verbatim path: {}",
+            canonical_home.display()
+        );
+
+        let homes = [canonical_home];
+        // Starting from a plain path inside home stops before home's parent.
+        match search(&plain_start, &homes).unwrap() {
+            Search::NotFound { stopped, .. } => {
+                assert_eq!(stopped, Stopped::AboveHome(t.0.clone()))
+            }
+            other => panic!("climbed above home from plain path: {other:?}"),
+        }
+        // A sibling under home's parent stops at the same boundary.
+        match search(&t.0.join("sibling").join("app"), &homes).unwrap() {
+            Search::NotFound { stopped, .. } => {
+                assert_eq!(stopped, Stopped::AboveHome(t.0.clone()))
+            }
+            other => panic!("climbed above home parent from sibling: {other:?}"),
+        }
+        // A store in home itself is found, refused from below, and allowed from home.
+        std::fs::create_dir_all(plain_home.join(".checkpoints")).unwrap();
+        let hit = found(search(&plain_start, &homes).unwrap());
+        assert_eq!(hit.holder, plain_home);
+        assert!(home_store_refusal(&hit, &plain_start, &homes).is_some());
+        let at_home = found(search(&plain_home, &homes).unwrap());
+        assert_eq!(at_home.holder, plain_home);
+        assert!(home_store_refusal(&at_home, &plain_home, &homes).is_none());
     }
 
     #[test]
