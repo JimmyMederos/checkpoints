@@ -124,18 +124,35 @@ pub(crate) fn home_dirs() -> Vec<PathBuf> {
             }
             // A Windows home that exists but whose final path cannot be read
             // (an SMB share that refuses the normalization query) still bounds
-            // discovery: keep its absolute plain spelling, compared by the
-            // plain fallback in `windows_path_matches` (H182).
+            // discovery: keep its lexically normalized plain spelling,
+            // compared by the plain fallback in `windows_path_matches` (H182).
             #[cfg(windows)]
-            Err(_)
-                if candidate.is_absolute() && candidate.is_dir() && !homes.contains(&candidate) =>
-            {
-                homes.push(candidate);
+            Err(_) => {
+                if let Some(plain) = windows_fallback_home(&candidate) {
+                    if !homes.contains(&plain) {
+                        homes.push(plain);
+                    }
+                }
             }
+            #[cfg(not(windows))]
             Err(_) => {}
         }
     }
     homes
+}
+
+/// The spelling a Windows home keeps when it exists but cannot be
+/// canonicalized. It is normalized with Windows' own lexical rules (`..`,
+/// `.`, separators) so its parent is the directory the walk will reach, and
+/// it never keeps a `\\?\` prefix, so `windows_path_matches` never mistakes
+/// it for a canonical path and always compares it by the folded fallback.
+#[cfg(windows)]
+fn windows_fallback_home(candidate: &Path) -> Option<PathBuf> {
+    if !candidate.is_absolute() || !candidate.is_dir() {
+        return None;
+    }
+    let plain = PathBuf::from(strip_windows_verbatim(candidate.to_str()?).into_owned());
+    std::path::absolute(plain).ok()
 }
 
 /// The identity of a directory: device and inode (volume serial and file
@@ -556,6 +573,31 @@ mod tests {
             found(search(&t.0.join("home/work/app"), &homes).unwrap()).holder,
             home
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_fallback_home_is_lexically_normalized_and_never_verbatim() {
+        let t = Temp::new("fallback-home");
+        let home = t.0.join("Profiles").join("alice");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(t.0.join("redirect")).unwrap();
+        let root = strip_windows_verbatim(t.0.to_str().unwrap()).into_owned();
+        let plain_home = PathBuf::from(format!(r"{root}\Profiles\alice"));
+        // `redirect\..` is resolved lexically, as Windows opens it.
+        let dotted = PathBuf::from(format!(r"{root}\redirect\..\Profiles\alice"));
+        assert_eq!(windows_fallback_home(&dotted).unwrap(), plain_home);
+        // A verbatim spelling is kept plain, so it is compared by the fallback.
+        let verbatim = std::fs::canonicalize(&home).unwrap();
+        let kept = windows_fallback_home(&verbatim).unwrap();
+        assert!(
+            !kept.to_str().unwrap().starts_with(r"\\?\"),
+            "{}",
+            kept.display()
+        );
+        // A relative or missing home is not kept.
+        assert!(windows_fallback_home(Path::new(r"Profiles\alice")).is_none());
+        assert!(windows_fallback_home(&t.0.join("missing")).is_none());
     }
 
     #[test]
