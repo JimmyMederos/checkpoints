@@ -16,6 +16,7 @@
 //! population) and is included so the display value is computed in one place;
 //! the WRITE path that consumes it belongs to the store crate.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use checkpoint_format::records::{decode_record, CheckpointRecord, MIN_SERIAL_LENGTH};
@@ -423,6 +424,8 @@ impl RecordStoreReader {
 
     /// The store-backed half of the cycle guard (`#assertAcyclic`): parents
     /// come from `readIfPresent`, pruned records contribute no parents.
+    /// Proofs are scoped to this check: another mint must detect changes to
+    /// persisted ancestors, including corruption and restored pruned records.
     pub fn assert_acyclic(&self, id: &str, parents: &[String]) -> Result<(), Error> {
         let parents: Vec<JsonValue> = parents
             .iter()
@@ -476,19 +479,26 @@ pub fn assert_acyclic_chain(
     parents: &[JsonValue],
     mut parents_of: impl FnMut(&JsonValue) -> Result<Option<Vec<JsonValue>>, Error>,
 ) -> Result<(), Error> {
-    let mut settled: Vec<String> = Vec::new(); // js_map_key set
+    enum Visit {
+        Enter(JsonValue),
+        Exit(String),
+    }
+
+    let mut settled = HashSet::new();
+    let mut path = HashSet::new();
+    let mut stack = Vec::new();
     for root in parents {
-        let mut path: Vec<String> = Vec::new();
-        let mut stack: Vec<(JsonValue, bool)> = vec![(root.clone(), false)];
-        while let Some((node, exiting)) = stack.pop() {
-            let key = js_map_key(&node)?;
-            if exiting {
-                path.retain(|k| k != &key);
-                if !settled.contains(&key) {
-                    settled.push(key);
+        stack.push(Visit::Enter(root.clone()));
+        while let Some(visit) = stack.pop() {
+            let node = match visit {
+                Visit::Enter(node) => node,
+                Visit::Exit(key) => {
+                    path.remove(&key);
+                    settled.insert(key);
+                    continue;
                 }
-                continue;
-            }
+            };
+            let key = js_map_key(&node)?;
             if js_strict_eq(&node, id) || path.contains(&key) {
                 // MUTANT:cycle-guard-disabled
                 return Err(refusal(
@@ -498,16 +508,16 @@ pub fn assert_acyclic_chain(
                         js_string(id),
                         js_string(&node)
                     ),
-                    JsonObject::from([("id", id.clone()), ("at", node.clone())]),
+                    JsonObject::from([("id", id.clone()), ("at", node)]),
                 ));
             }
             if settled.contains(&key) {
                 continue;
             }
-            path.push(key);
-            stack.push((node.clone(), true));
+            path.insert(key.clone());
+            stack.push(Visit::Exit(key));
             for parent in parents_of(&node)?.unwrap_or_default() {
-                stack.push((parent, false));
+                stack.push(Visit::Enter(parent));
             }
         }
     }

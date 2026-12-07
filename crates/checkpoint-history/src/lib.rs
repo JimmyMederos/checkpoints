@@ -59,6 +59,12 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate self as checkpoint_history;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_fixtures;
+
 pub mod error;
 pub mod graph;
 mod head_storage;

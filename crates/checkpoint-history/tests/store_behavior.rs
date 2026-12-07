@@ -9,10 +9,10 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::RecordId;
 
 use checkpoint_history::{
-    assert_reversible, collect_roots, divergence, find_fork_point, reachable_objects, read_graph,
-    total_bytes, CurrentHead, EntryState, HeadStoreReader, JournalHorizon, JournalReader,
-    LaneRegistryReader, ObjectKind, RecordStoreReader, ResolutionKind, RootKind, StoreReader,
-    WalkOutcome, JOURNAL_HORIZON_MS,
+    assert_reversible, collect_roots, divergence, find_fork_point, head_storage, reachable_objects,
+    read_graph, total_bytes, CurrentHead, EntryState, HeadStoreReader, JournalHorizon,
+    JournalReader, LaneRegistryReader, ObjectKind, RecordStoreReader, ResolutionKind, RootKind,
+    StoreReader, WalkOutcome, JOURNAL_HORIZON_MS,
 };
 use common::*;
 
@@ -604,6 +604,7 @@ fn roots_and_reachability_account_everything() {
     let paths = paths_of(&root);
     let blob = write_blob(&paths, b"hello blob");
     let manifest = write_manifest(&paths, "files", 1, files_payload(&[("src/a.txt", &blob)]));
+    let manifest_hash = manifest.g("manifest_hash").as_str().unwrap().to_string();
     let lanes = JsonObject::from([("files", manifest)]);
     let chain = {
         let first = mint_record(&paths, T0, &[], lanes.clone(), "r0");
@@ -639,6 +640,28 @@ fn roots_and_reachability_account_everything() {
     assert_eq!(set.records, 2);
     // 2 record files + 1 manifest blob + 1 content blob.
     assert_eq!(set.objects.len(), 4);
+    let expected_labels: Vec<_> = collected
+        .roots
+        .iter()
+        .rev()
+        .map(|root| format!("{}:{}", root.kind.as_str(), root.name))
+        .collect();
+    assert_eq!(
+        set.objects
+            .iter()
+            .map(|object| object.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            chain[1].id.as_str(),
+            manifest_hash.as_str(),
+            blob.as_str(),
+            chain[0].id.as_str(),
+        ]
+    );
+    assert!(set
+        .objects
+        .iter()
+        .all(|object| object.roots == expected_labels));
     assert!(set
         .objects
         .iter()
@@ -723,11 +746,64 @@ fn reachability_refuses_rather_than_guessing() {
     };
     assert_eq!(reason, "record-pruned-or-absent");
     assert_eq!(detail.g("id").as_str(), Some(chain[0].id.as_str()));
+    let mut roots = collected.roots.clone();
+    roots.push(checkpoint_history::Root {
+        name: "second".into(),
+        ..roots[0].clone()
+    });
+    let WalkOutcome::Complete(lenient) = store.reachable_lenient(&roots).unwrap() else {
+        panic!("lenient walk must report the missing parent");
+    };
+    assert_eq!(lenient.set.records, 1);
+    assert_eq!(lenient.set.objects[0].roots, ["head:second", "head:main"]);
+    assert_eq!(lenient.set.objects[1].roots, ["head:second"]);
+    assert_eq!(
+        lenient.referrers[&format!("record:{}", chain[0].id)],
+        chain[1].id
+    );
+    assert_eq!(
+        lenient.unwalked,
+        vec![format!("what record {} names", chain[0].id); 2],
+    );
+
     // And total_bytes refuses to total it.
     assert_eq!(
         total_bytes(&outcome).unwrap_err().code_string(),
         "gc/incomplete-mark"
     );
+}
+
+#[test]
+fn incomplete_head_makes_other_heads_exclusive_storage_unknown() {
+    let root = temp_store("head-storage-incomplete");
+    let paths = paths_of(&root);
+    let chain = mint_chain(&paths, 2, "head-storage");
+    write_head(&paths, "intact", &chain[0].id, false, None, T0);
+    write_head(&paths, "partial", &chain[1].id, false, None, T0);
+    let store = StoreReader::new(&root);
+
+    let complete = head_storage(&store).unwrap();
+    assert_eq!(complete[0].name, "intact");
+    assert_eq!(complete[0].exclusive_bytes, Some(0));
+    assert_eq!(complete[1].name, "partial");
+    assert!(complete[1].exclusive_bytes.is_some_and(|bytes| bytes > 0));
+
+    std::fs::remove_file(
+        paths
+            .records_dir
+            .join(&chain[1].id[..2])
+            .join(format!("{}.json", chain[1].id)),
+    )
+    .unwrap();
+
+    let incomplete = head_storage(&store).unwrap();
+    assert_eq!(incomplete[0].retained_bytes, complete[0].retained_bytes);
+    assert_eq!(incomplete[0].checkpoints, Some(1));
+    assert_eq!(incomplete[0].exclusive_bytes, None);
+    assert_eq!(incomplete[1].retained_bytes, None);
+    assert_eq!(incomplete[1].checkpoints, None);
+    assert_eq!(incomplete[1].exclusive_bytes, None);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
