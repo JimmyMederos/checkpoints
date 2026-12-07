@@ -45,14 +45,15 @@
 //!   `quarantined: null` and the message spelling
 //!   `; not quarantined (read-only nucleus)`. The corpus comparator
 //!   tolerates exactly those two leaves.
-//! - **Read-back stays inside the held scratch handle.** Existence, POSIX
-//!   mode bits (`EntryMeta.mode`), content hashing (`hash_file_streaming`),
-//!   and symlink targets (`symlink_target`, A5 verbatim) all run through the
-//!   held `RootedDir` acquired with the scratch authority rather than
-//!   reopening or joining paths off disk. On Windows, where `WinDir` does not
-//!   implement `read_link` yet (`fs/link-unsupported`, HAZARDS W10), link
-//!   read-back verifies existence and kind through the held handle and reads
-//!   the target from the handle's own resolved path (`held_path`).
+//! - **Mode and link-target observation leave the handle layer for one bare
+//!   call each** on the scratch path: `std::fs::symlink_metadata` for the
+//!   mode bits (`EntryMeta` carries kind+len but no mode bits here, and
+//!   the mode is read off the same `lstat` the existence check uses)
+//!   and `std::fs::read_link` for the link target (checkpoint-fs exposes no
+//!   read-link primitive here, and `readlink` follows nothing).
+//!   The path is authority-owned scratch and the entry path is C5-validated;
+//!   neither call follows the terminal component, so A5 holds. Content reads
+//!   stay fully handle-contained through `RootedDir`.
 //! - **Read-back error spellings:** `RootedDir` refuses `fs/type-mismatch`
 //!   where a plain filesystem read would hit a raw errno — a directory at a
 //!   file's path maps onto `EISDIR`, a non-directory walk component onto
@@ -104,14 +105,12 @@ const TARGET_NOT_EMPTY: &str = "prove/target-not-empty";
 /// back": the CLI exits 3 for them.
 pub const CANNOT_TELL_CODES: [&str; 1] = [RESTORE_CANNOT_TELL];
 
-/// Where to rehearse: the absolute target, whether this run made it up
-/// (temporary) or the operator named it (`--into`), and the held authority
-/// over that scratch directory.
+/// Where to rehearse: the absolute target and whether this run made it up
+/// (temporary) or the operator named it (`--into`).
 struct ResolvedTarget {
     path: PathBuf,
     display: String,
     temporary: bool,
-    authority: checkpoint_reconcile::ScratchMaterializeAuthority<checkpoint_fs::PlatformDir>,
 }
 
 /// Rehearse a restore and check the bytes that land.

@@ -1,9 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::error::{refusal, Error};
-use checkpoint_reconcile::ScratchMaterializeAuthority;
 
 use super::{ResolvedTarget, TARGET_INSIDE_STORE, TARGET_NOT_EMPTY};
 /// Where to rehearse. A non-empty target is
@@ -18,30 +16,38 @@ pub(super) fn resolve_target(
     store_root: &Path,
 ) -> Result<ResolvedTarget, Error> {
     let Some(into) = into else {
-        // Exclusive private (0700 on Unix) temporary scratch created through
-        // `ScratchMaterializeAuthority::create_fresh` so files restored from a
-        // private workspace are never readable by other local users in a
-        // shared temp directory, and read-back uses the same held handle.
-        let parent_path = lexical_resolve(&std::env::temp_dir())?;
+        // mkdtemp("checkpoint-prove-"): a fresh temporary directory nobody
+        // else can be using. The name is minted here (not by the authority)
+        // so the result can name it before authority acquisition.
+        let parent = std::env::temp_dir();
+        let mut path = parent.join(fresh_name("checkpoint-prove"));
         // N-1: the minted scratch runs the SAME canonicalized inside-store
         // refusal as an operator-named --into. TMPDIR pointed inside the
         // store would otherwise write checkpoint-prove-* INTO the store root
         // — and --keep would leave it there — so "the store is only ever
         // READ" holds for both branches or neither.
-        assert_not_inside_store(&parent_path, store_root)?;
-        // The temp directory itself may not exist yet (a fresh `TMPDIR`): it
-        // is created as before; only the scratch inside it is exclusive.
-        std::fs::create_dir_all(&parent_path)?;
-        let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
-        let (name, authority) =
-            ScratchMaterializeAuthority::create_fresh(parent, "checkpoint-prove")
-                .map_err(Error::Checkpoint)?;
-        let path = parent_path.join(&name);
+        assert_not_inside_store(&path, store_root)?;
+        // The temp directory itself may not exist yet (a fresh TMPDIR) and is
+        // created as before. The scratch inside it holds a full copy of the
+        // project, so it is created EXCLUSIVELY (never an existing directory
+        // or link someone else put at that name) and owner-only (0700 on
+        // Unix) before anything is written into it (#68, H180).
+        std::fs::create_dir_all(&parent)?;
+        let mut attempts = 0;
+        loop {
+            match create_private_dir(&path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
+                    attempts += 1;
+                    path = parent.join(fresh_name("checkpoint-prove"));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         return Ok(ResolvedTarget {
             display: path.display().to_string(),
             path,
             temporary: true,
-            authority,
         });
     };
 
@@ -90,32 +96,10 @@ pub(super) fn resolve_target(
         }
         Err(err) => return Err(err.into()),
     }
-    let parent_path = path
-        .parent()
-        .ok_or_else(|| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "prove target has no parent directory",
-            ))
-        })?
-        .to_path_buf();
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .ok_or_else(|| {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "prove target has no final component",
-            ))
-        })?;
-    let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
-    let authority =
-        ScratchMaterializeAuthority::from_directory(parent, &name).map_err(Error::Checkpoint)?;
     Ok(ResolvedTarget {
         display,
         path,
         temporary: false,
-        authority,
     })
 }
 
@@ -204,4 +188,33 @@ fn canonicalize_lenient(path: &Path) -> Result<PathBuf, Error> {
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+/// A unique scratch name under the OS temp dir: `{prefix}-{pid:x}-{16 hex}`,
+/// the same construction `ScratchMaterializeAuthority::create_fresh` uses.
+/// `mkdir` of one new directory, failing if anything already has the name,
+/// with mode 0700 on Unix (narrowed further by the umask, never widened).
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn fresh_name(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    format!("{prefix}-{:x}-{x:016x}", std::process::id())
 }

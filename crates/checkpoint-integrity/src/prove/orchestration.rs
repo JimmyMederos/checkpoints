@@ -5,13 +5,15 @@ use std::path::Path;
 
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{CheckpointError, ContentHash, RecordId};
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::error::{refusal, Error};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;
 use checkpoint_reconcile::plan::Effect;
 use checkpoint_reconcile::{
     default_write_threads, plan_reconcile, scratch_materialize_parallel, EntryOutcome,
-    MaterializeOptions, ReconcilePolicy, TreeManifest, TreeObservation,
+    MaterializeOptions, ReconcilePolicy, ScratchMaterializeAuthority, TreeManifest,
+    TreeObservation,
 };
 
 use super::{
@@ -91,33 +93,24 @@ pub(super) fn prove_inner(
     let result = rehearse(
         store, &id, &record, &payload, &target, keep, root, started, now, sabotage,
     );
-    let ResolvedTarget {
-        path,
-        display,
-        temporary,
-        authority,
-    } = target;
-    // Drop the held scratch handles before removal: Windows refuses to remove
-    // a directory while any handle to it is open.
-    drop(authority);
     // A FAILED REMOVAL IS NOT SILENT. The scratch holds a full copy of the
     // project (secrets included); swallowing the error would leave it on
     // disk with the receipt saying "deleted after this run". The proof's own
     // verdict and exit semantics are untouched — the leftover is reported
     // beside it (`cleanup_failed`) and the text receipt warns.
-    let failure = if temporary && !keep {
-        match cleanup(&path) {
+    let failure = if target.temporary && !keep {
+        match cleanup(&target.path) {
             Ok(()) => None,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => Some(JsonObject::from([
-                ("path", JsonValue::from(display.as_str())),
+                ("path", JsonValue::from(target.display.as_str())),
                 ("error", JsonValue::from(e.to_string())),
             ])),
         }
     } else {
         None
     };
-    attach_cleanup_failure(result, failure, &display)
+    attach_cleanup_failure(result, failure, &target.display)
 }
 
 /// Attach a failed scratch-removal note to any rehearsal outcome so a leftover
@@ -181,25 +174,43 @@ fn rehearse(
         root_override_captured_for: manifest.root_id().map(str::to_string),
         ..ReconcilePolicy::default()
     }
-    // Judged by the scratch's own filesystem through its held handle, as a
-    // restore there would be: a `.GIT` directory proves on a case-sensitive
-    // one (HAZARDS W23).
-    .for_destination(
-        target
-            .authority
-            .scratch()
-            .name_semantics()
-            .or(checkpoint_fs::NameSemantics::PLATFORM),
-    );
+    // Judged by the scratch's own filesystem, as a restore there would be:
+    // a `.GIT` directory proves on a case-sensitive one (HAZARDS W23).
+    .for_destination(checkpoint_fs::name_semantics_at(&target.path));
     let plan =
         plan_reconcile(&manifest, &TreeObservation::empty(), &policy).map_err(Error::Checkpoint)?;
 
-    // The write pass fans file publishes across a bounded pool of OS threads
-    // through the held witnessed-empty authority (C2/R1); the report (and
-    // every refusal) is identical to the sequential path.
+    // Authority over the witnessed-empty scratch; every write the
+    // materializer makes resolves through this handle (C2/R1). The scratch
+    // itself was created by `resolve_target` (`mkdir -p` / `mkdtemp`).
+    let parent_path = target
+        .path
+        .parent()
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "prove target has no parent directory",
+            ))
+        })?
+        .to_path_buf();
+    let name = target
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "prove target has no final component",
+            ))
+        })?;
+    let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
+    let authority =
+        ScratchMaterializeAuthority::from_directory(parent, &name).map_err(Error::Checkpoint)?;
+    // The write pass fans file publishes across a bounded pool of OS threads;
+    // the report (and every refusal) is identical to the sequential path.
     let report = scratch_materialize_parallel(
         &plan,
-        &target.authority,
+        &authority,
         &store.blobs,
         MaterializeOptions::default(),
         default_write_threads(),
@@ -256,7 +267,7 @@ fn rehearse(
         sabotage(&target.path);
     }
 
-    let readback = read_back(&manifest, target.authority.scratch(), &accounts);
+    let readback = read_back(&manifest, target, &accounts)?;
     let counts = tally(&readback.rows);
     // The verdict is the worst per-entry outcome, and cannot-tell is its own
     // answer rather than a rounded-down pass. (MUTANT:prove-never-proves)
