@@ -214,6 +214,15 @@ fn remove_one(
     Ok(true)
 }
 
+fn fresh_swept_transition(source_name: &str) -> Result<String, CheckpointError> {
+    let source = crate::rand::default_source();
+    let mut name = crate::rand::try_staging_name(source.as_ref(), "swept")?;
+    if name == source_name {
+        name = crate::rand::try_staging_name(source.as_ref(), "swept")?;
+    }
+    Ok(format!("tmp/{name}"))
+}
+
 /// Remove what [`find`] found. Per-file trouble leaves the file and is
 /// reported; losing the store binding is the only error.
 pub(crate) fn sweep(
@@ -223,10 +232,18 @@ pub(crate) fn sweep(
     let mut removed = Vec::new();
     for row in std::mem::take(&mut report.stale) {
         authority.revalidate_binding()?;
-        // The transition keeps the engine's staging shape (label `swept`) so
+        // Mint a fresh staging-shaped transition name (label `swept`) so
+        // reclaiming a leftover `swept-*.tmp` husk never targets itself, and
         // a crash between its steps leaves a husk a later sweep reclaims.
-        let tail = row.name.split_once('-').map_or("", |(_, tail)| tail);
-        let transition = format!("tmp/swept-{tail}");
+        let transition = match fresh_swept_transition(&row.name) {
+            Ok(transition) => transition,
+            Err(error) => {
+                report
+                    .skipped
+                    .push((row.name, format!("not removed: {}", error.code)));
+                continue;
+            }
+        };
         match remove_one(authority, &row, &transition) {
             Ok(true) => removed.push(row),
             Ok(false) => {}

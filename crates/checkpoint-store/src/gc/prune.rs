@@ -30,7 +30,7 @@ use checkpoint_format::{iso_ms_utc, parse_plain_json, CheckpointError, JsonObjec
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir};
 
 use super::plan::resolve_entry_kind;
-use super::receipts::{append_row, valid_run, RECEIPT_BUDGET};
+use super::receipts::{append_row, parse_swept_rows, valid_run, RECEIPT_BUDGET};
 
 /// Finished runs kept whole.
 pub(crate) const RECEIPT_RUN_LIMIT: usize = 8;
@@ -213,8 +213,9 @@ fn summarize(
             }
         }
     }
-    if let Some(rows) = rows_of(authority, &format!("gc/{run}/swept.jsonl"))? {
-        for row in &rows {
+    let swept_rel = format!("gc/{run}/swept.jsonl");
+    if let Some(bytes) = authority.read_file_bounded(&swept_rel, RECEIPT_BUDGET)? {
+        for row in &parse_swept_rows(&bytes, &swept_rel)?.rows {
             if row.get("present") != Some(&JsonValue::Bool(true)) {
                 continue;
             }

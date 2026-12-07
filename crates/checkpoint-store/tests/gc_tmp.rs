@@ -146,3 +146,46 @@ fn a_staging_named_symlink_is_left_alone_and_its_target_survives() {
     assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_leftover_swept_husk_is_reclaimed_not_skipped() {
+    let root = support::fixture();
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let empty_husk = "swept-1a2b-0123456789abcdef.tmp";
+    let nonempty_husk = "swept-1a2b-fedcba9876543210.tmp";
+    std::fs::write(tmp.join(empty_husk), b"").unwrap();
+    std::fs::write(tmp.join(nonempty_husk), b"interrupted before truncate").unwrap();
+
+    let preview = gc(&root, false, FAR_FUTURE);
+    let preview_report = cleanup(&preview.payload).expect("preview finds swept husks");
+    assert_eq!(
+        names(preview_report),
+        vec![empty_husk.to_string(), nonempty_husk.to_string()]
+    );
+
+    let outcome = gc(&root, true, FAR_FUTURE);
+    let report = cleanup(&outcome.payload).expect("sweep reports reclaimed husks");
+    assert_eq!(
+        names(report),
+        vec![empty_husk.to_string(), nonempty_husk.to_string()]
+    );
+    assert_eq!(report.get("swept"), Some(&JsonValue::Bool(true)));
+    let skipped = report
+        .get("skipped")
+        .and_then(JsonValue::as_array)
+        .expect("skipped array");
+    assert!(
+        skipped.is_empty(),
+        "swept-*.tmp husks must not collide with themselves: {skipped:?}"
+    );
+    assert!(!tmp.join(empty_husk).exists());
+    assert!(!tmp.join(nonempty_husk).exists());
+    let remaining: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(remaining.is_empty(), "leftover tmp entries: {remaining:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}

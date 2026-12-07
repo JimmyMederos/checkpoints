@@ -668,6 +668,18 @@ pub trait DirHandle: Sized {
     /// no-follow — it must be impossible to stage through an existing link.
     fn create_staging(&self, name: &OsStr) -> io::Result<File>;
 
+    /// Create a new regular file in this directory opened in append-only mode
+    /// (`O_CREAT | O_EXCL | O_APPEND | O_WRONLY | O_NOFOLLOW` on Unix;
+    /// `FILE_CREATE` with `FILE_APPEND_DATA` on Windows). Never follows an
+    /// existing link and fails if the name already exists.
+    fn create_file_append(&self, name: &OsStr) -> io::Result<File> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "append-create unavailable",
+        ))
+    }
+
     /// Create a NEW regular file `name` like [`Self::create_staging`]
     /// (exclusive, no-follow, write-only), born with the permission bits
     /// `mode` where the create call can carry them (the umask still applies;

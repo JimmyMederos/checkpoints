@@ -160,6 +160,20 @@ impl DirHandle for CapDir {
             .into_std())
     }
 
+    fn create_file_append(&self, name: &OsStr) -> io::Result<File> {
+        Ok(self
+            .dir
+            .open_with(
+                Path::new(name),
+                OpenOptions::new()
+                    .write(true)
+                    .append(true)
+                    .create_new(true)
+                    .custom_flags(O_NOFOLLOW),
+            )?
+            .into_std())
+    }
+
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         self.dir
             .rename(Path::new(from), &dest_dir.dir, Path::new(to))
