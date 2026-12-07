@@ -139,6 +139,25 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(Some(file))
     }
 
+    /// Create a brand-new regular file at `rel` opened in append-only mode
+    /// (`O_APPEND` on Unix, `FILE_APPEND_DATA` on Windows), exclusively and
+    /// without following any link. Revalidates the root binding first; refuses
+    /// `EEXIST` if the name already exists. The caller owns syncing both the
+    /// returned handle and its parent directory (`sync_directory`).
+    pub fn create_append_file(&self, rel: &str) -> Result<std::fs::File, CheckpointError> {
+        self.revalidate_binding()?;
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open append-file parent",
+                rel,
+            ));
+        };
+        dir.create_file_append(OsStr::new(last))
+            .map_err(|e| io_err(e, "create append file", rel))
+    }
+
     /// Check the same open and type rules as an append, without writing.
     pub fn check_append_target(&self, rel: &str) -> Result<(), CheckpointError> {
         self.open_append_target(rel).map(drop)

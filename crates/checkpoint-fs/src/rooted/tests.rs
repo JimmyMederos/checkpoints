@@ -901,3 +901,55 @@ fn durable_write_and_promote_sync_only_newly_created_parents() {
     );
     assert_eq!(take_synced(), vec![objects_id]);
 }
+
+#[test]
+fn create_append_file_opens_exclusively_in_append_mode_and_refuses_links() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let base = TempDir::new("create-append");
+    let root = crate::PlatformRootedDir::open(base.path()).unwrap();
+    root.ensure_dir_all("sub").unwrap();
+
+    let mut file = root.create_append_file("sub/log.jsonl").unwrap();
+    let id_before = crate::backend::file_id(&file).unwrap();
+    file.write_all(b"line1\n").unwrap();
+    // Even after seeking to 0, kernel-enforced O_APPEND / FILE_APPEND_DATA
+    // writes at EOF rather than overwriting earlier rows.
+    let _ = file.seek(SeekFrom::Start(0));
+    file.write_all(b"line2\n").unwrap();
+    file.sync_all().unwrap();
+    let id_after = crate::backend::file_id(&file).unwrap();
+    assert_eq!(id_before, id_after);
+    drop(file);
+    assert_eq!(
+        std::fs::read(base.path().join("sub/log.jsonl")).unwrap(),
+        b"line1\nline2\n"
+    );
+
+    // Exclusive: refuses EEXIST when the file already exists.
+    assert_eq!(
+        root.create_append_file("sub/log.jsonl").unwrap_err().code,
+        "EEXIST"
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new("create-append-outside");
+        let outside_file = outside.path().join("target.txt");
+        std::fs::write(&outside_file, b"keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.path().join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, base.path().join("sub/linked-file")).unwrap();
+
+        assert_eq!(
+            root.create_append_file("linked-dir/new.jsonl")
+                .unwrap_err()
+                .code,
+            "fs/type-mismatch"
+        );
+        assert_eq!(
+            root.create_append_file("sub/linked-file").unwrap_err().code,
+            "EEXIST"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"keep");
+    }
+}

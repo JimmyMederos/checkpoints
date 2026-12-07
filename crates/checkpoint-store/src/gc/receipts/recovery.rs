@@ -1,9 +1,12 @@
 //! Preflight and restore interrupted GC transitions; never resume deletion.
 
-use super::{line, pack_transition_rel, transition_rel, write_plain, PendingRun, RECEIPT_BUDGET};
+use super::{
+    line, pack_transition_rel, parse_pending_swept_rows, transition_rel, write_plain, PendingRun,
+    RECEIPT_BUDGET,
+};
 use crate::gc::plan::resolve_entry_kind;
 use checkpoint_format::error::refusal;
-use checkpoint_format::{iso_ms_utc, parse_plain_json, CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{iso_ms_utc, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir, PublishOptions};
 
 fn canonical_rel(kind: &str, id: &str) -> Option<String> {
@@ -510,34 +513,18 @@ fn reconcile_finished_swept(
         }
 
         let progress_rel = format!("gc/{}/swept.jsonl", run.run);
-        let mut existing_bytes = authority
+        let existing_bytes = authority
             .read_file_bounded(&progress_rel, RECEIPT_BUDGET)?
             .unwrap_or_default();
+        let swept = parse_pending_swept_rows(&existing_bytes, &progress_rel)?;
         let mut already_swept: std::collections::HashSet<(String, String)> = Default::default();
-        if !existing_bytes.is_empty() {
-            let text = std::str::from_utf8(&existing_bytes).map_err(|_| {
-                refusal(
-                    "json/invalid-utf8",
-                    "input is not valid UTF-8",
-                    JsonObject::from([("path", JsonValue::from(progress_rel.as_str()))]),
-                )
-            })?;
-            for raw in text.lines().filter(|l| !l.trim().is_empty()) {
-                let parsed = parse_plain_json(raw)?;
-                let object = parsed.as_object().ok_or_else(|| {
-                    refusal(
-                        "json/bad-shape",
-                        "a GC swept receipt row must be an object",
-                        JsonObject::from([("path", JsonValue::from(progress_rel.as_str()))]),
-                    )
-                })?;
-                if object.get("present") == Some(&JsonValue::Bool(true)) {
-                    if let (Some(kind), Some(id)) = (
-                        object.get("kind").and_then(JsonValue::as_str),
-                        object.get("id").and_then(JsonValue::as_str),
-                    ) {
-                        already_swept.insert((kind.to_string(), id.to_string()));
-                    }
+        for object in &swept.rows {
+            if object.get("present") == Some(&JsonValue::Bool(true)) {
+                if let (Some(kind), Some(id)) = (
+                    object.get("kind").and_then(JsonValue::as_str),
+                    object.get("id").and_then(JsonValue::as_str),
+                ) {
+                    already_swept.insert((kind.to_string(), id.to_string()));
                 }
             }
         }
@@ -573,14 +560,23 @@ fn reconcile_finished_swept(
             ]));
             added.extend(line(row)?);
         }
-        if added.is_empty() {
+        if !swept.torn_tail && added.is_empty() {
             continue;
         }
-        if !existing_bytes.is_empty() && !existing_bytes.ends_with(b"\n") {
-            existing_bytes.push(b'\n');
+        let mut rebuilt = Vec::with_capacity(
+            swept
+                .intact_lines
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>()
+                + added.len(),
+        );
+        for intact in &swept.intact_lines {
+            rebuilt.extend_from_slice(intact.as_bytes());
+            rebuilt.push(b'\n');
         }
-        existing_bytes.extend(added);
-        authority.durable_write(&progress_rel, &existing_bytes, PublishOptions::DURABLE)?;
+        rebuilt.extend(added);
+        authority.durable_write(&progress_rel, &rebuilt, PublishOptions::DURABLE)?;
     }
     Ok(())
 }

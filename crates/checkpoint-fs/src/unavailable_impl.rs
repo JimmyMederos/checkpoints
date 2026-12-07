@@ -73,6 +73,11 @@ impl DirHandle for UnavailableDir {
         Err(unavailable("create_staging"))
     }
 
+    fn create_file_append(&self, name: &OsStr) -> io::Result<File> {
+        let _ = name;
+        Err(unavailable("create_file_append"))
+    }
+
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         let _ = (from, dest_dir, to);
         Err(unavailable("rename"))

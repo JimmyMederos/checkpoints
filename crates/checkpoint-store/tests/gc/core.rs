@@ -371,3 +371,263 @@ fn ages_are_whole_non_negative_milliseconds() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn gc_reclaims_stale_empty_lock_and_leaves_no_release_tmp() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let lock_path = root.join("lock.json");
+    std::fs::write(&lock_path, b"").unwrap();
+
+    // Fresh empty lock.json: refused without touching orphans or littering tmp/.
+    let err = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap_err()
+    });
+    assert_eq!(err.code, "lock/held");
+    assert_eq!(
+        err.detail.get("reason"),
+        Some(&JsonValue::from("unreadable-lock-fresh"))
+    );
+    assert!(record.exists() && blob.exists());
+
+    // Backdate past the 10 s grace window: gc reclaims it, completes the sweep,
+    // releases cleanly, and leaves no lock-release-*.tmp or lock-*.tmp behind.
+    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    File::options()
+        .append(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(old))
+        .unwrap();
+
+    let outcome = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap()
+    });
+    assert!(!record.exists());
+    assert!(!blob.exists());
+    assert!(!lock_path.exists());
+    assert!(outcome.payload.get("sweep").is_some());
+    let tmp_leftovers: Vec<String> = std::fs::read_dir(root.join("tmp"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        tmp_leftovers.is_empty(),
+        "expected no leftover tmp/ lock files after gc, found: {tmp_leftovers:?}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery() {
+    use checkpoint_integrity::receipts::{
+        explain_missing_object, StoreFs, GONE_OVERFLOWED, GONE_RETIRED,
+    };
+
+    // (1) Sweep >128 objects: swept.jsonl is appended via O_APPEND (O(1) run-dir
+    // syncs, never rewritten per object) and readable by verify.
+    let root = fixture();
+    let count = 160usize;
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let bytes = format!("append-receipt-orphan-{i}\n").into_bytes();
+        let hash = checkpoint_format::sha256_hex(&bytes);
+        let dir = root.join("objects").join(&hash[..2]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&hash), bytes).unwrap();
+        ids.push(hash);
+    }
+
+    #[cfg(target_os = "linux")]
+    let run_dir_syncs = {
+        use std::sync::{Arc, Mutex};
+        let synced = Arc::new(Mutex::new(Vec::<checkpoint_fs::HandleIdentity>::new()));
+        let synced_clone = Arc::clone(&synced);
+        let outcome = with_clock("4102444800000", || {
+            let _obs = checkpoint_fs::directory_sync_test::observe(move |id| {
+                synced_clone.lock().unwrap().push(id);
+                Ok(())
+            });
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+                project_id: None,
+            })
+            .unwrap()
+        });
+        let run = outcome
+            .payload
+            .get("sweep")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("run")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let run_dir = root.join("gc").join(&run);
+        let run_id = checkpoint_fs::PlatformRootedDir::open(&run_dir)
+            .unwrap()
+            .identity();
+        let dir_sync_count = synced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| **id == run_id)
+            .count();
+        (outcome, run, dir_sync_count)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let run_dir_syncs = {
+        let outcome = with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+                project_id: None,
+            })
+            .unwrap()
+        });
+        let run = outcome
+            .payload
+            .get("sweep")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("run")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        (outcome, run, 0usize)
+    };
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let (outcome, run, dir_sync_count) = run_dir_syncs;
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(
+        sweep.get("swept_objects"),
+        Some(&JsonValue::Int(count as i64))
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        dir_sync_count <= 5,
+        "sweeping {count} objects synced gc/{run} {dir_sync_count} times (expected O(1), not O(N))"
+    );
+    let run_dir = root.join("gc").join(&run);
+    let swept_text = std::fs::read_to_string(run_dir.join("swept.jsonl")).unwrap();
+    assert_eq!(swept_text.lines().count(), count);
+
+    let fs = StoreFs::open(&root);
+    for id in [&ids[0], &ids[count - 1]] {
+        let gone = explain_missing_object(&fs, &root, "blob", id);
+        assert_eq!(gone.state, GONE_RETIRED);
+        assert_eq!(gone.run.as_deref(), Some(run.as_str()));
+    }
+
+    // (2) Pending run with a torn final line in swept.jsonl (from a crash
+    // mid-O_APPEND) is healed by recovery and missing finished rows are written.
+    let pending_dir = root.join("gc/gc-torn-pending");
+    std::fs::create_dir_all(pending_dir.join("removals")).unwrap();
+    let id1 = "1".repeat(64);
+    let id2 = "2".repeat(64);
+    std::fs::write(
+        pending_dir.join("decisions.jsonl"),
+        format!(
+            "{{\"record_type\":\"checkpoint-gc-decision\",\"run\":\"gc-torn-pending\",\"kind\":\"blob\",\"id\":\"{id1}\",\"bytes\":10,\"verdict\":\"collectable\"}}\n\
+             {{\"record_type\":\"checkpoint-gc-decision\",\"run\":\"gc-torn-pending\",\"kind\":\"blob\",\"id\":\"{id2}\",\"bytes\":20,\"verdict\":\"collectable\"}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(pending_dir.join(format!("removals/blob-{id1}")), b"").unwrap();
+    std::fs::write(pending_dir.join(format!("removals/blob-{id2}")), b"").unwrap();
+    let mut torn_swept = format!(
+        "{{\"record_type\":\"checkpoint-gc-swept\",\"run\":\"gc-torn-pending\",\"kind\":\"blob\",\"id\":\"{id1}\",\"bytes\":10,\"present\":true,\"at\":\"2026-01-01T00:00:00.000Z\"}}\n\
+         {{\"record_type\":\"checkpoint-gc-swept\",\"id\":\"{id2}\",\"trun"
+    )
+    .into_bytes();
+    torn_swept.extend_from_slice(&[0xe2, 0x98]); // cut inside a UTF-8 char
+    std::fs::write(pending_dir.join("swept.jsonl"), torn_swept).unwrap();
+
+    with_clock("4102444810000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap()
+    });
+    assert!(pending_dir.join("done.json").is_file());
+    let healed = std::fs::read_to_string(pending_dir.join("swept.jsonl")).unwrap();
+    assert_eq!(
+        healed.lines().count(),
+        2,
+        "torn line replaced by complete row"
+    );
+    for line in healed.lines() {
+        checkpoint_format::parse_plain_json(line).unwrap();
+    }
+    let fs = StoreFs::open(&root);
+    for id in [&id1, &id2] {
+        let gone = explain_missing_object(&fs, &root, "blob", id);
+        assert_eq!(gone.state, GONE_RETIRED);
+        assert_eq!(gone.run.as_deref(), Some("gc-torn-pending"));
+    }
+
+    // (3) An old closed run whose swept.jsonl has a torn final line is still
+    // summarized and pruned into gc/receipt-overflow.jsonl by retention.
+    let old_run = "gc-20000101-torn";
+    let old_dir = root.join("gc").join(old_run);
+    let id3 = "3".repeat(64);
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(
+        old_dir.join("done.json"),
+        format!(
+            "{{\"record_type\":\"checkpoint-gc-run\",\"run\":\"{old_run}\",\"finished_at\":\"2000-01-01T00:00:00.000Z\"}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        old_dir.join("swept.jsonl"),
+        format!(
+            "{{\"record_type\":\"checkpoint-gc-swept\",\"run\":\"{old_run}\",\"kind\":\"blob\",\"id\":\"{id3}\",\"bytes\":30,\"present\":true,\"at\":\"2000-01-01T00:00:00.000Z\"}}\n\
+             {{\"record_type\":\"checkpoint-gc-swept\",\"id\":\"torn"
+        ),
+    )
+    .unwrap();
+    for step in 0..8 {
+        with_clock(&(4_102_444_820_000u64 + step * 10_000).to_string(), || {
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+                project_id: None,
+            })
+            .unwrap()
+        });
+    }
+    assert!(
+        !old_dir.exists(),
+        "closed run with torn final line must prune cleanly"
+    );
+    let fs = StoreFs::open(&root);
+    let overflowed = explain_missing_object(&fs, &root, "blob", &id3);
+    assert_eq!(overflowed.state, GONE_OVERFLOWED);
+    assert_eq!(overflowed.run.as_deref(), Some(old_run));
+
+    std::fs::remove_dir_all(root).unwrap();
+}

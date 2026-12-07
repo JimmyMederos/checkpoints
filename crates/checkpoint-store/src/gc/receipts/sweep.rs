@@ -1,7 +1,7 @@
 //! Durable decisions, survivor-pack replacement and witnessed object sweeping.
 
 use super::{
-    append_row, line, pack_transition_rel, transition_rel, valid_run, write_plain, write_rows,
+    line, pack_transition_rel, transition_rel, valid_run, write_plain, write_rows, SweptLog,
 };
 use crate::gc::plan::{Candidate, CollectionPlan};
 use checkpoint_format::error::refusal;
@@ -256,7 +256,7 @@ pub(crate) fn sweep(
     let mut swept_objects = 0_u64;
     let mut swept_bytes = 0.0_f64;
     let mut absent = Vec::new();
-    let progress_rel = format!("{run_dir}/swept.jsonl");
+    let mut swept_log = SweptLog::new(authority, &run_dir);
     let mut removed_packs: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut packs_removed = false;
     for row in ordered {
@@ -312,8 +312,9 @@ pub(crate) fn sweep(
             ("present", JsonValue::Bool(present)),
             ("at", JsonValue::from(iso_ms_utc(now() as i64))),
         ]));
-        append_row(authority, &progress_rel, progress)?;
+        swept_log.append(progress)?;
     }
+    swept_log.finish()?;
     crate::seam::crash_point("gc:sweep-done-run-unclosed");
     plan.swept = true;
     let outcome = JsonObject::from([
