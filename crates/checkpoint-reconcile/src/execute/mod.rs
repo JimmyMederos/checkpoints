@@ -670,12 +670,20 @@ fn execute_restore_impl<S: RescueSink>(
             site.apfs,
             &blocking_dirs,
         )?;
-        if let Some(bindings) = site.apfs {
+        let required_paths: Vec<&str> = match site.apfs {
+            Some(bindings) => bindings.required_rescue_paths(),
+            None => witnessed
+                .extra_required_paths
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        };
+        if !required_paths.is_empty() {
             let prior = ctx
                 .supersede
                 .as_ref()
                 .map(|p| (p, args.control_dir.as_path()));
-            for path in bindings.required_rescue_paths() {
+            for path in required_paths {
                 if witnessed.digests.get(path).is_none() {
                     return Err(rescue_check::pre_intent_missing(
                         &witnessed.digests,

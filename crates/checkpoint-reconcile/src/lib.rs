@@ -479,7 +479,11 @@ impl LiveTreeAuthority {
                 Some(ignore) => ignore,
                 None => checkpoint_capture::ignore::read_ignore(&self.rooted)?,
             };
-            request.ignore = Some(ignore.with_required_paths(required));
+            request.ignore = Some(if ignore.patterns().is_empty() {
+                ignore
+            } else {
+                ignore.with_required_paths(required)
+            });
         }
         checkpoint_capture::payload::capture_files_for_restore(
             self.root_real(),

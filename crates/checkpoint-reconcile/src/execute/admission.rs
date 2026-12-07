@@ -31,6 +31,9 @@ pub(crate) struct WitnessedRescue {
     /// What the rescue holds. Always known: every run takes its own rescue,
     /// so every delete and replace is checked against it (H74, H133).
     pub(crate) digests: crate::RescueDigests,
+    /// On-disk leaves off APFS that the rescue was asked to capture on a
+    /// case-insensitive destination (on APFS, `site.apfs` holds them; H179).
+    pub(crate) extra_required_paths: Vec<String>,
 }
 
 /// The receipt refusal, shared by the two typed doors that can observe a

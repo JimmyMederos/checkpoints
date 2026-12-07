@@ -2,11 +2,15 @@
 //! line may run before the rescue exists, and the intent is written BEFORE
 //! anything is unlinked.
 
+use std::collections::{HashMap, HashSet};
+
 use checkpoint_format::{CheckpointError, JsonObject};
+use checkpoint_fs::ntfs::fold_for_ntfs;
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, PlatformRootedDir};
 
 use super::admission::{VerifiedFresh, WitnessedRescue};
 use super::{now_iso, refuse, RestoreContext, Site};
-use crate::announce::Announcement;
+use crate::announce::{Announcement, ManifestEntry};
 use crate::describe::{Lineage, RescueNote, RestoreIntent, RestorePhase};
 use crate::RescueSink;
 
@@ -36,10 +40,17 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         )
     })?;
     checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
-    let required = site
-        .apfs
-        .map(|bindings| bindings.required_rescue_paths())
-        .unwrap_or_default();
+    let case_insensitive_non_apfs =
+        site.apfs.is_none() && site.authority.name_semantics().case_insensitive;
+    let extra_required_paths = if case_insensitive_non_apfs {
+        non_apfs_required_rescue_paths(site.rooted, &site.plan.entries, site.skipped_writes)?
+    } else {
+        Vec::new()
+    };
+    let required: Vec<&str> = match site.apfs {
+        Some(bindings) => bindings.required_rescue_paths(),
+        None => extra_required_paths.iter().map(String::as_str).collect(),
+    };
     let r = rescue.capture_from_authority(site.authority, &required)?;
     let (rescue_ref, rescue_head, rescue_id) = (r.ref_, r.head, r.id);
     if rescue_ref.is_empty() {
@@ -52,8 +63,10 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     // A directory that held nothing has nothing a restore could lose, and
     // every path in it is "created after the rescue".
     let digests = match r.digests {
-        Some(digests) => digests,
-        None if rescue_ref == crate::NOTHING_TO_RESCUE => crate::RescueDigests::empty(),
+        Some(digests) => digests.with_case_folding(case_insensitive_non_apfs),
+        None if rescue_ref == crate::NOTHING_TO_RESCUE => {
+            crate::RescueDigests::empty().with_case_folding(case_insensitive_non_apfs)
+        }
         // The sink took a copy but cannot say what is in it. The restore
         // would have to delete and replace on trust: it does not start.
         None => {
@@ -72,7 +85,209 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         head: rescue_head,
         id: rescue_id,
         digests,
+        extra_required_paths,
     })
+}
+
+/// On-disk files and symlinks exposed to writable manifest entries on a
+/// case-insensitive destination off APFS (Windows NTFS, Linux vfat/exFAT/SMB/
+/// ntfs3/casefold ext4; docs/HAZARDS.md H179). Passing their on-disk spellings
+/// as required rescue paths ensures the rescue walk descends into an ignored
+/// directory such as `build/` to capture an existing `build/x` that a folded
+/// write `Build/x` (or a later `--abort`) will open, while leaving ignored
+/// siblings untouched and out of the rescue.
+fn non_apfs_required_rescue_paths(
+    rooted: &PlatformRootedDir,
+    entries: &[ManifestEntry],
+    skipped_writes: &HashSet<&str>,
+) -> Result<Vec<String>, CheckpointError> {
+    let mut cache: HashMap<String, Option<DirListing>> = HashMap::new();
+    let mut paths: Vec<String> = Vec::new();
+    for entry in entries {
+        let rel = entry.path();
+        if skipped_writes.contains(rel) {
+            continue;
+        }
+        if let Some(on_disk) = resolve_on_disk_leaf(rooted, rel, &mut cache)? {
+            paths.push(on_disk);
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+struct DirListing {
+    entries: Vec<(String, EntryKind)>,
+    exact: HashMap<String, usize>,
+    folded: Option<HashMap<String, Vec<usize>>>,
+}
+
+impl DirListing {
+    fn from_raw(raw: Vec<DirEntryInfo>) -> Self {
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut exact = HashMap::with_capacity(raw.len());
+        for item in raw {
+            let Some(name) = item.name.to_str() else {
+                continue;
+            };
+            let idx = entries.len();
+            exact.insert(name.to_string(), idx);
+            entries.push((name.to_string(), item.kind));
+        }
+        Self {
+            entries,
+            exact,
+            folded: None,
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        rooted: &PlatformRootedDir,
+        parent: &str,
+        part: &str,
+    ) -> Result<Option<(&str, EntryKind)>, CheckpointError> {
+        if let Some(&idx) = self.exact.get(part) {
+            let (name, kind) = &self.entries[idx];
+            return Ok(Some((name.as_str(), *kind)));
+        }
+        let folded = self.folded.get_or_insert_with(|| {
+            let mut map: HashMap<String, Vec<usize>> = HashMap::with_capacity(self.entries.len());
+            for (idx, (name, _)) in self.entries.iter().enumerate() {
+                map.entry(fold_for_ntfs(name)).or_default().push(idx);
+            }
+            map
+        });
+        let key = fold_for_ntfs(part);
+        let Some(indices) = folded.get(&key) else {
+            return Ok(None);
+        };
+        match indices.as_slice() {
+            [] => Ok(None),
+            [idx] => {
+                let (name, kind) = &self.entries[*idx];
+                Ok(Some((name.as_str(), *kind)))
+            }
+            many => disambiguate(rooted, parent, part, &self.entries, many),
+        }
+    }
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn entry_identity(
+    rooted: &PlatformRootedDir,
+    path: &str,
+) -> Result<Option<(u64, u64)>, CheckpointError> {
+    let meta = match rooted.metadata(path) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Ok(None),
+        Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(meta
+        .facts
+        .and_then(|facts| Some((facts.device?, facts.inode?))))
+}
+
+fn disambiguate<'a>(
+    rooted: &PlatformRootedDir,
+    parent: &str,
+    part: &str,
+    entries: &'a [(String, EntryKind)],
+    indices: &[usize],
+) -> Result<Option<(&'a str, EntryKind)>, CheckpointError> {
+    let requested = join_rel(parent, part);
+    if let Some(target_id) = entry_identity(rooted, &requested)? {
+        let mut matched = None;
+        for &idx in indices {
+            let (name, kind) = &entries[idx];
+            if entry_identity(rooted, &join_rel(parent, name))? == Some(target_id) {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some((name.as_str(), *kind));
+            }
+        }
+        return Ok(matched);
+    }
+    // On platforms whose metadata omits StatFacts (Windows), fall back to a
+    // unique ASCII case-insensitive match when coarse Unicode folding grouped
+    // multiple distinct entries together (e.g. `k` and `\u{212A}`).
+    let mut ascii_matches = indices
+        .iter()
+        .map(|&idx| &entries[idx])
+        .filter(|(name, _)| name.eq_ignore_ascii_case(part));
+    match (ascii_matches.next(), ascii_matches.next()) {
+        (Some((name, kind)), None) => Ok(Some((name.as_str(), *kind))),
+        _ => Ok(None),
+    }
+}
+
+fn load_dir_listing(
+    rooted: &PlatformRootedDir,
+    parent: &str,
+) -> Result<Option<DirListing>, CheckpointError> {
+    let raw = if parent.is_empty() {
+        let root_handle = rooted.walk_root()?;
+        Some(rooted.walk_list(&root_handle, ".", ByteBudget::DIR_ENTRIES)?)
+    } else {
+        match rooted.read_dir_bounded(parent, ByteBudget::DIR_ENTRIES) {
+            Ok(Some(list)) => Some(list),
+            Ok(None) => None,
+            Err(e) if e.code == "fs/type-mismatch" => None,
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(raw.map(DirListing::from_raw))
+}
+
+fn resolve_on_disk_leaf(
+    rooted: &PlatformRootedDir,
+    rel: &str,
+    cache: &mut HashMap<String, Option<DirListing>>,
+) -> Result<Option<String>, CheckpointError> {
+    let mut parent = String::new();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if !cache.contains_key(&parent) {
+            let loaded = load_dir_listing(rooted, &parent)?;
+            cache.insert(parent.clone(), loaded);
+        }
+        let Some(listing) = cache.get_mut(&parent).and_then(Option::as_mut) else {
+            return Ok(None);
+        };
+        let Some((matched_name, raw_kind)) = listing.lookup(rooted, &parent, part)? else {
+            return Ok(None);
+        };
+        let next = join_rel(&parent, matched_name);
+        let kind = if raw_kind == EntryKind::Unknown {
+            match rooted.metadata(&next) {
+                Ok(Some(meta)) => meta.kind,
+                Ok(None) => return Ok(None),
+                Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            raw_kind
+        };
+        if parts.peek().is_some() {
+            if kind != EntryKind::Dir {
+                return Ok(None);
+            }
+            parent = next;
+        } else {
+            return Ok(matches!(kind, EntryKind::File | EntryKind::Symlink).then_some(next));
+        }
+    }
+    Ok(None)
 }
 
 /// Phase 3 — durable evidence, minted bound to this run's own confirmation
@@ -256,6 +471,7 @@ mod name_the_rescue_tests {
             head: Some("pre-load-1022".to_string()),
             id: None,
             digests: crate::RescueDigests::empty(),
+            extra_required_paths: Vec::new(),
         }
     }
 
