@@ -1047,19 +1047,11 @@ impl DirHandle for WinDir {
 /// (`posix-unlink` or `posix-rename`) to fail with this Win32 error code, so
 /// the fallback to the legacy call, and the refusal to fall back on any other
 /// error, can be tested without a volume that lacks the extended call. Set
-/// `CHECKPOINT_RS_FORCE_WIN32_ERROR=<op>=<code>`; it is live ONLY with
-/// `CHECKPOINT_ALLOW_TEST_HOOKS=1` (the gate the other test hooks use), and
-/// can only make a call fail, never succeed.
+/// `CHECKPOINT_RS_FORCE_WIN32_ERROR=<op>=<code>`; it is live ONLY in builds
+/// compiled with `test-seams` and `CHECKPOINT_ALLOW_TEST_HOOKS=1`, and can
+/// only make a call fail, never succeed.
 fn forced_win32_error(op: &str) -> Option<i32> {
-    if std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_none_or(|gate| gate != "1") {
-        return None;
-    }
-    let spec = std::env::var("CHECKPOINT_RS_FORCE_WIN32_ERROR").ok()?;
-    let (name, code) = spec.split_once('=')?;
-    if name != op {
-        return None;
-    }
-    code.parse().ok()
+    checkpoint_format::seam::forced_win32_error(op)
 }
 
 /// The Win32 codes that mean "this volume or this Windows does not know the

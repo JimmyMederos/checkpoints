@@ -9,6 +9,13 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-seams = [
+    "checkpoint-format/test-seams",
+    "checkpoint-fs/test-seams",
+    "checkpoint-capture/test-seams",
+]
+
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-cas = { path = "../checkpoint-cas" }
@@ -22,7 +29,8 @@ checkpoint-capture = { path = "../checkpoint-capture" }
 sha2.workspace = true
 
 [dev-dependencies]
-checkpoint-fs = { path = "../checkpoint-fs", features = ["test-apfs-key-count", "test-directory-sync", "test-dt-unknown"] }
+checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-apfs-key-count", "test-directory-sync", "test-dt-unknown", "test-seams"] }
 
 [[test]]
 name = "pause_seams_materialize"

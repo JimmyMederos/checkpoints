@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+test-seams = ["checkpoint-format/test-seams", "checkpoint-fs/test-seams"]
+
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }

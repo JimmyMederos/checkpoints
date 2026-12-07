@@ -66,8 +66,8 @@ pub(crate) struct MarkPlan {
 }
 
 fn now_ms() -> f64 {
-    if let Ok(raw) = std::env::var("CHECKPOINT_RS_NOW_MS") {
-        return raw.trim().parse::<f64>().unwrap_or(f64::NAN);
+    if let Some(now) = crate::seam::test_now_ms() {
+        return now;
     }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

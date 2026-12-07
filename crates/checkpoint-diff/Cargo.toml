@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+test-seams = [
+    "checkpoint-format/test-seams",
+    "checkpoint-fs/test-seams",
+    "checkpoint-capture/test-seams",
+    "checkpoint-reconcile/test-seams",
+]
+
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-history = { path = "../checkpoint-history" }

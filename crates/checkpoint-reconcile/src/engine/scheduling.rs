@@ -28,8 +28,7 @@ pub fn default_write_threads() -> usize {
 /// process always runs the sequential path — an interleaving harness must
 /// see exactly the order it declared.
 pub(crate) fn seams_armed() -> bool {
-    std::env::var("CHECKPOINT_ALLOW_PAUSE_POINTS").as_deref() == Ok("1")
-        || std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1")
+    checkpoint_format::seam::seams_armed()
 }
 
 /// Run `work` over `items` with up to `max_threads` scoped OS threads,

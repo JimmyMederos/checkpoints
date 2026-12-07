@@ -5,6 +5,18 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-seams = [
+    "checkpoint-format/test-seams",
+    "checkpoint-fs/test-seams",
+    "checkpoint-capture/test-seams",
+    "checkpoint-diff/test-seams",
+    "checkpoint-reconcile/test-seams",
+    "checkpoint-store/test-seams",
+    "checkpoint-verbs/test-seams",
+    "checkpoint-workspace/test-seams",
+]
+
 [[bin]]
 name = "ckpt"
 path = "src/main.rs"
@@ -37,4 +49,9 @@ checkpoint-verbs = { path = "../checkpoint-verbs" }
 checkpoint-workspace = { path = "../checkpoint-workspace" }
 
 [dev-dependencies]
+checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-seams"] }
+checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }
 checkpoint-salvage = { path = "../checkpoint-salvage" }
+checkpoint-store = { path = "../checkpoint-store", features = ["test-seams"] }
+checkpoint-workspace = { path = "../checkpoint-workspace", features = ["test-seams"] }

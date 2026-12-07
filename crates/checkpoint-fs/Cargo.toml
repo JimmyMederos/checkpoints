@@ -9,6 +9,7 @@ publish.workspace = true
 test-apfs-key-count = []
 test-directory-sync = []
 test-dt-unknown = []
+test-seams = ["checkpoint-format/test-seams"]
 
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
@@ -52,6 +53,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 # Test-only digests of published bytes (tests/promote_hardening.rs).
 sha2.workspace = true
 

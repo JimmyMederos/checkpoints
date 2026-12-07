@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+test-seams = [
+    "checkpoint-format/test-seams",
+    "checkpoint-fs/test-seams",
+    "checkpoint-capture/test-seams",
+]
+
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
@@ -18,7 +25,8 @@ checkpoint-integrity = { path = "../checkpoint-integrity" }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
 [dev-dependencies]
-checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync", "test-dt-unknown"] }
+checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync", "test-dt-unknown", "test-seams"] }
 sha2 = { workspace = true }
 
 [[test]]

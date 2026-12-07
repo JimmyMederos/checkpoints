@@ -81,24 +81,11 @@ pub(crate) enum Search {
     },
 }
 
-/// Test hook: read this file instead of `/etc/passwd` for the account's home
-/// directory. It replaces the passwd-file lookup, so a stray or hostile
-/// value could hide a home from the home-store guard. It is therefore live
-/// only behind [`TEST_HOOKS_GATE_VAR`] (as crash points are behind
-/// `CHECKPOINT_ALLOW_CRASH_POINTS`) and ignored otherwise.
-const PASSWD_FILE_VAR: &str = "CHECKPOINT_RS_PASSWD_FILE";
-
-/// Must be exactly `1` for test hooks that replace real system state.
-const TEST_HOOKS_GATE_VAR: &str = "CHECKPOINT_ALLOW_TEST_HOOKS";
-
-/// The file the account database is read from: the real one, unless the test
-/// hook is both set and enabled.
+/// The file the account database is read from: the real one, unless the
+/// `test-seams` hook (`CHECKPOINT_ALLOW_TEST_HOOKS=1` +
+/// `CHECKPOINT_RS_PASSWD_FILE`) is compiled in and enabled.
 fn passwd_path() -> PathBuf {
-    let enabled = std::env::var_os(TEST_HOOKS_GATE_VAR).is_some_and(|v| v == "1");
-    match std::env::var_os(PASSWD_FILE_VAR) {
-        Some(path) if enabled => PathBuf::from(path),
-        _ => PathBuf::from("/etc/passwd"),
-    }
+    checkpoint_format::seam::test_passwd_file().unwrap_or_else(|| PathBuf::from("/etc/passwd"))
 }
 
 /// The home directories this process could be said to have, resolved to real
