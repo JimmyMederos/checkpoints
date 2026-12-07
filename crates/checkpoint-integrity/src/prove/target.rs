@@ -29,6 +29,9 @@ pub(super) fn resolve_target(
         // — and --keep would leave it there — so "the store is only ever
         // READ" holds for both branches or neither.
         assert_not_inside_store(&parent_path, store_root)?;
+        // The temp directory itself may not exist yet (a fresh `TMPDIR`): it
+        // is created as before; only the scratch inside it is exclusive.
+        std::fs::create_dir_all(&parent_path)?;
         let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
         let (name, authority) =
             ScratchMaterializeAuthority::create_fresh(parent, "checkpoint-prove")
