@@ -209,13 +209,20 @@ fn windows_backend_replacement_race_never_follows() {
 }
 
 /// A link whose target is an existing DIRECTORY must be created with the
-/// directory flag, or win32 makes a file-kind link that does not traverse.
+/// directory flag, or win32 makes a file-kind link that does not traverse
+/// (docs/HAZARDS.md H182). Note that `std::fs::metadata(link).is_dir()` follows
+/// the target even on a file-kind link, so each case asserts the reparse point's
+/// own `is_symlink_dir()` bit as well as traversal where NTFS resolves the target.
 #[test]
 fn symlink_to_an_existing_directory_is_a_directory_link() {
+    use std::os::windows::fs::FileTypeExt;
+
     let tmp = TempDir::new("win-dirlink");
     let root_path = tmp.path().join("root");
     std::fs::create_dir_all(root_path.join("real-dir")).unwrap();
     std::fs::write(root_path.join("real-dir").join("inner.txt"), b"inner").unwrap();
+    std::fs::create_dir_all(root_path.join("a").join("b")).unwrap();
+    std::fs::write(root_path.join("a").join("b").join("leaf.txt"), b"leaf").unwrap();
     std::fs::create_dir_all(root_path.join("nested")).unwrap();
     let rooted = WinRootedDir::open(&root_path).unwrap();
 
@@ -229,24 +236,129 @@ fn symlink_to_an_existing_directory_is_a_directory_link() {
 
     // Bare one-component target (resolved through the handle).
     rooted.create_symlink("dir-link", "real-dir").unwrap();
+    let dir_link = root_path.join("dir-link");
     assert!(
-        std::fs::metadata(root_path.join("dir-link"))
+        std::fs::symlink_metadata(&dir_link)
             .unwrap()
-            .is_dir(),
-        "a link to a directory must traverse as a directory"
+            .file_type()
+            .is_symlink_dir(),
+        "single-component target to a directory must be a directory symlink"
     );
-    assert_eq!(
-        std::fs::read(root_path.join("dir-link").join("inner.txt")).unwrap(),
-        b"inner"
-    );
+    assert_eq!(std::fs::read(dir_link.join("inner.txt")).unwrap(), b"inner");
 
-    // `..`-relative target (resolved against the link's parent directory).
+    // `..`-relative target (resolved lexically against the verbatim parent).
     rooted
         .create_symlink("nested/up-link", "..\\real-dir")
         .unwrap();
-    assert!(std::fs::metadata(root_path.join("nested").join("up-link"))
-        .unwrap()
-        .is_dir());
+    let up_link = root_path.join("nested").join("up-link");
+    assert!(
+        std::fs::symlink_metadata(&up_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`..\\real-dir` must be a directory symlink, not a file link"
+    );
+    assert_eq!(std::fs::read(up_link.join("inner.txt")).unwrap(), b"inner");
+    assert_eq!(std::fs::read_dir(&up_link).unwrap().count(), 1);
+
+    // Bare `..` and `.` targets.
+    rooted.create_symlink("nested/parent-link", "..").unwrap();
+    let parent_link = root_path.join("nested").join("parent-link");
+    assert!(
+        std::fs::symlink_metadata(&parent_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`..` must be a directory symlink"
+    );
+    assert_eq!(
+        std::fs::read(parent_link.join("real-dir").join("inner.txt")).unwrap(),
+        b"inner"
+    );
+
+    rooted.create_symlink("nested/dot-link", ".").unwrap();
+    assert!(
+        std::fs::symlink_metadata(root_path.join("nested").join("dot-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`.` must be a directory symlink"
+    );
+
+    // Multi-component relative targets with `\` and with POSIX `/`.
+    rooted.create_symlink("sub-win-link", "a\\b").unwrap();
+    let sub_win = root_path.join("sub-win-link");
+    assert!(
+        std::fs::symlink_metadata(&sub_win)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`a\\b` must be a directory symlink"
+    );
+    assert_eq!(std::fs::read(sub_win.join("leaf.txt")).unwrap(), b"leaf");
+
+    for (rel, link, target) in [
+        ("sub-posix-link", root_path.join("sub-posix-link"), "a/b"),
+        (
+            "nested/up-posix-link",
+            root_path.join("nested").join("up-posix-link"),
+            "../real-dir",
+        ),
+    ] {
+        rooted.create_symlink(rel, target).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink_dir(),
+            "{target:?} must be created with SYMBOLIC_LINK_FLAG_DIRECTORY"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new(target),
+            "target must match"
+        );
+    }
+
+    // Absolute directory target.
+    let abs_dir = root_path.join("real-dir");
+    rooted
+        .create_symlink("abs-dir-link", abs_dir.to_str().unwrap())
+        .unwrap();
+    let abs_link = root_path.join("abs-dir-link");
+    assert!(
+        std::fs::symlink_metadata(&abs_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "absolute directory target must be a directory symlink"
+    );
+    assert_eq!(std::fs::read(abs_link.join("inner.txt")).unwrap(), b"inner");
+
+    // Multi-component file and dangling targets must stay file-kind symlinks.
+    rooted
+        .create_symlink("nested/file-up-link", "..\\real-dir\\inner.txt")
+        .unwrap();
+    let file_up = root_path.join("nested").join("file-up-link");
+    assert!(
+        std::fs::symlink_metadata(&file_up)
+            .unwrap()
+            .file_type()
+            .is_symlink_file(),
+        "multi-component target to a regular file must be a file symlink"
+    );
+    assert_eq!(std::fs::read(&file_up).unwrap(), b"inner");
+
+    rooted
+        .create_symlink("nested/missing-up-link", "..\\no-such-dir")
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(root_path.join("nested").join("missing-up-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink_file(),
+        "dangling multi-component target must keep the file-kind default"
+    );
 }
 
 /// The no-cross-mount open on Windows is the no-reparse open: a junction (the
