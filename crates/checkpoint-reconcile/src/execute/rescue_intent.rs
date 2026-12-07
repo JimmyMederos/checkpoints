@@ -14,6 +14,11 @@ use crate::announce::{Announcement, ManifestEntry};
 use crate::describe::{Lineage, RescueNote, RestoreIntent, RestorePhase};
 use crate::RescueSink;
 
+/// Per-directory listing budget for the required-path walk: the same 1 Mi
+/// entries the rescue capture and the APFS probe allow, so the walk never
+/// refuses a directory the capture itself would read.
+const LIST_BUDGET: ByteBudget = ByteBudget::custom("dir-entries", 1024 * 1024);
+
 /// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. Every
 /// run takes its own: a run that carried an earlier process's rescue could
 /// not say what is in it, and deleted files edited since with nothing
@@ -218,9 +223,11 @@ fn disambiguate<'a>(
         }
         return Ok(matched);
     }
-    // On platforms whose metadata omits StatFacts (Windows), fall back to a
-    // unique ASCII case-insensitive match when coarse Unicode folding grouped
-    // multiple distinct entries together (e.g. `k` and `\u{212A}`).
+    // No identity to compare: the metadata omits StatFacts (Windows), or the
+    // manifest spelling itself does not resolve. Fall back to a unique ASCII
+    // case-insensitive match when coarse Unicode folding grouped several
+    // distinct entries together (e.g. `k` and `\u{212A}`). A wrong pick only
+    // adds a path to the rescue; it never removes one.
     let mut ascii_matches = indices
         .iter()
         .map(|&idx| &entries[idx])
@@ -237,9 +244,9 @@ fn load_dir_listing(
 ) -> Result<Option<DirListing>, CheckpointError> {
     let raw = if parent.is_empty() {
         let root_handle = rooted.walk_root()?;
-        Some(rooted.walk_list(&root_handle, ".", ByteBudget::DIR_ENTRIES)?)
+        Some(rooted.walk_list(&root_handle, ".", LIST_BUDGET)?)
     } else {
-        match rooted.read_dir_bounded(parent, ByteBudget::DIR_ENTRIES) {
+        match rooted.read_dir_bounded(parent, LIST_BUDGET) {
             Ok(Some(list)) => Some(list),
             Ok(None) => None,
             Err(e) if e.code == "fs/type-mismatch" => None,
