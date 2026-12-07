@@ -679,6 +679,24 @@ fn release_leaves_a_lock_swapped_in_after_the_ownership_check() {
     let mut holder = Helper::spawn("hold", &root, &env);
     assert!(holder.next_line().starts_with("READY "));
     wait_for_file(&signal);
+    // The lock pause points announce the paused process's pid.
+    let pid_field = format!("\"pid\":{}", holder.child.id());
+    let started = std::time::Instant::now();
+    loop {
+        let row = std::fs::read_to_string(&signal).unwrap_or_default();
+        if row.ends_with('\n') {
+            assert!(
+                row.contains(&pid_field),
+                "signal row {row:?} lacks {pid_field}"
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "signal row never completed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     // A different inode appears at the name (rename over, like a publish).
     let host = hostname_of_stamp(&root);

@@ -66,13 +66,35 @@ pub(crate) struct MarkPlan {
 }
 
 fn now_ms() -> f64 {
-    if let Ok(raw) = std::env::var("CHECKPOINT_RS_NOW_MS") {
-        return raw.trim().parse::<f64>().unwrap_or(f64::NAN);
+    if let Some(now) = crate::seam::test_now_ms() {
+        return now;
     }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64() * 1000.0)
         .unwrap_or(f64::NAN)
+}
+
+/// Refuse a non-finite or negative clock before GC touches pending recovery
+/// or closes any rescue head (an `inf` clock would otherwise age out every
+/// workspace rescue before the horizon walk rejects the clock).
+fn check_clock(now: f64) -> Result<(), CheckpointError> {
+    if now.is_finite() && now >= 0.0 {
+        return Ok(());
+    }
+    Err(refusal(
+        "gc/cannot-assess",
+        "refusing to collect: the clock is not a finite non-negative timestamp",
+        JsonObject::from([
+            ("reason", JsonValue::from("invalid-clock")),
+            (
+                "recover",
+                JsonValue::from(
+                    "check the system clock and re-run; GC will not age rescues or receipts against an invalid clock",
+                ),
+            ),
+        ]),
+    ))
 }
 
 /// The rescue bound reads every head before the mark. A head it cannot read
@@ -293,6 +315,7 @@ fn preview(
 
 /// Plan or execute one collection through the canonical store owner.
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
+    check_clock(now_ms())?;
     if !request.consented {
         return preview(&request, PlatformRootedDir::open(&request.root)?);
     }
@@ -316,6 +339,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
     with_lock_on_authority(&request.root, &authority, "gc", |_lock| {
         authority.revalidate_binding()?;
         crate::seam::pause_point("gc:lock-bound-before-mark");
+        check_clock(now_ms())?;
         // Validate compatibility, ownership and GC policy under the lock,
         // before even interpreting pending receipts. Recovery can publish
         // stranded content; an eventual refusal must not come after that.

@@ -13,6 +13,9 @@ checkpoint-diff = { path = "../crates/checkpoint-diff" }
 checkpoint-store = { path = "../crates/checkpoint-store" }
 checkpoint-capture = { path = "../crates/checkpoint-capture" }
 
+[dev-dependencies]
+checkpoint-store = { path = "../crates/checkpoint-store", features = ["test-seams"] }
+
 [[test]]
 name = "g3_crash_heal"
 harness = false

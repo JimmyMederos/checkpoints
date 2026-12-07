@@ -8,6 +8,15 @@ publish.workspace = true
 # auto-discovery warning for that overlap would print on every build.
 autotests = false
 
+[features]
+test-seams = [
+    "checkpoint-format/test-seams",
+    "checkpoint-fs/test-seams",
+    "checkpoint-capture/test-seams",
+    "checkpoint-reconcile/test-seams",
+    "checkpoint-store/test-seams",
+]
+
 [dependencies]
 checkpoint-capture = { path = "../checkpoint-capture" }
 checkpoint-cas = { path = "../checkpoint-cas" }
@@ -58,6 +67,9 @@ name = "g4_conf_runner"
 harness = false
 
 [dev-dependencies]
+checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
+checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }
+checkpoint-store = { path = "../checkpoint-store", features = ["test-seams"] }
 sha2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

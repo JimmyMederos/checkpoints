@@ -1,14 +1,22 @@
 //! Crash/pause seams for kill-testing publication boundaries.
 //!
-//! The env protocol:
+//! All environment reads are compiled only under the `test-seams` Cargo feature
+//! (off by default, so `--release` and `--profile dist` binaries never read
+//! these variables). Unknown crash/pause point names remain a hard panic in
+//! every build so a misspelled caller cannot slip past tests.
+//!
+//! The env protocol (when `test-seams` is enabled):
 //! arming requires BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1` and
 //! `CHECKPOINT_CRASH_AT=<name>`; an unknown name is a hard error. The seam
 //! prints a synchronous announce marker on stdout, then dies without
 //! running destructors: by `abort()`, or by the death a binary installs with
 //! [`set_crash_death`].
 
+#[cfg(feature = "test-seams")]
 use std::io::Write;
+#[cfg(feature = "test-seams")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-seams")]
 use std::sync::OnceLock;
 
 /// Exhaustive production list; extend only with the capability that fires it.
@@ -325,8 +333,10 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
     "restore:husks-done-complete-pending",
 ];
 
+#[cfg(feature = "test-seams")]
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "test-seams")]
 static CRASH_DEATH: OnceLock<fn() -> !> = OnceLock::new();
 
 /// Make an armed crash point die by `death` instead of `abort()`.
@@ -339,9 +349,16 @@ static CRASH_DEATH: OnceLock<fn() -> !> = OnceLock::new();
 /// answers "cannot tell" instead of the answer under test. A binary whose
 /// crash tests scan for holders installs a death that dumps nothing, such as
 /// SIGKILL: just as abrupt, no unwinding and no destructors. The first call
-/// wins; later calls are ignored.
+/// wins; later calls are ignored. Without `test-seams`, this is a no-op.
 pub fn set_crash_death(death: fn() -> !) {
-    let _ = CRASH_DEATH.set(death);
+    #[cfg(feature = "test-seams")]
+    {
+        let _ = CRASH_DEATH.set(death);
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        let _ = death;
+    }
 }
 
 /// The test-only PAUSE seam: an interleaving that matters gets a
@@ -510,6 +527,20 @@ pub const PAUSE_POINTS: &[&str] = &[
     // `ws verify`: everything is synced, nothing recorded yet; the last look
     // at the files, directories and index comes next.
     "ws-verify:synced-before-recheck",
+    // Store bootstrap and lock custody (checkpoint-store::lock):
+    // just before init's bootstrap lock window, between stale-lock judgement
+    // and removal, and between release ownership check and removal.
+    "open-store:pre-lock-read",
+    "lock:stale-judged-before-reclaim",
+    "lock:release-verified-before-remove",
+];
+
+/// The store-lock and bootstrap slice of [`PAUSE_POINTS`], proven in
+/// `crates/checkpoint-store/tests/lock.rs` and `checkpoint-store::init`.
+pub const LOCK_PAUSE_POINTS: &[&str] = &[
+    "open-store:pre-lock-read",
+    "lock:stale-judged-before-reclaim",
+    "lock:release-verified-before-remove",
 ];
 
 /// The `ws verify` slice of [`PAUSE_POINTS`], proven through the compiled
@@ -634,14 +665,21 @@ pub const GC_PAUSE_POINTS: &[&str] = &[
     "gc:recovery-target-published",
 ];
 
-/// Wait at point `name`, if this process is armed here, until the release
-/// file appears. Unknown names are a HARD ERROR even when unarmed — a
-/// misspelled point would silently never pause and the harness would report
-/// an interleaving it never had.
+/// Wait at point `name`, if this build has `test-seams` enabled and this
+/// process is armed here, until the release file appears. Unknown names are a
+/// HARD ERROR even when unarmed or without `test-seams` — a misspelled point
+/// would silently never pause and the harness would report an interleaving it
+/// never had.
 pub fn pause_point(name: &str) {
     if !PAUSE_POINTS.contains(&name) {
         panic!("unknown pause point: {name}");
     }
+    #[cfg(feature = "test-seams")]
+    pause_at_registered_point(name);
+}
+
+#[cfg(feature = "test-seams")]
+fn pause_at_registered_point(name: &str) {
     // An UNARMED process runs untouched — an env value nobody consults is
     // inert (an ordinary process may carry one its environment restored).
     if std::env::var("CHECKPOINT_ALLOW_PAUSE_POINTS").as_deref() != Ok("1") {
@@ -687,11 +725,17 @@ pub fn pause_point(name: &str) {
         } else {
             signal
         };
-        std::fs::write(
-            &signal,
-            format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n"),
-        )
-        .unwrap_or_else(|err| {
+        // The lock points have always announced the paused process's pid
+        // (drivers use it to identify the holder); the others never did.
+        let row = if LOCK_PAUSE_POINTS.contains(&name) {
+            format!(
+                "{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\",\"pid\":{}}}\n",
+                std::process::id()
+            )
+        } else {
+            format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n")
+        };
+        std::fs::write(&signal, row).unwrap_or_else(|err| {
             panic!("pause point {name}: cannot write engagement signal {signal}: {err}")
         });
     }
@@ -704,16 +748,19 @@ pub fn pause_point(name: &str) {
     }
 }
 
-/// Fire point `name`: end the process at this exact boundary when armed, by
-/// `abort()` or by the death installed with [`set_crash_death`]. In
-/// production (not armed) this is a no-op.
+/// Fire point `name`: end the process at this exact boundary when compiled with
+/// `test-seams` and armed, by `abort()` or by the death installed with
+/// [`set_crash_death`]. Unknown names always panic. Without `test-seams` (or
+/// when unarmed), this is a no-op.
 pub fn crash_point(name: &str) {
     if !CRASH_POINTS.contains(&name) {
         panic!("unknown crash point: {name}");
     }
+    #[cfg(feature = "test-seams")]
     crash_at_registered_point(name);
 }
 
+#[cfg(feature = "test-seams")]
 fn crash_at_registered_point(name: &str) {
     if std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() != Ok("1") {
         return;
@@ -734,3 +781,101 @@ fn crash_at_registered_point(name: &str) {
     }
     std::process::abort();
 }
+
+/// Test-only clock override (`CHECKPOINT_RS_NOW_MS`, epoch milliseconds).
+/// Compiled only under `test-seams`; returns `None` in release/dist builds so
+/// callers always read the wall clock. An unparseable value becomes
+/// `Some(f64::NAN)` so every consumer refuses a non-finite clock loudly.
+pub fn test_now_ms() -> Option<f64> {
+    #[cfg(feature = "test-seams")]
+    {
+        std::env::var("CHECKPOINT_RS_NOW_MS")
+            .ok()
+            .map(|raw| raw.trim().parse::<f64>().unwrap_or(f64::NAN))
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        None
+    }
+}
+
+/// True when crash points are armed (`CHECKPOINT_ALLOW_CRASH_POINTS=1`) in a
+/// `test-seams` build; always `false` otherwise.
+pub fn crash_points_armed() -> bool {
+    #[cfg(feature = "test-seams")]
+    {
+        std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1")
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        false
+    }
+}
+
+/// True when pause or crash seams are armed in a `test-seams` build; always
+/// `false` otherwise.
+pub fn seams_armed() -> bool {
+    #[cfg(feature = "test-seams")]
+    {
+        std::env::var("CHECKPOINT_ALLOW_PAUSE_POINTS").as_deref() == Ok("1") || crash_points_armed()
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        false
+    }
+}
+
+/// Test-only boot-id override (`CHECKPOINT_TEST_BOOT_ID`, gated behind
+/// `CHECKPOINT_ALLOW_CRASH_POINTS=1`). Compiled only under `test-seams`.
+pub fn test_boot_id() -> Option<String> {
+    #[cfg(feature = "test-seams")]
+    {
+        if crash_points_armed() {
+            return std::env::var("CHECKPOINT_TEST_BOOT_ID").ok();
+        }
+    }
+    None
+}
+
+/// Test-only Windows fallback hook (`CHECKPOINT_RS_FORCE_WIN32_ERROR=<op>=<code>`,
+/// gated behind `CHECKPOINT_ALLOW_TEST_HOOKS=1`). Compiled only under
+/// `test-seams`.
+pub fn forced_win32_error(op: &str) -> Option<i32> {
+    #[cfg(feature = "test-seams")]
+    {
+        if std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_none_or(|gate| gate != "1") {
+            return None;
+        }
+        let spec = std::env::var("CHECKPOINT_RS_FORCE_WIN32_ERROR").ok()?;
+        let (name, code) = spec.split_once('=')?;
+        if name != op {
+            return None;
+        }
+        code.parse().ok()
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        let _ = op;
+        None
+    }
+}
+
+/// Test-only account-database override (`CHECKPOINT_RS_PASSWD_FILE`, gated
+/// behind `CHECKPOINT_ALLOW_TEST_HOOKS=1`). Compiled only under `test-seams`.
+pub fn test_passwd_file() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "test-seams")]
+    {
+        let enabled = std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_some_and(|v| v == "1");
+        match std::env::var_os("CHECKPOINT_RS_PASSWD_FILE") {
+            Some(path) if enabled => Some(std::path::PathBuf::from(path)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "test-seams"))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -458,14 +458,12 @@ impl CreateInfo {
 }
 
 /// This boot's id (Linux `/proc/sys/kernel/random/boot_id`), or `None`.
-/// With crash seams armed (`CHECKPOINT_ALLOW_CRASH_POINTS=1`, tests only),
+/// In `test-seams` builds with crash seams armed (`CHECKPOINT_ALLOW_CRASH_POINTS=1`),
 /// `CHECKPOINT_TEST_BOOT_ID` stands in for it, so a test can show a run
 /// what a restart looks like.
 pub fn current_boot_id() -> Option<String> {
-    if std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1") {
-        if let Ok(fake) = std::env::var("CHECKPOINT_TEST_BOOT_ID") {
-            return Some(fake);
-        }
+    if let Some(fake) = checkpoint_format::seam::test_boot_id() {
+        return Some(fake);
     }
     #[cfg(target_os = "linux")]
     {

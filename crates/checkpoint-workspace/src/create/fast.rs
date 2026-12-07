@@ -214,7 +214,7 @@ pub(super) fn build_fast(
     // With crash seams armed the records are written first, on this
     // thread, so each seam names one state (and a seam never fires on a
     // thread that cannot write its announcement).
-    let armed = std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1");
+    let armed = checkpoint_format::seam::crash_points_armed();
     let mut serial: Option<(IntentDone, u64)> = None;
     let mut pending = Some(intent_work);
     if armed {

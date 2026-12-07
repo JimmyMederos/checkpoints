@@ -31,7 +31,9 @@
 //! - **No stack traces.** A non-typed failure (raw I/O) prints its message,
 //!   not a stack trace; the exit code is still 1.
 //! - **`CHECKPOINT_RS_NOW_MS`** (epoch ms) is a test-only clock override for
-//!   the windowed views; it is not part of the operator surface.
+//!   the windowed views, compiled only under the off-by-default `test-seams`
+//!   feature; it is not compiled into normal/release builds and is not part of
+//!   the operator surface.
 
 #![forbid(unsafe_code)]
 

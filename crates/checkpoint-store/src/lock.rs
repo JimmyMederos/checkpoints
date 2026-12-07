@@ -111,14 +111,18 @@
 //!
 //! # Seams
 //!
-//! The exhaustive-list law lives in `crate::seam` (crash points) — NOT
-//! here; this module declares its own pause-point vocabulary:
+//! Lock pause points live in `checkpoint_format::seam::PAUSE_POINTS` (and are
+//! re-exported here as [`PAUSE_POINTS`]):
 //!
 //! - `open-store:pre-lock-read` — fired by [`pause_point`] just before init's
-//!   bootstrap lock window. Armed only by
-//!   BOTH `CHECKPOINT_ALLOW_PAUSE_POINTS=1` and `CHECKPOINT_PAUSE_AT=<name>`,
-//!   released by the `CHECKPOINT_PAUSE_RELEASE` file, announced through
-//!   `CHECKPOINT_PAUSE_SIGNAL`, bounded-wait, loud timeout.
+//!   bootstrap lock window.
+//! - `lock:stale-judged-before-reclaim` — fired after judging a stale lock and
+//!   before removing it.
+//! - `lock:release-verified-before-remove` — fired after verifying lock
+//!   ownership and before removing it.
+//!
+//! Environment arming compiles only under `test-seams` and delegates directly
+//! to [`crate::seam::pause_point`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -180,21 +184,9 @@ pub fn take_late_warnings() -> Vec<String> {
         .collect()
 }
 
-/// Pause-point vocabulary declared by THIS module (see the module doc).
-pub const PAUSE_POINTS: &[&str] = &[
-    "open-store:pre-lock-read",
-    // A contender has JUDGED the lock at the name stale/unreadable (and holds
-    // a witness on exactly that inode) but has not yet removed it.
-    "lock:stale-judged-before-reclaim",
-    // A holder has verified the lock at the name is still its own stamp but
-    // has not yet removed it.
-    "lock:release-verified-before-remove",
-];
-
-const ENV_PAUSE_ALLOW: &str = "CHECKPOINT_ALLOW_PAUSE_POINTS";
-const ENV_PAUSE_AT: &str = "CHECKPOINT_PAUSE_AT";
-const ENV_PAUSE_RELEASE: &str = "CHECKPOINT_PAUSE_RELEASE";
-const ENV_PAUSE_SIGNAL: &str = "CHECKPOINT_PAUSE_SIGNAL";
+/// Pause-point vocabulary owned by this module (registered in
+/// `checkpoint_format::seam::PAUSE_POINTS` as `LOCK_PAUSE_POINTS`).
+pub use checkpoint_format::seam::LOCK_PAUSE_POINTS as PAUSE_POINTS;
 
 /// Read budget for one lock stamp (a fixed four-field object; tiny by law).
 const STAMP_BUDGET: ByteBudget = ByteBudget::custom("lock-stamp", 4096);
@@ -711,52 +703,15 @@ fn lock_held(
     )
 }
 
-/// The test-only PAUSE seam (module doc
-/// §seams). Inert unless BOTH env gates are set; waits for the release FILE,
-/// loudly timing out rather than handing back unverified results.
-///
-/// NOTE: the exhaustive pause-point list lives HERE until
-/// registered alongside `crate::seam::CRASH_POINTS` (whose unknown-name law
-/// this mirrors deliberately).
+/// The test-only PAUSE seam for lock custody and bootstrap. Delegates to the
+/// single `checkpoint_format::seam::pause_point` implementation so environment
+/// reads compile only under `test-seams`; unknown names still panic in every
+/// build.
 pub fn pause_point(name: &str) {
     if !PAUSE_POINTS.contains(&name) {
         panic!("unknown pause point {name}; add it to PAUSE_POINTS or fix the caller");
     }
-    if std::env::var(ENV_PAUSE_ALLOW).as_deref() != Ok("1") {
-        return;
-    }
-    let Ok(target) = std::env::var(ENV_PAUSE_AT) else {
-        return;
-    };
-    if target != name {
-        return;
-    }
-    let Ok(release) = std::env::var(ENV_PAUSE_RELEASE) else {
-        panic!("pause point {name} is armed but {ENV_PAUSE_RELEASE} is unset; refusing to block with no way to be released");
-    };
-    // Announce arrival so a driver can order its half without guessing sleeps
-    // (one hand-rolled JSON row; no dependency is warranted here).
-    if let Ok(signal) = std::env::var(ENV_PAUSE_SIGNAL) {
-        let _ = std::fs::write(
-            signal,
-            format!(
-                "{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\",\"pid\":{}}}\n",
-                std::process::id()
-            ),
-        );
-    }
-    let timeout = Duration::from_secs(30);
-    let poll = Duration::from_millis(5);
-    let started = std::time::Instant::now();
-    while !Path::new(&release).exists() {
-        if started.elapsed() >= timeout {
-            panic!(
-                "pause point {name} waited {}ms for {release} and was never released",
-                timeout.as_millis()
-            );
-        }
-        std::thread::sleep(poll);
-    }
+    crate::seam::pause_point(name);
 }
 
 #[cfg(test)]

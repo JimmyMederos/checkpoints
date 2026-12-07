@@ -14,17 +14,18 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::store::StoreReader;
 
 pub const DEFAULT_STORE_DIR: &str = ".checkpoints";
-/// Test-only clock override (`CHECKPOINT_RS_NOW_MS`, epoch milliseconds).
-/// The history window, the graph's age verdicts and the reachability horizon
-/// all take an injected `now`; this variable is how the integration tests pin
-/// it. It is NOT part of the operator surface: an unparseable value becomes
+/// Name of the test-only clock override (`CHECKPOINT_RS_NOW_MS`, epoch
+/// milliseconds), kept as a public name for callers that set it in tests.
+/// It is read only in builds with the `test-seams` feature (see
+/// [`checkpoint_format::seam::test_now_ms`]); an unparseable value becomes
 /// NaN, and every consumer refuses a non-finite clock loudly.
 pub const NOW_VAR: &str = "CHECKPOINT_RS_NOW_MS";
 
-/// The injected clock: the test hook when set, else the wall clock.
+/// The injected clock: the `test-seams` hook (`CHECKPOINT_RS_NOW_MS`) when
+/// compiled in and set, else the wall clock.
 pub fn now_ms() -> f64 {
-    if let Ok(raw) = std::env::var(NOW_VAR) {
-        return raw.trim().parse::<f64>().unwrap_or(f64::NAN);
+    if let Some(now) = checkpoint_format::seam::test_now_ms() {
+        return now;
     }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -6,6 +6,15 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+test-seams = [
+    "checkpoint-format/test-seams",
+    "checkpoint-fs/test-seams",
+    "checkpoint-capture/test-seams",
+    "checkpoint-reconcile/test-seams",
+    "checkpoint-store/test-seams",
+]
+
 [dependencies]
 # Full VCS assessment retains Git delegation. The native reader also supplies
 # optional, informational HEAD metadata during save; it grants no deletion authority.
