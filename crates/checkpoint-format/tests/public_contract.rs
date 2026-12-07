@@ -313,4 +313,15 @@ fn verb_pause_surfaces_are_exact() {
             "gc:recovery-target-published"
         ]
     );
+    assert_eq!(
+        checkpoint_format::seam::LOCK_PAUSE_POINTS,
+        &[
+            "open-store:pre-lock-read",
+            "lock:stale-judged-before-reclaim",
+            "lock:release-verified-before-remove",
+        ]
+    );
+    for seam in checkpoint_format::seam::LOCK_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(seam));
+    }
 }

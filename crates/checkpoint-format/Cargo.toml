@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Enables test-only environment hooks (clock override, crash/pause points, and
+# test-only platform/environment overrides). Off by default so `--release` and
+# `--profile dist` binaries compile none of those environment reads.
+test-seams = []
+
 [dependencies]
 sha2.workspace = true
 
