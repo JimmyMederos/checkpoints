@@ -26,7 +26,8 @@ use checkpoint_reconcile::announce::{
 };
 use checkpoint_reconcile::describe::Resolution;
 use checkpoint_reconcile::execute::{
-    confirm_plan, execute_restore_abort, execute_restore_with, ExecuteArgs, RestoreContext,
+    confirm_plan, confirm_plan_abort, execute_restore_abort, execute_restore_with, ExecuteArgs,
+    RestoreContext,
 };
 use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
 use checkpoint_reconcile::LiveTreeAuthority;
@@ -583,7 +584,12 @@ where
         control: None,
         dry_run: true,
     };
-    let preview = execute_restore_with(
+    let execute = if run.is_abort() {
+        execute_restore_abort::<StoreRescue>
+    } else {
+        execute_restore_with::<StoreRescue>
+    };
+    let preview = execute(
         authority,
         plan,
         &args,
@@ -676,7 +682,18 @@ where
         }
     };
     let guard = RestoreGuard::acquire(&store_root)?;
-    let token = confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?;
+    let token = if run.is_abort() {
+        confirm_plan_abort(
+            authority,
+            plan,
+            Some(captured),
+            thresholds,
+            confirm_unusual,
+            &ctx,
+        )?
+    } else {
+        confirm_plan(authority, plan, Some(captured), thresholds, confirm_unusual)?
+    };
     let rescue = StoreRescue {
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
@@ -684,11 +701,6 @@ where
         ignore: Some(restored_files.ignore.clone()),
     };
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
-    let execute = if run.is_abort() {
-        execute_restore_abort
-    } else {
-        execute_restore_with
-    };
     let executed = execute(
         authority,
         plan,

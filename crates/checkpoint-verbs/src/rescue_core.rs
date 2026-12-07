@@ -113,7 +113,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
                 head: None,
                 id: None,
-                digests: Some(RescueDigests::empty()),
+                digests,
             });
         }
 

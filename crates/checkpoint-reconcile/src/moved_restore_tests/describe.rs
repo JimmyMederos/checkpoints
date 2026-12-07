@@ -103,7 +103,7 @@ mod describe_tests {
     }
 
     #[test]
-    fn write_classifier_keys_relink_on_manifest_kind() {
+    fn write_classifier_reports_link_overwrites_and_same_target_relinks() {
         let dir = temp("wr2");
         std::fs::create_dir_all(&dir).unwrap();
         let content = b"hello";
@@ -116,11 +116,11 @@ mod describe_tests {
             // an overwrite of the link (bytes at risk = its lstat len),
             // NOT a relink.
             std::os::unix::fs::symlink("/etc/hostname", dir.join("over-link")).unwrap();
+            std::os::unix::fs::symlink("../same", dir.join("same-link")).unwrap();
+            std::os::unix::fs::symlink("../old", dir.join("diff-link")).unwrap();
         }
         let auth = authority(&dir);
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        // the mutation arm is unix-only (over-link rewrite)
-        let mut entries = vec![
+        let entries = vec![
             ManifestEntry::File {
                 path: "exists.txt".into(),
                 digest: h.clone(),
@@ -139,7 +139,7 @@ mod describe_tests {
                 size: 0,
                 mode: None,
             },
-            // MANIFEST link standing where a real file exists: Relink.
+            // MANIFEST link standing where a regular file exists: OVERWRITE.
             ManifestEntry::Link {
                 path: "exists.txt".into(),
                 target: "../real".into(),
@@ -151,40 +151,71 @@ mod describe_tests {
                 size: 7,
                 mode: None,
             },
+            #[cfg(unix)]
+            ManifestEntry::Link {
+                path: "same-link".into(),
+                target: "../same".into(),
+            },
+            #[cfg(unix)]
+            ManifestEntry::Link {
+                path: "diff-link".into(),
+                target: "../new".into(),
+            },
         ];
         let desc = describe_write_set(&auth, &entries, None, &[], &[], &[]).unwrap();
         assert_eq!(desc.creates, vec!["fresh.txt".to_string()]);
         assert_eq!(desc.verified_count, 1);
         assert_eq!(desc.blocked_writes.len(), 1);
         assert_eq!(desc.blocked_writes[0].path, "blocker");
-        // Relink comes from the MANIFEST kind, unconditionally.
-        assert_eq!(desc.relinks.len(), 1);
-        let classes: Vec<_> = desc
-            .classified
+        // Regular file overwritten by a manifest link: Overwrite (is_link: false).
+        let file_to_link = desc
+            .overwrites
             .iter()
-            .map(|c| (&c.class, c.is_link))
-            .collect();
-        assert!(classes.contains(&(&WriteClass::Relink, true)));
+            .find(|o| o.path == "exists.txt")
+            .expect("regular file under manifest link is an OVERWRITE");
+        assert!(!file_to_link.is_link);
+        assert_eq!(file_to_link.bytes_at_risk, 5);
+        assert_eq!(file_to_link.new_size, None);
         #[cfg(unix)]
         {
+            // Only the same-target symlink is a harmless Relink.
+            assert_eq!(desc.relinks, vec!["same-link".to_string()]);
+            let classes: Vec<_> = desc
+                .classified
+                .iter()
+                .map(|c| (&c.class, c.is_link))
+                .collect();
+            assert!(classes.contains(&(&WriteClass::Relink, true)));
+
             let link_overwrite = desc
                 .overwrites
                 .iter()
                 .find(|o| o.path == "over-link")
                 .expect("dest link under file entry is an OVERWRITE");
             assert!(link_overwrite.is_link);
+            assert_eq!(link_overwrite.new_size, Some(7));
             assert!(
                 link_overwrite.bytes_at_risk < 100,
                 "link lstat len, not target bytes"
             );
-            let _ = &mut entries;
+
+            let diff_link = desc
+                .overwrites
+                .iter()
+                .find(|o| o.path == "diff-link")
+                .expect("dest link with different target is an OVERWRITE");
+            assert!(diff_link.is_link);
+            assert_eq!(diff_link.bytes_at_risk, "../old".len() as u64);
+            assert_eq!(diff_link.new_size, None);
         }
+        #[cfg(not(unix))]
+        assert!(desc.relinks.is_empty());
         let divergent: Vec<_> = desc
             .classified
             .iter()
             .filter(|c| c.class == WriteClass::Divergent)
             .collect();
-        assert_eq!(divergent.len(), if cfg!(unix) { 1 } else { 0 });
+        assert_eq!(divergent.len(), if cfg!(unix) { 3 } else { 1 });
         assert!(desc.write_refused.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

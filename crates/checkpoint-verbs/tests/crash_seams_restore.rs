@@ -23,14 +23,17 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use checkpoint_reconcile::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_reconcile::describe::{inspect_intent, RestoreInspection};
-use checkpoint_reconcile::describe::{RestoreTarget, VERB_RESTORE_FILES};
+use checkpoint_reconcile::describe::{
+    inspect_intent, RestoreInspection, RestoreTarget, VERB_RESTORE_FILES,
+};
 use checkpoint_reconcile::execute::{
     confirm_plan, execute_restore_with, RestoreContext, RestorePlan,
 };
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_verbs::{RescueRef, RescueSink};
 
+#[path = "crash_seams_restore/abort_dir.rs"]
+mod abort_dir;
 mod common;
 use common::FixtureControl;
 
@@ -771,6 +774,12 @@ fn main() {
             "--restore-recover-probe-husks" => {
                 run_executor(root, control, PlanKind::TwoHusks, true)
             }
+            "--restore-crash-probe-abort-dir" => {
+                abort_dir::run_abort_dir_executor(root, control, false)
+            }
+            "--restore-recover-probe-abort-dir" => {
+                abort_dir::run_abort_dir_executor(root, control, true)
+            }
             _ => {}
         }
         return;
@@ -804,6 +813,10 @@ fn main() {
         (
             "seam mid-husk kills AND recovers",
             seam_mid_husk_stops_between_rmdirs,
+        ),
+        (
+            "seam abort-dir-removed kills AND recovers",
+            abort_dir::seam_abort_dir_removed_stops_between_blocking_rmdirs,
         ),
         (
             "seam husks-done-complete-pending kills AND recovers",

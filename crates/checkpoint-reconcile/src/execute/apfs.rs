@@ -1,6 +1,7 @@
 //! Bind a conservative comparison to the names the live filesystem opens.
 //! Keep the manifest spelling for reporting and the listed spelling for I/O.
 
+mod abort;
 mod siblings;
 
 use std::collections::{HashMap, HashSet};
@@ -267,7 +268,6 @@ impl Bindings {
             .map_or(path, |target| target.path.as_str())
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn write_spelling<'a>(&'a self, path: &'a str) -> &'a str {
         self.writes
             .get(path)
