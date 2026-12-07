@@ -518,13 +518,20 @@ mod non_apfs_required_tests {
 
     use checkpoint_capture::payload::MemorySink;
     use checkpoint_capture::{CaptureRequest, IgnoreSet};
-    use checkpoint_format::{sha256_hex, CheckpointError, JsonValue};
+    use checkpoint_format::{sha256_hex, JsonValue};
     use checkpoint_fs::{NameSemantics, PlatformRootedDir};
 
     use super::non_apfs_required_rescue_paths;
-    use crate::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
-    use crate::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
-    use crate::{LiveTreeAuthority, RescueDigests, RescueRef, RescueSink};
+    use crate::announce::ManifestEntry;
+    use crate::{LiveTreeAuthority, RescueDigests};
+    // Only the executor test below, which does not run on macOS (APFS).
+    #[cfg(not(target_os = "macos"))]
+    use {
+        crate::announce::DEFAULT_DELETE_THRESHOLDS,
+        crate::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan},
+        crate::{RescueRef, RescueSink},
+        checkpoint_format::CheckpointError,
+    };
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
