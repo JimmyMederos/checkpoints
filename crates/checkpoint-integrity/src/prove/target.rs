@@ -20,15 +20,30 @@ pub(super) fn resolve_target(
         // else can be using. The name is minted here (not by the authority)
         // so the result can name it before authority acquisition.
         let parent = std::env::temp_dir();
-        let name = fresh_name("checkpoint-prove");
-        let path = parent.join(&name);
+        let mut path = parent.join(fresh_name("checkpoint-prove"));
         // N-1: the minted scratch runs the SAME canonicalized inside-store
         // refusal as an operator-named --into. TMPDIR pointed inside the
         // store would otherwise write checkpoint-prove-* INTO the store root
         // — and --keep would leave it there — so "the store is only ever
         // READ" holds for both branches or neither.
         assert_not_inside_store(&path, store_root)?;
-        std::fs::create_dir_all(&path)?;
+        // The temp directory itself may not exist yet (a fresh TMPDIR) and is
+        // created as before. The scratch inside it holds a full copy of the
+        // project, so it is created EXCLUSIVELY (never an existing directory
+        // or link someone else put at that name) and owner-only (0700 on
+        // Unix) before anything is written into it (#68, H180).
+        std::fs::create_dir_all(&parent)?;
+        let mut attempts = 0;
+        loop {
+            match create_private_dir(&path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 => {
+                    attempts += 1;
+                    path = parent.join(fresh_name("checkpoint-prove"));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         return Ok(ResolvedTarget {
             display: path.display().to_string(),
             path,
@@ -177,6 +192,20 @@ fn canonicalize_lenient(path: &Path) -> Result<PathBuf, Error> {
 
 /// A unique scratch name under the OS temp dir: `{prefix}-{pid:x}-{16 hex}`,
 /// the same construction `ScratchMaterializeAuthority::create_fresh` uses.
+/// `mkdir` of one new directory, failing if anything already has the name,
+/// with mode 0700 on Unix (narrowed further by the umask, never widened).
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
+}
+
 fn fresh_name(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);

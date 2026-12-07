@@ -125,6 +125,53 @@ fn prove_temporary_scratch_goes_unless_kept() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+#[cfg(unix)]
+#[test]
+fn prove_temporary_scratch_is_created_with_mode_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let corpus = corpus_dir();
+    let work = tempdir("temporary-scratch-mode");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+
+    let first = prove_checkpoint(&store, None, None, true, None, || 0.0).expect("prove 1");
+    let first_target = field(&first, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target 1")
+        .to_string();
+    let first_mode = std::fs::symlink_metadata(&first_target)
+        .expect("stat 1")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        first_mode, 0o700,
+        "temporary prove scratch must be owner-only (0700), got {first_mode:#o}"
+    );
+
+    let second = prove_checkpoint(&store, None, None, true, None, || 0.0).expect("prove 2");
+    let second_target = field(&second, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target 2")
+        .to_string();
+    assert_ne!(
+        first_target, second_target,
+        "each temporary scratch must be freshly and uniquely created"
+    );
+    let second_mode = std::fs::symlink_metadata(&second_target)
+        .expect("stat 2")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(second_mode, 0o700);
+
+    let _ = std::fs::remove_dir_all(&first_target);
+    let _ = std::fs::remove_dir_all(&second_target);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// The first manifest file path of a fixture store (for sabotage).
 fn first_file_path(store: &StoreReader) -> String {
     let head = store.heads.read("main").expect("head");
@@ -353,6 +400,62 @@ fn prove_reports_a_failed_scratch_cleanup_without_changing_the_verdict() {
     assert!(field(&result, "cleanup_failed").is_none());
     assert!(!render_prove(&result).join("\n").contains("WARNING"));
 
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_reports_failed_scratch_cleanup_when_rehearsal_fails() {
+    use checkpoint_integrity::prove::prove_checkpoint_with_cleanup_for_testing;
+
+    let corpus = corpus_dir();
+    let work = tempdir("cleanup-failed-on-error");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("missing-object"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+
+    let refuse_cleanup = |_: &Path| -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "simulated: busy during failure cleanup",
+        ))
+    };
+    let err = prove_checkpoint_with_cleanup_for_testing(
+        &store,
+        None,
+        None,
+        false,
+        None,
+        || 0.0,
+        &refuse_cleanup,
+    )
+    .expect_err("missing object must fail prove");
+    let Error::Checkpoint(refused) = err else {
+        panic!("expected Checkpoint refusal carrying cleanup_failed");
+    };
+    assert_eq!(refused.code, "prove/restore-refused");
+    let failed = refused
+        .detail
+        .get("cleanup_failed")
+        .and_then(JsonValue::as_object)
+        .expect("cleanup_failed must be attached to refusal");
+    let target = failed
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .expect("cleanup_failed.path")
+        .to_string();
+    assert!(
+        failed
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|e| e.contains("busy during failure cleanup")),
+        "{failed:?}"
+    );
+    assert!(
+        refused.message.contains(&target) && refused.message.contains("could not be removed"),
+        "{}",
+        refused.message
+    );
     let _ = std::fs::remove_dir_all(&target);
     let _ = std::fs::remove_dir_all(&work);
 }

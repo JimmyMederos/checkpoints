@@ -300,6 +300,48 @@ fn prove_temporary_scratch_goes_unless_kept() {
 }
 
 #[test]
+fn prove_default_scratch_creates_a_missing_tmpdir() {
+    // A TMPDIR that does not exist yet is created, as before the scratch
+    // became exclusive and private (#68): only checkpoint-prove-* inside it
+    // is created exclusively. In a subprocess so the process-global TMPDIR
+    // touches no other test.
+    let corpus = corpus_dir();
+    let work = tempdir("prove-tmpdir-missing");
+    let store = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store);
+    let doc = expected_doc(&corpus, "single-files");
+    let now = answer_now_ms(&doc);
+    let missing = work.join("not-yet").join("tmp");
+
+    let outcome = Command::new(BIN)
+        .args([
+            "--store",
+            &store.display().to_string(),
+            "prove",
+            "--json",
+            "--no-tree",
+        ])
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
+        .env("TMPDIR", &missing)
+        // Windows' temp directory comes from TMP / TEMP, not TMPDIR.
+        .env("TMP", &missing)
+        .env("TEMP", &missing)
+        .output()
+        .expect("spawn ckpt");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert_eq!(outcome.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(missing.is_dir(), "the missing TMPDIR is created");
+    let left: Vec<_> = std::fs::read_dir(&missing)
+        .expect("tmpdir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "the scratch is cleaned up: {left:?}");
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
 fn prove_default_scratch_refuses_a_tmpdir_inside_the_store() {
     // N-1 regression: with no --into the scratch is minted under TMPDIR —
     // a TMPDIR pointed INSIDE the store would write checkpoint-prove-* into

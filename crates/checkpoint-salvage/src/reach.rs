@@ -4,12 +4,16 @@
 //!
 //! Deliberate, safe-direction differences from the engine's own walk:
 //!
-//! - **The walk CONTINUES past the first unreadable object** instead of
-//!   returning at it. Recovery needs the whole
+//! - **The walk CONTINUES past the first unreadable or damaged object**
+//!   instead of returning at it. Recovery needs the whole
 //!   picture: every failure is collected into `reasons` (bounded), the walk
 //!   stays `complete: false`, and the partial object set is honestly
 //!   labeled. `reason` carries the FIRST failure. A continued incomplete
-//!   walk never claims completeness.
+//!   walk never claims completeness. A referenced blob that failed
+//!   authentication (`State::Damaged`) is still marked reachable (corrupt
+//!   bytes at a referenced address are still the only copy on disk), and the
+//!   walk records `object-unreadable` so `complete` stays `false` because
+//!   reconstruction excludes damaged blobs.
 //! - **No journal horizon.** The engine's walk takes a journal-horizon
 //!   predicate. The horizon is
 //!   a retention decision — what a consented sweep may free. Recovery is
@@ -581,14 +585,25 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
 /// and corrupt bytes at a referenced address are still the only copy), but
 /// the failure is recorded: the mark set is not proof of integrity.
 fn note_blob_ref(scan: &StoreScan, walk: &mut Reachability, hash: &str, label: &str) {
+    // Prefer an authentic copy (loose, misplaced, or packed) when one exists
+    // alongside a damaged duplicate; otherwise fall back to any scanned entry
+    // for this address so it stays marked while the failure is recorded.
     let found = scan
         .blobs
         .iter()
-        .find(|b| b.filed_hash.as_deref() == Some(hash) || b.actual_hash.as_deref() == Some(hash));
+        .find(|b| {
+            b.state == State::Authentic
+                && (b.filed_hash.as_deref() == Some(hash) || b.actual_hash.as_deref() == Some(hash))
+        })
+        .or_else(|| {
+            scan.blobs.iter().find(|b| {
+                b.filed_hash.as_deref() == Some(hash) || b.actual_hash.as_deref() == Some(hash)
+            })
+        });
     match found {
         Some(blob) => {
             note(walk, OBJECT_BLOB, hash, blob.bytes, label);
-            if blob.state.is_unreadable() {
+            if blob.state.is_unreadable() || blob.state.is_damaged() {
                 walk.fail(
                     "object-unreadable",
                     JsonObject::from([
