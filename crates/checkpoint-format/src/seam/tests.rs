@@ -49,7 +49,10 @@ fn env_hooks_obey_test_seams_feature_gate() {
     let _guard = EnvGuard::set(&[
         ("CHECKPOINT_RS_NOW_MS", Some("1234567890")),
         ("CHECKPOINT_ALLOW_CRASH_POINTS", Some("1")),
-        ("CHECKPOINT_CRASH_AT", Some("save:record-written-head-unmoved")),
+        (
+            "CHECKPOINT_CRASH_AT",
+            Some("save:record-written-head-unmoved"),
+        ),
         ("CHECKPOINT_ALLOW_PAUSE_POINTS", Some("1")),
         ("CHECKPOINT_PAUSE_AT", Some("fork:under-lock-pre-create")),
         ("CHECKPOINT_PAUSE_RELEASE", None),

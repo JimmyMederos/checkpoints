@@ -143,8 +143,10 @@ working directory to the nearest directory that holds a `.checkpoints`.
   started and why it stopped.
 
 Two test hooks, `CHECKPOINT_ALLOW_TEST_HOOKS=1` and `CHECKPOINT_RS_PASSWD_FILE`
-(a file read in place of `/etc/passwd`), exist for the test suite. They replace
-real system state and are not an operator interface.
+(a file read in place of `/etc/passwd`), exist only in builds compiled with the
+off-by-default `test-seams` Cargo feature (used by the test suite). They are not
+compiled into normal, `--release`, or `--profile dist` binaries and are not an
+operator interface.
 
 ## `ckpt save`
 
