@@ -195,13 +195,15 @@ fn canonicalize_lenient(path: &Path) -> Result<PathBuf, Error> {
 /// `mkdir` of one new directory, failing if anything already has the name,
 /// with mode 0700 on Unix (narrowed further by the umask, never widened).
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(path)
     }
-    builder.create(path)
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new().create(path)
+    }
 }
 
 fn fresh_name(prefix: &str) -> String {
