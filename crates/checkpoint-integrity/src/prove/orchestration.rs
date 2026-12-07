@@ -117,25 +117,43 @@ pub(super) fn prove_inner(
     } else {
         None
     };
+    attach_cleanup_failure(result, failure, &display)
+}
+
+/// Attach a failed scratch-removal note to any rehearsal outcome so a leftover
+/// temporary copy of the project is never silent. A non-`Checkpoint` error
+/// (`Error::Io`) is wrapped in `CheckpointError::io` so it carries the same
+/// `cleanup_failed` detail and message note as a typed refusal.
+pub(super) fn attach_cleanup_failure(
+    result: Result<JsonObject, Error>,
+    failure: Option<JsonObject>,
+    target_display: &str,
+) -> Result<JsonValue, Error> {
     match (result, failure) {
-        (result, None) => result,
-        (Ok(JsonValue::Object(mut object)), Some(failure)) => {
+        (Ok(object), None) => Ok(JsonValue::Object(object)),
+        (Err(err), None) => Err(err),
+        (Ok(mut object), Some(failure)) => {
             object.set("cleanup_failed", JsonValue::Object(failure));
             Ok(JsonValue::Object(object))
         }
-        (Ok(other), Some(_)) => Ok(other),
-        (Err(Error::Checkpoint(mut refused)), Some(failure)) => {
-            // No result object to carry it: the refusal does.
+        (Err(err), Some(failure)) => {
+            let mut refused = match err {
+                Error::Checkpoint(refused) => refused,
+                Error::Io(io_err) => {
+                    let message = io_err.to_string();
+                    CheckpointError::io(io_err, message, JsonObject::new())
+                }
+            };
+            // No result object to carry it: the error carries it.
             refused.message = format!(
                 "{} (also: the scratch copy of the project at {} could not be removed — delete it yourself)",
-                refused.message, display
+                refused.message, target_display
             );
             refused
                 .detail
                 .set("cleanup_failed", JsonValue::Object(failure));
             Err(Error::Checkpoint(refused))
         }
-        (Err(other), Some(_)) => Err(other),
     }
 }
 
@@ -152,7 +170,7 @@ fn rehearse(
     started: f64,
     now: &dyn Fn() -> f64,
     sabotage: Option<&dyn Fn(&Path)>,
-) -> Result<JsonValue, Error> {
+) -> Result<JsonObject, Error> {
     let manifest = TreeManifest::from_payload(payload).map_err(Error::Checkpoint)?;
     // The root override is what makes a rehearsal possible at all, and it is
     // exactly as consented here as it can be: the user typed a verb
@@ -286,7 +304,7 @@ fn rehearse(
     // Key order mirrors the ECMAScript object literal;
     // canonicalization makes order non-contractual, but the --json render
     // prints insertion order.
-    Ok(JsonValue::Object(JsonObject::from([
+    Ok(JsonObject::from([
         ("schema_version", JsonValue::Int(PROVE_SCHEMA_VERSION)),
         ("state", JsonValue::from(state)),
         (
@@ -337,7 +355,7 @@ fn rehearse(
         ("findings", JsonValue::Array(findings)),
         ("tree", tree),
         ("elapsed_ms", JsonValue::Int(elapsed as i64)),
-    ])))
+    ]))
 }
 
 /// `prove/restore-refused` with the cause carried whole

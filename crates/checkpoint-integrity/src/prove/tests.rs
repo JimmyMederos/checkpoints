@@ -236,3 +236,86 @@ mod judge_failures {
         assert!(matches!(judged, Some(RehearsalFailure::Damaged(_))));
     }
 }
+
+mod cleanup_failure {
+    use super::super::orchestration::attach_cleanup_failure;
+    use checkpoint_format::{ErrorKind, JsonObject, JsonValue};
+    use checkpoint_history::error::{refusal, Error};
+
+    fn sample_failure() -> JsonObject {
+        JsonObject::from([
+            ("path", JsonValue::from("/tmp/checkpoint-prove-sample")),
+            ("error", JsonValue::from("directory is busy")),
+        ])
+    }
+
+    #[test]
+    fn non_checkpoint_io_error_keeps_cleanup_failed_note() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cwd unreadable");
+        let outcome = attach_cleanup_failure(
+            Err(Error::Io(io_err)),
+            Some(sample_failure()),
+            "/tmp/checkpoint-prove-sample",
+        );
+        let Err(Error::Checkpoint(wrapped)) = outcome else {
+            panic!("Io error with cleanup failure must carry structured cleanup_failed");
+        };
+        assert_eq!(wrapped.kind, ErrorKind::Io);
+        assert_eq!(wrapped.code, "EACCES");
+        assert_eq!(wrapped.detail.get("code"), Some(&JsonValue::from("EACCES")));
+        assert!(
+            wrapped.message.contains("cwd unreadable")
+                && wrapped.message.contains("/tmp/checkpoint-prove-sample")
+                && wrapped.message.contains("could not be removed"),
+            "message must keep original error and leftover warning: {}",
+            wrapped.message
+        );
+        let cleanup = wrapped
+            .detail
+            .get("cleanup_failed")
+            .and_then(JsonValue::as_object)
+            .expect("cleanup_failed object");
+        assert_eq!(
+            cleanup.get("path"),
+            Some(&JsonValue::from("/tmp/checkpoint-prove-sample"))
+        );
+        assert_eq!(
+            cleanup.get("error"),
+            Some(&JsonValue::from("directory is busy"))
+        );
+    }
+
+    #[test]
+    fn io_error_without_cleanup_failure_passes_through_unchanged() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let outcome = attach_cleanup_failure(Err(Error::Io(io_err)), None, "/tmp/x");
+        assert!(matches!(outcome, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn checkpoint_refusal_and_ok_object_keep_cleanup_failed_note() {
+        let refused = refusal("prove/restore-refused", "corrupt", JsonObject::new());
+        let outcome = attach_cleanup_failure(
+            Err(refused),
+            Some(sample_failure()),
+            "/tmp/checkpoint-prove-sample",
+        );
+        let Err(Error::Checkpoint(err)) = outcome else {
+            panic!("expected refusal");
+        };
+        assert_eq!(err.code, "prove/restore-refused");
+        assert!(err.detail.get("cleanup_failed").is_some());
+        assert!(err.message.contains("/tmp/checkpoint-prove-sample"));
+
+        let ok = attach_cleanup_failure(
+            Ok(JsonObject::from([("state", JsonValue::from("proved"))])),
+            Some(sample_failure()),
+            "/tmp/checkpoint-prove-sample",
+        )
+        .expect("ok outcome");
+        assert!(ok
+            .as_object()
+            .and_then(|o| o.get("cleanup_failed"))
+            .is_some());
+    }
+}

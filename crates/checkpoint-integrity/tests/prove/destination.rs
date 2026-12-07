@@ -404,6 +404,62 @@ fn prove_reports_a_failed_scratch_cleanup_without_changing_the_verdict() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+#[test]
+fn prove_reports_failed_scratch_cleanup_when_rehearsal_fails() {
+    use checkpoint_integrity::prove::prove_checkpoint_with_cleanup_for_testing;
+
+    let corpus = corpus_dir();
+    let work = tempdir("cleanup-failed-on-error");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("missing-object"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+
+    let refuse_cleanup = |_: &Path| -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "simulated: busy during failure cleanup",
+        ))
+    };
+    let err = prove_checkpoint_with_cleanup_for_testing(
+        &store,
+        None,
+        None,
+        false,
+        None,
+        || 0.0,
+        &refuse_cleanup,
+    )
+    .expect_err("missing object must fail prove");
+    let Error::Checkpoint(refused) = err else {
+        panic!("expected Checkpoint refusal carrying cleanup_failed");
+    };
+    assert_eq!(refused.code, "prove/restore-refused");
+    let failed = refused
+        .detail
+        .get("cleanup_failed")
+        .and_then(JsonValue::as_object)
+        .expect("cleanup_failed must be attached to refusal");
+    let target = failed
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .expect("cleanup_failed.path")
+        .to_string();
+    assert!(
+        failed
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|e| e.contains("busy during failure cleanup")),
+        "{failed:?}"
+    );
+    assert!(
+        refused.message.contains(&target) && refused.message.contains("could not be removed"),
+        "{}",
+        refused.message
+    );
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Every loose content object of the store's main head, excluding the FILES
 /// manifest (the rehearsal must reach the restore before it fails).
 #[cfg(unix)]
