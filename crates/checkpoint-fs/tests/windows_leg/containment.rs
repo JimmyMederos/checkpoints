@@ -209,13 +209,20 @@ fn windows_backend_replacement_race_never_follows() {
 }
 
 /// A link whose target is an existing DIRECTORY must be created with the
-/// directory flag, or win32 makes a file-kind link that does not traverse.
+/// directory flag, or win32 makes a file-kind link that does not traverse
+/// (docs/HAZARDS.md H182). Note that `std::fs::metadata(link).is_dir()` follows
+/// the target even on a file-kind link, so each case asserts the reparse point's
+/// own `is_symlink_dir()` bit as well as traversal where NTFS resolves the target.
 #[test]
 fn symlink_to_an_existing_directory_is_a_directory_link() {
+    use std::os::windows::fs::FileTypeExt;
+
     let tmp = TempDir::new("win-dirlink");
     let root_path = tmp.path().join("root");
     std::fs::create_dir_all(root_path.join("real-dir")).unwrap();
     std::fs::write(root_path.join("real-dir").join("inner.txt"), b"inner").unwrap();
+    std::fs::create_dir_all(root_path.join("a").join("b")).unwrap();
+    std::fs::write(root_path.join("a").join("b").join("leaf.txt"), b"leaf").unwrap();
     std::fs::create_dir_all(root_path.join("nested")).unwrap();
     let rooted = WinRootedDir::open(&root_path).unwrap();
 
@@ -229,24 +236,205 @@ fn symlink_to_an_existing_directory_is_a_directory_link() {
 
     // Bare one-component target (resolved through the handle).
     rooted.create_symlink("dir-link", "real-dir").unwrap();
+    let dir_link = root_path.join("dir-link");
     assert!(
-        std::fs::metadata(root_path.join("dir-link"))
+        std::fs::symlink_metadata(&dir_link)
             .unwrap()
-            .is_dir(),
-        "a link to a directory must traverse as a directory"
+            .file_type()
+            .is_symlink_dir(),
+        "single-component target to a directory must be a directory symlink"
     );
-    assert_eq!(
-        std::fs::read(root_path.join("dir-link").join("inner.txt")).unwrap(),
-        b"inner"
-    );
+    assert_eq!(std::fs::read(dir_link.join("inner.txt")).unwrap(), b"inner");
 
-    // `..`-relative target (resolved against the link's parent directory).
+    // `..`-relative target (resolved lexically against the verbatim parent).
     rooted
         .create_symlink("nested/up-link", "..\\real-dir")
         .unwrap();
-    assert!(std::fs::metadata(root_path.join("nested").join("up-link"))
-        .unwrap()
-        .is_dir());
+    let up_link = root_path.join("nested").join("up-link");
+    assert!(
+        std::fs::symlink_metadata(&up_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`..\\real-dir` must be a directory symlink, not a file link"
+    );
+    assert_eq!(std::fs::read(up_link.join("inner.txt")).unwrap(), b"inner");
+    assert_eq!(std::fs::read_dir(&up_link).unwrap().count(), 1);
+
+    // Bare `..` and `.` targets.
+    rooted.create_symlink("nested/parent-link", "..").unwrap();
+    let parent_link = root_path.join("nested").join("parent-link");
+    assert!(
+        std::fs::symlink_metadata(&parent_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`..` must be a directory symlink"
+    );
+    assert_eq!(
+        std::fs::read(parent_link.join("real-dir").join("inner.txt")).unwrap(),
+        b"inner"
+    );
+
+    rooted.create_symlink("nested/dot-link", ".").unwrap();
+    assert!(
+        std::fs::symlink_metadata(root_path.join("nested").join("dot-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`.` must be a directory symlink"
+    );
+
+    // Multi-component relative targets with `\` and with POSIX `/`.
+    rooted.create_symlink("sub-win-link", "a\\b").unwrap();
+    let sub_win = root_path.join("sub-win-link");
+    assert!(
+        std::fs::symlink_metadata(&sub_win)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "`a\\b` must be a directory symlink"
+    );
+    assert_eq!(std::fs::read(sub_win.join("leaf.txt")).unwrap(), b"leaf");
+
+    // Relative targets using POSIX `/` get the directory-link flag, though
+    // Windows NTFS may still refuse to traverse a relative symlink whose
+    // stored target contains `/` rather than `\`.
+    for (rel, link, target) in [
+        ("sub-posix-link", root_path.join("sub-posix-link"), "a/b"),
+        (
+            "nested/up-posix-link",
+            root_path.join("nested").join("up-posix-link"),
+            "../real-dir",
+        ),
+    ] {
+        rooted.create_symlink(rel, target).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink_dir(),
+            "{target:?} must be created with SYMBOLIC_LINK_FLAG_DIRECTORY"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap().as_os_str(),
+            std::ffi::OsStr::new(target),
+            "target must stay verbatim"
+        );
+    }
+
+    // Absolute directory target, and a plain absolute target with a trailing
+    // period (Win32 strips the trailing dot during lookup; keeping `Path::join`
+    // for non-plain-relative targets preserves that normalization).
+    let abs_dir = root_path.join("real-dir");
+    rooted
+        .create_symlink("abs-dir-link", abs_dir.to_str().unwrap())
+        .unwrap();
+    let abs_link = root_path.join("abs-dir-link");
+    assert!(
+        std::fs::symlink_metadata(&abs_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "absolute directory target must be a directory symlink"
+    );
+    assert_eq!(std::fs::read(abs_link.join("inner.txt")).unwrap(), b"inner");
+
+    let plain_abs_dir = checkpoint_fs::ntfs::canonicalize_plain(&abs_dir).unwrap();
+    assert!(
+        !plain_abs_dir.to_string_lossy().starts_with(r"\\?\"),
+        "expected plain absolute path: {}",
+        plain_abs_dir.display()
+    );
+    let trailing_dot_target = format!("{}.", plain_abs_dir.display());
+    rooted
+        .create_symlink("abs-trailing-dot-dir-link", &trailing_dot_target)
+        .unwrap();
+    let abs_dot_link = root_path.join("abs-trailing-dot-dir-link");
+    assert!(
+        std::fs::symlink_metadata(&abs_dot_link)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir(),
+        "plain absolute target with a trailing dot ({trailing_dot_target:?}) must be a directory symlink"
+    );
+
+    // Drive-relative target (`D:src` or `C:src`) where the link's parent is
+    // not the process's working directory and the target resolves to a
+    // directory from the current directory on that drive: keeps main's exact
+    // `Path::join` kind lookup without touching process-global cwd.
+    let cwd = checkpoint_fs::ntfs::canonicalize_plain(&std::env::current_dir().unwrap()).unwrap();
+    let cwd_drive = cwd
+        .components()
+        .next()
+        .and_then(|component| match component {
+            std::path::Component::Prefix(prefix) => Some(prefix.kind()),
+            _ => None,
+        })
+        .and_then(|kind| match kind {
+            std::path::Prefix::Disk(drive) => Some(drive as char),
+            _ => None,
+        });
+    if let Some(drive_char) = cwd_drive {
+        let nested_dir = root_path.join("nested");
+        let cwd_dir = std::fs::read_dir(&cwd)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find_map(|entry| {
+                let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+                let name = entry.file_name().into_string().ok()?;
+                (is_dir && !name.starts_with('.') && !nested_dir.join(&name).exists())
+                    .then_some(name)
+            })
+            .expect("process cwd has a non-dot subdirectory absent from nested");
+        let drive_rel = format!("{drive_char}:{cwd_dir}");
+        assert!(
+            std::fs::metadata(&drive_rel).is_ok_and(|m| m.is_dir()),
+            "premise: {drive_rel:?} resolves to a directory from {}",
+            cwd.display()
+        );
+        rooted
+            .create_symlink("nested/drive-rel-dir-link", &drive_rel)
+            .unwrap();
+        let drive_rel_link = nested_dir.join("drive-rel-dir-link");
+        assert!(
+            std::fs::symlink_metadata(&drive_rel_link)
+                .unwrap()
+                .file_type()
+                .is_symlink_dir(),
+            "drive-relative target {drive_rel:?} must get the same directory kind as main"
+        );
+    } else {
+        eprintln!(
+            "SKIP-LOUD: process cwd {} has no drive letter; drive-relative symlink check skipped",
+            cwd.display()
+        );
+    }
+
+    // Multi-component file and dangling targets must stay file-kind symlinks.
+    rooted
+        .create_symlink("nested/file-up-link", "..\\real-dir\\inner.txt")
+        .unwrap();
+    let file_up = root_path.join("nested").join("file-up-link");
+    assert!(
+        std::fs::symlink_metadata(&file_up)
+            .unwrap()
+            .file_type()
+            .is_symlink_file(),
+        "multi-component target to a regular file must be a file symlink"
+    );
+    assert_eq!(std::fs::read(&file_up).unwrap(), b"inner");
+
+    rooted
+        .create_symlink("nested/missing-up-link", "..\\no-such-dir")
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(root_path.join("nested").join("missing-up-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink_file(),
+        "dangling multi-component target must keep the file-kind default"
+    );
 }
 
 /// The no-cross-mount open on Windows is the no-reparse open: a junction (the
