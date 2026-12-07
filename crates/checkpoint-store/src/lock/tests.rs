@@ -254,8 +254,14 @@ fn authority_release_never_deletes_a_same_stamp_replacement_inode() {
     let bytes = std::fs::read(root.path().join(LOCK_FILE)).unwrap();
     std::fs::remove_file(root.path().join(LOCK_FILE)).unwrap();
     std::fs::write(root.path().join(LOCK_FILE), &bytes).unwrap();
-    let error = lock.release().unwrap_err();
-    assert_eq!(error.code, "fs/file-identity-changed");
+    assert!(
+        !lock.release().unwrap(),
+        "release must not delete a replacement inode"
+    );
+    assert!(lock
+        .notices()
+        .iter()
+        .any(|notice| notice.kind == "lock-not-ours-at-release"));
     assert_eq!(std::fs::read(root.path().join(LOCK_FILE)).unwrap(), bytes);
 }
 
@@ -272,6 +278,150 @@ fn authority_release_unlinks_the_transition() {
         .unwrap()
         .next()
         .is_none());
+}
+
+#[test]
+fn authority_lock_reclaims_empty_lock_after_grace_and_leaves_tmp_clean() {
+    let root = TempRoot::new("authority-empty-lock");
+    std::fs::create_dir_all(root.path().join("tmp")).unwrap();
+    std::fs::write(root.path().join(LOCK_FILE), b"").unwrap();
+    let authority = PlatformRootedDir::open(root.path()).unwrap();
+
+    // Fresh empty lock: refused, nothing left in tmp/.
+    let mut fresh = StoreLock::new_on_authority(root.path(), &authority).unwrap();
+    let err = fresh.acquire("gc").unwrap_err();
+    assert_eq!(err.code, "lock/held");
+    assert_eq!(
+        err.detail.get("reason"),
+        Some(&JsonValue::from("unreadable-lock-fresh"))
+    );
+    assert!(std::fs::read_dir(root.path().join("tmp"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    // Past the grace window: reclaimed loudly through the authority.
+    backdate_mtime(&root.path().join(LOCK_FILE));
+    let mut stale = StoreLock::new_on_authority(root.path(), &authority).unwrap();
+    stale.acquire("gc").unwrap();
+    assert!(stale
+        .notices()
+        .iter()
+        .any(|notice| notice.kind == "unreadable-lock-reclaimed"));
+    let owner = parse_stamp(&std::fs::read(root.path().join(LOCK_FILE)).unwrap());
+    assert!(!owner.unreadable);
+    assert_eq!(owner.pid, Some(i64::from(std::process::id())));
+    assert!(stale.release().unwrap());
+    assert!(!root.path().join(LOCK_FILE).exists());
+    assert!(std::fs::read_dir(root.path().join("tmp"))
+        .unwrap()
+        .next()
+        .is_none());
+
+    #[cfg(unix)]
+    {
+        // A symlink at lock.json is never witnessable and never reclaimed.
+        let target = root.path().join("symlink-target");
+        std::fs::write(&target, b"").unwrap();
+        backdate_mtime(&target);
+        std::os::unix::fs::symlink(&target, root.path().join(LOCK_FILE)).unwrap();
+        let mut linked = StoreLock::new_on_authority(root.path(), &authority)
+            .unwrap()
+            .with_unreadable_grace_ms(0);
+        let err = linked.acquire("gc").unwrap_err();
+        assert_eq!(err.code, "lock/held");
+        assert!(root
+            .path()
+            .join(LOCK_FILE)
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+}
+
+#[test]
+fn authority_reclaim_identity_change_retries_instead_of_aborting_wait() {
+    let root = TempRoot::new("authority-reclaim-race");
+    std::fs::create_dir_all(root.path().join("tmp")).unwrap();
+    let authority = PlatformRootedDir::open(root.path()).unwrap();
+
+    // Plant a dead local-pid lock and observe it with an authority lock.
+    let dead = LockStamp {
+        pid: 0x7FFF_FFF0,
+        host: host_name().unwrap(),
+        command: "dead".into(),
+        started_at: "2020-01-01T00:00:00.000Z".into(),
+    };
+    std::fs::write(root.path().join(LOCK_FILE), dead.canonical_bytes().unwrap()).unwrap();
+    let mut waiter = StoreLock::new_on_authority(root.path(), &authority).unwrap();
+    let (owner, judged) = waiter.observe_owner().unwrap();
+    assert!(owner.is_some() && judged.is_some());
+
+    // Another contender wins the reclaim and installs a fresh inode.
+    std::fs::remove_file(root.path().join(LOCK_FILE)).unwrap();
+    let mut winner = StoreLock::new(root.path()).unwrap();
+    winner.acquire("winner").unwrap();
+    let winner_bytes = std::fs::read(root.path().join(LOCK_FILE)).unwrap();
+
+    // Losing the reclaim race returns Ok(false) (retry), never aborts with
+    // fs/file-identity-changed, and leaves the winner's lock untouched.
+    assert!(!waiter.reclaim_judged(judged).unwrap());
+    assert_eq!(
+        std::fs::read(root.path().join(LOCK_FILE)).unwrap(),
+        winner_bytes
+    );
+
+    // Waiting acquire waits out the live winner and acquires cleanly.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        winner.release().unwrap();
+    });
+    waiter
+        .acquire_waiting("gc", Some(Duration::from_secs(5)))
+        .unwrap();
+    releaser.join().unwrap();
+    assert!(waiter.release().unwrap());
+    assert!(!root.path().join(LOCK_FILE).exists());
+    assert!(std::fs::read_dir(root.path().join("tmp"))
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn authority_release_defers_when_guard_is_held() {
+    let root = TempRoot::new("authority-release-defer");
+    std::fs::create_dir_all(root.path().join("tmp")).unwrap();
+    let authority = PlatformRootedDir::open(root.path()).unwrap();
+    let _ = take_late_warnings();
+
+    let mut held_guard: Option<std::fs::File> = None;
+    let started = std::cell::Cell::new(None);
+    let result = with_lock_on_authority(root.path(), &authority, "gc", |_| {
+        let guard_path = root.path().join(GUARD_FILE);
+        let guard_file = std::fs::File::open(&guard_path).unwrap();
+        guard_file.lock().unwrap();
+        held_guard = Some(guard_file);
+        started.set(Some(Instant::now()));
+        Ok(99)
+    });
+    assert_eq!(result.expect("finished GC must not turn into an error"), 99);
+    assert!(
+        started.get().unwrap().elapsed() < Duration::from_secs(9),
+        "GC release uses the short guard wait, not the 10 s acquire wait"
+    );
+    let warnings = take_late_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("will be reclaimed as stale"),
+        "{}",
+        warnings[0]
+    );
+    let text = std::fs::read_to_string(root.path().join(LOCK_FILE)).unwrap();
+    assert!(text.contains(&format!("\"pid\":{}", std::process::id())));
+    drop(held_guard);
 }
 
 #[test]

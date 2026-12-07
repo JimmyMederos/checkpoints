@@ -1,6 +1,6 @@
 //! Inode-bound lock custody, guard coordination and publication/removal.
 
-use super::owner::{owner_provably_dead, parse_stamp, OwnerStamp};
+use super::owner::{parse_stamp, OwnerStamp};
 use super::{lock_held, pause_point, ClaimOutcome, StoreLock, GUARD_FILE, LOCK_FILE, STAMP_BUDGET};
 use crate::rand::{default_source, try_staging_name};
 use checkpoint_format::error::refusal;
@@ -88,16 +88,12 @@ pub(super) fn take_guard(
 }
 
 impl StoreLock {
-    /// Read the contended stamp and pin
-    /// the inode the verdict was read from, so a later reclaim removes
-    /// exactly that lock. The GC (authority-bound) path carries its own
-    /// witness and gets `None` here.
+    /// Read the contended stamp and pin the inode the verdict was read from,
+    /// so a later reclaim removes exactly that lock (and unreadable-age reads
+    /// come from the same pinned handle).
     pub(super) fn observe_owner(
         &self,
     ) -> Result<(Option<OwnerStamp>, Option<checkpoint_fs::RemovalWitness>), CheckpointError> {
-        if self.gc_custody {
-            return Ok((self.read_owner()?, None));
-        }
         let unreadable = || OwnerStamp {
             pid: None,
             host: None,
@@ -108,6 +104,9 @@ impl StoreLock {
             unreadable: true,
         };
         let authority = self.open_root()?;
+        if self.authority.is_some() {
+            authority.revalidate_binding()?;
+        }
         match authority.witness_regular_file(LOCK_FILE) {
             Ok(None) => Ok((None, None)),
             Ok(Some(witness)) => match witness.read_bounded(STAMP_BUDGET.bytes) {
@@ -130,10 +129,6 @@ impl StoreLock {
         &mut self,
         judged: Option<checkpoint_fs::RemovalWitness>,
     ) -> Result<bool, CheckpointError> {
-        if self.gc_custody {
-            self.remove_lock_file()?;
-            return Ok(true);
-        }
         let Some(witness) = judged else {
             return Err(lock_held(
                 format!(
@@ -148,6 +143,9 @@ impl StoreLock {
         };
         pause_point("lock:stale-judged-before-reclaim");
         let authority = self.open_root()?;
+        if self.authority.is_some() {
+            authority.revalidate_binding()?;
+        }
         #[cfg(target_os = "macos")]
         if !self.bootstrap_admitted {
             crate::init::require_apfs_store(&authority)?;
@@ -180,23 +178,16 @@ impl StoreLock {
             authority.revalidate_binding()?;
             #[cfg(target_os = "macos")]
             crate::init::require_apfs_store(authority)?;
-            if self.gc_custody {
-                let _guard = take_guard(authority, self.guard_wait())?;
-                return if let Some(witness) =
-                    authority.create_file_exclusive_durable(LOCK_FILE, payload)?
-                {
-                    Ok(ClaimOutcome::Acquired(Some(witness)))
-                } else {
-                    Ok(ClaimOutcome::Held)
-                };
-            }
             let staging = try_staging_name(default_source().as_ref(), "lock")?;
             let options = PublishOptions::DURABLE;
             let staged = authority.stage_named_publication("tmp", &staging, payload, options)?;
             let _guard = take_guard(authority, self.guard_wait())?;
             return match staged.promote_noreplace("", LOCK_FILE, options) {
                 Ok(_) => match authority.witness_regular_file(LOCK_FILE)? {
-                    Some(witness) if witness.read_bounded(STAMP_BUDGET.bytes)? == payload => {
+                    Some(witness)
+                        if witness.read_bounded(STAMP_BUDGET.bytes).ok().as_deref()
+                            == Some(payload) =>
+                    {
                         Ok(ClaimOutcome::Acquired(Some(witness)))
                     }
                     _ => Ok(ClaimOutcome::Held),
@@ -305,58 +296,6 @@ impl StoreLock {
             .as_secs_f64()
             * 1000.0;
         (now_ms >= modified_ms).then_some((now_ms - modified_ms) as u64)
-    }
-
-    pub(super) fn remove_lock_file(&mut self) -> Result<(), CheckpointError> {
-        if let Some(authority) = &self.authority {
-            authority.revalidate_binding()?;
-            let Some(witness) = self.lock_witness.take() else {
-                let Some(witness) = authority.witness_regular_file(LOCK_FILE)? else {
-                    return Ok(());
-                };
-                let owner = parse_stamp(&witness.read_bounded(STAMP_BUDGET.bytes)?);
-                if owner.unreadable
-                    || owner.host.as_deref() != Some(self.host.as_str())
-                    || !owner_provably_dead(&owner)
-                {
-                    return Err(refusal(
-                        "lock/held",
-                        "the authority-bound GC lock is not safely reclaimable",
-                        JsonObject::from([(
-                            "file",
-                            JsonValue::from(self.file.display().to_string()),
-                        )]),
-                    ));
-                }
-                self.lock_witness = Some(witness);
-                return self.remove_lock_file();
-            };
-            authority.ensure_dir_all("tmp")?;
-            let transition = format!(
-                "tmp/{}",
-                try_staging_name(default_source().as_ref(), "lock-release")?
-            );
-            let _guard = take_guard(authority, self.guard_wait())?;
-            let staged = authority
-                .stage_witnessed_removal(LOCK_FILE, &transition, &witness)?
-                .ok_or_else(|| {
-                    refusal(
-                        "lock/held",
-                        "the witnessed GC lock vanished before release",
-                        JsonObject::new(),
-                    )
-                })?;
-            authority.unlink_staged_removal(&transition, &staged)?;
-            return Ok(());
-        }
-        // The plain path removes through `release` / `reclaim_judged`, both
-        // witness-bound. There is deliberately NO unlink-by-name fallback:
-        // reaching here without an authority is a custody bug, so refuse.
-        Err(refusal(
-            "lock/custody-uncertain",
-            "refusing to remove the lock by name: no witnessed custody of the file",
-            JsonObject::from([("file", JsonValue::from(self.file.display().to_string()))]),
-        ))
     }
 }
 

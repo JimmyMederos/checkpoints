@@ -227,7 +227,6 @@ pub struct StoreLock {
     authority: Option<PlatformRootedDir>,
     #[cfg(target_os = "macos")]
     bootstrap_admitted: bool,
-    gc_custody: bool,
     lock_witness: Option<checkpoint_fs::RemovalWitness>,
     /// While a waiting acquire is running: when its budget ends. A guard
     /// wait is capped at what is left of it.
@@ -258,7 +257,6 @@ impl StoreLock {
             authority: None,
             #[cfg(target_os = "macos")]
             bootstrap_admitted: false,
-            gc_custody: false,
             lock_witness: None,
             deadline: None,
         })
@@ -270,7 +268,6 @@ impl StoreLock {
     ) -> Result<Self, CheckpointError> {
         let mut lock = Self::new(root)?;
         lock.authority = Some(authority.try_clone()?);
-        lock.gc_custody = true;
         Ok(lock)
     }
 
@@ -357,9 +354,8 @@ impl StoreLock {
                 ClaimOutcome::Held => {}
             }
 
-            // On the plain path the judgement is made FROM a pinned inode
-            // (`judged`), so any later removal can be bound to exactly the
-            // lock that was judged; the GC path carries its own witness.
+            // The judgement is made FROM a pinned inode (`judged`), so any
+            // later removal is bound to exactly the lock that was judged.
             let (owner, judged) = self.observe_owner()?;
             let Some(owner) = owner else {
                 continue; // vanished between the two calls; retry once
@@ -472,6 +468,9 @@ impl StoreLock {
             return Ok(false);
         }
         self.held = false;
+        if let Some(authority) = &self.authority {
+            authority.revalidate_binding()?;
+        }
         let owner = self.read_owner()?;
         let own = self.stamp.clone();
         // MUTANT ANALOG: lock-release-steals — pid+host+started_at must ALL
@@ -488,10 +487,6 @@ impl StoreLock {
         if !mine {
             self.push_not_ours_notice(&owner);
             return Ok(false);
-        }
-        if self.gc_custody {
-            self.remove_lock_file()?;
-            return Ok(true);
         }
         // RELEASE: the name-level comparison above is only a pre-check —
         // between it and an unlink-by-name a slower contender (which judged
