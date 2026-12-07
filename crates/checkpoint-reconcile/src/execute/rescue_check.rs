@@ -669,13 +669,26 @@ mod tests {
             case_insensitive: true,
             apfs: None,
         };
-        assert!(check(&folded, "Sub/f.txt", Existing::File(&file), "replace", ci_advice).is_ok());
+        assert!(check(
+            &folded,
+            "Sub/f.txt",
+            Existing::File(&file),
+            "replace",
+            ci_advice
+        )
+        .is_ok());
 
         // An edit after rescue still refuses with `changed`, never `case-mismatch`.
         std::fs::write(&path, b"edited-after-rescue!").unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let changed = check(&folded, "Sub/f.txt", Existing::File(&file), "replace", ci_advice)
-            .unwrap_err();
+        let changed = check(
+            &folded,
+            "Sub/f.txt",
+            Existing::File(&file),
+            "replace",
+            ci_advice,
+        )
+        .unwrap_err();
         assert_eq!(changed.code, "restore/changed-after-rescue");
         assert_eq!(
             changed.detail.get("reason").and_then(JsonValue::as_str),
@@ -687,7 +700,8 @@ mod tests {
         // Case-sensitive volume: exact-name table refuses `Sub/f.txt` as `not-rescued`.
         std::fs::write(&path, b"edited-before-rescue").unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let exact_err = verdict_with_intent(&exact, "Sub/f.txt", Existing::File(&file), false, None);
+        let exact_err =
+            verdict_with_intent(&exact, "Sub/f.txt", Existing::File(&file), false, None);
         assert_eq!(
             exact_err.detail.get("reason").and_then(JsonValue::as_str),
             Some("not-rescued"),

@@ -726,8 +726,8 @@ mod non_apfs_required_tests {
                     required,
                     &mut sink,
                 )?;
-                let case_insensitive = authority.apfs_names().is_none()
-                    && authority.name_semantics().case_insensitive;
+                let case_insensitive =
+                    authority.apfs_names().is_none() && authority.name_semantics().case_insensitive;
                 Ok(RescueRef {
                     ref_: "pre-restore@2".into(),
                     head: Some("pre-restore".into()),
@@ -795,7 +795,8 @@ mod non_apfs_required_tests {
         .unwrap_err();
         assert_eq!(err.code, "restore/changed-after-rescue", "{}", err.message);
         assert!(
-            err.message.contains("the rescue did not capture \"build/x\"")
+            err.message
+                .contains("the rescue did not capture \"build/x\"")
                 && err.message.contains(".ckptignore")
                 && err.message.contains("Nothing was changed"),
             "{}",

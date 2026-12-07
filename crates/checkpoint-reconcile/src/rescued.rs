@@ -247,8 +247,7 @@ impl RescueDigests {
         if case_insensitive {
             let mut next_rows = Vec::with_capacity(self.rows.len());
             for mut row in self.rows {
-                let orig =
-                    &self.arena[row.path_at as usize..(row.path_at + row.path_len) as usize];
+                let orig = &self.arena[row.path_at as usize..(row.path_at + row.path_len) as usize];
                 let folded = checkpoint_fs::ntfs::fold_for_ntfs(orig);
                 if folded == orig {
                     row.key_at = row.path_at;
