@@ -515,10 +515,17 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   `wrong_key_is_damage_not_cannot_tell`; `cli/tests/cli/key_routes.rs ::
   a_wrong_key_is_still_damage_and_warns_nothing`.
 - Any unreadable input flips a reachability or verify walk to `complete: false`
-  / cannot-tell with reasons, never to a confident answer. Tests:
+  / cannot-tell with reasons, never to a confident answer. In
+  `checkpoint-salvage`, a referenced blob that fails authentication
+  (`State::Damaged`) also flips `reachability.complete` to `false` (recording
+  `object-unreadable` with `code: "cas/corrupt-object"` while keeping the blob
+  marked in `reachability.objects`), because reconstruction excludes damaged
+  blobs. Tests:
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
   `every_silently_shortened_parent_class_blocks_a_compound_walk`;
-  `integrity/tests/verify/evidence.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
+  `integrity/tests/verify/evidence.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`;
+  `salvage/tests/hostile.rs :: corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named`,
+  `unreferenced_damaged_blob_keeps_reachability_complete`.
 - `prove` classifies an object its rehearsal could not read the way `verify`
   does: an errno from the list above, or our own size budget, is
   `prove/restore-cannot-tell` (exit 3), never "not proved"; a corrupt or
