@@ -116,10 +116,23 @@ pub(crate) fn home_dirs() -> Vec<PathBuf> {
     }
     let mut homes: Vec<PathBuf> = Vec::new();
     for candidate in raw {
-        if let Ok(real) = std::fs::canonicalize(candidate) {
-            if real.is_dir() && !homes.contains(&real) {
-                homes.push(real);
+        match std::fs::canonicalize(&candidate) {
+            Ok(real) => {
+                if real.is_dir() && !homes.contains(&real) {
+                    homes.push(real);
+                }
             }
+            // A Windows home that exists but whose final path cannot be read
+            // (an SMB share that refuses the normalization query) still bounds
+            // discovery: keep its absolute plain spelling, compared by the
+            // plain fallback in `windows_path_matches` (H182).
+            #[cfg(windows)]
+            Err(_)
+                if candidate.is_absolute() && candidate.is_dir() && !homes.contains(&candidate) =>
+            {
+                homes.push(candidate);
+            }
+            Err(_) => {}
         }
     }
     homes
@@ -190,6 +203,14 @@ fn windows_plain_key(path: &str) -> String {
 /// case-insensitively.
 #[cfg(any(windows, test))]
 fn windows_path_matches(candidate: &Path, candidate_canon: Option<&Path>, target: &Path) -> bool {
+    // Both sides canonical: compare exactly. Canonical names carry the
+    // directory's real spelling, and a case-sensitive NTFS directory can hold
+    // two names that differ only by case, so folding here could stop the walk
+    // at a sibling of the home parent.
+    let target_canonical = target.to_str().is_some_and(|t| t.starts_with(r"\\?\"));
+    if let (Some(canon), true) = (candidate_canon, target_canonical) {
+        return canon == target;
+    }
     let effective = candidate_canon.unwrap_or(candidate);
     if effective == target {
         return true;
@@ -545,11 +566,19 @@ mod tests {
             Some(Path::new(r"\\?\C:\Users")),
             Path::new(r"\\?\C:\Users"),
         ));
-        // Case differences on canonical paths still match.
+        // Two canonical paths are compared exactly: a case-sensitive NTFS
+        // directory can hold `Profiles` and `profiles` side by side.
+        assert!(!windows_path_matches(
+            Path::new(r"C:\work\profiles"),
+            Some(Path::new(r"\\?\C:\work\profiles")),
+            Path::new(r"\\?\C:\work\Profiles"),
+        ));
+        // A home kept by its plain spelling (its canonical path could not be
+        // read) is matched by the folded comparison.
         assert!(windows_path_matches(
-            Path::new(r"c:\users"),
-            Some(Path::new(r"\\?\c:\users")),
-            Path::new(r"\\?\C:\Users"),
+            Path::new(r"\\server\share\users"),
+            Some(Path::new(r"\\?\UNC\server\share\users")),
+            Path::new(r"\\SERVER\Share\Users"),
         ));
         // Distinct SMB servers never collide even if file ids could.
         assert!(!windows_path_matches(
