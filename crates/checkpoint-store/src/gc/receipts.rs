@@ -67,9 +67,156 @@ pub(crate) fn write_rows(
     Ok(())
 }
 
-/// Append one immutable row: read, extend, durably replace — the same
-/// append law `swept.jsonl` has always used (a reader sees the file before
-/// or after the row, never a torn middle).
+/// Batched durability thresholds for append-only `swept.jsonl` writes.
+/// Each row is written immediately to the `O_APPEND` handle (never held in a
+/// userspace buffer across crash seams); `fsync` is amortized across batches
+/// and always runs before the sweep seals `done.json`.
+pub(super) const SWEPT_SYNC_BATCH_ROWS: usize = 128;
+pub(super) const SWEPT_SYNC_BATCH_BYTES: usize = 64 * 1024;
+
+/// Append-only writer for `gc/<run>/swept.jsonl`: lazily creates the file
+/// exclusively with `O_APPEND` on the first row, writes each row directly
+/// without re-reading or replacing the file, and batches `fsync`s with a
+/// single parent-directory sync on first durability barrier and on finish.
+pub(super) struct SweptLog<'a> {
+    authority: &'a PlatformRootedDir,
+    run_dir: String,
+    rel: String,
+    file: Option<std::fs::File>,
+    dir_synced: bool,
+    unsynced_rows: usize,
+    unsynced_bytes: usize,
+}
+
+impl<'a> SweptLog<'a> {
+    pub(super) fn new(authority: &'a PlatformRootedDir, run_dir: &str) -> Self {
+        Self {
+            authority,
+            run_dir: run_dir.to_string(),
+            rel: format!("{run_dir}/swept.jsonl"),
+            file: None,
+            dir_synced: false,
+            unsynced_rows: 0,
+            unsynced_bytes: 0,
+        }
+    }
+
+    pub(super) fn append(&mut self, row: JsonValue) -> Result<(), CheckpointError> {
+        use std::io::Write;
+        let bytes = line(row)?;
+        if self.file.is_none() {
+            self.file = Some(self.authority.create_append_file(&self.rel)?);
+        }
+        self.file
+            .as_mut()
+            .expect("opened above")
+            .write_all(&bytes)
+            .map_err(|e| checkpoint_fs::error::io(e, "append swept receipt", &self.rel))?;
+        self.unsynced_rows += 1;
+        self.unsynced_bytes += bytes.len();
+        if self.unsynced_rows >= SWEPT_SYNC_BATCH_ROWS
+            || self.unsynced_bytes >= SWEPT_SYNC_BATCH_BYTES
+        {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), CheckpointError> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if self.unsynced_rows == 0 && self.dir_synced {
+            return Ok(());
+        }
+        file.sync_all()
+            .map_err(|e| checkpoint_fs::error::io(e, "sync swept receipt", &self.rel))?;
+        if !self.dir_synced {
+            self.authority.sync_directory(&self.run_dir)?;
+            self.dir_synced = true;
+        }
+        self.unsynced_rows = 0;
+        self.unsynced_bytes = 0;
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), CheckpointError> {
+        self.sync()
+    }
+}
+
+/// Decoded rows of an append-only `swept.jsonl` file under the torn-final-line
+/// law (matching `checkpoint-integrity::receipts` and `JournalReader`).
+#[derive(Debug)]
+pub(crate) struct SweptRows {
+    pub rows: Vec<JsonObject>,
+    /// Raw intact lines (without trailing `\n`), in order.
+    pub intact_lines: Vec<String>,
+    /// Whether a torn final line (invalid UTF-8, malformed JSON, or non-object)
+    /// was dropped at EOF.
+    pub torn_tail: bool,
+}
+
+/// Parse `swept.jsonl` bytes: tolerates a torn FINAL non-empty line (a crash
+/// mid-append can cut the last line, even mid-codepoint), while refusing any
+/// invalid INTERIOR line.
+pub(crate) fn parse_swept_rows(bytes: &[u8], rel: &str) -> Result<SweptRows, CheckpointError> {
+    let non_empty: Vec<&[u8]> = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|slice| !slice.iter().all(u8::is_ascii_whitespace))
+        .collect();
+    let mut rows = Vec::with_capacity(non_empty.len());
+    let mut intact_lines = Vec::with_capacity(non_empty.len());
+    let mut torn_tail = false;
+    for (index, raw) in non_empty.iter().enumerate() {
+        let is_last = index + 1 == non_empty.len();
+        let text = match std::str::from_utf8(raw) {
+            Ok(text) => text.trim_end_matches('\r'),
+            Err(_) if is_last => {
+                torn_tail = true;
+                break;
+            }
+            Err(_) => {
+                return Err(refusal(
+                    "json/invalid-utf8",
+                    "input is not valid UTF-8",
+                    JsonObject::from([("path", JsonValue::from(rel))]),
+                ));
+            }
+        };
+        let parsed = match parse_plain_json(text) {
+            Ok(parsed) => parsed,
+            Err(_) if is_last => {
+                torn_tail = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(object) = parsed.into_object() else {
+            if is_last {
+                torn_tail = true;
+                break;
+            }
+            return Err(refusal(
+                "json/bad-shape",
+                "a GC swept receipt row must be an object",
+                JsonObject::from([("path", JsonValue::from(rel))]),
+            ));
+        };
+        rows.push(object);
+        intact_lines.push(text.to_string());
+    }
+    Ok(SweptRows {
+        rows,
+        intact_lines,
+        torn_tail,
+    })
+}
+
+/// Append one immutable row to a small, low-frequency receipt file
+/// (`heads.jsonl`, `receipt-overflow.jsonl`) by reading, extending, and
+/// durably replacing. High-volume `swept.jsonl` writes use [`SweptLog`]
+/// (`O_APPEND` with batched fsyncs) instead.
 pub(crate) fn append_row(
     authority: &PlatformRootedDir,
     rel: &str,
@@ -391,5 +538,127 @@ mod tests {
             assert!(super::is_already_exists_code(code));
         }
         assert!(!super::is_already_exists_code("EPERM"));
+    }
+
+    #[test]
+    fn swept_log_appends_in_place_without_rewriting_and_batches_syncs() {
+        let root = std::env::temp_dir().join(format!(
+            "gc-swept-append-{}-{}-{}",
+            std::process::id(),
+            {
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            },
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run = "gc-append-test";
+        let run_dir = root.join("gc").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let authority = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
+
+        let total = super::SWEPT_SYNC_BATCH_ROWS + 25;
+        let mut log = super::SweptLog::new(&authority, &format!("gc/{run}"));
+        let swept_path = run_dir.join("swept.jsonl");
+        assert!(!swept_path.exists(), "swept.jsonl is created lazily");
+
+        let mut initial_id = None;
+        for index in 0..total {
+            let id = format!("{index:064x}");
+            let row = checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+                (
+                    "record_type",
+                    checkpoint_format::JsonValue::from("checkpoint-gc-swept"),
+                ),
+                ("run", checkpoint_format::JsonValue::from(run)),
+                ("kind", checkpoint_format::JsonValue::from("blob")),
+                ("id", checkpoint_format::JsonValue::from(id.as_str())),
+                ("bytes", checkpoint_format::JsonValue::Int(42)),
+                ("present", checkpoint_format::JsonValue::Bool(true)),
+                (
+                    "at",
+                    checkpoint_format::JsonValue::from("2026-01-01T00:00:00.000Z"),
+                ),
+            ]));
+            log.append(row).unwrap();
+            if index == 0 || index == 10 || index == super::SWEPT_SYNC_BATCH_ROWS {
+                let file = std::fs::File::open(&swept_path).unwrap();
+                let current_id = checkpoint_fs::backend::file_id(&file).unwrap();
+                match initial_id {
+                    None => initial_id = Some(current_id),
+                    Some(expected) => assert_eq!(
+                        current_id, expected,
+                        "swept.jsonl inode must stay unchanged (append, not rewrite) at row {index}"
+                    ),
+                }
+            }
+        }
+        log.finish().unwrap();
+
+        let final_file = std::fs::File::open(&swept_path).unwrap();
+        assert_eq!(
+            checkpoint_fs::backend::file_id(&final_file).unwrap(),
+            initial_id.unwrap()
+        );
+        let entries: Vec<_> = std::fs::read_dir(&run_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["swept.jsonl".to_string()]);
+
+        let bytes = std::fs::read(&swept_path).unwrap();
+        let parsed = super::parse_swept_rows(&bytes, "gc/gc-append-test/swept.jsonl").unwrap();
+        assert!(!parsed.torn_tail);
+        assert_eq!(parsed.rows.len(), total);
+
+        // Existing reader in checkpoint-integrity reads the appended file cleanly.
+        let fs = checkpoint_integrity::receipts::StoreFs::open(&root);
+        let last_id = format!("{:064x}", total - 1);
+        let gone =
+            checkpoint_integrity::receipts::explain_missing_object(&fs, &root, "blob", &last_id);
+        assert_eq!(gone.state, checkpoint_integrity::receipts::GONE_RETIRED);
+        assert_eq!(gone.run.as_deref(), Some(run));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parse_swept_rows_tolerates_torn_final_line_and_refuses_interior_tear() {
+        let rel = "gc/r/swept.jsonl";
+        // Truncated JSON final line.
+        let torn_json = b"{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n{\"kind\":\"bl";
+        let parsed = super::parse_swept_rows(torn_json, rel).unwrap();
+        assert!(parsed.torn_tail);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(parsed.intact_lines.len(), 1);
+
+        // Split UTF-8 final line.
+        let torn_utf8 = b"{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n\xe2\x98";
+        let parsed = super::parse_swept_rows(torn_utf8, rel).unwrap();
+        assert!(parsed.torn_tail);
+        assert_eq!(parsed.rows.len(), 1);
+
+        // Interior malformed JSON must refuse.
+        let interior_json = b"{\"bad\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";
+        assert!(super::parse_swept_rows(interior_json, rel).is_err());
+
+        // Interior invalid UTF-8 must refuse.
+        let interior_utf8 = b"\xff\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";
+        assert_eq!(
+            super::parse_swept_rows(interior_utf8, rel)
+                .unwrap_err()
+                .code,
+            "json/invalid-utf8"
+        );
+
+        // Interior non-object JSON must refuse.
+        let interior_shape = b"123\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";
+        assert_eq!(
+            super::parse_swept_rows(interior_shape, rel)
+                .unwrap_err()
+                .code,
+            "json/bad-shape"
+        );
     }
 }

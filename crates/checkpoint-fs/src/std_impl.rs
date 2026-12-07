@@ -736,6 +736,22 @@ impl DirHandle for StdDir {
         Ok(File::from(fd))
     }
 
+    fn create_file_append(&self, name: &OsStr) -> io::Result<File> {
+        let fd = rustix::fs::openat(
+            &self.file,
+            name,
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(fd))
+    }
+
     fn create_file_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<File> {
         // One `openat`: the mode rides on the create (minus the umask).
         let fd = rustix::fs::openat(
