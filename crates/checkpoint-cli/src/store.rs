@@ -14,6 +14,12 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::store::StoreReader;
 
 pub const DEFAULT_STORE_DIR: &str = ".checkpoints";
+/// Name of the test-only clock override (`CHECKPOINT_RS_NOW_MS`, epoch
+/// milliseconds), kept as a public name for callers that set it in tests.
+/// It is read only in builds with the `test-seams` feature (see
+/// [`checkpoint_format::seam::test_now_ms`]); an unparseable value becomes
+/// NaN, and every consumer refuses a non-finite clock loudly.
+pub const NOW_VAR: &str = "CHECKPOINT_RS_NOW_MS";
 
 /// The injected clock: the `test-seams` hook (`CHECKPOINT_RS_NOW_MS`) when
 /// compiled in and set, else the wall clock.

@@ -725,11 +725,17 @@ fn pause_at_registered_point(name: &str) {
         } else {
             signal
         };
-        std::fs::write(
-            &signal,
-            format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n"),
-        )
-        .unwrap_or_else(|err| {
+        // The lock points have always announced the paused process's pid
+        // (drivers use it to identify the holder); the others never did.
+        let row = if LOCK_PAUSE_POINTS.contains(&name) {
+            format!(
+                "{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\",\"pid\":{}}}\n",
+                std::process::id()
+            )
+        } else {
+            format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n")
+        };
+        std::fs::write(&signal, row).unwrap_or_else(|err| {
             panic!("pause point {name}: cannot write engagement signal {signal}: {err}")
         });
     }

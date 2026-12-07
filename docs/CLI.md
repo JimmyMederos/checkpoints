@@ -144,8 +144,9 @@ working directory to the nearest directory that holds a `.checkpoints`.
 
 Two test hooks, `CHECKPOINT_ALLOW_TEST_HOOKS=1` and `CHECKPOINT_RS_PASSWD_FILE`
 (a file read in place of `/etc/passwd`), exist only in builds compiled with the
-off-by-default `test-seams` Cargo feature (used by the test suite). They are not
-compiled into normal, `--release`, or `--profile dist` binaries and are not an
+off-by-default `test-seams` Cargo feature (used by the test suite). Default
+builds, `--release` and `--profile dist` included, do not compile them in;
+building with `--features test-seams` or `--all-features` does. They are not an
 operator interface.
 
 ## `ckpt save`
