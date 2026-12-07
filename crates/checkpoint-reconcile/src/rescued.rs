@@ -51,6 +51,7 @@ struct Row {
 pub struct RescueDigests {
     arena: String,
     rows: Vec<Row>,
+    ignore: Option<checkpoint_capture::IgnoreSet>,
 }
 
 /// Windows compares names without regard to case; the table is keyed by the
@@ -97,12 +98,35 @@ impl RescueDigests {
     /// row that cannot be read is left out, which makes its path unrescued:
     /// refused, never trusted.
     pub fn from_payload(payload: &JsonValue) -> Self {
+        let ignore = payload
+            .as_object()
+            .and_then(|obj| obj.get("ignore"))
+            .and_then(JsonValue::as_object)
+            .and_then(|obj| {
+                let patterns: Vec<String> = obj
+                    .get("patterns")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if patterns.is_empty() {
+                    return None;
+                }
+                let source = obj
+                    .get("source")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                Some(checkpoint_capture::IgnoreSet::explicit(source, patterns))
+            });
         let Some(entries) = payload
             .as_object()
             .and_then(|payload| payload.get("entries"))
             .and_then(JsonValue::as_array)
         else {
-            return Self::empty();
+            return Self {
+                ignore,
+                ..Self::empty()
+            };
         };
         let mut arena = String::new();
         let mut rows: Vec<Row> = Vec::with_capacity(entries.len());
@@ -171,7 +195,11 @@ impl RescueDigests {
         rows.sort_unstable_by(|a, b| path_of(a).cmp(path_of(b)));
         rows.shrink_to_fit();
         arena.shrink_to_fit();
-        Self { arena, rows }
+        Self {
+            arena,
+            rows,
+            ignore,
+        }
     }
 
     /// Digest a tree as a rescue of it would record it, without keeping a
@@ -229,6 +257,69 @@ impl RescueDigests {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// True when the rescue's recorded ignore set matches `path` (so a new
+    /// rescue with the same ignore set will skip it again).
+    pub(crate) fn is_ignored(
+        &self,
+        path: &str,
+        apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    ) -> bool {
+        let Some(ignore) = &self.ignore else {
+            return false;
+        };
+        if let Some(policy) = apfs {
+            let scoped = ignore.clone().for_apfs(policy);
+            checkpoint_capture::ignore::is_ignored(path, &scoped)
+        } else {
+            checkpoint_capture::ignore::is_ignored(path, ignore)
+        }
+    }
+
+    /// On a case-insensitive destination, if the rescue holds a different
+    /// spelling of `path` that names the same entry under the destination's
+    /// own comparison (APFS on case-insensitive APFS; NTFS fold on other
+    /// case-insensitive destinations), return that rescued spelling.
+    /// Returns `None` on case-sensitive destinations.
+    pub(crate) fn find_case_variant(
+        &self,
+        path: &str,
+        case_insensitive: bool,
+        apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    ) -> Option<&str> {
+        if let Some(policy) = apfs {
+            if !policy.folds_case() {
+                return None;
+            }
+            return self
+                .rows
+                .iter()
+                .map(|row| self.row_path(row))
+                .find(|&candidate| candidate != path && apfs_same_path(policy, candidate, path));
+        }
+        if !case_insensitive {
+            return None;
+        }
+        let folded = checkpoint_fs::ntfs::fold_for_ntfs(path);
+        self.rows
+            .iter()
+            .map(|row| self.row_path(row))
+            .find(|&candidate| {
+                candidate != path && checkpoint_fs::ntfs::fold_for_ntfs(candidate) == folded
+            })
+    }
+}
+
+fn apfs_same_path(policy: checkpoint_fs::apfs::ApfsNamePolicy, a: &str, b: &str) -> bool {
+    let mut a_parts = a.split('/');
+    let mut b_parts = b.split('/');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(ap), Some(bp)) if policy.same_component(ap, bp) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 

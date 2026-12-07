@@ -14,6 +14,8 @@ mod load;
 mod load_edges;
 #[path = "file_verbs/resolve.rs"]
 mod resolve;
+#[path = "file_verbs/restore_swaps.rs"]
+mod restore_swaps;
 #[path = "file_verbs/support.rs"]
 mod support;
 #[path = "file_verbs/take.rs"]

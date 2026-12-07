@@ -513,19 +513,25 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             .then(a.path.cmp(&b.path))
     });
     for o in oranked.iter().take(10) {
-        lines.push(format!(
-            "  overwrite {} ({} bytes lost{}, {} bytes restored)",
-            o.path,
-            o.bytes_at_risk,
-            if o.is_link {
-                ", a link replaced by a file"
-            } else {
-                ""
-            },
-            o.new_size
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "?".to_string()),
-        ));
+        let line = match (o.is_link, o.new_size) {
+            (false, Some(n)) => format!(
+                "  overwrite {} ({} bytes lost, {n} bytes restored)",
+                o.path, o.bytes_at_risk
+            ),
+            (true, Some(n)) => format!(
+                "  overwrite {} ({} bytes lost, a link replaced by a file, {n} bytes restored)",
+                o.path, o.bytes_at_risk
+            ),
+            (false, None) => format!(
+                "  overwrite {} ({} bytes lost, replaced by a link)",
+                o.path, o.bytes_at_risk
+            ),
+            (true, None) => format!(
+                "  overwrite {} ({} bytes lost, a link replaced by a link)",
+                o.path, o.bytes_at_risk
+            ),
+        };
+        lines.push(line);
     }
     if overwrite_count > 10 {
         lines.push(format!(

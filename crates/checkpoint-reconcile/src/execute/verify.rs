@@ -9,7 +9,12 @@
 //! volume reported and did not keep) leaves the record in place, at the phase
 //! it reached, and `--continue`/`--abort` can be run again.
 
+use std::collections::{HashMap, HashSet};
+
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::apfs::ApfsNamePolicy;
+use checkpoint_fs::ntfs::fold_for_ntfs;
+use checkpoint_fs::{EntryKind, PlatformRootedDir};
 
 use super::{refuse, Site};
 use crate::announce::ManifestEntry;
@@ -28,6 +33,128 @@ fn unverified(path: &str, what: &str) -> CheckpointError {
     )
 }
 
+fn entry_kind(entry: &ManifestEntry) -> EntryKind {
+    match entry {
+        ManifestEntry::File { .. } => EntryKind::File,
+        ManifestEntry::Link { .. } => EntryKind::Symlink,
+    }
+}
+
+/// Paths legitimately present after a restore that replaced entries in
+/// `delete_paths` with new manifest entries:
+/// - implicit directories created for writes (e.g. file `a` deleted, `a/b` written);
+/// - case-only renamed entries on case-insensitive volumes off APFS (Windows
+///   `README` deleted, `readme` written);
+/// - non-directory leaves written at an ancestor of a deleted path during an
+///   `--abort` (e.g. `a/b` deleted, `a/` removed, file or link `a` restored).
+enum RecreatedPaths<'a> {
+    Apfs {
+        observed: ObservedPaths,
+        entries: HashMap<&'a str, EntryKind>,
+    },
+    Exact {
+        dirs: HashSet<&'a str>,
+        entries: HashMap<&'a str, EntryKind>,
+    },
+    Folded {
+        dirs: HashSet<String>,
+        entries: HashMap<String, (&'a str, EntryKind)>,
+    },
+}
+
+impl<'a> RecreatedPaths<'a> {
+    fn new(
+        apfs: Option<ApfsNamePolicy>,
+        case_insensitive: bool,
+        writable: &[&'a ManifestEntry],
+    ) -> Self {
+        if let Some(policy) = apfs {
+            let observed = ObservedPaths::new(policy, writable.iter().map(|e| e.path()));
+            let entries = writable
+                .iter()
+                .map(|entry| (entry.path(), entry_kind(entry)))
+                .collect();
+            return Self::Apfs { observed, entries };
+        }
+        if case_insensitive {
+            let mut dirs = HashSet::new();
+            let mut entries = HashMap::with_capacity(writable.len());
+            for entry in writable {
+                let path = entry.path();
+                for (at, _) in path.match_indices('/') {
+                    dirs.insert(fold_for_ntfs(&path[..at]));
+                }
+                entries.insert(fold_for_ntfs(path), (path, entry_kind(entry)));
+            }
+            return Self::Folded { dirs, entries };
+        }
+        let mut dirs = HashSet::new();
+        let mut entries = HashMap::with_capacity(writable.len());
+        for entry in writable {
+            let path = entry.path();
+            for (at, _) in path.match_indices('/') {
+                dirs.insert(&path[..at]);
+            }
+            entries.insert(path, entry_kind(entry));
+        }
+        Self::Exact { dirs, entries }
+    }
+
+    fn contains_directory(&self, path: &str) -> bool {
+        match self {
+            Self::Apfs { observed, .. } => observed.contains_directory(path),
+            Self::Exact { dirs, .. } => dirs.contains(path),
+            Self::Folded { dirs, .. } => dirs.contains(&fold_for_ntfs(path)),
+        }
+    }
+
+    /// On a case-insensitive volume off APFS (Windows), a case-only rename
+    /// puts the old spelling (`README`) in `delete_paths` and the new spelling
+    /// (`readme`) in `entries`. Looking up `README` afterwards finds the new
+    /// entry of the expected kind; the write-verification loop verifies its
+    /// bytes or link target right after.
+    fn is_replaced_case_variant(&self, path: &str, kind: EntryKind) -> bool {
+        match self {
+            Self::Folded { entries, .. } => entries
+                .get(&fold_for_ntfs(path))
+                .is_some_and(|&(entry_path, entry_kind)| entry_path != path && entry_kind == kind),
+            Self::Apfs { .. } | Self::Exact { .. } => false,
+        }
+    }
+
+    /// True when `path` cannot be traversed (`fs/type-mismatch`) because a
+    /// proper ancestor was replaced by a writable non-directory manifest entry
+    /// (for example `--abort` removing `a/b` and `a/` to put file `a` back).
+    /// The write-verification loop verifies that ancestor's content right after.
+    fn replaced_by_ancestor_leaf(&self, rooted: &PlatformRootedDir, path: &str) -> bool {
+        for (at, _) in path.match_indices('/') {
+            let ancestor = &path[..at];
+            let matched = match self {
+                Self::Apfs { observed, entries } => observed
+                    .find(ancestor)
+                    .ok()
+                    .flatten()
+                    .and_then(|found| entries.get(found.as_str()).map(|&kind| (found, kind))),
+                Self::Exact { entries, .. } => entries
+                    .get(ancestor)
+                    .map(|&kind| (ancestor.to_string(), kind)),
+                Self::Folded { entries, .. } => entries
+                    .get(&fold_for_ntfs(ancestor))
+                    .map(|&(entry_path, kind)| (entry_path.to_string(), kind)),
+            };
+            if let Some((leaf_path, expected_kind)) = matched {
+                if matches!(
+                    rooted.metadata(&leaf_path),
+                    Ok(Some(meta)) if meta.kind == expected_kind
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Look at every path the plan says it deleted or wrote and confirm the tree
 /// now agrees. Paths a boundary kept out of the plan's reach are skipped, as
 /// the write pass skips them.
@@ -44,36 +171,54 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         !site.skipped_writes.contains(path)
     };
-    let recreated_dirs = site
-        .authority
-        .apfs_names()
-        .filter(|_| !site.plan.delete_paths.is_empty())
-        .map(|apfs| {
-            let writes = site
+    {
+        let case_insensitive_non_apfs = site.authority.apfs_names().is_none()
+            && site.authority.name_semantics().case_insensitive;
+        let mut recreated: Option<RecreatedPaths<'_>> = None;
+        let build_recreated = || {
+            let writable: Vec<&ManifestEntry> = site
                 .plan
                 .entries
                 .iter()
-                .map(ManifestEntry::path)
-                .filter(|path| is_writable(path));
-            ObservedPaths::new(apfs, writes)
-        });
-    for path in &site.plan.delete_paths {
-        match site.rooted.metadata(path) {
-            Ok(None) => {}
-            Ok(Some(meta))
-                if meta.kind == checkpoint_fs::EntryKind::Dir
-                    && recreated_dirs.as_ref().is_some_and(|dirs| {
-                        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-                        VERIFICATION_DIRECTORY_LOOKUPS
-                            .with(|lookups| lookups.set(lookups.get() + 1));
-                        dirs.contains_directory(path)
-                    }) => {}
-            Ok(Some(_)) => return Err(unverified(path, "is still there")),
-            Err(e) => {
-                return Err(unverified(
-                    path,
-                    &format!("could not be looked at ({})", e.code),
-                ))
+                .filter(|entry| is_writable(entry.path()))
+                .collect();
+            RecreatedPaths::new(
+                site.authority.apfs_names(),
+                site.authority.name_semantics().case_insensitive,
+                &writable,
+            )
+        };
+        for path in &site.plan.delete_paths {
+            match site.rooted.metadata(path) {
+                Ok(None) => {}
+                Ok(Some(meta)) if meta.kind == EntryKind::Dir => {
+                    let paths = recreated.get_or_insert_with(&build_recreated);
+                    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                    VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+                    if !paths.contains_directory(path)
+                        && !(case_insensitive_non_apfs
+                            && paths.is_replaced_case_variant(path, meta.kind))
+                    {
+                        return Err(unverified(path, "is still there"));
+                    }
+                }
+                Ok(Some(meta))
+                    if case_insensitive_non_apfs
+                        && recreated
+                            .get_or_insert_with(&build_recreated)
+                            .is_replaced_case_variant(path, meta.kind) => {}
+                Ok(Some(_)) => return Err(unverified(path, "is still there")),
+                Err(e)
+                    if e.code == "fs/type-mismatch"
+                        && recreated
+                            .get_or_insert_with(&build_recreated)
+                            .replaced_by_ancestor_leaf(site.rooted, path) => {}
+                Err(e) => {
+                    return Err(unverified(
+                        path,
+                        &format!("could not be looked at ({})", e.code),
+                    ))
+                }
             }
         }
     }
@@ -88,7 +233,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
 }
 
 pub(super) fn verify_entry(
-    rooted: &checkpoint_fs::PlatformRootedDir,
+    rooted: &PlatformRootedDir,
     entry: &ManifestEntry,
     rel: &str,
 ) -> Result<(), CheckpointError> {
@@ -104,7 +249,7 @@ pub(super) fn verify_entry(
             // The Windows backend creates links but cannot read a target
             // back (W10). What it can see is checked: a link is there.
             Err(e) if e.code == "fs/link-unsupported" => match rooted.metadata(rel) {
-                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Symlink => Ok(()),
+                Ok(Some(meta)) if meta.kind == EntryKind::Symlink => Ok(()),
                 Ok(None) => Err(unverified(rel, "is missing")),
                 _ => Err(unverified(rel, "is not the link it should be")),
             },
@@ -119,4 +264,99 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     pub(super) static VERIFICATION_DIRECTORY_LOOKUPS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str) -> ManifestEntry {
+        ManifestEntry::File {
+            path: path.to_string(),
+            digest: "0".repeat(64),
+            size: 1,
+            mode: None,
+        }
+    }
+
+    fn link(path: &str) -> ManifestEntry {
+        ManifestEntry::Link {
+            path: path.to_string(),
+            target: "target".to_string(),
+        }
+    }
+
+    #[test]
+    fn exact_recreated_paths_match_only_exact_parent_dirs() {
+        let entries = [file("a/b/c"), link("dir/ln")];
+        let refs: Vec<_> = entries.iter().collect();
+        let recreated = RecreatedPaths::new(None, false, &refs);
+        assert!(recreated.contains_directory("a"));
+        assert!(recreated.contains_directory("a/b"));
+        assert!(recreated.contains_directory("dir"));
+        assert!(!recreated.contains_directory("A"));
+        assert!(!recreated.contains_directory("a/b/c"));
+        assert!(!recreated.contains_directory("other"));
+        assert!(!recreated.is_replaced_case_variant("A/B/C", EntryKind::File));
+    }
+
+    #[test]
+    fn folded_recreated_paths_handle_windows_case_folded_dirs_and_case_only_renames() {
+        let entries = [
+            file("Dir/sub/b"),
+            file("readme"),
+            file("\u{3b1}\u{3c3}/x"),
+            link("sym"),
+        ];
+        let refs: Vec<_> = entries.iter().collect();
+        let recreated = RecreatedPaths::new(None, true, &refs);
+
+        // Case-folded file->directory swaps (ASCII + NTFS Unicode fold).
+        assert!(recreated.contains_directory("dir"));
+        assert!(recreated.contains_directory("DIR"));
+        assert!(recreated.contains_directory("dir/SUB"));
+        assert!(recreated.contains_directory("\u{391}\u{3a3}"));
+        assert!(!recreated.contains_directory("other"));
+
+        // Case-only file rename: `README` deleted, `readme` written.
+        assert!(recreated.is_replaced_case_variant("README", EntryKind::File));
+        assert!(!recreated.is_replaced_case_variant("README", EntryKind::Symlink));
+        // Exact same spelling is not a case-variant rename.
+        assert!(!recreated.is_replaced_case_variant("readme", EntryKind::File));
+        // Case-only link rename.
+        assert!(recreated.is_replaced_case_variant("SYM", EntryKind::Symlink));
+        assert!(!recreated.is_replaced_case_variant("SYM", EntryKind::File));
+    }
+
+    #[test]
+    fn ancestor_leaf_check_accepts_replaced_file_or_link_and_rejects_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-verify-ancestor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"original").unwrap();
+        std::fs::create_dir_all(dir.join("still_dir")).unwrap();
+        let rooted = PlatformRootedDir::open(&dir).unwrap();
+
+        let entries = [file("a"), file("still_dir")];
+        let refs: Vec<_> = entries.iter().collect();
+
+        let exact = RecreatedPaths::new(None, false, &refs);
+        assert!(exact.replaced_by_ancestor_leaf(&rooted, "a/b"));
+        assert!(exact.replaced_by_ancestor_leaf(&rooted, "a/sub/c"));
+        assert!(!exact.replaced_by_ancestor_leaf(&rooted, "A/b"));
+        assert!(!exact.replaced_by_ancestor_leaf(&rooted, "still_dir/b"));
+        assert!(!exact.replaced_by_ancestor_leaf(&rooted, "other/b"));
+
+        let folded = RecreatedPaths::new(None, true, &refs);
+        assert!(folded.replaced_by_ancestor_leaf(&rooted, "A/b"));
+        assert!(!folded.replaced_by_ancestor_leaf(&rooted, "STILL_DIR/b"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

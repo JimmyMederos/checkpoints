@@ -126,7 +126,7 @@ pub(crate) fn phase_write_pass(
                 target: target.clone(),
             };
             paths.apply_write(rel, &effect, |before_effect| {
-                let replace_guard = replace_guard(site, destination)?;
+                let replace_guard = replace_guard(site, intent, destination)?;
                 site.authority
                     .publish_effect(
                         &&NoBlobsAtThisSite,
@@ -183,8 +183,9 @@ pub(crate) fn phase_write_pass(
         } else {
             1
         };
+        let intent_ref: &RestoreIntent = intent;
         let results = crate::engine::run_pool(&run, threads, |entry| {
-            let result = write_one_file(site, &paths, blobs, entry);
+            let result = write_one_file(site, intent_ref, &paths, blobs, entry);
             let failed = result.is_err();
             (result, failed)
         });
@@ -322,11 +323,18 @@ fn half_done_refusal(site: &Site<'_>, error: &CheckpointError) -> Option<Checkpo
 /// name, H133).
 fn replace_guard<'s>(
     site: &'s Site<'_>,
+    intent: &'s RestoreIntent,
     rel: &'s str,
 ) -> Result<impl Fn(Existing<'_>) -> Result<(), CheckpointError> + 's, CheckpointError> {
     let rescued = site.rescued.ok_or_else(no_rescue_table)?;
+    let advice = super::rescue_check::AdviceContext {
+        resolve_with: &site.resolve_with,
+        intent: Some((intent, site.control_dir)),
+        case_insensitive: site.authority.name_semantics().case_insensitive,
+        apfs: site.authority.apfs_names(),
+    };
     Ok(move |existing: Existing<'_>| {
-        super::rescue_check::check(rescued, rel, existing, "replace", &site.resolve_with)
+        super::rescue_check::check(rescued, rel, existing, "replace", advice)
     })
 }
 
@@ -369,6 +377,7 @@ fn run_is_disjoint(run: &[&ManifestEntry]) -> bool {
 /// pool inline, so the seam still sees one effect at a time).
 fn write_one_file(
     site: &Site<'_>,
+    intent: &RestoreIntent,
     paths: &EffectPaths<'_>,
     blobs: Option<&BlobReader>,
     entry: &ManifestEntry,
@@ -447,7 +456,7 @@ fn write_one_file(
         claimed_mode: *mode,
     };
     paths.apply_write(entry.path(), &effect, |before_effect| {
-        let replace_guard = replace_guard(site, rel)?;
+        let replace_guard = replace_guard(site, intent, rel)?;
         site.authority
             .publish_effect(
                 &&CasBlobs(blob_reader),
