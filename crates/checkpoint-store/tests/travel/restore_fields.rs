@@ -515,11 +515,21 @@ fn undo_delete_restores_v10_mismatched_name_and_legacy_shapes_without_blocking_s
         canonicalize(&JsonValue::Object(legacy)).unwrap(),
     )
     .unwrap();
-    delete_head(
+    // A truthy legacy `promoted: 1` pins the head (H184): deleting it takes
+    // force.
+    let refused = delete_head(
         &store.publisher(),
         || FIXED_MS + 50_000,
         "legacy-shape",
         false,
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "head/delete-promoted");
+    delete_head(
+        &store.publisher(),
+        || FIXED_MS + 50_000,
+        "legacy-shape",
+        true,
     )
     .unwrap();
     undo(&store.publisher(), || FIXED_MS + 55_000, false).unwrap();

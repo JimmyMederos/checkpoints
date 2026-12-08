@@ -86,7 +86,7 @@ import { fileURLToPath } from "node:url";
 // retired); name a checkout of it explicitly.
 if (!process.env.CHECKPOINT_JS_ORACLE) {
   console.error("set CHECKPOINT_JS_ORACLE to a checkout of the frozen JS engine (packages/checkpoint-engine is no longer in this repository)");
-  process.exit(2);
+  process.exit(1);
 }
 const ENGINE_URL = new URL("src/index.mjs", `file://${process.env.CHECKPOINT_JS_ORACLE.replace(/\/?$/, "/")}`);
 const engine = await import(ENGINE_URL.href);
@@ -1305,11 +1305,13 @@ async function writeProvenance(outRoot, results) {
   const lines = [];
   lines.push("# Conformance corpus provenance");
   lines.push("");
-  lines.push("Regenerate from the repo root:");
+  lines.push("Regenerate from the repo root, with `CHECKPOINT_JS_ORACLE` naming a checkout");
+  lines.push("of the frozen JS engine at the pinned commit below (its directory holding");
+  lines.push("`src/index.mjs`):");
   lines.push("");
   lines.push("```");
-  lines.push("node checkpoint-conformance/gen/generate.mjs");
-  lines.push("node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof");
+  lines.push("CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs");
+  lines.push("CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof");
   lines.push("```");
   lines.push("");
   lines.push("## Engine provenance (pinned)");

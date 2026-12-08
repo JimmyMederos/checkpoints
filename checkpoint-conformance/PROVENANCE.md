@@ -1,10 +1,12 @@
 # Conformance corpus provenance
 
-Regenerate from the repo root:
+Regenerate from the repo root, with `CHECKPOINT_JS_ORACLE` naming a checkout
+of the frozen JS engine at the pinned commit below (its directory holding
+`src/index.mjs`):
 
 ```
-node checkpoint-conformance/gen/generate.mjs
-node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof
+CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs
+CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof
 ```
 
 ## Engine provenance (pinned)

@@ -81,7 +81,9 @@ Rules:
 - L2. Path joins stay root-contained: no symlink following and no `..`. The
   engine is handed one store directory and never searches for another; the
   CLI finds it with `--store` or by walking up from the working directory to
-  the nearest `.checkpoints` (HAZARDS.md, "Finding the project"). Head names
+  the nearest `.checkpoints`, within the limits and workspace-marker routing
+  described in HAZARDS.md, "Finding the project" (it never leaves a
+  filesystem or looks above the home directory's parent). Head names
   refuse `..`; object and record ids are hex-only so `..` cannot be
   constructed.
 - L3. Object path `objects/<hh>/<64-hex>`, record path
@@ -812,10 +814,12 @@ would reopen it.
   note on stderr so recovery of healthy checkpoints is not blocked. Where a
   malformed name sits decides how `--list` classifies it: inside a directory,
   a UTF-8 name ending in `.json` whose stem is not a lowercase 64-hex id is
-  damaged, but a non-UTF-8 name (even one ending in `.json`) is not read as a
-  record name and is skipped; directly under `records/`, only a plain
-  `<64-hex>.json` file is a candidate record, and any other plain file (an
-  uppercase or `-copy` name included) is a stray and is skipped. None of this
+  damaged (except an AppleDouble `._*.json`, which is skipped), but a
+  non-UTF-8 name (even one ending in `.json`) is not read as a record name and
+  is skipped; directly under `records/`, only a plain `<64-hex>.json` file is a
+  candidate record, a plain file occupying a 2-hex shard name is damaged (as
+  above), and any other plain file (an uppercase or `-copy` name included) is
+  a stray and is skipped. None of this
   changes which record is recovered. Tests:
   `recover/tests/damaged_records.rs` (including
   `damaged_records/fallback_and_prefix.rs` and

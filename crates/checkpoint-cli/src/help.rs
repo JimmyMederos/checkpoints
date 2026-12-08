@@ -784,7 +784,12 @@ session). Exits with the command's exit code.",
         name: "ws release",
         group: Group::Workspaces,
         summary: "say a workspace's agent is done with it",
-        usage: &["ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"],
+        usage: &[if cfg!(target_os = "macos") {
+            // macOS selects only by exact name or id (#79).
+            "ckpt ws release <name|id> [--undo] [--store <dir>] [--json]"
+        } else {
+            "ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"
+        }],
         about: workspace::RELEASE_ABOUT,
         flags: &[("--undo", "the workspace is in use again: not released")],
         exit: "",

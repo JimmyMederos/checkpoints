@@ -476,18 +476,20 @@ impl Row {
         }
     }
 
-    /// A fork row loses BOTH sides together. Dropping one side of a diverged
-    /// file and keeping the other would render a conflict as a one-sided edit
+    /// A fork row loses BOTH sides' lines together. Dropping one side of a
+    /// diverged file and keeping the other would render a conflict as a
+    /// one-sided edit. A side that has no lines to drop (a binary or
+    /// too-large side) keeps its own diagnostic rather than a budget notice
+    /// (#76).
     /// MUTANT:fork-budget-drops-one-side-of-a-conflict
     pub(crate) fn strip_hunks(&mut self) {
         match &mut self.body {
             RowBody::TwoWay { holder, .. } => holder.strip(),
             RowBody::Fork { a, b, .. } => {
-                if let Some(a) = a {
-                    a.strip();
-                }
-                if let Some(b) = b {
-                    b.strip();
+                for side in [a, b].into_iter().flatten() {
+                    if side.carries_hunks() {
+                        side.strip();
+                    }
                 }
             }
         }

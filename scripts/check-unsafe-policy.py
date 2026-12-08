@@ -103,6 +103,22 @@ ALLOWED = {
 }
 
 
+def preamble_attributes(code):
+    """The crate-level inner attributes (`#![...]`) that open a source file,
+    before its first item. Comments are already gone from `code`."""
+    index = 0
+    while code[index:index + 3] == ["#", "!", "["]:
+        depth = 0
+        for end in range(index + 2, len(code)):
+            depth += {"[": 1, "]": -1}.get(code[end], 0)
+            if depth == 0:
+                break
+        else:
+            return
+        yield code[index:end + 1]
+        index = end + 1
+
+
 def check_source(path, code):
     expected_count = UNSAFE_COUNTS.get(path, 0)
     count = code.count("unsafe")
@@ -132,6 +148,14 @@ def check_source(path, code):
 
 
 def self_test():
+    forbid = list(tokens("#![forbid(unsafe_code)]"))
+    assert forbid in list(preamble_attributes(list(tokens(
+        "//! doc\n#![doc = \"x\"]\n#![forbid(unsafe_code)]\nfn main() {}"
+    ))))
+    # A nested inner attribute does not cover the crate.
+    assert forbid not in list(preamble_attributes(list(tokens(
+        "fn main() {}\nmod inner { #![forbid(unsafe_code)] }"
+    ))))
     quoted_shebang = '#!/bin/tool "open\nunsafe fn extra() {}\nconst TEXT: &str = "x";'
     assert list(check_source("src/fixture.rs", list(tokens(quoted_shebang)))) == [
         "src/fixture.rs: found 1 unsafe uses, expected 0"
@@ -190,17 +214,14 @@ def main():
             code = list(tokens(source.read_bytes().decode("utf-8")))
             failures.extend(check_source(path, code))
             # Library and binary roots (#75): a binary root that skipped
-            # the attribute could hold unsafe the compiler never refuses.
+            # the attribute could hold unsafe the compiler never refuses. The
+            # attribute must sit in the crate preamble, not in a nested module.
             if re.fullmatch(
-                r"checkpoint-conformance/src/(lib|bin/[^/]+)\.rs", path
-            ) or re.fullmatch(r"crates/[^/]+/src/(lib|main|bin/[^/]+)\.rs", path):
+                r"(crates/[^/]+|checkpoint-conformance)/src/(lib|main|bin/[^/]+)\.rs", path
+            ):
                 lint = "deny" if path == "crates/checkpoint-fs/src/lib.rs" else "forbid"
                 required = list(tokens(f"#![{lint}(unsafe_code)]"))
-                if not any(
-                    code[i:i + len(required)] == required
-                    for i, token in enumerate(code)
-                    if token == "#"
-                ):
+                if required not in list(preamble_attributes(code)):
                     failures.append(f"{path}: missing #![{lint}(unsafe_code)]")
     for path in sorted(UNSAFE_COUNTS.keys() - seen):
         failures.append(f"{path}: unsafe allowlist entry names a missing file")

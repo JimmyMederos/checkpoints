@@ -271,7 +271,11 @@ pub(crate) fn validate_registry_args(parsed: &ParsedArgs) -> Result<(), CliError
             "ws path takes exactly one workspace",
         ),
         "release" => (
-            Some("ws release takes the workspace to release: a name, an id or a path"),
+            Some(if cfg!(target_os = "macos") {
+                "ws release takes the workspace to release: its exact name or id"
+            } else {
+                "ws release takes the workspace to release: a name, an id or a path"
+            }),
             "ws release takes exactly one workspace",
         ),
         _ => unreachable!("registry argument validation is only for list, path and release"),

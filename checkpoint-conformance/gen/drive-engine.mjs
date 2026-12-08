@@ -26,7 +26,7 @@ import process from "node:process";
 // retired); name a checkout of it explicitly.
 if (!process.env.CHECKPOINT_JS_ORACLE) {
   console.error("set CHECKPOINT_JS_ORACLE to a checkout of the frozen JS engine (packages/checkpoint-engine is no longer in this repository)");
-  process.exit(2);
+  process.exit(1);
 }
 const ENGINE_URL = new URL("src/index.mjs", `file://${process.env.CHECKPOINT_JS_ORACLE.replace(/\/?$/, "/")}`);
 const {
@@ -49,7 +49,7 @@ function emit(line) {
 
 function fail(message) {
   console.error(`drive-engine: ${message}`);
-  process.exit(2);
+  process.exit(1);
 }
 
 function errorCode(error) {
