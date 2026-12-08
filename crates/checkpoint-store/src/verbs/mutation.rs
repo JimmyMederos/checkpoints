@@ -200,7 +200,10 @@ pub fn rescue_head_name<F: VerbClock>(
     if !heads.exists(first)? {
         return Ok(first.to_string());
     }
-    let error_base = first.to_string();
+    // The refusal names the base the LAST candidate used: for a basis whose
+    // first name fits unhashed but whose higher suffixes do not, that is the
+    // hashed base, not the one the first candidate used.
+    let mut error_base = first.to_string();
     // for (counter = 2; counter < 1000; counter++).
     for counter in 2..REWIND_CONFIRM_LIMIT {
         let suffix = format!("-{counter}");
@@ -213,6 +216,7 @@ pub fn rescue_head_name<F: VerbClock>(
         if !heads.exists(&candidate)? {
             return Ok(candidate);
         }
+        error_base = base_for_suffix.to_string();
     }
     Err(refusal(
         "head/name-exhausted",

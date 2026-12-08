@@ -236,6 +236,20 @@ fn a_workspace_rescue_with_an_unreadable_age_is_reported_not_closed() {
     let report = rescue_report(&done);
     assert!(names(&report, "closed").is_empty());
     assert_eq!(names(&report, "outside_bound"), vec!["ws-00000000000000dd"]);
+    // An unreadable age is `malformed-head`; `bad-name` is kept for a name
+    // outside the head-name rule.
+    let reason = report
+        .as_object()
+        .unwrap()
+        .get("outside_bound")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .as_object()
+        .unwrap()
+        .get("reason")
+        .cloned();
+    assert_eq!(reason, Some(JsonValue::from("malformed-head")));
     assert!(head_exists(&root, "ws-00000000000000dd"));
     std::fs::remove_dir_all(root).unwrap();
 }

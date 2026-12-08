@@ -300,7 +300,7 @@ pub(crate) fn plan_with_pins(
             if assert_head_name(name).is_err() {
                 outside_bound.push(OutsideBound {
                     name: name.to_string(),
-                    reason: "malformed-head",
+                    reason: "bad-name",
                 });
                 continue;
             }
@@ -337,7 +337,7 @@ pub(crate) fn plan_with_pins(
             // than wedging GC on every run.
             outside_bound.push(OutsideBound {
                 name: name.to_string(),
-                reason: "malformed-head",
+                reason: "bad-name",
             });
             continue;
         }
