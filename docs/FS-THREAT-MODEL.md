@@ -318,9 +318,12 @@ never a crossing missed).
   fsync fails so retries do not skip the barrier; macOS promotions continue to
   sync all proper destination ancestors after the rename). A batched save on
   Linux (`PublishBatch`) creates every shard a chunk of loose objects needs
-  first, then syncs each touched parent (`objects/`) once for the chunk,
-  still before any rename into those shards, and removes every shard it
-  created if a `mkdir` or that barrier fails (#82). Once a shard
+  first, then syncs each touched parent (`objects/`, told apart by the
+  identity of the handle each `mkdir` ran under) once for the chunk, still
+  before any rename into those shards. A `mkdir` that fails part way still
+  syncs and keeps the shards already made; a failed barrier removes every
+  shard the chunk created, through the handle it was created under (#82).
+  Once a shard
   directory exists, subsequent new and reused publications on Linux sync only
   the destination shard and `tmp/` (reused publications and interrupted-GC
   recovery retries sync the destination directory and `tmp/` on Linux, plus
@@ -354,6 +357,7 @@ never a crossing missed).
   `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`,
   `store/src/publish/tests.rs :: a_batch_creating_many_shards_syncs_objects_once_per_chunk`,
   `a_failed_shard_barrier_removes_the_chunks_new_shards_and_a_retry_succeeds`,
+  `a_mkdir_failure_part_way_keeps_the_directories_already_created_and_synced`,
   `durable_write_syncs_created_parents_at_mkdir_on_macos` (macOS APFS);
   `store/src/record/tests.rs :: interrupted_creation_after_mkdir_has_already_synced_shard_parent`,
   `failed_parent_sync_at_mkdir_refuses_before_rename_and_retries_cleanly`;

@@ -552,11 +552,25 @@ fn a_batch_creating_many_shards_syncs_objects_once_per_chunk() {
     assert_eq!(blobs.len(), 32);
 
     let objects_syncs = Arc::new(Mutex::new(0usize));
+    // At the first `objects/` barrier every new shard exists and is still
+    // empty: created first, synced, and only then renamed into.
+    let first_barrier_ok = Arc::new(Mutex::new(None));
     let _hook = observe({
         let objects_syncs = Arc::clone(&objects_syncs);
+        let first_barrier_ok = Arc::clone(&first_barrier_ok);
+        let objects_dir = objects_dir.clone();
+        let shards = shards.clone();
         move |dir| {
             if dir == objects_id {
-                *objects_syncs.lock().unwrap() += 1;
+                let mut count = objects_syncs.lock().unwrap();
+                if *count == 0 {
+                    let all_empty = shards.iter().all(|shard| {
+                        std::fs::read_dir(objects_dir.join(shard))
+                            .is_ok_and(|mut entries| entries.next().is_none())
+                    });
+                    *first_barrier_ok.lock().unwrap() = Some(all_empty);
+                }
+                *count += 1;
             }
             Ok(())
         }
@@ -573,6 +587,7 @@ fn a_batch_creating_many_shards_syncs_objects_once_per_chunk() {
     // One barrier for the chunk's 32 new shard entries, one in the final
     // directory barriers (main: 32 + 1).
     assert_eq!(*objects_syncs.lock().unwrap(), 2);
+    assert_eq!(*first_barrier_ok.lock().unwrap(), Some(true));
     let blobs_reader = pubr.blob_reader().unwrap();
     for (receipt, bytes) in receipts.iter().zip(&blobs) {
         assert_eq!(blobs_reader.read_bytes(&receipt.hash).unwrap(), *bytes);
@@ -628,6 +643,48 @@ fn a_failed_shard_barrier_removes_the_chunks_new_shards_and_a_retry_succeeds() {
     }
 }
 
+/// `ensure_dirs_for_publish` failing part way (a later path runs into a
+/// regular file) still syncs the parent of the directories it already made
+/// and keeps them, as creating them one at a time left them (#82).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mkdir_failure_part_way_keeps_the_directories_already_created_and_synced() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let root = TempRoot::new();
+    let objects_dir = root.0.join("objects");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    std::fs::write(objects_dir.join("zz"), b"not a directory").unwrap();
+    let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let rooted = StdRootedDir::open(&root.0).unwrap();
+
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let _hook = observe({
+        let syncs = Arc::clone(&syncs);
+        move |dir| {
+            if dir == objects_id {
+                syncs.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    });
+    let rels: Vec<String> = ["objects/aa", "objects/ab", "objects/zz/deeper"]
+        .map(String::from)
+        .to_vec();
+    rooted
+        .ensure_dirs_for_publish(&rels)
+        .expect_err("objects/zz is a file");
+    assert_eq!(
+        syncs.load(Ordering::SeqCst),
+        1,
+        "one barrier for what was made"
+    );
+    assert!(objects_dir.join("aa").is_dir() && objects_dir.join("ab").is_dir());
+}
+
 /// macOS: `durable_write` that creates its parent chain syncs each new
 /// directory's parent at `mkdir` time, before the destination directory, and
 /// a write into an existing directory syncs none of its ancestors (#82; the
@@ -644,11 +701,19 @@ fn durable_write_syncs_created_parents_at_mkdir_on_macos() {
     let root_id = rooted.identity();
     let owner = std::thread::current().id();
     let synced = Arc::new(Mutex::new(Vec::new()));
+    // What existed at each barrier: (a/b exists, a/b/first.txt exists).
+    let seen_at = Arc::new(Mutex::new(Vec::new()));
     let _hook = observe({
         let synced = Arc::clone(&synced);
+        let seen_at = Arc::clone(&seen_at);
+        let base = root.0.clone();
         move |dir| {
             if std::thread::current().id() == owner {
                 synced.lock().unwrap().push(dir);
+                seen_at.lock().unwrap().push((
+                    base.join("a/b").exists(),
+                    base.join("a/b/first.txt").exists(),
+                ));
             }
             Ok(())
         }
@@ -668,6 +733,13 @@ fn durable_write_syncs_created_parents_at_mkdir_on_macos() {
         first.get(..3),
         Some(&[root_id, a_id, ab_id][..]),
         "{first:?}"
+    );
+    // The root's barrier ran before `a/b` existed, `a`'s before the file did.
+    let seen = std::mem::take(&mut *seen_at.lock().unwrap());
+    assert_eq!(
+        seen.get(..2),
+        Some(&[(false, false), (true, false)][..]),
+        "{seen:?}"
     );
 
     assert!(
