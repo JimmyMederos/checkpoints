@@ -146,6 +146,18 @@ fn path_uses_exact_name_or_id_independently_of_apfs_aliases() {
 }
 
 #[test]
+fn release_uses_exact_name_or_id_like_path() {
+    let (scratch, store) = sandbox("ws-release-select");
+    let row = legacy(&store, "ws-ab", "Café", "slot-one");
+    for alias in ["café", "Cafe\u{301}", "ws-AB", &row.path] {
+        let out = ckpt(&scratch.0, &["ws", "release", alias, "--json"]);
+        assert_refusal(&out, 1, "ws/no-such-workspace");
+    }
+    let registry = Registry::open(&store);
+    assert_eq!(registry.resolve(&row.workspace_id).unwrap(), row);
+}
+
+#[test]
 fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let (scratch, store) = sandbox("ws-release");
     let mut row = legacy(&store, "ws-c1", "Imported", "slot-one");
@@ -277,7 +289,7 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     fs::remove_file(&call_log).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
-        .args(["ws", "release", &row.path, "--undo", "--json"])
+        .args(["ws", "release", &row.workspace_id, "--undo", "--json"])
         .current_dir(&scratch.0)
         .env("PATH", &bin)
         .env("SYSTEMCTL_CALL_LOG", &call_log)

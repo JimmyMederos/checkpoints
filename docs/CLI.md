@@ -51,7 +51,8 @@ On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes plain `ws list`, `ws path
-<name|id>` and `ws release <name|id|path>` with optional `--undo`. Other
+<name|id>` and `ws release <name|id>` with optional `--undo` (both select a
+workspace only by its exact name or id on macOS). Other
 commands and workspace modes, including `ws list --status`, refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a

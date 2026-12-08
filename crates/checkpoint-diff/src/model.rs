@@ -467,26 +467,29 @@ impl Row {
     pub(crate) fn carries_hunks(&self) -> bool {
         match &self.body {
             RowBody::TwoWay { holder, .. } => holder.carries_hunks(),
-            RowBody::Fork { a, b, .. } => a
-                .as_ref()
-                .map(Holder::carries_hunks)
-                .or_else(|| b.as_ref().map(Holder::carries_hunks))
-                .unwrap_or(false),
+            // Either side's lines count: a side with no lines must not hide
+            // the other side's from the budget (#76).
+            RowBody::Fork { a, b, .. } => {
+                a.as_ref().is_some_and(Holder::carries_hunks)
+                    || b.as_ref().is_some_and(Holder::carries_hunks)
+            }
         }
     }
 
-    /// A fork row loses BOTH sides together. Dropping one side of a diverged
-    /// file and keeping the other would render a conflict as a one-sided edit
+    /// A fork row loses BOTH sides' lines together. Dropping one side of a
+    /// diverged file and keeping the other would render a conflict as a
+    /// one-sided edit. A side that has no lines to drop (a binary or
+    /// too-large side) keeps its own diagnostic rather than a budget notice
+    /// (#76).
     /// MUTANT:fork-budget-drops-one-side-of-a-conflict
     pub(crate) fn strip_hunks(&mut self) {
         match &mut self.body {
             RowBody::TwoWay { holder, .. } => holder.strip(),
             RowBody::Fork { a, b, .. } => {
-                if let Some(a) = a {
-                    a.strip();
-                }
-                if let Some(b) = b {
-                    b.strip();
+                for side in [a, b].into_iter().flatten() {
+                    if side.carries_hunks() {
+                        side.strip();
+                    }
                 }
             }
         }

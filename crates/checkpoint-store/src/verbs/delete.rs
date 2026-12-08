@@ -1,5 +1,5 @@
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{js_truthy, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::{head_storage, name_is_current, StoreReader};
 
 use crate::journal::CommandJournal;
@@ -65,7 +65,9 @@ pub fn delete_head<F: VerbClock>(
                 JsonObject::from([("name", JsonValue::from(name)), ("current", current_value)]),
             ));
         }
-        let promoted = matches!(head.get("promoted"), Some(&JsonValue::Bool(true)));
+        // Truthy, as GC and reachability read it: a legacy `promoted: 1` is
+        // a pinned root too (#76).
+        let promoted = head.get("promoted").is_some_and(js_truthy);
         if promoted && !force {
             return Err(refusal(
                 "head/delete-promoted",

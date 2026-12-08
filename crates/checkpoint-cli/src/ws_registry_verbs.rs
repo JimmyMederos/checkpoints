@@ -271,7 +271,11 @@ pub(crate) fn validate_registry_args(parsed: &ParsedArgs) -> Result<(), CliError
             "ws path takes exactly one workspace",
         ),
         "release" => (
-            Some("ws release takes the workspace to release: a name, an id or a path"),
+            Some(if cfg!(target_os = "macos") {
+                "ws release takes the workspace to release: its exact name or id"
+            } else {
+                "ws release takes the workspace to release: a name, an id or a path"
+            }),
             "ws release takes exactly one workspace",
         ),
         _ => unreachable!("registry argument validation is only for list, path and release"),
@@ -624,7 +628,13 @@ pub(crate) fn cmd_ws_release(
     let undo = parsed.flag_bool("undo");
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
-    let record = registry.resolve(selector)?;
+    // As `ws path`: on macOS only an exact name or id selects a workspace
+    // (#79); a path is resolved only on Linux.
+    let record = if cfg!(target_os = "macos") {
+        registry.resolve_name_or_id(selector)?
+    } else {
+        registry.resolve(selector)?
+    };
     // Taking a release back also takes back the release an ended session
     // implies (PR #37 review, finding 2).
     if undo {

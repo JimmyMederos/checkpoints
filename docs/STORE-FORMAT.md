@@ -78,10 +78,14 @@ wherever `--store` points).
 Rules:
 
 - L1. A conformance runner MUST NOT fail a store for missing lazy members.
-- L2. Path joins stay root-contained: no symlink following, no `..`, and no
-  upward search for a store. The store is `<cwd>/.checkpoints` or `--store`,
-  nothing else. Head names refuse `..`; object and record ids are hex-only so
-  `..` cannot be constructed.
+- L2. Path joins stay root-contained: no symlink following and no `..`. The
+  engine is handed one store directory and never searches for another; the
+  CLI finds it with `--store` or by walking up from the working directory to
+  the nearest `.checkpoints`, within the limits and workspace-marker routing
+  described in HAZARDS.md, "Finding the project" (it never leaves a
+  filesystem or looks above the home directory's parent). Head names
+  refuse `..`; object and record ids are hex-only so `..` cannot be
+  constructed.
 - L3. Object path `objects/<hh>/<64-hex>`, record path
   `records/<hh>/<64-hex>.json` (`<hh>` is the first two hex characters), head
   path `heads/<encodeURIComponent(name)>.json`.
@@ -807,7 +811,16 @@ would reopen it.
   a 2-hex shard name (such as `records/4c`) or a malformed `.json` filename
   inside a directory (such as `records/4c/<UPPERCASE>.json`) as damaged and
   exits 1, while `--ref` skips those same entries with a bounded `skipped:`
-  note on stderr so recovery of healthy checkpoints is not blocked. Tests:
+  note on stderr so recovery of healthy checkpoints is not blocked. Where a
+  malformed name sits decides how `--list` classifies it: inside a directory,
+  a UTF-8 name ending in `.json` whose stem is not a lowercase 64-hex id is
+  damaged (except an AppleDouble `._*.json`, which is skipped), but a
+  non-UTF-8 name (even one ending in `.json`) is not read as a record name and
+  is skipped; directly under `records/`, only a plain `<64-hex>.json` file is a
+  candidate record, a plain file occupying a 2-hex shard name is damaged (as
+  above), and any other plain file (an uppercase or `-copy` name included) is
+  a stray and is skipped. None of this
+  changes which record is recovered. Tests:
   `recover/tests/damaged_records.rs` (including
   `damaged_records/fallback_and_prefix.rs` and
   `damaged_records/renamed_shards.rs`, all twenty-two on Linux / twenty-one on

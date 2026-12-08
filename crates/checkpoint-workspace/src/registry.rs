@@ -411,7 +411,7 @@ impl TornRisk {
             )
         } else {
             format!(
-                "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file a power loss              tore can look unmodified to git. `ckpt ws verify {selector}` checks every file"
+                "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file torn by a power loss can look unmodified to git. `ckpt ws verify {selector}` checks every file"
             )
         }
     }

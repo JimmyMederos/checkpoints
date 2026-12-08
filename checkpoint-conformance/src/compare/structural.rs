@@ -142,7 +142,13 @@ pub fn first_mismatch(expected: &JsonValue, actual: &JsonValue, path: &str) -> O
 pub(super) fn snippet(value: &JsonValue) -> String {
     let text = checkpoint_format::stringify_json(value).unwrap_or_else(|_| "?".to_string());
     if text.len() > 120 {
-        format!("{}…", &text[..120])
+        // Cut on a character boundary: slicing UTF-8 at a fixed byte offset
+        // panics inside a multi-byte character (#76).
+        let cut = (0..=120)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(0);
+        format!("{}…", &text[..cut])
     } else {
         text
     }
@@ -251,5 +257,16 @@ mod command_name_tests {
         let other = checkpoint_format::JsonValue::from("see `ckpt gc` for less");
         assert_eq!(first_mismatch(&expected, &same, "$"), None);
         assert!(first_mismatch(&expected, &other, "$").is_some());
+    }
+
+    #[test]
+    fn a_long_snippet_is_cut_on_a_character_boundary() {
+        // 119 ASCII bytes then a 2-byte character straddling byte 120.
+        let text = format!("{}é tail", "a".repeat(118));
+        let shown = snippet(&checkpoint_format::JsonValue::from(text.as_str()));
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(shown.len() <= 120 + '…'.len_utf8(), "{shown}");
+        let short = snippet(&checkpoint_format::JsonValue::from("short"));
+        assert_eq!(short, "\"short\"");
     }
 }

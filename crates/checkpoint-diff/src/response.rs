@@ -359,6 +359,62 @@ mod tests {
             .len() as i64
     }
 
+    /// A fork row as compare emits it for a file changed on both sides: `a`
+    /// is a binary change (no lines, its own diagnostic) and `b` a text
+    /// change carrying a hunk.
+    fn fork_row_binary_a_text_b(path: &str) -> Row {
+        let donor = changed_row_with_hunks(path, 40);
+        let RowBody::TwoWay { from, holder, .. } = donor.body else {
+            unreachable!()
+        };
+        let mut a = Holder::new_fork_side(STATUS_CHANGED, holder.to.clone());
+        a.hunks_state = Some("binary".to_string());
+        let mut b = Holder::new_fork_side(STATUS_CHANGED, holder.to.clone());
+        b.hunks = holder.hunks;
+        b.hunks_state = holder.hunks_state;
+        Row {
+            path: path.to_string(),
+            body: RowBody::Fork {
+                diverged: true,
+                changed_on: vec!["a", "b"],
+                identical_change: Some(false),
+                base: from,
+                a: Some(a),
+                b: Some(b),
+            },
+        }
+    }
+
+    fn fork_side_state<'a>(object: &'a JsonObject, side: &str) -> Option<&'a str> {
+        let files = object.get("files").and_then(JsonValue::as_array)?;
+        files[0]
+            .as_object()?
+            .get(side)?
+            .as_object()?
+            .get("hunks_state")
+            .and_then(JsonValue::as_str)
+    }
+
+    #[test]
+    fn a_fork_row_with_hunks_on_one_side_counts_and_is_budgeted() {
+        let rows = vec![fork_row_binary_a_text_b("f.txt")];
+        assert!(rows[0].carries_hunks());
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(100_000))
+            .expect("fits");
+        let object = fitted.as_object().expect("object");
+        assert_eq!(budget_field_int(object, "hunks_shown"), 1);
+        assert_eq!(fork_side_state(object, "a"), Some("binary"));
+        assert_eq!(fork_side_state(object, "b"), Some("complete"));
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(60))
+            .expect("publishes");
+        let object = fitted.as_object().expect("object");
+        assert_eq!(budget_field_int(object, "hunks_shown"), 0);
+        assert_eq!(budget_field_int(object, "hunks_dropped"), 1);
+        // `b`'s lines are dropped; `a` keeps its binary diagnostic.
+        assert_eq!(fork_side_state(object, "a"), Some("binary"));
+        assert_eq!(fork_side_state(object, "b"), Some(HUNKS_DROPPED_BY_BUDGET));
+    }
+
     #[test]
     fn generous_budget_keeps_everything_and_seals_honestly() {
         let rows = vec![

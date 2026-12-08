@@ -631,7 +631,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   (`NtCreateFile` with object attributes, no-reparse), reparse-point and
   junction inspection, no directory fsync (R5), reserved-name and
   trailing-dot/space refusals, and a `GetProcessTimes`-based liveness probe. The
-  backend is the crate's only unsafe module (§6). Tests: `fs/tests/windows_leg.rs`
+  backend is one of the crate's two scoped unsafe exceptions (§6, U2). Tests: `fs/tests/windows_leg.rs`
   (Windows-only), `verbs/tests/g4_conf_windows.rs`; the
   expected-failing set on a given Windows image is recorded in the CI results
   rather than here.
@@ -676,8 +676,9 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 - U1. Ordinary crates are `#![forbid(unsafe_code)]`: `checkpoint-format`,
   `-cas`, `-history`, `-capture`, `-reconcile`, `-integrity`, `-store`, `-diff`,
   `-verbs`, `-workspace`, `-salvage`, `-recover`, `-cli` and
-  `checkpoint-conformance`. A change that needs unsafe in one of them does not
-  compile.
+  `checkpoint-conformance`, and so are the binary roots (`src/main.rs`,
+  `src/bin/*.rs`) of every crate. A change that needs unsafe in one of them
+  does not compile.
 - U2. `checkpoint-fs` is `#![deny(unsafe_code)]` with two scoped exceptions.
   Both are compiled out on Linux.
   - **Windows backend.** `checkpoint-fs/src/windows_impl.rs` allows unsafe
@@ -692,7 +693,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).
 
 The compiler enforces U1 and U2. The `unsafe-code policy` CI job runs
-`scripts/check-unsafe-policy.sh` to check the crate attributes and the placement
+`scripts/check-unsafe-policy.sh` to check the library and binary root attributes and the placement
 of both exceptions across Rust tokens, including multiline attributes. It also
 checks the approved unsafe count in each workspace file, including the existing
 test and example sites, with comments and string literals skipped.

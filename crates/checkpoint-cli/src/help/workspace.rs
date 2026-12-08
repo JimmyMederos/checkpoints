@@ -12,6 +12,13 @@ agrees). A vanished tree stays listed as MISSING. --status adds the full
 `ckpt ws status` of each present tree, which walks every tree."
 };
 
+/// macOS selects a workspace to release only by exact name or id (#79).
+pub(super) const RELEASE_USAGE: &str = if cfg!(target_os = "macos") {
+    "ckpt ws release <name|id> [--undo] [--store <dir>] [--json]"
+} else {
+    "ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"
+};
+
 pub(super) const RELEASE_ABOUT: &str = if cfg!(target_os = "macos") {
     "\
 Records that a ready workspace is no longer in use. Stale reclaim treats
