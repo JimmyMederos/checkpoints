@@ -47,10 +47,23 @@ fn the_node_order_is_total_across_mixed_ts_types() {
     for a in &nodes {
         assert_eq!(compare_nodes(a, a), Ordering::Equal);
         for b in &nodes {
-            assert_eq!(compare_nodes(a, b), compare_nodes(b, a).reverse(), "{:?} vs {:?}", a.ts, b.ts);
+            assert_eq!(
+                compare_nodes(a, b),
+                compare_nodes(b, a).reverse(),
+                "{:?} vs {:?}",
+                a.ts,
+                b.ts
+            );
             for c in &nodes {
                 if compare_nodes(a, b) == Ordering::Less && compare_nodes(b, c) == Ordering::Less {
-                    assert_eq!(compare_nodes(a, c), Ordering::Less, "{:?} {:?} {:?}", a.ts, b.ts, c.ts);
+                    assert_eq!(
+                        compare_nodes(a, c),
+                        Ordering::Less,
+                        "{:?} {:?} {:?}",
+                        a.ts,
+                        b.ts,
+                        c.ts
+                    );
                 }
             }
         }

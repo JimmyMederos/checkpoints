@@ -141,7 +141,11 @@ pub(super) fn compare_nodes(a: &Node, b: &Node) -> std::cmp::Ordering {
     if a_ts && b_ts && !js_strict_eq(&a.ts, &b.ts) {
         match (&a.ts, &b.ts) {
             (JsonValue::Str(x), JsonValue::Str(y)) => {
-                return if utf16_cmp(x, y) == Less { Greater } else { Less };
+                return if utf16_cmp(x, y) == Less {
+                    Greater
+                } else {
+                    Less
+                };
             }
             (JsonValue::Int(x), JsonValue::Int(y)) => {
                 return if x < y { Greater } else { Less };
