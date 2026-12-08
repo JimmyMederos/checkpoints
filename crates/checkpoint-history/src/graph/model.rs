@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::Error;
-use crate::js::{js_field, js_map_key, js_strict_eq, js_string, js_truthy};
+use crate::js::{js_field, js_map_key, js_string, js_truthy};
 use crate::text::{locale_compare_ascii, utf16_cmp};
 use crate::window::AgeVerdict;
 
@@ -127,32 +127,42 @@ pub(super) fn order_heads(heads: &[JsonValue]) -> Vec<JsonValue> {
 
 /// `compareNodes`: newest first (ts desc), ts-less last, id tiebreak so the
 /// order is total.
+///
+/// Two string stamps compare by UTF-16 and two integer stamps numerically,
+/// as ECMAScript's `a.ts < b.ts ? 1 : -1` does. A pair JavaScript cannot
+/// order (a string against a number, or two stamps of another type) made the
+/// JS comparator answer -1 both ways, so its sort order was unspecified; here
+/// stamps are ranked by type first (integer, then string, then any other
+/// truthy stamp), and two stamps of that last rank fall to the id tiebreak
+/// (#77). The order is lexicographic on (has ts, rank, ts desc, id), so it
+/// is total.
 pub(super) fn compare_nodes(a: &Node, b: &Node) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
     let a_ts = js_truthy(&a.ts);
     let b_ts = js_truthy(&b.ts);
-    if a_ts && b_ts && !js_strict_eq(&a.ts, &b.ts) {
-        // ECMAScript `a.ts < b.ts ? 1 : -1`. Strings compare UTF-16; two numbers
-        // compare numerically; a MIXED pair coerces a non-numeric string to
-        // NaN and the comparison is false (a first) — reproduced arm by arm.
-        let a_before_b = match (&a.ts, &b.ts) {
-            (JsonValue::Str(x), JsonValue::Str(y)) => utf16_cmp(x, y) == std::cmp::Ordering::Less,
-            (JsonValue::Int(x), JsonValue::Int(y)) => x < y,
-            _ => false,
-        };
-        return if a_before_b {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Less
-        };
-    }
     if a_ts != b_ts {
-        return if a_ts {
-            std::cmp::Ordering::Less
-        } else {
-            std::cmp::Ordering::Greater
+        return if a_ts { Less } else { Greater };
+    }
+    if a_ts {
+        let by_ts = match (&a.ts, &b.ts) {
+            (JsonValue::Str(x), JsonValue::Str(y)) => utf16_cmp(y, x),
+            (JsonValue::Int(x), JsonValue::Int(y)) => y.cmp(x),
+            (x, y) => ts_rank(x).cmp(&ts_rank(y)),
         };
+        if by_ts != Equal {
+            return by_ts;
+        }
     }
     locale_compare_ascii(&js_string(&a.id), &js_string(&b.id))
+}
+
+/// The sort rank of a truthy `ts` whose pair JavaScript cannot order.
+fn ts_rank(ts: &JsonValue) -> u8 {
+    match ts {
+        JsonValue::Int(_) => 0,
+        JsonValue::Str(_) => 1,
+        _ => 2,
+    }
 }
 
 /// The wire shape of one node: `children` does not ship; empty

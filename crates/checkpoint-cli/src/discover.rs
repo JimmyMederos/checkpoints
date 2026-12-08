@@ -658,7 +658,10 @@ mod tests {
         assert_eq!(windows_fallback_home(&verbatim).unwrap(), verbatim);
         // `alice.` and `alice` are different directories: the verbatim
         // spelling of `alice.` keeps naming `alice.`, never `alice`.
-        let dotted_name = PathBuf::from(format!(r"\\?\{root}\Profiles\alice."));
+        // Appended to the verbatim spelling itself, so a UNC TEMP works too.
+        let mut dotted_name = verbatim.parent().unwrap().as_os_str().to_owned();
+        dotted_name.push(r"\alice.");
+        let dotted_name = PathBuf::from(dotted_name);
         std::fs::create_dir(&dotted_name).unwrap();
         let kept = windows_fallback_home(&dotted_name).unwrap();
         assert_eq!(kept, dotted_name);
@@ -676,8 +679,7 @@ mod tests {
         }
         // A relative, drive-relative, root-relative or missing home is not kept.
         assert!(windows_fallback_home(Path::new(r"Profiles\alice")).is_none());
-        let drive_relative = format!("{}Profiles", &root[..2]);
-        assert!(windows_fallback_home(Path::new(&drive_relative)).is_none());
+        assert!(windows_fallback_home(Path::new("C:Profiles")).is_none());
         assert!(windows_fallback_home(Path::new(r"\Profiles\alice")).is_none());
         assert!(windows_fallback_home(&t.0.join("missing")).is_none());
     }

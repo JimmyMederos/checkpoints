@@ -209,6 +209,63 @@ fn unreadable_lock_fresh_refused_then_reclaimed_after_grace() {
     assert!(instant.release().unwrap());
 }
 
+/// A stamp that parses but names no pid is unreadable: it is held through
+/// the grace window like an empty stamp, not reclaimed at once as if its
+/// owner were provably dead (#77).
+#[test]
+fn a_local_stamp_without_a_pid_is_unreadable_and_waits_out_the_grace() {
+    let root = TempRoot::new("no-pid");
+    let stamp = br#"{"host":"this-host","started_at":"2026-01-01T00:00:00.000Z","command":"save"}"#;
+    std::fs::write(root.path().join(LOCK_FILE), stamp).unwrap();
+    let err = StoreLock::new(root.path())
+        .unwrap()
+        .with_host("this-host")
+        .acquire("too-soon")
+        .unwrap_err();
+    assert_eq!(err.code, "lock/held");
+    assert_eq!(
+        err.detail.get("reason"),
+        Some(&JsonValue::from("unreadable-lock-fresh"))
+    );
+    assert!(root.path().join(LOCK_FILE).exists());
+
+    backdate_mtime(&root.path().join(LOCK_FILE));
+    let mut late = StoreLock::new(root.path()).unwrap().with_host("this-host");
+    late.acquire("after-grace").unwrap();
+    assert!(late
+        .notices()
+        .iter()
+        .any(|notice| notice.kind == "unreadable-lock-reclaimed"));
+    assert!(late.release().unwrap());
+}
+
+#[test]
+fn a_foreign_or_hostless_stamp_without_a_pid_stays_a_foreign_holder() {
+    for (name, stamp) in [
+        (
+            "no-pid-foreign",
+            &br#"{"host":"elsewhere","command":"save"}"#[..],
+        ),
+        ("no-pid-hostless", &br#"{"command":"save"}"#[..]),
+    ] {
+        let root = TempRoot::new(name);
+        std::fs::write(root.path().join(LOCK_FILE), stamp).unwrap();
+        backdate_mtime(&root.path().join(LOCK_FILE));
+        let err = StoreLock::new(root.path())
+            .unwrap()
+            .with_host("this-host")
+            .acquire("aged")
+            .unwrap_err();
+        assert_eq!(err.code, "lock/held", "{name}");
+        assert_eq!(
+            err.detail.get("reason"),
+            Some(&JsonValue::from("foreign-host")),
+            "{name}"
+        );
+        assert!(root.path().join(LOCK_FILE).exists(), "{name}");
+    }
+}
+
 fn backdate_mtime(path: &Path) {
     use std::fs::FileTimes;
     let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);

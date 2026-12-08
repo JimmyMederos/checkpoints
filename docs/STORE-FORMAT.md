@@ -274,7 +274,8 @@ Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the
 The passphrase stretch's cost parameters (`settings.env_key_kdf.{N, r, p}`)
 are read from `store.json` and range-checked before any derivation, with the
 limits of `scryptSync` at its 512 MiB `maxmem`: a value that does not fit, `N`
-not a power of two above 1, `r` or `p` zero, or a memory cost past `maxmem` is
+not a power of two above 1, `r` or `p` zero, a memory cost past `maxmem`, or
+work `N * r * p` over 2^26 (256 times the defaults) is
 `env/bad-kdf-params`, never a panic or an unbounded allocation. The defaults
 (`N` 2^15, `r` 8, `p` 1, 32 MiB) are unchanged. Tests:
 `integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
