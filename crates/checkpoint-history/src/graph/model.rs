@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::Error;
-use crate::js::{js_field, js_map_key, js_strict_eq, js_string, js_truthy};
+use crate::js::{js_field, js_map_key, js_string, js_truthy};
 use crate::text::{locale_compare_ascii, utf16_cmp};
 use crate::window::AgeVerdict;
 
@@ -132,30 +132,26 @@ pub(super) fn order_heads(heads: &[JsonValue]) -> Vec<JsonValue> {
 /// as ECMAScript's `a.ts < b.ts ? 1 : -1` does. A pair JavaScript cannot
 /// order (a string against a number, or two stamps of another type) made the
 /// JS comparator answer -1 both ways, so its sort order was unspecified; here
-/// integer stamps sort before string stamps, those before any other truthy
-/// stamp, and two stamps of that last kind fall to the id tiebreak (#77).
+/// stamps are ranked by type first (integer, then string, then any other
+/// truthy stamp), and two stamps of that last rank fall to the id tiebreak
+/// (#77). The order is lexicographic on (has ts, rank, ts desc, id), so it
+/// is total.
 pub(super) fn compare_nodes(a: &Node, b: &Node) -> std::cmp::Ordering {
-    use std::cmp::Ordering::{Greater, Less};
+    use std::cmp::Ordering::{Equal, Greater, Less};
     let a_ts = js_truthy(&a.ts);
     let b_ts = js_truthy(&b.ts);
-    if a_ts && b_ts && !js_strict_eq(&a.ts, &b.ts) {
-        match (&a.ts, &b.ts) {
-            (JsonValue::Str(x), JsonValue::Str(y)) => {
-                return if utf16_cmp(x, y) == Less {
-                    Greater
-                } else {
-                    Less
-                };
-            }
-            (JsonValue::Int(x), JsonValue::Int(y)) => {
-                return if x < y { Greater } else { Less };
-            }
-            (x, y) if ts_rank(x) != ts_rank(y) => return ts_rank(x).cmp(&ts_rank(y)),
-            _ => {}
-        }
-    }
     if a_ts != b_ts {
         return if a_ts { Less } else { Greater };
+    }
+    if a_ts {
+        let by_ts = match (&a.ts, &b.ts) {
+            (JsonValue::Str(x), JsonValue::Str(y)) => utf16_cmp(y, x),
+            (JsonValue::Int(x), JsonValue::Int(y)) => y.cmp(x),
+            (x, y) => ts_rank(x).cmp(&ts_rank(y)),
+        };
+        if by_ts != Equal {
+            return by_ts;
+        }
     }
     locale_compare_ascii(&js_string(&a.id), &js_string(&b.id))
 }

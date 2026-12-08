@@ -349,9 +349,19 @@ impl StoreLock {
             // The judgement is made FROM a pinned inode (`judged`), so any
             // later removal is bound to exactly the lock that was judged.
             let (owner, judged) = self.observe_owner()?;
-            let Some(owner) = owner else {
+            let Some(mut owner) = owner else {
                 continue; // vanished between the two calls; retry once
             };
+            // A stamp from THIS host with no pid names no process to probe:
+            // judge it unreadable, so the grace window applies, rather than
+            // an owner taken to be dead (#77). Another host's stamp (or one
+            // naming no host) stays a foreign holder, never reclaimed.
+            if !owner.unreadable
+                && owner.pid.is_none()
+                && owner.host.as_deref() == Some(self.host.as_str())
+            {
+                owner.unreadable = true;
+            }
 
             if owner.unreadable {
                 // AN UNREADABLE LOCK MUST NOT BRICK THE STORE FOREVER

@@ -317,3 +317,17 @@ pub fn key_material_from_input(
     let (recipe, derivation) = key_recipe(material);
     Ok((derive_master_key(&recipe, kdf_salt, n, r, p)?, derivation))
 }
+
+#[cfg(test)]
+mod work_cap_tests {
+    use super::check_scrypt_params;
+
+    #[test]
+    fn the_work_cap_admits_exactly_two_to_the_26_and_refuses_one_more() {
+        // N 2^15, r 8: p 256 is work 2^26 exactly, inside both caps.
+        assert!(check_scrypt_params(1 << 15, 8, 256).is_ok());
+        let refused = check_scrypt_params(1 << 15, 8, 257).unwrap_err();
+        assert_eq!(refused.code, "env/bad-kdf-params");
+        assert!(refused.message.contains("2^26"), "{}", refused.message);
+    }
+}

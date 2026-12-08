@@ -32,6 +32,8 @@ fn the_node_order_is_total_across_mixed_ts_types() {
         JsonValue::Int(7),
         JsonValue::Bool(true),
         JsonValue::Array(Vec::new()),
+        // Equal in value to Int(7) but another type: ranked, never "equal".
+        JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(7.0).unwrap()),
         JsonValue::Null,
         JsonValue::from(""),
     ];
