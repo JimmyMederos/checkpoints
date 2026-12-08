@@ -9,13 +9,19 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 /// (`scryptSync(..., {maxmem: 512 MiB})`).
 pub const SCRYPT_MAXMEM: u64 = 512 * 1024 * 1024;
 
+/// The most work (`N * r * p`) a derivation may ask for: 2^26, 256 times the
+/// defaults (2^15 * 8 * 1). The memory cap alone leaves `p` free, so a
+/// crafted store could otherwise ask for hours of CPU (#77).
+pub const SCRYPT_MAX_WORK: u128 = 1 << 26;
+
 /// The cost parameters come from `store.json`, which anyone who can write
 /// the store controls (H128): range-check them before any derivation, with
 /// the limits `scryptSync` applies (OpenSSL's `EVP_PBE_scrypt`), so a
 /// crafted store refuses typed `env/bad-kdf-params` instead of panicking or
 /// asking for terabytes. `N` > 1 and a power of two; `r`, `p` >= 1;
 /// `p * r` < 2^30; `N` < 2^(16 r) when `r` < 16; and the memory
-/// `128 r (N + 2) + 128 r p` within [`SCRYPT_MAXMEM`].
+/// `128 r (N + 2) + 128 r p` within [`SCRYPT_MAXMEM`]; and the work
+/// `N * r * p` within [`SCRYPT_MAX_WORK`].
 fn check_scrypt_params(n: u64, r: u32, p: u32) -> Result<(), CheckpointError> {
     let (n_wide, r_wide, p_wide) = (n as u128, r as u128, p as u128);
     let memory = 128 * r_wide * (n_wide + 2) + 128 * r_wide * p_wide;
@@ -30,6 +36,8 @@ fn check_scrypt_params(n: u64, r: u32, p: u32) -> Result<(), CheckpointError> {
         Some("N must be under 2^(16 r)")
     } else if memory > SCRYPT_MAXMEM as u128 {
         Some("the derivation would need more than the 512 MiB maxmem")
+    } else if n_wide * r_wide * p_wide > SCRYPT_MAX_WORK {
+        Some("the derivation's work N * r * p would be over 2^26")
     } else {
         None
     };

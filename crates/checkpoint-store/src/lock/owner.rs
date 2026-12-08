@@ -375,7 +375,12 @@ pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
     let Some(object) = parsed.as_object() else {
         return owner;
     };
-    owner.pid = object.get("pid").and_then(JsonValue::as_int);
+    // A stamp with no pid names no process to probe: it is unreadable, so
+    // the grace window applies, rather than an owner taken to be dead (#77).
+    let Some(pid) = object.get("pid").and_then(JsonValue::as_int) else {
+        return owner;
+    };
+    owner.pid = Some(pid);
     owner.host = object
         .get("host")
         .and_then(JsonValue::as_str)

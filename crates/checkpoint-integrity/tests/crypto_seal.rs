@@ -422,6 +422,10 @@ fn out_of_range_scrypt_parameters_refuse_typed_never_panic() {
         (1 << 20, 8, 1),
         (1 << 30, 8, 1),
         (DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, u32::MAX),
+        // Within the memory cap but far more work than 2^26 (#77).
+        (DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, 1 << 9),
+        (1 << 20, 1, 1 << 7),
+        (1 << 21, 1, 1 << 21),
     ] {
         let outcome =
             std::panic::catch_unwind(|| key_material_from_input(b"a passphrase", &salt, n, r, p));
