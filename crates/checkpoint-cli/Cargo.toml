@@ -1,6 +1,6 @@
 [package]
 name = "checkpoint-cli"
-description = "Read-only CLI over the checkpoint nucleus; stable machine JSON output"
+description = "The ckpt command-line interface over the checkpoint nucleus; stable machine JSON output"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -9,6 +9,7 @@
 //! driver failure.
 //!
 //! Usage: rust-verb <plan.json>
+#![forbid(unsafe_code)]
 
 use std::cell::Cell;
 use std::process::ExitCode;

@@ -359,6 +359,43 @@ mod tests {
             .len() as i64
     }
 
+    /// A fork row whose `a` side has no lines and whose `b` side has a hunk.
+    fn fork_row_with_hunks_on_b_only(path: &str) -> Row {
+        let donor = changed_row_with_hunks(path, 40);
+        let RowBody::TwoWay { from, holder, .. } = donor.body else {
+            unreachable!()
+        };
+        let mut b = Holder::new_fork_side(STATUS_CHANGED, holder.to.clone());
+        b.hunks = holder.hunks;
+        b.hunks_state = holder.hunks_state;
+        Row {
+            path: path.to_string(),
+            body: RowBody::Fork {
+                diverged: false,
+                changed_on: vec!["b"],
+                identical_change: None,
+                base: from.clone(),
+                a: Some(Holder::new_fork_side("unchanged", from)),
+                b: Some(b),
+            },
+        }
+    }
+
+    #[test]
+    fn a_fork_row_with_hunks_on_one_side_counts_and_is_budgeted() {
+        let rows = vec![fork_row_with_hunks_on_b_only("f.txt")];
+        assert!(rows[0].carries_hunks());
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(100_000))
+            .expect("fits");
+        let object = fitted.as_object().expect("object");
+        assert_eq!(budget_field_int(object, "hunks_shown"), 1);
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(60))
+            .expect("publishes");
+        let object = fitted.as_object().expect("object");
+        assert_eq!(budget_field_int(object, "hunks_shown"), 0);
+        assert_eq!(budget_field_int(object, "hunks_dropped"), 1);
+    }
+
     #[test]
     fn generous_budget_keeps_everything_and_seals_honestly() {
         let rows = vec![

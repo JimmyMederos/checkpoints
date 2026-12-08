@@ -189,9 +189,11 @@ def main():
             seen.add(path)
             code = list(tokens(source.read_bytes().decode("utf-8")))
             failures.extend(check_source(path, code))
-            if path == "checkpoint-conformance/src/lib.rs" or re.fullmatch(
-                r"crates/[^/]+/src/lib\.rs", path
-            ):
+            # Library and binary roots (#75): a binary root that skipped
+            # the attribute could hold unsafe the compiler never refuses.
+            if re.fullmatch(
+                r"checkpoint-conformance/src/(lib|bin/[^/]+)\.rs", path
+            ) or re.fullmatch(r"crates/[^/]+/src/(lib|main|bin/[^/]+)\.rs", path):
                 lint = "deny" if path == "crates/checkpoint-fs/src/lib.rs" else "forbid"
                 required = list(tokens(f"#![{lint}(unsafe_code)]"))
                 if not any(

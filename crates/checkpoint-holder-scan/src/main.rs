@@ -1,6 +1,7 @@
 //! `ckpt-holder-scan` — run through `sudo -n` by `ckpt ws reclaim --stale
 //! --sudo-scan`. All behavior lives in the library; this shell only maps argv,
 //! output and the exit code.
+#![forbid(unsafe_code)]
 
 use std::io::Write;
 

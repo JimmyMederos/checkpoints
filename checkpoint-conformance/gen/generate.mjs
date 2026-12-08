@@ -82,7 +82,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ENGINE_URL = (process.env.CHECKPOINT_JS_ORACLE ? new URL("src/index.mjs", `file://${process.env.CHECKPOINT_JS_ORACLE.replace(/\/?$/, "/")}`) : new URL("../../packages/checkpoint-engine/src/index.mjs", import.meta.url));
+// The frozen JS engine no longer lives in this repository (packages/ was
+// retired); name a checkout of it explicitly.
+if (!process.env.CHECKPOINT_JS_ORACLE) {
+  console.error("set CHECKPOINT_JS_ORACLE to a checkout of the frozen JS engine (packages/checkpoint-engine is no longer in this repository)");
+  process.exit(2);
+}
+const ENGINE_URL = new URL("src/index.mjs", `file://${process.env.CHECKPOINT_JS_ORACLE.replace(/\/?$/, "/")}`);
 const engine = await import(ENGINE_URL.href);
 
 const {

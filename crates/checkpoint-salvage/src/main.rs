@@ -28,6 +28,7 @@
 //! `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB"`. A refusal over budget
 //! names this path in its detail. Overrides raise; they never lower and
 //! never disable the budget system.
+#![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

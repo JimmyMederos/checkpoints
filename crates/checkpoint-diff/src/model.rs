@@ -467,11 +467,12 @@ impl Row {
     pub(crate) fn carries_hunks(&self) -> bool {
         match &self.body {
             RowBody::TwoWay { holder, .. } => holder.carries_hunks(),
-            RowBody::Fork { a, b, .. } => a
-                .as_ref()
-                .map(Holder::carries_hunks)
-                .or_else(|| b.as_ref().map(Holder::carries_hunks))
-                .unwrap_or(false),
+            // Either side's lines count: a side with no lines must not hide
+            // the other side's from the budget (#76).
+            RowBody::Fork { a, b, .. } => {
+                a.as_ref().is_some_and(Holder::carries_hunks)
+                    || b.as_ref().is_some_and(Holder::carries_hunks)
+            }
         }
     }
 

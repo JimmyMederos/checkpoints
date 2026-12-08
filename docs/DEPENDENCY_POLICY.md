@@ -47,7 +47,7 @@ record here.
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
 | `scrypt` 0.11 | Same reasoning for scrypt (RFC 7914). | `crypto/tests.rs :: scrypt_rfc7914_empty_both_implementations`, `scrypt_rfc7914_password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
 | `base64` 0.22 (feature `std`) | The envelope wire encoding; a thin compatibility shim sits over the crate's engine. | `checkpoint-integrity/src/b64.rs` unit tests; both directions of `crypto_seal.rs` |
-| `getrandom` 0.2 (feature `std`) | OS randomness cannot honestly be self-implemented without FFI. Used for envelope salts and nonces, staging-name suffixes and the KDF salt. Failure is typed and fails closed: there is no deterministic fallback. | `checkpoint-integrity/src/envelope/tests.rs :: every_seal_gets_a_fresh_salt_and_nonce`; `checkpoint-store/tests/entropy_seam.rs :: failing_entropy_refuses_the_kdf_salt_draw_typed` |
+| `getrandom` 0.2 (feature `std`) | OS randomness cannot honestly be self-implemented without FFI. Used for envelope salts and nonces, staging-name suffixes and the KDF salt. Failure fails closed: there is no deterministic fallback. The KDF salt draw refuses with a typed error; the envelope's salt and nonce draw (`checkpoint-integrity/src/crypto.rs`, `random_bytes`) panics instead, which no production path reaches today because nothing seals. | `checkpoint-integrity/src/envelope/tests.rs :: every_seal_gets_a_fresh_salt_and_nonce`; `checkpoint-store/tests/entropy_seam.rs :: failing_entropy_refuses_the_kdf_salt_draw_typed` |
 | `zeroize` 1.x (feature `alloc`) | Key material is scrubbed on drop; not reliably achievable in safe std. | Indirect only: see the note below. |
 | `subtle` 2.6 | Reviewed constant-time comparison for the one exported secret-compare seam. | `crypto/tests.rs :: same_secret_constant_time_semantics`; `envelope/tests.rs :: same_secret_compares_in_constant_time_semantics` |
 | `cap-std` 3 (Linux) | **Not used by any production path.** A second, independent containment backend that the containment tests compare the production backend against. It is compiled on Linux because the comparison module lives in `checkpoint-fs`; moving it behind a dev-only feature is a welcome cleanup. | `checkpoint-fs/tests/cap_eval.rs` |
@@ -61,7 +61,7 @@ Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 
 **Read-only Git reader baseline (`sha1-checked` 0.10.0, `miniz_oxide` 0.8.9,
 `adler2` 2.0.1).** The following `sha1-checked` record describes the comparison
-baseline. The isolated prototype now uses the source-reviewed `sha1dc` 0.1.5
+baseline. The reader now uses the source-reviewed `sha1dc` 0.1.5
 production edge recorded below, with `sha1-checked` retained as a dev-only oracle;
 `miniz_oxide` and `adler2` are unchanged. These remain candidate reader
 dependencies, and `checkpoint-gitread` now supplies optional informational HEAD metadata to
@@ -134,7 +134,14 @@ work (H104/H105). No dependency version or feature is changed by this record.
   index; it no longer computes synthetic index-tree IDs. The remaining sites
   check index and pack-index checksums, returned objects, file bytes and symlinks.
 
-**Isolated reader experiment: `sha1dc` 0.1.5.** This is a source-reviewed
+**Git reader hash: `sha1dc` 0.1.5.** Status now: it is no longer an isolated
+prototype. `checkpoint-gitread` hashes with it, and `checkpoint-workspace`
+uses the reader in production (`ws new` imports the commit's tree from Git
+objects; `ws verify`; workspace-save HEAD metadata). Qualification for
+deletion decisions is still tracked by H104/H105. The review record below is
+kept as it was written.
+
+This is a source-reviewed
 replacement candidate for the preceding `sha1-checked` backend at reader
 `8b918da98f44be974b31245d0bb445a8a669bf95`. It is authorized only for an
 isolated prototype and comparison. It is not reader admission, H105 closure, or

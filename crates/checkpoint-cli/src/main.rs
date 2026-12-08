@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 fn main() {
     // An armed crash point dies by SIGKILL, not abort(): no core dump, so no
     // crash reporter runs as root where the next holder scan would find it.

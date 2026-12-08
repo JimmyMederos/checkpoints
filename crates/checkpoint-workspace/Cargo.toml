@@ -1,6 +1,6 @@
 [package]
 name = "checkpoint-workspace"
-description = "Workspace policy and read-only status: content classes, VCS facts, saved-ness"
+description = "Workspaces: content classes, VCS facts, saved-ness, and the registry and lifecycle of workspace trees"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

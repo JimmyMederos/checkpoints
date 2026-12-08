@@ -548,6 +548,17 @@ fn delete_guards_fire_in_order_then_removal_journals_a_recreating_inverse() {
     store.with_heads(|heads| heads.set_promoted("main", false).unwrap());
     let err = delete_head(&store.publisher(), || FIXED_MS, "promoted-fork", false).unwrap_err();
     assert_eq!(err.code, "head/delete-promoted");
+    // A legacy truthy `promoted: 1` pins the head too, as GC reads it.
+    store.with_heads(|heads| {
+        let legacy = JsonObject::from([
+            ("checkpoint_id", JsonValue::from(a.as_str())),
+            ("promoted", JsonValue::Int(1)),
+        ]);
+        heads.restore_raw("truthy-fork", &legacy).unwrap();
+    });
+    let err = delete_head(&store.publisher(), || FIXED_MS, "truthy-fork", false).unwrap_err();
+    assert_eq!(err.code, "head/delete-promoted");
+    assert!(store.read_head_json("truthy-fork").is_some());
 
     // 3. last remaining head (a lone, non-current, unpromoted one).
     let lone = Store::new("delete-lone");
