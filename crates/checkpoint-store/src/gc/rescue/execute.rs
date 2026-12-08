@@ -141,7 +141,7 @@ fn close_one(
     row: &CloseCandidate,
 ) -> Result<Result<(), &'static str>, CheckpointError> {
     let Ok(rel) = head_rel(&row.name) else {
-        return Ok(Err("malformed-head"));
+        return Ok(Err("bad-name"));
     };
     let Some(witness) = authority.witness_regular_file(&rel)? else {
         return Ok(Err("already-absent"));
@@ -236,14 +236,15 @@ pub(crate) fn reconcile_pending(
             if settled.contains(&head) {
                 continue;
             }
-            let present = match head_rel(&head) {
-                Ok(path) => authority.metadata(&path)?.is_some(),
-                Err(_) => true,
-            };
-            let (outcome, reason) = if present {
-                ("left-in-place", "interrupted-before-removal")
-            } else {
-                ("closed", "removed-by-interrupted-run")
+            // A decision an older binary recorded for a name outside the
+            // head-name rule was never acted on and cannot be addressed by
+            // name now: it stays, and the row says why.
+            let (outcome, reason) = match head_rel(&head) {
+                Err(_) => ("left-in-place", "bad-name"),
+                Ok(path) if authority.metadata(&path)?.is_some() => {
+                    ("left-in-place", "interrupted-before-removal")
+                }
+                Ok(_) => ("closed", "removed-by-interrupted-run"),
             };
             append_row(
                 authority,

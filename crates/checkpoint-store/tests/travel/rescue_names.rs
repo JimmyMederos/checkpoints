@@ -266,6 +266,37 @@ fn rescue_head_name_boundaries_uniqueness_determinism_and_exhaustion() {
 }
 
 #[test]
+fn name_exhaustion_names_the_base_the_last_candidate_used() {
+    // A 116-character basis: `pre-<basis>-MMDD` (125) and `-2`..`-99` fit
+    // unhashed, `-100`..`-999` switch to the hashed base. The refusal must
+    // name the hashed base the last candidate used.
+    let store = Store::new("rescue-name-exhaustion-base");
+    let first = save(&store, "a", "t1");
+    let tip = first.record.id().into_string();
+    store.with_heads(|heads| {
+        let basis = "y".repeat(116);
+        let mut last = String::new();
+        let err = loop {
+            match rescue_head_name(&heads, &basis, || FIXED_MS) {
+                Ok(name) => {
+                    heads
+                        .create(&name, &tip, &CreateOptions::default())
+                        .unwrap();
+                    last = name;
+                }
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(err.code, "head/name-exhausted");
+        let hashed_base = last
+            .strip_suffix(&format!("-{}", REWIND_CONFIRM_LIMIT - 1))
+            .unwrap();
+        assert!(!hashed_base.contains(&basis), "{hashed_base}");
+        assert_eq!(err.detail.get("base"), Some(&JsonValue::from(hashed_base)));
+    });
+}
+
+#[test]
 fn existing_overlong_head_name_remains_readable_and_store_opens() {
     let store = Store::new("existing-overlong-head");
     let first = save(&store, "a", "t1");
@@ -399,7 +430,7 @@ fn gc_skips_overlong_stamped_rescue_heads_without_wedging_store() {
     }
 
     // Dry-run GC must succeed, report both over-long heads in outside_bound
-    // as malformed-head, and plan only the 2 oldest valid rescues for closing.
+    // as bad-name, and plan only the 2 oldest valid rescues for closing.
     let dry = with_gc_now(FIXED_MS + 10 * DAY_MS, || {
         garbage_collect(GcRequest {
             root: store.root.clone(),
@@ -424,11 +455,11 @@ fn gc_skips_overlong_stamped_rescue_heads_without_wedging_store() {
         })
         .collect();
     assert!(
-        outside.contains(&(overlong_ordinary.as_str(), "malformed-head")),
+        outside.contains(&(overlong_ordinary.as_str(), "bad-name")),
         "{outside:?}"
     );
     assert!(
-        outside.contains(&(overlong_ws.as_str(), "malformed-head")),
+        outside.contains(&(overlong_ws.as_str(), "bad-name")),
         "{outside:?}"
     );
     assert_eq!(dry_report.get("counted"), Some(&JsonValue::Int(10)));
@@ -494,7 +525,7 @@ fn gc_skips_overlong_stamped_rescue_heads_without_wedging_store() {
     });
     let settled = std::fs::read_to_string(pending_dir.join("heads.jsonl")).unwrap();
     assert!(
-        settled.contains("\"outcome\":\"left-in-place\""),
+        settled.contains("\"outcome\":\"left-in-place\",\"reason\":\"bad-name\""),
         "pending over-long head decision must settle cleanly: {settled}"
     );
     assert!(ordinary_path.is_file());
