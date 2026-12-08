@@ -34,6 +34,41 @@ impl Drop for TempRoot {
     }
 }
 
+#[test]
+fn a_later_mint_refuses_corruption_in_an_ancestor_it_already_verified() {
+    let root = TempRoot::new("ancestor-corruption");
+    let publisher = root.publisher();
+    let writer = RecordWriter::new(&publisher);
+    let args = MintArgs::new("p", "r", "2026-08-20T00:00:00.000Z");
+    let ancestor = writer.mint(&args).unwrap().record.id();
+    let parent = writer
+        .mint(&MintArgs {
+            parents: vec![ancestor.to_string()],
+            ..args.clone()
+        })
+        .unwrap()
+        .record
+        .id();
+
+    let path = publisher
+        .paths()
+        .records_dir
+        .join(ancestor.shard())
+        .join(format!("{ancestor}.json"));
+    let original = std::fs::read_to_string(&path).unwrap();
+    let damaged = original.replace("2026-08-20", "2026-08-21");
+    assert_ne!(original, damaged);
+    std::fs::write(path, damaged).unwrap();
+
+    let error = writer
+        .mint(&MintArgs {
+            parents: vec![parent.to_string()],
+            ..args
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "record/id-mismatch");
+}
+
 /// A message is part of the record: it changes the id (so editing it later is
 /// detected as damage), it is written as `message`, and a record without one
 /// is exactly what older versions wrote.

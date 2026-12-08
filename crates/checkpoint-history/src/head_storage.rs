@@ -1,14 +1,12 @@
 //! Per-head retained and exclusive object cost, owned beside reachability.
 
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 use checkpoint_format::js::js_field;
 use checkpoint_format::JsonValue;
 
 use crate::error::Error;
-use crate::reachability::{
-    reachable_objects, ReachableSet, Root, RootKind, WalkOutcome, WalkStores,
-};
+use crate::reachability::{reachable_objects, Root, RootKind, WalkOutcome, WalkStores};
 use crate::store::StoreReader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +18,7 @@ pub struct HeadStorage {
 }
 
 /// Per-head storage: one collector walk per head; any incomplete walk
-/// yields unknown totals for that head, never a guessed zero.
+/// yields unknown totals for that head and unknown exclusive cost for all heads.
 pub fn head_storage(store: &StoreReader) -> Result<Vec<HeadStorage>, Error> {
     let heads = store.heads.list()?;
     let stores = WalkStores {
@@ -48,19 +46,19 @@ pub fn head_storage(store: &StoreReader) -> Result<Vec<HeadStorage>, Error> {
             }],
         )?);
     }
-    let keys = |set: &ReachableSet| {
-        set.objects
-            .iter()
-            .map(|object| format!("{}:{}", object.kind.as_str(), object.id))
-            .collect::<BTreeSet<_>>()
-    };
-    let key_sets = walks
-        .iter()
-        .map(|walk| match walk {
-            WalkOutcome::Complete(set) => Some(keys(set)),
-            WalkOutcome::CannotTell { .. } => None,
-        })
-        .collect::<Vec<_>>();
+    let all_complete = walks.iter().all(WalkOutcome::is_complete);
+    let mut head_counts = HashMap::new();
+    if all_complete {
+        for walk in &walks {
+            if let WalkOutcome::Complete(set) = walk {
+                for object in &set.objects {
+                    *head_counts
+                        .entry((object.kind, object.id.as_str()))
+                        .or_insert(0_usize) += 1;
+                }
+            }
+        }
+    }
     Ok(heads
         .iter()
         .enumerate()
@@ -77,25 +75,17 @@ pub fn head_storage(store: &StoreReader) -> Result<Vec<HeadStorage>, Error> {
                     checkpoints: None,
                 },
                 WalkOutcome::Complete(mine) => {
-                    let exclusive_bytes = mine
-                        .objects
-                        .iter()
-                        .filter(|object| {
-                            let key = format!("{}:{}", object.kind.as_str(), object.id);
-                            !walks.iter().enumerate().any(|(other_at, other)| {
-                                other_at != index
-                                    && matches!(other, WalkOutcome::Complete(_))
-                                    && key_sets[other_at]
-                                        .as_ref()
-                                        .is_some_and(|set| set.contains(&key))
-                            })
-                        })
-                        .map(|object| object.bytes)
-                        .sum();
+                    let exclusive_bytes = all_complete.then(|| {
+                        mine.objects
+                            .iter()
+                            .filter(|object| head_counts[&(object.kind, object.id.as_str())] == 1)
+                            .map(|object| object.bytes)
+                            .sum()
+                    });
                     HeadStorage {
                         name,
                         retained_bytes: Some(mine.objects.iter().map(|object| object.bytes).sum()),
-                        exclusive_bytes: Some(exclusive_bytes),
+                        exclusive_bytes,
                         checkpoints: Some(mine.records),
                     }
                 }

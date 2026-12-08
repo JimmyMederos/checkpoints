@@ -230,6 +230,12 @@ and `ckpt show`.
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
   retention are unaffected. If `current-head.json` is malformed JSON, `heads`
   and `save` refuse `json/malformed` naming `current-head.json`.
+  If any head's reachable set is incomplete, `exclusive_bytes` is `null` for
+  every head. A readable head still reports its own retained bytes and count.
+- **`delete`** reports the bytes that may become collectible after retention
+  in `freed_bytes_after_retention`. When a head's reachable set is incomplete,
+  the estimate is `null` in JSON and `unknown` in text. A readable head can
+  still be deleted if it passes the usual guards.
 - **`verify`** checks records, heads, `current-head.json`, the journal, every
   referenced object, and pack files, answering INTACT (exit 0), DAMAGED (exit 1),
   or CANNOT TELL (exit 3) without modifying the store. For `current-head.json`,

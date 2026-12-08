@@ -12,18 +12,22 @@
 //! The walk is deliberately UNBOUNDED — a bounded mark set is not a cheaper
 //! answer, it is a wrong one.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use checkpoint_cas::BlobReader;
-use checkpoint_format::{ContentHash, JsonObject, JsonValue};
+use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::{refusal, Error};
 use crate::heads::HeadStoreReader;
 use crate::horizon::JournalHorizon;
 use crate::journal::{JournalReader, JournalRow};
 use crate::js::{js_field, js_string, js_truthy};
-use crate::lanes::{lane_blob_refs, read_manifest, LaneRegistryReader};
-use crate::records::{EntryState, RecordStoreReader};
+use crate::lanes::LaneRegistryReader;
+use crate::records::RecordStoreReader;
+
+mod walk;
+use walk::reachable_objects_with;
 
 /// Object kinds this walk can name. The wire strings build the
 /// `${kind}:${id}` mark keys so a record and a blob never collide.
@@ -163,22 +167,6 @@ fn cannot_tell<T>(reason: &str, detail: JsonObject) -> WalkOutcome<T> {
     }
 }
 
-/// An error's `code` as a consumer sees it. A `cas/object-unreadable`
-/// refusal is checkpoint-cas's typed stand-in for the raw OS error — the
-/// observable `.code` (the errno spelling) rides in its `detail.code`, so
-/// read it back out. Every other error's code IS the refusal code,
-/// unchanged.
-fn js_error_code(err: &Error) -> String {
-    if let Error::Checkpoint(e) = err {
-        if e.code == "cas/object-unreadable" {
-            if let Some(code) = e.detail.get("code").and_then(JsonValue::as_str) {
-                return code.to_string();
-            }
-        }
-    }
-    err.code_string()
-}
-
 /// What `collectRoots` returns on a complete walk: the roots plus the
 /// journal accounting (`considered`/`rooted`/`beyond_horizon`/`horizoned`)
 /// — what the horizon did, counted, never a quietly shorter list.
@@ -234,7 +222,7 @@ fn read_head_for_root(
 /// downstream `record-unreadable` classification.
 fn add_root(
     roots: &mut Vec<Root>,
-    seen: &mut Vec<String>,
+    seen: &mut HashSet<String>,
     kind: RootKind,
     name: &str,
     checkpoint_id: &JsonValue,
@@ -250,8 +238,7 @@ fn add_root(
         ));
     };
     let key = format!("{}:{name}:{id}", kind.as_str());
-    if !seen.contains(&key) {
-        seen.push(key);
+    if seen.insert(key) {
         roots.push(Root {
             kind,
             name: name.to_string(),
@@ -284,7 +271,7 @@ pub fn collect_roots(
     closing_heads: &[String],
 ) -> Result<WalkOutcome<CollectedRoots>, Error> {
     let mut roots: Vec<Root> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     let listed = match stores.heads.list() {
         Ok(listed) => listed,
         Err(err) => {
@@ -548,8 +535,7 @@ pub fn collect_roots(
 }
 
 /// Every object reachable from every root, or an honest refusal to say
-/// The frontier is (recordId, rootLabel) pairs — a
-/// record reached from two roots is marked once and carries both labels.
+/// Read each record once and retain every root label that reaches it.
 /// There is deliberately NO bound: a bounded mark set is a wrong answer.
 pub fn reachable_objects(
     stores: &WalkStores,
@@ -602,320 +588,6 @@ pub struct LenientReach {
 struct LenientSide {
     referrers: std::collections::HashMap<String, String>,
     unwalked: Vec<String>,
-}
-
-fn reachable_objects_with(
-    stores: &WalkStores,
-    roots: &[Root],
-    mut lenient: Option<&mut LenientSide>,
-) -> Result<WalkOutcome<ReachableSet>, Error> {
-    let mut objects: Vec<ReachableObject> = Vec::new();
-    // `${kind}:${id}` -> position in `objects` (insertion order lives in
-    // `objects`; the map makes each note O(1), not a scan of everything
-    // marked so far).
-    let mut object_index: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut seen_records: Vec<String> = Vec::new(); // `${id} ${label}`
-    let mut counted_records: Vec<String> = Vec::new();
-    let mut record_count: i64 = 0;
-
-    // `sizeOf`: an unreadable object size is never coerced to 0 — it is
-    // UNREADABLE as its own fact, which the caller turns into cannot-tell.
-    // Sizes come through the contained readers now: record files via
-    // the rooted handle's lstat, blobs via `BlobReader::size` (which refuses
-    // a symlinked object); neither follows a link out of the store.
-
-    /// Size of a blob, keeping the `fs::metadata` spellings: absent
-    /// reads as `ENOENT`; an unreadable/symlinked object carries the errno
-    /// spelling (read back out of
-    /// `cas/object-unreadable`'s detail, as `js_error_code` does).
-    fn blob_size(blobs: &BlobReader, hash: &ContentHash) -> Result<u64, String> {
-        match blobs.size(hash) {
-            Ok(len) => Ok(len),
-            Err(err) if err.code == "cas/missing-object" => Err("ENOENT".to_string()),
-            Err(err) => Err(js_error_code(&Error::Checkpoint(err))),
-        }
-    }
-
-    // `note`: mark one object; existing keys just gain the root label.
-    macro_rules! note {
-        ($kind:expr, $id:expr, $size:expr, $label:expr) => {{
-            let kind: ObjectKind = $kind;
-            let id: &str = $id;
-            let key = format!("{}:{id}", kind.as_str());
-            if let Some(&at) = object_index.get(&key) {
-                let object = &mut objects[at];
-                if !object.roots.contains(&$label.to_string()) {
-                    object.roots.push($label.to_string());
-                }
-                None
-            } else {
-                let size: Result<u64, String> = match $size {
-                    Err(ref code)
-                        if lenient.is_some()
-                            && kind == ObjectKind::Blob
-                            && code.as_str() == "ENOENT" =>
-                    {
-                        Ok(0)
-                    }
-                    other => other,
-                };
-                match size {
-                    Ok(bytes) => {
-                        object_index.insert(key, objects.len());
-                        objects.push(ReachableObject {
-                            kind,
-                            id: id.to_string(),
-                            bytes,
-                            roots: vec![$label.to_string()],
-                        });
-                        None
-                    }
-                    Err(code) => Some(cannot_tell::<ReachableSet>(
-                        "object-unreadable",
-                        JsonObject::from([
-                            ("kind", JsonValue::from(kind.as_str())),
-                            ("id", JsonValue::from(id)),
-                            ("code", JsonValue::from(code)),
-                        ]),
-                    )),
-                }
-            }
-        }};
-    }
-
-    // (record id, root label, who named it: a record id or the root label)
-    let mut frontier: Vec<(String, String, String)> = Vec::new();
-    for root in roots {
-        if root.checkpoint_id.is_empty() {
-            return Ok(cannot_tell(
-                "root-checkpoint-id-malformed",
-                JsonObject::from([
-                    ("kind", JsonValue::from(root.kind.as_str())),
-                    ("name", JsonValue::from(root.name.as_str())),
-                    ("checkpoint_id", JsonValue::from("")),
-                ]),
-            ));
-        }
-        let label = format!("{}:{}", root.kind.as_str(), root.name);
-        frontier.push((root.checkpoint_id.clone(), label.clone(), label));
-    }
-
-    while let Some((id, label, referrer)) = frontier.pop() {
-        // MUTANT:reach-walk-bounded
-        let seen_key = format!("{id}\u{0}{label}");
-        if seen_records.contains(&seen_key) {
-            continue;
-        }
-        seen_records.push(seen_key);
-
-        // The root's id is UNVALIDATED BY DESIGN (a hand-crafted head can
-        // name a non-hex id); the walk hits the `record/bad-id` gate
-        // downstream — hence the raw-value read.
-        let entry = match stores
-            .records
-            .read_if_present_value(&JsonValue::from(id.as_str()))
-        {
-            Ok(entry) => entry,
-            Err(err) => {
-                // THE REFUSAL IS THE ANSWER.
-                return Ok(cannot_tell(
-                    "record-unreadable",
-                    JsonObject::from([
-                        ("id", JsonValue::from(id.as_str())),
-                        ("code", JsonValue::from(err.code_string())),
-                    ]),
-                ));
-            }
-        };
-        // A PRUNED RECORD STOPS THE OLD WALK AND REFUSES THIS ONE.
-        if entry.state == EntryState::Pruned || entry.record.is_none() {
-            // The lenient walk (verify) records the missing record as a
-            // reached object with its referrer and goes on with the rest of
-            // the graph; nothing beyond it can be walked.
-            if let Some(side) = lenient.as_deref_mut() {
-                let key = format!("{}:{}", ObjectKind::Record.as_str(), entry.id.as_str());
-                if !object_index.contains_key(&key) {
-                    object_index.insert(key.clone(), objects.len());
-                    objects.push(ReachableObject {
-                        kind: ObjectKind::Record,
-                        id: entry.id.as_str().to_string(),
-                        bytes: 0,
-                        roots: vec![label.clone()],
-                    });
-                }
-                side.referrers.entry(key).or_insert(referrer);
-                side.unwalked
-                    .push(format!("what record {} names", entry.id.as_str()));
-                continue;
-            }
-            // MUTANT:reach-pruned-ends-the-walk
-            return Ok(cannot_tell(
-                "record-pruned-or-absent",
-                JsonObject::from([("id", JsonValue::from(entry.id.as_str()))]),
-            ));
-        }
-        let record = entry.record.as_ref().expect("checked above");
-
-        // DISTINCT RECORDS, not (record, root) pairs.
-        let record_id = record.id().as_str().to_string();
-        if !counted_records.contains(&record_id) {
-            counted_records.push(record_id.clone());
-            record_count += 1;
-        }
-
-        let record_size = stores
-            .records
-            .byte_size(&record.id())
-            .map_err(|err| err.code_string()); // MUTANT:reach-size-swallows-to-zero
-        if let Some(failed) = note!(ObjectKind::Record, &record_id, record_size, label) {
-            return Ok(failed);
-        }
-
-        let empty_lanes = JsonObject::new();
-        let lanes = record.lanes().unwrap_or(&empty_lanes);
-        for (lane_name, lane_entry) in lanes.iter() {
-            let manifest_hash = js_field(lane_entry, "manifest_hash").and_then(JsonValue::as_str);
-            let Some(manifest_hash) = manifest_hash.filter(|h| !h.is_empty()) else {
-                return Ok(cannot_tell(
-                    "lane-entry-malformed",
-                    JsonObject::from([
-                        ("id", JsonValue::from(record_id.as_str())),
-                        ("lane", JsonValue::from(lane_name)),
-                    ]),
-                ));
-            };
-            // The manifest hash is validated BEFORE the
-            // note — a `cas/bad-hash` refusal propagates OUT of the
-            // walk rather than becoming cannot-tell. The hash gate is
-            // `ContentHash::new`; `path_for` itself is infallible past it.
-            let manifest_hash = ContentHash::new(manifest_hash)?;
-            let manifest_size = blob_size(stores.blobs, &manifest_hash);
-            let manifest_missing = matches!(&manifest_size, Err(code) if code == "ENOENT");
-            if let Some(side) = lenient.as_deref_mut() {
-                side.referrers
-                    .entry(format!("blob:{}", manifest_hash.as_str()))
-                    .or_insert_with(|| record_id.clone());
-            }
-            if let Some(failed) = note!(
-                ObjectKind::Blob,
-                manifest_hash.as_str(),
-                manifest_size,
-                label
-            ) {
-                return Ok(failed);
-            }
-
-            // AN UNKNOWN LANE IS AN UNKNOWN GRAPH.
-            if !stores.registry.has(lane_name) {
-                // MUTANT:reach-unknown-lane-reads-as-no-blobs
-                return Ok(cannot_tell(
-                    "lane-unknown",
-                    JsonObject::from([
-                        ("id", JsonValue::from(record_id.as_str())),
-                        ("lane", JsonValue::from(lane_name)),
-                    ]),
-                ));
-            }
-            // (A `lane-declares-no-blob-refs` branch is unreachable
-            // here: the registry carries exactly the three pinned
-            // lanes, all of which declare blobRefs.)
-
-            let payload = match read_manifest(stores.blobs, stores.registry, record, lane_name) {
-                Ok(payload) => payload,
-                Err(_) if manifest_missing && lenient.is_some() => {
-                    // Listed above as a reached, missing blob; its blob refs
-                    // are unknowable.
-                    if let Some(side) = lenient.as_deref_mut() {
-                        side.unwalked
-                            .push(format!("lane {lane_name} of record {record_id}"));
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    return Ok(cannot_tell(
-                        "lane-manifest-unreadable",
-                        JsonObject::from([
-                            ("id", JsonValue::from(record_id.as_str())),
-                            ("lane", JsonValue::from(lane_name)),
-                            ("code", JsonValue::from(js_error_code(&err))),
-                        ]),
-                    ));
-                }
-            };
-
-            let refs = lane_blob_refs(lane_name, &payload)?;
-            let Some(refs) = refs else {
-                // `null` is the lane saying it could not tell; an empty
-                // ARRAY is the lane declaring it stores nothing.
-                // MUTANT:reach-null-refs-read-as-empty
-                return Ok(cannot_tell(
-                    "lane-cannot-enumerate",
-                    JsonObject::from([
-                        ("id", JsonValue::from(record_id.as_str())),
-                        ("lane", JsonValue::from(lane_name)),
-                    ]),
-                ));
-            };
-            for hash in refs {
-                if hash.is_empty() {
-                    // MUTANT:reach-blob-ref-unvalidated (non-string is
-                    // unrepresentable in this port's typed blobRefs)
-                    return Ok(cannot_tell(
-                        "lane-blob-ref-malformed",
-                        JsonObject::from([
-                            ("id", JsonValue::from(record_id.as_str())),
-                            ("lane", JsonValue::from(lane_name)),
-                        ]),
-                    ));
-                }
-                let hash = ContentHash::new(hash)?;
-                let blob_size = blob_size(stores.blobs, &hash);
-                if let Some(failed) = note!(ObjectKind::Blob, hash.as_str(), blob_size, label) {
-                    return Ok(failed);
-                }
-                if let Some(side) = lenient.as_deref_mut() {
-                    side.referrers
-                        .entry(format!("blob:{}", hash.as_str()))
-                        .or_insert_with(|| record_id.clone());
-                }
-            }
-        }
-
-        // EVERY PARENT, NOT parents[0]. AND NO BOUND.
-        match record.value().get("parents") {
-            Some(JsonValue::Array(parents)) => {
-                for (index, parent) in parents.iter().enumerate() {
-                    // MUTANT:reach-follows-first-parent-only
-                    let Some(parent_id) = parent.as_str().filter(|parent| !parent.is_empty())
-                    else {
-                        return Ok(cannot_tell(
-                            "record-parent-malformed",
-                            JsonObject::from([
-                                ("id", JsonValue::from(record_id.as_str())),
-                                ("index", JsonValue::Int(index as i64)),
-                                ("parent", parent.clone()),
-                            ]),
-                        ));
-                    };
-                    frontier.push((parent_id.to_string(), label.clone(), record_id.clone()));
-                }
-            }
-            Some(_) => {
-                return Ok(cannot_tell(
-                    "record-parents-malformed",
-                    JsonObject::from([("id", JsonValue::from(record_id.as_str()))]),
-                ));
-            }
-            None => {}
-        }
-    }
-
-    Ok(WalkOutcome::Complete(ReachableSet {
-        objects,
-        records: record_count,
-        roots: roots.to_vec(),
-    }))
 }
 
 /// A completed mark set (`{complete: true, objects, records, roots}`).

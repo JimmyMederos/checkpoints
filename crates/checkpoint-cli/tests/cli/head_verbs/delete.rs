@@ -51,6 +51,57 @@ fn delete_usage_guards_force_and_json_are_exact() {
 }
 
 #[test]
+fn delete_reports_unknown_freed_bytes_when_a_peer_head_is_incomplete() {
+    for json in [false, true] {
+        let world = World::new("delete-incomplete-peer");
+        assert_eq!(run(&world.cwd, &["fork", "main", "side", "--yes"]).code, 0);
+
+        // Leave main readable as a head but point it at an absent checkpoint.
+        // Side still points at the intact original checkpoint.
+        let path = world.cwd.join(".checkpoints/heads/main.json");
+        let main = checkpoint_format::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut main = main.as_object().unwrap().clone();
+        let absent = "0".repeat(64);
+        assert_ne!(
+            main.get("checkpoint_id").and_then(JsonValue::as_str),
+            Some(absent.as_str())
+        );
+        main.set("checkpoint_id", JsonValue::from(absent));
+        std::fs::write(
+            path,
+            checkpoint_format::canonicalize(&JsonValue::Object(main)).unwrap(),
+        )
+        .unwrap();
+
+        let mut args = vec!["delete", "side"];
+        if json {
+            args.push("--json");
+        }
+        let deleted = run(&world.cwd, &args);
+        assert_eq!(deleted.code, 0, "{}{}", deleted.stdout, deleted.stderr);
+        if json {
+            let payload = checkpoint_format::parse_json(deleted.stdout.trim()).unwrap();
+            assert_eq!(
+                payload
+                    .as_object()
+                    .unwrap()
+                    .get("freed_bytes_after_retention"),
+                Some(&JsonValue::Null),
+            );
+        } else {
+            let retention = deleted.stdout.lines().nth(1).unwrap();
+            assert!(retention.starts_with("unknown "), "{retention}");
+            assert!(
+                retention.ends_with("once no other head or recent undo history reaches it"),
+                "{retention}"
+            );
+        }
+        assert!(!world.cwd.join(".checkpoints/heads/side.json").exists());
+        assert!(world.cwd.join(".checkpoints/heads/main.json").is_file());
+    }
+}
+
+#[test]
 fn delete_has_no_dry_run_so_asking_for_one_deletes_nothing_and_missing_head_refuses() {
     let world = World::new("delete-dry-cli");
     assert_eq!(run(&world.cwd, &["fork", "main", "side", "--yes"]).code, 0);
