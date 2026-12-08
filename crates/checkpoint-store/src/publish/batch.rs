@@ -419,15 +419,29 @@ impl Publisher {
         crate::seam::crash_point("save:batch-synced-unrenamed");
         #[cfg(target_os = "linux")]
         done.pack_dir.track_staging_parent(&chunk[0].staged)?;
+        // Every shard this chunk needs that this batch has not made yet is
+        // created first, then `objects/` is synced once for all of them,
+        // before any rename into them (#82).
+        #[cfg(target_os = "linux")]
+        let mut new_shards: Vec<String> = Vec::new();
         for p in &chunk {
             done.shards.insert(p.hash.shard().to_string());
             #[cfg(target_os = "linux")]
-            if done.known_shards.insert(p.hash.shard().to_string()) {
-                self.root
-                    .ensure_dir_all_for_publish(&format!("objects/{}", p.hash.shard()))?;
+            if !done.known_shards.contains(p.hash.shard()) {
+                let rel = format!("objects/{}", p.hash.shard());
+                if !new_shards.contains(&rel) {
+                    new_shards.push(rel);
+                }
             }
             #[cfg(target_os = "macos")]
             done.pack_dir.track_staging_parent(&p.staged)?;
+        }
+        #[cfg(target_os = "linux")]
+        if !new_shards.is_empty() {
+            self.root.ensure_dirs_for_publish(&new_shards)?;
+            for p in &chunk {
+                done.known_shards.insert(p.hash.shard().to_string());
+            }
         }
         pool.run(chunk, |p| {
             let options = batch_options(p.hash.as_str(), p.size);

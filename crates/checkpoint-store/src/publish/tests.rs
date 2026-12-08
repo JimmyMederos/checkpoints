@@ -523,3 +523,163 @@ fn prehashed_batch_publication_matches_hashing_publication() {
     assert_eq!(blobs.read_bytes(&a.hash).unwrap(), b"hello");
     assert_eq!(blobs.read_bytes(&b.hash).unwrap(), b"hello!");
 }
+
+/// A first batch into a loose store that creates many shards syncs
+/// `objects/` once for the chunk's new shards, not once per shard (#82),
+/// and every new shard exists before anything is renamed into it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_batch_creating_many_shards_syncs_objects_once_per_chunk() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    let root = TempRoot::new();
+    let objects_dir = root.0.join("objects");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    std::fs::create_dir_all(root.0.join("tmp")).unwrap();
+    let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let pubr = root.publisher();
+
+    // 32 blobs, each in its own shard: one chunk (fewer than 128 objects).
+    let mut shards = BTreeSet::new();
+    let blobs: Vec<Vec<u8>> = (0u32..10_000)
+        .map(|i| format!("shard blob #{i}").into_bytes())
+        .filter(|bytes| shards.insert(checkpoint_format::sha256_hex(bytes)[..2].to_string()))
+        .take(32)
+        .collect();
+    assert_eq!(blobs.len(), 32);
+
+    let objects_syncs = Arc::new(Mutex::new(0usize));
+    let _hook = observe({
+        let objects_syncs = Arc::clone(&objects_syncs);
+        move |dir| {
+            if dir == objects_id {
+                *objects_syncs.lock().unwrap() += 1;
+            }
+            Ok(())
+        }
+    });
+    let receipts = pubr
+        .with_batch(|batch| {
+            blobs
+                .iter()
+                .map(|bytes| batch.publish_bytes("blob", bytes))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+    assert!(receipts.iter().all(|receipt| !receipt.deduped));
+    // One barrier for the chunk's 32 new shard entries, one in the final
+    // directory barriers (main: 32 + 1).
+    assert_eq!(*objects_syncs.lock().unwrap(), 2);
+    let blobs_reader = pubr.blob_reader().unwrap();
+    for (receipt, bytes) in receipts.iter().zip(&blobs) {
+        assert_eq!(blobs_reader.read_bytes(&receipt.hash).unwrap(), *bytes);
+    }
+}
+
+/// If the one `objects/` barrier for a chunk's new shards fails, every
+/// shard directory the chunk created is removed again, so a retry re-runs
+/// `mkdir` and its barrier rather than trusting unsynced entries (#82).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_shard_barrier_removes_the_chunks_new_shards_and_a_retry_succeeds() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::StdRootedDir;
+
+    let root = TempRoot::new();
+    let objects_dir = root.0.join("objects");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+    std::fs::create_dir_all(root.0.join("tmp")).unwrap();
+    let objects_id = StdRootedDir::open(&objects_dir).unwrap().identity();
+    let pubr = root.publisher();
+    let blobs: Vec<Vec<u8>> = (0u32..8)
+        .map(|i| format!("barrier blob #{i}").into_bytes())
+        .collect();
+    let publish = |pubr: &Publisher| {
+        pubr.with_batch(|batch| {
+            for bytes in &blobs {
+                batch.publish_bytes("blob", bytes)?;
+            }
+            Ok(())
+        })
+    };
+
+    let hook = observe(move |dir| {
+        if dir == objects_id {
+            Err(std::io::Error::from_raw_os_error(5))
+        } else {
+            Ok(())
+        }
+    });
+    let error = publish(&pubr).expect_err("the objects/ barrier failure propagates");
+    assert_eq!(error.code, "EIO", "{error}");
+    drop(hook);
+    let left: Vec<_> = std::fs::read_dir(&objects_dir).unwrap().collect();
+    assert!(left.is_empty(), "new shards were left behind: {left:?}");
+
+    publish(&pubr).unwrap();
+    let blobs_reader = pubr.blob_reader().unwrap();
+    for bytes in &blobs {
+        let receipt = pubr.publish_bytes("blob", bytes).unwrap();
+        assert!(receipt.deduped);
+        assert_eq!(blobs_reader.read_bytes(&receipt.hash).unwrap(), *bytes);
+    }
+}
+
+/// macOS: `durable_write` that creates its parent chain syncs each new
+/// directory's parent at `mkdir` time, before the destination directory, and
+/// a write into an existing directory syncs none of its ancestors (#82; the
+/// Linux matrix is `checkpoint-fs` `rooted::tests`).
+#[cfg(target_os = "macos")]
+#[test]
+fn durable_write_syncs_created_parents_at_mkdir_on_macos() {
+    use checkpoint_fs::directory_sync_test::observe;
+    use checkpoint_fs::{PublishOptions, StdRootedDir};
+    use std::sync::{Arc, Mutex};
+
+    let root = TempRoot::new();
+    let rooted = StdRootedDir::open(&root.0).unwrap();
+    let root_id = rooted.identity();
+    let owner = std::thread::current().id();
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let _hook = observe({
+        let synced = Arc::clone(&synced);
+        move |dir| {
+            if std::thread::current().id() == owner {
+                synced.lock().unwrap().push(dir);
+            }
+            Ok(())
+        }
+    });
+    let take = || std::mem::take(&mut *synced.lock().unwrap());
+
+    assert!(
+        rooted
+            .durable_write("a/b/first.txt", b"one", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    let a_id = StdRootedDir::open(&root.0.join("a")).unwrap().identity();
+    let ab_id = StdRootedDir::open(&root.0.join("a/b")).unwrap().identity();
+    let first = take();
+    assert_eq!(
+        first.get(..3),
+        Some(&[root_id, a_id, ab_id][..]),
+        "{first:?}"
+    );
+
+    assert!(
+        rooted
+            .durable_write("a/b/second.txt", b"two", PublishOptions::DURABLE)
+            .unwrap()
+            .dir_synced
+    );
+    let second = take();
+    assert_eq!(second.first(), Some(&ab_id), "{second:?}");
+    assert!(
+        !second.contains(&root_id) && !second.contains(&a_id),
+        "{second:?}"
+    );
+}

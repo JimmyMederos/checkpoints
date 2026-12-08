@@ -223,12 +223,13 @@ fn gc_receipt_prune_records_metadata_failure_as_skipped_without_failing_sweep() 
         let blocked_run = "gc-20260101000000000-00000000";
         let blocked_rel = format!("gc/{blocked_run}");
 
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let swept_marker = orphan_blob.clone();
         let _unknown = force_unknown_entries();
         let _meta = on_metadata(move |rel| {
-            // pending_runs() scans gc/ once before the sweep (call 0); inject
-            // EACCES on the post-sweep prune::survey() lookup (call 1+).
-            if rel == blocked_rel && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1 {
+            // Inject EACCES only once the sweep has removed the orphan blob,
+            // so the pre-sweep scans (however many metadata calls they make)
+            // see the run and the post-sweep prune::survey() lookup fails.
+            if rel == blocked_rel && !swept_marker.exists() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "injected EACCES during prune survey",
