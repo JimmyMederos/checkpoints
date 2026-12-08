@@ -566,17 +566,7 @@ pub(super) fn verify_store(
         let refs = referenced.map.get(hash).expect("order and map agree");
         let mut where_row = refs[0].clone();
         where_row.set("references", JsonValue::Int(refs.len() as i64));
-        // `blobs.pathFor(hash)`: objects/<hh>/<hash>. A hostile hash that is
-        // not a store-shaped name fails RootedDir path validation
-        // (`fs/path-invalid`) instead of escaping the tree (hardening) —
-        // classify: damaged.
-        let rel = match ContentHash::new(hash.as_str()) {
-            Ok(valid) => format!("objects/{}/{}", &valid.as_str()[..2], valid.as_str()),
-            Err(_) => match hash.len() >= 2 {
-                true => format!("objects/{}/{}", &hash[..2], hash),
-                false => format!("objects/{hash}/{hash}"),
-            },
-        };
+        let rel = blob_rel(hash);
         let base = |q: &str| -> JsonObject {
             let mut row = JsonObject::from([
                 ("q", JsonValue::from(q)),
@@ -893,3 +883,33 @@ pub(super) fn verify_store(
 }
 
 // ---- text render (renderVerify) ----------------------------------------------
+
+/// `blobs.pathFor(hash)`: objects/<hh>/<hash>. A hostile hash that is not a
+/// store-shaped name fails RootedDir path validation (`fs/path-invalid`)
+/// instead of escaping the tree (hardening), and is classified damaged. Its
+/// shard is its first two bytes only when they end on a character boundary,
+/// so a hash starting with a multi-byte character never panics (#77).
+fn blob_rel(hash: &str) -> String {
+    match ContentHash::new(hash) {
+        Ok(valid) => format!("objects/{}/{}", valid.shard(), valid.as_str()),
+        Err(_) => match hash.get(..2) {
+            Some(shard) => format!("objects/{shard}/{hash}"),
+            None => format!("objects/{hash}/{hash}"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod blob_rel_tests {
+    use super::blob_rel;
+
+    #[test]
+    fn a_hostile_hash_never_panics_and_a_valid_one_is_sharded() {
+        let valid = "ab".repeat(32);
+        assert_eq!(blob_rel(&valid), format!("objects/ab/{valid}"));
+        assert_eq!(blob_rel("../x"), "objects/../../x");
+        assert_eq!(blob_rel("a"), "objects/a/a");
+        // A three-byte character: byte 2 is inside it.
+        assert_eq!(blob_rel("\u{20ac}abc"), "objects/\u{20ac}abc/\u{20ac}abc");
+    }
+}
