@@ -329,5 +329,10 @@ mod work_cap_tests {
         let refused = check_scrypt_params(1 << 15, 8, 257).unwrap_err();
         assert_eq!(refused.code, "env/bad-kdf-params");
         assert!(refused.message.contains("2^26"), "{}", refused.message);
+        // The smallest step past the cap that every other guard admits:
+        // N 32, r 1 gives work 2^26 at p 2^21 and 2^26 + 32 at one more.
+        assert!(check_scrypt_params(32, 1, 1 << 21).is_ok());
+        let refused = check_scrypt_params(32, 1, (1 << 21) + 1).unwrap_err();
+        assert!(refused.message.contains("2^26"), "{}", refused.message);
     }
 }
