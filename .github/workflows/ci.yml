@@ -181,8 +181,11 @@ jobs:
       - name: Fail if any test skipped
         shell: bash
         run: |
-          if grep -nE "SKIPPED[ (]" test.log; then
-            echo "::error::a test printed SKIPPED; the privileged tests must run in CI"
+          # `SKIP name:` / `SKIP:` as well as `SKIPPED (` and `SKIPPED name:`
+          # (#75). `SKIP-BY-GIT` (the resume matrix's deliberate git
+          # fallbacks) and `SKIP-LOUD` (no gitread corpora here) are allowed.
+          if grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]" test.log; then
+            echo "::error::a test printed a skip marker; the privileged tests must run in CI"
             exit 1
           fi
           # The privileged tests must have run and passed, not merely exist.
@@ -222,9 +225,20 @@ jobs:
           key: test
       - name: cargo test --workspace
         shell: bash
+        env:
+          # Skip markers are printed by passing tests, whose output is
+          # otherwise discarded (#75).
+          RUST_TEST_NOCAPTURE: "1"
         run: |
           set -o pipefail
           cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
+      - name: Fail if any test skipped
+        shell: bash
+        run: |
+          if sed -E 's/\x1b\[[0-9;]*m//g; s/\r$//' test.log | grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]"; then
+            echo "::error::a test printed a skip marker on Windows"
+            exit 1
+          fi
       - name: List the failing tests in the step summary
         if: always()
         shell: bash
@@ -261,19 +275,29 @@ jobs:
           key: test
       - run: cargo build --locked --workspace --all-targets
       - name: Tests that do not need the filesystem backend
+        env:
+          # Skip markers are printed by passing tests (#75).
+          RUST_TEST_NOCAPTURE: "1"
         run: |
           # Run every command so one failure does not hide the others.
+          set -o pipefail
           status=0
-          cargo test --locked --no-fail-fast -p checkpoint-format || status=1
+          cargo test --locked --no-fail-fast -p checkpoint-format 2>&1 | tee test.log || status=1
           cargo test --locked --no-fail-fast --lib \
             -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
             -p checkpoint-capture \
             -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
             --skip rooted::tree::removal::tests:: \
-            || status=1
+            2>&1 | tee -a test.log || status=1
           cargo test --locked -p checkpoint-reconcile --lib \
-            execute::apfs::tests:: || status=1
+            execute::apfs::tests:: 2>&1 | tee -a test.log || status=1
           exit $status
+      - name: Fail if any test skipped
+        run: |
+          if grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]" test.log; then
+            echo "::error::a test printed a skip marker on macOS"
+            exit 1
+          fi
 
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
   # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel

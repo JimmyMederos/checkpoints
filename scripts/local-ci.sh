@@ -34,7 +34,10 @@
 #                           change, such as a crash handler that makes the
 #                           holder scan answer "cannot tell". They are
 #                           reported as known, never hidden, and they do not
-#                           fail the run.
+#                           fail the run. They excuse only the test targets
+#                           they fail in: a build error, or another target
+#                           that fails (a harness = false target, a crash),
+#                           still fails it.
 #
 # The summary goes to target/local-ci/<commit>/summary.md, with every log
 # next to it. --comment PR posts the summary on that pull request with gh.
@@ -110,12 +113,36 @@ linux_tests() {
     if [ "$status" -ne 0 ] && ! [ -s "$out/known-failures.txt" ]; then
         return 1 # cargo failed with no failing test listed: a build error
     fi
+    if [ "$status" -ne 0 ]; then
+        # Known failures excuse only the targets they fail in (#75). A build
+        # error, or a target that failed without naming a failing test (a
+        # harness = false target, a crash), still fails the run.
+        if grep -qE '^error(\[E[0-9]+\])?: could not compile|^error\[E[0-9]+\]' "$out/test.plain.log"; then
+            echo "a build error, beside the known failures"
+            return 1
+        fi
+        local failed_targets known_targets
+        failed_targets=$(sed -nE 's/^error: ([0-9]+) targets? failed:$/\1/p' "$out/test.plain.log" | tail -n 1)
+        known_targets=$(awk '
+            FNR == NR { known[$0] = 1; next }
+            /^ *(Running|Doc-tests) / { target = $0 }
+            /^test .* \.\.\. FAILED$/ {
+                name = $0; sub(/^test /, "", name); sub(/ \.\.\. FAILED$/, "", name)
+                if (name in known && !(target in marked)) { marked[target] = 1; count++ }
+            }
+            END { print count + 0 }
+        ' "$out/known.txt" "$out/test.plain.log")
+        if [ -z "$failed_targets" ] || [ "$failed_targets" -gt "$known_targets" ]; then
+            echo "cargo reported ${failed_targets:-an unknown number of} failed target(s), only $known_targets of them with a known failure"
+            return 1
+        fi
+    fi
     return 0
 }
 
 no_skips_and_privileged_ran() {
-    if grep -nE "SKIPPED[ (]" "$out/test.plain.log"; then
-        echo "a test printed SKIPPED; the privileged tests must run"
+    if grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]" "$out/test.plain.log"; then
+        echo "a test printed a skip marker; the privileged tests must run"
         return 1
     fi
     local t
