@@ -321,8 +321,9 @@ never a crossing missed).
   first, then syncs each touched parent (`objects/`, told apart by the
   identity of the handle each `mkdir` ran under) once for the chunk, still
   before any rename into those shards. A `mkdir` that fails part way still
-  syncs and keeps the shards already made; a failed barrier removes every
-  shard the chunk created, through the handle it was created under (#82).
+  syncs and keeps the shards already made; a failed barrier attempts to
+  remove every empty shard the chunk created, by name through the handle it
+  was created under (#82).
   Once a shard
   directory exists, subsequent new and reused publications on Linux sync only
   the destination shard and `tmp/` (reused publications and interrupted-GC

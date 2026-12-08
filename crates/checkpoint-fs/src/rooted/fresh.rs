@@ -264,9 +264,10 @@ impl<D: DirHandle> RootedDir<D> {
                     for (owner, name) in created.iter().rev() {
                         let _ = parents[*owner].2.remove_dir(OsStr::new(name));
                     }
-                    return Err(
-                        failure.unwrap_or_else(|| io_err(err, "sync dir", label(parent_rel)))
-                    );
+                    // The barrier failure is what made the directories
+                    // untrustworthy, and one-at-a-time creation would have
+                    // stopped on it before any later path: report it.
+                    return Err(io_err(err, "sync dir", label(parent_rel)));
                 }
             }
         }
