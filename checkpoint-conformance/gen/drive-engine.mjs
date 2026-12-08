@@ -49,7 +49,7 @@ function emit(line) {
 
 function fail(message) {
   console.error(`drive-engine: ${message}`);
-  process.exit(1);
+  process.exit(2);
 }
 
 function errorCode(error) {

@@ -5,8 +5,8 @@ of the frozen JS engine at the pinned commit below (its directory holding
 `src/index.mjs`):
 
 ```
-CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs
-CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof
+CHECKPOINT_JS_ORACLE="/path/to/checkpoint-engine" node checkpoint-conformance/gen/generate.mjs
+CHECKPOINT_JS_ORACLE="/path/to/checkpoint-engine" node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof
 ```
 
 ## Engine provenance (pinned)

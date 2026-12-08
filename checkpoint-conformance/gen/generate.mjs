@@ -1310,8 +1310,8 @@ async function writeProvenance(outRoot, results) {
   lines.push("`src/index.mjs`):");
   lines.push("");
   lines.push("```");
-  lines.push("CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs");
-  lines.push("CHECKPOINT_JS_ORACLE=<engine checkout> node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof");
+  lines.push("CHECKPOINT_JS_ORACLE=\"/path/to/checkpoint-engine\" node checkpoint-conformance/gen/generate.mjs");
+  lines.push("CHECKPOINT_JS_ORACLE=\"/path/to/checkpoint-engine\" node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof");
   lines.push("```");
   lines.push("");
   lines.push("## Engine provenance (pinned)");
