@@ -216,8 +216,9 @@ impl<'p> PackWriter<'p> {
 /// What the durability steps learned about `objects/pack/`.
 #[derive(Default)]
 pub(super) struct PackDirState {
-    /// `Some(true)` if `objects/pack/` did not exist before our first pack.
-    pub(super) created: Option<bool>,
+    /// `objects/pack/` was looked at (and created if it was absent) for
+    /// this batch, so later packs skip the check.
+    pub(super) checked: bool,
     /// A pack was renamed into place: the directory needs its fsync.
     pub(super) dirty: bool,
     /// Held staging parents for deferred pack and loose-object renames.
@@ -367,13 +368,15 @@ impl Publisher {
         if seams {
             crate::seam::crash_point("save:pack-synced-unrenamed");
         }
-        if state.created.is_none() {
+        if !state.checked {
             let absent = self.root.metadata(PACK_DIR)?.is_none();
             #[cfg(target_os = "linux")]
             if absent {
                 self.root.ensure_dir_all_for_publish(PACK_DIR)?;
             }
-            state.created = Some(absent);
+            #[cfg(not(target_os = "linux"))]
+            let _ = absent;
+            state.checked = true;
         }
         let file_name = format!("{}.pack", pack.name);
         self.promote_pack(

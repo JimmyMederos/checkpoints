@@ -316,7 +316,15 @@ never a crossing missed).
   immediately after `mkdir` succeeds, before placing anything in the new
   directory (removing the empty directory via `rmdir` if an in-process parent
   fsync fails so retries do not skip the barrier; macOS promotions continue to
-  sync all proper destination ancestors after the rename). Once a shard
+  sync all proper destination ancestors after the rename). A batched save on
+  Linux (`PublishBatch`) creates every shard a chunk of loose objects needs
+  first, then syncs each touched parent (`objects/`, told apart by the
+  identity of the handle each `mkdir` ran under) once for the chunk, still
+  before any rename into those shards. A `mkdir` that fails part way still
+  syncs and keeps the shards already made; a failed barrier attempts to
+  remove every empty shard the chunk created, by name through the handle it
+  was created under (#82).
+  Once a shard
   directory exists, subsequent new and reused publications on Linux sync only
   the destination shard and `tmp/` (reused publications and interrupted-GC
   recovery retries sync the destination directory and `tmp/` on Linux, plus
@@ -348,7 +356,11 @@ never a crossing missed).
   `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`,
   `publish_bytes_into_new_shard_syncs_objects_parent`,
   `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`,
-  `interrupted_creation_after_mkdir_has_already_synced_shard_parent`,
+  `store/src/publish/tests.rs :: a_batch_creating_many_shards_syncs_objects_once_per_chunk`,
+  `a_failed_shard_barrier_removes_the_chunks_new_shards_and_a_retry_succeeds`,
+  `a_mkdir_failure_part_way_keeps_the_directories_already_created_and_synced`,
+  `durable_write_syncs_created_parents_at_mkdir_on_macos` (macOS APFS);
+  `store/src/record/tests.rs :: interrupted_creation_after_mkdir_has_already_synced_shard_parent`,
   `failed_parent_sync_at_mkdir_refuses_before_rename_and_retries_cleanly`;
   `store/tests/gc/receipts.rs :: salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry`;
   `store/tests/dedup_receipt_guards.rs`; and
@@ -703,7 +715,7 @@ test and example sites, with comments and string literals skipped.
 | boundary | protocol | evidence |
 |---|---|---|
 | record, head, config, manifest write | stage in `tmp/`, write, fsync, create any missing destination directory and fsync its parent immediately after `mkdir` (e.g. `records/` or `objects/`; Linux residual window: hard kill between `mkdir` and parent fsync, same-boot reuse by another process, then power loss before that parent syncs), rename, fsync destination and `tmp/` (R5; macOS promotions also sync destination ancestors) | `store/tests/crash_seams.rs`, `store/src/record/tests.rs :: mint_into_new_shard_syncs_records_parent`, `publish_bytes_into_new_shard_syncs_objects_parent`, `publication_fsync_counts_match_main_for_existing_shards_and_add_one_on_create`, `interrupted_creation_after_mkdir_has_already_synced_shard_parent`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
-| loose object publish | stage exclusively, fsync, sync `objects/` immediately after `mkdir` when creating a new shard (Linux; macOS syncs ancestors after the rename), promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
+| loose object publish | stage exclusively, fsync, sync `objects/` immediately after `mkdir` when creating a new shard (Linux; a batch creates a chunk's new shards first and syncs `objects/` once for them, before any rename; macOS syncs ancestors after the rename), promote and sync the rename parents (R5); failure sweeps staging | `store/tests/batched_publish.rs :: linux_syncs_the_held_tmp_once_after_all_batch_renames`, `failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
 | pack publish | stage in `tmp/`, fsync, sync `objects/` immediately after `mkdir` when creating `objects/pack/` (Linux), no-replace rename, sync the rename parents (R5) and `objects/` | `store/tests/crash_seams_packs.rs`, `store/tests/packed_publish.rs :: store_receipts_wait_for_both_rename_parents` |
 | journal append | append through the held root after the head directory barriers for history commands, including retries. The journal file and its parent sync on macOS. A torn **last** line is healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus a rooted no-replace rename for history, exclusive rooted claim for GC, staging plus `link()` for other callers. The guard serializes changes to the lock name. Reclaim and release move and unlink the witnessed entry without changing the inode contents | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |

@@ -184,6 +184,99 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(synced)
     }
 
+    /// Ensure every directory in `rels` exists for a durable publication,
+    /// with one barrier per touched parent instead of one per directory
+    /// (#82): every missing directory is created first, then each held
+    /// parent that gained an entry (or whose entry was won in an
+    /// `AlreadyExists` race) is fsynced once, deepest first, before the call
+    /// returns and so before anything is placed in the new directories.
+    ///
+    /// Parents are told apart by the identity of the handle each `mkdir` ran
+    /// under, not by path, so a parent replaced between walks gets its own
+    /// barrier. If a `mkdir` fails part way, the directories already created
+    /// still cross their barrier and stay, as creating them one at a time
+    /// would have left them. If a barrier fails, every empty directory this
+    /// call created is removed through the handle it was created under, so a
+    /// retry re-runs `mkdir` and its barrier rather than trusting an unsynced
+    /// entry. Existing directories incur zero extra fsyncs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn ensure_dirs_for_publish(&self, rels: &[String]) -> Result<bool, CheckpointError> {
+        // Held parents to sync: (identity, relative path for messages, handle).
+        let mut parents: Vec<(HandleIdentity, String, D)> = Vec::new();
+        // Directories this call created: (index of the parent they were
+        // created under, name).
+        let mut created: Vec<(usize, String)> = Vec::new();
+        let mut failure = None;
+        for rel in rels {
+            let result = self.ensure_dir_all_inner(
+                rel,
+                |_, _| Ok(()),
+                |parent, path, did_create| {
+                    let (name, ancestors) = path.split_last().expect("mkdir has a child name");
+                    let parent_rel = ancestors.join("/");
+                    let held = parent.identity().and_then(|id| {
+                        if let Some(index) = parents.iter().position(|(seen, _, _)| *seen == id) {
+                            return Ok(index);
+                        }
+                        let handle = parent.try_clone()?;
+                        parents.push((id, parent_rel.clone(), handle));
+                        Ok(parents.len() - 1)
+                    });
+                    match held {
+                        Ok(index) => {
+                            if did_create {
+                                created.push((index, name.clone()));
+                            }
+                            Ok(())
+                        }
+                        Err(err) => {
+                            // Not held, so never synced: take back a
+                            // directory this call just made.
+                            if did_create {
+                                let _ = parent.remove_dir(OsStr::new(name));
+                            }
+                            Err(io_err(err, "hold dir", label(&parent_rel)))
+                        }
+                    }
+                },
+            );
+            if let Err(err) = result {
+                failure = Some(err);
+                break;
+            }
+        }
+        // A new directory's entry lives in its parent; deeper parents first.
+        let mut order: Vec<usize> = (0..parents.len()).collect();
+        order.sort_by_key(|&index| {
+            let rel = &parents[index].1;
+            std::cmp::Reverse(if rel.is_empty() {
+                0
+            } else {
+                rel.matches('/').count() + 1
+            })
+        });
+        let mut synced = true;
+        for index in order {
+            let (_, parent_rel, parent) = &parents[index];
+            match parent.sync_dir() {
+                Ok(did_sync) => synced &= did_sync,
+                Err(err) => {
+                    for (owner, name) in created.iter().rev() {
+                        let _ = parents[*owner].2.remove_dir(OsStr::new(name));
+                    }
+                    // The barrier failure is what made the directories
+                    // untrustworthy, and one-at-a-time creation would have
+                    // stopped on it before any later path: report it.
+                    return Err(io_err(err, "sync dir", label(parent_rel)));
+                }
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(synced),
+        }
+    }
+
     /// Ensure `rel` exists for a durable publication, fsyncing each created
     /// directory's held parent immediately after `mkdir` succeeds (and after
     /// verifying a directory created concurrently by an `AlreadyExists` race),
@@ -225,6 +318,15 @@ impl<D: DirHandle> RootedDir<D> {
             },
         )?;
         Ok(synced)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn label(parent_rel: &str) -> &str {
+    if parent_rel.is_empty() {
+        "<root>"
+    } else {
+        parent_rel
     }
 }
 
