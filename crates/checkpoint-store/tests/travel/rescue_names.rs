@@ -275,24 +275,28 @@ fn name_exhaustion_names_the_base_the_last_candidate_used() {
     let tip = first.record.id().into_string();
     store.with_heads(|heads| {
         let basis = "y".repeat(116);
-        let mut last = String::new();
-        let err = loop {
-            match rescue_head_name(&heads, &basis, || FIXED_MS) {
-                Ok(name) => {
-                    heads
-                        .create(&name, &tip, &CreateOptions::default())
-                        .unwrap();
-                    last = name;
-                }
-                Err(err) => break err,
-            }
+        let fill = |name: &str| {
+            heads.create(name, &tip, &CreateOptions::default()).unwrap();
         };
-        assert_eq!(err.code, "head/name-exhausted");
-        let hashed_base = last
-            .strip_suffix(&format!("-{}", REWIND_CONFIRM_LIMIT - 1))
-            .unwrap();
+        // Occupy the unhashed slots directly, then ask once for the first
+        // hashed slot to learn the hashed base, and occupy the rest of them.
+        let full = format!("pre-{basis}-0817");
+        fill(&full);
+        for counter in 2..100 {
+            fill(&format!("{full}-{counter}"));
+        }
+        let first_hashed = rescue_head_name(&heads, &basis, || FIXED_MS).unwrap();
+        let hashed_base = first_hashed.strip_suffix("-100").unwrap().to_string();
         assert!(!hashed_base.contains(&basis), "{hashed_base}");
-        assert_eq!(err.detail.get("base"), Some(&JsonValue::from(hashed_base)));
+        for counter in 100..REWIND_CONFIRM_LIMIT {
+            fill(&format!("{hashed_base}-{counter}"));
+        }
+        let err = rescue_head_name(&heads, &basis, || FIXED_MS).unwrap_err();
+        assert_eq!(err.code, "head/name-exhausted");
+        assert_eq!(
+            err.detail.get("base"),
+            Some(&JsonValue::from(hashed_base.as_str()))
+        );
     });
 }
 

@@ -409,8 +409,10 @@ retired ones.
   a head name over 128 characters (`W9`), but readers listing or scanning
   `heads/` (`HeadStoreReader::list`, `graph`, `roots`, `verify`) accept existing
   over-long head files and never refuse to open a store because of one. GC
-  reports any existing stamped rescue head whose name falls outside the
-  head-name rule in `outside_bound` (`bad-name`; a stamped rescue head whose
+  reports an existing stamped rescue head whose name falls outside the
+  head-name rule in `outside_bound` (`bad-name`; a promoted, current, pinned or
+  in-flight-restore head is exempt before any name check and is neither
+  reported nor touched; a stamped rescue head whose
   tip or age cannot be read is `malformed-head`), leaves it in place, and
   continues collecting eligible heads (including settling any interrupted
   pending head decision without refusing `head/bad-name`: the decision is
