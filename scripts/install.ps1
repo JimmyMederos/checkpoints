@@ -81,23 +81,44 @@ function Replace-InstallFile([string]$source, [string]$destination, [string]$bac
     [IO.File]::Replace($source, $destination, $backup)
 }
 
+function Copy-InstallFile([string]$source, [string]$destination) {
+    [IO.File]::Copy($source, $destination)
+}
+
 # ReplaceFile can fail after moving the destination aside, in either
 # direction. Prefer the previous binary, but keep the command runnable
-# even if only the new binary can be moved back.
+# even if only the new binary can be put back. A file held open without
+# delete sharing cannot be moved but can still be copied, so each version
+# is tried by move and then by copy; a copy leaves its source in place.
 function Restore-MissingCommand($command) {
+    $failures = @()
     try {
         Move-InstallFile $command.Backup $command.Final
         return
     } catch {
-        $backupError = $_.Exception.Message
+        $failures += $_.Exception.Message
     }
     try {
-        Move-InstallFile $command.Staged $command.Final
+        Copy-InstallFile $command.Backup $command.Final
+        return
     } catch {
-        $command.KeepStaged = $true
-        return "Could not put either version at $($command.Final). Check the previous version at $($command.Backup) and the new version at $($command.Staged). $backupError $($_.Exception.Message)"
+        $failures += $_.Exception.Message
     }
-    return "$($command.Final) is the new version and may not match the other command. The previous version is at $($command.Backup). $backupError"
+    $newVersion = "$($command.Final) is the new version and may not match the other command. The previous version is at $($command.Backup)."
+    try {
+        Move-InstallFile $command.Staged $command.Final
+        return "$newVersion $($failures -join ' ')"
+    } catch {
+        $failures += $_.Exception.Message
+    }
+    try {
+        Copy-InstallFile $command.Staged $command.Final
+        return "$newVersion $($failures -join ' ')"
+    } catch {
+        $failures += $_.Exception.Message
+    }
+    $command.KeepStaged = $true
+    return "Could not put either version at $($command.Final). Check the previous version at $($command.Backup) and the new version at $($command.Staged). $($failures -join ' ')"
 }
 
 function Restore-InstalledCommands($commands) {

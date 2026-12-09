@@ -26,7 +26,16 @@ function Move-InstallFile([string]$source, [string]$destination) {
     [IO.File]::Move($source, $destination)
 }
 
-function Test-Recovery([int]$code, [string]$expected, [switch]$reverse, [switch]$blockBackup, [switch]$blockStaged) {
+# A file open with read sharing but not delete sharing: it cannot be moved,
+# but it can be copied unless the fixture blocks copies too.
+function Copy-InstallFile([string]$source, [string]$destination) {
+    if ($source -in $script:blockedCopies) {
+        throw [ComponentModel.Win32Exception]::new(32)
+    }
+    [IO.File]::Copy($source, $destination)
+}
+
+function Test-Recovery([int]$code, [string]$expected, [switch]$reverse, [switch]$blockBackup, [switch]$blockStaged, [switch]$blockBackupCopy, [switch]$blockStagedCopy) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) ("ckpt-rollback-test-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
     try {
@@ -44,6 +53,9 @@ function Test-Recovery([int]$code, [string]$expected, [switch]$reverse, [switch]
         $script:blockedMoves = @()
         if ($blockBackup) { $script:blockedMoves += $command.Backup }
         if ($blockStaged) { $script:blockedMoves += $command.Staged }
+        $script:blockedCopies = @()
+        if ($blockBackupCopy) { $script:blockedCopies += $command.Backup }
+        if ($blockStagedCopy) { $script:blockedCopies += $command.Staged }
 
         if ($reverse) {
             # The companion failed after ckpt was successfully replaced.
@@ -61,7 +73,7 @@ function Test-Recovery([int]$code, [string]$expected, [switch]$reverse, [switch]
         $details = $errors -join ' '
         $actual = if ([IO.File]::Exists($command.Final)) { [IO.File]::ReadAllText($command.Final) } else { 'missing' }
         if ($actual -cne $expected -or ($errors.Count -eq 0) -ne ($expected -eq 'old')) {
-            throw "Error $code (reverse=$reverse, backup blocked=$blockBackup, staged blocked=$blockStaged) left '$actual', expected '$expected'. $details"
+            throw "Error $code (reverse=$reverse, moves blocked=$blockBackup/$blockStaged, copies blocked=$blockBackupCopy/$blockStagedCopy) left '$actual', expected '$expected'. $details"
         }
         if ($expected -eq 'new' -and -not $details.Contains($command.Backup)) {
             throw 'Incomplete rollback did not report the backup path'
@@ -83,7 +95,12 @@ foreach ($code in 1175, 1176) {
 }
 Test-Recovery -Code 1177 -Expected old
 Test-Recovery -Code 1177 -Expected old -Reverse
-Test-Recovery -Code 1177 -Expected new -BlockBackup
-Test-Recovery -Code 1177 -Expected new -Reverse -BlockBackup
-Test-Recovery -Code 1177 -Expected missing -Reverse -BlockBackup -BlockStaged
+Test-Recovery -Code 1177 -Expected new -BlockBackup -BlockBackupCopy
+Test-Recovery -Code 1177 -Expected new -Reverse -BlockBackup -BlockBackupCopy
+# Neither file can be moved, but the previous version can still be copied.
+Test-Recovery -Code 1177 -Expected old -BlockBackup -BlockStaged
+Test-Recovery -Code 1177 -Expected old -Reverse -BlockBackup -BlockStaged
+# Only the new version can be copied.
+Test-Recovery -Code 1177 -Expected new -Reverse -BlockBackup -BlockStaged -BlockBackupCopy
+Test-Recovery -Code 1177 -Expected missing -Reverse -BlockBackup -BlockStaged -BlockBackupCopy -BlockStagedCopy
 Write-Host 'Installer rollback failure fixtures passed'
