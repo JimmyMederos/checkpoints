@@ -196,8 +196,10 @@ dependencies = [
 name = "checkpoint-fs"
 version = "0.0.0"
 dependencies = [
+ "cap-primitives",
  "cap-std",
  "checkpoint-format",
+ "checkpoint-fs",
  "getrandom",
  "libc",
  "nix",
