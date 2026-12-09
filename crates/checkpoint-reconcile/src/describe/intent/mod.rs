@@ -233,18 +233,27 @@ impl Lineage {
         }
         let scope = match obj.get("scope") {
             None | Some(JsonValue::Null) => None,
-            Some(value @ JsonValue::Array(paths)) => {
-                let normalized = checkpoint_history::normalize_scope_selectors(Some(value.clone()))
-                    .map_err(|error| format!("intent.lineage.scope is invalid: {error}"))?;
-                if normalized.as_ref().is_some_and(|scope| {
-                    scope
-                        .iter()
-                        .map(String::as_str)
-                        .ne(paths.iter().filter_map(JsonValue::as_str))
-                }) {
-                    return Err("intent.lineage.scope is not normalized".to_string());
+            Some(value @ JsonValue::Array(rows)) => {
+                let paths = rows
+                    .iter()
+                    .map(|row| {
+                        row.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "intent.lineage.scope holds a non-string".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The take verb validates its saved selectors against the
+                // destination's boundaries and reports an invalid selection
+                // with recovery instructions.
+                if verb != VERB_TAKE {
+                    let normalized =
+                        checkpoint_history::normalize_scope_selectors(Some(value.clone()))
+                            .map_err(|error| format!("intent.lineage.scope is invalid: {error}"))?;
+                    if normalized.as_ref() != Some(&paths) {
+                        return Err("intent.lineage.scope is not normalized".to_string());
+                    }
                 }
-                normalized
+                Some(paths)
             }
             _ => return Err("intent.lineage.scope is not an array".to_string()),
         };

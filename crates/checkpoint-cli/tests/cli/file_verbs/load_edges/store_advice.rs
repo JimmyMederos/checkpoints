@@ -117,7 +117,10 @@ fn unreadable_advice_identifies_the_rescue_before_releasing_the_record() {
     let move_aside = advice.find("move ").unwrap();
     let load = advice.find("using that exact head name").unwrap();
     assert!(
-        identify < move_aside && move_aside < load && advice.contains("load verb with --yes"),
+        identify < move_aside
+            && move_aside < load
+            && advice.contains("load verb and --dry-run")
+            && advice.contains("A partial rescue covers only its recorded selection"),
         "{advice}"
     );
     assert!(
