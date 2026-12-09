@@ -726,7 +726,14 @@ fn a_retry_with_an_explicit_parent_repairs_the_pending_row_first() {
     assert!(pending_intent_exists(&store));
     let tip = store.head().get("checkpoint_id").cloned();
 
-    let retry = save().unwrap();
+    // A later timestamp: a fresh save would mint a different record, so
+    // only a completed retry can hand back the interrupted one.
+    let mut again = args();
+    again.ts = "retried";
+    again.parent = Some(&parent);
+    again.lanes.push(("state".into(), JsonValue::Int(2)));
+    let retry = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &again).unwrap();
+    assert!(retry.unchanged);
     assert_eq!(
         Some(JsonValue::from(retry.record.id().as_str())),
         tip,
