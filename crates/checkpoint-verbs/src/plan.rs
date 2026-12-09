@@ -329,6 +329,26 @@ pub(crate) enum RestoreSelection<'a> {
     Recorded(&'a RestoreRun),
 }
 
+fn include_rescued_spellings(manifest: &TreeManifest, scope: &[String]) -> Vec<String> {
+    let mut selection = scope.to_vec();
+    if let Some((captured, resolved)) = manifest.scope().zip(manifest.resolved_selectors()) {
+        for (requested, actual) in captured.iter().zip(resolved) {
+            if requested == actual {
+                continue;
+            }
+            for path in scope {
+                if let Some(suffix) = path
+                    .strip_prefix(requested)
+                    .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                {
+                    selection.push(format!("{actual}{suffix}"));
+                }
+            }
+        }
+    }
+    selection
+}
+
 fn restrict_restore_scope(
     recorded: Option<&[String]>,
     captured: Option<&[String]>,
@@ -420,6 +440,7 @@ pub(crate) fn plan_restore(
     // Absolute boundary inputs become ROOT-RELATIVE prefixes.
     let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
     policy.accept_different_root = accept_different_root;
+    let uses_capture_scope = matches!(&selection, RestoreSelection::Recorded(_));
     let undo_record = match selection {
         RestoreSelection::Explicit(scope) => {
             policy.scope = scope;
@@ -442,15 +463,27 @@ pub(crate) fn plan_restore(
             })
         }
     };
+    let logical_scope = policy
+        .scope
+        .as_deref()
+        .or(manifest.scope())
+        .map(<[String]>::to_vec);
+    if uses_capture_scope && manifest.resolved_selectors().is_some() {
+        policy.scope = logical_scope
+            .as_deref()
+            .map(|scope| include_rescued_spellings(&manifest, scope));
+    }
     let effective_scope = policy.scope.as_deref().or(manifest.scope());
+    policy.observed_scope = effective_scope
+        .map(|selectors| authority.resolve_restore_scope(selectors))
+        .transpose()?;
     let observation = observe_tree_through(
         authority,
         &target_path,
         &real_root,
         store_root_real,
         &floor_paths,
-        effective_scope,
-        policy.fold_destination_dirs,
+        policy.observed_scope.as_deref(),
     )?;
 
     // Below a root that does not fold, a directory still may (`chattr +F`
@@ -739,7 +772,7 @@ pub(crate) fn plan_restore(
         left_alone,
         target_root: target_path,
         files_root_id,
-        scope_selectors: effective_scope.map(<[String]>::to_vec),
+        scope_selectors: logical_scope,
         wire,
     })
 }
@@ -759,22 +792,10 @@ fn observe_tree_through(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     scope: Option<&[String]>,
-    fold_dirs: bool,
 ) -> Result<TreeObservation, CheckpointError> {
     use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
-    use checkpoint_fs::ntfs::fold_for_ntfs;
-    use std::borrow::Cow;
 
     let apfs = authority.apfs_names();
-    let fold = fold_dirs && apfs.is_none();
-    let selectors = scope.map(|paths| {
-        if fold {
-            Cow::Owned(paths.iter().map(|path| fold_for_ntfs(path)).collect())
-        } else {
-            Cow::Borrowed(paths)
-        }
-    });
-    let folded_path = |path: &str| fold.then(|| fold_for_ntfs(path));
     let walk = || -> Result<TreeObservation, CheckpointError> {
         // An empty ignore set is a real absence: the walk must SEE ignored
         // paths so the planner can classify them against the patterns
@@ -786,13 +807,9 @@ fn observe_tree_through(
         if let Some(store) = store_root_real {
             boundary = boundary.with_store_root(store);
         }
-        let walked = if let Some(selectors) = &selectors {
+        let walked = if let Some(selectors) = scope {
             authority.walk_observed_matching(&boundary, &ignore, &|path| {
-                intersects_selection_for(
-                    selectors,
-                    folded_path(path).as_deref().unwrap_or(path),
-                    apfs,
-                )
+                intersects_selection_for(selectors, path, apfs)
             })?
         } else {
             authority.walk_observed(&boundary, &ignore)?
@@ -804,13 +821,7 @@ fn observe_tree_through(
             specials: Vec::with_capacity(walked.skipped.len()),
         };
         for entry in walked.entries {
-            if selectors.as_ref().is_some_and(|selectors| {
-                !in_selection_for(
-                    selectors,
-                    folded_path(&entry.path).as_deref().unwrap_or(&entry.path),
-                    apfs,
-                )
-            }) {
+            if scope.is_some_and(|selectors| !in_selection_for(selectors, &entry.path, apfs)) {
                 continue;
             }
             match entry.kind {

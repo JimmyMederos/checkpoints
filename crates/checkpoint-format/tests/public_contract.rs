@@ -276,7 +276,9 @@ fn verb_pause_surfaces_are_exact() {
         checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS,
         &["fs:staged-before-replace", "restore:apfs-siblings-listed"]
     );
-    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"fs:staged-before-replace"));
+    for name in checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
+    }
     assert_eq!(
         checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS,
         &[

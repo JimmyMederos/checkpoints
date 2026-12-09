@@ -464,16 +464,15 @@ impl<'a> EffectPaths<'a> {
                 };
                 checked.inspect_err(|error| binding_error = Some(error.clone()))
             }));
+            if !matches!(effect, MaterializeEffect::SetMode { .. }) {
+                held.invalidate();
+            }
             // Keep the typed binding refusal even when the caller wraps
             // failures from the filesystem operation itself.
             if let Some(error) = binding_error {
                 return Err(error);
             }
-            result?;
-            if !matches!(effect, MaterializeEffect::SetMode { .. }) {
-                held.invalidate();
-            }
-            Ok(())
+            result
         })
     }
 

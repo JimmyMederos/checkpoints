@@ -168,6 +168,7 @@ pub struct TreeManifest {
     root_id: Option<String>,
     ignore_patterns: Vec<String>,
     scope: Option<Vec<String>>,
+    resolved_selectors: Option<Vec<String>>,
     entries: Vec<ManifestEntry>,
     /// Path → position in `entries`: membership tests stay O(1) on trees
     /// with hundreds of thousands of entries.
@@ -196,6 +197,7 @@ impl TreeManifest {
             root_id,
             ignore_patterns,
             scope,
+            resolved_selectors: None,
             entries,
             index,
         })
@@ -256,7 +258,35 @@ impl TreeManifest {
         for raw in raw_entries {
             entries.push(parse_entry(raw)?);
         }
-        TreeManifest::new(root_id, ignore_patterns, scope, entries)
+        let mut manifest = TreeManifest::new(root_id, ignore_patterns, scope, entries)?;
+        if let Some(resolved) = object
+            .get("scope")
+            .and_then(JsonValue::as_object)
+            .and_then(|scope| scope.get("resolved_selectors"))
+        {
+            use checkpoint_fs::ntfs::fold_for_ntfs;
+
+            let names =
+                checkpoint_history::lanes::normalize_scope_selectors(Some(resolved.clone()))
+                    .map_err(history_err)?;
+            let Some(names) = names.filter(|names| {
+                manifest.scope().is_some_and(|selectors| {
+                    selectors.len() == names.len()
+                        && selectors.iter().zip(names).all(|(selector, actual)| {
+                            fold_for_ntfs(selector) == fold_for_ntfs(actual)
+                        })
+                })
+            }) else {
+                return Err(checkpoint_format::error::refusal(
+                    "files/bad-scope",
+                    "the resolved spellings do not match the checkpoint's selectors",
+                    JsonObject::new(),
+                ));
+            };
+            validate_selectors(&names)?;
+            manifest.resolved_selectors = Some(names);
+        }
+        Ok(manifest)
     }
 
     pub fn root_id(&self) -> Option<&str> {
@@ -271,6 +301,11 @@ impl TreeManifest {
     /// whole-root capture — omitted from the manifest entirely there.
     pub fn scope(&self) -> Option<&[String]> {
         self.scope.as_deref()
+    }
+
+    /// Spellings witnessed when a scoped rescue was captured.
+    pub fn resolved_selectors(&self) -> Option<&[String]> {
+        self.resolved_selectors.as_deref()
     }
 
     pub fn entries(&self) -> &[ManifestEntry] {

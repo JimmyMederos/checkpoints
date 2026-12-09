@@ -270,6 +270,34 @@ fn special_files_are_named_never_planned() {
 }
 
 #[test]
+fn a_scoped_special_can_be_a_folded_match_or_a_blocking_ancestor() {
+    let source = manifest(vec![]);
+    let mut dest = observation(vec![]);
+    dest.specials = ["Dir/Pipe", "Ancestor", "outside"]
+        .into_iter()
+        .map(|path| SpecialEntry {
+            path: path.into(),
+            kind: SpecialKind::Fifo,
+        })
+        .collect();
+    let policy = ReconcilePolicy {
+        apfs_names: None,
+        scope: Some(vec!["dir/pipe".into(), "ancestor/child".into()]),
+        fold_boundaries: true,
+        ..Default::default()
+    };
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert_eq!(
+        plan.conflicts,
+        ["Ancestor", "Dir/Pipe"].map(|path| Conflict::NotClaimed {
+            path: path.into(),
+            kind: SpecialKind::Fifo,
+        })
+    );
+    assert!(plan.effects.is_empty());
+}
+
+#[test]
 fn plan_lists_are_sorted_and_the_summary_is_exact() {
     let source = manifest(vec![
         mfile("z/new.txt", 'a', 1, None),

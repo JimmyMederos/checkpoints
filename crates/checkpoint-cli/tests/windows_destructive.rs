@@ -212,6 +212,77 @@ fn an_ignored_junction_allows_save_and_a_take_that_selects_a_sibling() {
     }
 }
 
+#[test]
+fn a_scoped_take_records_its_selector_and_rescues_the_listed_directory_spelling() {
+    use checkpoint_format::RecordId;
+    use checkpoint_history::heads::HeadStoreReader;
+    use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
+    use checkpoint_history::records::RecordStoreReader;
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_store::Publisher;
+
+    let scratch = Scratch::new("rescue-selectors");
+    let project = project_with(
+        &scratch,
+        "proj",
+        &[
+            ("Dir/a.txt", "checkpoint a"),
+            ("Dir/b.txt", "checkpoint b"),
+            ("outside.txt", "outside"),
+        ],
+    );
+    std::fs::rename(project.join("Dir"), project.join("moving")).unwrap();
+    std::fs::rename(project.join("moving"), project.join("dir")).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(project.join("dir").join(name), format!("local {name}")).unwrap();
+    }
+
+    must_succeed(ckpt(
+        &project,
+        &["take", "main", "--yes", "--confirm-unusual", "--", "Dir"],
+    ));
+    let publisher = Publisher::open(&project.join(".checkpoints")).unwrap();
+    let paths = publisher.paths();
+    let head_name = names(&paths.heads_dir)
+        .into_iter()
+        .find(|name| name.starts_with("pre-take-"))
+        .unwrap();
+    let head = HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
+        .read(head_name.strip_suffix(".json").unwrap())
+        .unwrap();
+    let id = RecordId::from_json_field(head.as_object().unwrap().get("checkpoint_id")).unwrap();
+    let record = RecordStoreReader::new(&paths.records_dir)
+        .read(&id)
+        .unwrap();
+    let payload = read_manifest(
+        publisher.blob_reader().unwrap(),
+        &LaneRegistryReader::engine_lanes(),
+        &record,
+        FILES_LANE,
+    )
+    .unwrap();
+    let rescue = TreeManifest::from_payload(&payload).unwrap();
+    assert_eq!(rescue.scope().unwrap(), ["Dir"]);
+    assert_eq!(rescue.resolved_selectors().unwrap(), ["dir"]);
+    assert_eq!(
+        rescue
+            .entries()
+            .iter()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        ["dir/a.txt", "dir/b.txt"]
+    );
+
+    std::fs::write(project.join("outside.txt"), "later edit").unwrap();
+    must_succeed(ckpt(
+        &project,
+        &["restore-files", id.as_str(), "--yes", "--confirm-unusual"],
+    ));
+    assert_eq!(read(project.join("dir").join("a.txt")), "local a.txt");
+    assert_eq!(read(project.join("dir").join("b.txt")), "local b.txt");
+    assert_eq!(read(project.join("outside.txt")), "later edit");
+}
+
 /// Hazard W1, the layer the test above never reaches. There the junction is
 /// already in place when `take` observes the tree, so the observation refuses
 /// and the open is never tried. Here the directory is a real one when `take`

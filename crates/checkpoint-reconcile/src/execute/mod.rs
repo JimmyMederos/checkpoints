@@ -707,7 +707,7 @@ fn execute_restore_impl<S: RescueSink>(
                 .as_ref()
                 .map(|p| (p, args.control_dir.as_path()));
             for path in required_paths {
-                if witnessed.digests.get(path).is_none() {
+                if witnessed.digests.get_exact(path).is_none() {
                     return Err(rescue_check::pre_intent_missing(
                         &witnessed.digests,
                         path,

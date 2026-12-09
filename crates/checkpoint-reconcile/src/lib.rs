@@ -57,6 +57,7 @@ pub mod policy;
 pub mod rescued;
 pub mod resolve;
 pub mod restore_command;
+mod restore_names;
 mod text;
 pub mod write;
 
@@ -485,6 +486,13 @@ impl LiveTreeAuthority {
                 ignore.with_required_paths(required)
             });
         }
+        request.scope_selectors =
+            checkpoint_capture::payload::normalize_scope_selectors(request.scope_selectors)?;
+        let resolved = request
+            .scope_selectors
+            .as_deref()
+            .map(|selectors| self.resolve_restore_scope(selectors))
+            .transpose()?;
         checkpoint_capture::payload::capture_files_for_restore(
             self.root_real(),
             &self.rooted,
@@ -492,6 +500,7 @@ impl LiveTreeAuthority {
             sink,
             &(),
             self.apfs_boundary_names(),
+            resolved.as_deref(),
         )
     }
 
@@ -552,13 +561,7 @@ impl LiveTreeAuthority {
             checkpoint_capture::walk::WalkBudgets::default(),
             self.apfs_boundary_names(),
         )
-        .map_err(|e| {
-            checkpoint_format::error::refusal(
-                "verbs/observe-failed",
-                e.to_string(),
-                checkpoint_format::JsonObject::new(),
-            )
-        })
+        .map_err(observe_error)
     }
 
     /// Observe only the paths selected by the caller's traversal predicate.
@@ -576,6 +579,7 @@ impl LiveTreeAuthority {
             self.apfs_boundary_names(),
             includes,
         )
+        .map_err(observe_error)
     }
 
     /// Stream-hash one file through the owned handle.
@@ -586,6 +590,14 @@ impl LiveTreeAuthority {
             .hash_file_streaming(rel, ByteBudget::FILES_CONTENT)?
             .map(|(_, hex)| hex))
     }
+}
+
+fn observe_error(error: CheckpointError) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "verbs/observe-failed",
+        format!("{}: {}", error.code, error.message),
+        checkpoint_format::JsonObject::new(),
+    )
 }
 
 /// `is_inside_root` under `path.resolve`

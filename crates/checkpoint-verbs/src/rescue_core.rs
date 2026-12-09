@@ -120,13 +120,6 @@ impl StoreRescue {
         selectors: Option<&[String]>,
     ) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
-        // A case-folded destination can expose a selected leaf under a
-        // different spelling. Capture those witnessed spellings too.
-        let scope_selectors = selectors.map(|selectors| {
-            let mut scope = selectors.to_vec();
-            scope.extend(required.iter().map(|path| (*path).to_string()));
-            scope
-        });
         let request = CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
             // (on Windows with a `\?` prefix): the store boundary must be spelled
@@ -138,7 +131,7 @@ impl StoreRescue {
             ),
             floor_paths: self.floor_paths.clone(),
             ignore: self.ignore.clone(),
-            scope_selectors,
+            scope_selectors: selectors.map(<[String]>::to_vec),
             ..CaptureRequest::default()
         };
         // One durability batch: every captured blob is durable at its address
@@ -160,7 +153,7 @@ impl StoreRescue {
         // ntfs3/casefold ext4) fold keys so manifest spellings find the rescue
         // row recorded under the on-disk spelling.
         let case_insensitive =
-            authority.apfs_names().is_none() && authority.name_semantics().case_insensitive;
+            authority.apfs_names().is_none() && authority.name_semantics().folds_boundaries();
         let digests = Some(RescueDigests::from_payload_for(
             &outcome.payload,
             case_insensitive,

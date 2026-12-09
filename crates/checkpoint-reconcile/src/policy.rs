@@ -21,6 +21,8 @@ pub struct ReconcilePolicy {
     /// `None` = use the manifest's scope (or the whole root if neither).
     /// Validate with [`validate_selectors`] before planning.
     pub scope: Option<Vec<String>>,
+    /// Spelling of that selection as witnessed on the live destination.
+    pub observed_scope: Option<Vec<String>>,
     /// Accept a destination whose root identity does not match the expected
     /// root id. When false, a mismatch refuses
     /// with `files/root-mismatch`.
@@ -91,6 +93,7 @@ impl Default for ReconcilePolicy {
         Self {
             apfs_names: cfg!(target_os = "macos").then_some(ApfsNamePolicy::CONSERVATIVE),
             scope: None,
+            observed_scope: None,
             accept_different_root: false,
             expect_root_id: None,
             root_override_captured_for: None,

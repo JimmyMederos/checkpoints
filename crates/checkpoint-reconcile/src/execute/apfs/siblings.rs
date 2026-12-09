@@ -137,7 +137,7 @@ impl Siblings {
     ) -> Result<bool, CheckpointError> {
         let parent = locked.path;
         let before = stamp(root, dir, parent)?;
-        if let Some(snapshot) = &*locked.snapshot {
+        if let Some(snapshot) = locked.snapshot.as_ref().filter(|_| staging.is_none()) {
             if snapshot.stamp == before {
                 let listed = is_listed(&snapshot.names, policy, parent, name)?;
                 if stamp(root, dir, parent)? == before {
@@ -160,10 +160,12 @@ impl Siblings {
         if stamp(root, dir, parent)? != before {
             return Err(unproven(&join(parent, name)));
         }
-        *locked.snapshot = Some(Snapshot {
-            stamp: before,
-            names,
-        });
+        if staging.is_none() {
+            *locked.snapshot = Some(Snapshot {
+                stamp: before,
+                names,
+            });
+        }
         listed
     }
 
@@ -179,8 +181,11 @@ impl Siblings {
             |dir, path| {
                 let (name, parents) = path.split_last().expect("mkdir has a child name");
                 self.with_directory(&parents.join("/"), |locked| {
-                    self.is_listed_at(locked, root, dir, policy, name, None)
-                        .map(drop)
+                    let listed = self.is_listed_at(locked, root, dir, policy, name, None);
+                    // mkdir can lose a race after the check. Discard the
+                    // snapshot whether this process or its competitor creates it.
+                    locked.invalidate();
+                    listed.map(drop)
                 })
             },
             |_, path| {
@@ -232,7 +237,79 @@ impl LockedDirectory<'_> {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    use super::super::{Bindings, EffectPaths, Target};
     use super::*;
+    use crate::engine::{DestinationCheckPoint, MaterializeEffect};
+
+    #[test]
+    fn failed_staged_write_leaves_no_filtered_snapshot_for_a_sibling() {
+        let tree =
+            std::env::temp_dir().join(format!("ckpt-apfs-failed-staging-{}", std::process::id()));
+        std::fs::create_dir(&tree).unwrap();
+        let root = PlatformRootedDir::open(&tree).unwrap();
+        let dir = root.walk_root().unwrap();
+        let policy = ApfsNamePolicy::CONSERVATIVE;
+        let staging = "staged-file";
+        let bindings = Bindings {
+            policy,
+            writes: [(
+                "wanted".into(),
+                Target {
+                    path: "wanted".into(),
+                    components: Vec::new(),
+                    existing_leaf: None,
+                    vacant: Some("wanted".into()),
+                },
+            )]
+            .into(),
+            deletes: Default::default(),
+        };
+        let effects = EffectPaths::new(&root, Some(&bindings));
+        let siblings = effects.siblings.as_ref().unwrap();
+        let effect = MaterializeEffect::PublishFile {
+            path: "wanted".into(),
+            hash: None,
+            claimed_size: None,
+            claimed_mode: None,
+        };
+        let result = effects.apply_write("wanted", &effect, |check| {
+            let check = check.unwrap();
+            std::fs::write(tree.join(staging), b"staged bytes").unwrap();
+            check(DestinationCheckPoint::Staging(
+                &dir,
+                staging,
+                checkpoint_fs::WriteStagingPhase::Created,
+            ))?;
+            check(DestinationCheckPoint::Staging(
+                &dir,
+                staging,
+                checkpoint_fs::WriteStagingPhase::BeforeReplace,
+            ))?;
+            Err(unproven("simulated failure that keeps the staging file"))
+        });
+        assert!(result.is_err());
+        assert!(siblings
+            .is_listed(&root, policy, "", staging, None)
+            .unwrap());
+
+        // Neither reading from nor writing to the cache is valid for a
+        // filtered listing, even with a stamp that has not changed.
+        siblings
+            .with_directory("", |held| {
+                assert!(!siblings.is_listed_at(
+                    held,
+                    &root,
+                    &dir,
+                    policy,
+                    staging,
+                    Some(staging)
+                )?);
+                assert!(held.snapshot.is_none());
+                Ok(())
+            })
+            .unwrap();
+        std::fs::remove_dir_all(tree).unwrap();
+    }
 
     #[test]
     fn forgetting_a_husk_drops_only_its_subtree() {

@@ -72,7 +72,7 @@ use crate::policy::{BoundaryPolicy, ReconcilePolicy};
 use crate::text::utf16_cmp;
 
 mod destination;
-use checkpoint_capture::in_selection_for;
+use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
 pub use destination::DestinationMatcher;
 
 /// Kind of an on-disk entry as the plan reports it (`"file"` / `"link"`,
@@ -503,6 +503,7 @@ pub fn plan_reconcile_with_scoped_undo(
     // --- effective scope: caller policy first, then the scope captured with
     // the manifest.
     let scope: Option<&[String]> = policy.scope.as_deref().or(source.scope());
+    let observed_scope = policy.observed_scope.as_deref().or(scope);
     let scoped = scope.is_some();
 
     // --- root identity check.
@@ -863,7 +864,9 @@ pub fn plan_reconcile_with_scoped_undo(
     let mut ignored_dirs: HashMap<&str, bool> = HashMap::new();
 
     for rel in dest_paths {
-        if scope.is_some_and(|selectors| !in_selection_for(selectors, rel, policy.apfs_names)) {
+        if observed_scope
+            .is_some_and(|selectors| !in_selection_for(selectors, rel, policy.apfs_names))
+        {
             continue;
         }
         // Protected check comes FIRST, before manifest membership
@@ -933,10 +936,31 @@ pub fn plan_reconcile_with_scoped_undo(
 
     // Specials are named, never planned: no manifest can claim them and no
     // planner may delete what it cannot classify.
+    let folded_special_selectors = (policy.observed_scope.is_none()
+        && policy.apfs_names.is_none()
+        && (policy.fold_boundaries || policy.fold_destination_dirs))
+        .then(|| {
+            observed_scope.map(|scope| {
+                scope
+                    .iter()
+                    .map(|s| checkpoint_fs::ntfs::fold_for_ntfs(s))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten();
     for special in &dest.specials {
-        if scope
-            .is_some_and(|selectors| !in_selection_for(selectors, &special.path, policy.apfs_names))
-        {
+        let selected = if let Some(selectors) = &folded_special_selectors {
+            intersects_selection_for(
+                selectors,
+                &checkpoint_fs::ntfs::fold_for_ntfs(&special.path),
+                None,
+            )
+        } else {
+            observed_scope.is_none_or(|selectors| {
+                intersects_selection_for(selectors, &special.path, policy.apfs_names)
+            })
+        };
+        if !selected {
             continue;
         }
         conflicts.push(Conflict::NotClaimed {
