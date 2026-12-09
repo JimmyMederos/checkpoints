@@ -15,6 +15,9 @@ LOG
 "$check" no-skips "$log"
 
 for marker in \
+    'SKIP' \
+    'SKIPPED' \
+    'SKIP-LOUD' \
     'SKIPPED: no git' \
     'SKIPPED (missing prerequisite)' \
     'SKIP mount_test: cannot create mount' \
@@ -33,9 +36,23 @@ done
 
 printf '%s\n' "error: test failed, to rerun pass \`-p example --test test_one\`" >"$log"
 [ "$("$check" failed-target-count "$log")" = 1 ]
+[ "$("$check" failed-targets "$log")" = '-p example --test test_one' ]
 printf '%s\n' "error: 1 target failed:" "    \`-p example --test test_one\`" >>"$log"
 [ "$("$check" failed-target-count "$log")" = 1 ]
-printf 'error: 2 targets failed:\n' >>"$log"
+[ "$("$check" failed-targets "$log")" = '-p example --test test_one' ]
+
+cat >"$log" <<'LOG'
+     Running tests/test_one.rs (target/debug/deps/test_one-abc)
+test shared_name ... FAILED
+error: test failed, to rerun pass `-p example --test test_one`
+   Doc-tests other
+test shared_name ... FAILED
+error: 2 targets failed:
+    `-p example --test test_one`
+    `-p other --doc`
+LOG
 [ "$("$check" failed-target-count "$log")" = 2 ]
+[ "$("$check" failed-targets "$log")" = "$(printf '%s\n' '-p example --test test_one' '-p other --doc')" ]
 printf '%s\n' "error: could not compile \`example\`" >"$log"
 [ -z "$("$check" failed-target-count "$log")" ]
+[ -z "$("$check" failed-targets "$log")" ]

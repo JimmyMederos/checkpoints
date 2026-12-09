@@ -445,6 +445,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     "fs:staged-before-replace",
     // The APFS sibling list is in memory and still needs its closing stamp.
     "restore:apfs-siblings-listed",
+    // Darwin status pauses after listing and after inspecting an ignored child.
+    "ws-status:ignored-listed-before-stat",
+    "ws-status:ignored-child-before-open",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last
@@ -573,6 +576,13 @@ pub const RESTORE_PAUSE_POINTS: &[&str] = &[
 /// Native APFS restore races covered by the staged macOS tests.
 pub const APFS_RESTORE_PAUSE_POINTS: &[&str] =
     &["fs:staged-before-replace", "restore:apfs-siblings-listed"];
+
+/// Darwin status's ignored-walk seams, proven by the mount, symlink and
+/// directory-move tests in `checkpoint-cli/tests/macos_ws_status.rs`.
+pub const WS_STATUS_PAUSE_POINTS: &[&str] = &[
+    "ws-status:ignored-listed-before-stat",
+    "ws-status:ignored-child-before-open",
+];
 
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two
 /// real processes in `crates/checkpoint-fs/tests/windows_leg.rs`.

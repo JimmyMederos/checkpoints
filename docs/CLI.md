@@ -50,10 +50,11 @@ resumed on Windows.
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
-`reachability`) run. Workspace support includes plain `ws list`, `ws path
+`reachability`) run. Workspace support includes `ws status`, `ws list` with
+optional `--status`, `ws path
 <name|id>` and `ws release <name|id>` with optional `--undo` (both select a
 workspace only by its exact name or id on macOS). Other
-commands and workspace modes, including `ws list --status`, refuse
+commands and workspace modes refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a
 usage error (exit 2). `checkpoint-recover --out` and
@@ -726,6 +727,10 @@ their existing cache bookkeeping. Save and diff keep their existing behavior.
 Because status no longer warms those hints, a later capture may need to write a
 derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
+
+Both status modes ask Git for repository-wide facts. Checkpoints disables
+Git's optional index refresh. Configured Git clean or process filters may
+run and write when Git rechecks tracked files.
 
 ## `.ckptignore`: what a save leaves out
 
@@ -1696,15 +1701,19 @@ approves it, and the next acting run takes it. The hourly run is
 
 ### Installing the holder-scan helper
 
-`cargo build --release -p checkpoint-holder-scan` builds `ckpt-holder-scan`.
-Install it root-owned and allow only it, so `--sudo-scan` no longer needs a
-sudoers rule that allows everything:
+Run this as the Linux account that will use `--sudo-scan`:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
-echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan" | sudo tee /etc/sudoers.d/ckpt-holder-scan
-sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
+ckpt ws setup-holder-scan
 ```
+
+The command prints the build and install commands for
+`/usr/local/libexec/ckpt-holder-scan` and a sudoers drop-in that allows your
+account to run that binary. Follow the printed instructions from a
+checkpoints source checkout, then run the setup command again. It checks
+the default helper with `sudo -n -l` and verifies passwordless invocation
+without using cached credentials. It exits 3 if setup cannot be confirmed.
+After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
 
 The helper answers only for a canonical directory owned by the caller. For
 each requested PID whose `/proc/<pid>` directory and four UID fields belong
@@ -1716,7 +1725,7 @@ helper accepts distinct decimal PIDs and limits each `maps` read to 64 MiB.
 `ckpt` requires a regular file named `ckpt-holder-scan` that root owns. All
 ancestors of the given and resolved paths must be root-owned, with write
 access restricted to root. A root-owned ancestor symlink is allowed. Upgrade
-an installed helper by rebuilding and reinstalling it with the commands above.
+an installed helper by rebuilding and reinstalling it with the commands printed by setup.
 
 ## Root identity
 

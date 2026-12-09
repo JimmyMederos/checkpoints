@@ -280,6 +280,16 @@ fn verb_pause_surfaces_are_exact() {
         assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
     }
     assert_eq!(
+        checkpoint_format::seam::WS_STATUS_PAUSE_POINTS,
+        &[
+            "ws-status:ignored-listed-before-stat",
+            "ws-status:ignored-child-before-open"
+        ]
+    );
+    for name in checkpoint_format::seam::WS_STATUS_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
+    }
+    assert_eq!(
         checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS,
         &[
             "fs:rename-prepared-before-call",
