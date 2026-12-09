@@ -46,21 +46,34 @@ fn windows_backend_roundtrip_and_publication() {
 }
 
 #[test]
-fn root_open_refuses_a_directory_symlink_and_a_regular_file() {
+fn root_open_follows_a_directory_symlink_and_refuses_a_file() {
     let tmp = TempDir::new("win-root-open");
     let directory = tmp.path().join("real");
     let link = tmp.path().join("link");
     let file = tmp.path().join("file");
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(&file, b"file").unwrap();
-    WinRootedDir::open(&directory).unwrap();
 
-    assert!(plant_link(&directory, &link));
-    let err = WinRootedDir::open(&link)
-        .err()
-        .expect("refuse a reparse root");
-    assert!(err.message.contains("reparse point"), "{err:?}");
     let err = WinRootedDir::open(&file).err().expect("refuse a file root");
+    assert_eq!(err.code, "ENOTDIR");
+
+    match std::os::windows::fs::symlink_dir(&directory, &link) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            eprintln!("SKIP-LOUD: ERROR_PRIVILEGE_NOT_HELD — directory symlink unavailable");
+            return;
+        }
+        Err(err) => panic!("directory symlink fixture failed: {err:?}"),
+    }
+    let through_link = WinRootedDir::open(&link).unwrap();
+    let target = WinRootedDir::open(&directory).unwrap();
+    assert!(through_link.is_same_directory(&target).unwrap());
+
+    let file_link = tmp.path().join("file-link");
+    assert!(plant_link(&file, &file_link));
+    let err = WinRootedDir::open(&file_link)
+        .err()
+        .expect("refuse a root resolving to a file");
     assert_eq!(err.code, "ENOTDIR");
 }
 
@@ -510,10 +523,9 @@ fn the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory() {
         .open_child_root_no_xdev("jct")
         .err()
         .expect("a junction is refused, never entered");
-    let err = WinRootedDir::open(&root_path.join("jct"))
-        .err()
-        .expect("a junction cannot be the root");
-    assert!(err.message.contains("reparse point"), "{err:?}");
+    let through_junction = WinRootedDir::open(&root_path.join("jct")).unwrap();
+    let target = WinRootedDir::open(&outside_dir).unwrap();
+    assert!(through_junction.is_same_directory(&target).unwrap());
     assert_eq!(
         std::fs::read(outside_dir.join("inner.txt")).unwrap(),
         b"INNER-SENTINEL"

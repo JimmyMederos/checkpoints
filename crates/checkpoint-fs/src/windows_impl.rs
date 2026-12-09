@@ -102,10 +102,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
+    FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
+    SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -121,6 +121,8 @@ mod directory_entries;
 
 #[path = "windows_impl/process.rs"]
 mod process;
+#[path = "windows_impl/root.rs"]
+mod root;
 pub use process::{process_probe, ProcessProbe};
 
 /// Strong identity of one live Windows handle for publication verification.
@@ -485,23 +487,7 @@ fn kind_of_attributes(attributes: u32) -> EntryKind {
 
 impl DirHandle for WinDir {
     fn open_root(path: &Path) -> io::Result<Self> {
-        // Keep std's long-path handling and inspect the actual opened handle.
-        // BACKUP_SEMANTICS permits a directory open. OPEN_REPARSE_POINT keeps
-        // the final component itself so a link or mount can be refused.
-        use std::os::windows::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        let attributes = file.metadata()?.file_attributes();
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
-        }
-        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
-        }
-        Ok(WinDir { file })
+        root::open(path).map(|file| WinDir { file })
     }
 
     /// Every open here already refuses a mount: a volume mount point and a
