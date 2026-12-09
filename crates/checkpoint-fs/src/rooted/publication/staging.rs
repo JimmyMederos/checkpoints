@@ -291,6 +291,9 @@ impl<'a, D: DirHandle> StagedPublication<'a, D> {
     /// Like [`Self::promote_noreplace`], but keeps `self` alive on error so a
     /// caller that meets a rename collision can still promote it (for example
     /// if the existing occupant cannot be flushed durably) or discard it.
+    // The error hands the staged file back on a cold path; boxing it would
+    // only complicate every caller.
+    #[allow(clippy::result_large_err)]
     pub fn promote_noreplace_or_keep(
         mut self,
         dest_parent_rel: &str,
@@ -318,6 +321,9 @@ impl<'a, D: DirHandle> StagedPublication<'a, D> {
     /// Keeps `self` alive on error (such as `fs/file-identity-changed` or
     /// `NotFound` when the verified target vanished) so the caller can decide
     /// whether to refuse or fall back to [`Self::promote_noreplace`].
+    // The error hands the staged file back on a cold path; boxing it would
+    // only complicate every caller.
+    #[allow(clippy::result_large_err)]
     pub fn promote_replace_verified(
         mut self,
         dest_parent_rel: &str,
