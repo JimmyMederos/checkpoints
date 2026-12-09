@@ -98,7 +98,7 @@ def tokens(source):
 
 MACOS_STATEMENT = """
     let case_sensitive =
-        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
+        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
 """
 MACOS_MOUNTS_STATEMENT = """
     let rows = unsafe {
