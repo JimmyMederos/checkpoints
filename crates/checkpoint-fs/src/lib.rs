@@ -120,8 +120,8 @@ pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 
-/// The cap-std backend (a Linux-only comparison backend, not used in production).
-#[cfg(target_os = "linux")]
+/// The cap-std comparison backend, available on Linux with `cap-comparison`.
+#[cfg(all(target_os = "linux", feature = "cap-comparison"))]
 pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 
 /// The Windows process probe (`OpenProcess` / `GetProcessTimes`), for the

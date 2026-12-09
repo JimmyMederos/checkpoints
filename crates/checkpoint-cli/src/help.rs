@@ -780,16 +780,8 @@ session). Exits with the command's exit code.",
             "ckpt ws run agent-2 -- claude",
         ],
     },
-    Verb {
-        name: "ws release",
-        group: Group::Workspaces,
-        summary: "say a workspace's agent is done with it",
-        usage: &[workspace::RELEASE_USAGE],
-        about: workspace::RELEASE_ABOUT,
-        flags: &[("--undo", "the workspace is in use again: not released")],
-        exit: "",
-        examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
-    },
+    workspace::RELEASE,
+    workspace::SETUP_HOLDER_SCAN,
     Verb {
         name: "ws verify",
         group: Group::Workspaces,
@@ -1047,7 +1039,7 @@ fn ws_overview() -> String {
     let mut out = String::from("ckpt ws - work with many working trees that share one store\n\n");
     for verb in ws_verbs() {
         let sub = verb.name.trim_start_matches("ws ");
-        out.push_str(&format!("  {sub:<10}{}\n", verb.summary));
+        out.push_str(&format!("  {sub:<19}{}\n", verb.summary));
     }
     out.push_str("\nUsage:\n");
     for verb in ws_verbs() {
@@ -1060,9 +1052,8 @@ fn ws_overview() -> String {
         }
     }
     out.push_str(
-        "\nEach also takes --store <dir>, and all but `ws run` take --json (see
-`ckpt help options`). Inside a workspace tree the store is the one its
-marker names. `ckpt help ws <subcommand>` describes each one.",
+        "\nMost workspace commands take --store <dir> and --json. A workspace
+marker names its default store. Run `ckpt help ws <subcommand>` for options.",
     );
     out
 }
@@ -1071,6 +1062,9 @@ marker names. `ckpt help ws <subcommand>` describes each one.",
 /// ones. `None` for a name with no page.
 pub fn flags_of(command: &str) -> Option<Vec<String>> {
     let verb = lookup(command)?;
+    if verb.name == workspace::SETUP_HOLDER_SCAN.name {
+        return Some(vec!["help".to_string()]);
+    }
     let mut flags: Vec<String> = COMMON_FLAGS.iter().map(|f| f.to_string()).collect();
     flags.push("help".to_string());
     for (left, _) in verb.flags {
@@ -1172,7 +1166,7 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
 print their plan first: add --dry-run to see it and change nothing, and
 --yes to go ahead. A rescue head keeps what they replaced.
 
-Options for every command: --store <dir>  --json  --lock-timeout <secs>
+Common options: --store <dir>  --json  --lock-timeout <secs>
 (`ckpt help options`). Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell,
 4 store busy. Details: docs/CLI.md in the repository.",
     );
@@ -1243,8 +1237,10 @@ fn page(verb: &Verb) -> String {
             out.push_str(&format!("  {example}\n"));
         }
     }
-    out.push('\n');
-    out.push_str(COMMON_LINE);
+    if verb.name != workspace::SETUP_HOLDER_SCAN.name {
+        out.push('\n');
+        out.push_str(COMMON_LINE);
+    }
     out
 }
 
