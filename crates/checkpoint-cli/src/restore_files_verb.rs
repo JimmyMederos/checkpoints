@@ -189,6 +189,10 @@ pub(crate) fn present(
             "BEFORE deleting anything",
         ),
         Some(_) => match rescue_ref.as_deref() {
+            Some(rescue_ref) if outcome.scoped => format!(
+                "rescued the selected paths as they were just now (changes made since the stop \
+                 included) as checkpoint {rescue_ref} BEFORE deleting anything"
+            ),
             Some(rescue_ref) => format!(
                 "rescued the tree exactly as it was just now (changes made since the stop \
                  included) as checkpoint {rescue_ref} BEFORE deleting anything"

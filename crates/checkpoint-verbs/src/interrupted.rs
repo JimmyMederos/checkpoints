@@ -758,10 +758,15 @@ pub fn abort_from_store(
                 .is_ok()
             });
         if !readable {
+            let area = if target.scope.is_some() {
+                "the selected paths"
+            } else {
+                "the directory"
+            };
             return Err(refusal(
                 "restore/abort-needs-target",
                 format!(
-                    "the directory held nothing to rescue when this restore began, so going back \
+                    "{area} held nothing to rescue when this restore began, so going back \
                      means removing what the restore wrote, under the ignore patterns of \
                      checkpoint {}, and that checkpoint is missing or unreadable. {by_hand}. \
                      Nothing was changed",
