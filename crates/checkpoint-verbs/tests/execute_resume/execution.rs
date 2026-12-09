@@ -200,6 +200,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
                 target_head: None,
                 target_ref: "main".into(),
                 scope: None,
+                resolved_scope: None,
             },
             rescue_id: None,
             later_rescues: vec![],

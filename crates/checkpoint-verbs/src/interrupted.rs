@@ -44,6 +44,9 @@ pub struct RestoreRun {
     pub source_id: Option<String>,
     /// The normalized selectors recorded with the restore.
     pub selectors: Option<Vec<String>>,
+    /// Widened effective spellings recorded when recovery bridged a folding
+    /// rescue onto a differently cased destination.
+    pub resolved_selectors: Option<Vec<String>>,
     /// `--abort` of a `take`: a selector that names nothing in the rescue copy
     /// (a file the take created) is reported, not refused.
     pub lenient_scope: bool,
@@ -714,6 +717,7 @@ pub fn continue_from_store(
         supersede: Some(open.intent.clone()),
         source_id: Some(id.clone()),
         selectors: target.scope.clone(),
+        resolved_selectors: target.resolved_scope.clone(),
         by_hand: Some(open.by_hand.clone()),
         ..RestoreRun::default()
     })
@@ -842,6 +846,7 @@ pub fn abort_from_store(
         basis: Some("abort"),
         source_id: Some(source_id),
         selectors: target.scope.clone(),
+        resolved_selectors: target.resolved_scope.clone(),
         lenient_scope: target.scope.is_some(),
         empty_source,
         by_hand: Some(open.by_hand.clone()),

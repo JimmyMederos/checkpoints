@@ -319,26 +319,117 @@ pub fn take_from_store(
             mac_authority.as_ref(),
         )?,
     };
-    let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
+    let validated_resolved = match &run.resolved_selectors {
+        Some(recorded_resolved) => {
+            let refs: Vec<&str> = recorded_resolved.iter().map(String::as_str).collect();
+            let invalid = |why: String| {
+                refuse(
+                    "restore/record-scope-invalid",
+                    format!(
+                        "the interrupted take's record names the resolved paths {recorded_resolved:?}, \
+                         and they are not valid now ({why}), so ckpt will not write them. {}. Nothing \
+                         was changed",
+                        run.by_hand.as_deref().unwrap_or(
+                            "By hand: move restore/restore-intent.json in the store aside \
+                             (rename it, keep it)"
+                        )
+                    ),
+                    JsonObject::from([(
+                        "scope",
+                        JsonValue::Array(
+                            recorded_resolved
+                                .iter()
+                                .map(|p| JsonValue::from(p.as_str()))
+                                .collect(),
+                        ),
+                    )]),
+                )
+            };
+            let again = normalize_selectors(
+                &refs,
+                &target_root,
+                &store_root,
+                &floor_paths,
+                fold_names,
+                mac_authority.as_ref(),
+            )
+            .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
+            if again != *recorded_resolved {
+                return Err(invalid(format!("they normalize to {again:?}")));
+            }
+            let folded_base: Vec<String> = selectors
+                .iter()
+                .map(|path| checkpoint_fs::ntfs::fold_for_ntfs(path))
+                .collect();
+            let folded_again: Vec<String> = again
+                .iter()
+                .map(|path| checkpoint_fs::ntfs::fold_for_ntfs(path))
+                .collect();
+            if !folded_again.iter().all(|path| folded_base.contains(path))
+                || !folded_base.iter().all(|path| folded_again.contains(path))
+            {
+                return Err(invalid(format!("they do not match {selectors:?}")));
+            }
+            Some(again)
+        }
+        None => None,
+    };
 
     // The planner receives the scope alongside the manifest. It also
     // disarms deletes for a scoped operation.
     // ACQUIRE FIRST: the plan is derived from the SAME
     // witnessed directory execution will own.
-    let authority = match mac_authority {
-        Some(authority) => authority,
-        None => open_authority(&target_root)?,
+    let (authority, selection, mut planned) = if run.is_abort() {
+        let authority = match mac_authority {
+            Some(authority) => authority,
+            None => open_authority(&target_root)?,
+        };
+        bind_root(run, &authority)?;
+        let manifest = checkpoint_reconcile::TreeManifest::from_payload(&payload)?;
+        let mut effective = crate::plan::scope::include_rescued_spellings(&manifest, &selectors);
+        crate::plan::scope::include_recorded_resolved_spellings(
+            &mut effective,
+            run.selectors.as_deref(),
+            validated_resolved.as_deref(),
+        );
+        if apfs.is_none() && !run.empty_source && manifest.resolved_selectors().is_none() {
+            effective.extend(authority.resolve_restore_scope(&selectors)?);
+        }
+        crate::plan::scope::dedup_preserve_order(&mut effective);
+        let selection =
+            select_entries_for_abort(&payload, &selectors, &effective, &manifest, run, apfs)?;
+        let planned = plan_restore(
+            &payload,
+            &target_root,
+            &authority,
+            Some(&store_root),
+            floor_paths.clone(),
+            RestoreSelection::TakeAbort {
+                selectors: selectors.clone(),
+                effective,
+                run,
+            },
+            accept_different_root,
+        )?;
+        (authority, selection, planned)
+    } else {
+        let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
+        let authority = match mac_authority {
+            Some(authority) => authority,
+            None => open_authority(&target_root)?,
+        };
+        bind_root(run, &authority)?;
+        let planned = plan_restore(
+            &payload,
+            &target_root,
+            &authority,
+            Some(&store_root),
+            floor_paths.clone(),
+            RestoreSelection::Explicit(Some(selectors.clone())),
+            accept_different_root,
+        )?;
+        (authority, selection, planned)
     };
-    bind_root(run, &authority)?;
-    let mut planned = plan_restore(
-        &payload,
-        &target_root,
-        &authority,
-        Some(&store_root),
-        floor_paths.clone(),
-        RestoreSelection::Explicit(Some(selectors.clone())),
-        accept_different_root,
-    )?;
 
     // Tip witness when a head currently names the taken-from record; raw
     // serial/id takes pin nothing (the plan
@@ -360,6 +451,7 @@ pub fn take_from_store(
             target_head: resolved.head.clone(),
             target_ref: reference.to_string(),
             scope: Some(selectors.clone()),
+            resolved_scope: planned.widened_scope(),
         }),
         supersede: run.supersede.clone(),
     };
@@ -490,7 +582,10 @@ pub fn take_from_store(
             crate::payload::IgnoreContext::Take,
         )?),
     }
-    .with_scope(planned.scope_selectors.clone());
+    .with_scopes(
+        planned.scope_selectors.clone(),
+        planned.effective_scope.clone(),
+    );
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let execute = if run.is_abort() {
         execute_restore_abort
@@ -615,8 +710,8 @@ mod selection;
 
 use render::{ceremony_detail, short_id};
 use selection::{
-    head_witness, normalize_selectors, resolve_reference, select_entries, state_floors,
-    ResolvedReference,
+    head_witness, normalize_selectors, resolve_reference, select_entries, select_entries_for_abort,
+    state_floors, ResolvedReference,
 };
 
 /// One sentence carrying the full measured take consequence.

@@ -471,7 +471,21 @@ impl LiveTreeAuthority {
     /// Read the rescue through the held directory and its restore boundaries.
     pub fn capture_rescue_files<S: checkpoint_capture::CaptureSink>(
         &self,
+        request: checkpoint_capture::CaptureRequest,
+        required: &[&str],
+        sink: &mut S,
+    ) -> Result<checkpoint_capture::payload::CaptureOutcome, CheckpointError> {
+        self.capture_rescue_files_with_effective_scope(request, None, required, sink)
+    }
+
+    /// Read the rescue through the held directory, persisting
+    /// `request.scope_selectors` as `scope.selectors` while walking the
+    /// widened `effective_selectors` (and recording them under
+    /// `scope.resolved_selectors` when they differ).
+    pub fn capture_rescue_files_with_effective_scope<S: checkpoint_capture::CaptureSink>(
+        &self,
         mut request: checkpoint_capture::CaptureRequest,
+        effective_selectors: Option<&[String]>,
         required: &[&str],
         sink: &mut S,
     ) -> Result<checkpoint_capture::payload::CaptureOutcome, CheckpointError> {
@@ -488,10 +502,23 @@ impl LiveTreeAuthority {
         }
         request.scope_selectors =
             checkpoint_capture::payload::normalize_scope_selectors(request.scope_selectors)?;
-        let resolved = request
-            .scope_selectors
-            .as_deref()
-            .map(|selectors| self.resolve_restore_scope(selectors))
+        let effective = match effective_selectors {
+            Some(selectors) => {
+                checkpoint_capture::payload::normalize_scope_selectors(Some(selectors.to_vec()))?
+            }
+            None => None,
+        };
+        let walk_selectors = effective.as_deref().or(request.scope_selectors.as_deref());
+        let resolved = walk_selectors
+            .map(|selectors| {
+                let mut resolved = Vec::new();
+                for path in self.resolve_restore_scope(selectors)? {
+                    if !resolved.contains(&path) {
+                        resolved.push(path);
+                    }
+                }
+                Ok::<_, CheckpointError>(resolved)
+            })
             .transpose()?;
         checkpoint_capture::payload::capture_files_for_restore(
             self.root_real(),

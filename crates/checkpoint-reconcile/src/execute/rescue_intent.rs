@@ -20,6 +20,7 @@ use crate::RescueSink;
 /// holding them (docs/HAZARDS.md H133).
 pub(crate) fn phase_rescue<S: RescueSink>(
     site: &Site<'_>,
+    announcement: &Announcement,
     rescue: Option<&S>,
 ) -> Result<WitnessedRescue, CheckpointError> {
     // Preflight already refused a rescue-less destructive run; restated
@@ -44,6 +45,11 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         site.apfs.is_none() && site.authority.name_semantics().case_insensitive;
     let bindings = if site.apfs.is_none() {
         non_apfs_required_rescue_paths(site.authority, &site.plan.entries, site.skipped_writes)?
+    } else {
+        Vec::new()
+    };
+    let coverage_paths = if site.apfs.is_none() {
+        non_apfs_coverage_paths(site, announcement)?
     } else {
         Vec::new()
     };
@@ -93,7 +99,100 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         id: rescue_id,
         digests,
         extra_required_paths,
+        coverage_paths,
     })
+}
+
+/// Pre-existing files and symlinks off APFS that this restore will delete or
+/// replace. Collected before capture so pre-intent coverage refuses before any
+/// mutation, while late arrivals after capture stay for the last-look check.
+fn non_apfs_coverage_paths(
+    site: &Site<'_>,
+    announcement: &Announcement,
+) -> Result<Vec<String>, CheckpointError> {
+    let mut names = NameResolver::new(site.authority);
+    let mut raw: Vec<&str> = announcement
+        .deletes
+        .iter()
+        .map(|row| row.path.as_str())
+        .chain(announcement.overwrites.iter().map(|row| row.path.as_str()))
+        .chain(announcement.relinks.iter().map(String::as_str))
+        .collect();
+    if site.rewrite_files {
+        raw.extend(
+            site.plan
+                .entries
+                .iter()
+                .map(ManifestEntry::path)
+                .filter(|path| !site.skipped_writes.contains(path)),
+        );
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    let mut paths = Vec::new();
+    for rel in raw {
+        let resolved = names.resolve(rel)?;
+        let exists = match resolved.kind {
+            Some(kind) => matches!(kind, EntryKind::File | EntryKind::Symlink),
+            None => match site.rooted.metadata(&resolved.path) {
+                Ok(Some(meta)) => matches!(meta.kind, EntryKind::File | EntryKind::Symlink),
+                Ok(None) => false,
+                Err(error) if error.code == "fs/type-mismatch" => false,
+                Err(error) => return Err(error),
+            },
+        };
+        if exists {
+            paths.push(resolved.path);
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Verify every pre-existing delete/overwrite target was captured by the rescue
+/// BEFORE `restore-intent.json` is written or any tree entry is touched.
+pub(crate) fn verify_pre_intent_coverage(
+    site: &Site<'_>,
+    witnessed: &WitnessedRescue,
+    supersede: Option<&RestoreIntent>,
+) -> Result<(), CheckpointError> {
+    let prior = supersede.map(|p| (p, site.control_dir));
+    let ci = site.authority.name_semantics().case_insensitive;
+    let apfs = site.authority.apfs_names();
+    let exact_paths: Vec<&str> = match site.apfs {
+        Some(bindings) => bindings.required_rescue_paths(),
+        None => witnessed
+            .extra_required_paths
+            .iter()
+            .map(String::as_str)
+            .collect(),
+    };
+    for path in exact_paths {
+        if witnessed.digests.get_exact(path).is_none() {
+            return Err(super::rescue_check::pre_intent_missing(
+                &witnessed.digests,
+                path,
+                ci,
+                apfs,
+                prior,
+            ));
+        }
+    }
+    if site.apfs.is_none() {
+        for path in &witnessed.coverage_paths {
+            if witnessed.digests.get(path).is_none() {
+                return Err(super::rescue_check::pre_intent_missing(
+                    &witnessed.digests,
+                    path,
+                    ci,
+                    apfs,
+                    prior,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Rescue every existing writable leaf reached through a folding directory,
@@ -121,10 +220,12 @@ fn non_apfs_required_rescue_paths(
 
 /// Phase 3 — durable evidence, minted bound to this run's own confirmation
 /// receipt.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mint_intent(
     verified: &VerifiedFresh<'_>,
     authority: &crate::LiveTreeAuthority,
     plan: &super::RestorePlan,
+    apfs: Option<&super::apfs::Bindings>,
     rescue: &RescueNote,
     announcement: &Announcement,
     assessment: &crate::announce::Assessment,
@@ -182,6 +283,8 @@ pub(crate) fn mint_intent(
             } else {
                 Default::default()
             };
+            let (planned_deletes, planned_writes) =
+                resolved_intent_paths(authority, plan, apfs, &skipped_writes)?;
             RestoreIntent {
                 phase: RestorePhase::Rescued,
                 root: authority.root_real().to_string_lossy().to_string(),
@@ -196,14 +299,8 @@ pub(crate) fn mint_intent(
                 },
                 confirmed_unusual: token.confirmed_unusual,
                 unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
-                planned_deletes: plan.delete_paths.clone(),
-                planned_writes: plan
-                    .entries
-                    .iter()
-                    .map(|entry| entry.path())
-                    .filter(|path| !skipped_writes.contains(path))
-                    .map(str::to_string)
-                    .collect(),
+                planned_deletes,
+                planned_writes,
                 plan_digest: Some(token.plan_digest.clone()),
                 started_at: now_iso(),
                 finished_at: None,
@@ -212,6 +309,50 @@ pub(crate) fn mint_intent(
         }
     };
     Ok(intent)
+}
+
+fn resolved_intent_paths(
+    authority: &crate::LiveTreeAuthority,
+    plan: &super::RestorePlan,
+    apfs: Option<&super::apfs::Bindings>,
+    excluded_writes: &HashSet<&str>,
+) -> Result<(Vec<String>, Vec<String>), CheckpointError> {
+    if let Some(bindings) = apfs {
+        let deletes = plan
+            .delete_paths
+            .iter()
+            .map(|path| bindings.delete_spelling(path).to_string())
+            .collect();
+        let writes = plan
+            .entries
+            .iter()
+            .map(ManifestEntry::path)
+            .filter(|path| !excluded_writes.contains(path))
+            .map(|path| bindings.write_spelling(path).to_string())
+            .collect();
+        return Ok((deletes, writes));
+    }
+    let all_skipped = plan.skipped_writes();
+    let mut names = NameResolver::new(authority);
+    let mut deletes = Vec::with_capacity(plan.delete_paths.len());
+    for path in &plan.delete_paths {
+        deletes.push(names.resolve(path)?.path);
+    }
+    let doomed: HashSet<&str> = deletes.iter().map(String::as_str).collect();
+    let mut writes = Vec::with_capacity(plan.entries.len());
+    for path in plan
+        .entries
+        .iter()
+        .map(ManifestEntry::path)
+        .filter(|path| !excluded_writes.contains(path))
+    {
+        if all_skipped.contains(path) {
+            writes.push(path.to_string());
+        } else {
+            writes.push(names.resolve_for_write(path, &doomed)?.path);
+        }
+    }
+    Ok((deletes, writes))
 }
 
 impl crate::RescueIdentityBudget {
@@ -317,6 +458,7 @@ mod name_the_rescue_tests {
             id: None,
             digests: crate::RescueDigests::empty(),
             extra_required_paths: Vec::new(),
+            coverage_paths: Vec::new(),
         }
     }
 
@@ -740,5 +882,92 @@ mod non_apfs_required_tests {
             b"ignored-sibling"
         );
         assert!(!tree.join("stray.txt").exists());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn case_sensitive_execute_refuses_pre_intent_before_writing_when_rescue_misses_an_overwrite() {
+        struct EmptySink;
+        impl RescueSink for EmptySink {
+            fn capture(&self, _root: &Path) -> Result<RescueRef, CheckpointError> {
+                Ok(RescueRef {
+                    ref_: crate::NOTHING_TO_RESCUE.into(),
+                    head: None,
+                    id: None,
+                    digests: Some(RescueDigests::empty()),
+                })
+            }
+        }
+
+        let dir = scratch("cs-pre-intent-coverage");
+        let tree = dir.0.join("tree");
+        let store = dir.0.join("store");
+        let control = store.join("restore");
+        std::fs::create_dir_all(&control).unwrap();
+        write_rel(&tree, "dir/b.txt", b"existing target b");
+
+        let restored_a = b"from-rescue-a";
+        let restored_b = b"from-rescue-b";
+        for bytes in [restored_a.as_slice(), restored_b.as_slice()] {
+            let digest = sha256_hex(bytes);
+            let shard = store.join("objects").join(&digest[..2]);
+            std::fs::create_dir_all(&shard).unwrap();
+            std::fs::write(shard.join(&digest), bytes).unwrap();
+        }
+        let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
+        let rooted = PlatformRootedDir::open(&tree).unwrap();
+        let authority = LiveTreeAuthority {
+            names: NameSemantics::default(),
+            apfs_names: None,
+            native_apfs: false,
+            ..LiveTreeAuthority::from_rooted(rooted, &tree).unwrap()
+        };
+        let plan = RestorePlan {
+            delete_paths: vec![],
+            entries: vec![
+                write_entry("dir/a.txt", restored_a),
+                write_entry("dir/b.txt", restored_b),
+            ],
+            source_tip: None,
+            store_root_real: None,
+            floor_paths: vec![],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![],
+            root_override: None,
+        };
+        let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+        let err = execute_restore(
+            &authority,
+            &plan,
+            &ExecuteArgs {
+                control_dir: control.clone(),
+                control: None,
+                dry_run: false,
+            },
+            Some(&token),
+            Some(&EmptySink),
+            Some(&blobs),
+            None,
+            DEFAULT_DELETE_THRESHOLDS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "restore/changed-after-rescue", "{}", err.message);
+        assert!(
+            err.message.contains("Nothing was changed"),
+            "expected pre-intent refusal, got: {}",
+            err.message
+        );
+        assert!(
+            !tree.join("dir/a.txt").exists(),
+            "must not create dir/a.txt before proving rescue coverage of dir/b.txt"
+        );
+        assert_eq!(
+            std::fs::read(tree.join("dir/b.txt")).unwrap(),
+            b"existing target b"
+        );
+        assert!(
+            !control.join("restore-intent.json").exists(),
+            "must not write restore-intent.json when rescue missed dir/b.txt"
+        );
     }
 }

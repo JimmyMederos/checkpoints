@@ -72,13 +72,14 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
-        self.capture_scoped(authority, required, None)
+        self.capture_scoped(authority, required, None, None)
     }
 }
 
 pub(crate) struct ScopedStoreRescue {
     rescue: StoreRescue,
     selectors: Option<Vec<String>>,
+    effective_selectors: Option<Vec<String>>,
 }
 
 impl checkpoint_reconcile::RescueSink for ScopedStoreRescue {
@@ -100,16 +101,25 @@ impl checkpoint_reconcile::RescueSink for ScopedStoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
-        self.rescue
-            .capture_scoped(authority, required, self.selectors.as_deref())
+        self.rescue.capture_scoped(
+            authority,
+            required,
+            self.selectors.as_deref(),
+            self.effective_selectors.as_deref(),
+        )
     }
 }
 
 impl StoreRescue {
-    pub(crate) fn with_scope(self, selectors: Option<Vec<String>>) -> ScopedStoreRescue {
+    pub(crate) fn with_scopes(
+        self,
+        selectors: Option<Vec<String>>,
+        effective_selectors: Option<Vec<String>>,
+    ) -> ScopedStoreRescue {
         ScopedStoreRescue {
             rescue: self,
             selectors,
+            effective_selectors,
         }
     }
 
@@ -118,6 +128,7 @@ impl StoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
         selectors: Option<&[String]>,
+        effective_selectors: Option<&[String]>,
     ) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
         let request = CaptureRequest {
@@ -137,7 +148,12 @@ impl StoreRescue {
         // One durability batch: every captured blob is durable at its address
         // before `with_batch` returns, i.e. before the rescue head names them.
         let outcome = publisher.with_batch(|batch| {
-            authority.capture_rescue_files(request, required, &mut FilesPublishingSink { batch })
+            authority.capture_rescue_files_with_effective_scope(
+                request,
+                effective_selectors,
+                required,
+                &mut FilesPublishingSink { batch },
+            )
         })?;
         authority.revalidate_binding().map_err(|error| {
             fmt_refusal(

@@ -474,6 +474,7 @@ mod tests {
                     target_head: None,
                     target_ref: "main".to_string(),
                     scope,
+                    resolved_scope: None,
                 },
                 rescue_id: None,
                 later_rescues: vec![],

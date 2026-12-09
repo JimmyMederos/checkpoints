@@ -576,6 +576,7 @@ fn execute_restore_impl<S: RescueSink>(
             &verified,
             authority,
             plan,
+            apfs.as_ref(),
             &identity_budget.largest_note(),
             &announcement,
             &assessment,
@@ -659,7 +660,7 @@ fn execute_restore_impl<S: RescueSink>(
     };
 
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
-    let witnessed = rescue_intent::phase_rescue(&site, rescue)?;
+    let witnessed = rescue_intent::phase_rescue(&site, &announcement, rescue)?;
     // From here on a file is deleted or replaced only if it is what that
     // rescue holds.
     let site = Site {
@@ -693,31 +694,7 @@ fn execute_restore_impl<S: RescueSink>(
             site.apfs,
             &blocking_dirs,
         )?;
-        let required_paths: Vec<&str> = match site.apfs {
-            Some(bindings) => bindings.required_rescue_paths(),
-            None => witnessed
-                .extra_required_paths
-                .iter()
-                .map(String::as_str)
-                .collect(),
-        };
-        if !required_paths.is_empty() {
-            let prior = ctx
-                .supersede
-                .as_ref()
-                .map(|p| (p, args.control_dir.as_path()));
-            for path in required_paths {
-                if witnessed.digests.get_exact(path).is_none() {
-                    return Err(rescue_check::pre_intent_missing(
-                        &witnessed.digests,
-                        path,
-                        authority.name_semantics().case_insensitive,
-                        authority.apfs_names(),
-                        prior,
-                    ));
-                }
-            }
-        }
+        rescue_intent::verify_pre_intent_coverage(&site, &witnessed, ctx.supersede.as_ref())?;
 
         // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.
         let note = crate::describe::RescueNote {
@@ -730,6 +707,7 @@ fn execute_restore_impl<S: RescueSink>(
             &verified,
             authority,
             plan,
+            site.apfs,
             &note,
             &announcement,
             &assessment,

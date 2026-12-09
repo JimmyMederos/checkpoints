@@ -271,8 +271,22 @@ pub struct PlannedRestore {
     pub files_root_id: Option<String>,
     /// The caller's selection, or the manifest's scope when restoring it.
     pub(crate) scope_selectors: Option<Vec<String>>,
+    /// The effective selection used for planning, observation, and rescue
+    /// capture when recovery widened `scope_selectors` with rescued spellings.
+    pub(crate) effective_scope: Option<Vec<String>>,
     /// The plan's wire projection from the same reconciliation pass.
     pub(crate) wire: JsonObject,
+}
+
+impl PlannedRestore {
+    /// Widened recovery spellings when `effective_scope` differs from the
+    /// logical `scope_selectors`; `None` when no widening occurred.
+    pub(crate) fn widened_scope(&self) -> Option<Vec<String>> {
+        match (&self.scope_selectors, &self.effective_scope) {
+            (Some(logical), Some(effective)) if effective != logical => Some(effective.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for PlannedRestore {
@@ -324,84 +338,16 @@ pub fn build_restore_plan(
     )
 }
 
+pub(crate) mod scope;
+
 pub(crate) enum RestoreSelection<'a> {
     Explicit(Option<Vec<String>>),
     Recorded(&'a RestoreRun),
-}
-
-fn include_rescued_spellings(manifest: &TreeManifest, scope: &[String]) -> Vec<String> {
-    let mut selection = scope.to_vec();
-    if let Some((captured, resolved)) = manifest.scope().zip(manifest.resolved_selectors()) {
-        for (requested, actual) in captured.iter().zip(resolved) {
-            if requested == actual {
-                continue;
-            }
-            for path in scope {
-                if let Some(suffix) = path
-                    .strip_prefix(requested)
-                    .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-                {
-                    selection.push(format!("{actual}{suffix}"));
-                }
-            }
-        }
-    }
-    selection
-}
-
-fn restrict_restore_scope(
-    recorded: Option<&[String]>,
-    captured: Option<&[String]>,
-    policy: &ReconcilePolicy,
-) -> Result<Option<Vec<String>>, CheckpointError> {
-    use checkpoint_capture::in_selection_for;
-    use checkpoint_fs::ntfs::fold_for_ntfs;
-
-    let Some(recorded) = recorded else {
-        return Ok(None); // The planner uses the manifest's scope.
-    };
-    let Some(captured) = captured else {
-        return Ok(Some(recorded.to_vec()));
-    };
-    let fold = policy.apfs_names.is_none() && policy.fold_destination_dirs;
-    let left = fold.then(|| {
-        recorded
-            .iter()
-            .map(|path| fold_for_ntfs(path))
-            .collect::<Vec<_>>()
-    });
-    let right = fold.then(|| {
-        captured
-            .iter()
-            .map(|path| fold_for_ntfs(path))
-            .collect::<Vec<_>>()
-    });
-    let contains = |paths: &[String], path: &str| {
-        let folded = fold.then(|| fold_for_ntfs(path));
-        in_selection_for(paths, folded.as_deref().unwrap_or(path), policy.apfs_names)
-    };
-    let mut scope = Vec::new();
-    for path in recorded
-        .iter()
-        .filter(|path| contains(right.as_deref().unwrap_or(captured), path))
-        .chain(
-            captured
-                .iter()
-                .filter(|path| contains(left.as_deref().unwrap_or(recorded), path)),
-        )
-    {
-        if !scope.contains(path) {
-            scope.push(path.clone());
-        }
-    }
-    if scope.is_empty() {
-        return Err(error::refusal(
-            "restore/record-scope-invalid",
-            "the restore's recorded selection and the checkpoint's scope do not overlap",
-            JsonObject::new(),
-        ));
-    }
-    Ok(Some(scope))
+    TakeAbort {
+        selectors: Vec<String>,
+        effective: Vec<String>,
+        run: &'a RestoreRun,
+    },
 }
 
 pub(crate) fn plan_restore(
@@ -440,42 +386,71 @@ pub(crate) fn plan_restore(
     // Absolute boundary inputs become ROOT-RELATIVE prefixes.
     let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
     policy.accept_different_root = accept_different_root;
-    let uses_capture_scope = matches!(&selection, RestoreSelection::Recorded(_));
-    let undo_record = match selection {
+    let (logical_scope, effective_scope, undo_record, abort_run) = match selection {
         RestoreSelection::Explicit(scope) => {
-            policy.scope = scope;
-            None
+            let logical = scope.or_else(|| manifest.scope().map(<[String]>::to_vec));
+            (logical.clone(), logical, None, None)
         }
         RestoreSelection::Recorded(run) => {
-            policy.scope =
-                restrict_restore_scope(run.selectors.as_deref(), manifest.scope(), &policy)?;
-            run.supersede.as_ref().filter(|prior| {
+            let restricted =
+                scope::restrict_restore_scope(run.selectors.as_deref(), manifest.scope(), &policy)?;
+            let logical = restricted
+                .as_deref()
+                .or(manifest.scope())
+                .map(<[String]>::to_vec);
+            let effective = logical
+                .as_deref()
+                .map(|selectors| {
+                    let mut widened = scope::include_rescued_spellings(&manifest, selectors);
+                    scope::include_recorded_resolved_spellings(
+                        &mut widened,
+                        run.selectors.as_deref(),
+                        run.resolved_selectors.as_deref(),
+                    );
+                    if run.is_abort()
+                        && !run.empty_source
+                        && apfs_names.is_none()
+                        && manifest.resolved_selectors().is_none()
+                    {
+                        widened.extend(authority.resolve_restore_scope(selectors)?);
+                    }
+                    scope::dedup_preserve_order(&mut widened);
+                    Ok::<_, CheckpointError>(widened)
+                })
+                .transpose()?;
+            let undo_record = run.supersede.as_ref().filter(|prior| {
                 // Older intents collected unfiltered manifest rows. The
                 // original target's floors are still available for an
                 // empty rescue, but a partial rescue on its own does not
                 // make a legacy write list safe to use for deletions.
                 run.is_abort()
                     && (run.empty_source
-                        || prior
-                            .lineage
-                            .as_ref()
-                            .is_some_and(|lineage| lineage.target.scope.is_some()))
-            })
+                        || prior.lineage.as_ref().is_some_and(|lineage| {
+                            lineage.target.scope.is_some()
+                                && lineage.target.verb != checkpoint_reconcile::VERB_TAKE
+                        }))
+            });
+            (
+                logical,
+                effective,
+                undo_record,
+                run.is_abort().then_some(run),
+            )
         }
+        RestoreSelection::TakeAbort {
+            selectors,
+            effective,
+            run,
+        } => (Some(selectors), Some(effective), None, Some(run)),
     };
-    let logical_scope = policy
-        .scope
-        .as_deref()
-        .or(manifest.scope())
-        .map(<[String]>::to_vec);
-    if uses_capture_scope && manifest.resolved_selectors().is_some() {
-        policy.scope = logical_scope
-            .as_deref()
-            .map(|scope| include_rescued_spellings(&manifest, scope));
-    }
-    let effective_scope = policy.scope.as_deref().or(manifest.scope());
+    policy.scope = effective_scope.clone();
     policy.observed_scope = effective_scope
-        .map(|selectors| authority.resolve_restore_scope(selectors))
+        .as_deref()
+        .map(|selectors| {
+            let mut resolved = authority.resolve_restore_scope(selectors)?;
+            scope::dedup_preserve_order(&mut resolved);
+            Ok::<_, CheckpointError>(resolved)
+        })
         .transpose()?;
     let observation = observe_tree_through(
         authority,
@@ -507,11 +482,18 @@ pub(crate) fn plan_restore(
         folding.dedup();
         policy.folding_dirs = folding;
     }
-    let undo_paths = undo_record
-        .into_iter()
-        .flat_map(|intent| intent.planned_writes.iter().chain(&intent.planned_deletes))
-        .map(String::as_str)
-        .collect();
+    let resolved_undo = if let (Some(intent), Some(_)) = (undo_record, effective_scope.as_deref()) {
+        let mut raw = Vec::new();
+        for path in intent.planned_writes.iter().chain(&intent.planned_deletes) {
+            if policy.boundary_for(path).is_none() && !raw.contains(path) {
+                raw.push(path.clone());
+            }
+        }
+        authority.resolve_undo_paths(&raw)?
+    } else {
+        Vec::new()
+    };
+    let undo_paths = resolved_undo.iter().map(String::as_str).collect();
     let rp = plan_reconcile_with_scoped_undo(&manifest, &observation, &policy, &undo_paths)?;
 
     // ENTRIES LAW: strict parse of every row of the EFFECTIVE selection of
@@ -530,7 +512,7 @@ pub(crate) fn plan_restore(
         })?;
     let mut entries = Vec::with_capacity(raw_entries.len());
     for row in raw_entries {
-        let selected = match effective_scope {
+        let selected = match effective_scope.as_deref() {
             Some(selectors) => row
                 .as_object()
                 .and_then(|o| o.get("path"))
@@ -543,6 +525,20 @@ pub(crate) fn plan_restore(
         if selected {
             entries.push(ManifestEntry::parse(row)?);
         }
+    }
+    if let Some(run) = abort_run {
+        let all_paths: Vec<String> = manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect();
+        scope::refuse_unselectable_rescue(
+            &manifest,
+            logical_scope.as_deref().unwrap_or(&[]),
+            &all_paths,
+            entries.is_empty(),
+            run,
+        )?;
     }
 
     // The planner assigns delete authority. Ordinary scoped restores
@@ -773,6 +769,7 @@ pub(crate) fn plan_restore(
         target_root: target_path,
         files_root_id,
         scope_selectors: logical_scope,
+        effective_scope,
         wire,
     })
 }

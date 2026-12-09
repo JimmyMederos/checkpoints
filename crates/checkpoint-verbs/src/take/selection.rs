@@ -298,6 +298,59 @@ pub(super) fn select_entries(
     })
 }
 
+/// Select entries from the rescue during `take --abort` using the widened
+/// rescued spellings while keeping the user's logical selectors in
+/// `per_selector`. Refuses rather than succeeding with 0 files when a
+/// non-empty rescue cannot be selected.
+pub(super) fn select_entries_for_abort(
+    payload: &JsonValue,
+    selectors: &[String],
+    effective: &[String],
+    manifest: &checkpoint_reconcile::TreeManifest,
+    run: &crate::interrupted::RestoreRun,
+    apfs: Option<ApfsNamePolicy>,
+) -> Result<Selection, checkpoint_format::CheckpointError> {
+    let all_paths = payload_entry_paths(payload);
+    let mut per_selector: Vec<(String, usize)> = Vec::new();
+    let mut taking: Vec<String> = Vec::new();
+    for selector in selectors {
+        let selector_folded = checkpoint_fs::ntfs::fold_for_ntfs(selector);
+        let mut candidates: Vec<String> = effective
+            .iter()
+            .filter(|candidate| {
+                *candidate == selector
+                    || checkpoint_fs::ntfs::fold_for_ntfs(candidate) == selector_folded
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            candidates.push(selector.clone());
+        }
+        let matched: Vec<&String> = all_paths
+            .iter()
+            .filter(|p| in_selection_for(&candidates, p, apfs))
+            .collect();
+        per_selector.push((selector.clone(), matched.len()));
+        for path in matched {
+            if !taking.contains(path) {
+                taking.push(path.clone());
+            }
+        }
+    }
+    crate::plan::scope::refuse_unselectable_rescue(
+        manifest,
+        selectors,
+        &all_paths,
+        taking.is_empty(),
+        run,
+    )?;
+    taking.sort();
+    Ok(Selection {
+        per_selector,
+        taking,
+    })
+}
+
 /// Reference resolution: a HEAD NAME first, then a record id / hex
 /// serial prefix.
 pub(super) fn resolve_reference(

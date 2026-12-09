@@ -111,6 +111,7 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
             target_head: None,
             target_ref: "main".to_string(),
             scope: None,
+            resolved_scope: None,
         }),
         supersede: None,
     };
@@ -246,6 +247,7 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
             target_head: None,
             target_ref: base_ref.clone(),
             scope: None,
+            resolved_scope: None,
         }),
         supersede: None,
     };
@@ -272,6 +274,7 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
             &verified,
             &auth,
             &plan,
+            _apfs.as_ref(),
             &sink.intent_identity_budget().largest_note(),
             &announcement,
             &assessment,
@@ -304,6 +307,7 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
                 target_head: None,
                 target_ref: format!("{base_ref}{}", "x".repeat(padding)),
                 scope: None,
+                resolved_scope: None,
             }),
             supersede: None,
         };

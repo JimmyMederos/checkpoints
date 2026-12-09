@@ -34,6 +34,9 @@ pub(crate) struct WitnessedRescue {
     /// On-disk leaves off APFS that the rescue was asked to capture on a
     /// case-insensitive destination (on APFS, `site.apfs` holds them; H179).
     pub(crate) extra_required_paths: Vec<String>,
+    /// Pre-existing files and symlinks off APFS that this run will delete or
+    /// replace. Verified against the rescue before writing `restore-intent.json`.
+    pub(crate) coverage_paths: Vec<String>,
 }
 
 /// The receipt refusal, shared by the two typed doors that can observe a

@@ -581,6 +581,7 @@ where
             target_head: Some(name.to_string()),
             target_ref: name.to_string(),
             scope: restored_files.planned.scope_selectors.clone(),
+            resolved_scope: restored_files.planned.widened_scope(),
         }),
         supersede: run.supersede.clone(),
     };
@@ -712,7 +713,10 @@ where
         floor_paths: plan.floor_paths.clone(),
         ignore: Some(restored_files.ignore.clone()),
     }
-    .with_scope(restored_files.planned.scope_selectors.clone());
+    .with_scopes(
+        restored_files.planned.scope_selectors.clone(),
+        restored_files.planned.effective_scope.clone(),
+    );
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let executed = execute(
         authority,

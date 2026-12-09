@@ -240,6 +240,7 @@ pub fn restore_files_from_store(
             target_head: request.source_head.map(str::to_string),
             target_ref: request.reference.to_string(),
             scope: planned.scope_selectors.clone(),
+            resolved_scope: planned.widened_scope(),
         }),
         supersede: request.run.supersede.clone(),
     };
@@ -320,7 +321,10 @@ pub fn restore_files_from_store(
         floor_paths: planned.plan.floor_paths.clone(),
         ignore: Some(payload_ignore_set(&payload)?),
     }
-    .with_scope(planned.scope_selectors.clone());
+    .with_scopes(
+        planned.scope_selectors.clone(),
+        planned.effective_scope.clone(),
+    );
     let execute = if request.run.is_abort() {
         execute_restore_abort
     } else {

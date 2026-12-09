@@ -285,6 +285,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                             target_head: Some("main".into()),
                             target_ref: "main".into(),
                             scope: None,
+                            resolved_scope: None,
                         },
                         rescue_id: Some("2".repeat(64)),
                         later_rescues: vec![],

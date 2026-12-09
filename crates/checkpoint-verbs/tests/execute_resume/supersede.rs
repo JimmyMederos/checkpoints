@@ -52,6 +52,7 @@ fn lineage() -> Lineage {
             target_head: Some("main".into()),
             target_ref: "main".into(),
             scope: None,
+            resolved_scope: None,
         },
         rescue_id: Some("0".repeat(64)),
         later_rescues: vec![],

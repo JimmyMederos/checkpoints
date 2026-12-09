@@ -859,6 +859,8 @@ pub fn plan_reconcile_with_scoped_undo(
     // --- pass 2: every observed destination entry, in sorted order.
     // Readdir order is not contractual; pass 2 runs over a sorted path set
     // so the resulting plan is deterministic.
+    let resolved_undo =
+        folded.resolve_undo_paths(scoped, undo_paths, |path| check_boundary(path).is_some())?;
     let mut dest_paths: Vec<&str> = dest.entries.iter().map(|e| e.path()).collect();
     dest_paths.sort_by(|a, b| utf16_cmp(a, b));
     let mut ignored_dirs: HashMap<&str, bool> = HashMap::new();
@@ -885,7 +887,10 @@ pub fn plan_reconcile_with_scoped_undo(
         {
             continue;
         }
-        if scoped && !undo_paths.contains(rel) {
+        let is_undo = resolved_undo
+            .as_ref()
+            .map_or_else(|| undo_paths.contains(rel), |names| names.contains(rel));
+        if scoped && !is_undo {
             summary.left_alone += 1;
             conflicts.push(Conflict::LeftAlone {
                 path: rel.to_string(),

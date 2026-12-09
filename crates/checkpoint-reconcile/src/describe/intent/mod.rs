@@ -106,6 +106,9 @@ pub struct RestoreTarget {
     /// Normalized, root-relative selectors. A missing scope denotes a
     /// whole-tree restore. Recovery keeps the saved selection.
     pub scope: Option<Vec<String>>,
+    /// Effective spellings when recovery widened `scope` (for example,
+    /// restoring a folding-volume rescue onto a case-sensitive root).
+    pub resolved_scope: Option<Vec<String>>,
 }
 
 /// A rescue copy taken by a `--continue` or `--abort` pass (the tree as it
@@ -175,6 +178,12 @@ impl Lineage {
                 Some(paths) => JsonValue::Array(paths.iter().map(|p| jstr(p)).collect()),
             },
         );
+        if let Some(paths) = &self.target.resolved_scope {
+            o.set(
+                "resolved_scope",
+                JsonValue::Array(paths.iter().map(|p| jstr(p)).collect()),
+            );
+        }
         o.set("rescue_id", opt(&self.rescue_id));
         o.set(
             "later_rescues",
@@ -260,6 +269,7 @@ impl Lineage {
         if verb == VERB_TAKE && scope.is_none() {
             return Err("intent.lineage.scope missing for take".to_string());
         }
+        let resolved_scope = scope::parse_resolved_scope(obj, scope.as_deref(), &verb)?;
         let later = obj
             .get("later_rescues")
             .and_then(JsonValue::as_array)
@@ -291,6 +301,7 @@ impl Lineage {
                 target_head: opt(obj, "target_head")?,
                 target_ref: req("target_ref")?,
                 scope,
+                resolved_scope,
             },
             rescue_id: opt(obj, "rescue_id")?,
             later_rescues: later,
@@ -953,6 +964,7 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 }
 
 mod advice;
+mod scope;
 pub use advice::{
     interrupted_restore_advice, interrupted_restore_advice_for_history, release_record_by_hand,
     unreadable_intent_advice, BlockedAdvice, Resolution,

@@ -157,6 +157,7 @@ mod tests {
                     target_head: Some("main".to_string()),
                     target_ref: "main".to_string(),
                     scope: None,
+                    resolved_scope: None,
                 },
                 rescue_id: None,
                 later_rescues: vec![],

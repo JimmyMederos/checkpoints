@@ -271,10 +271,16 @@ impl TreeManifest {
                     .map_err(history_err)?;
             let Some(names) = names.filter(|names| {
                 manifest.scope().is_some_and(|selectors| {
-                    selectors.len() == names.len()
-                        && selectors.iter().zip(names).all(|(selector, actual)| {
-                            fold_for_ntfs(selector) == fold_for_ntfs(actual)
-                        })
+                    let folded_selectors: Vec<String> =
+                        selectors.iter().map(|s| fold_for_ntfs(s)).collect();
+                    let folded_names: Vec<String> =
+                        names.iter().map(|n| fold_for_ntfs(n)).collect();
+                    folded_names
+                        .iter()
+                        .all(|actual| folded_selectors.contains(actual))
+                        && folded_selectors
+                            .iter()
+                            .all(|selector| folded_names.contains(selector))
                 })
             }) else {
                 return Err(checkpoint_format::error::refusal(

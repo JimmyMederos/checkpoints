@@ -202,3 +202,404 @@ fn a_partial_rescue_remains_scoped_when_named_directly() {
         assert_eq!(files(&temp), expected);
     }
 }
+
+/// Mint a rescue head whose FILES manifest carries `scope.selectors`, optional
+/// `scope.resolved_selectors`, and the exact `(path, text)` entries supplied.
+fn mint_scoped_rescue_head(
+    temp: &TempDir,
+    head_name: &str,
+    selectors: &[&str],
+    resolved_selectors: Option<&[&str]>,
+    entries: &[(&str, &str)],
+) -> (String, String) {
+    use checkpoint_store::{fork, ForkArgs};
+
+    let publisher = Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    let paths = publisher.paths();
+    let main_head = HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
+        .read("main")
+        .unwrap();
+    let main_id =
+        RecordId::from_json_field(main_head.as_object().unwrap().get("checkpoint_id")).unwrap();
+    let main_record = RecordStoreReader::new(&paths.records_dir)
+        .read(&main_id)
+        .unwrap();
+    fork(
+        &publisher,
+        || 1_767_225_600_000,
+        &ForkArgs {
+            at_record: main_id.as_str(),
+            new_name: Some(head_name),
+            set_current: false,
+            confirm: true,
+            rescue: true,
+        },
+    )
+    .unwrap();
+
+    let mut manifest_entries = Vec::new();
+    for (path, text) in entries {
+        let published = publisher.publish_bytes("files", text.as_bytes()).unwrap();
+        manifest_entries.push(JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from(*path)),
+            ("kind", JsonValue::from("file")),
+            ("size", JsonValue::Int(text.len() as i64)),
+            ("hash", JsonValue::from(published.hash.as_str())),
+            ("mode", JsonValue::Int(0o644)),
+        ])));
+    }
+    let mut scope = JsonObject::from([(
+        "selectors",
+        JsonValue::Array(selectors.iter().map(|s| JsonValue::from(*s)).collect()),
+    )]);
+    if let Some(resolved) = resolved_selectors {
+        scope.set(
+            "resolved_selectors",
+            JsonValue::Array(resolved.iter().map(|s| JsonValue::from(*s)).collect()),
+        );
+    }
+    let payload = JsonValue::Object(JsonObject::from([
+        (
+            "root_id",
+            JsonValue::from(checkpoint_capture::root_identity(&temp.0.join("work")).as_str()),
+        ),
+        ("captured_at", JsonValue::from("2026-08-25T12:00:00.000Z")),
+        (
+            "ignore",
+            JsonValue::Object(JsonObject::from([
+                ("source", JsonValue::Null),
+                ("patterns", JsonValue::Array(vec![])),
+            ])),
+        ),
+        ("scope", JsonValue::Object(scope)),
+        ("entries", JsonValue::Array(manifest_entries)),
+        ("skipped", JsonValue::Array(vec![])),
+    ]));
+    let mut args = CheckpointArgs::new(
+        vec![(FILES_LANE.to_string(), payload)],
+        "2026-08-25T12:00:00.000Z",
+    );
+    args.head = Some(head_name);
+    let receipt = checkpoint(
+        &publisher,
+        main_record.project_id().unwrap(),
+        main_record.root_id().unwrap(),
+        || 1_767_225_600_000,
+        &args,
+    )
+    .unwrap();
+    let id = receipt.record.id().as_str().to_string();
+    let short = receipt.record.short_serial().unwrap_or_default();
+    (id, format!("{head_name}@{short}"))
+}
+
+fn write_interrupted_intent(
+    temp: &TempDir,
+    verb: &str,
+    scope: &[&str],
+    rescue_head: &str,
+    rescue_ref: &str,
+    rescue_id: &str,
+    planned_writes: &[&str],
+) {
+    use checkpoint_reconcile::{
+        record_intent, AnnouncedTotals, Lineage, LiveTreeAuthority, RestoreIntent, RestorePhase,
+        RestoreTarget,
+    };
+
+    let work = temp.0.join("work");
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&work).unwrap();
+    let authority = LiveTreeAuthority::from_rooted(rooted, &work).unwrap();
+    let publisher = Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    let paths = publisher.paths();
+    let main_head = HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
+        .read("main")
+        .unwrap();
+    let target_id = RecordId::from_json_field(main_head.as_object().unwrap().get("checkpoint_id"))
+        .unwrap()
+        .as_str()
+        .to_string();
+    let intent = RestoreIntent {
+        phase: RestorePhase::Writing,
+        root: authority.root_real().to_string_lossy().to_string(),
+        root_id: authority.identity_summary(),
+        rescue_ref: rescue_ref.to_string(),
+        rescue_head: Some(rescue_head.to_string()),
+        announced: AnnouncedTotals {
+            count: 0,
+            total_bytes: 0,
+            overwrite_count: 1,
+            overwrite_bytes: 8,
+        },
+        confirmed_unusual: true,
+        unusual_reasons: vec![],
+        planned_deletes: vec![],
+        planned_writes: planned_writes.iter().map(|p| (*p).to_string()).collect(),
+        plan_digest: None,
+        started_at: "2026-08-25T12:00:00.000Z".to_string(),
+        finished_at: None,
+        lineage: Some(Lineage {
+            target: RestoreTarget {
+                verb: verb.to_string(),
+                target_id,
+                target_head: Some("main".to_string()),
+                target_ref: "main".to_string(),
+                scope: Some(scope.iter().map(|s| (*s).to_string()).collect()),
+                resolved_scope: None,
+            },
+            rescue_id: Some(rescue_id.to_string()),
+            later_rescues: vec![],
+            attempt: 1,
+            durability_unconfirmed: false,
+            durability_dirs: None,
+        }),
+    };
+    record_intent(&temp.0.join(".checkpoints/restore"), &intent).unwrap();
+}
+
+#[test]
+fn take_abort_uses_rescued_spellings_and_refuses_unselectable_nonempty_rescue() {
+    // 1. A take --abort whose rescue carries `resolved_selectors: ["dir"]` for
+    // `scope: ["Dir"]` must put back `dir/a.txt` and `dir/b.txt`, not exit 0
+    // having taken 0 files.
+    let temp = project("bug2-take-abort-resolved");
+    write(&temp, "dir/a.txt", "ckpt a\n");
+    write(&temp, "dir/b.txt", "ckpt b\n");
+    write(&temp, "other.txt", "local other\n");
+    let (rescue_id, rescue_ref) = mint_scoped_rescue_head(
+        &temp,
+        "pre-take-1209",
+        &["Dir"],
+        Some(&["dir"]),
+        &[("dir/a.txt", "local a\n"), ("dir/b.txt", "local b\n")],
+    );
+    write_interrupted_intent(
+        &temp,
+        "take",
+        &["Dir"],
+        "pre-take-1209",
+        &rescue_ref,
+        &rescue_id,
+        &["dir/a.txt", "dir/b.txt"],
+    );
+
+    let out = run(&temp.0, &["take", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("took 2 file(s)"),
+        "expected take --abort to restore both rescued files:\n{}",
+        out.stdout
+    );
+    let now = files(&temp);
+    assert_eq!(now["dir/a.txt"], "local a\n");
+    assert_eq!(now["dir/b.txt"], "local b\n");
+    assert_eq!(now["other.txt"], "local other\n");
+    assert_eq!(phase(&temp), "complete");
+
+    // 2. Across take, load, and restore-files, an abort whose non-empty rescue
+    // cannot have any entries selected must refuse and leave the intent open.
+    for verb in ["take", "load", "restore-files"] {
+        let temp = project(&format!("bug2-unselectable-{verb}"));
+        write(&temp, "dir/a.txt", "ckpt a\n");
+        let (rescue_id, rescue_ref) = mint_scoped_rescue_head(
+            &temp,
+            "pre-take-1209",
+            &["Dir"],
+            None,
+            &[("dir/a.txt", "local a\n")],
+        );
+        write_interrupted_intent(
+            &temp,
+            verb,
+            &["Dir"],
+            "pre-take-1209",
+            &rescue_ref,
+            &rescue_id,
+            &["dir/a.txt"],
+        );
+        let refused = run(&temp.0, &[verb, "--abort", "--yes", "--confirm-unusual"]);
+        assert_eq!(
+            refused.code, 1,
+            "{verb} --abort must refuse when rescue entries cannot be selected:\n{}{}",
+            refused.stdout, refused.stderr
+        );
+        assert_eq!(
+            code_of(&refused),
+            "restore/record-scope-invalid",
+            "{verb}: {}",
+            refused.stderr
+        );
+        assert_eq!(
+            phase(&temp),
+            "writing",
+            "{verb} must not mark intent complete"
+        );
+        assert_eq!(files(&temp)["dir/a.txt"], "ckpt a\n");
+    }
+}
+
+#[test]
+fn restoring_scoped_rescue_with_resolved_selectors_onto_cs_root_rescues_and_resolves() {
+    use checkpoint_reconcile::TreeManifest;
+
+    for verb in ["restore-files", "load"] {
+        let temp = project(&format!("bug3-cs-restore-{verb}"));
+        let (_rescue_id, _rescue_ref) = mint_scoped_rescue_head(
+            &temp,
+            "pre-take-1209",
+            &["Dir"],
+            Some(&["dir"]),
+            &[("dir/a.txt", "rescue a\n"), ("dir/b.txt", "rescue b\n")],
+        );
+
+        let recovered = temp.0.join("recovered");
+        std::fs::create_dir_all(recovered.join("dir")).unwrap();
+        std::fs::write(recovered.join("dir/b.txt"), "existing target b\n").unwrap();
+        std::fs::write(recovered.join("outside.txt"), "keep outside\n").unwrap();
+
+        let out = run(
+            &temp.0,
+            &[
+                verb,
+                "pre-take-1209",
+                "--root",
+                "./recovered",
+                "--accept-different-root",
+                "--yes",
+                "--confirm-unusual",
+            ],
+        );
+        assert_eq!(out.code, 0, "{verb}: {}{}", out.stdout, out.stderr);
+        assert_eq!(
+            std::fs::read_to_string(recovered.join("dir/a.txt")).unwrap(),
+            "rescue a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(recovered.join("dir/b.txt")).unwrap(),
+            "rescue b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(recovered.join("outside.txt")).unwrap(),
+            "keep outside\n"
+        );
+        assert_eq!(phase(&temp), "complete");
+
+        // The new pre-restore rescue captured `dir/b.txt`, left `outside.txt`
+        // out, and kept persisted `scope.selectors` equal to `["Dir"]`.
+        let intent = record(&temp);
+        let new_rescue_id = field(&intent, &["lineage", "rescue_id"])
+            .as_str()
+            .expect("pre-restore rescue should exist");
+        let publisher = Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+        let record_id = RecordId::new(new_rescue_id).unwrap();
+        let rec = RecordStoreReader::new(&publisher.paths().records_dir)
+            .read(&record_id)
+            .unwrap();
+        let payload = read_manifest(
+            publisher.blob_reader().unwrap(),
+            &LaneRegistryReader::engine_lanes(),
+            &rec,
+            FILES_LANE,
+        )
+        .unwrap();
+        let manifest = TreeManifest::from_payload(&payload).unwrap();
+        assert_eq!(manifest.scope().unwrap(), ["Dir"], "{verb}");
+        assert!(
+            manifest
+                .resolved_selectors()
+                .is_some_and(|names| names.iter().any(|name| name == "dir")),
+            "{verb}: {:?}",
+            manifest.resolved_selectors()
+        );
+        assert!(manifest.contains("dir/b.txt"), "{verb}");
+        assert!(!manifest.contains("outside.txt"), "{verb}");
+    }
+
+    // Crash mid-write on a case-sensitive root, then verify both --abort and --continue.
+    for resolution in ["--abort", "--continue"] {
+        let temp = project(&format!(
+            "bug3-cs-resolve-{}",
+            resolution.trim_start_matches('-')
+        ));
+        let (_rescue_id, _rescue_ref) = mint_scoped_rescue_head(
+            &temp,
+            "pre-take-1209",
+            &["Dir"],
+            Some(&["dir"]),
+            &[("dir/a.txt", "rescue a\n"), ("dir/b.txt", "rescue b\n")],
+        );
+
+        let recovered = temp.0.join("recovered");
+        std::fs::create_dir_all(recovered.join("dir")).unwrap();
+        std::fs::write(recovered.join("dir/b.txt"), "existing target b\n").unwrap();
+        std::fs::write(recovered.join("outside.txt"), "keep outside\n").unwrap();
+
+        let crashed = run_crash(
+            &temp.0,
+            "restore:mid-write",
+            &[
+                "restore-files",
+                "pre-take-1209",
+                "--root",
+                "./recovered",
+                "--accept-different-root",
+                "--yes",
+                "--confirm-unusual",
+            ],
+        );
+        assert!(
+            crashed.stdout.contains("CRASH-POINT restore:mid-write"),
+            "{resolution}: {}{}",
+            crashed.stdout,
+            crashed.stderr
+        );
+        assert_eq!(phase(&temp), "writing");
+        assert!(recovered.join("dir/a.txt").exists());
+        assert_eq!(
+            field(&record(&temp), &["lineage", "scope"])
+                .as_array()
+                .unwrap(),
+            &[JsonValue::from("Dir")]
+        );
+
+        let resolved = run(
+            &temp.0,
+            &[
+                "restore-files",
+                resolution,
+                "--accept-different-root",
+                "--yes",
+                "--confirm-unusual",
+            ],
+        );
+        assert_eq!(
+            resolved.code, 0,
+            "{resolution}: {}{}",
+            resolved.stdout, resolved.stderr
+        );
+        assert_eq!(phase(&temp), "complete");
+        assert_eq!(
+            std::fs::read_to_string(recovered.join("outside.txt")).unwrap(),
+            "keep outside\n"
+        );
+        if resolution == "--abort" {
+            assert!(
+                !recovered.join("dir/a.txt").exists(),
+                "scoped --abort must remove recovered/dir/a.txt created before crash"
+            );
+            assert_eq!(
+                std::fs::read_to_string(recovered.join("dir/b.txt")).unwrap(),
+                "existing target b\n"
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(recovered.join("dir/a.txt")).unwrap(),
+                "rescue a\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(recovered.join("dir/b.txt")).unwrap(),
+                "rescue b\n"
+            );
+        }
+    }
+}

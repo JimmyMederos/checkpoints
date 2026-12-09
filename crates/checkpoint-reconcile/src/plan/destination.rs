@@ -102,4 +102,32 @@ impl<'a> DestinationMatcher<'a> {
         let key = Self::key(rel);
         self.manifest_keys.get(&key) == Some(&1) && matches!(self.dest.get(&key), Some((1, _)))
     }
+
+    /// Resolve scoped undo paths through the APFS observed index so case or
+    /// normalization variants match their on-disk spelling and ambiguous
+    /// spellings refuse rather than guess.
+    pub(super) fn resolve_undo_paths<'p>(
+        &self,
+        scoped: bool,
+        undo_paths: &std::collections::HashSet<&'p str>,
+        mut is_boundary: impl FnMut(&'p str) -> bool,
+    ) -> Result<Option<std::collections::HashSet<String>>, CheckpointError> {
+        let Some(apfs) = self
+            .apfs
+            .as_ref()
+            .filter(|_| scoped && !undo_paths.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mut resolved = std::collections::HashSet::new();
+        for &path in undo_paths {
+            if is_boundary(path) {
+                continue;
+            }
+            if let Some(found) = apfs.find(path)? {
+                resolved.insert(found);
+            }
+        }
+        Ok(Some(resolved))
+    }
 }
