@@ -61,9 +61,10 @@ pub(super) const SETUP_HOLDER_SCAN: Verb = Verb {
     usage: &["ckpt ws setup-holder-scan"],
     about: "\
 Prints the commands and sudoers entry for installing the holder-scan helper
-used by --sudo-scan. Checks the default installation through sudo -n -l and
-verifies the helper can run without prompting. Run the printed installation
-commands yourself.",
+used by --sudo-scan. Checks the helper selected for scanning
+(CKPT_HOLDER_SCAN when set, otherwise the default path) through sudo -n -l
+and verifies passwordless invocation without using cached credentials. Run
+the printed installation commands yourself.",
     flags: &[],
     exit: "3 when the helper setup could not be confirmed.",
     examples: &["ckpt ws setup-holder-scan"],

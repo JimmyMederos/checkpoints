@@ -181,6 +181,76 @@ fn cursor_walker_keeps_leaf_count_and_full_path_limits() {
 }
 
 #[test]
+fn repeated_empty_subtrees_spend_the_directory_budget() {
+    let fixture = Fixture::new();
+    let mut root = fixture.object(b"");
+    // Thirteen objects represent 8,190 directory edges and no leaves.
+    for _ in 0..12 {
+        let mut raw = row("40000", "a", root);
+        raw.extend(row("40000", "b", root));
+        root = fixture.object(&raw);
+    }
+    let odb = fixture.odb();
+    let budget = Budget::new(&crate::Limits {
+        max_listed: 16,
+        ..crate::Limits::default()
+    });
+    let mut directories = 0;
+    let result = walk_tree(
+        &odb,
+        &root,
+        &budget,
+        &mut |path, _| {
+            directories += usize::from(!path.is_empty());
+            false
+        },
+        &mut |_, _, _| panic!("the fixture has no leaves"),
+    );
+    assert_eq!(result.unwrap_err().reason, Reason::BudgetCount);
+    assert_eq!(directories, 16);
+
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _| true, &mut |_, _, _| {
+        panic!("omitted subtrees emit no leaves")
+    })
+    .unwrap_err();
+    assert_eq!(error.reason, Reason::BudgetCount);
+
+    // Exact boundary: 2 subdirectories fit max_listed == 2 and refuse max_listed == 1.
+    let empty = fixture.object(b"");
+    let mut two_dirs = row("40000", "a", empty);
+    two_dirs.extend(row("40000", "b", empty));
+    let two_root = fixture.object(&two_dirs);
+    let exact = Budget::new(&crate::Limits {
+        max_listed: 2,
+        ..crate::Limits::default()
+    });
+    walk_tree(
+        &odb,
+        &two_root,
+        &exact,
+        &mut |_, _| false,
+        &mut |_, _, _| panic!("no leaves"),
+    )
+    .unwrap();
+    let short = Budget::new(&crate::Limits {
+        max_listed: 1,
+        ..crate::Limits::default()
+    });
+    assert_eq!(
+        walk_tree(
+            &odb,
+            &two_root,
+            &short,
+            &mut |_, _| false,
+            &mut |_, _, _| { panic!("no leaves") }
+        )
+        .unwrap_err()
+        .reason,
+        Reason::BudgetCount
+    );
+}
+
+#[test]
 fn cursor_walker_accepts_the_depth_boundary_and_refuses_one_more() {
     let fixture = Fixture::new();
     let mut root = fixture.object(b"");

@@ -325,3 +325,10 @@ fn no_page_carries_internal_vocabulary() {
         }
     }
 }
+
+#[test]
+fn setup_holder_scan_help_names_override_env_var() {
+    let text = help_text(&topic("ws setup-holder-scan")).unwrap();
+    assert!(text.contains("CKPT_HOLDER_SCAN"), "{text}");
+    assert!(!text.contains("Checks the default installation"), "{text}");
+}
