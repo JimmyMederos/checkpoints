@@ -151,6 +151,38 @@ fn journal_deletion_and_null_restore_rescue_remain_valid_absences() {
 }
 
 #[test]
+fn collect_roots_reports_the_invalid_restore_intent_field() {
+    use checkpoint_history::{collect_roots, WalkStores};
+
+    let root = temp_store("invalid-restore-intent-field");
+    let store = StoreReader::new(&root);
+    let stores = WalkStores {
+        records: &store.records,
+        heads: &store.heads,
+        journal: &store.journal,
+        blobs: &store.blobs,
+        registry: &store.registry,
+        records_dir: store.paths.records_dir.clone(),
+    };
+    let read_intent = || {
+        Ok(Some(JsonValue::Object(JsonObject::from([
+            ("rescue_head", JsonValue::Null),
+            ("lineage", JsonValue::Object(JsonObject::new())),
+        ]))))
+    };
+    let outcome = collect_roots(&stores, Some(&read_intent), None, &[]).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("invalid lineage must prevent root collection");
+    };
+    assert_eq!(reason, "restore-intent-unreadable");
+    assert_eq!(
+        detail.get("field"),
+        Some(&JsonValue::from("lineage.target_id"))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn malformed_journal_target_has_exact_root_reason_and_detail() {
     let root = temp_store("malformed-journal-root");
     write_journal(

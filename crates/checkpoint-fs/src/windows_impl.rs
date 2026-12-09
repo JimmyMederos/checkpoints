@@ -123,7 +123,7 @@ mod directory_entries;
 mod process;
 #[path = "windows_impl/root.rs"]
 mod root;
-pub use process::{process_probe, windows_machine_guid, ProcessProbe};
+pub use process::{process_probe, windows_machine_guid, windows_uptime_ms, ProcessProbe};
 
 /// Strong identity of one live Windows handle for publication verification.
 pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {

@@ -128,7 +128,7 @@ pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 /// store lock's liveness check. It lives in the Windows backend.
 #[cfg(windows)]
 pub use backend::windows_impl::{
-    process_probe as windows_process_probe, windows_machine_guid, ProcessProbe,
+    process_probe as windows_process_probe, windows_machine_guid, windows_uptime_ms, ProcessProbe,
 };
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).

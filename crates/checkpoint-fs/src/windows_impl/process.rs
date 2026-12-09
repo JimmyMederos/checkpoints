@@ -102,3 +102,9 @@ pub fn windows_machine_guid() -> Option<String> {
         && guid.bytes().any(|byte| byte != b'0' && byte != b'-'))
     .then_some(guid)
 }
+
+/// Milliseconds elapsed since Windows started, including time spent asleep.
+pub fn windows_uptime_ms() -> u64 {
+    // SAFETY: GetTickCount64 takes no arguments and reads the system timer.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}

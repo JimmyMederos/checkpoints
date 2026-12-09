@@ -11,7 +11,7 @@ UNSAFE_COUNTS = {
     MACOS: 1,
     WINDOWS: 22,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
-    "crates/checkpoint-fs/src/windows_impl/process.rs": 2,
+    "crates/checkpoint-fs/src/windows_impl/process.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/root.rs": 1,
     "crates/checkpoint-fs/tests/windows_leg/sharing.rs": 2,
     "crates/checkpoint-capture/tests/ignore_alloc.rs": 5,

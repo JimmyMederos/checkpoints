@@ -433,21 +433,32 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock`,
   `release_leaves_a_lock_swapped_in_after_the_ownership_check`,
   `release_never_deletes_another_owners_stamp`.
-- A HOSTNAME CAN BE SHARED. The stamp carries an application-specific digest
-  of the OS machine identity when available. Linux reads the machine ID with
-  the D-Bus file as a fallback. macOS reads the platform UUID, and Windows
-  reads its installation GUID. A Linux or macOS stamp from a different boot
-  of the same machine can be reclaimed before consulting the current PID
-  table. Within a boot, Linux also requires a matching PID namespace, then
-  checks for an absent process in visible, unhidden `/proc` or for PID reuse.
-  macOS probes with `kill(pid, 0)`. Windows checks the installation identity
-  before probing and uses `GetProcessTimes` to detect PID reuse.
+- A HOSTNAME CAN BE SHARED. A stamp records the hostname and, when available,
+  an application-specific digest of the OS machine identity. A stamped
+  machine identity must agree with the local one, and the hostname must
+  match even across boots. On Linux and macOS a different boot UUID
+  establishes a prior boot only when the stamp predates the local boot by
+  more than five seconds. Linux reads `btime` from `/proc/stat`, and macOS
+  reads `kern.boottime`. The margin accounts for clock skew and rounding.
+  A missing boot time or an invalid stamp timestamp leaves the lock held.
+  Within a boot, Linux requires matching PID namespaces before checking
+  visible, unhidden `/proc` for process absence or PID reuse. macOS probes
+  with `kill(pid, 0)`.
+  Windows records an estimated boot time using system uptime. A difference
+  of at most 250 ms permits a process probe. A distinct, earlier boot
+  estimate also needs a stamp that predates the local boot by more than
+  five seconds. Windows uses `GetProcessTimes` to detect PID reuse.
   On Linux and macOS, a legacy stamp with a matching boot can still be
-  probed using the available PID evidence. A legacy stamp from a different
-  or unknown boot has no evidence of which machine wrote it. Verify that
-  the original holder has stopped before removing such a stamp by hand.
-  Tests: `store/tests/lock_identity.rs`, `store/tests/lock.rs ::
-  only_a_matching_machine_can_reclaim_a_previous_boot` (H40).
+  probed using the available PID evidence. Other legacy stamps without
+  verifiable boot evidence require manual recovery after the original
+  holder's exit has been verified. A stamp with a malformed machine digest
+  is treated as a mismatch.
+  Clones that share both a hostname and a machine ID must regenerate at
+  least one of them to distinguish their locks. The boot-time check catches
+  some collisions, but a live holder on an older clone can predate this
+  machine's boot.
+  Tests: `store/tests/lock_identity.rs`, `store/tests/lock.rs ::`
+  `only_a_matching_machine_can_reclaim_a_previous_boot` (H40).
 - A STORE LOCK ATTEMPTS RELEASE ON DROP. It uses the same witnessed release
   as an explicit call, including when work panics and unwinds. A process
   that is killed can leave a stamp for stale-lock recovery.

@@ -81,6 +81,42 @@ fn lock_helper_entrypoint() {
                 ),
             },
         },
+        "unwind-clock" => {
+            use std::sync::atomic::AtomicBool;
+            let clock_used = AtomicBool::new(false);
+            let panic = std::panic::catch_unwind(|| {
+                let mut lock = StoreLock::new(&root).unwrap().with_now_epoch_ms(move || {
+                    assert!(
+                        !clock_used.swap(true, Ordering::Relaxed),
+                        "late clock panic"
+                    );
+                    1_700_000_000_000
+                });
+                lock.acquire("unwind").unwrap();
+                // Release follows its not-ours path, which records a timestamp.
+                let installed =
+                    checkpoint_format::parse_json(&std::fs::read_to_string(lock.file()).unwrap())
+                        .unwrap()
+                        .into_object()
+                        .unwrap();
+                let mut replacement = installed;
+                replacement.set("pid", checkpoint_format::JsonValue::Int(1));
+                std::fs::write(
+                    lock.file(),
+                    checkpoint_format::canonicalize(&checkpoint_format::JsonValue::Object(
+                        replacement,
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                std::panic::panic_any("original unwind");
+            });
+            assert_eq!(
+                panic.unwrap_err().downcast_ref::<&str>(),
+                Some(&"original unwind")
+            );
+            assert_eq!(owner_pid_of(&root.join("lock.json")), "1");
+        }
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -372,42 +408,105 @@ fn live_holder_is_never_reclaimed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn only_a_matching_machine_can_reclaim_a_previous_boot() {
-    use checkpoint_format::{canonicalize, parse_json, JsonValue};
+fn dropping_a_lock_with_a_panicking_clock_preserves_the_original_unwind() {
+    let root = temp_root("unwind-clock");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["lock_helper_entrypoint", "--exact", "--nocapture"])
+        .env(ENV_MODE, "unwind-clock")
+        .env(ENV_ROOT, &root)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        output.status.success(),
+        "child {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
-    let root = temp_root("previous-boot");
-    let mut original = StoreLock::new(&root).unwrap();
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lock_from_another_boot(root: &Path) -> (PathBuf, checkpoint_format::JsonObject) {
+    use checkpoint_format::{parse_json, JsonValue};
+
+    let mut original = StoreLock::new(root).unwrap();
     original.acquire("original").unwrap();
     let path = original.file().to_path_buf();
-    let stamp = parse_json(&std::fs::read_to_string(&path).unwrap())
+    let mut stamp = parse_json(&std::fs::read_to_string(&path).unwrap())
         .unwrap()
         .into_object()
         .unwrap();
-    assert!(stamp
-        .get("machine_id")
-        .and_then(JsonValue::as_str)
-        .is_some());
+    let digest = stamp.get("machine_id").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert!(stamp.get("boot_id").and_then(JsonValue::as_str).is_some());
     assert!(original.release().unwrap());
-
-    let mut prior = stamp.clone();
-    prior.set(
+    stamp.set(
         "boot_id",
         JsonValue::from("00000000-0000-4000-8000-000000000001"),
     );
+    stamp.set("started_at", JsonValue::from("1970-01-01T00:00:01.000Z"));
+    (path, stamp)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_prior_stamp_held(
+    root: &Path,
+    path: &Path,
+    stamp: checkpoint_format::JsonObject,
+    reason: &str,
+) {
+    use checkpoint_format::{canonicalize, JsonValue};
+
+    let bytes = canonicalize(&JsonValue::Object(stamp)).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    let error = StoreLock::new(root).unwrap().acquire("next").unwrap_err();
+    assert_eq!(error.code, "lock/held");
+    assert_eq!(detail_field(&error.detail, "reason"), reason);
+    assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cloned_machine_id_cannot_override_a_foreign_hostname() {
+    let root = temp_root("cloned-machine-foreign-host");
+    let (path, mut stamp) = lock_from_another_boot(&root);
+    let host = stamp.get("host").unwrap().as_str().unwrap();
+    stamp.set(
+        "host",
+        checkpoint_format::JsonValue::from(format!("{host}-clone")),
+    );
+    assert_prior_stamp_held(&root, &path, stamp, "foreign-host");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_matching_stamp_that_started_after_this_boot_is_held() {
+    let root = temp_root("cloned-machine-current-start");
+    let (path, mut stamp) = lock_from_another_boot(&root);
+    stamp.set(
+        "started_at",
+        checkpoint_format::JsonValue::from("2099-01-01T00:00:00.000Z"),
+    );
+    assert_prior_stamp_held(&root, &path, stamp, "process-alive");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_a_matching_machine_can_reclaim_a_previous_boot() {
+    use checkpoint_format::{canonicalize, JsonValue};
+
+    let root = temp_root("previous-boot");
+    let (path, prior) = lock_from_another_boot(&root);
     let mut foreign = prior.clone();
     foreign.set("machine_id", JsonValue::from("1".repeat(64)));
     let mut legacy_prior = prior.clone();
     legacy_prior.remove("machine_id");
-    for stamp in [foreign, legacy_prior] {
-        let bytes = canonicalize(&JsonValue::Object(stamp)).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        let mut next = StoreLock::new(&root).unwrap();
-        assert_eq!(next.acquire("next").unwrap_err().code, "lock/held");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
-    }
+    assert_prior_stamp_held(&root, &path, foreign, "foreign-host");
+    assert_prior_stamp_held(&root, &path, legacy_prior, "process-alive");
 
     std::fs::write(&path, canonicalize(&JsonValue::Object(prior)).unwrap()).unwrap();
     let mut next = StoreLock::new(&root).unwrap();
