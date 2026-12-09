@@ -224,3 +224,117 @@ fn hard_linked_staged_removal_swaps_marker_without_truncating_shared_inode() {
     std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn finish_staged_removal_refuses_when_exchange_is_unavailable_without_blind_replace() {
+    use checkpoint_fs::backend::{
+        DirEntryInfo, DirHandle, EntryMeta, HandleIdentity, NameSemantics, ReplaceProbe,
+    };
+    use checkpoint_fs::PlatformDir;
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    struct NoExchangeDir(PlatformDir);
+
+    impl DirHandle for NoExchangeDir {
+        fn open_root(path: &Path) -> io::Result<Self> {
+            PlatformDir::open_root(path).map(Self)
+        }
+        fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir(name).map(Self)
+        }
+        fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir_no_xdev(name).map(Self)
+        }
+        fn open_subdir_read(&self, name: &OsStr) -> io::Result<Self> {
+            self.0.open_subdir_read(name).map(Self)
+        }
+        fn try_clone(&self) -> io::Result<Self> {
+            self.0.try_clone().map(Self)
+        }
+        fn open_file(&self, name: &OsStr) -> io::Result<File> {
+            self.0.open_file(name)
+        }
+        fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+            self.0.open_file_write(name)
+        }
+        fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+            self.0.symlink_metadata(name)
+        }
+        fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+            self.0.read_link(name)
+        }
+        fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
+            self.0.entries()
+        }
+        fn create_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.create_dir(name)
+        }
+        fn create_staging(&self, name: &OsStr) -> io::Result<File> {
+            self.0.create_staging(name)
+        }
+        fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+            self.0.rename(from, &dest_dir.0, to)
+        }
+        fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+            self.0.rename_noreplace(from, &dest_dir.0, to)
+        }
+        // Deliberately inherits the default fail-closed `replace_verified` (`Unsupported`).
+        fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_file(name)
+        }
+        fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+            self.0.remove_dir(name)
+        }
+        fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+            self.0.create_symlink(target, name)
+        }
+        fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+            self.0.chmod(name, mode)
+        }
+        fn sync_dir(&self) -> io::Result<bool> {
+            self.0.sync_dir()
+        }
+        fn identity(&self) -> io::Result<HandleIdentity> {
+            self.0.identity()
+        }
+        fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
+            self.0.probe_replace(name)
+        }
+        fn name_semantics(&self) -> NameSemantics {
+            self.0.name_semantics()
+        }
+    }
+
+    let path = root();
+    std::fs::create_dir_all(path.join("gc/run/removals")).unwrap();
+    std::fs::write(path.join("victim"), b"must-not-blind-replace").unwrap();
+    let authority = checkpoint_fs::RootedDir::<NoExchangeDir>::open(&path).unwrap();
+    let witness = authority.witness_regular_file("victim").unwrap().unwrap();
+    let staged = authority
+        .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
+        .unwrap()
+        .unwrap();
+
+    let err = authority
+        .finish_staged_removal(&staged)
+        .expect_err("missing atomic exchange must refuse, never fall back to blind replace");
+    assert_eq!(err.kind, checkpoint_format::ErrorKind::Io, "{err}");
+    assert_eq!(
+        std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
+        b"must-not-blind-replace",
+        "staged file must stay untouched when exchange is unavailable"
+    );
+    let markers: Vec<_> = std::fs::read_dir(path.join("gc/run/removals"))
+        .unwrap()
+        .flatten()
+        .filter(|e| checkpoint_fs::is_removal_marker_name(&e.file_name().to_string_lossy()))
+        .collect();
+    assert!(
+        markers.is_empty(),
+        "temp marker must be cleaned up on error"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}

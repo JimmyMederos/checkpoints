@@ -44,7 +44,8 @@ use std::io::{BufWriter, Write};
 
 use checkpoint_cas::pack::{
     encode_entry_header, encode_header, encode_tail, hex_from_raw, HashKeyed, IndexEntry, PackSet,
-    RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MERGE_TRIGGER, PACK_TARGET_BYTES,
+    RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MAX_ENTRIES, PACK_MERGE_TRIGGER,
+    PACK_TARGET_BYTES,
 };
 use checkpoint_cas::BlobReader;
 use checkpoint_format::Sha256;
@@ -53,7 +54,11 @@ use checkpoint_fs::{PlatformDir, StagedPublication};
 use super::*;
 
 mod verify;
-pub(crate) use verify::{verify_existing_pack_file, ExistingPackSync};
+pub(crate) use verify::{
+    refuse_existing_pack_identity, verify_existing_pack_file, ExistingPackSync,
+};
+#[cfg(test)]
+pub(crate) use verify::{with_test_flush_outcome, FlushOutcome};
 
 const WRITE_BUFFER: usize = 256 * 1024;
 
@@ -167,24 +172,35 @@ impl<'p> OpenPack<'p> {
     }
 }
 
-/// Streams objects into one pack at a time, rolling at `target` bytes.
+/// Streams objects into one pack at a time, rolling at `target` bytes or
+/// `max_entries` entries (whichever comes first).
 pub(super) struct PackWriter<'p> {
     publisher: &'p Publisher,
     open: Option<OpenPack<'p>>,
     target: u64,
+    max_entries: usize,
 }
 
 impl<'p> PackWriter<'p> {
     pub(super) fn new(publisher: &'p Publisher, target: u64) -> PackWriter<'p> {
+        Self::with_limits(publisher, target, PACK_MAX_ENTRIES)
+    }
+
+    pub(super) fn with_limits(
+        publisher: &'p Publisher,
+        target: u64,
+        max_entries: usize,
+    ) -> PackWriter<'p> {
         PackWriter {
             publisher,
             open: None,
             target,
+            max_entries: max_entries.max(1),
         }
     }
 
     /// Append one object. Returns the previous pack, finished, when this
-    /// entry would have pushed it past the target size.
+    /// entry would have pushed it past the target size or entry-count limit.
     pub(super) fn append(
         &mut self,
         raw: &RawHash,
@@ -194,7 +210,12 @@ impl<'p> PackWriter<'p> {
         let mut rolled = None;
         if let Some(open) = &self.open {
             if !open.entries.is_empty()
-                && open.len + ENTRY_HEADER_LEN + bytes.len() as u64 > self.target
+                && (open.entries.len() >= self.max_entries
+                    || open
+                        .len
+                        .saturating_add(ENTRY_HEADER_LEN)
+                        .saturating_add(bytes.len() as u64)
+                        > self.target)
             {
                 rolled = self.finish()?;
             }
@@ -453,13 +474,36 @@ impl Publisher {
                 staged.discard();
                 Ok(())
             }
-            ExistingPackSync::NeedsReplace => {
+            ExistingPackSync::NeedsReplace(verified_id) => {
                 // Existing pack verified intact, but could not be flushed in
                 // place (e.g. Windows without write access for FlushFileBuffers).
-                // Atomically rename our own already-synced staging copy over it
-                // so durability never relies on another writer's cached bytes.
-                staged.promote(PACK_DIR, file_name, options)?;
-                Ok(())
+                // Conditionally replace ONLY `verified_id` (atomic exchange +
+                // verify on Unix, handle-pinned replace on Windows) so an entry
+                // verification never saw is never overwritten.
+                match staged.promote_replace_verified(PACK_DIR, file_name, verified_id, options) {
+                    Ok(_) => Ok(()),
+                    Err((error, staged)) if error.code == "fs/file-identity-changed" => {
+                        staged.discard();
+                        Err(refuse_existing_pack_identity(
+                            rel,
+                            pack_name,
+                            "existing pack entry changed identity before replacement",
+                        ))
+                    }
+                    Err((error, staged)) if is_promote_not_found(&error) => {
+                        let no_replace_options = checkpoint_fs::PublishOptions {
+                            on_pre_promote: None,
+                            ..options
+                        };
+                        staged
+                            .promote_noreplace(PACK_DIR, file_name, no_replace_options)
+                            .map(|_| ())
+                    }
+                    Err((error, staged)) => {
+                        staged.discard();
+                        Err(error)
+                    }
+                }
             }
         }
     }
@@ -574,6 +618,21 @@ impl Publisher {
         order.sort_unstable_by_key(|(pack_index, entry, _)| (*pack_index, entry.offset));
 
         let mut writer = PackWriter::new(self, u64::MAX);
+        let mut state = PackDirState::default();
+        let mut outputs: HashSet<String> = HashSet::new();
+        let mut publish_pack = |finished: FinishedPack<'_>| -> Result<(), CheckpointError> {
+            let output = self.finalize_pack(finished, &mut state, false);
+            #[cfg(target_os = "macos")]
+            let output = output.map_err(|error| {
+                consolidation_not_durable(
+                    error,
+                    "make the replacement pack durable",
+                    "the input packs were preserved",
+                )
+            });
+            outputs.insert(output?);
+            Ok(())
+        };
         for (pack_index, entry, written_at_ms) in order {
             let pack = &set.packs()[pack_index];
             let bytes = pack
@@ -588,32 +647,31 @@ impl Publisher {
                     hash: hex_from_raw(&entry.hash),
                 });
             }
-            writer.append(&entry.hash, &bytes, written_at_ms)?;
+            if let Some(finished) = writer.append(&entry.hash, &bytes, written_at_ms)? {
+                publish_pack(finished)?;
+            }
         }
-        let Some(finished) = writer.finish()? else {
+        if let Some(finished) = writer.finish()? {
+            publish_pack(finished)?;
+        }
+        if outputs.is_empty() {
             return Ok(MergeStep::Merged { removed: 0 });
-        };
-        let mut state = PackDirState::default();
-        let replacement = self
-            .finalize_pack(finished, &mut state, false)
-            .and_then(|output| {
-                self.sync_pack_dirs(&state)?;
-                Ok(output)
-            });
+        }
+        let synced = self.sync_pack_dirs(&state);
         #[cfg(target_os = "macos")]
-        let replacement = replacement.map_err(|error| {
+        let synced = synced.map_err(|error| {
             consolidation_not_durable(
                 error,
                 "make the replacement pack durable",
                 "the input packs were preserved",
             )
         });
-        let output = replacement?;
+        synced?;
         crate::seam::crash_point("pack:merged-inputs-present");
         let mut removed = 0;
         for &pack_index in group {
             let name = &set.packs()[pack_index].name;
-            if *name == output {
+            if outputs.contains(name) {
                 continue;
             }
             // Best effort: a leftover input is a harmless duplicate that the
@@ -673,6 +731,8 @@ impl Publisher {
         }
         survivors.sort_unstable_by_key(|entry| entry.offset);
         let mut writer = PackWriter::new(self, u64::MAX);
+        let mut state = PackDirState::default();
+        let mut replaced = false;
         for entry in survivors {
             let bytes = pack
                 .read_entry(entry)
@@ -681,13 +741,18 @@ impl Publisher {
             if digest != entry.hash {
                 return Ok(Rewrite::Corrupt(hex_from_raw(&entry.hash)));
             }
-            writer.append(&entry.hash, &bytes, entry.written_at_ms)?;
+            if let Some(finished) = writer.append(&entry.hash, &bytes, entry.written_at_ms)? {
+                self.finalize_pack(finished, &mut state, false)?;
+                replaced = true;
+            }
         }
-        let Some(finished) = writer.finish()? else {
+        if let Some(finished) = writer.finish()? {
+            self.finalize_pack(finished, &mut state, false)?;
+            replaced = true;
+        }
+        if !replaced {
             return Ok(Rewrite::Emptied);
-        };
-        let mut state = PackDirState::default();
-        self.finalize_pack(finished, &mut state, false)?;
+        }
         self.sync_pack_dirs(&state)?;
         Ok(Rewrite::Replaced)
     }
@@ -700,6 +765,11 @@ fn is_promote_collision(error: &CheckpointError) -> bool {
             "EEXIST" | "AlreadyExists" | "ERROR_FILE_EXISTS" | "ERROR_ALREADY_EXISTS"
         )
         && error.detail.get("op").and_then(JsonValue::as_str) == Some("promote")
+}
+
+fn is_promote_not_found(error: &CheckpointError) -> bool {
+    error.kind == checkpoint_format::ErrorKind::Io
+        && matches!(error.code, "ENOENT" | "NotFound" | "ERROR_FILE_NOT_FOUND")
 }
 
 enum MergeStep {

@@ -448,3 +448,64 @@ fn pack_index_bounds_count_to_entry_region_and_verify_body_streams_large_payload
         "expected entry-region refusal, got {err:?}"
     );
 }
+
+#[test]
+fn verify_chunk_len_handles_u64_above_u32_max() {
+    use checkpoint_cas::pack::verify_chunk_len;
+
+    const BUF: usize = 64 * 1024;
+    assert_eq!(verify_chunk_len(1u64 << 32, BUF), BUF);
+    assert_eq!(verify_chunk_len(u64::from(u32::MAX) + 1, BUF), BUF);
+    assert_eq!(verify_chunk_len(u64::MAX, BUF), BUF);
+    assert_eq!(verify_chunk_len((1u64 << 32) + 17, BUF), BUF);
+    assert_eq!(verify_chunk_len(17, BUF), 17);
+    assert_eq!(verify_chunk_len(0, BUF), 0);
+    assert_eq!(verify_chunk_len(1u64 << 32, 0), 0);
+}
+
+#[test]
+fn reader_accepts_pack_at_writer_max_entries() {
+    use checkpoint_cas::pack::{
+        encode_entry_header, encode_header, encode_tail, IndexEntry, PackFile, HEADER_LEN,
+        PACK_MAX_ENTRIES,
+    };
+    use checkpoint_format::Sha256;
+    use std::io::{BufWriter, Write};
+
+    let t = Temp::new();
+    let pack_path = t.root.join("max-entries.pack");
+    let mut out = BufWriter::with_capacity(256 * 1024, fs::File::create(&pack_path).unwrap());
+    out.write_all(&encode_header()).unwrap();
+    let mut offset = HEADER_LEN;
+    let mut entries = Vec::with_capacity(PACK_MAX_ENTRIES);
+    for i in 0..PACK_MAX_ENTRIES {
+        let payload = (i as u32).to_le_bytes();
+        let hash = Sha256::digest(payload);
+        out.write_all(&encode_entry_header(&hash, payload.len() as u64))
+            .unwrap();
+        out.write_all(&payload).unwrap();
+        entries.push(IndexEntry {
+            hash,
+            offset,
+            len: payload.len() as u64,
+            written_at_ms: 1,
+        });
+        offset += 41 + payload.len() as u64;
+    }
+    let tail = encode_tail(&mut entries, offset);
+    out.write_all(&tail.bytes).unwrap();
+    out.flush().unwrap();
+    drop(out);
+
+    let opened = PackFile::open(tail.name, fs::File::open(&pack_path).unwrap())
+        .expect("reader must accept a pack at PACK_MAX_ENTRIES");
+    assert_eq!(opened.index.entries.len(), PACK_MAX_ENTRIES);
+    for sample in [0usize, PACK_MAX_ENTRIES / 2, PACK_MAX_ENTRIES - 1] {
+        let hash = Sha256::digest((sample as u32).to_le_bytes());
+        let entry = opened
+            .index
+            .find(&hash)
+            .expect("entry present in max-entries pack");
+        opened.verify_entry(entry).unwrap();
+    }
+}

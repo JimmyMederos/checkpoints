@@ -129,33 +129,159 @@ fn promote_pack_verifies_existing_and_racing_entries() {
         .unwrap_err();
     assert_eq!(err.code, "fs/promote-unverified", "{err}");
 
-    // 5. When an existing valid pack cannot be flushed in place, verification
-    //    requests atomic replacement so the synced staging copy wins.
+    // 5. Production promote_pack driven through NeedsReplace:
+    //    (a) normal NeedsReplace atomically swaps in the synced staging inode;
+    //    (b) identity change before flush refuses without replacing;
+    //    (c) racing publish right before promote_replace_verified refuses and
+    //        preserves the newly published pack's inode and bytes;
+    //    (d) flush failure still runs the final identity check (an inode swap
+    //        during flush refuses instead of returning NeedsReplace).
     let p5 = make_pack(b"unflushable existing pack");
     let dest5 = root.0.join(PACK_DIR).join(format!("{}.pack", p5.name));
-    let rel5 = format!("{PACK_DIR}/{}.pack", p5.name);
     let source5 = root.0.join("tmp").join(p5.staged.staging_name());
     std::fs::copy(&source5, &dest5).unwrap();
     let before_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap();
-    let verdict = verify::verify_existing_pack_with_flush(
+    with_test_flush_outcome(FlushOutcome::Unavailable, || {
+        publisher.promote_pack(
+            p5.staged,
+            &p5.name,
+            &p5.required,
+            PublishOptions::ATOMIC_ONLY,
+        )
+    })
+    .unwrap();
+    let after_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap();
+    assert_ne!(
+        before_id, after_id,
+        "NeedsReplace through promote_pack must install the synced staging inode"
+    );
+
+    // (b) FlushOutcome::IdentityChanged refuses without replacing.
+    let p5b = make_pack(b"unflushable existing pack");
+    let err = with_test_flush_outcome(FlushOutcome::IdentityChanged, || {
+        publisher.promote_pack(
+            p5b.staged,
+            &p5b.name,
+            &p5b.required,
+            PublishOptions::ATOMIC_ONLY,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("identity"),
+        "{err}"
+    );
+    assert_eq!(
+        checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap(),
+        after_id,
+        "identity mismatch before flush must never replace the occupant"
+    );
+
+    // (c) Racing publish right before promote_replace_verified survives untouched.
+    let p5c = make_pack(b"unflushable existing pack");
+    let racing_bytes = std::fs::read(&dest5).unwrap();
+    let racing_id_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let racing_id_write = std::sync::Arc::clone(&racing_id_slot);
+    let dest5_clone = dest5.clone();
+    let race_before_replace = move || {
+        let tmp = dest5_clone.with_extension("racer");
+        std::fs::write(&tmp, &racing_bytes).unwrap();
+        let id = checkpoint_fs::file_id(&std::fs::File::open(&tmp).unwrap()).unwrap();
+        std::fs::rename(&tmp, &dest5_clone).unwrap();
+        *racing_id_write.lock().unwrap() = Some(id);
+    };
+    let err = with_test_flush_outcome(FlushOutcome::Unavailable, || {
+        publisher.promote_pack(
+            p5c.staged,
+            &p5c.name,
+            &p5c.required,
+            PublishOptions {
+                on_pre_promote: Some(&race_before_replace),
+                ..PublishOptions::ATOMIC_ONLY
+            },
+        )
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("identity"),
+        "{err}"
+    );
+    let racing_id = racing_id_slot.lock().unwrap().expect("racer ran");
+    assert_eq!(
+        checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap(),
+        racing_id,
+        "newly published pack must survive when promote_replace_verified sees a swapped inode"
+    );
+
+    // (d) Flush failure still re-checks identity before returning NeedsReplace.
+    let rel5 = format!("{PACK_DIR}/{}.pack", p5.name);
+    let bytes_for_swap = std::fs::read(&dest5).unwrap();
+    let err = verify::verify_existing_pack_with_flush(
         &publisher.root,
         &rel5,
         &p5.name,
         &p5.required,
-        |_, _, _, _| false,
+        |_, _, _, _| {
+            let tmp = dest5.with_extension("during-flush");
+            std::fs::write(&tmp, &bytes_for_swap).unwrap();
+            std::fs::rename(&tmp, &dest5).unwrap();
+            FlushOutcome::Unavailable
+        },
     )
-    .unwrap();
-    assert_eq!(verdict, ExistingPackSync::NeedsReplace);
-    p5.staged
-        .promote(
-            PACK_DIR,
-            &format!("{}.pack", p5.name),
-            PublishOptions::ATOMIC_ONLY,
-        )
-        .unwrap();
-    let after_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap();
-    assert_ne!(
-        before_id, after_id,
-        "atomic replacement must install the synced staging inode"
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("identity"),
+        "{err}"
     );
+}
+
+#[test]
+fn pack_writer_rolls_over_by_entry_count() {
+    use crate::publish::tests::TempRoot;
+
+    let root = TempRoot::new();
+    let publisher = Publisher::open(&root.0).unwrap();
+    let mut writer = PackWriter::with_limits(&publisher, u64::MAX, 4);
+    let mut state = PackDirState::default();
+    let mut packs = Vec::new();
+    let mut hashes = Vec::new();
+    for i in 0u32..10 {
+        let payload = format!("b{i:02}");
+        let raw = Sha256::digest(payload.as_bytes());
+        hashes.push((raw, payload.into_bytes()));
+        if let Some(finished) = writer.append(&raw, &hashes.last().unwrap().1, 1).unwrap() {
+            assert_eq!(finished.required.len(), 4);
+            let name = publisher
+                .finalize_pack(finished, &mut state, false)
+                .unwrap();
+            packs.push(name);
+        }
+    }
+    let last = writer.finish().unwrap().expect("final trailing pack");
+    assert_eq!(last.required.len(), 2);
+    let last_name = publisher.finalize_pack(last, &mut state, false).unwrap();
+    packs.push(last_name);
+    publisher.sync_pack_dirs(&state).unwrap();
+
+    assert_eq!(
+        packs.len(),
+        3,
+        "10 blobs at max_entries=4 must roll into 3 packs"
+    );
+    let reader = publisher.blob_reader().unwrap();
+    let set = reader.refresh_pack_set().unwrap();
+    assert_eq!(set.packs().len(), 3);
+    for pack in set.packs() {
+        pack.verify_body().unwrap();
+    }
+    for (raw, expected) in &hashes {
+        let hash = ContentHash::new(hex_from_raw(raw)).unwrap();
+        assert_eq!(reader.read_bytes(&hash).unwrap(), *expected);
+    }
 }

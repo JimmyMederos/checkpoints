@@ -237,6 +237,56 @@ fn stage_file(
     Ok(staged)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PromoteMode {
+    Replace,
+    NoReplace,
+    ReplaceVerified(crate::backend::FileId),
+}
+
+pub(super) fn execute_promote_rename<D: DirHandle>(
+    tmp_dir: &D,
+    staging: &OsStr,
+    dest_dir: &D,
+    dest_parent_rel: &str,
+    final_name: &str,
+    mode: PromoteMode,
+) -> Result<(), CheckpointError> {
+    let dest_name = OsStr::new(final_name);
+    match mode {
+        PromoteMode::Replace => tmp_dir
+            .rename(staging, dest_dir, dest_name)
+            .map_err(|e| io_err(e, "promote", dest_parent_rel)),
+        PromoteMode::NoReplace => tmp_dir
+            .rename_noreplace(staging, dest_dir, dest_name)
+            .map_err(|e| io_err(e, "promote", dest_parent_rel)),
+        PromoteMode::ReplaceVerified(expected_id) => {
+            match tmp_dir.replace_verified(staging, dest_dir, dest_name, expected_id) {
+                Ok(crate::backend::ReplaceVerified::Replaced) => Ok(()),
+                Ok(crate::backend::ReplaceVerified::IdentityChanged) => {
+                    Err(checkpoint_format::error::refusal(
+                        "fs/file-identity-changed",
+                        format!(
+                            "destination {final_name:?} in {dest_parent_rel:?} changed identity \
+                             before verified replacement"
+                        ),
+                        JsonObject::from([
+                            ("path", JsonValue::from(dest_parent_rel)),
+                            ("name", JsonValue::from(final_name)),
+                        ]),
+                    ))
+                }
+                Ok(crate::backend::ReplaceVerified::TargetAbsent) => Err(io_err(
+                    io::Error::from(io::ErrorKind::NotFound),
+                    "promote-replace-verified",
+                    dest_parent_rel,
+                )),
+                Err(e) => Err(io_err(e, "promote-replace-verified", dest_parent_rel)),
+            }
+        }
+    }
+}
+
 impl<'a, D: DirHandle> StagedPublication<'a, D> {
     /// Like [`Self::promote_noreplace`], but keeps `self` alive on error so a
     /// caller that meets a rename collision can still promote it (for example
@@ -247,7 +297,41 @@ impl<'a, D: DirHandle> StagedPublication<'a, D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<super::PublishOutcome, (CheckpointError, Self)> {
-        match self.promote_inner(dest_parent_rel, final_name, options, true, false) {
+        match self.promote_inner(
+            dest_parent_rel,
+            final_name,
+            options,
+            PromoteMode::NoReplace,
+            false,
+        ) {
+            Ok(outcome) => {
+                self.live = false;
+                Ok(outcome)
+            }
+            Err(error) => Err((error, self)),
+        }
+    }
+
+    /// Atomically replace `(dest_parent_rel, final_name)` with this staged
+    /// file ONLY while that destination still holds `expected_id`.
+    ///
+    /// Keeps `self` alive on error (such as `fs/file-identity-changed` or
+    /// `NotFound` when the verified target vanished) so the caller can decide
+    /// whether to refuse or fall back to [`Self::promote_noreplace`].
+    pub fn promote_replace_verified(
+        mut self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        expected_id: crate::backend::FileId,
+        options: PublishOptions,
+    ) -> Result<super::PublishOutcome, (CheckpointError, Self)> {
+        match self.promote_inner(
+            dest_parent_rel,
+            final_name,
+            options,
+            PromoteMode::ReplaceVerified(expected_id),
+            false,
+        ) {
             Ok(outcome) => {
                 self.live = false;
                 Ok(outcome)

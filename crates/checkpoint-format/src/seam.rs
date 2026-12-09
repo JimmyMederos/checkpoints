@@ -444,6 +444,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     // checkpoint-store/tests/lock_takeover.rs.
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
+    // Witnessed removal finish: staged identity was verified and the 0-byte
+    // marker is synced, right before the atomic exchange/handle-pinned swap.
+    "fs:removal-before-marker-swap",
     // Staged restore bytes are ready and the guarded replacement has not
     // displaced the old entry. See APFS_RESTORE_PAUSE_POINTS.
     "fs:staged-before-replace",

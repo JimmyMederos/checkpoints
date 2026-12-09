@@ -762,3 +762,79 @@ fn hard_link_created_at_staged_path_just_before_swap_keeps_its_bytes() {
     std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn substitute_at_staged_path_between_check_and_swap_survives_and_gc_refuses() {
+    let root = fixture();
+    let (_record, _blob) = add_orphans(&root);
+    let signal = root.with_extension("sub-signal");
+    let release = root.with_extension("sub-release");
+    let aside = root.with_extension("sub-aside");
+    let substitute_bytes = b"only copy of substitute file - must survive";
+
+    let (staged_path, substitute_id, err) = with_clock("4102444800000", || {
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = super::authority::paused_gc(root.clone(), "fs:removal-before-marker-swap");
+        super::authority::wait_for(&signal);
+
+        // Locate the staged file inside gc/<run>/removals/ (ignoring the
+        // marker-*.tmp that finish_staged_removal just synced).
+        let run_dir = std::fs::read_dir(root.join("gc"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir())
+            .expect("gc run dir");
+        let staged_entry = std::fs::read_dir(run_dir.join("removals"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                !checkpoint_fs::is_removal_marker_name(&name)
+            })
+            .expect("staged transition file");
+
+        // Move the witnessed inode aside and plant a different file whose only
+        // copy is at the staged path — after finish_staged_removal already
+        // checked same_file and created the 0-byte marker.
+        std::fs::rename(&staged_entry, &aside).unwrap();
+        std::fs::write(&staged_entry, substitute_bytes).unwrap();
+        let substitute_id =
+            checkpoint_fs::file_id(&std::fs::File::open(&staged_entry).unwrap()).unwrap();
+
+        std::fs::write(&release, b"release\n").unwrap();
+        let err = child
+            .join()
+            .unwrap()
+            .expect_err("GC must refuse when the staged name was substituted before swap");
+        super::authority::clear_pause_env();
+        (staged_entry, substitute_id, err)
+    });
+
+    assert_eq!(err.code, "fs/file-identity-changed", "{err}");
+    assert_eq!(
+        std::fs::read(&staged_path).unwrap(),
+        substitute_bytes,
+        "substituted file must keep its bytes intact"
+    );
+    assert_eq!(
+        checkpoint_fs::file_id(&std::fs::File::open(&staged_path).unwrap()).unwrap(),
+        substitute_id,
+        "substituted file must remain the exact same inode"
+    );
+    let leftover_markers: Vec<_> = std::fs::read_dir(staged_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| checkpoint_fs::is_removal_marker_name(&e.file_name().to_string_lossy()))
+        .collect();
+    assert!(
+        leftover_markers.is_empty(),
+        "marker temp file should be cleaned up on refusal"
+    );
+    let _ = std::fs::remove_file(aside);
+    let _ = std::fs::remove_file(signal);
+    let _ = std::fs::remove_file(release);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -716,6 +716,8 @@ mod identity;
 mod legacy_tests;
 mod lock;
 mod publication;
+#[cfg(windows)]
+pub(crate) use publication::staging_name;
 mod read;
 mod replace_tests;
 #[cfg(all(test, target_os = "linux"))]

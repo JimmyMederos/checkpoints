@@ -435,6 +435,8 @@ fn nt_open_unchecked(
 
 #[path = "windows_impl/handle_path.rs"]
 mod handle_path;
+#[path = "windows_impl/replace.rs"]
+mod replace;
 use handle_path::{handle_path, handle_path_as, VOLUME_NAME_GUID};
 
 /// One validated component appended to the handle-derived parent path (I1).
@@ -739,11 +741,21 @@ impl DirHandle for WinDir {
     }
 
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        rename_impl(self, from, dest_dir, to, true)
+        replace::rename_impl(self, from, dest_dir, to, true)
     }
 
     fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        rename_impl(self, from, dest_dir, to, false)
+        replace::rename_impl(self, from, dest_dir, to, false)
+    }
+
+    fn replace_verified(
+        &self,
+        from: &OsStr,
+        dest_dir: &Self,
+        to: &OsStr,
+        expected_id: crate::backend::FileId,
+    ) -> io::Result<crate::backend::ReplaceVerified> {
+        replace::replace_verified(self, from, dest_dir, to, expected_id)
     }
 
     fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
@@ -1083,23 +1095,10 @@ const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
 /// Only "this volume or OS does not know the extended rename" (the codes of
 /// [`extended_unsupported`]) falls back to the legacy rename, with the legacy
 /// semantics; every other error is returned.
-fn rename_impl(
-    source: &WinDir,
-    from: &OsStr,
-    dest_dir: &WinDir,
-    to: &OsStr,
-    replace: bool,
-) -> io::Result<()> {
+fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> io::Result<()> {
     // The destination is a single plain name; the kernel treats a relative
     // `FileName` with separators as a path below `RootDirectory`.
     check_component(to)?;
-    let file = nt_open(
-        source.raw(),
-        from,
-        DELETE | SYNCHRONIZE,
-        FILE_OPEN,
-        FILE_SYNCHRONOUS_IO_NONALERT,
-    )?;
     let name_wide: Vec<u16> = to.encode_wide().collect();
     let name_bytes = name_wide.len() * 2;
     // The kernel keeps the name in a counted string whose length is a u16:
@@ -1155,7 +1154,7 @@ fn rename_impl(
             if status >= 0 {
                 Ok(())
             } else {
-                Err(rename_err(status))
+                Err(replace::rename_err(status))
             }
         }
     };
@@ -1167,22 +1166,9 @@ fn rename_impl(
     // The legacy rename: the first byte of the union is `ReplaceIfExists`.
     let status = set(FileRenameInformation, u32::from(replace));
     if status < 0 {
-        return Err(rename_err(status));
+        return Err(replace::rename_err(status));
     }
     Ok(())
-}
-
-/// A failed rename's error. A file renamed over a directory is
-/// STATUS_FILE_IS_A_DIRECTORY from the POSIX-semantics call, which [`nt_err`]
-/// spells ERROR_DIRECTORY (a wrong-type answer, right for an open). The same
-/// refusal has always read ERROR_ACCESS_DENIED (`EACCES`) from a Windows
-/// rename, and the restore's directory-in-the-way handling and its tests know
-/// it by that spelling, so it keeps it.
-fn rename_err(status: NTSTATUS) -> io::Error {
-    if status as u32 == STATUS_FILE_IS_A_DIRECTORY {
-        return io::Error::from_raw_os_error(5);
-    }
-    nt_err(status)
 }
 
 #[cfg(test)]

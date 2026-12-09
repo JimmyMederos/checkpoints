@@ -299,6 +299,8 @@ impl<D: DirHandle> RootedDir<D> {
             }
             Err(e) => return Err(io_err(e, "re-witness staged removal", &staged.staged_rel)),
         };
+        let expected_id = crate::backend::file_id(&staged.file)
+            .map_err(|e| io_err(e, "witness staged marker swap", &staged.staged_rel))?;
         let matches = same_file(&current, &staged.file)
             .map_err(|e| io_err(e, "witness staged marker swap", &staged.staged_rel))?;
         drop(current);
@@ -332,13 +334,24 @@ impl<D: DirHandle> RootedDir<D> {
             return Err(io_err(e, "sync removal marker", &staged.staged_rel));
         }
         checkpoint_format::seam::crash_point("gc:removal-marker-created-before-swap");
-        if let Err(e) = dir.rename(OsStr::new(&marker_name), &dir, staged_name) {
-            let _ = dir.remove_file(OsStr::new(&marker_name));
-            return Err(io_err(
-                e,
-                "swap verified removal marker",
-                &staged.staged_rel,
-            ));
+        checkpoint_format::seam::pause_point("fs:removal-before-marker-swap");
+        match dir.replace_verified(OsStr::new(&marker_name), &dir, staged_name, expected_id) {
+            Ok(crate::backend::ReplaceVerified::Replaced) => {}
+            Ok(
+                crate::backend::ReplaceVerified::IdentityChanged
+                | crate::backend::ReplaceVerified::TargetAbsent,
+            ) => {
+                let _ = dir.remove_file(OsStr::new(&marker_name));
+                return Err(removal_identity_changed(&staged.staged_rel));
+            }
+            Err(e) => {
+                let _ = dir.remove_file(OsStr::new(&marker_name));
+                return Err(io_err(
+                    e,
+                    "swap verified removal marker",
+                    &staged.staged_rel,
+                ));
+            }
         }
         checkpoint_format::seam::crash_point("gc:removal-marker-swapped-dir-unsynced");
         dir.sync_dir()
