@@ -628,6 +628,12 @@ pub const LOCK_TAKEOVER_PAUSE_POINTS: &[&str] = &[
     "fs:removal-renamed-before-verify",
 ];
 
+/// The witnessed-removal finish slice of [`PAUSE_POINTS`]: the staged entry
+/// was verified and its 0-byte marker synced, right before the swap. A
+/// substitute placed there must survive; proven by a paused GC in
+/// `crates/checkpoint-store/tests/gc/core.rs`.
+pub const GC_REMOVAL_PAUSE_POINTS: &[&str] = &["fs:removal-before-marker-swap"];
+
 /// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
 /// between capture and the store lock, proven through the compiled CLI.
 pub const SAVE_PAUSE_POINTS: &[&str] = &[
