@@ -1,4 +1,6 @@
-//! Workspace help paragraphs whose behavior differs on macOS.
+//! Workspace command help.
+
+use super::{Group, Verb};
 
 pub(super) const LIST_ABOUT: &str = if cfg!(target_os = "macos") {
     "\
@@ -33,4 +35,30 @@ Records that the agent or person that owns a workspace is done with it.
 cleaned up; it still checks that the tree is idle and that no process uses
 it. --undo takes the release back. Only a ready workspace can be released.
 Changes the registry record only, never the tree."
+};
+
+pub(super) const RELEASE: Verb = Verb {
+    name: "ws release",
+    group: Group::Workspaces,
+    summary: "say a workspace's agent is done with it",
+    usage: &[RELEASE_USAGE],
+    about: RELEASE_ABOUT,
+    flags: &[("--undo", "the workspace is in use again: not released")],
+    exit: "",
+    examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
+};
+
+pub(super) const SETUP_HOLDER_SCAN: Verb = Verb {
+    name: "ws setup-holder-scan",
+    group: Group::Workspaces,
+    summary: "show how to install and check the Linux holder-scan helper",
+    usage: &["ckpt ws setup-holder-scan"],
+    about: "\
+Prints the commands and sudoers entry for installing the holder-scan helper
+used by --sudo-scan. Checks the default installation through sudo -n -l and
+verifies the helper can run without prompting. Run the printed installation
+commands yourself.",
+    flags: &[],
+    exit: "3 when the helper setup could not be confirmed.",
+    examples: &["ckpt ws setup-holder-scan"],
 };

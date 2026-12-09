@@ -1684,15 +1684,19 @@ approves it, and the next acting run takes it. The hourly run is
 
 ### Installing the holder-scan helper
 
-`cargo build --release -p checkpoint-holder-scan` builds `ckpt-holder-scan`.
-Install it root-owned and allow only it, so `--sudo-scan` no longer needs a
-sudoers rule that allows everything:
+Run this as the Linux account that will use `--sudo-scan`:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
-echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan" | sudo tee /etc/sudoers.d/ckpt-holder-scan
-sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
+ckpt ws setup-holder-scan
 ```
+
+The command prints the build and install commands for
+`/usr/local/libexec/ckpt-holder-scan` and a sudoers drop-in that allows your
+account to run that binary. Follow the printed instructions from a
+checkpoints source checkout, then run the setup command again. It checks
+the default helper with `sudo -n -l` and verifies passwordless invocation
+without using cached credentials. It exits 3 if setup cannot be confirmed.
+After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
 
 The helper answers only for a canonical directory owned by the caller. For
 each requested PID whose `/proc/<pid>` directory and four UID fields belong
@@ -1704,7 +1708,7 @@ helper accepts distinct decimal PIDs and limits each `maps` read to 64 MiB.
 `ckpt` requires a regular file named `ckpt-holder-scan` that root owns. All
 ancestors of the given and resolved paths must be root-owned, with write
 access restricted to root. A root-owned ancestor symlink is allowed. Upgrade
-an installed helper by rebuilding and reinstalling it with the commands above.
+an installed helper by rebuilding and reinstalling it with the commands printed by setup.
 
 ## Root identity
 

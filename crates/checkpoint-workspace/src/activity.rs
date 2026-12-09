@@ -345,6 +345,42 @@ fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// Check the default helper and its sudo authorization without prompting.
+#[cfg(target_os = "linux")]
+pub fn check_holder_scan_setup() -> Result<(), String> {
+    let path = trusted_helper_at(PathBuf::from(HOLDER_SCAN_PATH))
+        .ok_or_else(|| format!("no trusted helper at {HOLDER_SCAN_PATH}"))?;
+    // Listing depends on sudoers' list policy. Also verify the helper runs
+    // without a password, ignoring any cached sudo credentials.
+    for (flags, check) in [
+        (&["-n", "-l", "--"][..], "sudo -n -l"),
+        (&["-n", "-k", "--"][..], "passwordless helper invocation"),
+    ] {
+        let mut command = std::process::Command::new(SUDO_PATH);
+        command
+            .args(flags)
+            .arg(&path)
+            .arg("--help")
+            .stdin(std::process::Stdio::null());
+        let output = crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
+            .map_err(|err| err.reason(check))?;
+        if !output.status.success() {
+            let why = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "{check} failed ({}): {}",
+                output.status,
+                why.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_holder_scan_setup() -> Result<(), String> {
+    Err("process inspection is only available on Linux".to_string())
+}
+
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
 /// password prompt). Each one inspected leaves `unreadable_processes`, and
 /// becomes a holder if it holds the tree. `Err` when sudo is not available
@@ -355,8 +391,11 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
     if activity.unreadable_processes.is_empty() {
         return Ok(());
     }
+    let setup = |why| format!("{why}. See `ckpt ws setup-holder-scan`.");
     let helper = trusted_helper().ok_or_else(|| {
-        format!("a trusted ckpt-holder-scan helper is required at {HOLDER_SCAN_PATH}")
+        setup(format!(
+            "a trusted ckpt-holder-scan helper is required at {HOLDER_SCAN_PATH}"
+        ))
     })?;
     let mut command = std::process::Command::new(SUDO_PATH);
     command
@@ -377,6 +416,7 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
         crate::git::subprocess_timeout_secs(),
         activity,
     )
+    .map_err(setup)
 }
 
 #[cfg(target_os = "linux")]
@@ -498,7 +538,7 @@ pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'s
         return Some((
             format!(
                 "whether anything is using it cannot be told ({} uninspectable processes: {}; {} \
-                 unreadable entries); --sudo-scan reads the processes",
+                 unreadable entries). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
                 seen.unreadable_processes.len(),
                 names.join(", "),
                 seen.unreadable
