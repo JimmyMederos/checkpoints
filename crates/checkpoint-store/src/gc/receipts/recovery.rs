@@ -549,7 +549,7 @@ fn reconcile_pending_swept(
             ]));
             added.extend(line(row)?);
         }
-        if !swept.torn_tail && added.is_empty() {
+        if !swept.dropped_invalid && added.is_empty() {
             // A previous sweep may have left readable rows without syncing
             // them. Make the exact bytes durable before publishing done.json.
             if let Some(bytes) = existing {

@@ -111,6 +111,53 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
 
 #[cfg(unix)]
 #[test]
+fn first_save_retry_keeps_one_journal_row_after_a_directory_sync_failure() {
+    use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let store = Store::new("retry-first-journal-sync");
+    let publisher = store.publisher();
+    let root_id = PlatformRootedDir::open(&store.root).unwrap().identity();
+    let journal = CommandJournal::new(&store.root);
+    let journal_path = journal.file();
+    let injected = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let injected = Arc::clone(&injected);
+        observe(move |dir| {
+            if dir == root_id && journal_path.is_file() && !injected.swap(true, Ordering::SeqCst) {
+                return Err(std::io::Error::other("first journal directory sync failed"));
+            }
+            Ok(())
+        })
+    };
+    let first = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args());
+    assert!(injected.load(Ordering::SeqCst));
+    assert_eq!(
+        first
+            .unwrap_err()
+            .detail
+            .get("path")
+            .and_then(JsonValue::as_str),
+        Some(crate::JOURNAL_FILE)
+    );
+    drop(hook);
+
+    let retry = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
+    assert!(retry.unchanged);
+    let rows = journal.entries().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]
+            .as_object()
+            .unwrap()
+            .get("command")
+            .and_then(JsonValue::as_str),
+        Some("checkpoint")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn an_unchanged_retry_requires_the_head_destination_to_sync() {
     use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
     use std::sync::{Arc, Mutex};

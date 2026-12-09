@@ -249,7 +249,20 @@ impl CommandJournal {
 
         let mut bytes = canonical_bytes(&row)?;
         bytes.push(b'\n');
-        authority.append_regular_file(JOURNAL_FILE, &bytes, cfg!(target_os = "macos"))?;
+        if scan.intact.is_empty() && authority.metadata(JOURNAL_FILE)?.is_none() {
+            // The head may already be visible. Publish a complete, synced
+            // first row before the directory barrier so a failed barrier
+            // leaves the row available to a retry that sees an unchanged head.
+            authority.revalidate_binding()?;
+            authority.durable_write_noreplace(
+                JOURNAL_FILE,
+                &bytes,
+                None,
+                PublishOptions::DURABLE,
+            )?;
+        } else {
+            authority.append_regular_file(JOURNAL_FILE, &bytes, cfg!(target_os = "macos"))?;
+        }
         Ok(row)
     }
 

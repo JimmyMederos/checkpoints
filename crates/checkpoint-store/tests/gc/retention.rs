@@ -62,42 +62,48 @@ fn ledger(root: &Path) -> Vec<JsonObject> {
 #[test]
 fn recovery_repairs_swept_logs_even_without_removal_markers() {
     let root = fixture();
-    let id = "a".repeat(64);
+    let absent = "a".repeat(64);
+    let taken = "b".repeat(64);
     let cases = [
-        ("old-tail", b"{\"run\":".as_slice()),
-        ("old-gap", b"\0\0\n"),
+        ("old-tail", b"{\"run\":".as_slice(), false),
+        ("old-gap", b"\0\0\n", true),
+        ("old-malformed", b"{\"run\":\n", true),
     ];
-    let row = |run: &str| {
+    let row = |run: &str, id: &str, present: bool| {
         format!(
-            "{{\"record_type\":\"checkpoint-gc-swept\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"present\":false,\"at\":\"2100-01-01T00:00:00Z\"}}\n"
+            "{{\"record_type\":\"checkpoint-gc-swept\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"present\":{present},\"at\":\"2100-01-01T00:00:00Z\"}}\n"
         )
     };
-    for (run, damage) in cases {
+    for (run, damage, interior) in cases {
         let dir = root.join("gc").join(run);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("decisions.jsonl"),
+        let decisions = [&absent, &taken].map(|id| {
             format!(
                 "{{\"record_type\":\"checkpoint-gc-decision\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"verdict\":\"collectable\"}}\n"
-            ),
-        )
-        .unwrap();
-        let mut log = row(run).into_bytes();
+            )
+        });
+        std::fs::write(dir.join("decisions.jsonl"), decisions.concat()).unwrap();
+        let mut log = row(run, &absent, false).into_bytes();
         log.extend_from_slice(damage);
-        if run == "old-gap" {
-            log.extend_from_slice(row(run).as_bytes());
+        if interior {
+            log.extend_from_slice(row(run, &taken, true).as_bytes());
         }
         std::fs::write(dir.join("swept.jsonl"), log).unwrap();
     }
 
     gc(&root, true, &BASE.to_string());
 
-    for (run, _) in cases {
+    for (run, _, interior) in cases {
         let dir = root.join("gc").join(run);
+        let mut expected = row(run, &absent, false);
+        if interior {
+            expected.push_str(&row(run, &taken, true));
+        }
         assert!(dir.join("done.json").exists());
         assert_eq!(
             std::fs::read_to_string(dir.join("swept.jsonl")).unwrap(),
-            row(run)
+            expected,
+            "{run}"
         );
     }
     std::fs::remove_dir_all(root).unwrap();
