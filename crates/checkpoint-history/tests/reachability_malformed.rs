@@ -284,3 +284,37 @@ fn public_empty_root_cannot_bypass_conservative_marking() {
     assert_eq!(detail.get("name"), Some(&JsonValue::from("late-empty")));
     assert_eq!(detail.get("checkpoint_id"), Some(&JsonValue::from("")));
 }
+
+#[test]
+fn a_file_entry_without_a_hash_invalidates_the_mark() {
+    let root = temp_store("missing-file-hash");
+    let paths = paths_of(&root);
+    let payload = checkpoint_format::parse_json(
+        r#"{"entries":[{"path":"file.txt","kind":"file"}],"ignore":{"patterns":[]}}"#,
+    )
+    .unwrap();
+    let manifest = common::write_manifest(&paths, "files", 1, payload);
+    let record = mint_record(
+        &paths,
+        T0,
+        &[],
+        JsonObject::from([("files", manifest)]),
+        "missing-file-hash",
+    );
+    let store = StoreReader::new(&root);
+    let result = store
+        .reachable(&[Root {
+            kind: RootKind::Head,
+            name: "main".to_string(),
+            checkpoint_id: record.id,
+        }])
+        .unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = result else {
+        panic!("missing file hash must invalidate the mark");
+    };
+    assert_eq!(reason, "lane-cannot-enumerate");
+    assert_eq!(
+        detail.get("lane").and_then(JsonValue::as_str),
+        Some("files")
+    );
+}

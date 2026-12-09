@@ -433,27 +433,22 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock`,
   `release_leaves_a_lock_swapped_in_after_the_ownership_check`,
   `release_never_deletes_another_owners_stamp`.
-- A HOLDER IS A PID PLUS ITS START TIME, PID NAMESPACE AND BOOT (Linux). A
-  same-host owner is taken to be dead only on positive proof, and every doubt is
-  "alive":
-  - a different boot id on the same host (every process of that boot is gone);
-  - a missing `/proc/<pid>`, but only where that means something: our own
-    `/proc/self/stat` is readable (a chroot or sandbox without `/proc` makes
-    every pid look absent), `/proc` is not mounted with `hidepid` (which hides
-    other users' live processes), our PID namespace is known, and the stamp's
-    namespace is the same; a stamp from before namespaces were recorded counts
-    only when we are in the host's initial namespace;
-  - a live pid whose start time differs from the recorded one (a reused pid).
-  A pid from another namespace (containers sharing a store over a bind mount), a
-  hidden or missing `/proc`, and a probe that failed are never stale. macOS records
-  no start time: its probe is `kill(pid, 0)` (only ESRCH proves absence, EPERM
-  is alive), so a live pid is always the owner and a reused pid keeps the lock
-  until it exits; the Windows start time is `GetProcessTimes`. The liveness
-  OUTCOMES are format-locked; the probe mechanics per platform are an
-  implementation detail. Tests: `store/tests/lock_identity.rs` (all nine,
-  including `a_pid_from_another_pid_namespace_is_never_judged_dead`,
-  `a_stamp_from_another_boot_is_a_dead_holder`, `an_older_stamp_without_identity_keeps_the_old_rule`)
-  (H40). The macOS and Windows probes are **[no test]** here beyond compilation.
+- A HOSTNAME CAN BE SHARED. On Linux, reclaim requires the stamp's boot ID
+  to match the local boot before checking the PID namespace and process.
+  A missing or different boot ID leaves the holder's locality unknown.
+  Once locality is established, an absent process in a visible, unhidden
+  `/proc` or a reused pid with a different recorded start time proves death.
+  A missing or different PID namespace, or a failed probe, leaves the lock held.
+  macOS checks the boot-session UUID before probing with `kill(pid, 0)`.
+  Windows checks an application-specific digest of its installation GUID
+  before probing and uses `GetProcessTimes` to detect pid reuse.
+  Recovery for a Linux or macOS lock left after reboot, or a legacy stamp without
+  local identity, requires verifying the original holder has stopped and
+  removing the stamp by hand. Tests: `store/tests/lock_identity.rs`,
+  `store/tests/lock.rs :: killed_holder_is_reclaimed_loudly` (H40).
+- A STORE LOCK ATTEMPTS RELEASE ON DROP. It uses the same witnessed release
+  as an explicit call, including when work panics and unwinds. A process
+  that is killed can leave a stamp for stale-lock recovery.
 - THE STORE MUST BE ON A LOCAL FILESYSTEM. The guard is `flock` / `LockFileEx`,
   and their behaviour on network filesystems (NFS, SMB, some FUSE mounts) is
   unreliable: locks may silently not exclude. Do not share a store across

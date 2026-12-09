@@ -40,10 +40,11 @@ pub(super) struct OwnerStamp {
     /// The holder's pid namespace, when it recorded one (Linux): a pid from
     /// another namespace cannot be looked up here.
     pub(super) pid_ns: Option<String>,
-    /// The boot the holder ran in (Linux `boot_id`): a stamp from another
-    /// boot on this host is a dead holder, every process of that boot being
-    /// gone.
+    /// The boot ID establishes locality before probing a Linux or macOS pid.
     pub(super) boot_id: Option<String>,
+    /// Application-specific digest of the Windows installation identity.
+    #[cfg(windows)]
+    pub(super) machine_id: Option<String>,
     pub(super) unreadable: bool,
 }
 
@@ -150,16 +151,42 @@ fn pid_namespace() -> Option<String> {
     }
 }
 
-/// This boot's id (Linux), or `None`.
+/// This boot's ID on platforms that report one.
 fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         Procfs::real().boot_id()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        None
+        // Cache the kernel's boot-session UUID so lock contention cannot
+        // turn into repeated sysctl subprocesses.
+        static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        BOOT.get_or_init(|| {
+            let output = std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "kern.bootsessionuuid"])
+                .env_clear()
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let id = std::str::from_utf8(&output.stdout).ok()?.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .clone()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+#[cfg(windows)]
+fn machine_id() -> Option<String> {
+    let id = checkpoint_fs::windows_machine_guid()?;
+    let mut hash = checkpoint_format::Sha256::new();
+    hash.update(b"ckpt-store-lock:windows:");
+    hash.update(id);
+    Some(checkpoint_cas::pack::hex_from_raw(&hash.finalize()))
 }
 
 /// The Linux `/proc` as a value, so that every judgement made from it can be
@@ -225,15 +252,6 @@ impl Procfs {
             .map(|link| link.to_string_lossy().into_owned())
     }
 
-    /// Is this process in the host's initial PID namespace? `NSpid` in
-    /// `/proc/self/status` lists one pid per namespace level; one entry means
-    /// there is no outer namespace. `None`: not stated (old kernel).
-    fn in_initial_namespace(&self) -> Option<bool> {
-        let status = self.read(&["self", "status"])?;
-        let line = status.lines().find(|l| l.starts_with("NSpid:"))?;
-        Some(line.split_whitespace().skip(1).count() == 1)
-    }
-
     fn boot_id(&self) -> Option<String> {
         self.read(&["sys", "kernel", "random", "boot_id"])
             .map(|text| text.trim().to_string())
@@ -284,25 +302,16 @@ pub(super) fn stamp_payload(stamp: &LockStamp) -> Result<Vec<u8>, CheckpointErro
     if let Some(boot) = boot_id() {
         object.set("boot_id", JsonValue::from(boot));
     }
+    #[cfg(windows)]
+    if let Some(machine) = machine_id() {
+        object.set("machine_id", JsonValue::from(machine));
+    }
     canonical_bytes(&JsonValue::Object(object))
 }
 
-/// Is the same-host `owner` PROVABLY dead? Only then may its lock be taken
-/// over; "dead" needs positive proof and every doubt answers `false` (never
-/// steal a maybe-live lock). On Linux it is proven by either of:
-/// - a different BOOT: the stamp's `boot_id` differs from this boot's, so
-///   every process of the stamp's boot is gone (the one case where "different"
-///   proves death; the caller has already matched the host);
-/// - the pid's `/proc` entry missing, where that means something: our own
-///   entry is readable, `/proc` hides nothing (`hidepid`), this process's PID
-///   namespace is known and the stamp's is the same (or the stamp predates
-///   namespaces and we are in the host's initial namespace), so the stamp's
-///   pid is a pid of THIS `/proc`; or a live pid whose start time differs from
-///   the recorded one (a reused pid).
-///
-/// A pid from another namespace, a missing or hidden `/proc`, an unknown
-/// namespace, or a failed probe is alive. With no start time recorded (older
-/// stamps) a live pid is taken to be the owner.
+/// Prove that the owner belongs to this boot and PID namespace before
+/// probing its pid. A hostname may be shared by several live machines,
+/// so a different or missing boot ID establishes no locality.
 #[cfg(target_os = "linux")]
 pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
     owner_provably_dead_in(&Procfs::real(), owner)
@@ -310,25 +319,14 @@ pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(super) fn owner_provably_dead_in(proc: &Procfs, owner: &OwnerStamp) -> bool {
-    let Some(pid) = owner.pid else {
-        return true;
-    };
-    if let (Some(theirs), Some(ours)) = (&owner.boot_id, proc.boot_id()) {
-        if *theirs != ours {
-            return true;
-        }
+    if !matches!((&owner.boot_id, proc.boot_id()), (Some(theirs), Some(ours)) if *theirs == ours) {
+        return false;
     }
-    match (&owner.pid_ns, proc.namespace()) {
-        (Some(theirs), Some(ours)) if *theirs == ours => {}
-        // Another namespace, or ours unknown: this /proc cannot speak for it.
-        (Some(_), _) => return false,
-        // A stamp from before namespaces were recorded: only the host's own
-        // (initial) namespace can be assumed to be where it was written.
-        (None, _) => {
-            if proc.in_initial_namespace() != Some(true) {
-                return false;
-            }
-        }
+    let Some(pid) = owner.pid.filter(|pid| *pid > 0) else {
+        return false;
+    };
+    if !matches!((&owner.pid_ns, proc.namespace()), (Some(theirs), Some(ours)) if *theirs == ours) {
+        return false;
     }
     match proc.probe(pid) {
         Probe::Absent => true,
@@ -342,8 +340,19 @@ pub(super) fn owner_provably_dead_in(proc: &Procfs, owner: &OwnerStamp) -> bool 
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
-    let Some(pid) = owner.pid else {
-        return true;
+    #[cfg(target_os = "macos")]
+    let local =
+        matches!((&owner.boot_id, boot_id()), (Some(theirs), Some(ours)) if *theirs == ours);
+    #[cfg(windows)]
+    let local =
+        matches!((&owner.machine_id, machine_id()), (Some(theirs), Some(ours)) if *theirs == ours);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let local = false;
+    if !local {
+        return false;
+    }
+    let Some(pid) = owner.pid.filter(|pid| *pid > 0) else {
+        return false;
     };
     match probe_process(pid) {
         Probe::Absent => true,
@@ -364,6 +373,8 @@ pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
         pid_start: None,
         pid_ns: None,
         boot_id: None,
+        #[cfg(windows)]
+        machine_id: None,
         unreadable: true,
     };
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -396,6 +407,13 @@ pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
         .get("boot_id")
         .and_then(JsonValue::as_str)
         .map(str::to_string);
+    #[cfg(windows)]
+    {
+        owner.machine_id = object
+            .get("machine_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+    }
     owner.unreadable = false;
     owner
 }

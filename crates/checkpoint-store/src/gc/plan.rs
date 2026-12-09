@@ -8,6 +8,8 @@ use checkpoint_format::{ApiNumber, CheckpointError, ContentHash, JsonObject, Jso
 use checkpoint_fs::{ByteBudget, EntryKind, FileObservation, PlatformRootedDir, RemovalWitness};
 use checkpoint_history::{render_journal_horizon, ObjectKind, ReachableSet, Root};
 
+use super::DEFAULT_GRACE_MS;
+
 pub(crate) struct Candidate {
     pub kind: ObjectKind,
     pub id: String,
@@ -72,13 +74,10 @@ fn number(value: f64) -> JsonValue {
     }
 }
 
-/// Age of a file in whole milliseconds, never negative. A raw
-/// `now - mtime` is fractional on filesystems with sub-millisecond mtimes
-/// and negative when the file is stamped in the future (clock skew, a
-/// restored backup); neither is an age a receipt should carry. A NaN clock
-/// clamps to 0 as well (`f64::max` ignores NaN).
-pub(crate) fn age_ms(now: f64, modified_ms: f64) -> f64 {
-    (now - modified_ms).floor().max(0.0)
+/// Age in whole milliseconds, clamped at zero for a future timestamp.
+pub(crate) fn age_ms(now: f64, modified_ms: f64) -> Option<f64> {
+    let elapsed = now - modified_ms;
+    elapsed.is_finite().then(|| elapsed.floor().max(0.0))
 }
 
 fn bytes_number(value: u64) -> JsonValue {
@@ -191,6 +190,10 @@ fn inventory_kind(
             let Some(witness) = authority.witness_regular_file(&rel)? else {
                 return Err(bad_inventory(&rel, "vanished candidate"));
             };
+            let modified_ms = witness.modified_ms();
+            if !modified_ms.is_finite() {
+                return Err(bad_inventory(&rel, "non-finite modification time"));
+            }
             let file = root.join(&rel).to_string_lossy().into_owned();
             found.push(Candidate {
                 kind,
@@ -199,7 +202,7 @@ fn inventory_kind(
                 file,
                 bytes: witness.len(),
                 age_ms: 0.0,
-                modified_ms: witness.modified_ms(),
+                modified_ms,
                 observed: Some(witness.observation()),
                 packed: Vec::new(),
             });
@@ -253,8 +256,7 @@ pub(crate) fn build(
     root: &Path,
     marked: &ReachableSet,
     journal: JsonObject,
-    now: fn() -> f64,
-    grace_ms: f64,
+    now: f64,
 ) -> Result<CollectionPlan, CheckpointError> {
     authority.revalidate_binding()?;
     let mut present = inventory_kind(authority, root, "records", ObjectKind::Record)?;
@@ -299,7 +301,7 @@ pub(crate) fn build(
         .map(|row| format!("{}:{}", row.kind.as_str(), row.id))
         .collect();
     let marked_set: HashSet<&str> = marked_keys.iter().map(String::as_str).collect();
-    let cutoff = now() - grace_ms;
+    let cutoff = now - DEFAULT_GRACE_MS;
     let mut collectable = Vec::new();
     let mut withheld = Vec::new();
     let mut kept_bytes = 0.0_f64;
@@ -311,15 +313,18 @@ pub(crate) fn build(
         let key = format!("{}:{}", row.kind.as_str(), row.id);
         if marked_set.contains(key.as_str()) {
             kept_bytes += row.bytes as f64;
-        } else if row.modified_ms > cutoff {
+            continue;
+        }
+        row.age_ms = age_ms(now, row.modified_ms)
+            .ok_or_else(|| bad_inventory(&row.rel, "non-finite age"))?;
+        if row.modified_ms > cutoff {
             withheld.push(Withheld {
                 kind: row.kind,
                 id: row.id,
                 bytes: row.bytes,
-                age_ms: age_ms(now(), row.modified_ms),
+                age_ms: row.age_ms,
             });
         } else {
-            row.age_ms = age_ms(now(), row.modified_ms);
             collectable.push(row);
         }
     }
@@ -341,7 +346,7 @@ pub(crate) fn build(
         missing,
         roots: marked.roots.clone(),
         records_walked: marked.records,
-        grace_ms,
+        grace_ms: DEFAULT_GRACE_MS,
         journal,
         swept: false,
         packs,
@@ -420,18 +425,18 @@ mod tests {
 
     #[test]
     fn age_is_whole_milliseconds_clamped_at_zero() {
-        assert_eq!(age_ms(10_000.0, 4_000.0), 6_000.0);
-        assert_eq!(age_ms(10_000.0, 4_000.4), 5_999.0, "fraction floors");
-        assert_eq!(
-            age_ms(1_000.0, 5_000.0),
-            0.0,
-            "future mtime is not negative"
-        );
-        assert_eq!(age_ms(1_000.0, 1_000.3), 0.0, "sub-millisecond future too");
-        assert_eq!(
-            age_ms(f64::NAN, 5_000.0),
-            0.0,
-            "an unreadable clock is 0, not NaN"
-        );
+        assert_eq!(age_ms(10_000.0, 4_000.0), Some(6_000.0));
+        assert_eq!(age_ms(10_000.0, 4_000.4), Some(5_999.0));
+        assert_eq!(age_ms(1_000.0, 5_000.0), Some(0.0));
+        assert_eq!(age_ms(1_000.0, 1_000.3), Some(0.0));
+    }
+
+    #[test]
+    fn age_rejects_non_finite_values_and_overflow() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(age_ms(invalid, 5_000.0), None);
+            assert_eq!(age_ms(5_000.0, invalid), None);
+        }
+        assert_eq!(age_ms(f64::MAX, -f64::MAX), None);
     }
 }

@@ -456,19 +456,22 @@ fn release_never_deletes_another_owners_stamp() {
             (ENV_HOLD_MS, "4000".to_string()),
         ],
     );
-    let ready = holder.next_line();
-    let holder_pid: i64 = ready.strip_prefix("READY pid=").unwrap().parse().unwrap();
+    assert!(holder.next_line().starts_with("READY pid="));
 
-    // The "reclaim path wrote a different stamp" scenario: same pid, same
-    // host, DIFFERENT started_at — an in-memory belief is not ownership.
-    let mine_host = hostname_of_stamp(&root);
-    write_stamp(
-        &root,
-        holder_pid,
-        &mine_host,
-        "1999-12-31T23:59:59.999Z",
-        "rewritten",
-    );
+    // Rewrite the stamp while preserving the evidence that lets a future
+    // contender prove this process was local.
+    let path = root.join("lock.json");
+    let mut stamp = checkpoint_format::parse_json(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    stamp.set("started_at", "1999-12-31T23:59:59.999Z".into());
+    stamp.set("command", "rewritten".into());
+    std::fs::write(
+        &path,
+        checkpoint_format::canonicalize(&checkpoint_format::JsonValue::Object(stamp)).unwrap(),
+    )
+    .unwrap();
 
     // While the holder is STILL ALIVE, a fresh opener refuses process-alive
     // against the rewritten stamp.
@@ -627,15 +630,10 @@ fn wait_for_file(path: &Path) {
 #[test]
 fn slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock() {
     let root = temp_root("reclaim-race");
-    let host = StoreLock::new(&root).unwrap().host().to_string();
-    // A dead LOCAL pid: the stamp both contenders will judge stale.
-    write_stamp(
-        &root,
-        2_000_000_000,
-        &host,
-        "2000-01-01T00:00:00.000Z",
-        "dead",
-    );
+    let mut original = Helper::spawn("hold", &root, &[(ENV_HOLD_UNTIL_EOF, "1".to_string())]);
+    assert!(original.next_line().starts_with("READY pid="));
+    original.kill();
+    assert!(!original.wait());
 
     let (mut env, signal, release) = pause_env(&root, "lock:stale-judged-before-reclaim");
     env.push((ENV_COMMAND, "slow-contender".to_string()));

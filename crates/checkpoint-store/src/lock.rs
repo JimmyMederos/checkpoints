@@ -34,7 +34,7 @@
 //!   notice RETURNED TO THE CALLER (data, never stderr);
 //! - two consecutive failed attempts → `lock/contended`.
 //!
-//! Release ([`StoreLock::release`]) re-reads `lock.json` and compares
+//! Release ([`StoreLock::release`], also attempted on drop) re-reads `lock.json` and compares
 //! pid+host+started_at against OWN stamp before removing — never delete a
 //! lock you no longer own (the `lock-release-steals` mutant law). The
 //! removal itself is WITNESSED, on release and on stale-reclaim alike: the
@@ -223,6 +223,12 @@ pub struct StoreLock {
     /// While a waiting acquire is running: when its budget ends. A guard
     /// wait is capped at what is left of it.
     deadline: Option<Instant>,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 impl StoreLock {
@@ -639,9 +645,10 @@ pub(crate) fn with_bootstrap_lock<T>(
 ) -> Result<T, CheckpointError> {
     let lock = StoreLock::new(root)?;
     #[cfg(target_os = "macos")]
-    let lock = StoreLock {
-        bootstrap_admitted: true,
-        ..lock
+    let lock = {
+        let mut lock = lock;
+        lock.bootstrap_admitted = true;
+        lock
     };
     with_prepared_lock(lock, "open-store", None, f)
 }

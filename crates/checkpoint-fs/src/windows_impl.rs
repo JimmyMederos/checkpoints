@@ -117,7 +117,7 @@ use super::{
 
 #[path = "windows_impl/process.rs"]
 mod process;
-pub use process::{process_probe, ProcessProbe};
+pub use process::{process_probe, windows_machine_guid, ProcessProbe};
 
 /// Strong identity of one live Windows handle for publication verification.
 pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
