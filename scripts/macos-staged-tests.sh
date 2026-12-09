@@ -70,6 +70,10 @@ while read -r package target count kind; do
             continue
         fi
         if ! cargo test --locked -p "$package" "${select[@]}" -- --test-threads=4 --nocapture >"$out" 2>&1; then
+            # --nocapture interleaves a failing test's panic with other
+            # tests' output, so the tail alone can miss it. Print every
+            # panic and its message first.
+            grep -n -A 12 -E "panicked at|^---- " "$out" | head -n 200 || true
             tail -n 80 "$out"
             echo "::error::$where failed"
             status=1
