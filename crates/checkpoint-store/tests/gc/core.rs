@@ -631,3 +631,58 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn gc_preserves_bytes_of_hard_linked_outside_copies() {
+    use checkpoint_integrity::receipts::{explain_missing_object, StoreFs, GONE_RETIRED};
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let record_bytes = std::fs::read(&record).unwrap();
+    let blob_bytes = std::fs::read(&blob).unwrap();
+    let blob_id = blob.file_name().unwrap().to_string_lossy().into_owned();
+    let record_id = record.file_stem().unwrap().to_string_lossy().into_owned();
+
+    let outside = root.with_extension("hardlink-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_blob = outside.join("backup-blob");
+    let outside_record = outside.join("backup-record.json");
+    std::fs::hard_link(&blob, &outside_blob).unwrap();
+    std::fs::hard_link(&record, &outside_record).unwrap();
+
+    let outcome = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap()
+    });
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(2)));
+
+    assert!(!blob.exists(), "collected loose blob removed from store");
+    assert!(!record.exists(), "collected record removed from store");
+    assert_eq!(
+        std::fs::read(&outside_blob).unwrap(),
+        blob_bytes,
+        "hard-linked outside copy of collected blob must keep its bytes"
+    );
+    assert_eq!(
+        std::fs::read(&outside_record).unwrap(),
+        record_bytes,
+        "hard-linked outside copy of collected record must keep its bytes"
+    );
+
+    let fs = StoreFs::open(&root);
+    assert_eq!(
+        explain_missing_object(&fs, &root, "blob", &blob_id).state,
+        GONE_RETIRED
+    );
+    assert_eq!(
+        explain_missing_object(&fs, &root, "record", &record_id).state,
+        GONE_RETIRED
+    );
+
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

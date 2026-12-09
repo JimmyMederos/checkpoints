@@ -81,7 +81,8 @@ pub use path::{
 pub use rooted::{
     ContentExpectation, Existing, ExistingGuard, FileObservation, FreshDir, FreshTree, LockOpen,
     PublishOptions, PublishOutcome, RemovalWitness, RootedDir, StagedPublication, StagedRemoval,
-    StreamOutcome, SymlinkOutcome, WriteStagingCheck, WriteStagingPhase, MODE_MASK,
+    StagedRemovalOutcome, StreamOutcome, SymlinkOutcome, WriteStagingCheck, WriteStagingPhase,
+    MODE_MASK,
 };
 
 /// Whether this platform's production backend ([`PlatformRootedDir`]) makes

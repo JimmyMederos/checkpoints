@@ -257,3 +257,267 @@ fn an_unknown_file_in_the_pack_directory_makes_the_plan_refuse() {
     assert_eq!(gc(&root, false).unwrap_err().code, "gc/cannot-assess");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn run_paused_at_planned_before_receipts(
+    root: &Path,
+    while_paused: impl FnOnce(),
+) -> Result<checkpoint_store::GcOutcome, checkpoint_format::CheckpointError> {
+    let signal = root.with_extension("pack-signal");
+    let release = root.with_extension("pack-release");
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
+    let result = support::with_clock(NOW, || {
+        std::env::set_var("CHECKPOINT_ALLOW_PAUSE_POINTS", "1");
+        std::env::set_var("CHECKPOINT_PAUSE_AT", "gc:planned-before-receipts");
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let root_clone = root.to_path_buf();
+        let child = std::thread::spawn(move || {
+            garbage_collect(GcRequest {
+                root: root_clone,
+                consented: true,
+                project_id: None,
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !signal.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gc:planned-before-receipts pause seam did not engage"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        while_paused();
+        std::fs::write(&release, b"release\n").unwrap();
+        let result = child.join().unwrap();
+        for name in [
+            "CHECKPOINT_ALLOW_PAUSE_POINTS",
+            "CHECKPOINT_PAUSE_AT",
+            "CHECKPOINT_PAUSE_SIGNAL",
+            "CHECKPOINT_PAUSE_RELEASE",
+        ] {
+            std::env::remove_var(name);
+        }
+        result
+    });
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
+    result
+}
+
+#[test]
+fn truncated_file_at_survivor_pack_name_refuses_and_keeps_original_pack() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let survivor_id = sha256_hex(&survivor);
+    // Remove the loose copy so the mixed pack is the ONLY copy of the survivor.
+    std::fs::remove_file(
+        root.join("objects")
+            .join(&survivor_id[..2])
+            .join(&survivor_id),
+    )
+    .unwrap();
+    let orphan = b"old orphan for truncated survivor test\n".to_vec();
+    let original_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
+    let (survivor_bytes, survivor_pack_name) = encode_pack(&[(&survivor, old())]);
+    let survivor_pack_path = root.join(format!("objects/pack/{survivor_pack_name}.pack"));
+
+    let err = run_paused_at_planned_before_receipts(&root, || {
+        std::fs::write(&survivor_pack_path, &survivor_bytes[..12]).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("invalid-pack"),
+        "{err}"
+    );
+    assert!(
+        original_pack.exists(),
+        "original mixed pack must stay intact when existing survivor pack fails validation"
+    );
+    assert!(
+        readable(&root, &survivor),
+        "reachable survivor must remain readable from the original pack"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_at_survivor_pack_name_refuses_and_keeps_original_pack() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let survivor_id = sha256_hex(&survivor);
+    std::fs::remove_file(
+        root.join("objects")
+            .join(&survivor_id[..2])
+            .join(&survivor_id),
+    )
+    .unwrap();
+    let orphan = b"old orphan for dangling symlink survivor test\n".to_vec();
+    let original_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
+    let (_, survivor_pack_name) = encode_pack(&[(&survivor, old())]);
+    let survivor_pack_path = root.join(format!("objects/pack/{survivor_pack_name}.pack"));
+
+    let err = run_paused_at_planned_before_receipts(&root, || {
+        std::os::unix::fs::symlink("does-not-exist", &survivor_pack_path).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("not-regular"),
+        "{err}"
+    );
+    assert!(
+        original_pack.exists(),
+        "original mixed pack must stay intact when survivor pack path is a dangling symlink"
+    );
+    assert!(
+        readable(&root, &survivor),
+        "reachable survivor must remain readable from the original pack"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_to_valid_pack_at_survivor_pack_name_refuses_and_keeps_original_pack() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let survivor_id = sha256_hex(&survivor);
+    std::fs::remove_file(
+        root.join("objects")
+            .join(&survivor_id[..2])
+            .join(&survivor_id),
+    )
+    .unwrap();
+    let orphan = b"old orphan for valid-target symlink test\n".to_vec();
+    let original_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
+    let (survivor_bytes, survivor_pack_name) = encode_pack(&[(&survivor, old())]);
+    let outside = root.with_extension("outside-pack");
+    std::fs::write(&outside, &survivor_bytes).unwrap();
+    let survivor_pack_path = root.join(format!("objects/pack/{survivor_pack_name}.pack"));
+
+    let err = run_paused_at_planned_before_receipts(&root, || {
+        std::os::unix::fs::symlink(&outside, &survivor_pack_path).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("not-regular"),
+        "{err}"
+    );
+    assert!(
+        original_pack.exists(),
+        "original mixed pack must stay intact when survivor pack path is a symlink"
+    );
+    assert!(
+        readable(&root, &survivor),
+        "reachable survivor must remain readable from the original pack"
+    );
+    std::fs::remove_file(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn corrupt_body_pack_with_valid_index_at_survivor_name_refuses_and_keeps_original_pack() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let survivor_id = sha256_hex(&survivor);
+    std::fs::remove_file(
+        root.join("objects")
+            .join(&survivor_id[..2])
+            .join(&survivor_id),
+    )
+    .unwrap();
+    let orphan = b"old orphan for corrupt-body survivor test\n".to_vec();
+    let original_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
+    let (mut corrupt_survivor, survivor_pack_name) = encode_pack(&[(&survivor, old())]);
+    // Corrupt the survivor payload bytes while keeping header, footer, and index checksum valid.
+    let payload_at =
+        checkpoint_cas::pack::HEADER_LEN as usize + checkpoint_cas::pack::ENTRY_HEADER_LEN as usize;
+    corrupt_survivor[payload_at] ^= 0xff;
+    let survivor_pack_path = root.join(format!("objects/pack/{survivor_pack_name}.pack"));
+
+    let err = run_paused_at_planned_before_receipts(&root, || {
+        std::fs::write(&survivor_pack_path, &corrupt_survivor).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("corrupt-pack"),
+        "{err}"
+    );
+    assert!(
+        original_pack.exists(),
+        "original mixed pack must stay intact when existing survivor pack body fails verification"
+    );
+    assert!(
+        readable(&root, &survivor),
+        "reachable survivor must remain readable from the original pack"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn valid_existing_survivor_pack_is_reused_after_verification() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let survivor_id = sha256_hex(&survivor);
+    std::fs::remove_file(
+        root.join("objects")
+            .join(&survivor_id[..2])
+            .join(&survivor_id),
+    )
+    .unwrap();
+    let orphan = b"old orphan for valid-reuse survivor test\n".to_vec();
+    let original_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
+    let (survivor_bytes, survivor_pack_name) = encode_pack(&[(&survivor, old())]);
+    let survivor_pack_path = root.join(format!("objects/pack/{survivor_pack_name}.pack"));
+
+    let outcome = run_paused_at_planned_before_receipts(&root, || {
+        std::fs::write(&survivor_pack_path, &survivor_bytes).unwrap();
+    })
+    .expect("verified regular survivor pack should be reused cleanly");
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(1)));
+    assert!(
+        !original_pack.exists(),
+        "old mixed pack removed after reuse"
+    );
+    assert!(survivor_pack_path.is_file());
+    assert!(readable(&root, &survivor));
+    assert!(!readable(&root, &orphan));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hard_linked_old_pack_keeps_outside_copy_intact() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let orphan = b"old orphan in hard-linked pack\n".to_vec();
+    let old_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
+    let old_pack_bytes = std::fs::read(&old_pack).unwrap();
+    let outside = root.with_extension("pack-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let backup_pack = outside.join("old.pack");
+    std::fs::hard_link(&old_pack, &backup_pack).unwrap();
+
+    let outcome = gc(&root, true).unwrap();
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(1)));
+    assert!(!old_pack.exists(), "old pack removed from store");
+    assert!(readable(&root, &survivor));
+    assert!(!readable(&root, &orphan));
+    assert_eq!(
+        std::fs::read(&backup_pack).unwrap(),
+        old_pack_bytes,
+        "hard-linked outside copy of old pack must keep its bytes intact"
+    );
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

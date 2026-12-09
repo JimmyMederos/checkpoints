@@ -141,6 +141,17 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
     })
 }
 
+/// Hard-link count of one live Windows handle (`BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`).
+pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // Safety: `info` is a correctly sized live out-param and `file` owns a
+    // valid handle for the duration of the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks as u64)
+}
+
 /// The DOS code this backend reports for a no-follow refusal (a reparse
 /// point met under `OBJ_DONT_REPARSE`): `ERROR_CANT_RESOLVE_FILENAME`.
 /// `RootedDir` keys its typed `fs/type-mismatch` classification off this,

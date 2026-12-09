@@ -748,11 +748,7 @@ fn salvage_pack(
 /// Does every entry of `pack` keep what its index commits to? Any read
 /// failure is "not verified".
 fn pack_body_verifies(pack: &checkpoint_cas::pack::PackFile) -> bool {
-    let mut entries: Vec<&checkpoint_cas::pack::IndexEntry> = pack.index.entries.iter().collect();
-    entries.sort_unstable_by_key(|entry| entry.offset);
-    entries
-        .into_iter()
-        .all(|entry| entry_bytes_verified(pack, entry).is_some())
+    pack.verify_body().is_ok()
 }
 
 /// The bytes of one entry when it keeps what its index row commits to: the
@@ -761,13 +757,7 @@ fn entry_bytes_verified(
     pack: &checkpoint_cas::pack::PackFile,
     entry: &checkpoint_cas::pack::IndexEntry,
 ) -> Option<Vec<u8>> {
-    let expected = checkpoint_cas::pack::encode_entry_header(&entry.hash, entry.len);
-    if pack.read_entry_header(entry).ok()? != expected {
-        return None;
-    }
-    let bytes = pack.read_entry(entry).ok()?;
-    (checkpoint_cas::pack::raw_from_hex(&checkpoint_format::sha256_hex(&bytes)) == Some(entry.hash))
-        .then_some(bytes)
+    pack.verify_entry_bytes(entry).ok()
 }
 
 /// Confirm directory durability for canonical targets already visible from an

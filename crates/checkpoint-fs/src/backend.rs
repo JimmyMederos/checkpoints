@@ -348,6 +348,19 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
     windows_impl::publication_identity(file)
 }
 
+/// Hard-link count of an open regular-file handle (`fstat` on Unix,
+/// `GetFileInformationByHandle` on Windows).
+#[cfg(unix)]
+pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
+    windows_impl::file_link_count(file)
+}
+
 /// A file's strong identity, read from an open handle and comparable with
 /// one read later from another handle: device and inode on Unix, the volume
 /// and the full 128-bit `FILE_ID_INFO` on Windows. An identity can be reused

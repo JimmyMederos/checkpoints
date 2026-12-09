@@ -182,3 +182,34 @@ fn atomic_stage_and_restore_never_replace_a_racing_destination() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn hard_linked_staged_removal_unlinks_without_truncating_shared_inode() {
+    let path = root();
+    let outside = root();
+    std::fs::write(path.join("victim"), b"shared-payload").unwrap();
+    let backup = outside.join("backup-copy");
+    std::fs::hard_link(path.join("victim"), &backup).unwrap();
+
+    let authority = PlatformRootedDir::open(&path).unwrap();
+    let witness = authority.witness_regular_file("victim").unwrap().unwrap();
+    authority.ensure_dir_all("gc/run/removals").unwrap();
+    let staged = authority
+        .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
+        .unwrap()
+        .unwrap();
+    let outcome = authority.finish_staged_removal_outcome(&staged).unwrap();
+    assert_eq!(outcome, checkpoint_fs::StagedRemovalOutcome::Unlinked);
+    assert!(!path.join("victim").exists());
+    assert!(
+        !path.join("gc/run/removals/victim").exists(),
+        "shared staged name should be unlinked rather than truncated in place"
+    );
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        b"shared-payload",
+        "hard-linked copy must keep its bytes intact"
+    );
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}

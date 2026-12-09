@@ -224,6 +224,7 @@ impl<D: DirHandle> RootedDir<D> {
             Ok(Some(StagedRemoval {
                 file: moved,
                 identity,
+                staged_rel: staged_rel.to_string(),
             }))
         };
         verify().map_err(|error| {
@@ -272,18 +273,40 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
-    /// Finish a previously verified transition. The staged name lives under
-    /// the GC run rather than in the canonical object namespace.
-    pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
-        staged
-            .file
-            .set_len(0)
-            .map_err(|e| io_err(e, "truncate verified removal transition", "gc/removals"))?;
+    /// Finish a previously verified transition and report whether the inode was
+    /// truncated (`nlink == 1`) or only unlinked at its staged name (`nlink != 1`).
+    ///
+    /// Reading the link count from the held handle at finish time ensures a
+    /// shared inode (for example a hard-linked backup from `rsync --link-dest`
+    /// or `cp -al`) is never truncated; only the staged name is removed.
+    pub fn finish_staged_removal_outcome(
+        &self,
+        staged: &StagedRemoval,
+    ) -> Result<super::super::StagedRemovalOutcome, CheckpointError> {
+        let link_count = crate::backend::file_link_count(&staged.file)
+            .map_err(|e| io_err(e, "inspect verified removal transition", &staged.staged_rel))?;
+        if link_count != 1 {
+            self.unlink_staged_removal(&staged.staged_rel, staged)?;
+            return Ok(super::super::StagedRemovalOutcome::Unlinked);
+        }
+        staged.file.set_len(0).map_err(|e| {
+            io_err(
+                e,
+                "truncate verified removal transition",
+                &staged.staged_rel,
+            )
+        })?;
         staged
             .file
             .sync_all()
-            .map_err(|e| io_err(e, "sync verified removal transition", "gc/removals"))?;
-        Ok(())
+            .map_err(|e| io_err(e, "sync verified removal transition", &staged.staged_rel))?;
+        Ok(super::super::StagedRemovalOutcome::Truncated)
+    }
+
+    /// Finish a previously verified transition. The staged name lives under
+    /// the GC run rather than in the canonical object namespace.
+    pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
+        self.finish_staged_removal_outcome(staged).map(|_| ())
     }
 
     /// Unlink a verified transition without modifying its inode, which may

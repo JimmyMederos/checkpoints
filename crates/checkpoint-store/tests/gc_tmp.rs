@@ -189,3 +189,31 @@ fn a_leftover_swept_husk_is_reclaimed_not_skipped() {
     assert!(remaining.is_empty(), "leftover tmp entries: {remaining:?}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn hard_linked_stale_staging_file_keeps_outside_copy_intact() {
+    let root = support::fixture();
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let stale_name = "pack-1a2b-0123456789abcdef.tmp";
+    let stale_path = tmp.join(stale_name);
+    let payload = b"stale staging payload bytes";
+    std::fs::write(&stale_path, payload).unwrap();
+
+    let outside = root.with_extension("tmp-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let backup = outside.join(stale_name);
+    std::fs::hard_link(&stale_path, &backup).unwrap();
+
+    let outcome = gc(&root, true, FAR_FUTURE);
+    let report = cleanup(&outcome.payload).expect("sweep removes stale staging file");
+    assert_eq!(names(report), vec![stale_name.to_string()]);
+    assert!(!stale_path.exists(), "stale staging file removed from tmp/");
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        payload,
+        "hard-linked outside copy of stale temp file must keep its bytes intact"
+    );
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

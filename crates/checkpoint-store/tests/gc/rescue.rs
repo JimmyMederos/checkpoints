@@ -527,3 +527,29 @@ fn the_rescue_heads_of_later_passes_are_never_closed_while_the_restore_is_open()
     assert!(root.join("heads/pre-main-00.json").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn hard_linked_expired_rescue_head_keeps_outside_copy_intact() {
+    let root = fixture();
+    add_rescue_heads(&root, 9);
+    let oldest = root.join("heads/pre-main-00.json");
+    let original_bytes = std::fs::read(&oldest).unwrap();
+    let outside = root.with_extension("head-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let backup_head = outside.join("pre-main-00.json");
+    std::fs::hard_link(&oldest, &backup_head).unwrap();
+
+    let outcome = gc(&root, true, CLOCK);
+    assert_eq!(
+        names(&rescue_report(&outcome), "closed"),
+        vec!["pre-main-00".to_string()]
+    );
+    assert!(!oldest.exists(), "expired rescue head removed from store");
+    assert_eq!(
+        std::fs::read(&backup_head).unwrap(),
+        original_bytes,
+        "hard-linked outside copy of closed rescue head must keep its bytes intact"
+    );
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

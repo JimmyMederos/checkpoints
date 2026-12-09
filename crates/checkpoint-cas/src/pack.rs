@@ -385,6 +385,40 @@ impl PackFile {
         read_exact_at(&self.file, &mut buf, entry.offset)?;
         Ok(buf)
     }
+
+    /// Verify one entry's stored header and payload bytes against its index
+    /// row, returning the verified bytes.
+    pub fn verify_entry_bytes(&self, entry: &IndexEntry) -> Result<Vec<u8>, PackError> {
+        let expected = encode_entry_header(&entry.hash, entry.len);
+        let found = self.read_entry_header(entry)?;
+        if found != expected {
+            return Err(malformed(format!(
+                "entry {} header disagrees with the index",
+                hex_from_raw(&entry.hash)
+            )));
+        }
+        let bytes = self.read_entry(entry)?;
+        let digest = checkpoint_format::Sha256::digest(&bytes);
+        if digest != entry.hash {
+            return Err(malformed(format!(
+                "entry {} payload hashes to {}",
+                hex_from_raw(&entry.hash),
+                hex_from_raw(&digest)
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Verify every entry header and payload hash in the pack, in file-offset
+    /// order for sequential reads.
+    pub fn verify_body(&self) -> Result<(), PackError> {
+        let mut entries: Vec<&IndexEntry> = self.index.entries.iter().collect();
+        entries.sort_unstable_by_key(|entry| entry.offset);
+        for entry in entries {
+            self.verify_entry_bytes(entry)?;
+        }
+        Ok(())
+    }
 }
 
 /// Where a packed copy lives.

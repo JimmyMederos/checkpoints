@@ -6,7 +6,7 @@ use super::{
 use crate::gc::plan::{Candidate, CollectionPlan};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{iso_ms_utc, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+use checkpoint_fs::{PlatformRootedDir, PublishOptions, StagedRemoval, StagedRemovalOutcome};
 use std::path::Path;
 
 fn decision(run: &str, row: &Candidate) -> JsonValue {
@@ -137,8 +137,35 @@ fn rewrite_affected_packs(
     Ok(())
 }
 
+/// Finish a staged GC removal transition. When the inode had other hard links
+/// (`StagedRemovalOutcome::Unlinked`), only the staged name was removed so the
+/// shared inode stays intact; place a fresh 0-byte marker on a new inode at
+/// `staged_rel` so crash recovery and receipt pruning stay identical to the
+/// single-link path.
+fn finish_gc_transition(
+    authority: &PlatformRootedDir,
+    staged_rel: &str,
+    staged: StagedRemoval,
+) -> Result<(), CheckpointError> {
+    let outcome = authority.finish_staged_removal_outcome(&staged)?;
+    drop(staged);
+    if outcome == StagedRemovalOutcome::Unlinked
+        && authority
+            .create_file_exclusive_durable(staged_rel, b"")?
+            .is_none()
+    {
+        return Err(refusal(
+            "fs/removal-transition-exists",
+            format!("refusing to overwrite unexpected entry at finished transition {staged_rel:?}"),
+            JsonObject::from([("path", JsonValue::from(staged_rel))]),
+        ));
+    }
+    Ok(())
+}
+
 /// Phase B: move each old pack to its durable transition name and finish it
-/// (truncate). Returns the packs actually removed by this run.
+/// (truncate a sole link, or unlink a shared link and leave a fresh 0-byte
+/// marker). Returns the packs actually removed by this run.
 fn remove_old_packs(
     authority: &PlatformRootedDir,
     run: &str,
@@ -164,7 +191,7 @@ fn remove_old_packs(
             authority.restore_staged_removal(&planned.rel, &staged_rel, &staged)?;
             return Err(error);
         }
-        authority.finish_staged_removal(&staged)?;
+        finish_gc_transition(authority, &staged_rel, staged)?;
         removed.insert(pack);
         crate::seam::crash_point("gc:pack-old-removed-rows-unwritten");
     }
@@ -283,7 +310,7 @@ pub(crate) fn sweep(
                     authority.restore_staged_removal(&row.rel, &staged_rel, &staged)?;
                     return Err(error);
                 }
-                authority.finish_staged_removal(&staged)?;
+                finish_gc_transition(authority, &staged_rel, staged)?;
             }
         }
         present |= row.packed.iter().any(|pack| removed_packs.contains(pack));

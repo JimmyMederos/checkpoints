@@ -44,11 +44,26 @@ pub struct FileObservation {
 /// Opaque handle authority for one verified removal transition.
 ///
 /// Only [`RootedDir::stage_witnessed_removal`] can construct it. Finishing
-/// consumes bytes through this retained handle, never through a pathname.
+/// truncates the sole link through this retained handle, or unlinks only the
+/// staged name when the inode has other hard links.
 #[derive(Debug)]
 pub struct StagedRemoval {
     file: std::fs::File,
     identity: crate::backend::PublicationIdentity,
+    staged_rel: String,
+}
+
+/// How [`RootedDir::finish_staged_removal_outcome`] completed a verified
+/// removal transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedRemovalOutcome {
+    /// The sole link to the inode (`nlink == 1`) was truncated to zero bytes
+    /// and synced.
+    Truncated,
+    /// The inode was shared with another hard link (or had already been
+    /// unlinked, `nlink != 1`), so only the staged name was removed without
+    /// modifying the inode's bytes.
+    Unlinked,
 }
 
 impl RemovalWitness {
