@@ -401,3 +401,50 @@ fn unsupported_pack_version_records_unsupported_cause() {
         assert_eq!(set.unreadable[0].reason, "unsupported pack version 0");
     }
 }
+
+#[test]
+fn pack_index_bounds_count_to_entry_region_and_verify_body_streams_large_payloads() {
+    use checkpoint_cas::pack::{
+        encode_header, PackError, PackFile, PackIndex, FOOTER_LEN, FOOTER_MAGIC, HEADER_LEN,
+        INDEX_ROW_LEN,
+    };
+
+    let t = Temp::new();
+
+    // 1. Streaming verify_body handles multi-chunk payloads (> 64 KiB) and
+    //    detects corruption past the first 64 KiB chunk.
+    let large = vec![0x5a_u8; 150 * 1024];
+    let (pack_path, pack_name) = t.put_pack(&[&large]);
+    let opened = PackFile::open(pack_name.clone(), fs::File::open(&pack_path).unwrap()).unwrap();
+    opened.verify_body().unwrap();
+
+    let mut damaged = fs::read(&pack_path).unwrap();
+    let corrupt_at = HEADER_LEN as usize + 41 + 100 * 1024;
+    damaged[corrupt_at] ^= 0x01;
+    let damaged_path = t.root.join("damaged-large.pack");
+    fs::write(&damaged_path, &damaged).unwrap();
+    let opened = PackFile::open(pack_name, fs::File::open(&damaged_path).unwrap()).unwrap();
+    assert!(matches!(opened.verify_body(), Err(PackError::Malformed(_))));
+
+    // 2. Crafted footer claiming more entries than the entry region can hold
+    //    is rejected before allocating the index buffer.
+    let crafted_path = t.root.join("crafted-index.pack");
+    let mut crafted = encode_header().to_vec();
+    let index_offset = HEADER_LEN;
+    let fake_count = 10u64;
+    let fake_index_len = 8 + fake_count * INDEX_ROW_LEN as u64;
+    crafted.resize(
+        HEADER_LEN as usize + fake_index_len as usize + FOOTER_LEN as usize,
+        0,
+    );
+    let footer_at = crafted.len() - FOOTER_LEN as usize;
+    crafted[footer_at..footer_at + 8].copy_from_slice(&index_offset.to_le_bytes());
+    crafted[footer_at + 8..footer_at + 16].copy_from_slice(&fake_count.to_le_bytes());
+    crafted[footer_at + 48..footer_at + 56].copy_from_slice(&FOOTER_MAGIC);
+    fs::write(&crafted_path, &crafted).unwrap();
+    let err = PackIndex::read(&fs::File::open(&crafted_path).unwrap()).unwrap_err();
+    assert!(
+        matches!(err, PackError::Malformed(ref msg) if msg.contains("entry region")),
+        "expected entry-region refusal, got {err:?}"
+    );
+}

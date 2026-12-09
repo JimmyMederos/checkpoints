@@ -36,6 +36,10 @@ pub const GC_CRASH_POINTS: &[&str] = &[
     "gc:pack-replacements-durable-old-present",
     "gc:pack-old-staged-unfinished",
     "gc:pack-old-removed-rows-unwritten",
+    // Witnessed removal finish: 0-byte marker staged before atomic swap, and
+    // swapped over the staged name before syncing the removals directory.
+    "gc:removal-marker-created-before-swap",
+    "gc:removal-marker-swapped-dir-unsynced",
 ];
 
 /// One GC invocation. A non-consented request is an unlocked read-only report;

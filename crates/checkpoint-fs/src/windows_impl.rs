@@ -488,7 +488,7 @@ fn nt_open_unchecked(
 }
 
 #[path = "windows_impl/handle_path.rs"]
-pub(super) mod handle_path;
+mod handle_path;
 use handle_path::{handle_path, handle_path_as, VOLUME_NAME_GUID};
 
 /// One validated component appended to the handle-derived parent path (I1).

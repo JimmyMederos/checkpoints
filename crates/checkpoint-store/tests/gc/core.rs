@@ -686,3 +686,79 @@ fn gc_preserves_bytes_of_hard_linked_outside_copies() {
     std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn hard_link_created_at_staged_path_just_before_swap_keeps_its_bytes() {
+    use checkpoint_integrity::receipts::{explain_missing_object, StoreFs, GONE_RETIRED};
+
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let record_bytes = std::fs::read(&record).unwrap();
+    let blob_bytes = std::fs::read(&blob).unwrap();
+    let record_id = record.file_stem().unwrap().to_string_lossy().into_owned();
+    let blob_id = blob.file_name().unwrap().to_string_lossy().into_owned();
+    let outside = root.with_extension("staged-hardlink-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let backup_staged = outside.join("captured-mid-gc");
+    let signal = root.with_extension("swap-signal");
+    let release = root.with_extension("swap-release");
+
+    let (expected_bytes, outcome) = with_clock("4102444800000", || {
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = super::authority::paused_gc(root.clone(), "gc:transition-staged-before-unlink");
+        super::authority::wait_for(&signal);
+        // Locate the staged file inside gc/<run>/removals/ and hard-link it
+        // right before finish_staged_removal swaps the 0-byte marker over it.
+        let run_dir = std::fs::read_dir(root.join("gc"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir())
+            .expect("gc run dir");
+        let staged_entry = std::fs::read_dir(run_dir.join("removals"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .next()
+            .expect("staged transition file");
+        let expected_bytes = if staged_entry
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("record-")
+        {
+            record_bytes.clone()
+        } else {
+            blob_bytes.clone()
+        };
+        std::fs::hard_link(&staged_entry, &backup_staged).unwrap();
+        std::fs::write(&release, b"release\n").unwrap();
+        let outcome = child.join().unwrap().unwrap();
+        super::authority::clear_pause_env();
+        (expected_bytes, outcome)
+    });
+
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(2)));
+    assert!(!record.exists());
+    assert!(!blob.exists());
+    assert_eq!(
+        std::fs::read(&backup_staged).unwrap(),
+        expected_bytes,
+        "a hard link created at the staged path just before the marker swap must keep its bytes"
+    );
+    let fs = StoreFs::open(&root);
+    assert_eq!(
+        explain_missing_object(&fs, &root, "record", &record_id).state,
+        GONE_RETIRED
+    );
+    assert_eq!(
+        explain_missing_object(&fs, &root, "blob", &blob_id).state,
+        GONE_RETIRED
+    );
+    let _ = std::fs::remove_file(signal);
+    let _ = std::fs::remove_file(release);
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

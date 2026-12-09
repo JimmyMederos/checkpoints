@@ -44,8 +44,8 @@ pub struct FileObservation {
 /// Opaque handle authority for one verified removal transition.
 ///
 /// Only [`RootedDir::stage_witnessed_removal`] can construct it. Finishing
-/// truncates the sole link through this retained handle, or unlinks only the
-/// staged name when the inode has other hard links.
+/// atomically replaces the staged directory entry with a freshly created,
+/// fsynced 0-byte marker inode so the staged inode's bytes are never modified.
 #[derive(Debug)]
 pub struct StagedRemoval {
     file: std::fs::File,
@@ -53,17 +53,24 @@ pub struct StagedRemoval {
     staged_rel: String,
 }
 
-/// How [`RootedDir::finish_staged_removal_outcome`] completed a verified
-/// removal transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StagedRemovalOutcome {
-    /// The sole link to the inode (`nlink == 1`) was truncated to zero bytes
-    /// and synced.
-    Truncated,
-    /// The inode was shared with another hard link (or had already been
-    /// unlinked, `nlink != 1`), so only the staged name was removed without
-    /// modifying the inode's bytes.
-    Unlinked,
+/// Whether `name` is a temporary 0-byte marker file staged by
+/// [`RootedDir::finish_staged_removal`] (`marker-<pid hex>-<16 hex>.tmp`).
+pub fn is_removal_marker_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("marker-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, random)) = rest.split_once('-') else {
+        return false;
+    };
+    let lower_hex = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    pid.len() <= 8 && lower_hex(pid) && random.len() == 16 && lower_hex(random)
 }
 
 impl RemovalWitness {

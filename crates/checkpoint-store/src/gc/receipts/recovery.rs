@@ -125,7 +125,35 @@ pub(crate) fn recover_pending_transitions(
                 let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
                     continue;
                 };
-                if entry_kind != EntryKind::File || !expected.contains(name) {
+                if entry_kind != EntryKind::File {
+                    return Err(refusal(
+                        "gc/cannot-assess",
+                        "a pending GC run contains an unexplained removal transition",
+                        JsonObject::from([
+                            ("run", JsonValue::from(run.run.as_str())),
+                            ("name", JsonValue::from(name)),
+                            ("kind", JsonValue::from(entry_kind.describe())),
+                        ]),
+                    ));
+                }
+                if checkpoint_fs::is_removal_marker_name(name) {
+                    let Some(meta) = authority.metadata(&rel)? else {
+                        continue;
+                    };
+                    if meta.kind != EntryKind::File || meta.len != 0 {
+                        return Err(refusal(
+                            "gc/cannot-assess",
+                            "a pending GC run contains an unexplained removal transition",
+                            JsonObject::from([
+                                ("run", JsonValue::from(run.run.as_str())),
+                                ("name", JsonValue::from(name)),
+                                ("kind", JsonValue::from(meta.kind.describe())),
+                            ]),
+                        ));
+                    }
+                    continue;
+                }
+                if !expected.contains(name) {
                     return Err(refusal(
                         "gc/cannot-assess",
                         "a pending GC run contains an unexplained removal transition",
@@ -270,7 +298,33 @@ pub(crate) fn recover_pending_transitions(
                 let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
                     continue;
                 };
-                if entry_kind != EntryKind::File || !expected.contains(name) {
+                if entry_kind != EntryKind::File {
+                    return Err(refusal(
+                        "gc/cannot-assess",
+                        "a pending GC run gained an unexplained removal transition during recovery",
+                        JsonObject::from([
+                            ("run", JsonValue::from(run.run.as_str())),
+                            ("name", JsonValue::from(name)),
+                        ]),
+                    ));
+                }
+                if checkpoint_fs::is_removal_marker_name(name) {
+                    let Some(meta) = authority.metadata(&rel)? else {
+                        continue;
+                    };
+                    if meta.kind != EntryKind::File || meta.len != 0 {
+                        return Err(refusal(
+                            "gc/cannot-assess",
+                            "a pending GC run gained an unexplained removal transition during recovery",
+                            JsonObject::from([
+                                ("run", JsonValue::from(run.run.as_str())),
+                                ("name", JsonValue::from(name)),
+                            ]),
+                        ));
+                    }
+                    continue;
+                }
+                if !expected.contains(name) {
                     return Err(refusal(
                         "gc/cannot-assess",
                         "a pending GC run gained an unexplained removal transition during recovery",
@@ -293,18 +347,40 @@ pub(crate) fn recover_pending_transitions(
     // SOME copy is salvaged as a loose object, the copies stay where they
     // are, and the objects no copy holds intact are named in a receipt in
     // the claiming run's directory and in the outcome. A target already
-    // present needs nothing, so its copies are not judged.
-    let mut pack_restore_plan: Vec<(String, PackCopy)> = Vec::new();
+    // present at the canonical pack name is reused ONLY after verifying it is
+    // a durable regular pack whose header, index, and entry bodies validate
+    // and contain every expected object.
+    let mut pack_restore_plan: Vec<(String, PackCopy, bool)> = Vec::new();
     let mut salvage_plan: Vec<PackSalvage> = Vec::new();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut reused_parents = std::collections::BTreeSet::new();
     for (rel, candidates) in pack_candidates {
+        let mut replace_existing = false;
         if authority.metadata(&rel)?.is_some() {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                reused_parents.insert(parent.to_string());
+            let required: Vec<checkpoint_cas::pack::RawHash> = candidates[0]
+                .pack
+                .index
+                .entries
+                .iter()
+                .map(|entry| entry.hash)
+                .collect();
+            match crate::publish::verify_existing_pack_file(
+                authority,
+                &rel,
+                &candidates[0].pack.name,
+                &required,
+            )? {
+                crate::publish::ExistingPackSync::Synced => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some((parent, _)) = rel.rsplit_once('/') {
+                        reused_parents.insert(parent.to_string());
+                    }
+                    continue;
+                }
+                crate::publish::ExistingPackSync::NeedsReplace => {
+                    replace_existing = true;
+                }
             }
-            continue;
         }
         if let Some(at) = candidates
             .iter()
@@ -314,7 +390,7 @@ pub(crate) fn recover_pending_transitions(
                 .into_iter()
                 .nth(at)
                 .expect("position is in range");
-            pack_restore_plan.push((rel, chosen));
+            pack_restore_plan.push((rel, chosen, replace_existing));
             continue;
         }
         // The copies share one index (the name is its hash), so the first
@@ -386,17 +462,33 @@ pub(crate) fn recover_pending_transitions(
             })?;
         crate::seam::pause_point("gc:recovery-target-published");
     }
-    for (rel, chosen) in pack_restore_plan {
+    for (rel, chosen, mut replace_existing) in pack_restore_plan {
         let staged_rel = chosen.staged_rel;
         let chosen = chosen.pack;
-        // A pack's name is the hash of its index: the same name IS the same
-        // content set, so an existing target needs nothing.
         if authority.metadata(&rel)?.is_some() {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some((parent, _)) = rel.rsplit_once('/') {
-                reused_parents.insert(parent.to_string());
+            let required: Vec<checkpoint_cas::pack::RawHash> = chosen
+                .index
+                .entries
+                .iter()
+                .map(|entry| entry.hash)
+                .collect();
+            match crate::publish::verify_existing_pack_file(
+                authority,
+                &rel,
+                &chosen.name,
+                &required,
+            )? {
+                crate::publish::ExistingPackSync::Synced => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some((parent, _)) = rel.rsplit_once('/') {
+                        reused_parents.insert(parent.to_string());
+                    }
+                    continue;
+                }
+                crate::publish::ExistingPackSync::NeedsReplace => {
+                    replace_existing = true;
+                }
             }
-            continue;
         }
         // Copy from the handle that was verified, never the name again.
         let mut source = &chosen.file;
@@ -419,19 +511,23 @@ pub(crate) fn recover_pending_transitions(
         std::io::copy(&mut source, &mut sink)
             .map_err(|e| checkpoint_fs::error::io(e, "copy stranded pack", &staged_rel))?;
         staged.sync_file()?;
-        staged
-            .promote_noreplace(parent, name, PublishOptions::DURABLE)
-            .map_err(|error| {
-                if is_already_exists_code(error.code) {
-                    refusal(
-                        "gc/cannot-assess",
-                        "the canonical address was recreated during atomic GC recovery",
-                        JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
-                    )
-                } else {
-                    error
-                }
-            })?;
+        if replace_existing {
+            staged.promote(parent, name, PublishOptions::DURABLE)?;
+        } else {
+            staged
+                .promote_noreplace(parent, name, PublishOptions::DURABLE)
+                .map_err(|error| {
+                    if is_already_exists_code(error.code) {
+                        refusal(
+                            "gc/cannot-assess",
+                            "the canonical address was recreated during atomic GC recovery",
+                            JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+        }
         crate::seam::pause_point("gc:recovery-target-published");
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

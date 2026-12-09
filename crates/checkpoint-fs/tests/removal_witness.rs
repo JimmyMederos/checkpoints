@@ -149,16 +149,16 @@ fn final_effect_follows_retained_transition_not_a_same_name_replacement() {
     )
     .unwrap();
     std::fs::write(path.join("gc/run/removals/victim"), b"attacker").unwrap();
-    authority.finish_staged_removal(&staged).unwrap();
+    let error = authority.finish_staged_removal(&staged).unwrap_err();
+    assert_eq!(error.code, "fs/file-identity-changed");
     assert_eq!(
         std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
         b"attacker"
     );
     assert_eq!(
-        std::fs::metadata(path.join("gc/run/removals/displaced"))
-            .unwrap()
-            .len(),
-        0
+        std::fs::read(path.join("gc/run/removals/displaced")).unwrap(),
+        b"owned",
+        "finish_staged_removal must never truncate the old inode"
     );
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -184,12 +184,12 @@ fn atomic_stage_and_restore_never_replace_a_racing_destination() {
 }
 
 #[test]
-fn hard_linked_staged_removal_unlinks_without_truncating_shared_inode() {
+fn hard_linked_staged_removal_swaps_marker_without_truncating_shared_inode() {
     let path = root();
     let outside = root();
     std::fs::write(path.join("victim"), b"shared-payload").unwrap();
-    let backup = outside.join("backup-copy");
-    std::fs::hard_link(path.join("victim"), &backup).unwrap();
+    let backup_before = outside.join("backup-before-stage");
+    std::fs::hard_link(path.join("victim"), &backup_before).unwrap();
 
     let authority = PlatformRootedDir::open(&path).unwrap();
     let witness = authority.witness_regular_file("victim").unwrap().unwrap();
@@ -198,17 +198,28 @@ fn hard_linked_staged_removal_unlinks_without_truncating_shared_inode() {
         .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
         .unwrap()
         .unwrap();
-    let outcome = authority.finish_staged_removal_outcome(&staged).unwrap();
-    assert_eq!(outcome, checkpoint_fs::StagedRemovalOutcome::Unlinked);
+    // Simulate a backup hard-linking the staged file right before the swap.
+    let backup_staged = outside.join("backup-from-staged");
+    std::fs::hard_link(path.join("gc/run/removals/victim"), &backup_staged).unwrap();
+
+    authority.finish_staged_removal(&staged).unwrap();
     assert!(!path.join("victim").exists());
-    assert!(
-        !path.join("gc/run/removals/victim").exists(),
-        "shared staged name should be unlinked rather than truncated in place"
+    assert_eq!(
+        std::fs::metadata(path.join("gc/run/removals/victim"))
+            .unwrap()
+            .len(),
+        0,
+        "staged name should be atomically replaced by a fresh 0-byte marker"
     );
     assert_eq!(
-        std::fs::read(&backup).unwrap(),
+        std::fs::read(&backup_before).unwrap(),
         b"shared-payload",
-        "hard-linked copy must keep its bytes intact"
+        "pre-existing hard link must keep its bytes intact"
+    );
+    assert_eq!(
+        std::fs::read(&backup_staged).unwrap(),
+        b"shared-payload",
+        "hard link created at staged path just before swap must keep its bytes intact"
     );
     std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(path).unwrap();

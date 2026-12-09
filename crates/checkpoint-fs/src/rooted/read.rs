@@ -98,6 +98,16 @@ impl<D: DirHandle> RootedDir<D> {
         self.open_regular_file_with(rel, false)
     }
 
+    /// Like [`Self::open_regular_file`], opened with write access so platforms
+    /// whose file flush requires `GENERIC_WRITE` (Windows `FlushFileBuffers`)
+    /// can flush an existing regular file through the held authority.
+    pub fn open_regular_file_write(
+        &self,
+        rel: &str,
+    ) -> Result<Option<std::fs::File>, CheckpointError> {
+        self.open_regular_file_with(rel, true)
+    }
+
     fn open_regular_file_with(
         &self,
         rel: &str,

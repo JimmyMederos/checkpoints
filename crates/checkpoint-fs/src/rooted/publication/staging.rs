@@ -236,3 +236,23 @@ fn stage_file(
     options.announce("save:staged-synced");
     Ok(staged)
 }
+
+impl<'a, D: DirHandle> StagedPublication<'a, D> {
+    /// Like [`Self::promote_noreplace`], but keeps `self` alive on error so a
+    /// caller that meets a rename collision can still promote it (for example
+    /// if the existing occupant cannot be flushed durably) or discard it.
+    pub fn promote_noreplace_or_keep(
+        mut self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+    ) -> Result<super::PublishOutcome, (CheckpointError, Self)> {
+        match self.promote_inner(dest_parent_rel, final_name, options, true, false) {
+            Ok(outcome) => {
+                self.live = false;
+                Ok(outcome)
+            }
+            Err(error) => Err((error, self)),
+        }
+    }
+}

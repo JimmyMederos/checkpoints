@@ -952,6 +952,10 @@ fn main() {
                 "gc:pack-replacements-durable-old-present"
                 | "gc:pack-old-staged-unfinished"
                 | "gc:pack-old-removed-rows-unwritten" => pack_case(seam, scale),
+                "gc:removal-marker-created-before-swap"
+                | "gc:removal-marker-swapped-dir-unsynced" => {
+                    hardlink::marker_swap_crash_case(seam, scale)
+                }
                 _ => one_case(seam, scale),
             }
         }

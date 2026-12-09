@@ -521,3 +521,80 @@ fn hard_linked_old_pack_keeps_outside_copy_intact() {
     std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn recovery_refuses_corrupt_pack_at_canonical_name_and_keeps_stranded_copy() {
+    let strand_pack = |root: &Path, run: &str, name: &str, bytes: &[u8]| -> PathBuf {
+        let dir = root.join("gc").join(run);
+        std::fs::create_dir_all(dir.join("removals")).unwrap();
+        std::fs::write(
+            dir.join("packs.jsonl"),
+            format!(r#"{{"pack":"{name}","record_type":"checkpoint-gc-pack","run":"{run}"}}"#)
+                + "\n",
+        )
+        .unwrap();
+        let staged = dir.join("removals").join(format!("pack-{name}"));
+        std::fs::write(&staged, bytes).unwrap();
+        staged
+    };
+
+    // 1. Truncated file at canonical pack name refuses instead of skipping the stranded copy.
+    {
+        let root = support::fixture();
+        let survivor = reachable_blob(&root);
+        let (good, name) = encode_pack(&[(&survivor, old())]);
+        let staged = strand_pack(&root, "gc-stranded-truncated", &name, &good);
+        let canonical = root.join(format!("objects/pack/{name}.pack"));
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, &good[..12]).unwrap();
+
+        let err = gc(&root, true).unwrap_err();
+        assert_eq!(err.code, "pack/existing-unverified", "{err}");
+        assert_eq!(std::fs::read(&staged).unwrap(), good);
+        assert!(!root.join("gc/gc-stranded-truncated/done.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 2. Corrupt body with valid index at canonical pack name refuses.
+    {
+        let root = support::fixture();
+        let survivor = reachable_blob(&root);
+        let (good, name) = encode_pack(&[(&survivor, old())]);
+        let staged = strand_pack(&root, "gc-stranded-corrupt", &name, &good);
+        let mut corrupt = good.clone();
+        let payload_at = checkpoint_cas::pack::HEADER_LEN as usize
+            + checkpoint_cas::pack::ENTRY_HEADER_LEN as usize;
+        corrupt[payload_at] ^= 0xff;
+        let canonical = root.join(format!("objects/pack/{name}.pack"));
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, &corrupt).unwrap();
+
+        let err = gc(&root, true).unwrap_err();
+        assert_eq!(err.code, "pack/existing-unverified", "{err}");
+        assert_eq!(
+            err.detail.get("reason").and_then(JsonValue::as_str),
+            Some("corrupt-pack"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&staged).unwrap(), good);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 3. Non-empty temp marker in removals/ is refused; 0-byte temp marker is tolerated.
+    {
+        let root = support::fixture();
+        let survivor = reachable_blob(&root);
+        let (good, name) = encode_pack(&[(&survivor, old())]);
+        let _staged = strand_pack(&root, "gc-stranded-marker", &name, &good);
+        let bad_marker =
+            root.join("gc/gc-stranded-marker/removals/marker-1a2b-0123456789abcdef.tmp");
+        std::fs::write(&bad_marker, b"not empty").unwrap();
+        let err = gc(&root, true).unwrap_err();
+        assert_eq!(err.code, "gc/cannot-assess", "{err}");
+
+        std::fs::write(&bad_marker, b"").unwrap();
+        gc(&root, true).expect("0-byte leftover temp marker should recover cleanly");
+        assert!(root.join(format!("objects/pack/{name}.pack")).is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

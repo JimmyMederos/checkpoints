@@ -213,7 +213,7 @@ impl<D: DirHandle> RootedDir<D> {
                 staged_dir.sync_dir()
             })?;
             let moved = removal_step("verify staged removal", staged_rel, || {
-                staged_dir.open_file_write(staged_name)
+                staged_dir.open_file(staged_name)
             })?;
             let identity = removal_step("re-witness staged removal", staged_rel, || {
                 crate::backend::publication_identity(&moved)
@@ -273,40 +273,77 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
-    /// Finish a previously verified transition and report whether the inode was
-    /// truncated (`nlink == 1`) or only unlinked at its staged name (`nlink != 1`).
+    /// Finish a previously verified transition by atomically swapping a freshly
+    /// created, fsynced 0-byte marker inode over the staged name in the same
+    /// directory.
     ///
-    /// Reading the link count from the held handle at finish time ensures a
-    /// shared inode (for example a hard-linked backup from `rsync --link-dest`
-    /// or `cp -al`) is never truncated; only the staged name is removed.
-    pub fn finish_staged_removal_outcome(
-        &self,
-        staged: &StagedRemoval,
-    ) -> Result<super::super::StagedRemovalOutcome, CheckpointError> {
-        let link_count = crate::backend::file_link_count(&staged.file)
-            .map_err(|e| io_err(e, "inspect verified removal transition", &staged.staged_rel))?;
-        if link_count != 1 {
-            self.unlink_staged_removal(&staged.staged_rel, staged)?;
-            return Ok(super::super::StagedRemovalOutcome::Unlinked);
+    /// Never calls `set_len(0)` on the staged inode: any hard link created
+    /// before or concurrently with removal keeps its bytes intact, and at every
+    /// crash point either the staged inode or the 0-byte marker exists at the
+    /// staged name.
+    pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(&staged.staged_rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, &staged.staged_rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open staged-removal parent",
+                &staged.staged_rel,
+            ));
+        };
+        let staged_name = OsStr::new(last);
+        let current = match dir.open_file(staged_name) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Err(removal_identity_changed(&staged.staged_rel)),
+            Err(e) if nofollow_refused(&e) => {
+                return Err(removal_identity_changed(&staged.staged_rel));
+            }
+            Err(e) => return Err(io_err(e, "re-witness staged removal", &staged.staged_rel)),
+        };
+        let matches = same_file(&current, &staged.file)
+            .map_err(|e| io_err(e, "witness staged marker swap", &staged.staged_rel))?;
+        drop(current);
+        if !matches {
+            return Err(removal_identity_changed(&staged.staged_rel));
         }
-        staged.file.set_len(0).map_err(|e| {
+
+        let mut marker = None;
+        for _ in 0..16 {
+            let candidate = super::super::publication::staging_name("marker")?;
+            match dir.create_staging(OsStr::new(&candidate)) {
+                Ok(file) => {
+                    marker = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_err(e, "create removal marker", &staged.staged_rel)),
+            }
+        }
+        let (marker_name, marker_file) = marker.ok_or_else(|| {
             io_err(
-                e,
-                "truncate verified removal transition",
+                io::Error::from(io::ErrorKind::AlreadyExists),
+                "create removal marker",
                 &staged.staged_rel,
             )
         })?;
-        staged
-            .file
-            .sync_all()
-            .map_err(|e| io_err(e, "sync verified removal transition", &staged.staged_rel))?;
-        Ok(super::super::StagedRemovalOutcome::Truncated)
-    }
-
-    /// Finish a previously verified transition. The staged name lives under
-    /// the GC run rather than in the canonical object namespace.
-    pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
-        self.finish_staged_removal_outcome(staged).map(|_| ())
+        let sync_res = marker_file.sync_all();
+        drop(marker_file);
+        if let Err(e) = sync_res {
+            let _ = dir.remove_file(OsStr::new(&marker_name));
+            return Err(io_err(e, "sync removal marker", &staged.staged_rel));
+        }
+        checkpoint_format::seam::crash_point("gc:removal-marker-created-before-swap");
+        if let Err(e) = dir.rename(OsStr::new(&marker_name), &dir, staged_name) {
+            let _ = dir.remove_file(OsStr::new(&marker_name));
+            return Err(io_err(
+                e,
+                "swap verified removal marker",
+                &staged.staged_rel,
+            ));
+        }
+        checkpoint_format::seam::crash_point("gc:removal-marker-swapped-dir-unsynced");
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync removal marker swap", &staged.staged_rel))?;
+        Ok(())
     }
 
     /// Unlink a verified transition without modifying its inode, which may

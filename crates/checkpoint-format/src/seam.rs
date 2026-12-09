@@ -101,6 +101,10 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:pack-replacements-durable-old-present",
     "gc:pack-old-staged-unfinished",
     "gc:pack-old-removed-rows-unwritten",
+    // Witnessed removal finish: 0-byte marker staged before atomic swap, and
+    // swapped over the staged name before syncing the removals directory.
+    "gc:removal-marker-created-before-swap",
+    "gc:removal-marker-swapped-dir-unsynced",
     // `ckpt upgrade`: schema bump, pack durable, read-back, loose removal.
     // Proven in checkpoint-cli's `upgrade_crash.rs` (see UPGRADE_CRASH_POINTS).
     "upgrade:config-written-nothing-repacked",

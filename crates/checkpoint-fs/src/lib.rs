@@ -79,10 +79,10 @@ pub use path::{
     MAX_PATH_COMPONENTS,
 };
 pub use rooted::{
-    ContentExpectation, Existing, ExistingGuard, FileObservation, FreshDir, FreshTree, LockOpen,
-    PublishOptions, PublishOutcome, RemovalWitness, RootedDir, StagedPublication, StagedRemoval,
-    StagedRemovalOutcome, StreamOutcome, SymlinkOutcome, WriteStagingCheck, WriteStagingPhase,
-    MODE_MASK,
+    is_removal_marker_name, ContentExpectation, Existing, ExistingGuard, FileObservation, FreshDir,
+    FreshTree, LockOpen, PublishOptions, PublishOutcome, RemovalWitness, RootedDir,
+    StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome, WriteStagingCheck,
+    WriteStagingPhase, MODE_MASK,
 };
 
 /// Whether this platform's production backend ([`PlatformRootedDir`]) makes
