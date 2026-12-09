@@ -150,6 +150,12 @@ jobs:
           sh scripts/install.sh
           # Without a checksum listing, nothing is installed.
           if CKPT_SHA256SUMS= sh scripts/install.sh; then echo "installed without a checksum" >&2; exit 1; fi
+          # A directory where the command goes is refused and left alone.
+          blocked="$RUNNER_TEMP/install test blocked"
+          mkdir -p "$blocked/ckpt"
+          if CKPT_INSTALL_DIR="$blocked" sh scripts/install.sh; then echo "installed over a directory" >&2; exit 1; fi
+          test -d "$blocked/ckpt"
+          if [ -n "$(ls -A "$blocked/ckpt")" ]; then echo "binary moved into the directory" >&2; exit 1; fi
       - name: Installer test, PowerShell 7 (unpublished archive)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -162,6 +168,24 @@ jobs:
           ./scripts/install.ps1
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # A second run swaps the existing commands in place.
+          ./scripts/install.ps1
+          & (Join-Path $dir 'ckpt.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Without a checksum listing, nothing is installed.
+          $env:CKPT_SHA256SUMS = ''
+          $refused = $false
+          try { ./scripts/install.ps1 } catch { $refused = $true }
+          if (-not $refused) { throw "installed without a checksum" }
+          $env:CKPT_SHA256SUMS = '${{ steps.package.outputs.sums }}'
+          # A directory where the command goes is refused and left alone.
+          $blocked = Join-Path $env:RUNNER_TEMP 'install test blocked'
+          New-Item -ItemType Directory -Force -Path (Join-Path $blocked 'ckpt.exe') | Out-Null
+          $env:CKPT_INSTALL_DIR = $blocked
+          $refused = $false
+          try { ./scripts/install.ps1 } catch { $refused = $true }
+          if (-not $refused) { throw "installed over a directory" }
+          if (Get-ChildItem -Force -LiteralPath (Join-Path $blocked 'ckpt.exe')) { throw "binary moved into the directory" }
       - name: Installer test, Windows PowerShell 5.1 with the PATH update
         if: runner.os == 'Windows'
         shell: powershell
@@ -172,6 +196,8 @@ jobs:
           $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
           $seed = '%USERPROFILE%\ckpt-path-probe;C:\ckpt-path-probe-2\'
           $key.SetValue('Path', $seed, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+          # A user variable the installer must not touch while it notifies.
+          $key.SetValue('CKPT_INSTALL_NOTIFY', 'keep', [Microsoft.Win32.RegistryValueKind]::String)
           $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
           $env:CKPT_SHA256SUMS = '${{ steps.package.outputs.sums }}'
           $env:CKPT_INSTALL_DIR = $dir
@@ -184,6 +210,7 @@ jobs:
           if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "PATH lost its expandable type" }
           if (-not $raw.StartsWith($seed)) { throw "PATH entries were rewritten" }
           if (($raw -split ';' | Where-Object { $_ -eq $dir }).Count -ne 1) { throw "install folder not added exactly once" }
+          if ([Environment]::GetEnvironmentVariable('CKPT_INSTALL_NOTIFY', 'User') -ne 'keep') { throw "the PATH notification changed an unrelated user variable" }
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Keep the archive for the release

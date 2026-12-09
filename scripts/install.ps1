@@ -54,11 +54,38 @@ function Add-ToUserPath([string]$dir) {
     } finally {
         $key.Close()
     }
-    # Setting a user variable through .NET broadcasts the change, so new
-    # terminals see the new PATH; this throwaway one is removed at once.
-    [Environment]::SetEnvironmentVariable('CKPT_INSTALL_NOTIFY', '1', 'User')
-    [Environment]::SetEnvironmentVariable('CKPT_INSTALL_NOTIFY', $null, 'User')
+    Send-EnvironmentChanged
     return $true
+}
+
+# Tell running programs (Explorer, so new terminals) that the user
+# environment changed, without creating or removing any variable: a
+# WM_SETTINGCHANGE "Environment" broadcast, as SetEnvironmentVariable does.
+function Send-EnvironmentChanged {
+    if (-not ('CkptInstall.Native' -as [type])) {
+        Add-Type -Namespace CkptInstall -Name Native -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);
+'@
+    }
+    $result = [UIntPtr]::Zero
+    # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG, 5 s per window.
+    [void][CkptInstall.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
+}
+
+# Put a staged file at its final name. An existing command is swapped in
+# one ReplaceFile call, so the working one stays until the new one is in
+# place (Move-Item -Force deletes the destination first). A first install
+# is a plain rename, which fails rather than overwrite a racing install.
+function Set-StagedFile([string]$staged, [string]$final) {
+    if (Test-Path -LiteralPath $final -PathType Container) {
+        throw "ckpt install: $final is a directory; move it away and run the installer again"
+    }
+    if (Test-Path -LiteralPath $final) {
+        [IO.File]::Replace($staged, $final, [NullString]::Value)
+    } else {
+        [IO.File]::Move($staged, $final)
+    }
 }
 
 function Install-Ckpt {
@@ -127,7 +154,12 @@ function Install-Ckpt {
             throw "ckpt install: the downloaded ckpt does not run on this system ($installed); nothing was installed"
         }
         foreach ($cmd in $commands) {
-            Move-Item -LiteralPath (Join-Path $dir ".$cmd.$suffix.installing.exe") -Destination (Join-Path $dir $cmd) -Force
+            if (Test-Path -LiteralPath (Join-Path $dir $cmd) -PathType Container) {
+                throw "ckpt install: $(Join-Path $dir $cmd) is a directory; move it away and run the installer again. Nothing was installed"
+            }
+        }
+        foreach ($cmd in $commands) {
+            Set-StagedFile (Join-Path $dir ".$cmd.$suffix.installing.exe") (Join-Path $dir $cmd)
         }
         $staged = @()
         Write-Host "ckpt install: installed $installed in $dir"

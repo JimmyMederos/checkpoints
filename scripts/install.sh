@@ -155,6 +155,13 @@ main() {
         fail "the downloaded ckpt does not run on this system ($version); nothing was installed"
     fi
 
+    # mv onto a directory would move the binary inside it and leave no
+    # command at the advertised path; refuse before anything is replaced.
+    for cmd in $commands; do
+        if [ -d "$dir/$cmd" ]; then
+            fail "$dir/$cmd is a directory; move it away and run the installer again. Nothing was installed"
+        fi
+    done
     for cmd in $commands; do
         mv -f "$dir/.$cmd.installing.$$" "$dir/$cmd" || fail "could not replace $dir/$cmd"
     done
