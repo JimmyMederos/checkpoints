@@ -1,14 +1,15 @@
 //! checkpoint-cas — bounded read-only access to the content-addressed object
-//! store, with rehash-on-read.
+//! store.
 //!
-//! Reads are byte-exact with what the store wrote; std-only, hashing comes
-//! from `checkpoint-format::sha256_hex`.
+//! Ordinary reads prove the SHA-256 store address. Reads with a caller
+//! verifier can establish an independent identity for the returned bytes,
+//! using SHA-256 only when that verifier refuses a copy.
 //!
 //! # A read never mutates the store
 //!
-//! A hash mismatch is reported as `cas/corrupt-object` with detail
-//! `{hash, actual, quarantined: null}` and the bytes are left in place. A
-//! second read of the same corrupt hash reports `cas/corrupt-object` again.
+//! When a read cannot find a usable copy, a store-address mismatch can be
+//! reported as `cas/corrupt-object` with detail
+//! `{hash, actual, quarantined: null}`. The bytes are left in place.
 //! The message says `not quarantined (this was a read-only check)`: claiming a
 //! quarantine that did not happen would be a lie. Codes and detail are what
 //! callers match on.
@@ -19,8 +20,7 @@
 //! to `quarantine/<hash>.<actual[0..8]>.bin` (never deleting them),
 //! republishes the verified bytes, and reports
 //! `repaired: {quarantined: <path>}` on its receipt (see that module's
-//! "Corrupt-object repair"). Readers are unchanged by that: a corrupt object
-//! still refuses `cas/corrupt-object` here and nothing is moved by a read.
+//! "Corrupt-object repair"). Reads leave every copy in place.
 //!
 //! # Root containment and symlinks (fail closed)
 //!
@@ -50,8 +50,9 @@
 //! - missing (ENOENT anywhere at the object path): `has` answers `false`;
 //!   `size`/`read_bytes` refuse `cas/missing-object` (message
 //!   `object <hash> is not in this store`, detail `{hash}`).
-//! - corrupt (rehash mismatch): integrity error `cas/corrupt-object`,
-//!   detail `{hash, actual, quarantined: null}`; never served.
+//! - corrupt (store-address rehash mismatch): rejected copy, reported as
+//!   `cas/corrupt-object` with detail `{hash, actual, quarantined: null}`
+//!   when that failure determines the result.
 //! - unreadable (any other I/O error, or a symlinked object file): the error
 //!   `cas/object-unreadable`, NEVER collapsed into absent. Its `detail.code`
 //!   is the errno spelling (`"EACCES"`, ...) that the cannot-tell surfaces
@@ -450,35 +451,40 @@ impl BlobReader {
     /// bytes are NEVER served. The corrupt object is left in
     /// place (read-only nucleus; see crate docs).
     pub fn read_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
-        self.read_candidates(hash, |bytes| verify_address(hash, bytes))
+        self.read_candidates(hash, |bytes| verify_address(hash, bytes).map(|()| None))
     }
 
     /// Read with the usual framing and size checks, then verify the bytes
     /// against an independently known identity. The verifier must establish
     /// the identity of the exact bytes it is passed. If it refuses, check the
     /// same bytes against their store address to distinguish store damage
-    /// from a disagreement with the caller's expected identity.
+    /// from a disagreement with the caller's expected identity. Skip copies
+    /// that fail both checks. If the store address matches, return the
+    /// verifier's error.
     pub fn read_bytes_with_verifier(
         &self,
         hash: &ContentHash,
-        verify: impl FnOnce(&[u8]) -> Result<(), CheckpointError>,
+        mut verify: impl FnMut(&[u8]) -> Result<(), CheckpointError>,
     ) -> Result<Vec<u8>, CheckpointError> {
-        let bytes = self.read_candidates(hash, |_| Ok(()))?;
-        if let Err(mismatch) = verify(&bytes) {
-            verify_address(hash, &bytes)?;
-            return Err(mismatch);
-        }
-        Ok(bytes)
+        self.read_candidates(hash, |bytes| match verify(bytes) {
+            Ok(()) => Ok(None),
+            Err(mismatch) => {
+                verify_address(hash, bytes)?;
+                Ok(Some(mismatch))
+            }
+        })
     }
 
     fn read_candidates(
         &self,
         hash: &ContentHash,
-        verify: impl Fn(&[u8]) -> Result<(), CheckpointError>,
+        mut verify: impl FnMut(&[u8]) -> Result<Option<CheckpointError>, CheckpointError>,
     ) -> Result<Vec<u8>, CheckpointError> {
-        let checked = |bytes: Vec<u8>| {
-            verify(&bytes)?;
-            Ok(bytes)
+        // An outer error rejects this copy. An inner error is an authoritative
+        // identity mismatch and ends the search.
+        let mut checked = |bytes: Vec<u8>| match verify(&bytes)? {
+            None => Ok(Ok(bytes)),
+            Some(mismatch) => Ok(Err(mismatch)),
         };
         let raw: RawHash = raw_from_hex(hash.as_str()).expect("ContentHash is validated hex");
         let mut set = self.pack_set_for(hash)?;
@@ -486,15 +492,15 @@ impl BlobReader {
         let mut retried = false;
         loop {
             for loc in set.locations(&raw) {
-                match self.read_packed(&set, &loc, hash).and_then(checked) {
-                    Ok(bytes) => return Ok(bytes),
+                match self.read_packed(&set, &loc, hash).and_then(&mut checked) {
+                    Ok(result) => return result,
                     Err(error) => {
                         packed_failure.get_or_insert(error);
                     }
                 }
             }
-            match self.read_loose(hash).and_then(checked) {
-                Ok(bytes) => return Ok(bytes),
+            match self.read_loose(hash).and_then(&mut checked) {
+                Ok(result) => return result,
                 Err(error) if error.code == "cas/missing-object" => {
                     if let Some(failure) = packed_failure.take() {
                         return Err(failure);

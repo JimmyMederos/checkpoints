@@ -442,6 +442,31 @@ pub fn damage_loose_blob(w: &World, address: &str) {
     fs::write(object, bytes).unwrap();
 }
 
+/// Damage only the first pack's payload, leaving framing and index intact.
+pub fn plant_damaged_pack(w: &World, address: &str, later_pack: bool) -> Vec<u8> {
+    use checkpoint_cas::pack::{encode_pack, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR};
+
+    let loose = w.store().join("objects").join(&address[..2]).join(address);
+    let expected = fs::read(&loose).unwrap();
+    let (mut first, mut first_name) = encode_pack(&[(&expected, 1)]);
+    let pack_dir = w.store().join(PACK_DIR);
+    fs::create_dir_all(&pack_dir).unwrap();
+    if later_pack {
+        let (mut later, mut later_name) = encode_pack(&[(&expected, 2)]);
+        // The reader visits packs in filename order.
+        if later_name < first_name {
+            std::mem::swap(&mut first, &mut later);
+            std::mem::swap(&mut first_name, &mut later_name);
+        }
+        assert!(first_name < later_name);
+        fs::write(pack_dir.join(format!("{later_name}.pack")), later).unwrap();
+        fs::remove_file(loose).unwrap();
+    }
+    first[(HEADER_LEN + ENTRY_HEADER_LEN) as usize] ^= 1;
+    fs::write(pack_dir.join(format!("{first_name}.pack")), first).unwrap();
+    expected
+}
+
 pub fn swap_cached_git_blobs(w: &World) {
     edit_git_cache(w, |doc| {
         // `<mode> <type> <oid>\t<path>`, unquoted with -z.

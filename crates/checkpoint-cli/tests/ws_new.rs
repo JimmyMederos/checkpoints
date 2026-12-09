@@ -577,6 +577,27 @@ fn a_damaged_store_blob_never_reaches_a_fresh_workspace() {
     assert_eq!(w.records().len(), 1);
 }
 
+#[test]
+fn a_fresh_workspace_skips_a_damaged_pack_for_a_healthy_copy() {
+    for later_pack in [false, true] {
+        let w = World::new("pack-fallback");
+        let address = support::commit_large_blob(&w);
+        w.new_ws(&["seed", "--no-sync"]);
+        let expected = support::plant_damaged_pack(&w, &address, later_pack);
+
+        let doc = w.new_ws(&["second", "--no-sync"]);
+        assert_eq!(method(&doc), "fast");
+        assert_eq!(
+            get(&doc, &["imported"]),
+            &checkpoint_format::JsonValue::Bool(false)
+        );
+        assert_eq!(
+            fs::read(w.ws("second").join("large.bin")).unwrap(),
+            expected
+        );
+    }
+}
+
 /// Finding 5: every branch `git worktree add -b` would refuse is refused
 /// before anything is written, loose or packed.
 #[test]

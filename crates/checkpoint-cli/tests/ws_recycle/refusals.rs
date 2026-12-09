@@ -37,6 +37,35 @@ fn a_wrong_git_blob_leaves_the_recycled_workspace_untouched() {
     assert_recycle_refuses_bad_blob(&w, &ws, "ws/new-content-mismatch");
 }
 
+#[test]
+fn a_recycled_workspace_skips_a_damaged_pack_for_a_healthy_copy() {
+    if !sudo_ok("a_recycled_workspace_skips_a_damaged_pack_for_a_healthy_copy") {
+        return;
+    }
+    for later_pack in [false, true] {
+        let (w, c1, _) = world("recycle-pack-fallback");
+        let ws = agent_day(&w, "agent-1", &c1);
+        let address = support::commit_large_blob(&w);
+        ok(&w, &["ws", "new", "seed", "--no-sync"]);
+        let expected = support::plant_damaged_pack(&w, &address, later_pack);
+
+        let doc = ok(
+            &w,
+            &[
+                "ws",
+                "new",
+                "a2",
+                "--recycle-from",
+                "agent-1",
+                "--sudo-scan",
+            ],
+        );
+        assert_eq!(text(&doc, &["action"]), "recycled");
+        assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
+        assert_eq!(fs::read(ws.join("large.bin")).unwrap(), expected);
+    }
+}
+
 fn assert_recycle_refuses_bad_blob(w: &World, ws: &Path, code: &str) {
     let before = snapshot(ws);
     let records = w.records().len();
