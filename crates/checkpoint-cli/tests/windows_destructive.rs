@@ -147,7 +147,9 @@ fn an_ignored_junction_allows_save_and_a_take_that_selects_a_sibling() {
             &project,
             &["fork", "main", "before-junction", "--yes"],
         ));
-        let link = project.join(junction_at);
+        let link = junction_at
+            .split('/')
+            .fold(project.clone(), |path, part| path.join(part));
         std::fs::remove_file(project.join(&below_junction)).unwrap();
         std::fs::remove_dir(&link).unwrap();
         std::fs::write(project.join(".ckptignore"), ignore).unwrap();
