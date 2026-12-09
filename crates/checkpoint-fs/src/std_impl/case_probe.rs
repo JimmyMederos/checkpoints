@@ -4,6 +4,18 @@
 //! lookups and directory listings agree across an undisturbed probe window.
 //! Any inconsistency skips to the next pure-ASCII candidate, falling back to
 //! `None` (callers treat `None` as possibly folding).
+//!
+//! Known limit: "undisturbed" is judged from timestamps and identities, so a
+//! change made entirely inside one timestamp tick, to a directory and entry
+//! already stamped in that tick, is invisible. A writer that unlinks a name
+//! before every flipped lookup and recreates it with the same inode number
+//! afterwards can make a folding directory read as exact; a transient
+//! case-flipped hard link can make an exact one read as folding (the safe
+//! direction). Ordinary save patterns (atomic rename, in-place overwrite,
+//! backup-rename, a single unlink and create) are caught. The exact answer is
+//! only trusted on Linux xfs, zfs, overlayfs and ecryptfs, and on macOS only
+//! when `fpathconf` fails; elsewhere a flag, the filesystem type or `fpathconf`
+//! answers first.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
