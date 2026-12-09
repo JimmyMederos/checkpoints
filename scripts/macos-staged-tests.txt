@@ -42,7 +42,7 @@ checkpoint-capture state_lane 10
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10
 checkpoint-cas packs 14
-checkpoint-store lib 113
+checkpoint-store lib 114
 checkpoint-store history_barrier 1
 checkpoint-store lock 11
 checkpoint-store lock_guard 4
@@ -67,6 +67,7 @@ checkpoint-cli macos_scope 10
 # Also exercises the exFAT store admission, reads, and cross-volume saves.
 checkpoint-cli macos_restore_scope 14
 checkpoint-cli macos_history_scope 4
+checkpoint-cli macos_gc 10
 checkpoint-cli macos_ws_registry 8
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1

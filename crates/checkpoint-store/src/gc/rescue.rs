@@ -204,6 +204,25 @@ fn current_name(store: &StoreReader) -> Result<Option<String>, CheckpointError> 
     }
 }
 
+fn protected_heads(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+) -> Result<(Option<String>, Vec<String>), CheckpointError> {
+    let current = current_name(store)?;
+    let in_flight = intent_rescue_heads(authority)?;
+    // An alias must be detected before closing heads. Otherwise removal
+    // could turn an aliased current or restore reference into an absent
+    // head before the mark has a chance to refuse it.
+    if cfg!(target_os = "macos") {
+        for name in current.iter().chain(&in_flight) {
+            store.heads.exists(name).map_err(|error| {
+                error.into_checkpoint("check a protected head for rescue retention")
+            })?;
+        }
+    }
+    Ok((current, in_flight))
+}
+
 const DAY_MS: f64 = 86_400_000.0;
 
 /// When a workspace rescue began its retention: `reclaimed_at`, else
@@ -250,17 +269,16 @@ pub(crate) fn plan_with_pins(
 ) -> Result<RescuePlan, CheckpointError> {
     let listed = store
         .heads
-        .list()
+        .list_with_filenames()
         .map_err(|error| error.into_checkpoint("list heads for rescue retention"))?;
-    let current = current_name(store)?;
-    let in_flight = intent_rescue_heads(authority)?;
+    let (current, in_flight) = protected_heads(authority, store)?;
     let mut stamped = 0_usize;
     let mut workspace_stamped = 0_usize;
     let mut workspace_retained = 0_usize;
     let mut outside_bound = Vec::new();
     let mut eligible: Vec<CloseCandidate> = Vec::new();
     let mut aged: Vec<CloseCandidate> = Vec::new();
-    for head in &listed {
+    for (filename, head) in &listed {
         let Some(object) = head.as_object() else {
             continue;
         };
@@ -268,6 +286,18 @@ pub(crate) fn plan_with_pins(
         let Some(name) = object.get("name").and_then(JsonValue::as_str) else {
             continue;
         };
+        if cfg!(target_os = "macos")
+            && head_filename(name).is_ok_and(|expected| expected != *filename)
+        {
+            return Err(refusal(
+                "head/name-alias",
+                format!("head {name:?} is stored under a different filename, {filename:?}"),
+                JsonObject::from([
+                    ("name", JsonValue::from(name)),
+                    ("file", JsonValue::from(filename.as_str())),
+                ]),
+            ));
+        }
         if object.get("rescue") != Some(&JsonValue::Bool(true)) {
             if name.starts_with("pre-") {
                 outside_bound.push(OutsideBound {

@@ -98,14 +98,7 @@ fn rewrite_affected_packs(
         ])));
     }
     write_rows(authority, &format!("gc/{run}/packs.jsonl"), &rows)?;
-    let publisher = crate::publish::Publisher::open(root)?;
-    if publisher.rooted().identity() != authority.identity() {
-        return Err(refusal(
-            "fs/root-identity-changed",
-            "the store root changed while GC prepared its pack rewrite",
-            JsonObject::from([("path", JsonValue::from(root.display().to_string()))]),
-        ));
-    }
+    let publisher = crate::publish::Publisher::from_authority(root, authority)?;
     for (&pack, drop) in drops {
         authority.revalidate_binding()?;
         let planned = &plan.packs[pack];

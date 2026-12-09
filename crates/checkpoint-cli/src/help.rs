@@ -978,10 +978,10 @@ be empty or absent; without it a temporary directory is used and removed
         about: "\
 Without --yes this is a PREVIEW: its first line says so, it deletes
 nothing, and its last line says how many objects and bytes `ckpt gc --yes`
-would free. With --yes it deletes objects
-that no head, undo history or recent save reaches. Safety heads older than
-the retention bound are closed (only the name goes; their content is
-collected once nothing else reaches it).",
+would free. With --yes it deletes objects that no head, undo history or
+recent save reaches. It closes safety heads beyond their retention bound
+and collects their content once nothing else reaches it. On macOS, --yes
+requires an APFS store. A preview can read a store on another filesystem.",
         flags: &[
             ("--yes", "actually delete (without it, gc only previews)"),
             ("--dry-run", "the default; accepted for clarity"),

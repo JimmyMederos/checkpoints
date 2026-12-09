@@ -657,7 +657,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `syncfs`
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
   no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
-  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`,
+  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`, `gc`,
   the reading verbs, plain `ws list`, exact-name-or-ID `ws path`
   and `ws release` with optional `--undo`. Release writes the ready workspace's
   registry record under the store lock through a held APFS authority. Git
@@ -673,7 +673,9 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   case-sensitive APFS volumes, including `cli/tests/macos_scope.rs` (a disk
   image mounted inside the project, before or during the save, is not
   saved), `cli/tests/macos_restore_scope.rs` (late mount and non-APFS
-  restore refusals, previews and recovery) and `cli/tests/macos_ws_registry.rs`
+  restore refusals, previews and recovery), `cli/tests/macos_gc.rs` (collection,
+  crash recovery, rescue retention, and mount and filesystem refusals),
+  and `cli/tests/macos_ws_registry.rs`
   (workspace admission, record and marker health, and registry-only release).
   `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
   on macOS too (HAZARDS M5).
