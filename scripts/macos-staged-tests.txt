@@ -16,7 +16,7 @@ checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 10
 checkpoint-fs name_semantics 7
 checkpoint-fs macos_name_admission 4
-checkpoint-fs lib 66
+checkpoint-fs lib 74
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
 checkpoint-fs removal_witness 7
@@ -25,6 +25,7 @@ checkpoint-fs publication_identity 1
 checkpoint-fs public_contract 5
 checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5
+checkpoint-fs rooted_names 5
 # Native exFAT checks exercise name planning and the pre-rescue refusal.
 checkpoint-reconcile macos_restore_names 10
 checkpoint-reconcile macos_restore_durability 14

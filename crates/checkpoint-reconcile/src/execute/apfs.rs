@@ -445,7 +445,7 @@ impl<'a> EffectPaths<'a> {
                         self.check_path(planned, true, Some(held)).map(drop)
                     }
                     DestinationCheckPoint::Staging(dir, _, WriteStagingPhase::Created) => {
-                        held.staging_created(self.root, dir);
+                        held.staging_created(dir);
                         Ok(())
                     }
                     DestinationCheckPoint::Staging(
