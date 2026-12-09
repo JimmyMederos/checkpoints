@@ -157,6 +157,21 @@ fn a_refused_verb_needs_no_store() {
 }
 
 #[test]
+fn holder_scan_setup_refuses_before_printing_install_commands() {
+    let scratch = Scratch::new("holder-scan-setup");
+    let outcome = ckpt(&scratch.0, &["ws", "setup-holder-scan"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert!(outcome.stdout.is_empty(), "{}", outcome.stdout);
+    assert!(
+        outcome
+            .stderr
+            .contains("REFUSED [cli/unsupported-on-macos]"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+#[test]
 fn a_volume_mounted_inside_the_project_is_not_saved_and_save_says_so() {
     if std::env::var_os("CKPT_TEST_HDIUTIL").is_none_or(|v| v != "1") {
         println!(
