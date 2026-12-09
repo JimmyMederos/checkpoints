@@ -20,9 +20,12 @@ is refused.
 ## Prepare the project
 
 Build `ckpt` using the [installation instructions](../README.md#install).
-For `--sudo-scan`, use the narrowly scoped
-[holder-scan helper](CLI.md#installing-the-holder-scan-helper); the command
-uses noninteractive sudo and refuses when it cannot inspect required processes.
+Run `ckpt ws setup-holder-scan` to print the installation commands and the
+sudoers entry for the [holder-scan helper](CLI.md#installing-the-holder-scan-helper).
+After following the instructions, run the setup command again to check
+passwordless access. Then pass `--sudo-scan` when recycling or reclaiming
+stale workspaces. A scan that cannot inspect a required process reports
+cannot tell.
 
 From the disposable clone, initialize a store if it does not have one:
 

@@ -478,7 +478,7 @@ impl<D: DirHandle> RootedDir<D> {
         let mut buf = [0u8; STREAM_CHUNK];
         let mut total: u64 = 0;
         loop {
-            let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+            let n = read_chunk(&mut file, &mut buf).map_err(|e| io_err(e, "read", rel))?;
             if n == 0 {
                 break;
             }
@@ -491,6 +491,15 @@ impl<D: DirHandle> RootedDir<D> {
                 .map_err(|e| io_err(e, "consume", rel))?;
         }
         Ok(Some(StreamOutcome { bytes: total }))
+    }
+}
+
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 
@@ -514,7 +523,7 @@ pub(super) fn stream_hash_under_budget(
     let mut buf = [0u8; STREAM_CHUNK];
     let mut total: u64 = 0;
     loop {
-        let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+        let n = read_chunk(file, &mut buf).map_err(|e| io_err(e, "read", rel))?;
         if n == 0 {
             break;
         }
@@ -540,5 +549,46 @@ impl Write for HashSink<'_> {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_read_retries_interrupted_but_returns_other_errors() {
+        struct ScriptedReader {
+            interruptions: usize,
+            result: io::Result<&'static [u8]>,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interruptions > 0 {
+                    self.interruptions -= 1;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match &mut self.result {
+                    Ok(bytes) => bytes.read(buf),
+                    Err(err) => Err(err.kind().into()),
+                }
+            }
+        }
+
+        let mut buf = [0; 8];
+        let mut reader = ScriptedReader {
+            interruptions: 2,
+            result: Ok(b"ok"),
+        };
+        assert_eq!(read_chunk(&mut reader, &mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ok");
+
+        let mut reader = ScriptedReader {
+            interruptions: 1,
+            result: Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let err = read_chunk(&mut reader, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

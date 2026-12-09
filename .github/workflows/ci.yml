@@ -119,6 +119,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             strace btrfs-progs dosfstools e2fsprogs
           sudo -n true
+      - name: Install the holder-scan helper on the test VM
+        run: |
+          cargo build --locked -p checkpoint-holder-scan --bin ckpt-holder-scan
+          sudo -n install -d -o root -g root -m 0755 /usr/local/libexec
+          sudo -n install -o root -g root -m 0755 \
+            target/debug/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
       - name: Test scratch on tmpfs, as on the machines that qualified the suite
         # Tests put their scratch in /tmp/ckpt-tests (.cargo/config.toml).
         # mapped_capture keeps a page of a mapped file dirty for seconds; on
@@ -181,13 +187,8 @@ jobs:
       - name: Fail if any test skipped
         shell: bash
         run: |
-          # `SKIP name:` / `SKIP:` as well as `SKIPPED (` and `SKIPPED name:`
-          # (#75). `SKIP-BY-GIT` (the resume matrix's deliberate git
-          # fallbacks) and `SKIP-LOUD` (no gitread corpora here) are allowed.
-          if grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]" test.log; then
-            echo "::error::a test printed a skip marker; the privileged tests must run in CI"
-            exit 1
-          fi
+          scripts/test-ci-log.sh
+          scripts/check-test-log.sh no-skips test.log
           # The privileged tests must have run and passed, not merely exist.
           for t in \
             a_real_same_device_bind_mount_is_found_by_every_layer_but_the_device \
@@ -234,11 +235,7 @@ jobs:
           cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
       - name: Fail if any test skipped
         shell: bash
-        run: |
-          if sed -E 's/\x1b\[[0-9;]*m//g; s/\r$//' test.log | grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]"; then
-            echo "::error::a test printed a skip marker on Windows"
-            exit 1
-          fi
+        run: scripts/check-test-log.sh no-skips test.log
       - name: List the failing tests in the step summary
         if: always()
         shell: bash
@@ -293,11 +290,7 @@ jobs:
             execute::apfs::tests:: 2>&1 | tee -a test.log || status=1
           exit $status
       - name: Fail if any test skipped
-        run: |
-          if grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]" test.log; then
-            echo "::error::a test printed a skip marker on macOS"
-            exit 1
-          fi
+        run: scripts/check-test-log.sh no-skips test.log
 
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
   # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel

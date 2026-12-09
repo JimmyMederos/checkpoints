@@ -214,10 +214,6 @@ fn current_uid() -> Option<u32> {
     checkpoint_fs::account::effective_uid()
 }
 
-// "Is this path the tree or under it" and "the path column of a maps line"
-// are shared with the privileged helper, so both scans judge holds alike.
-use checkpoint_holder_scan::{map_path, under};
-
 #[cfg(target_os = "linux")]
 fn scan_processes(tree: &Path, activity: &mut Activity) {
     use checkpoint_holder_scan::Judgement;
@@ -283,36 +279,8 @@ fn command_of(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// What `sudo -n` prints for each pid: `pid NUL kind NUL text NUL`, where
-/// kind is `cwd`, `root`, `fd` (one record per descriptor) or `maps` (the
-/// whole file), for EVERY thread under `/proc/<pid>/task` (a thread can
-/// have a cwd, root or descriptor table of its own, and a leader that
-/// exited first leaves `/proc/<pid>/cwd` gone while its threads run on; an
-/// empty `maps`, a thread past `exit_mm`, is not printed), then `clear` once
-/// the pid has been looked at. Only reads: `readlink` and `cat` on `/proc`.
-/// A pid that exits before it is looked at prints nothing. The
-/// `ckpt-holder-scan` helper replaces this where it is installed.
-const SUDO_SCAN: &str = r#"for p in "$@"; do
-d=/proc/$p
-[ -d "$d" ] || continue
-for t in "$d"/task/*; do
-for k in cwd root; do l=$(readlink "$t/$k") && printf '%s\0%s\0%s\0' "$p" "$k" "$l"; done
-for f in "$t"/fd/*; do l=$(readlink "$f") && printf '%s\0fd\0%s\0' "$p" "$l"; done
-m=$(cat "$t/maps") && [ -n "$m" ] && printf '%s\0maps\0%s\0' "$p" "$m"
-done
-printf '%s\0clear\0\0' "$p"
-done"#;
-
-/// The path a helper verdict carries, or a placeholder when it did not
-/// show one (the process runs setgid or holds capabilities).
 #[cfg(target_os = "linux")]
-fn shown_or_hidden(text: &[u8]) -> &[u8] {
-    if text.is_empty() {
-        b"(path not shown)"
-    } else {
-        text
-    }
-}
+const SUDO_PATH: &str = "/usr/bin/sudo";
 
 /// Where `ckpt-holder-scan` (crates/checkpoint-holder-scan) is installed
 /// unless `CKPT_HOLDER_SCAN` names another path.
@@ -325,8 +293,7 @@ pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
 /// could replace would be a way to run anything as root, and any other
 /// root-owned program (a shell, an interpreter) handed pids as arguments
 /// would do something else entirely, so one that fails these checks is not
-/// used (the shell scan is, and a sudoers rule that allows only the helper
-/// refuses that: cannot tell).
+/// used and the scan stays cannot tell.
 #[cfg(target_os = "linux")]
 fn trusted_helper() -> Option<std::path::PathBuf> {
     let path = std::env::var_os("CKPT_HOLDER_SCAN")
@@ -378,6 +345,42 @@ fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// Check the default helper and its sudo authorization without prompting.
+#[cfg(target_os = "linux")]
+pub fn check_holder_scan_setup() -> Result<(), String> {
+    let path = trusted_helper_at(PathBuf::from(HOLDER_SCAN_PATH))
+        .ok_or_else(|| format!("no trusted helper at {HOLDER_SCAN_PATH}"))?;
+    // Listing depends on sudoers' list policy. Also verify the helper runs
+    // without a password, ignoring any cached sudo credentials.
+    for (flags, check) in [
+        (&["-n", "-l", "--"][..], "sudo -n -l"),
+        (&["-n", "-k", "--"][..], "passwordless helper invocation"),
+    ] {
+        let mut command = std::process::Command::new(SUDO_PATH);
+        command
+            .args(flags)
+            .arg(&path)
+            .arg("--help")
+            .stdin(std::process::Stdio::null());
+        let output = crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
+            .map_err(|err| err.reason(check))?;
+        if !output.status.success() {
+            let why = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "{check} failed ({}): {}",
+                output.status,
+                why.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_holder_scan_setup() -> Result<(), String> {
+    Err("process inspection is only available on Linux".to_string())
+}
+
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
 /// password prompt). Each one inspected leaves `unreadable_processes`, and
 /// becomes a holder if it holds the tree. `Err` when sudo is not available
@@ -388,20 +391,18 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
     if activity.unreadable_processes.is_empty() {
         return Ok(());
     }
-    let mut command = std::process::Command::new("sudo");
-    command.arg("-n");
-    match trusted_helper() {
-        // The fixed helper a sudoers rule can allow on its own.
-        // It answers with verdicts for the given tree.
-        Some(helper) => {
-            command.arg("--").arg(helper).arg("--tree").arg(tree);
-        }
-        // No helper installed: the shell scan, which only a sudoers rule
-        // allowing `/bin/sh` (in practice `ALL`) lets through.
-        None => {
-            command.arg("/bin/sh").arg("-c").arg(SUDO_SCAN).arg("sh");
-        }
-    }
+    let setup = |why| format!("{why}. See `ckpt ws setup-holder-scan`.");
+    let helper = trusted_helper().ok_or_else(|| {
+        setup(format!(
+            "a trusted ckpt-holder-scan helper is required at {HOLDER_SCAN_PATH}"
+        ))
+    })?;
+    let mut command = std::process::Command::new(SUDO_PATH);
+    command
+        .args(["-n", "--"])
+        .arg(helper)
+        .arg("--tree")
+        .arg(tree);
     command
         .args(
             activity
@@ -410,77 +411,76 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
                 .map(|(pid, _)| pid.to_string()),
         )
         .stdin(std::process::Stdio::null());
-    // A sudo that does not answer in time is stopped: the scan failed, so
-    // the processes stay uninspected (cannot tell).
-    let out = crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
-        .map_err(|err| err.reason("sudo"))?;
-    if !out.status.success() && out.stdout.is_empty() {
+    apply_successful_scan(
+        &mut command,
+        crate::git::subprocess_timeout_secs(),
+        activity,
+    )
+    .map_err(setup)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_successful_scan(
+    command: &mut std::process::Command,
+    timeout_secs: u64,
+    activity: &mut Activity,
+) -> Result<(), String> {
+    let out = crate::git::output_within(command, timeout_secs).map_err(|err| err.reason("sudo"))?;
+    if !out.status.success() {
         return Err(format!(
-            "sudo -n refused (a password is needed, or sudo is not allowed): {}",
+            "sudo -n holder scan failed ({}): {}",
+            out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    apply_scan_output(tree, &out.stdout, activity);
+    apply_scan_output(&out.stdout, activity);
     Ok(())
 }
 
-/// Fold the privileged scan's records (the helper's verdicts or the shell
-/// scan's raw links) into `activity`. A pid that printed nothing and still
-/// runs stays uninspected: cannot tell, never clear.
+/// Only a complete verdict from the helper can answer for a live pid.
+/// Older helpers included a path in the third field. Discard it.
 #[cfg(target_os = "linux")]
-fn apply_scan_output(tree: &Path, stdout: &[u8], activity: &mut Activity) {
-    use std::os::unix::ffi::OsStrExt;
-    let tree_bytes = tree.as_os_str().as_bytes();
-    let mut fields = stdout.split(|b| *b == 0);
-    let mut seen: Vec<u32> = Vec::new();
-    let mut holds: Vec<(u32, &'static str, String)> = Vec::new();
-    while let (Some(pid), Some(kind), Some(text)) = (fields.next(), fields.next(), fields.next()) {
+fn apply_scan_output(stdout: &[u8], activity: &mut Activity) {
+    let mut fields = stdout.split(|b| *b == 0).peekable();
+    let mut verdicts = std::collections::HashMap::new();
+    while let (Some(pid), Some(kind), Some(_)) = (fields.next(), fields.next(), fields.next()) {
+        if fields.peek().is_none() {
+            break; // The final field did not end in a NUL.
+        }
         let Some(pid) = std::str::from_utf8(pid)
             .ok()
             .and_then(|p| p.parse::<u32>().ok())
         else {
             continue;
         };
-        if !seen.contains(&pid) {
-            seen.push(pid);
-        }
-        let hit: Option<(&'static str, &[u8])> = match kind {
-            // The helper's verdicts. A path it does not show (a setgid or
-            // capability process) is reported as such.
+        let how = match kind {
             b"clear" => None,
-            b"hold-cwd" => Some(("cwd", shown_or_hidden(text))),
-            b"hold-root" => Some(("root", shown_or_hidden(text))),
-            b"hold-fd" => Some(("fd", shown_or_hidden(text))),
-            b"hold-map" => Some(("map", shown_or_hidden(text))),
-            // The shell scan's raw records, judged here.
-            b"cwd" => under(tree_bytes, text).then_some(("cwd", text)),
-            b"root" => under(tree_bytes, text).then_some(("root", text)),
-            b"fd" => under(tree_bytes, text).then_some(("fd", text)),
-            b"maps" => text
-                .split(|b| *b == b'\n')
-                .filter_map(map_path)
-                .find(|path| under(tree_bytes, path))
-                .map(|path| ("map", path)),
-            _ => None,
+            b"hold-cwd" => Some("cwd"),
+            b"hold-root" => Some("root"),
+            b"hold-fd" => Some("fd"),
+            b"hold-map" => Some("map"),
+            _ => continue,
         };
-        if let Some((how, path)) = hit {
-            if !holds.iter().any(|(p, _, _)| *p == pid) {
-                holds.push((pid, how, String::from_utf8_lossy(path).into_owned()));
-            }
-        }
+        verdicts.insert(pid, how);
     }
     let mut still = Vec::new();
     for (pid, command) in std::mem::take(&mut activity.unreadable_processes) {
-        if let Some((_, how, path)) = holds.iter().find(|(p, _, _)| *p == pid) {
-            activity.holders.push(Holder {
+        match verdicts.get(&pid) {
+            Some(Some(how)) => activity.holders.push(Holder {
                 pid,
                 command,
                 how,
-                path: path.clone(),
-            });
-        } else if !seen.contains(&pid) && Path::new(&format!("/proc/{pid}")).exists() {
-            // Printed nothing yet still running: still unknown.
-            still.push((pid, command));
+                path: "(path not shown)".to_string(),
+            }),
+            Some(None) => {}
+            None => {
+                let proc_dir = format!("/proc/{pid}");
+                let gone = std::fs::metadata(proc_dir)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+                if !gone {
+                    still.push((pid, command));
+                }
+            }
         }
     }
     activity.unreadable_processes = still;
@@ -538,7 +538,7 @@ pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'s
         return Some((
             format!(
                 "whether anything is using it cannot be told ({} uninspectable processes: {}; {} \
-                 unreadable entries); --sudo-scan reads the processes",
+                 unreadable entries). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
                 seen.unreadable_processes.len(),
                 names.join(", "),
                 seen.unreadable
@@ -555,11 +555,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn an_incomplete_pid_record_leaves_it_unknown() {
+        let pid = std::process::id();
+        let pending = vec![(pid, "agent".to_string())];
+        let mut activity = Activity {
+            unreadable_processes: pending.clone(),
+            ..Activity::default()
+        };
+        let partial = format!("{pid}\0clear\0");
+        apply_scan_output(partial.as_bytes(), &mut activity);
+        assert_eq!(activity.unreadable_processes, pending);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn scan_records_make_holders_clear_pids_or_leave_them_unknown() {
         // Pids that are certainly running: this test process and its parent.
         let me = std::process::id();
         let parent = std::os::unix::process::parent_id();
-        let tree = Path::new("/w/agent");
         let mut activity = Activity {
             unreadable_processes: vec![
                 (me, "a".to_string()),
@@ -571,7 +584,7 @@ mod tests {
         // The helper: `me` holds the tree (path not shown), `parent` printed
         // nothing; the gone pid printed nothing and no longer runs.
         let out = format!("{me}\0hold-fd\0\0");
-        apply_scan_output(tree, out.as_bytes(), &mut activity);
+        apply_scan_output(out.as_bytes(), &mut activity);
         assert_eq!(activity.holders.len(), 1);
         assert_eq!(activity.holders[0].pid, me);
         assert_eq!(activity.holders[0].how, "fd");
@@ -581,14 +594,14 @@ mod tests {
             vec![(parent, "b".to_string())]
         );
 
-        // `clear` takes a pid off the unknown list; the shell scan's raw
-        // records are judged here.
+        // A complete `clear` takes a pid off the unknown list. A path
+        // supplied by an older helper is discarded.
         let mut activity = Activity {
             unreadable_processes: vec![(me, "a".to_string()), (parent, "b".to_string())],
             ..Activity::default()
         };
-        let out = format!("{me}\0clear\0\0{parent}\0cwd\0/w/agent/src\0");
-        apply_scan_output(tree, out.as_bytes(), &mut activity);
+        let out = format!("{me}\0clear\0\0{parent}\0hold-cwd\0/w/agent/src\0");
+        apply_scan_output(out.as_bytes(), &mut activity);
         assert!(activity.unreadable_processes.is_empty());
         assert_eq!(activity.holders.len(), 1);
         assert_eq!(
@@ -597,8 +610,27 @@ mod tests {
                 activity.holders[0].how,
                 activity.holders[0].path.as_str()
             ),
-            (parent, "cwd", "/w/agent/src")
+            (parent, "cwd", "(path not shown)")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_or_timed_out_scan_leaves_every_pid_unknown() {
+        let pid = std::process::id();
+        let pending = vec![(pid, "agent".to_string())];
+        for ending in ["exit 2", "exec sleep 30"] {
+            let mut activity = Activity {
+                unreadable_processes: pending.clone(),
+                ..Activity::default()
+            };
+            let script = format!("printf '%s\\0clear\\0\\0' {pid}; {ending}");
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", &script]);
+            assert!(apply_successful_scan(&mut command, 1, &mut activity).is_err());
+            assert_eq!(activity.unreadable_processes, pending);
+            assert!(activity.holders.is_empty());
+        }
     }
 
     #[cfg(target_os = "linux")]

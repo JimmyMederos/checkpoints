@@ -56,6 +56,8 @@ cargo build --release -p checkpoint-cli -p checkpoint-recover
 
 `cargo build --profile dist ...` produces smaller, stripped binaries for
 distribution. Run the test suite with `cargo test --workspace`.
+Linux tests that use `--sudo-scan` require the installed helper. See
+[Installing the holder-scan helper](docs/CLI.md#installing-the-holder-scan-helper).
 
 ## Quick start
 

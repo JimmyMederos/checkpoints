@@ -152,15 +152,15 @@ pub fn nested_mounts(root: &Path) -> Result<Vec<String>, MountTableError> {
 #[cfg(target_os = "linux")]
 pub fn can_refuse_to_cross_mounts() -> bool {
     use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
-    use rustix::io::Errno;
+    use rustix::io::{retry_on_intr, Errno};
     !matches!(
-        openat2(
+        retry_on_intr(|| openat2(
             CWD,
             ".",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::NO_XDEV,
-        ),
+        )),
         Err(Errno::NOSYS | Errno::PERM)
     )
 }
@@ -214,8 +214,8 @@ pub fn nested_mounts(_root: &Path) -> Result<Vec<String>, MountTableError> {
 #[cfg(target_os = "linux")]
 pub fn path_is_mount_root(path: &Path) -> std::io::Result<Option<bool>> {
     use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags, CWD};
-    use rustix::io::Errno;
-    match statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE) {
+    use rustix::io::{retry_on_intr, Errno};
+    match retry_on_intr(|| statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE)) {
         Ok(stx) => Ok(stx
             .stx_attributes_mask
             .contains(StatxAttributes::MOUNT_ROOT)
