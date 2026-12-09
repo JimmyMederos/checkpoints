@@ -701,8 +701,9 @@ fn double_crash_case(seam: &str, scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` truncates the old
-/// pack before any `swept.jsonl` rows are written. After cold recovery closes
+/// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` finishes the old
+/// pack's staged removal (swapping a 0-byte marker over it) before any
+/// `swept.jsonl` rows are written. After cold recovery closes
 /// the interrupted run, a withheld record naming one of the dropped packed
 /// blobs must verify as `retired` (store `intact`), never `damaged` — both
 /// while the run directory stays and after receipt retention prunes it into
@@ -806,7 +807,7 @@ fn pack_provenance_case() {
         "store starts intact: {before:?}"
     );
 
-    // Crash after truncating the old pack and before writing swept.jsonl rows.
+    // Crash after finishing the old pack's staged removal and before writing swept.jsonl rows.
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--probe", root.to_str().unwrap()])
         .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")

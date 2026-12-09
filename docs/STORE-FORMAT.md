@@ -971,7 +971,8 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
   with a witnessed no-replace rename. Receipts stay per object; `gc/<run>/packs.jsonl`
   also records each replaced pack's `dropped` blob hashes so recovery after a
-  crash between truncating an old pack and writing `swept.jsonl`
+  crash between finishing an old pack's staged removal (swapping a 0-byte marker
+  over it) and writing `swept.jsonl`
   (`gc:pack-old-removed-rows-unwritten`) reconciles the missing `swept.jsonl`
   rows for dropped objects no longer on disk before the run is closed or pruned
   into `gc/receipt-overflow.jsonl`. A survivor that

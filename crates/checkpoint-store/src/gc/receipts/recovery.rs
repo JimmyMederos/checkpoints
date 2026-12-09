@@ -254,7 +254,7 @@ pub(crate) fn recover_pending_transitions(
                 .map_err(|e| checkpoint_fs::error::io(e, "fstat", &staged_rel))?
                 .len();
             if len == 0 {
-                // Finished (truncated) transition: nothing to put back, but
+                // Finished (0-byte marker) transition: nothing to put back, but
                 // record the dropped objects so recovery preserves their
                 // swept provenance.
                 if !pack.dropped.is_empty() {
@@ -571,7 +571,7 @@ pub(crate) fn recover_pending_transitions(
 }
 
 /// Write `checkpoint-gc-swept` (`present: true`) rows for objects whose
-/// removal transition finished (truncated to 0 bytes) before the interrupted
+/// removal transition finished (replaced by a 0-byte marker) before the interrupted
 /// run recorded them in `swept.jsonl` and that are no longer present on disk.
 /// Idempotent across repeated crashes and never claims an object that is still
 /// present (for example in another restored pack or a fresh save).

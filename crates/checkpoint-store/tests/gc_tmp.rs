@@ -155,7 +155,7 @@ fn a_leftover_swept_husk_is_reclaimed_not_skipped() {
     let empty_husk = "swept-1a2b-0123456789abcdef.tmp";
     let nonempty_husk = "swept-1a2b-fedcba9876543210.tmp";
     std::fs::write(tmp.join(empty_husk), b"").unwrap();
-    std::fs::write(tmp.join(nonempty_husk), b"interrupted before truncate").unwrap();
+    std::fs::write(tmp.join(nonempty_husk), b"interrupted before marker swap").unwrap();
 
     let preview = gc(&root, false, FAR_FUTURE);
     let preview_report = cleanup(&preview.payload).expect("preview finds swept husks");
