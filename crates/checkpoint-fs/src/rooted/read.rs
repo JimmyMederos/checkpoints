@@ -6,7 +6,7 @@ use checkpoint_format::CheckpointError;
 use crate::backend::{DirEntryInfo, DirHandle, EntryKind, EntryMeta};
 use crate::budget::ByteBudget;
 use crate::error::{budget_exceeded, io as io_err, type_mismatch};
-use crate::path::validate_rel_path;
+use crate::path::{validate_child_name, validate_rel_path};
 
 use super::{is_absent, nofollow_refused, posix_slashed, RootedDir, StreamOutcome, STREAM_CHUNK};
 
@@ -269,6 +269,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
+        validate_walk_name(rel, name)?;
         // An authority told to refuse mount crossing observes that way too:
         // a late mount is not entered by a read any more than by a write.
         let opened = if self.no_cross_mounts {
@@ -298,6 +299,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
+        validate_walk_name(rel, name)?;
         match parent.open_subdir_no_xdev(OsStr::new(name)) {
             Ok(child) => {
                 self.check_not_forbidden(&child, rel)?;
@@ -313,6 +315,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Enumerate the directory `dir` (the one at `rel`) under a cardinality
     /// budget, incrementally, exactly as [`Self::read_dir_bounded`] does.
+    /// The listing uses only the handle. `rel` describes it in errors.
     pub fn walk_list(
         &self,
         dir: &D,
@@ -339,6 +342,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<EntryMeta>, CheckpointError> {
+        validate_walk_name(rel, name)?;
         #[cfg(feature = "test-dt-unknown")]
         if let Err(e) = crate::dt_unknown_test::before_metadata(rel) {
             if is_absent(&e) {
@@ -361,6 +365,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<String>, CheckpointError> {
+        validate_walk_name(rel, name)?;
         match dir.read_link(OsStr::new(name)) {
             Ok(target) => Ok(Some(posix_slashed(&target))),
             Err(e) if is_absent(&e) => Ok(None),
@@ -482,6 +487,11 @@ impl<D: DirHandle> RootedDir<D> {
         }
         Ok(Some(StreamOutcome { bytes: total }))
     }
+}
+
+fn validate_walk_name(rel: &str, name: &str) -> Result<(), CheckpointError> {
+    let parent_depth = rel.bytes().filter(|&byte| byte == b'/').count();
+    validate_child_name(rel, name, parent_depth)
 }
 
 /// Stream-hash an OPENED file handle to sha256 hex under `budget` (the

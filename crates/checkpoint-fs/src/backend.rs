@@ -190,11 +190,10 @@ pub struct NameSemantics {
     /// trailing dot or space) are refused; nothing else is (no collision or
     /// Win32-character refusals on what is most often a POSIX export).
     pub uncertain: bool,
-    /// CANNOT TELL, on a known type that can fold case without saying so per
-    /// directory (xfs ascii-ci, zfs casesensitivity, an overlay over either)
-    /// and whose directory gave the case probe nothing to answer with (empty,
-    /// no name with an ASCII letter, entries vanishing under it). The
-    /// boundaries fold; nothing is refused (these have no 8.3 names).
+    /// CANNOT TELL, on a known POSIX type where reading the casefold flag
+    /// failed unexpectedly or where a type that can fold without the flag
+    /// (xfs ascii-ci, zfs casesensitivity, an overlay over either) gave the
+    /// case probe no evidence. Boundaries fold without 8.3 alias refusals.
     pub may_fold_case: bool,
 }
 

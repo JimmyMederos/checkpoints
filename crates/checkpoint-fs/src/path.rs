@@ -122,6 +122,9 @@ fn validate_component(path: &str, component: &str, first: bool) -> Result<(), Ch
     if component == "." {
         return Err(path_invalid(path, "current-directory component"));
     }
+    if component.contains('/') {
+        return Err(path_invalid(path, "slash in component"));
+    }
     if component.contains('\\') {
         return Err(path_invalid(path, "backslash in component"));
     }

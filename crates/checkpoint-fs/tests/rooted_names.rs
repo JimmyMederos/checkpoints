@@ -1,0 +1,129 @@
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
+mod support;
+
+use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+use support::TempDir;
+
+#[test]
+fn staged_promotion_requires_one_destination_name() {
+    let base = TempDir::new("promote-name");
+    let root = PlatformRootedDir::open(base.path()).unwrap();
+    std::fs::create_dir(base.path().join("nested")).unwrap();
+    let options = PublishOptions::ATOMIC_ONLY;
+
+    for no_replace in [false, true] {
+        let staged = root
+            .stage_named_publication("tmp", "stage", b"bytes", options)
+            .unwrap();
+        let result = if no_replace {
+            staged.promote_noreplace("", "nested/final", options)
+        } else {
+            staged.promote("", "nested/final", options)
+        };
+        assert_eq!(result.unwrap_err().code, "fs/path-invalid");
+        assert!(!base.path().join("nested/final").exists());
+        assert!(!base.path().join("tmp/stage").exists());
+    }
+}
+
+#[test]
+fn durable_promote_requires_one_name_on_each_side() {
+    let base = TempDir::new("durable-promote-names");
+    let parent = base.path().join("parent");
+    std::fs::create_dir_all(parent.join("nested")).unwrap();
+    std::fs::write(parent.join("nested/stage"), b"nested").unwrap();
+    std::fs::write(parent.join("stage"), b"direct").unwrap();
+    let root = PlatformRootedDir::open(base.path()).unwrap();
+
+    for (staging, final_name) in [("nested/stage", "final"), ("stage", "nested/final")] {
+        let err = root
+            .durable_promote("parent", staging, final_name, PublishOptions::ATOMIC_ONLY)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/path-invalid");
+        assert_eq!(
+            std::fs::read(parent.join(staging)).unwrap(),
+            if staging == "stage" {
+                b"direct"
+            } else {
+                b"nested"
+            }
+        );
+        assert!(!parent.join(final_name).exists());
+    }
+}
+
+#[test]
+fn walking_refuses_names_outside_the_component_contract() {
+    let base = TempDir::new("walk-name");
+    let root = PlatformRootedDir::open(base.path()).unwrap();
+    std::fs::create_dir_all(base.path().join("parent/child")).unwrap();
+    let dir = root.walk_root().unwrap();
+    for name in [
+        "",
+        ".",
+        "..",
+        "parent/child",
+        r"parent\child",
+        "CoM1.txt",
+        "trailing.",
+    ] {
+        // The diagnostic path cannot vouch for the actual name.
+        let rel = "diagnostic";
+        for error in [
+            root.walk_open_dir(&dir, name, rel).err(),
+            root.walk_open_dir_no_xdev(&dir, name, rel).err(),
+            root.walk_metadata(&dir, name, rel).err(),
+            root.walk_read_link(&dir, name, rel).err(),
+        ] {
+            assert_eq!(
+                error.expect("invalid component accepted").code,
+                "fs/path-invalid",
+                "{name:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn child_roots_keep_the_parents_forbidden_identities() {
+    let base = TempDir::new("child-root-forbidden");
+    std::fs::create_dir_all(base.path().join("child/blocked")).unwrap();
+    let mut root = PlatformRootedDir::open(base.path()).unwrap();
+    let child_id = PlatformRootedDir::open(&base.path().join("child"))
+        .unwrap()
+        .identity();
+    let blocked_id = PlatformRootedDir::open(&base.path().join("child/blocked"))
+        .unwrap()
+        .identity();
+    root.forbid_identity(blocked_id);
+
+    let children = [
+        root.open_child_root("child"),
+        root.open_child_root_read("child"),
+        root.open_child_root_across_mounts("child", child_id),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root.open_child_root_no_xdev("child"),
+    ];
+    for child in children {
+        assert_eq!(
+            child.unwrap().read_dir("blocked").unwrap_err().code,
+            "fs/forbidden-identity"
+        );
+    }
+
+    root.forbid_identity(child_id);
+    let children = [
+        root.open_child_root("child"),
+        root.open_child_root_read("child"),
+        root.open_child_root_across_mounts("child", child_id),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root.open_child_root_no_xdev("child"),
+    ];
+    for child in children {
+        assert_eq!(
+            child.err().expect("forbidden child root accepted").code,
+            "fs/forbidden-identity"
+        );
+    }
+}
