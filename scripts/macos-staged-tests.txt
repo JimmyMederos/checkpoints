@@ -26,7 +26,7 @@ checkpoint-fs public_contract 5
 checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5
 # Native exFAT checks exercise name planning and the pre-rescue refusal.
-checkpoint-reconcile macos_restore_names 10
+checkpoint-reconcile macos_restore_names 11
 checkpoint-reconcile macos_restore_durability 14
 checkpoint-verbs macos_take_names 5
 checkpoint-verbs restore_floors 14

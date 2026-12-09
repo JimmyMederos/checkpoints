@@ -308,7 +308,8 @@ pub fn restore_files_from_store(
         basis: request.run.basis.unwrap_or("restore").to_string(),
         floor_paths: planned.plan.floor_paths.clone(),
         ignore: Some(payload_ignore_set(&payload)?),
-    };
+    }
+    .with_scope(planned.scope_selectors.clone());
     let execute = if request.run.is_abort() {
         execute_restore_abort
     } else {

@@ -267,6 +267,8 @@ pub struct PlannedRestore {
     pub target_root: PathBuf,
     /// The files payload's own captured root id, echoed when present.
     pub files_root_id: Option<String>,
+    /// The caller's selection, or the manifest's scope when restoring it.
+    pub(crate) scope_selectors: Option<Vec<String>>,
     /// The plan's wire projection from the same reconciliation pass.
     pub(crate) wire: JsonObject,
 }
@@ -353,25 +355,26 @@ pub(crate) fn plan_restore(
     let (store_root_real, floor_paths) =
         realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths)?;
     let store_root_real = store_root_real.as_deref();
+    // Absolute boundary inputs become ROOT-RELATIVE prefixes.
+    let mut policy = ReconcilePolicy {
+        scope,
+        accept_different_root,
+        ..restore_boundary_policy(authority, store_root_real, &floor_paths)
+    };
+    let effective_scope = policy.scope.as_deref().or(manifest.scope());
     let observation = observe_tree_through(
         authority,
         &target_path,
         &real_root,
         store_root_real,
         &floor_paths,
+        effective_scope,
+        policy.fold_destination_dirs,
     )?;
 
-    // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
-    // itself never names an absolute path.
-    let policy = ReconcilePolicy {
-        scope,
-        accept_different_root,
-        ..restore_boundary_policy(authority, store_root_real, &floor_paths)
-    };
     // Below a root that does not fold, a directory still may (`chattr +F`
     // on ext4, f2fs, tmpfs; W24). Asked only for the paths it decides: one
     // that a folded boundary protects and an exact one does not.
-    let mut policy = policy;
     if policy.apfs_names.is_none() && !policy.fold_boundaries {
         let candidates = manifest
             .entries()
@@ -392,14 +395,6 @@ pub(crate) fn plan_restore(
     }
     let rp = plan_reconcile(&manifest, &observation, &policy)?;
 
-    // EFFECTIVE SELECTION: caller scope first, then the
-    // scope captured with the manifest — recomputed the same way
-    // plan_reconcile does.
-    let effective_scope: Option<Vec<String>> = policy
-        .scope
-        .clone()
-        .or_else(|| manifest.scope().map(<[String]>::to_vec));
-
     // ENTRIES LAW: strict parse of every row of the EFFECTIVE selection of
     // the raw payload — never derived from effects, so chmod repair keeps
     // its full entry list even where bytes matched and no effect row exists.
@@ -416,7 +411,7 @@ pub(crate) fn plan_restore(
         })?;
     let mut entries = Vec::with_capacity(raw_entries.len());
     for row in raw_entries {
-        let selected = match &effective_scope {
+        let selected = match effective_scope {
             Some(selectors) => row
                 .as_object()
                 .and_then(|o| o.get("path"))
@@ -659,6 +654,7 @@ pub(crate) fn plan_restore(
         left_alone,
         target_root: target_path,
         files_root_id,
+        scope_selectors: effective_scope.map(<[String]>::to_vec),
         wire,
     })
 }
@@ -677,7 +673,23 @@ fn observe_tree_through(
     real_root: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    scope: Option<&[String]>,
+    fold_dirs: bool,
 ) -> Result<TreeObservation, CheckpointError> {
+    use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
+    use checkpoint_fs::ntfs::fold_for_ntfs;
+    use std::borrow::Cow;
+
+    let apfs = authority.apfs_names();
+    let fold = fold_dirs && apfs.is_none();
+    let selectors = scope.map(|paths| {
+        if fold {
+            Cow::Owned(paths.iter().map(|path| fold_for_ntfs(path)).collect())
+        } else {
+            Cow::Borrowed(paths)
+        }
+    });
+    let folded_path = |path: &str| fold.then(|| fold_for_ntfs(path));
     let walk = || -> Result<TreeObservation, CheckpointError> {
         // An empty ignore set is a real absence: the walk must SEE ignored
         // paths so the planner can classify them against the patterns
@@ -689,7 +701,17 @@ fn observe_tree_through(
         if let Some(store) = store_root_real {
             boundary = boundary.with_store_root(store);
         }
-        let walked = authority.walk_observed(&boundary, &ignore)?;
+        let walked = if let Some(selectors) = &selectors {
+            authority.walk_observed_matching(&boundary, &ignore, &|path| {
+                intersects_selection_for(
+                    selectors,
+                    folded_path(path).as_deref().unwrap_or(path),
+                    apfs,
+                )
+            })?
+        } else {
+            authority.walk_observed(&boundary, &ignore)?
+        };
 
         let mut dest = TreeObservation {
             root_id: Some(root_identity(target_path)),
@@ -697,6 +719,15 @@ fn observe_tree_through(
             specials: Vec::with_capacity(walked.skipped.len()),
         };
         for entry in walked.entries {
+            if selectors.as_ref().is_some_and(|selectors| {
+                !in_selection_for(
+                    selectors,
+                    folded_path(&entry.path).as_deref().unwrap_or(&entry.path),
+                    apfs,
+                )
+            }) {
+                continue;
+            }
             match entry.kind {
                 WalkEntryKind::Link { target } => dest.entries.push(ObservedEntry::Link {
                     path: entry.path,

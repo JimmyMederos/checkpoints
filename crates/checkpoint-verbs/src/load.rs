@@ -699,7 +699,8 @@ where
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
         floor_paths: plan.floor_paths.clone(),
         ignore: Some(restored_files.ignore.clone()),
-    };
+    }
+    .with_scope(restored_files.planned.scope_selectors.clone());
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let executed = execute(
         authority,

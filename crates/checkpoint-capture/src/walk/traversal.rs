@@ -17,15 +17,27 @@ use super::{
     WalkEntryKind, WalkedEntry, REMEDY,
 };
 
+#[derive(Default)]
+pub(super) struct WalkRules<'a> {
+    pub(super) observe: Option<ObserveOptions<'a>>,
+    pub(super) strict: bool,
+    pub(super) apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+    pub(super) includes: Option<&'a dyn Fn(&str) -> bool>,
+}
+
 pub(super) fn walk_with<D: DirHandle + Sync>(
     root: &RootedDir<D>,
     boundary: &Boundary,
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
-    observe: Option<ObserveOptions<'_>>,
-    strict: bool,
-    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+    rules: WalkRules<'_>,
 ) -> Result<ObservedWalk, CheckpointError> {
+    let WalkRules {
+        observe,
+        strict,
+        apfs,
+        includes,
+    } = rules;
     let mut walker = Walker {
         root,
         ignore,
@@ -40,6 +52,7 @@ pub(super) fn walk_with<D: DirHandle + Sync>(
             apfs,
         ),
         observe,
+        includes,
         mounts: HashSet::new(),
         table_unreadable: false,
     };
@@ -123,6 +136,7 @@ struct Walker<'a, D: DirHandle + Sync> {
     /// `Some` for an observing walk: unreadable paths are recorded instead
     /// of refusing, and ignored/protected paths are reported.
     observe: Option<ObserveOptions<'a>>,
+    includes: Option<&'a dyn Fn(&str) -> bool>,
     protection: Protection<'a>,
     /// Mount points beneath the root, from the kernel's table, relative.
     mounts: HashSet<String>,
@@ -320,7 +334,10 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 // never spells one), so `.ckptignore` can leave it out.
                 let escaped = escape_name(&info.name);
                 let rel = join(&escaped);
-                if self.protection.protects(&escaped, &rel) || is_ignored(&rel, self.ignore) {
+                if self.includes.is_some_and(|includes| !includes(&rel))
+                    || self.protection.protects(&escaped, &rel)
+                    || is_ignored(&rel, self.ignore)
+                {
                     continue;
                 }
                 return Err(invalid_name(
@@ -331,6 +348,9 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 ));
             };
             let rel = join(name);
+            if self.includes.is_some_and(|includes| !includes(&rel)) {
+                continue;
+            }
             // An observing walk checks the name first: it feeds `ws reclaim`,
             // which deletes ignored roots by path, so a name the engine
             // cannot represent stays an unreadable row there (cannot tell)

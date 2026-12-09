@@ -360,7 +360,15 @@ where
     S: CaptureSink,
     P: RaceProbe + Sync,
 {
-    capture_files_inner(root_path, root, request, sink, probe, None, apfs)
+    capture_files_inner(
+        root_path,
+        root,
+        request,
+        sink,
+        probe,
+        None,
+        CaptureWalk::Restore(apfs),
+    )
 }
 
 /// Actual read-ahead buffer capacity, including completed results and the
@@ -396,7 +404,20 @@ where
     S: CaptureSink,
     P: RaceProbe + Sync,
 {
-    capture_files_inner(root_path, root, request, sink, probe, cache, None)
+    capture_files_inner(
+        root_path,
+        root,
+        request,
+        sink,
+        probe,
+        cache,
+        CaptureWalk::Save,
+    )
+}
+
+enum CaptureWalk {
+    Save,
+    Restore(Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>),
 }
 
 fn capture_files_inner<D, S, P>(
@@ -406,7 +427,7 @@ fn capture_files_inner<D, S, P>(
     sink: &mut S,
     probe: &P,
     cache: Option<&StatCacheOptions>,
-    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+    walk: CaptureWalk,
 ) -> Result<CaptureOutcome, CheckpointError>
 where
     D: DirHandle + Sync,
@@ -425,15 +446,31 @@ where
         None => Boundary::new(root_path).with_floor_paths(request.floor_paths.clone()),
     };
 
-    let walked_all =
-        crate::walk::restore_walk(root, &boundary, &ignore, request.budgets, false, apfs)?;
+    let (apfs, prune_to_scope) = match walk {
+        CaptureWalk::Save => (None, false),
+        CaptureWalk::Restore(apfs) => (apfs, request.scope_selectors.is_some()),
+    };
+    let selectors = normalize_scope_selectors(request.scope_selectors)?;
+    let names = apfs.map(|policy| policy.names);
+    let includes = |path: &str| {
+        selectors
+            .as_ref()
+            .is_none_or(|selectors| crate::ignore::intersects_selection_for(selectors, path, names))
+    };
+    let walked_all = crate::walk::restore_walk(
+        root,
+        &boundary,
+        &ignore,
+        request.budgets,
+        false,
+        apfs,
+        prune_to_scope.then_some(&includes as &dyn Fn(&str) -> bool),
+    )?;
     // The tree has been listed and no file has been read: the window in which
     // a restore that began now would rewrite files under the capture (the
     // restore guard is what keeps it out; see docs/HAZARDS.md R8).
     checkpoint_format::seam::pause_point("save:walked-before-read");
-    let selectors = normalize_scope_selectors(request.scope_selectors)?;
-    // Out-of-scope paths are filtered BEFORE reading;
-    // the scope itself is the record and goes into the manifest below.
+    // Ancestors used during traversal stay out of the payload.
     let selected: Vec<&crate::walk::WalkedEntry> = match &selectors {
         None => walked_all.entries.iter().collect(),
         Some(selectors) => walked_all

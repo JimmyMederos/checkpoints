@@ -131,6 +131,26 @@ fn a_scope_disarms_deletes_and_names_only_in_selection_strays() {
 }
 
 #[test]
+fn scoped_pass_one_only_classifies_selected_manifest_entries() {
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["src/a.rs".into()]),
+        ..posix_policy()
+    };
+    let source = manifest(vec![
+        mfile("src/a.rs", 'a', 3, None),
+        mfile("src/changed.rs", 'a', 3, None),
+        mfile("src/missing.rs", 'a', 3, None),
+    ]);
+    let dest = observation(vec![ofile("src/changed.rs", 3, Some('b'), None)]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert_eq!(plan.effects.len(), 1, "{:?}", plan.effects);
+    assert_eq!(plan.summary.creates, 1);
+    assert_eq!(plan.summary.updates, 0);
+    assert_eq!(plan.summary.deletes, 0);
+    assert!(matches!(&plan.effects[0], Effect::CreateFile { path, .. } if path == "src/a.rs"));
+}
+
+#[test]
 fn the_empty_selector_means_the_whole_root() {
     let policy = ReconcilePolicy {
         scope: Some(vec![String::new()]),

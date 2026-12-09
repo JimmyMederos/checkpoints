@@ -444,8 +444,8 @@ impl<'a> EffectPaths<'a> {
                     DestinationCheckPoint::BeforeEffect => {
                         self.check_path(planned, true, Some(held)).map(drop)
                     }
-                    DestinationCheckPoint::Staging(dir, _, WriteStagingPhase::Created) => {
-                        held.staging_created(self.root, dir);
+                    DestinationCheckPoint::Staging(_, _, WriteStagingPhase::Created) => {
+                        held.invalidate();
                         Ok(())
                     }
                     DestinationCheckPoint::Staging(
@@ -471,19 +471,16 @@ impl<'a> EffectPaths<'a> {
             }
             result?;
             if !matches!(effect, MaterializeEffect::SetMode { .. }) {
-                held.record_effect(self.root, |names| names.insert(bindings.policy, name));
+                held.invalidate();
             }
             Ok(())
         })
     }
 
     pub(super) fn record_removal(&self, path: &str) {
-        if let (Some(siblings), Some(bindings)) = (&self.siblings, self.bindings) {
-            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-            let _ = siblings.with_directory(parent, |held| {
-                held.record_effect(self.root, |names| names.remove(bindings.policy, name));
-                Ok(())
-            });
+        if let Some(siblings) = &self.siblings {
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            siblings.invalidate(parent);
         }
     }
 
@@ -874,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn mutating_restore_passes_keep_sibling_scans_bounded() {
+    fn mutating_restore_rescans_changed_parents_only() {
         let scratch = scratch();
         let tree = scratch.0.join("tree");
         let wide = tree.join("wide");
@@ -893,13 +890,13 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&wide).unwrap().count(), 100);
         assert!(
-            (4..=6).contains(&scans),
-            "expected a constant number of scans for the root and wide directory, got {scans}"
+            scans <= 200 + 2 * 100 + 6,
+            "expected scans around deletes and publications with stable ancestors cached, got {scans}"
         );
     }
 
     #[test]
-    fn fallback_configuration_bounds_sibling_scans_during_writes() {
+    fn fallback_reuses_unchanged_ancestor_listings() {
         let scratch = scratch();
         let tree = scratch.0.join("tree");
         let wide = tree.join("wide");
@@ -915,13 +912,13 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&wide).unwrap().count(), count);
         assert!(
-            (2..=4).contains(&scans),
-            "expected at most four full scans, got {scans}"
+            scans <= 2 * count + 4,
+            "expected at most two scans per publication plus stable ancestors, got {scans}"
         );
     }
 
     #[test]
-    fn creating_sibling_directories_does_not_rescan_the_root() {
+    fn creating_sibling_directories_refreshes_the_root_once_per_creation() {
         let scratch = scratch();
         let tree = scratch.0.join("tree");
         fs::create_dir(&tree).unwrap();
@@ -936,8 +933,8 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&tree).unwrap().count(), count);
         assert!(
-            (count + 1..=count + 2).contains(&scans),
-            "expected one scan per new directory and at most two root scans, got {scans}"
+            scans <= 3 * count + 2,
+            "expected at most one root scan per creation and two per publication, got {scans}"
         );
     }
 

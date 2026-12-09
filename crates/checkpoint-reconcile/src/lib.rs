@@ -561,6 +561,23 @@ impl LiveTreeAuthority {
         })
     }
 
+    /// Observe only the paths selected by the caller's traversal predicate.
+    pub fn walk_observed_matching(
+        &self,
+        boundary: &checkpoint_capture::walk::Boundary,
+        ignore: &checkpoint_capture::ignore::IgnoreSet,
+        includes: &dyn Fn(&str) -> bool,
+    ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
+        checkpoint_capture::walk::walk_tree_strict_matching(
+            self.rooted(),
+            boundary,
+            ignore,
+            checkpoint_capture::walk::WalkBudgets::default(),
+            self.apfs_boundary_names(),
+            includes,
+        )
+    }
+
     /// Stream-hash one file through the owned handle.
     pub fn hash_file_observed(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
         use checkpoint_fs::ByteBudget;

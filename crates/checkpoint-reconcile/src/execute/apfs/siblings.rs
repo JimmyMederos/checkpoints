@@ -1,5 +1,5 @@
-//! Per-pass APFS directory snapshots. Keep a snapshot only while the
-//! current directory handle reports the same identity and change times.
+//! APFS directory snapshots witnessed across enumeration. A local
+//! namespace operation invalidates the changed directory's snapshot.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,8 +26,14 @@ pub(super) struct Siblings {
     scans: Arc<AtomicUsize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectoryStamp {
+    facts: StatFacts,
+    len: u64,
+}
+
 struct Snapshot {
-    stamp: StatFacts,
+    stamp: DirectoryStamp,
     names: Names,
 }
 
@@ -54,14 +60,19 @@ fn stamp(
     root: &PlatformRootedDir,
     dir: &PlatformDir,
     parent: &str,
-) -> Result<Option<StatFacts>, CheckpointError> {
+) -> Result<DirectoryStamp, CheckpointError> {
     let meta = root
         .walk_metadata(dir, ".", parent)?
         .filter(|meta| meta.kind == EntryKind::Dir)
         .ok_or_else(|| unproven(parent))?;
-    Ok(meta.facts.filter(|facts| {
-        facts.device.is_some() && facts.inode.is_some() && facts.ctime_ns.is_some()
-    }))
+    let facts = meta
+        .facts
+        .filter(|facts| facts.device.is_some() && facts.inode.is_some() && facts.ctime_ns.is_some())
+        .ok_or_else(|| unproven(parent))?;
+    Ok(DirectoryStamp {
+        facts,
+        len: meta.len,
+    })
 }
 
 fn is_listed(
@@ -127,8 +138,13 @@ impl Siblings {
         let parent = locked.path;
         let before = stamp(root, dir, parent)?;
         if let Some(snapshot) = &*locked.snapshot {
-            if Some(snapshot.stamp) == before {
-                return is_listed(&snapshot.names, policy, parent, name);
+            if snapshot.stamp == before {
+                let listed = is_listed(&snapshot.names, policy, parent, name)?;
+                if stamp(root, dir, parent)? == before {
+                    return Ok(listed);
+                }
+                *locked.snapshot = None;
+                return Err(unproven(&join(parent, name)));
             }
         }
         *locked.snapshot = None;
@@ -139,18 +155,16 @@ impl Siblings {
             listing.retain(|entry| entry.name != staging);
         }
         let names = index_directory(listing, policy);
-        let result = is_listed(&names, policy, parent, name);
-        // A concurrent mutation can split a listing. Use an unstable
-        // listing for this check only.
-        if let Some(before) = before {
-            if stamp(root, dir, parent)? == Some(before) {
-                *locked.snapshot = Some(Snapshot {
-                    stamp: before,
-                    names,
-                });
-            }
+        let listed = is_listed(&names, policy, parent, name);
+        checkpoint_format::seam::pause_point("restore:apfs-siblings-listed");
+        if stamp(root, dir, parent)? != before {
+            return Err(unproven(&join(parent, name)));
         }
-        result
+        *locked.snapshot = Some(Snapshot {
+            stamp: before,
+            names,
+        });
+        listed
     }
 
     pub(super) fn ensure_dir_all(
@@ -169,16 +183,18 @@ impl Siblings {
                         .map(drop)
                 })
             },
-            |dir, path| {
-                let (name, parents) = path.split_last().expect("mkdir has a child name");
-                let _ = self.with_directory(&parents.join("/"), |locked| {
-                    locked.record_stamp(stamp(root, dir, locked.path), |names| {
-                        names.insert(policy, name);
-                    });
-                    Ok(())
-                });
+            |_, path| {
+                let (_, parents) = path.split_last().expect("mkdir has a child name");
+                self.invalidate(&parents.join("/"));
             },
         )
+    }
+
+    pub(super) fn invalidate(&self, parent: &str) {
+        let _ = self.with_directory(parent, |locked| {
+            locked.invalidate();
+            Ok(())
+        });
     }
 
     pub(super) fn forget_subtree(&self, path: &str) {
@@ -209,45 +225,8 @@ impl Siblings {
 }
 
 impl LockedDirectory<'_> {
-    pub(super) fn staging_created(&mut self, root: &PlatformRootedDir, dir: &PlatformDir) {
-        // Adopt the stamp of our exclusive create while keeping the
-        // temporary name out of the index.
-        self.record_stamp(stamp(root, dir, self.path), |_| {});
-    }
-
-    pub(super) fn record_effect(
-        &mut self,
-        root: &PlatformRootedDir,
-        edit: impl FnOnce(&mut Names),
-    ) {
-        if self.snapshot.is_none() {
-            return;
-        }
-        let after = open_parent(root, self.path).and_then(|dir| stamp(root, &dir, self.path));
-        self.record_stamp(after, edit);
-    }
-
-    fn record_stamp(
-        &mut self,
-        after: Result<Option<StatFacts>, CheckpointError>,
-        edit: impl FnOnce(&mut Names),
-    ) {
-        let Some(mut snapshot) = self.snapshot.take() else {
-            return;
-        };
-        if let Ok(Some(after)) = after {
-            if (after.device, after.inode, after.birth_ns)
-                == (
-                    snapshot.stamp.device,
-                    snapshot.stamp.inode,
-                    snapshot.stamp.birth_ns,
-                )
-            {
-                edit(&mut snapshot.names);
-                snapshot.stamp = after;
-                *self.snapshot = Some(snapshot);
-            }
-        }
+    pub(super) fn invalidate(&mut self) {
+        *self.snapshot = None;
     }
 }
 

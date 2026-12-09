@@ -72,7 +72,61 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
+        self.capture_scoped(authority, required, None)
+    }
+}
+
+pub(crate) struct ScopedStoreRescue {
+    rescue: StoreRescue,
+    selectors: Option<Vec<String>>,
+}
+
+impl checkpoint_reconcile::RescueSink for ScopedStoreRescue {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+        self.capture_with_required_paths(root, &[])
+    }
+
+    fn capture_with_required_paths(
+        &self,
+        root: &Path,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        let authority = crate::plan::open_authority(root)?;
+        self.capture_from_authority(&authority, required)
+    }
+
+    fn capture_from_authority(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        self.rescue
+            .capture_scoped(authority, required, self.selectors.as_deref())
+    }
+}
+
+impl StoreRescue {
+    pub(crate) fn with_scope(self, selectors: Option<Vec<String>>) -> ScopedStoreRescue {
+        ScopedStoreRescue {
+            rescue: self,
+            selectors,
+        }
+    }
+
+    fn capture_scoped(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+        selectors: Option<&[String]>,
+    ) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
+        // A case-folded destination can expose a selected leaf under a
+        // different spelling. Capture those witnessed spellings too.
+        let scope_selectors = selectors.map(|selectors| {
+            let mut scope = selectors.to_vec();
+            scope.extend(required.iter().map(|path| (*path).to_string()));
+            scope
+        });
         let request = CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
             // (on Windows with a `\?` prefix): the store boundary must be spelled
@@ -84,6 +138,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             ),
             floor_paths: self.floor_paths.clone(),
             ignore: self.ignore.clone(),
+            scope_selectors,
             ..CaptureRequest::default()
         };
         // One durability batch: every captured blob is durable at its address

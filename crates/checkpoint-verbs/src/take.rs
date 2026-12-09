@@ -321,9 +321,8 @@ pub fn take_from_store(
     };
     let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
 
-    // THE SCOPED PAYLOAD IS THE ONE THE PLANNER SEES — an entry that is
-    // not selected is not written by any code path, and the scope also
-    // disarms the delete branch by construction.
+    // The planner receives the scope alongside the manifest. It also
+    // disarms deletes for a scoped operation.
     // ACQUIRE FIRST: the plan is derived from the SAME
     // witnessed directory execution will own.
     let authority = match mac_authority {
@@ -490,7 +489,8 @@ pub fn take_from_store(
             &payload,
             crate::payload::IgnoreContext::Take,
         )?),
-    };
+    }
+    .with_scope(planned.scope_selectors.clone());
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let execute = if run.is_abort() {
         execute_restore_abort

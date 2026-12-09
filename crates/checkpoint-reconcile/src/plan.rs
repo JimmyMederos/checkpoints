@@ -720,11 +720,8 @@ pub fn plan_reconcile(
         }
     };
 
-    // --- pass 1: every manifest entry, in manifest order
-    for entry in source.entries() {
-        if policy.apfs_names.is_some() && !is_written(&entry) {
-            continue;
-        }
+    // --- pass 1: selected manifest entries, in manifest order
+    for entry in source.entries().iter().filter(is_written) {
         let path = entry.path().to_string();
 
         // Protected-at-plan-time beats every other classification.
@@ -854,6 +851,9 @@ pub fn plan_reconcile(
     let mut ignored_dirs: HashMap<&str, bool> = HashMap::new();
 
     for rel in dest_paths {
+        if scope.is_some_and(|selectors| !in_selection_for(selectors, rel, policy.apfs_names)) {
+            continue;
+        }
         // Protected check comes FIRST, before manifest membership
         if let Some(b) = check_boundary(rel) {
             if !scoped {
@@ -870,15 +870,11 @@ pub fn plan_reconcile(
         {
             continue;
         }
-        if let Some(selectors) = scope {
-            // Scoped restore: deletes disarmed; in-selection strays are
-            // named left_alone, out-of-selection strays are not named at all
-            if in_selection_for(selectors, rel, policy.apfs_names) {
-                summary.left_alone += 1;
-                conflicts.push(Conflict::LeftAlone {
-                    path: rel.to_string(),
-                });
-            }
+        if scoped {
+            summary.left_alone += 1;
+            conflicts.push(Conflict::LeftAlone {
+                path: rel.to_string(),
+            });
             continue;
         }
         let kind = match observed.get(rel).copied() {
@@ -926,6 +922,11 @@ pub fn plan_reconcile(
     // Specials are named, never planned: no manifest can claim them and no
     // planner may delete what it cannot classify.
     for special in &dest.specials {
+        if scope
+            .is_some_and(|selectors| !in_selection_for(selectors, &special.path, policy.apfs_names))
+        {
+            continue;
+        }
         conflicts.push(Conflict::NotClaimed {
             path: special.path.clone(),
             kind: special.kind,

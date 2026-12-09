@@ -93,9 +93,59 @@ fn take_real_binary_writes_selected_paths_never_deletes_and_reports_exactly() {
         std::fs::read(recovered.join("one.txt")).unwrap(),
         b"changed\n"
     );
+    assert!(!recovered.join("extra.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scoped_take_leaves_modified_missing_and_unreadable_siblings_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("take-untouched-siblings");
+    seed_two(&temp.0);
+    let work = temp.0.join("work");
+    let modified = work.join("dir/two.txt");
+    let missing = work.join("missing.txt");
+    let unreadable = work.join("private");
+    std::fs::create_dir(&unreadable).unwrap();
+    std::fs::write(unreadable.join("inside.txt"), b"private bytes").unwrap();
+    std::fs::write(&missing, b"was here").unwrap();
+    let saved = run(
+        &temp.0,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
+    assert_eq!(saved.code, 0, "{}{}", saved.stdout, saved.stderr);
+
+    std::fs::write(work.join("one.txt"), b"local edit").unwrap();
+    std::fs::write(&modified, b"keep this edit").unwrap();
+    std::fs::remove_file(&missing).unwrap();
+    let original_permissions = std::fs::metadata(&unreadable).unwrap().permissions();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0)).unwrap();
+
+    let out = run(
+        &temp.0,
+        &[
+            "take", "main", "--root", "./work", "--yes", "--json", "--", "one.txt",
+        ],
+    );
+    let mode = std::fs::metadata(&unreadable).unwrap().permissions().mode();
+    std::fs::set_permissions(&unreadable, original_permissions).unwrap();
+
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(std::fs::read(work.join("one.txt")).unwrap(), b"one\n");
+    assert_eq!(std::fs::read(&modified).unwrap(), b"keep this edit");
+    assert!(!missing.exists());
+    assert_eq!(mode & 0o777, 0);
     assert_eq!(
-        std::fs::read(recovered.join("extra.txt")).unwrap(),
-        b"extra\n"
+        std::fs::read(unreadable.join("inside.txt")).unwrap(),
+        b"private bytes"
     );
 }
 
