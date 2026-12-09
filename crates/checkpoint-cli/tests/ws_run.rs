@@ -162,6 +162,30 @@ fn dollar_signs_reach_the_command_as_typed() {
 }
 
 #[test]
+fn shell_positional_parameters_match_a_direct_invocation() {
+    if !user_systemd("run-shell-argv") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-shell-argv");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let script = "printf '%s|' \"$0\" \"$@\"";
+    for args in [&["-c", script, "x", "y", "z"][..], &["-c", script][..]] {
+        let direct = Command::new("sh")
+            .current_dir(&tree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(direct.status.success(), "{:?}", direct.stderr);
+        let mut through_ckpt = vec!["ws", "run", "w1", "--", "sh"];
+        through_ckpt.extend_from_slice(args);
+        let out = sb.ckpt(&through_ckpt);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stdout.as_bytes(), direct.stdout, "{args:?}");
+    }
+}
+
+#[test]
 fn a_command_name_ending_in_a_newline_and_its_arguments_are_verbatim() {
     if !user_systemd("run-verbatim") {
         return;

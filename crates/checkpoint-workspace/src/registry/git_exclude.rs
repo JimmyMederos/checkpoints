@@ -1,12 +1,17 @@
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
-use checkpoint_fs::rooted::LockOpen;
 use checkpoint_fs::PlatformRootedDir;
 
 use super::MARKER_FILE;
 
 const EXCLUDE: &str = "info/exclude";
+
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(super) static BEFORE_APPEND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Best effort: obtain Git's shared exclude path, then operate on it
 /// without following links below the repository's administration directory.
@@ -36,16 +41,12 @@ fn append_marker(tree: &Path) -> Option<()> {
     }
     let admin = tree.join(path.parent()?.parent()?);
     let root = PlatformRootedDir::open(&admin).ok()?;
-    let mut file = match root
-        .open_lock_file(EXCLUDE, LockOpen::ReadWriteOrRead)
-        .ok()?
-    {
+    let mut file = match root.open_append_lock_file(EXCLUDE).ok()? {
         Some(file) => file,
         None => {
             root.ensure_dir_all("info").ok()?;
             root.create_lock_file(EXCLUDE).ok()?;
-            root.open_lock_file(EXCLUDE, LockOpen::ReadWriteOrRead)
-                .ok()??
+            root.open_append_lock_file(EXCLUDE).ok()??
         }
     };
     // Linked worktrees and separate stores can update this same file.
@@ -76,7 +77,12 @@ fn append_marker(tree: &Path) -> Option<()> {
     } else {
         newline
     };
-    file.seek(SeekFrom::End(0)).ok()?;
-    file.write_all(&[separator, MARKER_FILE.as_bytes(), newline].concat())
-        .ok()
+    let suffix = [separator, MARKER_FILE.as_bytes(), newline].concat();
+    #[cfg(all(test, unix))]
+    if let Some(append) = BEFORE_APPEND.with(std::cell::Cell::take) {
+        append();
+    }
+    // Other Git processes need not take our lock. The append handle places
+    // this single write after any bytes they added since our read.
+    (file.write(&suffix).ok()? == suffix.len()).then_some(())
 }

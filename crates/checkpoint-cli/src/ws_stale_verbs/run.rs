@@ -271,8 +271,12 @@ if [ "$(dd if="$executable" bs=2 count=1 2>/dev/null)" = "#!" ]; then
   [ -f "$interpreter" ] && [ -x "$interpreter" ] ||
     fail 126 "$1: its interpreter $interpreter cannot be run"
 fi
-shift
-: > "$0" && exec "$executable" "$@""##;
+# Keep the original command spelling and argv. Shells such as bash can
+# parse options to exec; dash instead treats -- as the command name.
+case $1 in
+  -*) if (exec -- /bin/sh -c :) 2>/dev/null; then set -- -- "$@"; fi ;;
+esac
+: > "$0" && exec "$@""##;
 
 /// Start markers left by a `ws run` that was killed are older than any
 /// start-up: remove those over an hour old (clutter; the registry ignores

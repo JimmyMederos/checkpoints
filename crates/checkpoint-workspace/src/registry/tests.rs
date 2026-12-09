@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
+#[cfg(unix)]
+#[path = "tests/git_exclude_concurrency.rs"]
+mod git_exclude_concurrency;
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
