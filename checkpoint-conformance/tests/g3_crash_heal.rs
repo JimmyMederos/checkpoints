@@ -157,18 +157,46 @@ fn harness() {
         .collect();
     assert_eq!(seqs, vec![1, 2], "intact rows keep their seqs");
 
-    // The store ACCEPTS new writes after the healed crash.
+    // The store ACCEPTS new writes after the healed crash. The killed save
+    // had already published its checkpoint, so the next save first completes
+    // it (its journal row, exactly once) and then appends its own row on top.
     save(&root, "d", "t4");
     let after = JournalReader::new(&root).entries().expect("re-read");
-    assert_eq!(after.len(), 3, "post-crash append landed");
-    assert_eq!(
-        after[2]
-            .as_object()
+    let seq = |row: &JsonValue| {
+        row.as_object()
             .and_then(|o| o.get("seq"))
-            .and_then(JsonValue::as_int),
-        Some(3),
+            .and_then(JsonValue::as_int)
+    };
+    let main_head = |row: &JsonValue, field: &str| {
+        row.as_object()
+            .and_then(|o| o.get("forward"))
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.get("heads"))
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.get("main"))
+            .and_then(JsonValue::as_object)
+            .and_then(|o| o.get(field))
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        after.len(),
+        4,
+        "the interrupted save's row was completed, then the new one landed"
+    );
+    assert_eq!(
+        after.iter().map(seq).collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3), Some(4)],
         "seq counter survived the kill"
     );
+    for pair in after.windows(2) {
+        assert!(main_head(&pair[1], "checkpoint_id").is_some());
+        assert_eq!(
+            main_head(&pair[1], "previous_checkpoint_id"),
+            main_head(&pair[0], "checkpoint_id"),
+            "each row's checkpoint follows the one before it"
+        );
+    }
 
     // No reachable checkpoint lost.
     checkpoint_conformance::g3norm::reachability_proof(&root)
