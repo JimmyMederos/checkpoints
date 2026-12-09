@@ -9,19 +9,14 @@
 //! The walk stops at an ignored directory without listing it, which is what
 //! makes it fast on a tree with a 10 GiB `target/`. A status still has to
 //! say how big the ignored content is ("reclaim frees this much"), so each
-//! outermost ignored path is then measured here, by a bounded pool of
-//! threads. That measurement only counts: it reads no file content,
-//! `read_dir`/`DirEntry::file_type` do not follow links, and a failure to
-//! read any directory beneath is reported as `cannot_tell` for that path
-//! rather than skipped. The same pass looks at every NAME it lists for
+//! outermost ignored path is then measured here. The measurement reads no
+//! file content and reports failures as `cannot_tell`. On macOS it lists
+//! and inspects names relative to held directories and checks for mounts
+//! at each descent. The same pass looks at every NAME it lists for
 //! protected metadata (`.git`, `.jj`, `.sl`, a workspace marker, a Checkpoints
 //! store): the walk prunes an ignored directory without listing it, so a
 //! repository inside `third_party/` is invisible to it, and reclaim deletes
 //! what it cannot see. They are returned in [`Walked::protected_in_ignored`].
-//! It uses ordinary path-based calls rather than the
-//! rooted authority because it takes no action and shares no result with
-//! anything that does. Capture's content decisions use rooted reads; cache
-//! metadata is only a hint.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +31,9 @@ use checkpoint_format::{os_code, CheckpointError};
 use checkpoint_fs::{EntryKind, PlatformRootedDir};
 
 use crate::classify::{CannotTell, IgnoredRoot, Policy, TreeFile, EXTRA_PROTECTED_NAMES};
+
+#[cfg(target_os = "macos")]
+mod darwin;
 
 /// Everything one look at the tree found.
 #[derive(Debug, Clone, Default)]
@@ -131,6 +129,9 @@ fn observe_inner(
         mounts: mounts_in_ignored,
         aside: aside_in_ignored,
     } = match measure_under {
+        #[cfg(target_os = "macos")]
+        Some(_) => darwin::measure_ignored(rooted, &observed.ignored),
+        #[cfg(not(target_os = "macos"))]
         Some(root) => measure_ignored(root, &observed.ignored),
         None => Measured {
             roots: observed
