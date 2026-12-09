@@ -1694,7 +1694,8 @@ The command prints the build and install commands for
 `/usr/local/libexec/ckpt-holder-scan` and a sudoers drop-in that allows your
 account to run that binary. Follow the printed instructions from a
 checkpoints source checkout, then run the setup command again. It checks
-the default helper with `sudo -n -l` and verifies passwordless invocation
+the helper selected for scanning (`CKPT_HOLDER_SCAN` when set, otherwise the
+default path) with `sudo -n -l` and verifies passwordless invocation
 without using cached credentials. It exits 3 if setup cannot be confirmed.
 After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
 

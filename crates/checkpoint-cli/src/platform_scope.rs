@@ -438,6 +438,7 @@ mod tests {
             &["gc"],
             &["upgrade"],
             &["ws"],
+            &["ws", "setup-holder-scan"],
             &["ws", "new", "a"],
             &["ws", "list", "--status"],
         ] {

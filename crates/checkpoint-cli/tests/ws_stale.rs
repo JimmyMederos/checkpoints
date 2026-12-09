@@ -28,15 +28,23 @@ fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() 
     };
     let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .current_dir(std::env::temp_dir())
+        .env_remove("CKPT_HOLDER_SCAN")
         .args(["ws", "setup-holder-scan"])
         .output()
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("cargo build --release -p checkpoint-holder-scan"));
     assert!(stdout.contains("sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan"));
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(account.status.success());
+    let account = String::from_utf8(account.stdout).unwrap();
+    let account = account
+        .trim_end_matches('\n')
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     assert!(stdout.contains(&format!(
-        "#{uid} ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan"
-    )));
+        "# Account UID: {uid}\n\"{account}\" ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan"
+    )), "{stdout}");
     match out.status.code() {
         Some(0) => assert!(stdout.contains("without a password")),
         Some(3) => assert!(stdout.contains("Setup check failed")),
@@ -45,6 +53,29 @@ fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() 
             String::from_utf8_lossy(&out.stderr)
         ),
     }
+}
+
+#[test]
+fn holder_scan_setup_checks_the_overridden_helper_path() {
+    if checkpoint_fs::account::effective_uid() == Some(0) {
+        return;
+    }
+    let sb = Sandbox::bare("holder-setup-override");
+    let project = sb.project();
+    let helper = project.join("missing").join("ckpt-holder-scan");
+    let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(&project)
+        .env("CKPT_HOLDER_SCAN", &helper)
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    let failed = stdout
+        .lines()
+        .find(|line| line.starts_with("Setup check failed"))
+        .expect("setup check should fail");
+    assert!(failed.contains(&helper.display().to_string()), "{failed}");
 }
 
 /// The report, as JSON. A machine always has processes of the user that do

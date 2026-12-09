@@ -82,6 +82,23 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         )
         .into());
     };
+    let output = std::process::Command::new("/usr/bin/id")
+        .arg("-un")
+        .output()?;
+    let account = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|name| name.strip_suffix('\n'))
+        .filter(|_| output.status.success())
+        .and_then(sudoers_account)
+        .ok_or_else(|| {
+            refusal(
+                "cli/usage",
+                format!(
+                    "could not resolve an account name for uid {uid} that can be used in sudoers"
+                ),
+                JsonObject::from([("uid", JsonValue::from(i64::from(uid)))]),
+            )
+        })?;
     let dir = std::path::Path::new(HOLDER_SCAN_PATH)
         .parent()
         .unwrap()
@@ -92,9 +109,10 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
          cargo build --release -p checkpoint-holder-scan --target-dir target\n\
          sudo install -d -o root -g root -m 0755 {dir}\n\
          sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan {HOLDER_SCAN_PATH}\n\n\
-         Open the sudoers drop-in and paste the line below.\n\n\
+         Open the sudoers drop-in and paste the two lines below.\n\n\
          sudo visudo -f /etc/sudoers.d/ckpt-holder-scan-{uid}\n\n\
-         #{uid} ALL=(root) NOPASSWD: {HOLDER_SCAN_PATH}\n"
+         # Account UID: {uid}\n\
+         {account} ALL=(root) NOPASSWD: {HOLDER_SCAN_PATH}\n"
     )?;
     match check_holder_scan_setup() {
         Ok(()) => {
@@ -111,6 +129,35 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
             )?;
             Ok(3)
         }
+    }
+}
+
+fn sudoers_account(name: &str) -> Option<String> {
+    // Sudoers still interprets user-list prefixes inside quotes. Restrict
+    // this rule to a literal account and escape quote and backslash.
+    if name.is_empty()
+        || name == "ALL"
+        || name.starts_with(['#', '%', '+', '!'])
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(format!(
+        "\"{}\"",
+        name.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn sudoers_account_quotes_names_and_refuses_user_list_syntax() {
+    assert_eq!(sudoers_account("alice").as_deref(), Some("\"alice\""));
+    assert_eq!(
+        sudoers_account(r#"DOMAIN\a"b"#).as_deref(),
+        Some(r#""DOMAIN\\a\"b""#)
+    );
+    for name in ["", "ALL", "#123", "%staff", "+netgroup", "!alice", "a\nb"] {
+        assert!(sudoers_account(name).is_none(), "{name:?}");
     }
 }
 
