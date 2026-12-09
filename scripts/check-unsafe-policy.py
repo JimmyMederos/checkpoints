@@ -6,9 +6,11 @@ import sys
 
 
 MACOS = "crates/checkpoint-fs/src/std_impl/apfs_case.rs"
+MACOS_MOUNTS = "crates/checkpoint-fs/src/mounts/darwin.rs"
 WINDOWS = "crates/checkpoint-fs/src/windows_impl.rs"
 UNSAFE_COUNTS = {
     MACOS: 1,
+    MACOS_MOUNTS: 1,
     WINDOWS: 22,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
     "crates/checkpoint-fs/src/windows_impl/process.rs": 1,
@@ -98,8 +100,23 @@ MACOS_STATEMENT = """
     let case_sensitive =
         unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
 """
+MACOS_MOUNTS_STATEMENT = """
+    let rows = unsafe {
+        let count = libc::getfsstat(rows.as_mut_ptr(), capacity_bytes, libc::MNT_NOWAIT);
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = count as usize;
+        if count >= MAX_MOUNTS {
+            return Err(io::Error::other("Darwin mount census filled its buffer"));
+        }
+        rows.set_len(count);
+        rows
+    };
+"""
 ALLOWED = {
     MACOS: list(tokens("#[allow(unsafe_code)]" + MACOS_STATEMENT)),
+    MACOS_MOUNTS: list(tokens("#[allow(unsafe_code)]" + MACOS_MOUNTS_STATEMENT)),
     WINDOWS: list(tokens("#![allow(unsafe_code)]")),
 }
 

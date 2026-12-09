@@ -429,13 +429,16 @@ fn authority_reclaim_identity_change_retries_instead_of_aborting_wait() {
         winner_bytes
     );
 
-    // Waiting acquire waits out the live winner and acquires cleanly.
+    // Waiting acquire waits out the live winner and acquires cleanly. The
+    // limit only bounds a hang: the winner's release holds the guard through
+    // its durable writes, which took over 5 s on the macOS Intel runner's
+    // sparse disk image (a `lock/timeout` with reason `guard-busy`).
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(80));
         winner.release().unwrap();
     });
     waiter
-        .acquire_waiting("gc", Some(Duration::from_secs(5)))
+        .acquire_waiting("gc", Some(Duration::from_secs(30)))
         .unwrap();
     releaser.join().unwrap();
     assert!(waiter.release().unwrap());

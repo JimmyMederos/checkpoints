@@ -285,6 +285,10 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
         .env("CHECKPOINT_PAUSE_AT", "save:walked-before-read")
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env(
+            "CHECKPOINT_PAUSE_TIMEOUT_MS",
+            macos_support::IMAGE_PAUSE_TIMEOUT_MS,
+        )
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
