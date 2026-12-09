@@ -406,7 +406,7 @@ impl BlobReader {
         Ok((key(&fresh) != key(seen)).then_some(fresh))
     }
 
-    /// Read and rehash one packed copy.
+    /// Read one packed copy.
     fn read_packed(
         &self,
         set: &PackSet,
@@ -416,15 +416,9 @@ impl BlobReader {
         if loc.entry.len > MAX_READ_BYTES {
             return Err(too_large(hash, loc.entry.len));
         }
-        let bytes = set
-            .pack(loc)
+        set.pack(loc)
             .read_entry(&loc.entry)
-            .map_err(|error| unreadable_io(hash, &error))?;
-        let actual = sha256_hex(&bytes);
-        if actual != hash.as_str() {
-            return Err(corrupt(hash, &actual));
-        }
-        Ok(bytes)
+            .map_err(|error| unreadable_io(hash, &error))
     }
 
     /// Some pack could not be loaded, so "absent" is not an answer.
@@ -456,20 +450,50 @@ impl BlobReader {
     /// bytes are NEVER served. The corrupt object is left in
     /// place (read-only nucleus; see crate docs).
     pub fn read_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+        self.read_candidates(hash, |bytes| verify_address(hash, bytes))
+    }
+
+    /// Read with the usual framing and size checks, then verify the bytes
+    /// against an independently known identity. The verifier must establish
+    /// the identity of the exact bytes it is passed. If it refuses, check the
+    /// same bytes against their store address to distinguish store damage
+    /// from a disagreement with the caller's expected identity.
+    pub fn read_bytes_with_verifier(
+        &self,
+        hash: &ContentHash,
+        verify: impl FnOnce(&[u8]) -> Result<(), CheckpointError>,
+    ) -> Result<Vec<u8>, CheckpointError> {
+        let bytes = self.read_candidates(hash, |_| Ok(()))?;
+        if let Err(mismatch) = verify(&bytes) {
+            verify_address(hash, &bytes)?;
+            return Err(mismatch);
+        }
+        Ok(bytes)
+    }
+
+    fn read_candidates(
+        &self,
+        hash: &ContentHash,
+        verify: impl Fn(&[u8]) -> Result<(), CheckpointError>,
+    ) -> Result<Vec<u8>, CheckpointError> {
+        let checked = |bytes: Vec<u8>| {
+            verify(&bytes)?;
+            Ok(bytes)
+        };
         let raw: RawHash = raw_from_hex(hash.as_str()).expect("ContentHash is validated hex");
         let mut set = self.pack_set_for(hash)?;
         let mut packed_failure: Option<CheckpointError> = None;
         let mut retried = false;
         loop {
             for loc in set.locations(&raw) {
-                match self.read_packed(&set, &loc, hash) {
+                match self.read_packed(&set, &loc, hash).and_then(checked) {
                     Ok(bytes) => return Ok(bytes),
                     Err(error) => {
                         packed_failure.get_or_insert(error);
                     }
                 }
             }
-            match self.read_loose(hash) {
+            match self.read_loose(hash).and_then(checked) {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) if error.code == "cas/missing-object" => {
                     if let Some(failure) = packed_failure.take() {
@@ -547,21 +571,15 @@ impl BlobReader {
         }
     }
 
-    /// The loose-object half of [`BlobReader::read_bytes`]. A mismatch is
-    /// `cas/corrupt-object` and the bytes are NEVER served.
+    /// Read one loose copy, bounded by the same cap as a packed copy.
     fn read_loose(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
         if let Some(authority) = &self.authority {
-            let bytes = authority
+            return authority
                 .read_file_bounded(
                     &self.rel_for(hash),
                     checkpoint_fs::ByteBudget::custom("cas-object", MAX_READ_BYTES),
                 )?
-                .ok_or_else(|| missing(hash))?;
-            let actual = sha256_hex(&bytes);
-            if actual != hash.as_str() {
-                return Err(corrupt(hash, &actual));
-            }
-            return Ok(bytes);
+                .ok_or_else(|| missing(hash));
         }
         let metadata = match self.object_metadata(hash)? {
             Some(metadata) => metadata,
@@ -585,10 +603,6 @@ impl BlobReader {
             .map_err(|error| unreadable_io(hash, &error))?;
         if bytes.len() as u64 > MAX_READ_BYTES {
             return Err(too_large(hash, bytes.len() as u64));
-        }
-        let actual = sha256_hex(&bytes);
-        if actual != hash.as_str() {
-            return Err(corrupt(hash, &actual));
         }
         Ok(bytes)
     }
@@ -736,6 +750,14 @@ fn coerced_bad_hash(value: Option<&JsonValue>) -> CheckpointError {
 /// Sizes above i64::MAX cannot be a JsonValue::Int; clamp for the detail.
 fn clamp_i64(size: u64) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
+}
+
+fn verify_address(hash: &ContentHash, bytes: &[u8]) -> Result<(), CheckpointError> {
+    let actual = sha256_hex(bytes);
+    if actual != hash.as_str() {
+        return Err(corrupt(hash, &actual));
+    }
+    Ok(())
 }
 
 /// `cas/corrupt-object`: the bytes at one location do not hash to the

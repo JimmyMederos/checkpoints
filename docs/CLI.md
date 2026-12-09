@@ -1086,10 +1086,12 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `text`, `text=auto`, `eol=lf`, `binary` and every attribute git does not use
   for conversion keep the fast path. The output (`method`,
   `fallback_reason`) says which ran and why. On the fast path every blob is
-  also hashed as a git blob as it is written and compared with the id the
-  commit names for its path, so the index is true by construction; a stored
-  copy that disagrees refuses `ws/new-content-mismatch` before anything is
-  placed and is forgotten (the next run imports afresh).
+  hashed as a git blob before writing and compared with the id the commit
+  names for its path. On a mismatch, ckpt checks the same bytes against their
+  store address. A damaged copy reports `cas/corrupt-object`. A copy that
+  matches its store address reports `ws/new-content-mismatch` and the cached
+  tree mapping is forgotten (the next run imports afresh). Either error
+  refuses before anything is placed.
 - **Registered, then placed.** ckpt never runs `git worktree add` or `git
   worktree repair`. Everything is built privately first: the registration
   in P, `<common>/ckpt-staging/.ckpt-wsnew-<ws>-<op>/` (`commondir`, `gitdir` naming
