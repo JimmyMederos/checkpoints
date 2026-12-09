@@ -754,10 +754,33 @@ fn verify_separates_unknown_schemas_from_damage_and_success() {
         .unwrap()
         .into_object()
         .unwrap();
-    config.set("schema_version", JsonValue::from("99.0"));
+    let original = config.clone();
+    for version in [Some(JsonValue::from("x.0")), Some(JsonValue::Null), None] {
+        config = original.clone();
+        config.remove("schema_version");
+        if let Some(version) = version {
+            config.set("schema_version", version);
+        }
+        std::fs::write(
+            &config_path,
+            canonicalize(&JsonValue::Object(config.clone())).unwrap(),
+        )
+        .unwrap();
+        let verify = fixture.run(&["verify", "--json"]);
+        assert_eq!(verify.code, 1, "{}{}", verify.stdout, verify.stderr);
+        assert_eq!(
+            one_document(&verify, "tampered config")
+                .as_object()
+                .unwrap()
+                .get("code")
+                .and_then(JsonValue::as_str),
+            Some("store/config-tampered")
+        );
+    }
+
     std::fs::write(
         &config_path,
-        canonicalize(&JsonValue::Object(config)).unwrap(),
+        r#"{"schema_version":"3.0","project":{"id":"demo"}}"#,
     )
     .unwrap();
     let verify = fixture.run(&["verify", "--json"]);

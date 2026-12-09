@@ -132,26 +132,14 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         Err(err) => return Err(err.into()),
     };
 
-    // A config that is not JSON is `store/config-unreadable` (decode_config
-    // says so); one that is JSON but not an object, or names no project, is
-    // the same damage and gets the same refusal, whatever `--project` says.
-    let hinted = match checkpoint_format::parse_json(&text) {
-        Ok(value) => value,
-        Err(_) => {
-            decode_config(&text, &root_display)?;
-            return Err(config_unreadable(&root, "it is not valid JSON"));
-        }
-    };
-    let Some(object) = hinted.as_object() else {
-        return Err(config_unreadable(&root, "it is not a JSON object"));
-    };
-    let Some(stored_project) = object.get("project_id").and_then(JsonValue::as_str) else {
+    // Decode the version before asking for fields from a supported schema.
+    let config = decode_config(&text, &root_display)?;
+    let Some(stored_project) = config.project_id() else {
         return Err(config_unreadable(&root, "it names no project_id"));
     };
     let project_id = flags
         .flag("project")
         .map_or_else(|| stored_project.to_string(), str::to_string);
-    let config = decode_config(&text, &root_display)?;
 
     // OWNERSHIP ON THE READ SIDE. A store minted with a distinct root id
     // (like the conformance corpus, whose generator passed

@@ -1,6 +1,5 @@
-//! `verify_store` — IS MY STORE INTACT? Three answers, never two, plus
-//! `retired` for what the sweep's own receipts account for. See the crate
-//! docs for the classification notes.
+//! `verify_store` reports intact, damaged, cannot-tell, or unknown-schema.
+//! Its findings also use `retired` for objects accounted for by GC receipts.
 //!
 //! The walk answers five questions, and every failure becomes a VERDICT ROW
 //! about the thing that failed — never silence, never a shortened walk:

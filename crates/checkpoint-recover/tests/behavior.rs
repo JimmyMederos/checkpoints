@@ -305,6 +305,56 @@ fn size_mismatch_is_recorded_but_the_file_still_comes_back() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn malformed_entry_objects_and_hashes_do_not_interrupt_recovery() {
+    let dir = TempDir::new("malformed-entries");
+    let store = dir.path().join(".checkpoints");
+    let hash = put_blob(&store, b"data");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            r#"[
+        {{"path":"a_first.txt","size":4,"hash":"{hash}"}},
+        {{"path":"link","kind":"link","target":"a_first.txt"}},
+        null,
+        {{"path":"missing-hash.txt","kind":"file"}},
+        {{"path":"numeric-hash.txt","kind":"file","hash":7}},
+        {{"path":"z_second.txt","size":4,"hash":"{hash}"}}
+    ]"#
+        ),
+    );
+    let id = mint_record(&store, &manifest);
+    let out = dir.path().join("rebuilt");
+    for verify_only in [true, false] {
+        let outcome = recover(
+            &store,
+            &id,
+            Some(&out),
+            verify_only,
+            &default_policy(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.receipt.files, 2);
+        assert_eq!(outcome.receipt.links, 1);
+        assert_eq!(outcome.receipt.bad.len(), 3);
+        assert!(outcome.receipt.bad[0].error.contains("not an object"));
+        assert_eq!(outcome.receipt.bad[1].path, "missing-hash.txt");
+        assert!(outcome.receipt.bad[1].error.contains("no hash"));
+        assert_eq!(outcome.receipt.bad[2].path, "numeric-hash.txt");
+        assert!(outcome.receipt.bad[2].error.contains("not a string"));
+        if verify_only {
+            assert!(!out.exists());
+        }
+    }
+    for file in ["a_first.txt", "z_second.txt", "link"] {
+        assert_eq!(std::fs::read(out.join(file)).unwrap(), b"data");
+    }
+    assert_eq!(read_link(&out.join("link")), "a_first.txt");
+}
+
 #[test]
 fn verify_only_counts_and_writes_nothing() {
     let (dir, id, _manifest) = build_store();

@@ -647,6 +647,77 @@ fn a_future_head_schema_is_reported_separately_from_damage() {
 }
 
 #[test]
+fn malformed_head_versions_are_damaged_and_the_tip_is_still_checked() {
+    let root = fixture_copy("single-files", "bad-head-versions");
+    let path = root.join("heads/main.json");
+    for version in ["null", r#""corrupt""#, r#""""#, "false", "0", r#""0.0""#] {
+        std::fs::write(&path, format!(r#"{{"schema_version":{version}}}"#)).unwrap();
+        let report = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+        assert_eq!(state_of(&report), VERIFY_DAMAGED, "{version}: {report:?}");
+        let rows = findings(&report);
+        for question in ["head-schema-supported", "head-names-a-checkpoint"] {
+            assert!(
+                rows.iter().any(|row| {
+                    field(row, "q").and_then(JsonValue::as_str) == Some(question)
+                        && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)
+                }),
+                "{version}: {rows:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn damaged_records_outrank_well_formed_future_records() {
+    let root = fixture_copy("single-files", "record-versions");
+    let record_path = |id: &str| {
+        root.join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"))
+    };
+    let future = record_path(&"f".repeat(64));
+    std::fs::create_dir_all(future.parent().unwrap()).unwrap();
+    std::fs::write(future, r#"{"schema_version":"2.1"}"#).unwrap();
+    let store = StoreReader::new(&root);
+    let report = verify_store(&store, None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&report), "unknown-schema", "{report:?}");
+
+    let damaged = record_path(&"e".repeat(64));
+    std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+    for content in [
+        "[1,2]",
+        "null",
+        "42",
+        "{}",
+        r#"{"schema_version":null}"#,
+        r#"{"schema_version":"corrupt"}"#,
+        r#"{"schema_version":"0.0"}"#,
+        r#"{"schema_version":"-1"}"#,
+        r#"{"schema_version":0}"#,
+        r#"{"schema_version":[2]}"#,
+        r#"{"schema_version":"2garbage.0"}"#,
+    ] {
+        std::fs::write(&damaged, content).unwrap();
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state_of(&report), VERIFY_DAMAGED, "{content}: {report:?}");
+        for (id, state) in [
+            ("e".repeat(64), VERIFY_DAMAGED),
+            ("f".repeat(64), "unknown-schema"),
+        ] {
+            assert!(
+                findings(&report).iter().any(|row| {
+                    field(row, "id").and_then(JsonValue::as_str) == Some(id.as_str())
+                        && field(row, "state").and_then(JsonValue::as_str) == Some(state)
+                }),
+                "{content}: {report:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
 fn direct_verify_differentiates_unsupported_and_damaged_store_configs() {
     let root = fixture_copy("single-files", "store-schema");
     let path = root.join("store.json");

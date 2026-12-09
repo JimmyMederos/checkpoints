@@ -217,13 +217,13 @@ fn recover_resolved(
         });
     }
 
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_object() else {
-            // Format-locked away (entries are objects); the original met this as
-            // a property read on a primitive. Typed, same exit path.
-            return Err(RecoverError::new(
-                "recover/bad-manifest: a manifest entry is not an object",
-            ));
+            bad.push(BadEntry {
+                path: format!("entry {}", index + 1),
+                error: "recover/bad-manifest: a manifest entry is not an object".to_string(),
+            });
+            continue;
         };
         let Some(entry_path) = entry.get("path").and_then(JsonValue::as_str) else {
             bad.push(BadEntry {
@@ -287,18 +287,18 @@ fn recover_resolved(
         #[cfg(windows)]
         let _ = declared_mode;
 
-        // File entry. A missing/non-string hash is a format violation the
-        // original met as `undefined.slice` — uncaught. Same handling as the lane
-        // entry's manifest_hash above.
-        let hash = match entry.get("hash") {
-            None => {
-                return Err(RecoverError::new(
-                    "recover/bad-manifest: a manifest entry has no hash",
-                ))
-            }
-            Some(value) => value.as_str().ok_or_else(|| {
-                RecoverError::new("recover/bad-manifest: an entry hash is not a string")
-            })?,
+        let hash_field = entry.get("hash");
+        let Some(hash) = hash_field.and_then(JsonValue::as_str) else {
+            let error = if hash_field.is_some() {
+                "recover/bad-manifest: an entry hash is not a string"
+            } else {
+                "recover/bad-manifest: a manifest entry has no hash"
+            };
+            bad.push(BadEntry {
+                path: entry_path.to_string(),
+                error: error.to_string(),
+            });
+            continue;
         };
         let path_for_bad = entry_path.to_string();
         let content = match store_root.read_blob(policy, hash) {

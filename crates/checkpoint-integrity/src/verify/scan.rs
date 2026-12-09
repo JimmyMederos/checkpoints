@@ -401,23 +401,35 @@ pub(super) fn verify_store(
         // Existing heads are unversioned. Respect an explicit version
         // before interpreting a tip written by a future head schema.
         if let Some(version) = field(&head, "schema_version") {
-            if checkpoint_format::records::schema_major(Some(version)) != Some(1) {
-                recorder.record(
+            let finding = match checkpoint_format::records::schema_version_major(version) {
+                Some(1) => None,
+                Some(_) => Some((
                     VERIFY_UNKNOWN_SCHEMA,
+                    "head/unknown-schema-major",
+                    "this head declares a newer schema",
+                )),
+                None => Some((
+                    VERIFY_DAMAGED,
+                    "head/invalid-schema-version",
+                    "this head has an invalid schema_version",
+                )),
+            };
+            if let Some((state, code, detail)) = finding {
+                recorder.record(
+                    state,
                     JsonObject::from([
                         ("q", JsonValue::from("head-schema-supported")),
                         ("kind", JsonValue::from("head")),
                         ("id", JsonValue::from(name)),
-                        ("code", JsonValue::from("head/unknown-schema-major")),
+                        ("code", JsonValue::from(code)),
                         ("found", version.clone()),
-                        (
-                            "detail",
-                            JsonValue::from("this head declares an unsupported schema"),
-                        ),
+                        ("detail", JsonValue::from(detail)),
                     ]),
                     true,
                 );
-                continue;
+                if state == VERIFY_UNKNOWN_SCHEMA {
+                    continue;
+                }
             }
         }
         let at = field(&head, "checkpoint_id").and_then(JsonValue::as_str);

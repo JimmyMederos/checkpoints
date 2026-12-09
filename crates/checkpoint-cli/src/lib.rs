@@ -142,8 +142,12 @@ pub(crate) fn open(
 
 fn verify_error(error: CliError) -> CliError {
     match error {
-        CliError::Checkpoint(mut error) if error.code == "store/unknown-schema-major" => {
-            error.code = "verify/unknown-store-schema";
+        CliError::Checkpoint(mut error) => {
+            error.code = match error.code {
+                "store/unknown-schema-major" => "verify/unknown-store-schema",
+                "store/config-unreadable" => "verify/damaged-store-config",
+                code => code,
+            };
             error.into()
         }
         other => other,

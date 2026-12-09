@@ -311,15 +311,13 @@ pub(crate) fn sweep(
     resurrected: &[JsonValue],
     now: fn() -> f64,
 ) -> Result<JsonObject, CheckpointError> {
-    sweep_with_limit(
-        authority,
-        root,
-        run,
-        plan,
-        resurrected,
-        now,
-        RECEIPT_BUDGET.bytes as usize,
-    )
+    let limit = RECEIPT_BUDGET.bytes as usize;
+    #[cfg(feature = "test-seams")]
+    let limit = std::env::var("CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT")
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .map_or(limit, |test_limit| limit.min(test_limit));
+    sweep_with_limit(authority, root, run, plan, resurrected, now, limit)
 }
 
 fn sweep_with_limit(
@@ -483,6 +481,57 @@ mod tests {
     use super::*;
     use crate::gc::plan;
     use checkpoint_history::{ObjectKind, ReachableSet};
+
+    #[test]
+    fn bounded_sweep_reports_withheld_receipts_it_could_not_write() {
+        let root = std::env::temp_dir().join(format!("ckpt-withheld-cap-{}", std::process::id()));
+        let shard = root.join("objects").join("bb");
+        std::fs::create_dir_all(&shard).unwrap();
+        let blobs = (1..=3)
+            .map(|i| shard.join(format!("bb{i:062x}")))
+            .collect::<Vec<_>>();
+        for blob in &blobs {
+            std::fs::write(blob, b"young blob").unwrap();
+        }
+        let authority = PlatformRootedDir::open(&root).unwrap();
+        let now = || 4_102_444_800_000.0;
+        let mark = ReachableSet {
+            records: 0,
+            objects: Vec::new(),
+            roots: Vec::new(),
+        };
+        let mut plan =
+            plan::build(&authority, &root, &mark, JsonObject::new(), now, now()).unwrap();
+        assert_eq!(plan.withheld.len(), 3);
+        assert!(plan.collectable.is_empty());
+
+        let run = "withheld";
+        let run_dir = root.join("gc").join(run);
+        let decisions = run_dir.join("decisions.jsonl");
+        let fixed = 2048
+            + run.len()
+            + line(JsonValue::from(decisions.to_string_lossy().as_ref()))
+                .unwrap()
+                .len()
+            + line(JsonValue::Array(vec![])).unwrap().len();
+        let outcome = sweep_with_limit(&authority, &root, run, &mut plan, &[], now, fixed).unwrap();
+        assert_eq!(
+            outcome.get("withheld_receipts_omitted"),
+            Some(&JsonValue::Int(3))
+        );
+        assert_eq!(outcome.get("swept_objects"), Some(&JsonValue::Int(0)));
+        assert_eq!(plan.withheld.len(), 3);
+        assert!(blobs.iter().all(|path| path.is_file()));
+        assert!(std::fs::read(decisions).unwrap().is_empty());
+        let done =
+            checkpoint_format::parse_json_bytes(&std::fs::read(run_dir.join("done.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            done.as_object().unwrap().get("withheld_receipts_omitted"),
+            outcome.get("withheld_receipts_omitted")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_receipt_budget_bounds_removals_and_a_fresh_run_continues() {

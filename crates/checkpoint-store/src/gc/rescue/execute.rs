@@ -4,13 +4,13 @@ use super::{
     current_name, head_rel, intent_rescue_heads, CloseCandidate, CloseKind, RescueOutcome,
     RescuePlan, Skipped, HEADS_FILE, HEAD_REMOVALS_DIR,
 };
-use crate::gc::receipts::{append_row, ensure_run_dir, write_rows, PendingRun, RECEIPT_BUDGET};
+use crate::gc::receipts::{append_row, ensure_run_dir, line, PendingRun, RECEIPT_BUDGET};
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{
     iso_ms_utc, js_truthy, parse_plain_json, CheckpointError, JsonObject, JsonValue,
 };
-use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::StoreReader;
 
 pub(super) fn decision_row(
@@ -77,23 +77,54 @@ pub(crate) fn close(
     plan: &RescuePlan,
     now: fn() -> f64,
 ) -> Result<RescueOutcome, CheckpointError> {
+    close_with_budget(authority, store, run, plan, now, RECEIPT_BUDGET)
+}
+
+pub(super) fn close_with_budget(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+    run: &str,
+    plan: &RescuePlan,
+    now: fn() -> f64,
+    budget: ByteBudget,
+) -> Result<RescueOutcome, CheckpointError> {
     let mut outcome = RescueOutcome::default();
     if plan.close.is_empty() {
         return Ok(outcome);
     }
     authority.revalidate_binding()?;
     let run_dir = format!("gc/{run}");
+    let heads_rel = format!("{run_dir}/{HEADS_FILE}");
+    let substitute_at = i64::MIN as f64;
+    let mut decisions = Vec::new();
+    let mut reserved = 0u64;
+    for (rank, row) in plan.close.iter().enumerate() {
+        let decision = line(decision_row(run, plan, rank, row))?;
+        // One atomic progress row settles each decision. The longest outcome,
+        // reason and timestamp also cover reconciliation after interruption.
+        let progress = line(progress_row(
+            run,
+            &row.name,
+            &row.checkpoint_id,
+            "left-in-place",
+            Some("interrupted-before-removal"),
+            substitute_at,
+        ))?;
+        reserved = reserved.saturating_add((decision.len() + progress.len()) as u64);
+        if reserved > budget.bytes {
+            return Err(checkpoint_fs::error::budget_exceeded(
+                &heads_rel,
+                budget.role,
+                reserved,
+                budget.bytes,
+            ));
+        }
+        decisions.extend(decision);
+    }
     ensure_run_dir(authority, &run_dir)?;
     authority.ensure_dir_all(&format!("{run_dir}/{HEAD_REMOVALS_DIR}"))?;
-    let heads_rel = format!("{run_dir}/{HEADS_FILE}");
     // THE DECISIONS ARE DURABLE BEFORE ANY HEAD IS TOUCHED.
-    let rows: Vec<JsonValue> = plan
-        .close
-        .iter()
-        .enumerate()
-        .map(|(rank, row)| decision_row(run, plan, rank, row))
-        .collect();
-    write_rows(authority, &heads_rel, &rows)?;
+    authority.durable_write(&heads_rel, &decisions, PublishOptions::DURABLE)?;
     crate::seam::crash_point("gc:head-decisions-written-none-closed");
 
     for row in &plan.close {

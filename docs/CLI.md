@@ -581,10 +581,10 @@ nothing it writes can end up under an old reading.
 
 ## Corrupt or missing `store.json`
 
-Inside an existing `.checkpoints`, a `store.json` that is missing, not valid JSON,
-or not a JSON object makes **every verb** refuse `store/config-unreadable`, exit 3
-(cannot tell), naming the file and saying to restore it from a backup or from a
-copy of the store. This includes `init`: it writes a new config only over a store
+Inside an existing `.checkpoints`, a missing or malformed `store.json` makes
+`verify` refuse `verify/damaged-store-config` (exit 1). Other verbs refuse
+`store/config-unreadable` (exit 3). The refusal identifies the file. Restore
+it from a backup or another copy of the store. `init` writes a new config over a store
 directory that holds nothing but what a half-finished `init` of its own leaves
 (the working directories empty, scratch files in `tmp/`, its own lock files).
 Anything else, such as records, heads, objects, a journal, workspaces or an

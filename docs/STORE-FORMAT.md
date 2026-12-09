@@ -106,22 +106,19 @@ The `tmp/` name shape (L4) is **[no test]**.
 
 ## 3. Schema-version rules
 
-Version gate: the **major** of a `schema_version` string is the integer before
-the first dot; a non-integer is an unknown major. Only the major is checked, so
-any `1.x` or `2.x` minor is accepted. **Format-locked.** Tests:
-`format/src/records.rs :: schema_major_matches_js_parse_int`,
-`unknown_schema_major_refuses_with_detail`;
-`format/src/config.rs :: unknown_schema_major_refuses`,
-`both_supported_majors_load_and_only_two_allows_packs`. Minor tolerance itself
-has no dedicated test **[no test]** beyond the two-majors test above.
+A schema version is a `major.minor` string with decimal digits in both
+components and a positive major. Any numeric minor of a supported major is
+accepted. A well-formed higher major is an unknown schema. A missing or
+malformed version in a record or store config is damage.
 
 ### 3.1 Records
 
 - `schema_version` is written as `"1.0"`; the supported major is 1.
-- An unknown major on read is refused `record/unknown-schema-major`. A record
-  with a missing or unparseable `schema_version` refuses the same way, not as a
-  structural error. Tests: `format/src/records.rs :: decode_refuses_malformed_and_unknown_schema`;
-  `salvage/tests/hostile.rs :: unknown_schema_major_is_refused_even_with_valid_hashes`.
+- A higher major is refused as `record/unknown-schema-major`. For a parsed
+  document with a malformed or missing version, the decoder refuses
+  `record/invalid-schema-version`. Tests in `format/src/records.rs` cover
+  schema refusal details. `integrity/tests/verify/evidence.rs` checks that
+  damage takes precedence when a store also has a future record.
 - An optional `message` key (a string, written by `ckpt save -m`; at most 1000
   characters, newlines allowed, control and invisible characters refused at the
   CLI). It is part of the record body, so it is covered by `id` and `integrity`
@@ -139,13 +136,13 @@ has no dedicated test **[no test]** beyond the two-majors test above.
 - `schema_version` is `"2.0"` for new stores; `"1.x"` and `"2.x"` both open.
   `record_schema_version` stays `"1.0"`. A store may hold packs if and only if
   its major is at least 2 (`StoreConfig::allows_packs`).
-- A major outside {1, 2} is refused as `store/unknown-schema-major`. The
-  verify command reports `verify/unknown-store-schema` and exits 3.
-  The decoder checks the major before applying the integrity rules for supported
-  versions. Tests in `format/src/config.rs` cover a supported config with an
-  invalid hash and an unsupported major with both matching and mismatched hashes.
-- Unparseable JSON and non-object values are refused as `store/config-unreadable`.
-  See `format/src/config.rs :: unreadable_config_refuses_with_cause`.
+- A well-formed major above 2 is refused as `store/unknown-schema-major`.
+  Verify reports `verify/unknown-store-schema` and exits 3. The decoder checks
+  for a future version before applying current integrity rules. Otherwise a
+  mismatched integrity hash is `store/config-tampered`, even if the version has
+  become invalid or disappeared.
+- Invalid JSON, a non-object value or an invalid version is refused as
+  `store/config-unreadable` if there is no integrity mismatch.
 - A config naming a different project or root than the one asked for refuses
   `store/foreign-store`. Test: `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
 - Optional, validated settings: `retention` and the workspace-rescue age

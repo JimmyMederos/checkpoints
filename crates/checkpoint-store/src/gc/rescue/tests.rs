@@ -2,7 +2,7 @@
 //! changed between plan and removal are SKIPPED with a reason, recorded
 //! in the run's receipts, and never removed.
 
-use super::execute::decision_row;
+use super::execute::{close_with_budget, decision_row};
 use super::*;
 use crate::gc::receipts::{write_rows, PendingRun};
 use std::path::{Path, PathBuf};
@@ -115,6 +115,46 @@ fn skipped(outcome: &RescueOutcome) -> Vec<(&str, &str)> {
         .iter()
         .map(|row| (row.name.as_str(), row.reason))
         .collect()
+}
+
+#[test]
+fn head_close_refuses_before_unlink_if_progress_would_exceed_the_budget() {
+    use crate::gc::receipts::line;
+    use checkpoint_fs::ByteBudget;
+
+    let root = store("head-receipt-budget");
+    let authority = PlatformRootedDir::open(&root).unwrap();
+    let reader = StoreReader::from_authority(&root, &authority).unwrap();
+    let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
+    let run = "head-budget";
+    assert_eq!(planned.close.len(), 2);
+    let decisions_len: usize = planned
+        .close
+        .iter()
+        .enumerate()
+        .map(|(rank, row)| line(decision_row(run, &planned, rank, row)).unwrap().len())
+        .sum();
+
+    let error = close_with_budget(
+        &authority,
+        &reader,
+        run,
+        &planned,
+        now,
+        ByteBudget::custom("gc-receipt", decisions_len as u64),
+    )
+    .err()
+    .expect("decisions fit but leave no room for progress");
+    assert_eq!(error.code, "fs/budget-exceeded");
+    assert!(!root.join("gc").exists());
+    for row in &planned.close {
+        assert!(root.join(head_rel(&row.name).unwrap()).is_file());
+    }
+
+    let outcome = close(&authority, &reader, run, &planned, now).unwrap();
+    assert_eq!(outcome.closed.len(), 2);
+    assert_eq!(progress(&root).len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]

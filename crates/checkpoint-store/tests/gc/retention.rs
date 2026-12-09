@@ -169,6 +169,52 @@ fn the_pruning_run_reports_what_it_pruned_and_kept() {
 }
 
 #[test]
+fn a_full_overflow_ledger_keeps_the_old_run_and_reports_the_skip() {
+    use std::io::Read;
+
+    let root = fixture();
+    let (oldest, _) = run_one(&root, 0);
+    for index in 1..8 {
+        run_one(&root, index);
+    }
+    let ledger_path = root.join(LEDGER);
+    let limit = 64 * 1024 * 1024;
+    // Blank space is readable as an empty ledger that has no append capacity.
+    let mut file = std::fs::File::create(&ledger_path).unwrap();
+    assert_eq!(
+        std::io::copy(&mut std::io::repeat(b' ').take(limit), &mut file).unwrap(),
+        limit
+    );
+    drop(file);
+
+    let outcome = gc(&root, true, &(BASE + 8 * 10_000_000).to_string());
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    let retention = sweep.get("receipt_retention").unwrap().as_object().unwrap();
+    assert!(retention
+        .get("pruned")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let [skip] = retention.get("skipped").unwrap().as_array().unwrap() else {
+        panic!("expected one overflow-budget skip: {retention:?}");
+    };
+    let skip = skip.as_object().unwrap();
+    assert_eq!(
+        skip.get("run").and_then(JsonValue::as_str),
+        Some(oldest.as_str())
+    );
+    assert_eq!(
+        skip.get("reason").and_then(JsonValue::as_str),
+        Some("overflow-budget")
+    );
+    assert_eq!(std::fs::metadata(ledger_path).unwrap().len(), limit);
+    assert!(root.join("gc").join(oldest).join("swept.jsonl").is_file());
+    assert_eq!(run_dirs(&root).len(), 9);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn unfinished_and_unreadable_runs_are_never_removed() {
     let root = fixture();
     for index in 0..8 {

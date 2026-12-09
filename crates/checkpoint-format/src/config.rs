@@ -1,8 +1,8 @@
 //! `store.json` schema: integrity stamping, and a strict decode that
 //! tolerates (but never consults) the retired `settings.chunking` block.
 //!
-//! Check ORDER: integrity first (when the `integrity`
-//! field is a string), then schema major. Store ownership
+//! Recognize well-formed future versions before applying the supported
+//! versions' integrity and schema checks. Store ownership
 //! (`store/foreign-store`) is a separate call because the expected
 //! project/root ids come from the caller, not the file.
 
@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::canonical::{hash_canonical, omit};
 use crate::error::{refusal, CheckpointError};
 use crate::parse::parse_json;
-use crate::records::schema_major;
+use crate::records::schema_version_major;
 use crate::value::{JsonObject, JsonValue};
 
 pub const STORE_FILE: &str = "store.json";
@@ -84,7 +84,10 @@ impl StoreConfig {
 
     /// Whether this store's schema allows pack files to be written.
     pub fn allows_packs(&self) -> bool {
-        schema_major(self.value.get("schema_version")).is_some_and(|m| m >= STORE_PACKS_MAJOR)
+        self.value
+            .get("schema_version")
+            .and_then(schema_version_major)
+            .is_some_and(|m| m >= STORE_PACKS_MAJOR)
     }
 
     pub fn project_id(&self) -> Option<&str> {
@@ -192,10 +195,10 @@ impl StoreConfig {
 /// absent-vs-unreadable is a store-lane distinction). `root` is the store
 /// root path, used only in refusal messages and details.
 ///
-/// - Unparseable JSON → `store/config-unreadable`.
-/// - Schema major mismatch → `store/unknown-schema-major`.
-/// - For supported majors, a mismatched `integrity` string produces
+/// - Well-formed future schema → `store/unknown-schema-major`.
+/// - Otherwise a mismatched `integrity` string produces
 ///   `store/config-tampered`. An absent or non-string integrity is unchecked.
+/// - Unparseable, non-object or invalid-version configs → `store/config-unreadable`.
 /// - A retired `settings.chunking` block parses and is IGNORED, never
 ///   refused. There is deliberately no unknown-key check; adding one would
 ///   brick every store minted before 2026-08-09.
@@ -230,13 +233,11 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
     };
 
     let found_version = object.get("schema_version");
-    if !schema_major(found_version).is_some_and(|major| SUPPORTED_STORE_MAJORS.contains(&major)) {
+    let major = found_version.and_then(schema_version_major);
+    if major.is_some_and(|major| major > STORE_PACKS_MAJOR) {
         let found_display = found_version
-            .map(|v| match v {
-                JsonValue::Str(s) => s.clone(),
-                other => crate::canonical::canonicalize(other).unwrap_or_else(|_| "?".into()),
-            })
-            .unwrap_or_else(|| "null".into());
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
         return Err(refusal(
             "store/unknown-schema-major",
             format!(
@@ -265,6 +266,17 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
                 ]),
             ));
         }
+    }
+
+    if !major.is_some_and(|major| SUPPORTED_STORE_MAJORS.contains(&major)) {
+        return Err(refusal(
+            "store/config-unreadable",
+            format!("store config at {store_file} has a missing or invalid schema_version"),
+            JsonObject::from([
+                ("root", JsonValue::from(root)),
+                ("found", found_version.cloned().unwrap_or(JsonValue::Null)),
+            ]),
+        ));
     }
 
     Ok(StoreConfig { value: object })

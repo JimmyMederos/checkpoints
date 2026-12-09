@@ -31,7 +31,7 @@ pub(crate) struct PendingRun {
     pub packs: Vec<PendingPack>,
 }
 
-fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
+pub(super) fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
     let mut bytes = stringify_plain_json(&value)?.into_bytes();
     bytes.push(b'\n');
     Ok(bytes)
@@ -520,6 +520,40 @@ pub(crate) fn close_pending(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swept_append_accepts_the_exact_cap_and_rejects_the_next_row() {
+        use super::{line, SweptLog, RECEIPT_BUDGET};
+        use checkpoint_format::JsonValue;
+        use checkpoint_fs::PlatformRootedDir;
+
+        let root = std::env::temp_dir().join(format!("ckpt-swept-cap-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        let authority = PlatformRootedDir::open(&root).unwrap();
+        let mut log = SweptLog::new(&authority, "run");
+        let row = JsonValue::Object(checkpoint_format::JsonObject::from([
+            ("kind", JsonValue::from("blob")),
+            ("id", JsonValue::from("address")),
+            ("present", JsonValue::Bool(true)),
+        ]));
+        let encoded = line(row.clone()).unwrap();
+        // Account for earlier rows without writing 64 MiB in a unit test.
+        log.written_bytes = RECEIPT_BUDGET.bytes - encoded.len() as u64;
+        log.append(row.clone()).unwrap();
+        assert_eq!(log.written_bytes, RECEIPT_BUDGET.bytes);
+        let error = log.append(row).unwrap_err();
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert_eq!(
+            error.detail.get("reason"),
+            Some(&JsonValue::from("receipt-budget"))
+        );
+        log.finish().unwrap();
+        assert_eq!(
+            std::fs::read(root.join("run").join("swept.jsonl")).unwrap(),
+            encoded
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_run_id_is_never_reused() {
         let root = std::env::temp_dir().join(format!(
