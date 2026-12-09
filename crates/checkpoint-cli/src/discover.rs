@@ -142,8 +142,12 @@ pub(crate) fn home_dirs() -> Vec<Home> {
         #[cfg(target_os = "macos")]
         raw.extend(checkpoint_fs::account::home_from_directory_service(uid));
     }
+    resolve_homes(raw)
+}
+
+fn resolve_homes(raw: Vec<PathBuf>) -> Vec<Home> {
     let mut homes: Vec<Home> = Vec::new();
-    for candidate in raw {
+    for candidate in raw.into_iter().filter(|path| path.is_absolute()) {
         match std::fs::canonicalize(&candidate) {
             Ok(real) => {
                 if real.is_dir() && !homes.iter().any(|home| home.path == real) {
@@ -192,9 +196,9 @@ fn windows_fallback_home(candidate: &Path) -> Option<PathBuf> {
     std::path::absolute(candidate).ok()
 }
 
-/// The identity of a directory: device and inode (volume serial and file
-/// index on Windows). Two paths with the same identity are the same
-/// directory, however they were reached (a bind mount, a link).
+/// The identity of a directory. Used for Unix bind mount aliases and by
+/// the Windows fixture that verifies two spellings open different directories.
+#[cfg(any(not(windows), test))]
 fn identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -211,6 +215,7 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(not(windows))]
 fn same_directory(a: &Path, b: &Path) -> bool {
     a == b
         || match (identity(a), identity(b)) {
@@ -293,6 +298,13 @@ fn windows_path_matches(
         return candidate_canon.is_some_and(folded_equal) || folded_equal(candidate);
     }
     folded_equal(candidate_canon.unwrap_or(candidate))
+}
+
+#[cfg(any(windows, test))]
+fn windows_holder_is_home(holder: &Path, canonical: Option<&Path>, homes: &[Home]) -> bool {
+    homes
+        .iter()
+        .any(|home| windows_path_matches(holder, canonical, &home.path, home.canonical))
 }
 
 #[cfg(windows)]
@@ -461,8 +473,14 @@ pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[Home]) -> O
     if found.holder == cwd {
         return None;
     }
-    // Home is compared by identity, not path: a bind mount of the home
-    // directory somewhere else is the same store for the same catch-all.
+    #[cfg(windows)]
+    let is_home = windows_holder_is_home(
+        &found.holder,
+        std::fs::canonicalize(&found.holder).ok().as_deref(),
+        homes,
+    );
+    // A Unix bind mount of home is still the same catch-all store.
+    #[cfg(not(windows))]
     let is_home = homes
         .iter()
         .any(|home| same_directory(&home.path, &found.holder));
@@ -901,6 +919,34 @@ mod tests {
         let at_home = found(search(&plain_home, &homes).unwrap());
         assert_eq!(at_home.holder, plain_home);
         assert!(home_store_refusal(&at_home, &plain_home, &homes).is_none());
+    }
+
+    #[test]
+    fn windows_home_store_matches_fallback_spellings_without_identity() {
+        let home = Home {
+            path: PathBuf::from(r"C:\Users\alice"),
+            canonical: false,
+        };
+        assert!(windows_holder_is_home(
+            Path::new(r"\\?\C:\Users\Alice"),
+            None,
+            &[home],
+        ));
+        let home = Home::canonical(PathBuf::from(r"\\?\UNC\server\one\alice"));
+        assert!(!windows_holder_is_home(
+            Path::new(r"\\server\two\alice"),
+            Some(Path::new(r"\\?\UNC\server\two\alice")),
+            &[home],
+        ));
+    }
+
+    #[test]
+    fn home_candidates_must_be_absolute_before_canonicalization() {
+        let mut candidates = vec![PathBuf::from(".")];
+        #[cfg(windows)]
+        candidates.extend([PathBuf::from("C:"), PathBuf::from(r"\Users\alice")]);
+        candidates.push(PathBuf::from(".."));
+        assert!(resolve_homes(candidates).is_empty());
     }
 
     #[test]
