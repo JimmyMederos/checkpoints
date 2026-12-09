@@ -17,6 +17,7 @@ on:
       - .github/workflows/release.yml
       - scripts/install.sh
       - scripts/install.ps1
+      - scripts/test-install-rollback.ps1
   workflow_dispatch:
 
 permissions:
@@ -189,6 +190,19 @@ jobs:
           test -f "$first/second-rename-attempted"
           test ! -e "$first/ckpt"
           test ! -e "$first/checkpoint-recover"
+          # Even with a valid checksum, a partial archive cannot upgrade the pair.
+          partial="$RUNNER_TEMP/install-partial"
+          mkdir -p "$partial"
+          file="ckpt-$TARGET.tar.gz"
+          tar -czf "$partial/$file" -C "$RUNNER_TEMP" "ckpt-$TARGET/ckpt"
+          (cd "$partial"; if command -v sha256sum > /dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi) > "$partial/SHA256SUMS"
+          if CKPT_ARCHIVE="$partial/$file" CKPT_SHA256SUMS="$partial/SHA256SUMS" sh scripts/install.sh > "$partial/log" 2>&1; then
+            echo "installed a partial archive" >&2; exit 1
+          fi
+          cat "$partial/log"
+          grep -F 'the archive has no checkpoint-recover in it' "$partial/log"
+          cmp "$fixture/ckpt.old" "$dir/ckpt"
+          cmp "$fixture/checkpoint-recover.old" "$dir/checkpoint-recover"
       - name: Installer test, PowerShell 7 (unpublished archive)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -202,10 +216,13 @@ jobs:
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           # A second run swaps the existing commands in place.
-          $staleBackup = Join-Path $dir 'ckpt.exe.old-test'
+          $staleBackup = Join-Path $dir ("ckpt.exe.old-" + [Guid]::NewGuid().ToString('N'))
+          $manualBackup = Join-Path $dir 'ckpt.exe.old-manual'
           Copy-Item -LiteralPath (Join-Path $dir 'ckpt.exe') -Destination $staleBackup
+          [IO.File]::WriteAllText($manualBackup, 'manual backup')
           ./scripts/install.ps1
           if (Test-Path -LiteralPath $staleBackup) { throw "stale backup was left behind" }
+          if ([IO.File]::ReadAllText($manualBackup) -cne 'manual backup') { throw "manual backup changed" }
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           # Deny delete sharing on the second command so the first must roll back.
@@ -223,6 +240,27 @@ jobs:
           if ([IO.File]::ReadAllText($ckpt) -cne 'old ckpt' -or [IO.File]::ReadAllText($recover) -cne 'old checkpoint-recover') {
             throw "the failed upgrade changed an installed command"
           }
+          # A valid ZIP with a missing companion must fail before replacing ckpt.
+          $name = "ckpt-$env:TARGET"
+          $partial = Join-Path $env:RUNNER_TEMP 'install-partial'
+          $partialStage = Join-Path $partial $name
+          New-Item -ItemType Directory -Path $partialStage -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP "$name/ckpt.exe") -Destination $partialStage
+          $env:CKPT_ARCHIVE = Join-Path $partial "$name.zip"
+          $env:CKPT_SHA256SUMS = Join-Path $partial 'SHA256SUMS'
+          [IO.Compression.ZipFile]::CreateFromDirectory($partialStage, $env:CKPT_ARCHIVE, [IO.Compression.CompressionLevel]::Optimal, $true)
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:CKPT_ARCHIVE).Hash
+          Set-Content -LiteralPath $env:CKPT_SHA256SUMS -Value "$hash  $name.zip"
+          $refused = $false
+          try { ./scripts/install.ps1 } catch {
+            if ($_.Exception.Message -notlike '*the archive has no checkpoint-recover.exe in it*') { throw }
+            $refused = $true
+          }
+          if (-not $refused) { throw "installed a partial archive" }
+          if ([IO.File]::ReadAllText($ckpt) -cne 'old ckpt' -or [IO.File]::ReadAllText($recover) -cne 'old checkpoint-recover') {
+            throw "the partial archive changed an installed command"
+          }
+          $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
           # Without a checksum listing, nothing is installed.
           $env:CKPT_SHA256SUMS = ''
           $refused = $false
@@ -237,6 +275,10 @@ jobs:
           try { ./scripts/install.ps1 } catch { $refused = $true }
           if (-not $refused) { throw "installed over a directory" }
           if (Get-ChildItem -Force -LiteralPath (Join-Path $blocked 'ckpt.exe')) { throw "binary moved into the directory" }
+      - name: Installer rollback failure fixtures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-install-rollback.ps1
       - name: Installer test, Windows PowerShell 5.1 with the PATH update
         if: runner.os == 'Windows'
         shell: powershell
@@ -245,23 +287,37 @@ jobs:
           $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
           $env:CKPT_SHA256SUMS = '${{ steps.package.outputs.sums }}'
           $env:CKPT_INSTALL_DIR = $dir
-          $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+          # Redirect HKCU in this process so the installer starts with a
+          # missing Environment key without changing the runner's environment.
+          Add-Type -Namespace CkptInstallTest -Name Registry -MemberDefinition @'
+          [DllImport("advapi32.dll")]
+          public static extern int RegOverridePredefKey(IntPtr hKey, IntPtr hNewHKey);
+          '@
+          $root = [Microsoft.Win32.Registry]::CurrentUser
+          $hkcu = [IntPtr](-2147483647) # HKEY_CURRENT_USER (0x80000001)
+          $testSubkey = 'Software\ckpt-installer-test-' + [Guid]::NewGuid().ToString('N')
+          $testRoot = $root.CreateSubKey($testSubkey)
           $rawOption = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
           $expand = [Microsoft.Win32.RegistryValueKind]::ExpandString
-          $savedPath = $key.GetValue('Path', $null, $rawOption)
-          $savedNotify = $key.GetValue('CKPT_INSTALL_NOTIFY', $null, $rawOption)
-          if ($null -ne $savedPath) { $savedPathKind = $key.GetValueKind('Path') }
-          if ($null -ne $savedNotify) { $savedNotifyKind = $key.GetValueKind('CKPT_INSTALL_NOTIFY') }
+          $redirected = $false
+          $key = $null
           try {
-            $key.DeleteValue('Path', $false)
-            $key.SetValue('CKPT_INSTALL_NOTIFY', 'keep', [Microsoft.Win32.RegistryValueKind]::String)
+            $testRoot.SetValue('CKPT_INSTALL_TEST_ROOT', $testSubkey)
+            $status = [CkptInstallTest.Registry]::RegOverridePredefKey($hkcu, $testRoot.Handle.DangerousGetHandle())
+            if ($status -ne 0) { throw "Could not redirect HKCU (error $status)" }
+            $redirected = $true
+            if ($root.GetValue('CKPT_INSTALL_TEST_ROOT') -cne $testSubkey) { throw "Registry fixture could not isolate HKCU" }
+            $key = $root.OpenSubKey('Environment', $true)
+            if ($null -ne $key) { throw "Environment already exists in the registry fixture" }
             ./scripts/install.ps1
-            if ($key.GetValue('Path', '', $rawOption) -cne $dir -or $key.GetValueKind('Path') -ne $expand) {
+            $key = $root.OpenSubKey('Environment', $true)
+            if ($null -eq $key -or $key.GetValue('Path', '', $rawOption) -cne $dir -or $key.GetValueKind('Path') -ne $expand) {
               throw "first install did not create an expandable user PATH"
             }
             # Preserve an existing expandable PATH and deduplicate its expanded entries.
             $seed = '%USERPROFILE%\ckpt-path-probe;C:\ckpt-path-probe-2\'
             $key.SetValue('Path', $seed, $expand)
+            $key.SetValue('CKPT_INSTALL_NOTIFY', 'keep', [Microsoft.Win32.RegistryValueKind]::String)
             ./scripts/install.ps1
             if ($key.GetValue('Path', '', $rawOption) -cne "$seed;$dir" -or $key.GetValueKind('Path') -ne $expand) {
               throw "the existing PATH text or type changed when appending the install directory"
@@ -272,13 +328,15 @@ jobs:
             if ($key.GetValue('Path', '', $rawOption) -cne $equivalentPath -or $key.GetValueKind('Path') -ne $expand) {
               throw "the installer duplicated a PATH entry after expansion"
             }
-            if ([Environment]::GetEnvironmentVariable('CKPT_INSTALL_NOTIFY', 'User') -ne 'keep') { throw "the PATH notification changed an unrelated user variable" }
+            if ($key.GetValue('CKPT_INSTALL_NOTIFY') -ne 'keep') { throw "the PATH notification changed an unrelated user variable" }
           } finally {
-            if ($null -ne $savedPath) { $key.SetValue('Path', $savedPath, $savedPathKind) }
-            else { $key.DeleteValue('Path', $false) }
-            if ($null -ne $savedNotify) { $key.SetValue('CKPT_INSTALL_NOTIFY', $savedNotify, $savedNotifyKind) }
-            else { $key.DeleteValue('CKPT_INSTALL_NOTIFY', $false) }
-            $key.Close()
+            if ($null -ne $key) { $key.Dispose() }
+            $testRoot.Dispose()
+            if ($redirected) {
+              $status = [CkptInstallTest.Registry]::RegOverridePredefKey($hkcu, [IntPtr]::Zero)
+              if ($status -ne 0) { throw "Could not restore HKCU (error $status)" }
+            }
+            $root.DeleteSubKeyTree($testSubkey, $false)
           }
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }

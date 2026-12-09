@@ -162,13 +162,14 @@ main() {
     verify_archive "$tmp/$name.tar.gz" "$tmp/SHA256SUMS" "$name.tar.gz"
 
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp" || fail "could not unpack $name.tar.gz"
-    [ -f "$tmp/$name/ckpt" ] || fail "the archive has no ckpt in it"
+    for cmd in ckpt checkpoint-recover; do
+        [ -f "$tmp/$name/$cmd" ] || fail "the archive has no $cmd in it; nothing was installed"
+    done
 
     mkdir -p "$dir"
     # Stage every command beside its final name (same filesystem, so the
     # rename below is atomic), under a name no other run uses.
     for cmd in ckpt checkpoint-recover; do
-        [ -f "$tmp/$name/$cmd" ] || continue
         part="$dir/.$cmd.installing.$suffix"
         commands="$commands $cmd"
         cp "$tmp/$name/$cmd" "$part" || fail "could not write into $dir; nothing was installed"

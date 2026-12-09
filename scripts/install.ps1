@@ -73,28 +73,53 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wP
     [void][CkptInstall.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 }
 
-# ReplaceFile can fail after renaming the original to its backup. Restore
-# that command as well as any commands whose replacements succeeded.
+function Move-InstallFile([string]$source, [string]$destination) {
+    [IO.File]::Move($source, $destination)
+}
+
+function Replace-InstallFile([string]$source, [string]$destination, [string]$backup) {
+    [IO.File]::Replace($source, $destination, $backup)
+}
+
+# ReplaceFile can fail after moving the destination aside, in either
+# direction. Prefer the previous binary, but keep the command runnable
+# even if only the new binary can be moved back.
+function Restore-MissingCommand($command) {
+    try {
+        Move-InstallFile $command.Backup $command.Final
+        return
+    } catch {
+        $backupError = $_.Exception.Message
+    }
+    try {
+        Move-InstallFile $command.Staged $command.Final
+    } catch {
+        $command.KeepStaged = $true
+        return "Could not put either version at $($command.Final). Check the previous version at $($command.Backup) and the new version at $($command.Staged). $backupError $($_.Exception.Message)"
+    }
+    return "$($command.Final) is the new version and may not match the other command. The previous version is at $($command.Backup). $backupError"
+}
+
 function Restore-InstalledCommands($commands) {
-    $restored = $true
     foreach ($command in $commands) {
-        try {
-            if ($command.HadOriginal) {
-                if (-not [IO.File]::Exists($command.Final)) {
-                    [IO.File]::Move($command.Backup, $command.Final)
-                } elseif ($command.Replaced) {
-                    [IO.File]::Replace($command.Backup, $command.Final, $command.Staged)
+        if ($command.Replaced -and [IO.File]::Exists($command.Final)) {
+            try {
+                if ($command.HadOriginal) {
+                    Replace-InstallFile $command.Backup $command.Final $command.Staged
+                } else {
+                    [IO.File]::Delete($command.Final)
                 }
-            } elseif ($command.Replaced) {
-                [IO.File]::Delete($command.Final)
+            } catch {
+                if ([IO.File]::Exists($command.Final)) {
+                    $command.KeepStaged = $true
+                    "Could not restore $($command.Final); the installed commands may differ. Check the backup at $($command.Backup) and staged file at $($command.Staged). $($_.Exception.Message)"
+                }
             }
-        } catch {
-            $restored = $false
-            $command.KeepStaged = $true
-            Write-Warning "Could not restore $($command.Final). Check the backup at $($command.Backup) and staged file at $($command.Staged). $($_.Exception.Message)"
+        }
+        if ($command.HadOriginal -and -not [IO.File]::Exists($command.Final)) {
+            Restore-MissingCommand $command
         }
     }
-    return $restored
 }
 
 function Install-Ckpt {
@@ -143,27 +168,30 @@ function Install-Ckpt {
         $unpacked = Join-Path $tmp 'unpacked'
         Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
         $from = Join-Path $unpacked $name
-        if (-not (Test-Path -LiteralPath (Join-Path $from 'ckpt.exe'))) { throw "ckpt install: the archive has no ckpt.exe in it" }
+        $names = 'ckpt.exe', 'checkpoint-recover.exe'
+        foreach ($cmd in $names) {
+            if (-not [IO.File]::Exists((Join-Path $from $cmd))) {
+                throw "ckpt install: the archive has no $cmd in it; nothing was installed"
+            }
+        }
 
         # Stage each command beside its final name, under a name no other
         # run uses, then run the new ckpt before anything is replaced.
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $suffix = [Guid]::NewGuid().ToString('N')
-        foreach ($cmd in 'ckpt.exe', 'checkpoint-recover.exe') {
+        foreach ($cmd in $names) {
             $src = Join-Path $from $cmd
-            if (Test-Path -LiteralPath $src) {
-                $part = Join-Path $dir ".$cmd.$suffix.installing.exe"
-                $commands += [pscustomobject]@{
-                    Name = $cmd
-                    Staged = $part
-                    Final = Join-Path $dir $cmd
-                    Backup = Join-Path $dir "$cmd.old-$suffix"
-                    HadOriginal = $false
-                    Replaced = $false
-                    KeepStaged = $false
-                }
-                Copy-Item -LiteralPath $src -Destination $part
+            $part = Join-Path $dir ".$cmd.$suffix.installing.exe"
+            $commands += [pscustomobject]@{
+                Name = $cmd
+                Staged = $part
+                Final = Join-Path $dir $cmd
+                Backup = Join-Path $dir "$cmd.old-$suffix"
+                HadOriginal = $false
+                Replaced = $false
+                KeepStaged = $false
             }
+            Copy-Item -LiteralPath $src -Destination $part
         }
         $installed = & (Join-Path $dir ".ckpt.exe.$suffix.installing.exe") --version 2>&1
         if ($LASTEXITCODE -ne 0) {
@@ -185,21 +213,24 @@ function Install-Ckpt {
             foreach ($command in $commands) {
                 $command.HadOriginal = [IO.File]::Exists($command.Final)
                 if ($command.HadOriginal) {
-                    [IO.File]::Replace($command.Staged, $command.Final, $command.Backup)
+                    Replace-InstallFile $command.Staged $command.Final $command.Backup
                 } else {
-                    [IO.File]::Move($command.Staged, $command.Final)
+                    Move-InstallFile $command.Staged $command.Final
                 }
                 $command.Replaced = $true
             }
         } catch {
             $failure = "ckpt install: could not replace $($command.Final). $($_.Exception.Message)"
-            $outcome = if (Restore-InstalledCommands $commands) { 'Previous installation restored.' } else { 'Rollback incomplete. See the recovery paths above.' }
+            $rollbackErrors = @(Restore-InstalledCommands $commands)
+            $outcome = if ($rollbackErrors.Count) { "Rollback incomplete. $($rollbackErrors -join ' ')" } else { 'Previous installation restored.' }
             throw "$failure $outcome"
         }
         # A previous run may have left a backup while the old executable was
         # in use. Clean these up only once the new installation is complete.
         foreach ($command in $commands) {
+            $backupPattern = '^' + [regex]::Escape($command.Name) + '\.old-[0-9a-f]{32}$'
             foreach ($backup in Get-ChildItem -LiteralPath $dir -Filter "$($command.Name).old-*" -File -Force) {
+                if ($backup.Name -cnotmatch $backupPattern) { continue }
                 try {
                     Remove-Item -LiteralPath $backup.FullName -Force
                 } catch {
