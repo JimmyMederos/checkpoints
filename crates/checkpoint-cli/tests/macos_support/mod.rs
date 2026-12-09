@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// An image attach and its retries can take longer than the usual seam timeout.
+pub(super) const IMAGE_PAUSE_TIMEOUT_MS: &str = "180000";
+
 pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
