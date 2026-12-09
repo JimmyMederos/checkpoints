@@ -127,7 +127,7 @@ fn a_scoped_take_leaves_modified_missing_and_unreadable_siblings_alone() {
     std::fs::write(&modified, b"keep this edit").unwrap();
     std::fs::remove_file(&missing).unwrap();
     let original_permissions = std::fs::metadata(&unreadable).unwrap().permissions();
-    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
 
     let out = run(
         &temp.0,
