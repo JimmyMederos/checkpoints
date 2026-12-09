@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn live_file_that_shrinks_before_streaming_gets_hunks() {
         let root = std::env::temp_dir().join(format!("ckpt-diff-shrink-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         let path = root.join("live.txt");
         std::fs::File::create(&path)
             .unwrap()
