@@ -327,7 +327,10 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
             tree.display()
         )
     }];
-    if receipt.unchanged && message.is_some() {
+    // A retry that completed the interrupted save returns that checkpoint,
+    // which may already carry this very message.
+    let recorded = record.value().get("message").and_then(JsonValue::as_str);
+    if receipt.unchanged && message.is_some() && recorded != message.as_deref() {
         lines.push("the message was not recorded: nothing was saved".to_string());
     }
     if let Some(rescue) = &receipt.rescue_head {

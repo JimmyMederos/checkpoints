@@ -470,13 +470,16 @@ fn checkpoint_locked<F: VerbClock>(
     let request = save_request(project_id, root_id, args, skip_unchanged)?;
     let mut notices = Vec::new();
     if let Some(head) = &head_before {
-        let repair_forced = !skip_unchanged && publisher.rooted().metadata(&intent)?.is_some();
+        // A pending intent is completed before ANY save onto this head,
+        // whether forced, unchanged-only, with an explicit parent or with
+        // changed files; otherwise its journal row would be overwritten.
+        let pending = publisher.rooted().metadata(&intent)?.is_some();
         let may_skip = skip_unchanged && args.parent.is_none();
         let tip = head.get("checkpoint_id").and_then(JsonValue::as_str);
-        if let Some(tip) = tip.filter(|_| repair_forced || may_skip) {
+        if let Some(tip) = tip.filter(|_| pending || may_skip) {
             let identical = identical_tip(publisher, &records, tip, &args.lanes)?;
             let skip = may_skip && identical.is_some();
-            if repair_forced || skip {
+            if pending || skip {
                 // The interrupted head publication may still need its directory barrier.
                 #[cfg(unix)]
                 publisher.rooted().sync_directory("heads")?;

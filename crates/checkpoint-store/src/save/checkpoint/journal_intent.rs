@@ -162,9 +162,10 @@ pub(super) fn recover(
             }
         }
         if anchored && present {
-            if Some(&current) != forward.get("current") {
-                return Err(current_moved());
-            }
+            // The save publishes current-head.json before it appends its
+            // row, so a present row means the pointer was already written.
+            // A different pointer now was moved by a later command; only
+            // the cleanup is left.
             // A killed writer may have written the entire row without syncing
             // it. Re-establish both barriers without appending another row.
             root.append_regular_file_with_parent_sync(
@@ -186,7 +187,9 @@ pub(super) fn recover(
         .and_then(JsonValue::as_str)
         .ok_or_else(malformed)?;
     if Some(&current) != forward.get("current") {
-        if Some(&current) != before.get("current")
+        // Only a first save publishes the pointer, from an absent one.
+        if !current.is_null()
+            || Some(&current) != before.get("current")
             || forward.get("current").and_then(JsonValue::as_str) != Some(name)
         {
             return Err(current_moved());
