@@ -56,10 +56,8 @@ none. The tree goes to --path, else the lowest free slot <project>.ws/slot-NN
 --continue finishes a stopped run, --abandon undoes it.
 A new tree is not synced to disk unless --sync (git has all of it); a run
 resumed after a restart builds it again.
-On macOS, fresh creation uses Git's checkout and requires APFS for the
-destination, store and Git administration. Interrupted creation reserves
-its name and keeps its artifacts. Recovery, recycling and --sync are
-unavailable there. Use `ckpt ws verify <name>` to clear the unsynced warning.
+On macOS, fresh unsynced checkout needs APFS for the destination, store and
+Git administration. Use `ckpt ws verify <name>` to clear the warning.
 --recycle takes over a RELEASED, unused workspace's tree in place (the one
 whose commit differs least), keeping what .ckptignore names (target/) warm:
 everything else in it is saved and proven, then removed, and tracked files
