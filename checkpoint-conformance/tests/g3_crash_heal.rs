@@ -1,8 +1,8 @@
 //! FAULT INJECTION AT THE JOURNAL-HEAL BOUNDARY
 //! ("kill during journal heal must leave a parseable journal").
 //!
-//! The seam `journal:heal-rewritten-append-unwritten` sits AFTER the durable
-//! heal rewrite LANDED and BEFORE the new row is appended. This suite:
+//! The seam `journal:heal-rewritten-append-unwritten` sits after the synced
+//! healed prefix is published and before the new row or directory sync. This suite:
 //!
 //! 1. builds a store with two saves, then TEARS the journal tail by hand;
 //! 2. spawns THIS binary as the crash child running a real `checkpoint()`

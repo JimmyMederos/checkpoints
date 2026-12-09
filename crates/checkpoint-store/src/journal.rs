@@ -28,9 +28,8 @@
 //! - **HEAL BEFORE APPENDING PAST THE TAIL**: merely tolerating a
 //!   torn tail on read is not enough — append once and it stops being the
 //!   last line, at which point the interior-tear refusal fires forever. The
-//!   first write after a crash REWRITES the log without the torn line,
-//!   through the durable path (staging + fsync + rename + dir-fsync), before
-//!   appending.
+//!   first write after a crash rewrites the log without the torn line,
+//!   then syncs the directory after appending and syncing the new row.
 //!
 //! # Composition with the lock
 //!
@@ -53,7 +52,7 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+use checkpoint_fs::{rooted::AppendParentSync, PlatformRootedDir, PublishOptions};
 use checkpoint_history::JournalReader;
 
 use crate::publish::Publisher;
@@ -62,7 +61,7 @@ use crate::record::flatten;
 /// The journal's file name (`path.join(storeRoot, "journal.jsonl")`).
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
-/// The kill seam between the durable heal rewrite and the row append
+/// The kill seam between publishing the healed prefix and appending the row.
 /// A named public constant so the coverage law can bind the
 /// proof suite to the product without stringly-tiled duplication.
 pub const JOURNAL_HEAL_CRASH_POINT: &str = "journal:heal-rewritten-append-unwritten";
@@ -70,6 +69,19 @@ pub const JOURNAL_HEAL_CRASH_POINT: &str = "journal:heal-rewritten-append-unwrit
 pub use checkpoint_history::journal::{
     assert_reversible, describe_entry, human_age, JournalKind, JournalScan,
 };
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORCE_SYNC_APPENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_each_append() -> bool {
+    #[cfg(test)]
+    if FORCE_SYNC_APPENDS.get() {
+        return true;
+    }
+    cfg!(target_os = "macos")
+}
 
 /// The write side of the command journal over the platform-selected rooted
 /// authority. Timestamps come from the injected clock (deterministic in
@@ -194,10 +206,8 @@ impl CommandJournal {
         // HEAL THE TORN TAIL BEFORE WRITING PAST IT: an append
         // would convert the tail tear into an interior tear permanently, so
         // the first write after a crash rewrites the log WITHOUT the torn
-        // line through the DURABLE path — staging + fsync + rename +
-        // dir-fsync via the rooted authority. An empty intact list rewrites
-        // to an EMPTY file, exactly like `${intact.join("\n")}\n`
-        // collapsing to "".
+        // line via staging, file sync and rename. Sync the directory only
+        // after writing the new row, including when repair replaced the file.
         if scan.torn.is_some() {
             let mut payload =
                 Vec::with_capacity(scan.intact.iter().map(|line| line.len() + 1).sum::<usize>());
@@ -205,11 +215,16 @@ impl CommandJournal {
                 payload.extend_from_slice(line.as_bytes());
                 payload.push(b'\n');
             }
-            authority.durable_write(JOURNAL_FILE, &payload, PublishOptions::DURABLE)?;
+            authority.publish_synced_file_at_root(JOURNAL_FILE, &payload)?;
         } else if scan.unterminated_tail {
             // The last line is intact (or blank). Keep the exact bytes and
             // make the separator durable before appending the next row.
-            authority.append_regular_file(JOURNAL_FILE, b"\n", true)?;
+            authority.append_regular_file_with_parent_sync(
+                JOURNAL_FILE,
+                b"\n",
+                true,
+                AppendParentSync::Deferred,
+            )?;
         }
 
         // Kill window: tail repair (or the separator) LANDED but the new
@@ -261,7 +276,13 @@ impl CommandJournal {
                 PublishOptions::DURABLE,
             )?;
         } else {
-            authority.append_regular_file(JOURNAL_FILE, &bytes, cfg!(target_os = "macos"))?;
+            let sync = sync_each_append() || scan.torn.is_some() || scan.unterminated_tail;
+            authority.append_regular_file_with_parent_sync(
+                JOURNAL_FILE,
+                &bytes,
+                sync,
+                AppendParentSync::AfterWrite,
+            )?;
         }
         Ok(row)
     }

@@ -516,7 +516,6 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Sync a file before renaming it into the held root. The caller must
     /// sync the held directory separately to make the rename durable.
-    #[cfg(target_os = "macos")]
     pub fn publish_synced_file_at_root(
         &self,
         name: &str,

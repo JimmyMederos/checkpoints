@@ -10,6 +10,17 @@ use crate::path::validate_rel_path;
 
 use super::{is_absent, nofollow_refused, posix_slashed, RootedDir, StreamOutcome, STREAM_CHUNK};
 
+/// When to sync the held parent for an append that syncs its file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppendParentSync {
+    /// A directory sync error leaves the original file contents intact.
+    BeforeWrite,
+    /// A directory sync error leaves the newly synced bytes in the file.
+    AfterWrite,
+    /// The caller will sync the parent separately.
+    Deferred,
+}
+
 impl<D: DirHandle> RootedDir<D> {
     /// lstat-style metadata for `rel` without following a terminal symlink
     /// (C3). `Ok(None)` = absent.
@@ -177,6 +188,19 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         sync: bool,
     ) -> Result<(), CheckpointError> {
+        self.append_regular_file_with_parent_sync(rel, bytes, sync, AppendParentSync::BeforeWrite)
+    }
+
+    /// Append with an explicit parent sync order. A new or empty file is
+    /// always synced. A write or file sync failure attempts to restore the
+    /// original length before reporting the error.
+    pub fn append_regular_file_with_parent_sync(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        sync: bool,
+        parent_sync: AppendParentSync,
+    ) -> Result<(), CheckpointError> {
         self.revalidate_binding()?;
         let components = validate_rel_path(rel)?;
         let Some((dir, last)) = self.walk_parent(&components, rel)? else {
@@ -197,11 +221,8 @@ impl<D: DirHandle> RootedDir<D> {
         let start = file
             .seek(SeekFrom::End(0))
             .map_err(|e| io_err(e, "seek to append", rel))?;
-        // Sync the held parent before writing so a failed directory sync
-        // leaves nothing for a retry to append twice. An empty file may be
-        // the name left by a previous attempt that failed at this barrier.
         let durable = sync || start == 0;
-        if durable {
+        if durable && parent_sync == AppendParentSync::BeforeWrite {
             dir.sync_dir()
                 .map_err(|e| io_err(e, "sync append-file parent", rel))?;
         }
@@ -222,7 +243,12 @@ impl<D: DirHandle> RootedDir<D> {
                     .map_err(|e| io_err(e, "sync append rollback", rel))?;
             }
         }
-        written
+        written?;
+        if durable && parent_sync == AppendParentSync::AfterWrite {
+            dir.sync_dir()
+                .map_err(|e| io_err(e, "sync append-file parent", rel))?;
+        }
+        Ok(())
     }
 
     /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`

@@ -702,3 +702,4 @@ mod tree;
 
 pub use fresh::{FreshDir, FreshTree};
 pub use lock::LockOpen;
+pub use read::AppendParentSync;

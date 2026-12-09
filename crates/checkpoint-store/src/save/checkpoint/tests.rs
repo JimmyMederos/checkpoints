@@ -112,48 +112,102 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
 #[cfg(unix)]
 #[test]
 fn first_save_retry_keeps_one_journal_row_after_a_directory_sync_failure() {
+    let store = Store::new("retry-first-journal-sync");
+    assert_save_retry_keeps_journal_rows(&store, &args(), &[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn first_save_retry_keeps_one_row_in_an_existing_empty_journal() {
+    let store = Store::new("retry-empty-journal-sync");
+    std::fs::File::create(store.root.join(crate::JOURNAL_FILE)).unwrap();
+    assert_save_retry_keeps_journal_rows(&store, &args(), &[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn later_save_retry_keeps_the_row_after_a_directory_sync_failure() {
+    crate::journal::FORCE_SYNC_APPENDS.set(true);
+    for tail in [None, Some(""), Some("{\"seq\":2")] {
+        let store = Store::new("retry-existing-journal-sync");
+        checkpoint_if_changed(&store.publisher(), "project", "root", || FIXED_MS, &args()).unwrap();
+        if let Some(tail) = tail {
+            let path = store.root.join(crate::JOURNAL_FILE);
+            let mut bytes = std::fs::read(&path).unwrap();
+            if tail.is_empty() {
+                assert_eq!(bytes.pop(), Some(b'\n'));
+            } else {
+                bytes.extend_from_slice(tail.as_bytes());
+            }
+            std::fs::write(path, bytes).unwrap();
+        }
+        let mut changed = args();
+        changed.lanes.push(("state".into(), JsonValue::Int(7)));
+        assert_save_retry_keeps_journal_rows(&store, &changed, &[1, 2]);
+    }
+}
+
+#[cfg(unix)]
+fn assert_save_retry_keeps_journal_rows(
+    store: &Store,
+    args: &CheckpointArgs<'_>,
+    expected_seqs: &[i64],
+) {
     use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
     use std::sync::{atomic::AtomicBool, Arc};
 
-    let store = Store::new("retry-first-journal-sync");
     let publisher = store.publisher();
     let root_id = PlatformRootedDir::open(&store.root).unwrap().identity();
     let journal = CommandJournal::new(&store.root);
     let journal_path = journal.file();
+    let current_path = store.root.join("current-head.json");
+    let head_path = store.head_path();
+    let old_head = std::fs::read(&head_path).ok();
+    // If the journal already exists on the first save, the root is synced
+    // once to publish current-head.json before the journal is appended.
+    let skip_current_sync = AtomicBool::new(journal_path.exists() && !current_path.exists());
     let injected = Arc::new(AtomicBool::new(false));
     let hook = {
         let injected = Arc::clone(&injected);
         observe(move |dir| {
-            if dir == root_id && journal_path.is_file() && !injected.swap(true, Ordering::SeqCst) {
-                return Err(std::io::Error::other("first journal directory sync failed"));
+            if dir == root_id
+                && current_path.is_file()
+                && journal_path.is_file()
+                && std::fs::read(&head_path).is_ok_and(|head| Some(head) != old_head)
+                && !skip_current_sync.swap(false, Ordering::SeqCst)
+                && !injected.swap(true, Ordering::SeqCst)
+            {
+                return Err(std::io::Error::from_raw_os_error(5));
             }
             Ok(())
         })
     };
-    let first = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args());
-    assert!(injected.load(Ordering::SeqCst));
-    assert_eq!(
-        first
-            .unwrap_err()
-            .detail
-            .get("path")
-            .and_then(JsonValue::as_str),
-        Some(crate::JOURNAL_FILE)
-    );
+    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, args);
+    let error = save().unwrap_err();
+    assert!(injected.load(Ordering::SeqCst), "{error:?}");
+    assert_eq!(error.code, "EIO", "{error:?}");
     drop(hook);
 
-    let retry = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
+    let committed = std::fs::read(journal.file()).unwrap();
+    let retry = save().unwrap();
     assert!(retry.unchanged);
-    let rows = journal.entries().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        rows[0]
-            .as_object()
-            .unwrap()
-            .get("command")
-            .and_then(JsonValue::as_str),
-        Some("checkpoint")
-    );
+    assert_eq!(std::fs::read(journal.file()).unwrap(), committed);
+    let scan = journal.scan().unwrap();
+    assert!(scan.torn.is_none());
+    assert!(!scan.unterminated_tail);
+    let seqs: Vec<_> = scan
+        .rows
+        .iter()
+        .map(|row| {
+            let row = row.as_object().unwrap();
+            assert_eq!(
+                row.get("command").and_then(JsonValue::as_str),
+                Some("checkpoint")
+            );
+            row.get("seq").and_then(JsonValue::as_int).unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, expected_seqs);
 }
 
 #[cfg(unix)]
