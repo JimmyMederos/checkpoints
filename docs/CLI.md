@@ -59,10 +59,12 @@ or reads a tree. Help is available for all commands. `ws list --stale` is a
 usage error (exit 2). `checkpoint-recover --out` and
 `checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
 
-On Windows a tree
-that holds a symbolic link or junction is refused `fs/link-unsupported`
-(exit 1) by `save`, `diff`, `load`, `take` and `restore-files`, naming the
-path. See "Windows" in HAZARDS.md.
+On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
+or other reparse point encountered during capture or observation.
+`save` skips links covered by `.ckptignore`. Whole-tree `diff`, `load`
+and `restore-files` still refuse ignored links. `take` refuses when its
+selection includes the link or a path beneath it. A whole-tree selection
+uses `take main --yes -- .`. See "Windows" in HAZARDS.md.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
