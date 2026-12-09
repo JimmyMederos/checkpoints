@@ -299,14 +299,9 @@ impl StdDir {
         Ok(())
     }
 
-    fn open_child(&self, name: &OsStr, extra: OFlags) -> io::Result<File> {
+    fn open_child(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
         let fd = retry_on_intr(|| {
-            rustix::fs::openat(
-                &self.file,
-                name,
-                OFlags::RDONLY | OFlags::CLOEXEC | extra,
-                Mode::empty(),
-            )
+            rustix::fs::openat(&self.file, name, flags | OFlags::CLOEXEC, Mode::empty())
         })
         .map_err(io::Error::from)?;
         Ok(File::from(fd))
@@ -594,16 +589,14 @@ impl DirHandle for StdDir {
     }
 
     fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
-        let fd = retry_on_intr(|| {
-            rustix::fs::openat(
-                &self.file,
-                name,
-                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-        })
-        .map_err(io::Error::from)?;
-        Ok(File::from(fd))
+        self.open_child(name, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK)
+    }
+
+    fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
+        self.open_child(
+            name,
+            OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        )
     }
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {

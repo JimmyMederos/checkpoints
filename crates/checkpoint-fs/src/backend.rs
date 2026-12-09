@@ -591,23 +591,14 @@ pub trait DirHandle: Sized {
     }
 
     /// Open a direct child for reading and append through a no-follow handle.
-    /// Writes land at the kernel's current EOF regardless of the read cursor.
+    /// Request append access when opening the handle, including for files that
+    /// only allow appends. Writes land at EOF regardless of the read cursor.
     fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
-        #[cfg(unix)]
-        {
-            use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-            let file = self.open_file_write(name)?;
-            fcntl_setfl(&file, fcntl_getfl(&file)? | OFlags::APPEND)?;
-            Ok(file)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = name;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "read-append open unavailable",
-            ))
-        }
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "read-append open unavailable",
+        ))
     }
 
     /// lstat a direct child (terminal symlink not followed).
