@@ -522,3 +522,65 @@ fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
         "{all2}"
     );
 }
+
+/// The kernel resolves K to k, but the rescue's coarser lookup also buckets
+/// the distinct Kelvin-sign entry under K. Refuse before any planned delete.
+#[test]
+fn a_fat_rescue_fold_collision_refuses_before_deletes() {
+    let test = "a_fat_rescue_fold_collision_refuses_before_deletes";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.vfat") {
+        println!("SKIPPED (needs mkfs.vfat): {test}");
+        return;
+    }
+
+    let sb = Sandbox::bare("fat-rescue-collision");
+    let project = sb.project();
+    write(&project, ".ckptignore", "k\n");
+    write(&project, "K", "checkpoint");
+    let saved = sb.ckpt(&["save", "--files", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+
+    let fat = sb.0.join("fat");
+    std::fs::create_dir(&fat).unwrap();
+    let image = sb.0.join("fat.img");
+    let fat_path = fat.to_str().unwrap();
+    let restore = sb.ckpt_as_user_sh(
+        &[],
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            fat_path,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let script = format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 32M {image} && mkfs.vfat {image} >/dev/null && \
+         mount -o loop,utf8,uid={uid},gid={gid} {image} {fat} || exit 99\n\
+         printf 'k\\n' > {fat}/.ckptignore && printf local > {fat}/k && \
+         printf sibling > {fat}/K && printf stray > {fat}/stray.txt || exit 98\n\
+         test {fat}/K -ef {fat}/k && ! test {fat}/K -ef {fat}/K || exit 97\n\
+         {restore}\n\
+         test \"$(cat {fat}/stray.txt)\" = stray && test \"$(cat {fat}/K)\" = sibling && \
+         test \"$(cat {fat}/k)\" = local || exit 96\n",
+        image = sh_quote(image.to_str().unwrap()),
+        fat = sh_quote(fat_path),
+        uid = id("-u"),
+        gid = id("-g"),
+    );
+    let out = in_private_mounts(&script);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let (rc, output) = script_result(&out);
+    assert_ne!(rc, 0, "{output}");
+    assert!(
+        output.contains("restore/changed-after-rescue") && output.contains("Nothing was changed"),
+        "{output}"
+    );
+    assert!(!sb.store().join("restore/restore-intent.json").exists());
+}

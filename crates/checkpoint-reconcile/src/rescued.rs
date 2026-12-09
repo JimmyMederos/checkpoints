@@ -308,8 +308,12 @@ impl RescueDigests {
         Ok(Self::from_payload_for(&outcome.payload, case_insensitive))
     }
 
-    /// What the rescue holds at `path`, if anything.
-    pub fn get(&self, path: &str) -> Option<RescuedEntry<'_>> {
+    /// The recorded spelling selected by the effect guard's lookup.
+    pub(crate) fn selected_spelling(&self, path: &str) -> Option<&str> {
+        self.lookup_row(path).map(|row| self.row_path(row))
+    }
+
+    fn lookup_row(&self, path: &str) -> Option<&Row> {
         let wanted = key(path, self.case_insensitive);
         let start = self
             .rows
@@ -318,7 +322,7 @@ impl RescueDigests {
         if self.row_key(first) != wanted.as_ref() {
             return None;
         }
-        let row = if self
+        if self
             .rows
             .get(start + 1)
             .is_some_and(|next| self.row_key(next) == wanted.as_ref())
@@ -329,10 +333,15 @@ impl RescueDigests {
             self.rows[start..]
                 .iter()
                 .take_while(|row| self.row_key(row) == wanted.as_ref())
-                .find(|row| self.row_path(row) == path)?
+                .find(|row| self.row_path(row) == path)
         } else {
-            first
-        };
+            Some(first)
+        }
+    }
+
+    /// What the rescue holds at `path`, if anything.
+    pub fn get(&self, path: &str) -> Option<RescuedEntry<'_>> {
+        let row = self.lookup_row(path)?;
         Some(if row.target_len == u32::MAX {
             RescuedEntry::File {
                 digest: &row.digest,

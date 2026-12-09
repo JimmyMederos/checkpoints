@@ -16,7 +16,7 @@ use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_fs::ntfs::fold_for_ntfs;
 use checkpoint_fs::{EntryKind, PlatformRootedDir};
 
-use super::{refuse, Site};
+use super::{refuse, rescue_intent::OnDiskPaths, Site};
 use crate::announce::ManifestEntry;
 use crate::apfs::ObservedPaths;
 use crate::describe::{measure_content, MeasurementFailure};
@@ -57,7 +57,7 @@ enum RecreatedPaths<'a> {
         entries: HashMap<&'a str, EntryKind>,
     },
     Folded {
-        dirs: HashSet<String>,
+        dirs: HashMap<String, HashSet<&'a str>>,
         entries: HashMap<String, (&'a str, EntryKind)>,
     },
 }
@@ -77,12 +77,14 @@ impl<'a> RecreatedPaths<'a> {
             return Self::Apfs { observed, entries };
         }
         if case_insensitive {
-            let mut dirs = HashSet::new();
+            let mut dirs = HashMap::<_, HashSet<_>>::new();
             let mut entries = HashMap::with_capacity(writable.len());
             for entry in writable {
                 let path = entry.path();
                 for (at, _) in path.match_indices('/') {
-                    dirs.insert(fold_for_ntfs(&path[..at]));
+                    dirs.entry(fold_for_ntfs(&path[..at]))
+                        .or_default()
+                        .insert(&path[..at]);
                 }
                 entries.insert(fold_for_ntfs(path), (path, entry_kind(entry)));
             }
@@ -100,11 +102,15 @@ impl<'a> RecreatedPaths<'a> {
         Self::Exact { dirs, entries }
     }
 
-    fn contains_directory(&self, path: &str) -> bool {
+    fn contains_directory(&self, disk: &mut OnDiskPaths<'_>, path: &str) -> bool {
         match self {
             Self::Apfs { observed, .. } => observed.contains_directory(path),
             Self::Exact { dirs, .. } => dirs.contains(path),
-            Self::Folded { dirs, .. } => dirs.contains(&fold_for_ntfs(path)),
+            Self::Folded { dirs, .. } => dirs.get(&fold_for_ntfs(path)).is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|other| disk.same_entry(path, other, EntryKind::Dir))
+            }),
         }
     }
 
@@ -113,11 +119,22 @@ impl<'a> RecreatedPaths<'a> {
     /// (`readme`) in `entries`. Looking up `README` afterwards finds the new
     /// entry of the expected kind; the write-verification loop verifies its
     /// bytes or link target right after.
-    fn is_replaced_case_variant(&self, path: &str, kind: EntryKind) -> bool {
+    fn is_replaced_case_variant(
+        &self,
+        disk: &mut OnDiskPaths<'_>,
+        path: &str,
+        kind: EntryKind,
+    ) -> bool {
         match self {
-            Self::Folded { entries, .. } => entries
-                .get(&fold_for_ntfs(path))
-                .is_some_and(|&(entry_path, entry_kind)| entry_path != path && entry_kind == kind),
+            Self::Folded { entries, .. } => {
+                entries
+                    .get(&fold_for_ntfs(path))
+                    .is_some_and(|&(entry_path, entry_kind)| {
+                        entry_path != path
+                            && entry_kind == kind
+                            && disk.same_entry(path, entry_path, kind)
+                    })
+            }
             Self::Apfs { .. } | Self::Exact { .. } => false,
         }
     }
@@ -126,7 +143,12 @@ impl<'a> RecreatedPaths<'a> {
     /// proper ancestor was replaced by a writable non-directory manifest entry
     /// (for example `--abort` removing `a/b` and `a/` to put file `a` back).
     /// The write-verification loop verifies that ancestor's content right after.
-    fn replaced_by_ancestor_leaf(&self, rooted: &PlatformRootedDir, path: &str) -> bool {
+    fn replaced_by_ancestor_leaf(
+        &self,
+        rooted: &PlatformRootedDir,
+        disk: &mut OnDiskPaths<'_>,
+        path: &str,
+    ) -> bool {
         for (at, _) in path.match_indices('/') {
             let ancestor = &path[..at];
             let matched = match self {
@@ -140,6 +162,7 @@ impl<'a> RecreatedPaths<'a> {
                     .map(|&kind| (ancestor.to_string(), kind)),
                 Self::Folded { entries, .. } => entries
                     .get(&fold_for_ntfs(ancestor))
+                    .filter(|&&(entry_path, kind)| disk.same_entry(ancestor, entry_path, kind))
                     .map(|&(entry_path, kind)| (entry_path.to_string(), kind)),
             };
             if let Some((leaf_path, expected_kind)) = matched {
@@ -174,6 +197,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
     {
         let case_insensitive_non_apfs = site.authority.apfs_names().is_none()
             && site.authority.name_semantics().case_insensitive;
+        let mut disk = OnDiskPaths::new(site.rooted);
         let mut recreated: Option<RecreatedPaths<'_>> = None;
         let build_recreated = || {
             let writable: Vec<&ManifestEntry> = site
@@ -195,10 +219,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                     let paths = recreated.get_or_insert_with(&build_recreated);
                     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                     VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
-                    if !paths.contains_directory(path)
-                        && !(case_insensitive_non_apfs
-                            && paths.is_replaced_case_variant(path, meta.kind))
-                    {
+                    if !paths.contains_directory(&mut disk, path) {
                         return Err(unverified(path, "is still there"));
                     }
                 }
@@ -206,13 +227,13 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                     if case_insensitive_non_apfs
                         && recreated
                             .get_or_insert_with(&build_recreated)
-                            .is_replaced_case_variant(path, meta.kind) => {}
+                            .is_replaced_case_variant(&mut disk, path, meta.kind) => {}
                 Ok(Some(_)) => return Err(unverified(path, "is still there")),
                 Err(e)
                     if e.code == "fs/type-mismatch"
                         && recreated
                             .get_or_insert_with(&build_recreated)
-                            .replaced_by_ancestor_leaf(site.rooted, path) => {}
+                            .replaced_by_ancestor_leaf(site.rooted, &mut disk, path) => {}
                 Err(e) => {
                     return Err(unverified(
                         path,
@@ -286,46 +307,63 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn exact_recreated_paths_match_only_exact_parent_dirs() {
-        let entries = [file("a/b/c"), link("dir/ln")];
-        let refs: Vec<_> = entries.iter().collect();
-        let recreated = RecreatedPaths::new(None, false, &refs);
-        assert!(recreated.contains_directory("a"));
-        assert!(recreated.contains_directory("a/b"));
-        assert!(recreated.contains_directory("dir"));
-        assert!(!recreated.contains_directory("A"));
-        assert!(!recreated.contains_directory("a/b/c"));
-        assert!(!recreated.contains_directory("other"));
-        assert!(!recreated.is_replaced_case_variant("A/B/C", EntryKind::File));
+    fn folded_delete_verification_rejects_distinct_leaf() {
+        let dir = std::env::temp_dir().join(format!("ckpt-verify-fold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("k"), b"restored").unwrap();
+        std::fs::write(dir.join("\u{212a}"), b"should be gone").unwrap();
+        let rooted = PlatformRootedDir::open(&dir).unwrap();
+        let entry = file("k");
+        let recreated = RecreatedPaths::new(None, true, &[&entry]);
+        let accepted = recreated.is_replaced_case_variant(
+            &mut OnDiskPaths::new(&rooted),
+            "\u{212a}",
+            EntryKind::File,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!accepted);
     }
 
     #[test]
-    fn folded_recreated_paths_handle_windows_case_folded_dirs_and_case_only_renames() {
-        let entries = [
-            file("Dir/sub/b"),
-            file("readme"),
-            file("\u{3b1}\u{3c3}/x"),
-            link("sym"),
-        ];
+    fn exact_recreated_paths_match_only_exact_parent_dirs() {
+        let rooted = PlatformRootedDir::open(&std::env::temp_dir()).unwrap();
+        let mut disk = OnDiskPaths::new(&rooted);
+        let entries = [file("a/b/c"), link("dir/ln")];
+        let refs: Vec<_> = entries.iter().collect();
+        let recreated = RecreatedPaths::new(None, false, &refs);
+        assert!(recreated.contains_directory(&mut disk, "a"));
+        assert!(recreated.contains_directory(&mut disk, "a/b"));
+        assert!(recreated.contains_directory(&mut disk, "dir"));
+        assert!(!recreated.contains_directory(&mut disk, "A"));
+        assert!(!recreated.contains_directory(&mut disk, "a/b/c"));
+        assert!(!recreated.contains_directory(&mut disk, "other"));
+        assert!(!recreated.is_replaced_case_variant(&mut disk, "A/B/C", EntryKind::File));
+    }
+
+    #[test]
+    fn folded_recreated_paths_require_a_resolving_alias_of_the_expected_kind() {
+        let dir = std::env::temp_dir().join(format!("ckpt-verify-alias-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Dir/sub")).unwrap();
+        std::fs::write(dir.join("readme"), b"restored").unwrap();
+        let rooted = PlatformRootedDir::open(&dir).unwrap();
+        let mut disk = OnDiskPaths::new(&rooted);
+        let entries = [file("Dir/sub/b"), file("readme")];
         let refs: Vec<_> = entries.iter().collect();
         let recreated = RecreatedPaths::new(None, true, &refs);
-
-        // Case-folded file->directory swaps (ASCII + NTFS Unicode fold).
-        assert!(recreated.contains_directory("dir"));
-        assert!(recreated.contains_directory("DIR"));
-        assert!(recreated.contains_directory("dir/SUB"));
-        assert!(recreated.contains_directory("\u{391}\u{3a3}"));
-        assert!(!recreated.contains_directory("other"));
-
-        // Case-only file rename: `README` deleted, `readme` written.
-        assert!(recreated.is_replaced_case_variant("README", EntryKind::File));
-        assert!(!recreated.is_replaced_case_variant("README", EntryKind::Symlink));
-        // Exact same spelling is not a case-variant rename.
-        assert!(!recreated.is_replaced_case_variant("readme", EntryKind::File));
-        // Case-only link rename.
-        assert!(recreated.is_replaced_case_variant("SYM", EntryKind::Symlink));
-        assert!(!recreated.is_replaced_case_variant("SYM", EntryKind::File));
+        assert!(recreated.contains_directory(&mut disk, "Dir/sub"));
+        assert_eq!(
+            recreated.contains_directory(&mut disk, "dir/SUB"),
+            rooted.metadata("dir/SUB").unwrap().is_some()
+        );
+        assert_eq!(
+            recreated.is_replaced_case_variant(&mut disk, "README", EntryKind::File),
+            rooted.metadata("README").unwrap().is_some()
+        );
+        assert!(!recreated.is_replaced_case_variant(&mut disk, "README", EntryKind::Symlink));
+        assert!(!recreated.is_replaced_case_variant(&mut disk, "readme", EntryKind::File));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -343,19 +381,24 @@ mod tests {
         std::fs::create_dir_all(dir.join("still_dir")).unwrap();
         let rooted = PlatformRootedDir::open(&dir).unwrap();
 
+        let mut disk = OnDiskPaths::new(&rooted);
         let entries = [file("a"), file("still_dir")];
         let refs: Vec<_> = entries.iter().collect();
 
         let exact = RecreatedPaths::new(None, false, &refs);
-        assert!(exact.replaced_by_ancestor_leaf(&rooted, "a/b"));
-        assert!(exact.replaced_by_ancestor_leaf(&rooted, "a/sub/c"));
-        assert!(!exact.replaced_by_ancestor_leaf(&rooted, "A/b"));
-        assert!(!exact.replaced_by_ancestor_leaf(&rooted, "still_dir/b"));
-        assert!(!exact.replaced_by_ancestor_leaf(&rooted, "other/b"));
+        assert!(exact.replaced_by_ancestor_leaf(&rooted, &mut disk, "a/b"));
+        assert!(exact.replaced_by_ancestor_leaf(&rooted, &mut disk, "a/sub/c"));
+        assert!(!exact.replaced_by_ancestor_leaf(&rooted, &mut disk, "A/b"));
+        assert!(!exact.replaced_by_ancestor_leaf(&rooted, &mut disk, "still_dir/b"));
+        assert!(!exact.replaced_by_ancestor_leaf(&rooted, &mut disk, "other/b"));
 
         let folded = RecreatedPaths::new(None, true, &refs);
-        assert!(folded.replaced_by_ancestor_leaf(&rooted, "A/b"));
-        assert!(!folded.replaced_by_ancestor_leaf(&rooted, "STILL_DIR/b"));
+        assert!(folded.replaced_by_ancestor_leaf(&rooted, &mut disk, "a/b"));
+        assert_eq!(
+            folded.replaced_by_ancestor_leaf(&rooted, &mut disk, "A/b"),
+            rooted.metadata("A").unwrap().is_some()
+        );
+        assert!(!folded.replaced_by_ancestor_leaf(&rooted, &mut disk, "STILL_DIR/b"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

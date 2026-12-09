@@ -595,6 +595,24 @@ pub trait DirHandle: Sized {
     /// lstat a direct child (terminal symlink not followed).
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta>;
 
+    /// Strong identity of a direct child without following a terminal link.
+    fn entry_file_id(&self, name: &OsStr) -> io::Result<FileId> {
+        let id = self
+            .symlink_metadata(name)?
+            .facts
+            .and_then(|facts| Some((facts.device?, facts.inode?)))
+            .filter(|&(_, inode)| inode != 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "entry identity unavailable")
+            })?;
+        let mut file_id = [0; 16];
+        file_id[..8].copy_from_slice(&id.1.to_ne_bytes());
+        Ok(FileId(PublicationIdentity {
+            volume: id.0,
+            file_id,
+        }))
+    }
+
     /// Read the target of a direct child symlink, VERBATIM (a link's target is data,
     /// never a path the engine resolves). The default is an honest
     /// `Unsupported` for backends that cannot read reparse targets yet;

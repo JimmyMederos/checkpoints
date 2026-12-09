@@ -47,14 +47,22 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
     let case_insensitive_non_apfs =
         site.apfs.is_none() && site.authority.name_semantics().case_insensitive;
-    let extra_required_paths = if case_insensitive_non_apfs {
-        non_apfs_required_rescue_paths(site.rooted, &site.plan.entries, site.skipped_writes)?
+    let non_apfs_rescue_bindings = if case_insensitive_non_apfs {
+        non_apfs_rescue_bindings(site.rooted, &site.plan.entries, site.skipped_writes)?
     } else {
         Vec::new()
     };
     let required: Vec<&str> = match site.apfs {
         Some(bindings) => bindings.required_rescue_paths(),
-        None => extra_required_paths.iter().map(String::as_str).collect(),
+        None => {
+            let mut paths: Vec<_> = non_apfs_rescue_bindings
+                .iter()
+                .map(|(_, listed)| listed.as_str())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            paths
+        }
     };
     let r = rescue.capture_from_authority(site.authority, &required)?;
     let (rescue_ref, rescue_head, rescue_id) = (r.ref_, r.head, r.id);
@@ -90,7 +98,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         head: rescue_head,
         id: rescue_id,
         digests,
-        extra_required_paths,
+        non_apfs_rescue_bindings,
     })
 }
 
@@ -101,25 +109,23 @@ pub(crate) fn phase_rescue<S: RescueSink>(
 /// directory such as `build/` to capture an existing `build/x` that a folded
 /// write `Build/x` (or a later `--abort`) will open, while leaving ignored
 /// siblings untouched and out of the rescue.
-fn non_apfs_required_rescue_paths(
+pub(super) fn non_apfs_rescue_bindings(
     rooted: &PlatformRootedDir,
     entries: &[ManifestEntry],
     skipped_writes: &HashSet<&str>,
-) -> Result<Vec<String>, CheckpointError> {
-    let mut cache: HashMap<String, Option<DirListing>> = HashMap::new();
-    let mut paths: Vec<String> = Vec::new();
+) -> Result<Vec<(String, String)>, CheckpointError> {
+    let mut paths = OnDiskPaths::new(rooted);
+    let mut bindings = Vec::new();
     for entry in entries {
         let rel = entry.path();
         if skipped_writes.contains(rel) {
             continue;
         }
-        if let Some(on_disk) = resolve_on_disk_leaf(rooted, rel, &mut cache)? {
-            paths.push(on_disk);
+        if let Some((listed, EntryKind::File | EntryKind::Symlink)) = paths.resolve(rel)? {
+            bindings.push((rel.to_string(), listed));
         }
     }
-    paths.sort_unstable();
-    paths.dedup();
-    Ok(paths)
+    Ok(bindings)
 }
 
 struct DirListing {
@@ -168,14 +174,7 @@ impl DirListing {
         let Some(indices) = folded.get(&key) else {
             return Ok(None);
         };
-        match indices.as_slice() {
-            [] => Ok(None),
-            [idx] => {
-                let (name, kind) = &self.entries[*idx];
-                Ok(Some((name.as_str(), *kind)))
-            }
-            many => disambiguate(rooted, parent, part, &self.entries, many),
-        }
+        disambiguate(rooted, parent, part, &self.entries, indices)
     }
 }
 
@@ -187,21 +186,6 @@ fn join_rel(parent: &str, name: &str) -> String {
     }
 }
 
-fn entry_identity(
-    rooted: &PlatformRootedDir,
-    path: &str,
-) -> Result<Option<(u64, u64)>, CheckpointError> {
-    let meta = match rooted.metadata(path) {
-        Ok(Some(meta)) => meta,
-        Ok(None) => return Ok(None),
-        Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    Ok(meta
-        .facts
-        .and_then(|facts| Some((facts.device?, facts.inode?))))
-}
-
 fn disambiguate<'a>(
     rooted: &PlatformRootedDir,
     parent: &str,
@@ -210,32 +194,27 @@ fn disambiguate<'a>(
     indices: &[usize],
 ) -> Result<Option<(&'a str, EntryKind)>, CheckpointError> {
     let requested = join_rel(parent, part);
-    if let Some(target_id) = entry_identity(rooted, &requested)? {
-        let mut matched = None;
-        for &idx in indices {
-            let (name, kind) = &entries[idx];
-            if entry_identity(rooted, &join_rel(parent, name))? == Some(target_id) {
-                if matched.is_some() {
-                    return Ok(None);
-                }
-                matched = Some((name.as_str(), *kind));
+    let Some(target_id) = rooted.entry_file_id(&requested)? else {
+        return Ok(None);
+    };
+    let unproven = || {
+        refuse(
+            "restore/name-identity-unproven",
+            format!("could not establish a unique on-disk spelling for {requested:?}"),
+            JsonObject::new(),
+        )
+    };
+    let mut matched = None;
+    for &idx in indices {
+        let (name, kind) = &entries[idx];
+        if rooted.entry_file_id(&join_rel(parent, name))? == Some(target_id) {
+            if matched.is_some() {
+                return Err(unproven());
             }
+            matched = Some((name.as_str(), *kind));
         }
-        return Ok(matched);
     }
-    // No identity to compare: the metadata omits StatFacts (Windows), or the
-    // manifest spelling itself does not resolve. Fall back to a unique ASCII
-    // case-insensitive match when coarse Unicode folding grouped several
-    // distinct entries together (e.g. `k` and `\u{212A}`). A wrong pick only
-    // adds a path to the rescue; it never removes one.
-    let mut ascii_matches = indices
-        .iter()
-        .map(|&idx| &entries[idx])
-        .filter(|(name, _)| name.eq_ignore_ascii_case(part));
-    match (ascii_matches.next(), ascii_matches.next()) {
-        (Some((name, kind)), None) => Ok(Some((name.as_str(), *kind))),
-        _ => Ok(None),
-    }
+    matched.map(Some).ok_or_else(unproven)
 }
 
 fn load_dir_listing(
@@ -256,45 +235,69 @@ fn load_dir_listing(
     Ok(raw.map(DirListing::from_raw))
 }
 
-fn resolve_on_disk_leaf(
-    rooted: &PlatformRootedDir,
-    rel: &str,
-    cache: &mut HashMap<String, Option<DirListing>>,
-) -> Result<Option<String>, CheckpointError> {
-    let mut parent = String::new();
-    let mut parts = rel.split('/').peekable();
-    while let Some(part) = parts.next() {
-        if !cache.contains_key(&parent) {
-            let loaded = load_dir_listing(rooted, &parent)?;
-            cache.insert(parent.clone(), loaded);
-        }
-        let Some(listing) = cache.get_mut(&parent).and_then(Option::as_mut) else {
-            return Ok(None);
-        };
-        let Some((matched_name, raw_kind)) = listing.lookup(rooted, &parent, part)? else {
-            return Ok(None);
-        };
-        let next = join_rel(&parent, matched_name);
-        let kind = if raw_kind == EntryKind::Unknown {
-            match rooted.metadata(&next) {
-                Ok(Some(meta)) => meta.kind,
-                Ok(None) => return Ok(None),
-                Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
-                Err(e) => return Err(e),
-            }
-        } else {
-            raw_kind
-        };
-        if parts.peek().is_some() {
-            if kind != EntryKind::Dir {
-                return Ok(None);
-            }
-            parent = next;
-        } else {
-            return Ok(matches!(kind, EntryKind::File | EntryKind::Symlink).then_some(next));
+/// Resolve aliases using the held root and directory listings. Exact listing
+/// names take precedence, so two hard links remain distinct directory entries.
+pub(super) struct OnDiskPaths<'a> {
+    rooted: &'a PlatformRootedDir,
+    cache: HashMap<String, Option<DirListing>>,
+}
+
+impl<'a> OnDiskPaths<'a> {
+    pub(super) fn new(rooted: &'a PlatformRootedDir) -> Self {
+        Self {
+            rooted,
+            cache: HashMap::new(),
         }
     }
-    Ok(None)
+
+    pub(super) fn same_entry(&mut self, path: &str, other: &str, kind: EntryKind) -> bool {
+        match (self.resolve(path), self.resolve(other)) {
+            (Ok(Some((left, left_kind))), Ok(Some((right, right_kind)))) => {
+                left == right && left_kind == kind && right_kind == kind
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        rel: &str,
+    ) -> Result<Option<(String, EntryKind)>, CheckpointError> {
+        let mut parent = String::new();
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if !self.cache.contains_key(&parent) {
+                let loaded = load_dir_listing(self.rooted, &parent)?;
+                self.cache.insert(parent.clone(), loaded);
+            }
+            let Some(listing) = self.cache.get_mut(&parent).and_then(Option::as_mut) else {
+                return Ok(None);
+            };
+            let Some((matched_name, raw_kind)) = listing.lookup(self.rooted, &parent, part)? else {
+                return Ok(None);
+            };
+            let next = join_rel(&parent, matched_name);
+            let kind = if raw_kind == EntryKind::Unknown {
+                match self.rooted.metadata(&next) {
+                    Ok(Some(meta)) => meta.kind,
+                    Ok(None) => return Ok(None),
+                    Err(e) if e.code == "fs/type-mismatch" => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                raw_kind
+            };
+            if parts.peek().is_some() {
+                if kind != EntryKind::Dir {
+                    return Ok(None);
+                }
+                parent = next;
+            } else {
+                return Ok(Some((next, kind)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Phase 3 — durable evidence, minted bound to this run's own confirmation
@@ -478,7 +481,7 @@ mod name_the_rescue_tests {
             head: Some("pre-load-1022".to_string()),
             id: None,
             digests: crate::RescueDigests::empty(),
-            extra_required_paths: Vec::new(),
+            non_apfs_rescue_bindings: Vec::new(),
         }
     }
 
@@ -528,7 +531,6 @@ mod non_apfs_required_tests {
     use checkpoint_format::{sha256_hex, JsonValue};
     use checkpoint_fs::{NameSemantics, PlatformRootedDir};
 
-    use super::non_apfs_required_rescue_paths;
     use crate::announce::ManifestEntry;
     use crate::{LiveTreeAuthority, RescueDigests};
     // Only the executor test below, which does not run on macOS (APFS).
@@ -539,6 +541,20 @@ mod non_apfs_required_tests {
         crate::{RescueRef, RescueSink},
         checkpoint_format::CheckpointError,
     };
+
+    fn required_paths(
+        rooted: &PlatformRootedDir,
+        entries: &[ManifestEntry],
+        skipped: &HashSet<&str>,
+    ) -> Vec<String> {
+        let mut paths: Vec<_> = super::non_apfs_rescue_bindings(rooted, entries, skipped)
+            .unwrap()
+            .into_iter()
+            .map(|(_, listed)| listed)
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
@@ -590,8 +606,18 @@ mod non_apfs_required_tests {
         std::fs::write(full, bytes).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn non_apfs_required_rescue_paths_resolves_on_disk_leaves_without_following_links() {
+    fn folded_rescue_does_not_force_capture_of_absent_spelling() {
+        let dir = scratch("absent-fold");
+        write_rel(&dir.0, "build/secret.bin", b"ignored");
+        let rooted = PlatformRootedDir::open(&dir.0).unwrap();
+        let entries = [write_entry("Build/secret.bin", b"new")];
+        assert!(required_paths(&rooted, &entries, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn non_apfs_rescue_bindings_resolve_on_disk_leaves_without_following_links() {
         let dir = scratch("resolve");
         let root = dir.0.join("tree");
         let outside = dir.0.join("outside");
@@ -627,29 +653,32 @@ mod non_apfs_required_tests {
         ];
         let skipped = HashSet::from(["skipped/file"]);
         let rooted = PlatformRootedDir::open(&root).unwrap();
-        let required = non_apfs_required_rescue_paths(&rooted, &entries, &skipped).unwrap();
+        let required = required_paths(&rooted, &entries, &skipped);
 
-        let mut expected = vec![
-            "build/sub/Y".to_string(),
-            "build/x".to_string(),
-            "exact.txt".to_string(),
-            "foo.tmp".to_string(),
-        ];
-        #[cfg(unix)]
-        expected.push("a_link".to_string());
+        let mut expected = vec!["exact.txt".to_string()];
+        for (requested, listed) in [
+            ("Build/Sub/y", "build/sub/Y"),
+            ("Build/x", "build/x"),
+            ("Foo.TMP", "foo.tmp"),
+            ("A_Link", "a_link"),
+        ] {
+            if rooted.metadata(requested).unwrap().is_some() {
+                expected.push(listed.to_string());
+            }
+        }
         expected.sort();
         assert_eq!(required, expected);
 
         // Also works when listings report DT_UNKNOWN (EntryKind::Unknown).
         let required_dt_unknown = {
             let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
-            non_apfs_required_rescue_paths(&rooted, &entries, &skipped).unwrap()
+            required_paths(&rooted, &entries, &skipped)
         };
         assert_eq!(required_dt_unknown, expected);
     }
 
     #[test]
-    fn required_on_disk_leaves_rescue_ignored_folded_writes_and_skip_siblings() {
+    fn required_on_disk_leaves_rescue_ignored_writes_and_skip_siblings() {
         let dir = scratch("capture");
         let root = dir.0.join("tree");
         write_rel(&root, ".ckptignore", b"build/\n*.tmp\n");
@@ -661,12 +690,11 @@ mod non_apfs_required_tests {
 
         let authority = non_apfs_ci_authority(&root);
         let entries = vec![
-            write_entry("Build/x", b"from-checkpoint"),
-            write_entry("Foo.TMP", b"from-checkpoint"),
+            write_entry("build/x", b"from-checkpoint"),
+            write_entry("foo.tmp", b"from-checkpoint"),
             write_entry("keep.txt", b"from-checkpoint"),
         ];
-        let required =
-            non_apfs_required_rescue_paths(authority.rooted(), &entries, &HashSet::new()).unwrap();
+        let required = required_paths(authority.rooted(), &entries, &HashSet::new());
         assert_eq!(required, vec!["build/x", "foo.tmp", "keep.txt"]);
 
         let req_refs: Vec<&str> = required.iter().map(String::as_str).collect();
@@ -774,9 +802,9 @@ mod non_apfs_required_tests {
         // 1. A sink that ignores `required` skips `build/x`: executor refuses
         // pre-intent before deleting `stray.txt` or writing restore-intent.json.
         let authority = non_apfs_ci_authority(&tree);
-        let folded_plan = RestorePlan {
+        let plan = RestorePlan {
             delete_paths: vec!["stray.txt".into()],
-            entries: vec![write_entry("Build/x", restored)],
+            entries: vec![write_entry("build/x", restored)],
             source_tip: None,
             store_root_real: None,
             floor_paths: vec![],
@@ -784,17 +812,10 @@ mod non_apfs_required_tests {
             inert_by_boundary: vec![],
             root_override: None,
         };
-        let token = confirm_plan(
-            &authority,
-            &folded_plan,
-            None,
-            DEFAULT_DELETE_THRESHOLDS,
-            true,
-        )
-        .unwrap();
+        let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
         let err = execute_restore(
             &authority,
-            &folded_plan,
+            &plan,
             &ExecuteArgs {
                 control_dir: control.clone(),
                 control: None,
@@ -826,22 +847,10 @@ mod non_apfs_required_tests {
         // 2. A sink that honors `required` (like StoreRescue) captures `build/x`
         // even under `build/`, so restoring (or `--abort`ing) `build/x` completes
         // cleanly while leaving `build/sibling.txt` untouched.
-        let exact_plan = RestorePlan {
-            delete_paths: vec!["stray.txt".into()],
-            entries: vec![write_entry("build/x", restored)],
-            ..folded_plan
-        };
-        let token = confirm_plan(
-            &authority,
-            &exact_plan,
-            None,
-            DEFAULT_DELETE_THRESHOLDS,
-            true,
-        )
-        .unwrap();
+        let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
         let outcome = execute_restore(
             &authority,
-            &exact_plan,
+            &plan,
             &ExecuteArgs {
                 control_dir: control.clone(),
                 control: None,

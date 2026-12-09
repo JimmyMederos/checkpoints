@@ -31,7 +31,10 @@
 //! refuses (`ENOTEMPTY`) before `write_pass` runs and nothing unrescued is
 //! deleted.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use super::rescue_intent::OnDiskPaths;
 
 use checkpoint_capture::walk::WalkBudgets;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -62,13 +65,16 @@ enum DeleteLookup<'a> {
         observed: ObservedPaths,
         listed: HashSet<String>,
     },
-    Folded(HashSet<String>),
+    Folded {
+        candidates: HashMap<String, Vec<&'a str>>,
+        disk: RefCell<OnDiskPaths<'a>>,
+    },
     Exact(HashSet<&'a str>),
 }
 
 impl<'a> DeleteLookup<'a> {
     fn new(
-        authority: &LiveTreeAuthority,
+        authority: &'a LiveTreeAuthority,
         deletes: &'a [crate::announce::DeleteRow],
         bindings: Option<&apfs::Bindings>,
     ) -> Self {
@@ -85,21 +91,36 @@ impl<'a> DeleteLookup<'a> {
             return Self::Apfs { observed, listed };
         }
         if authority.name_semantics().case_insensitive {
-            let folded = deletes.iter().map(|row| fold_for_ntfs(&row.path)).collect();
-            return Self::Folded(folded);
+            let mut candidates = HashMap::<_, Vec<_>>::new();
+            for row in deletes {
+                candidates
+                    .entry(fold_for_ntfs(&row.path))
+                    .or_default()
+                    .push(row.path.as_str());
+            }
+            return Self::Folded {
+                candidates,
+                disk: RefCell::new(OnDiskPaths::new(authority.rooted())),
+            };
         }
         let exact = deletes.iter().map(|row| row.path.as_str()).collect();
         Self::Exact(exact)
     }
 
-    fn contains(&self, rel: &str) -> bool {
+    fn contains(&self, rel: &str, kind: EntryKind) -> bool {
         match self {
             Self::Apfs { observed, listed } => observed
                 .find(rel)
                 .ok()
                 .flatten()
                 .is_some_and(|matched| listed.contains(&matched)),
-            Self::Folded(set) => set.contains(&fold_for_ntfs(rel)),
+            Self::Folded { candidates, disk } => {
+                candidates.get(&fold_for_ntfs(rel)).is_some_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|path| *path == rel || disk.borrow_mut().same_entry(rel, path, kind))
+                })
+            }
             Self::Exact(set) => set.contains(rel),
         }
     }
@@ -240,7 +261,7 @@ fn collect_clearable_subtree(
                     }
                 }
                 EntryKind::File | EntryKind::Symlink => {
-                    if !deletes.contains(&rel) {
+                    if !deletes.contains(&rel, kind) {
                         return false;
                     }
                 }
@@ -451,6 +472,23 @@ mod tests {
         VERB_RESTORE_FILES, VERB_TAKE,
     };
     use crate::execute::{is_whole_tree_abort, RestoreContext};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folded_delete_lookup_does_not_cover_an_unplanned_sibling() {
+        let dir = std::env::temp_dir().join(format!("ckpt-abort-fold-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dir")).unwrap();
+        std::fs::write(dir.join("dir/k"), b"planned").unwrap();
+        std::fs::hard_link(dir.join("dir/k"), dir.join("dir/\u{212a}")).unwrap();
+        let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+        let deletes = DeleteLookup::Folded {
+            candidates: HashMap::from([(fold_for_ntfs("dir/k"), vec!["dir/k"])]),
+            disk: RefCell::new(OnDiskPaths::new(&rooted)),
+        };
+        assert!(deletes.contains("dir/k", EntryKind::File));
+        assert!(!deletes.contains("dir/\u{212a}", EntryKind::File));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn intent_with(verb: &str, scope: Option<Vec<String>>) -> RestoreIntent {
         RestoreIntent {

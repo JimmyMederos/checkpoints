@@ -33,6 +33,19 @@ impl<D: DirHandle> RootedDir<D> {
         }
     }
 
+    /// Strong identity through the held root, without following a terminal link.
+    pub fn entry_file_id(&self, rel: &str) -> Result<Option<crate::FileId>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
+        };
+        match dir.entry_file_id(OsStr::new(last)) {
+            Ok(id) => Ok(Some(id)),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_err(e, "entry identity", rel)),
+        }
+    }
+
     /// Enumerate the directory at `rel`. `Ok(None)` = absent. Streaming-safe
     /// under concurrent mutation (R3): entries may name files that vanish
     /// before a later open, which then answers absent.

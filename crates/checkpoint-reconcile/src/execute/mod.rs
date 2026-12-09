@@ -670,28 +670,53 @@ fn execute_restore_impl<S: RescueSink>(
             site.apfs,
             &blocking_dirs,
         )?;
-        let required_paths: Vec<&str> = match site.apfs {
-            Some(bindings) => bindings.required_rescue_paths(),
-            None => witnessed
-                .extra_required_paths
-                .iter()
-                .map(String::as_str)
-                .collect(),
+        let prior = ctx
+            .supersede
+            .as_ref()
+            .map(|p| (p, args.control_dir.as_path()));
+        let missing = |path: &str| {
+            rescue_check::pre_intent_missing(
+                &witnessed.digests,
+                path,
+                authority.name_semantics().case_insensitive,
+                authority.apfs_names(),
+                prior,
+            )
         };
-        if !required_paths.is_empty() {
-            let prior = ctx
-                .supersede
-                .as_ref()
-                .map(|p| (p, args.control_dir.as_path()));
-            for path in required_paths {
+        if let Some(bindings) = site.apfs {
+            for path in bindings.required_rescue_paths() {
                 if witnessed.digests.get(path).is_none() {
-                    return Err(rescue_check::pre_intent_missing(
-                        &witnessed.digests,
-                        path,
-                        authority.name_semantics().case_insensitive,
-                        authority.apfs_names(),
-                        prior,
-                    ));
+                    return Err(missing(path));
+                }
+            }
+        } else if authority.name_semantics().case_insensitive {
+            let reprobed = rescue_intent::non_apfs_rescue_bindings(
+                site.rooted,
+                &plan.entries,
+                &skipped_writes,
+            )?;
+            if reprobed != witnessed.non_apfs_rescue_bindings {
+                return Err(refuse(
+                    "restore/changed-after-rescue",
+                    "the on-disk spellings of restore targets changed during the rescue. Nothing was changed",
+                    JsonObject::new(),
+                ));
+            }
+            let planned_deletes: HashSet<_> = announcement
+                .deletes
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect();
+            for (requested, listed) in &reprobed {
+                if witnessed.digests.selected_spelling(listed) != Some(listed) {
+                    return Err(missing(listed));
+                }
+                // An exact planned delete vacates this entry before the write.
+                // Otherwise the write guard must select the very same rescue row.
+                if !planned_deletes.contains(listed.as_str())
+                    && witnessed.digests.selected_spelling(requested) != Some(listed)
+                {
+                    return Err(missing(requested));
                 }
             }
         }
