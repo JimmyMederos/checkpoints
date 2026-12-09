@@ -14,8 +14,7 @@
 # - a `harness = false` binary (marked `cases`) cannot list its tests; it
 #   must exit 0, print exactly that many `<case>: ok` lines and no FAILED.
 #
-# No test may print a skip marker (`SKIPPED (`, `SKIPPED name:`, `SKIP-LOUD`,
-# `SKIP name:`, as the Linux job checks): a test that could not set up what
+# The CI skip gate also checks each staged binary: a test that could not set up what
 # it proves fails here instead of passing with less. TMPDIR points
 # into the volume, so the tests' temporary trees are on it,
 # CKPT_TEST_APFS_CASE tells the name-semantics test which case rule to
@@ -25,7 +24,8 @@ set -euo pipefail
 
 tmp=${1:?usage: macos-staged-tests.sh <volume tmp dir> <sensitive|insensitive>}
 case_rule=${2:?usage: macos-staged-tests.sh <volume tmp dir> <sensitive|insensitive>}
-list="$(dirname "$0")/macos-staged-tests.txt"
+scripts="$(dirname "$0")"
+list="$scripts/macos-staged-tests.txt"
 export TMPDIR="$tmp" CKPT_TEST_APFS_CASE="$case_rule" CKPT_TEST_HDIUTIL=1 CKPT_TEST_WRITE_HOME=1
 
 status=0
@@ -83,7 +83,7 @@ while read -r package target count kind; do
             continue
         fi
     fi
-    if grep -E 'SKIPPED \(|SKIPPED [a-z0-9_]+:|SKIP-LOUD|SKIP [a-z0-9_]+:' "$out"; then
+    if ! "$scripts/check-test-log.sh" no-skips "$out"; then
         echo "::error::$where skipped a test"
         status=1
         continue

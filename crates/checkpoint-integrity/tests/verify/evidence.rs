@@ -254,23 +254,28 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
     // I/O condition into a damage verdict.
     let store_copy = fixture_copy("single-files", "manifest-eacces");
     let (_hash, manifest) = manifest_blob(&store_copy);
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&manifest)
+            .expect("hold the manifest open exclusively");
+        assert!(std::fs::read(&manifest).is_err());
+        held
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o000);
-    }
-    std::fs::set_permissions(&manifest, perms).expect("chmod");
-    // chmod-based denial is a no-op for euid 0 — a genuine environment
-    // limit (not a missing fixture): prove the sabotage did not bite, say
-    // so, and stop rather than passing vacuously.
-    if std::fs::read(&manifest).is_ok() {
-        eprintln!(
-            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
-        );
-        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
-        return;
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read(&manifest).is_ok() {
+            eprintln!(
+                "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
+            );
+            let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+            return;
+        }
     }
 
     let store = StoreReader::new(&store_copy);
@@ -297,15 +302,14 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
         }),
         "the re-hash leg names the manifest blob itself: {rows:?}"
     );
-    // Restore permissions so the tempdir can be cleaned.
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o644);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod back");
     }
-    std::fs::set_permissions(&manifest, perms).expect("chmod back");
+    #[cfg(windows)]
+    drop(held);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
