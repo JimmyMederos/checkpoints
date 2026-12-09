@@ -206,10 +206,10 @@ fn walk_entries(file: &File, cap: u64) -> Result<Vec<Entry>, io::Error> {
             break;
         }
         let len = le64(&header[33..41]);
-        let end = offset + ENTRY_HEADER_LEN + len;
-        if len > cap || end > file_len {
-            break;
-        }
+        let end = match (offset + ENTRY_HEADER_LEN).checked_add(len) {
+            Some(end) if len <= cap && end <= file_len => end,
+            _ => break,
+        };
         entries.push(Entry {
             hash: hex(&header[1..33]),
             offset: offset + ENTRY_HEADER_LEN,
@@ -388,4 +388,34 @@ pub fn scan_packs<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy) -> P
         }
     }
     scan
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// An entry header whose length field is near `u64::MAX` ends the
+    /// lenient walk; computing its end never overflows.
+    #[test]
+    fn an_entry_length_near_the_top_of_u64_stops_the_walk() {
+        let dir = std::env::temp_dir().join(format!("ckpt-salvage-walk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.pack");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&[0u8; 8]);
+        let mut header = [0u8; ENTRY_HEADER_LEN as usize];
+        header[33..41].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&[0u8; 64]);
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        let file = File::open(&path).unwrap();
+        let entries = walk_entries(&file, u64::MAX).unwrap();
+        assert!(entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

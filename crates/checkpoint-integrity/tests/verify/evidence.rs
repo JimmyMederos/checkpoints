@@ -559,3 +559,56 @@ fn unreadable_current_head_is_cannot_tell_not_damaged() {
     drop(_restore);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
+
+/// When `objects/pack/` itself cannot be listed, every pack is unread, so a
+/// blob that is not found loose may still be in one: cannot tell, never
+/// damaged.
+#[cfg(unix)]
+#[test]
+fn an_unlistable_pack_folder_makes_a_missing_loose_blob_cannot_tell() {
+    use std::os::unix::fs::PermissionsExt;
+    let store_copy = fixture_copy("single-files", "pack-dir-eacces");
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .is_some_and(|uid| uid.trim() == "0")
+    {
+        eprintln!("SKIP-LOUD: running as root, chmod-based denial is ineffective");
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+        return;
+    }
+    let (_hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove the loose blob");
+    let pack_dir = store_copy.join("objects").join("pack");
+    std::fs::create_dir_all(&pack_dir).expect("pack dir");
+    std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod back");
+
+    assert_eq!(
+        state_of(&verdict),
+        VERIFY_CANNOT_TELL,
+        "{:?}",
+        findings(&verdict)
+    );
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("packs-enumerable")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+        }),
+        "a cannot-tell row for the pack folder: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)),
+        "nothing is called damaged: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
