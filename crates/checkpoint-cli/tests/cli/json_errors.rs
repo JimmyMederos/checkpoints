@@ -723,3 +723,52 @@ fn gc_refuses_a_bad_record_id_that_collides_with_an_old_journal_walk_key() {
     );
     assert_eq!(std::fs::read_to_string(journal).unwrap(), journal_bytes);
 }
+
+#[test]
+fn verify_separates_unknown_schemas_from_damage_and_success() {
+    let fixture = Fixture::new("verify-schema");
+    let store = fixture.project().join(".checkpoints");
+    let head_path = store.join("heads/main.json");
+    let original_head = std::fs::read(&head_path).unwrap();
+    let mut head = checkpoint_format::parse_json_bytes(&original_head)
+        .unwrap()
+        .into_object()
+        .unwrap();
+    head.set("schema_version", JsonValue::from("99.0"));
+    std::fs::write(&head_path, canonicalize(&JsonValue::Object(head)).unwrap()).unwrap();
+    let verify = fixture.run(&["verify", "--json"]);
+    assert_eq!(verify.code, 3, "{}{}", verify.stdout, verify.stderr);
+    let report = one_document(&verify, "unsupported head schema");
+    assert_eq!(
+        report
+            .as_object()
+            .unwrap()
+            .get("state")
+            .and_then(JsonValue::as_str),
+        Some("unknown-schema")
+    );
+    std::fs::write(head_path, original_head).unwrap();
+
+    let config_path = store.join("store.json");
+    let mut config = checkpoint_format::parse_json_bytes(&std::fs::read(&config_path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    config.set("schema_version", JsonValue::from("99.0"));
+    std::fs::write(
+        &config_path,
+        canonicalize(&JsonValue::Object(config)).unwrap(),
+    )
+    .unwrap();
+    let verify = fixture.run(&["verify", "--json"]);
+    assert_eq!(verify.code, 3, "{}{}", verify.stdout, verify.stderr);
+    let error = checkpoint_format::parse_json(&verify.stdout).unwrap();
+    assert_eq!(
+        error
+            .as_object()
+            .unwrap()
+            .get("code")
+            .and_then(JsonValue::as_str),
+        Some("verify/unknown-store-schema")
+    );
+}

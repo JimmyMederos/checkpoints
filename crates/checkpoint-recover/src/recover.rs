@@ -206,7 +206,7 @@ fn recover_resolved(
     } else {
         None
     };
-    let mut deferred_links: Vec<(&str, Vec<String>, &checkpoint_format::JsonObject)> = Vec::new();
+    let mut deferred_links: Vec<(&str, Vec<String>, &str)> = Vec::new();
 
     #[cfg(test)]
     if out_authority.is_some() {
@@ -225,37 +225,67 @@ fn recover_resolved(
                 "recover/bad-manifest: a manifest entry is not an object",
             ));
         };
-        let entry_path = entry.get("path").and_then(JsonValue::as_str);
-
-        if entry.get("kind").and_then(JsonValue::as_str) == Some("link") {
-            // A link is COUNTED even in verify-only / out-less runs.
-            links += 1;
-            if !writing {
+        let Some(entry_path) = entry.get("path").and_then(JsonValue::as_str) else {
+            bad.push(BadEntry {
+                path: "undefined".to_string(),
+                error: "recover/bad-manifest: an entry path is not a string".to_string(),
+            });
+            continue;
+        };
+        let components = match validate_rel_path(entry_path) {
+            Ok(components) => components,
+            Err(err) => {
+                bad.push(BadEntry {
+                    path: entry_path.to_string(),
+                    error: err.to_string(),
+                });
                 continue;
             }
-            let entry_path = usable_path(entry_path)?;
-            // CONTAINMENT CORRECTION (contract-compatible, C5): a plain
-            // `path.join(out, entry.path)` lets `..`
-            // escape the output root; this crate refuses the escaping path
-            // typed via `checkpoint-fs` validation and counts it per-entry
-            // (the recovery law: one bad entry must not cost the rest).
-            let components = match validate_rel_path(entry_path) {
-                Ok(components) => components,
-                Err(err) => {
+        };
+
+        match entry.get("kind") {
+            Some(JsonValue::Str(kind)) if kind == "link" => {
+                links += 1;
+                match link_target(entry) {
+                    // Links go down after files so they cannot occupy directories
+                    // that the manifest also needs for files.
+                    Ok(target) if writing => deferred_links.push((entry_path, components, target)),
+                    Ok(_) => {}
+                    Err(error) => bad.push(BadEntry {
+                        path: entry_path.to_string(),
+                        error,
+                    }),
+                }
+                continue;
+            }
+            // Older file entries can omit the kind.
+            None => {}
+            Some(JsonValue::Str(kind)) if kind == "file" => {}
+            _ => {
+                bad.push(BadEntry {
+                    path: entry_path.to_string(),
+                    error: "recover/bad-manifest: an entry kind must be file or link".to_string(),
+                });
+                continue;
+            }
+        }
+
+        let declared_mode = match entry.get("mode") {
+            Some(value) => match value.as_int().and_then(|mode| u32::try_from(mode).ok()) {
+                Some(mode) => Some(mode),
+                None => {
                     bad.push(BadEntry {
                         path: entry_path.to_string(),
-                        error: err.to_string(),
+                        error: "recover/bad-manifest: an entry mode is not a non-negative integer"
+                            .to_string(),
                     });
                     continue;
                 }
-            };
-            // LINKS LAST: placing a link here would let a later file entry
-            // beneath the same path (`a` link, `a/b` file) fail its no-follow
-            // write and abort the whole recovery. Validation stays per-entry
-            // above; the effect is deferred until every file is down.
-            deferred_links.push((entry_path, components, entry));
-            continue;
-        }
+            },
+            None => None,
+        };
+        #[cfg(windows)]
+        let _ = declared_mode;
 
         // File entry. A missing/non-string hash is a format violation the
         // original met as `undefined.slice` — uncaught. Same handling as the lane
@@ -270,7 +300,7 @@ fn recover_resolved(
                 RecoverError::new("recover/bad-manifest: an entry hash is not a string")
             })?,
         };
-        let path_for_bad = entry_path.unwrap_or("undefined").to_string();
+        let path_for_bad = entry_path.to_string();
         let content = match store_root.read_blob(policy, hash) {
             Ok(content) => content,
             // HANDLER parity: missing or corrupt bytes cost exactly this one
@@ -301,60 +331,21 @@ fn recover_resolved(
         bytes += content.len() as u64;
 
         if writing {
-            let entry_path = usable_path(entry_path)?;
-            // The same containment correction as the link arm, per-entry.
-            // The components themselves are not needed here — the write's
-            // own walk re-validates and the forbidden-identity enforcement
-            // needs no name-derived prefix — but the VALIDATION must stay
-            // per-entry counted.
-            let _components = match validate_rel_path(entry_path) {
-                Ok(components) => components,
-                Err(err) => {
-                    bad.push(BadEntry {
-                        path: entry_path.to_string(),
-                        error: err.to_string(),
-                    });
-                    continue;
-                }
-            };
             let out = out.expect("writing implies out");
             let authority = ensure_out_authority(out, store_root.handle(), &mut out_authority)?;
-            // The mode is computed BEFORE the write so it can be applied to
-            // the staging inode pre-publish (A-F1, below).
-            // `entry.mode !== undefined && process.platform !== "win32"`.
-            // MODE_MASK (0o7777) is applied inside checkpoint-fs — a
-            // contract-compatible hardening for hand-crafted manifests; minted
-            // modes never carry bits outside the mask.
+            // Apply the mode to the staging inode before publishing. Setuid
+            // and setgid require explicit consent, while sticky is preserved.
             #[cfg(not(windows))]
-            let applied_mode: Option<u32> = match entry.get("mode") {
-                Some(mode_value) => {
-                    let mode = mode_value
-                        .as_int()
-                        .and_then(|mode| u32::try_from(mode).ok())
-                        .ok_or_else(|| {
-                            RecoverError::new(
-                                "recover/bad-manifest: an entry mode is not a non-negative integer",
-                            )
-                        })?;
-                    // (contract-compatible safety correction): setuid and
-                    // setgid bits are STRIPPED by default — a recovered tree must
-                    // not hand the operator privileged executables from a store
-                    // they did not mint. Sticky (0o1000) stays. The separately
-                    // armed `--allow-privileged-modes` restores exactly, and the
-                    // receipt records both the strip count and the armed flag.
-                    if !allow_privileged_modes && mode & 0o6000 != 0 {
-                        privileged_modes_stripped += 1;
-                    }
-                    Some(if allow_privileged_modes {
-                        mode
-                    } else {
-                        mode & !0o6000
-                    })
+            let applied_mode = declared_mode.map(|mode| {
+                if !allow_privileged_modes && mode & 0o6000 != 0 {
+                    privileged_modes_stripped += 1;
+                    mode & !0o6000
+                } else {
+                    mode
                 }
-                None => None,
-            };
+            });
             #[cfg(windows)]
-            let applied_mode: Option<u32> = None;
+            let applied_mode = None;
             // Publish the already-moded staging inode with an atomic
             // no-replace rename. Reserving a fresh output is not enough:
             // a concurrent writer (or a duplicate manifest path) can claim
@@ -388,13 +379,13 @@ fn recover_resolved(
     // Links after every file write (see the link arm): their targets, when
     // they name recovered files or directories, now exist, and a link can
     // never occupy a path a file entry needed as a directory.
-    for (entry_path, components, entry) in deferred_links {
+    for (entry_path, components, target) in deferred_links {
         let link_result = place_link(
             out.expect("writing implies out"),
             store_root.handle(),
             &mut out_authority,
             &components,
-            entry,
+            target,
         );
         if let Err(message) = link_result {
             bad.push(BadEntry {
@@ -454,16 +445,6 @@ fn recover_resolved(
         exit_code,
         warnings,
     })
-}
-
-/// `entry.path` when it must be usable — the script reads it only on the
-/// write/error paths, so verify-only over a pathless entry still succeeds. A
-/// missing/non-string path on a USED path is a format violation (the original
-/// met it as a path.join TypeError); typed here, same exit path (format-locked:
-/// minted entries always carry a string path).
-fn usable_path(entry_path: Option<&str>) -> Result<&str, RecoverError> {
-    entry_path
-        .ok_or_else(|| RecoverError::new("recover/bad-manifest: an entry path is not a string"))
 }
 
 /// The `--out` authority (contract-compatible safety correction):
@@ -665,24 +646,30 @@ pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
 ///
 /// The final creation syscall refuses any occupied name atomically; a
 /// separate lstat check cannot authorize an unlink-for-replace operation.
+fn link_target(entry: &checkpoint_format::JsonObject) -> Result<&str, String> {
+    let target = entry
+        .get("target")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            link_failure_message(
+                "The \"target\" argument must be of type string. Received undefined",
+            )
+        })?;
+    if target.is_empty() || target.contains('\0') {
+        return Err(link_failure_message(
+            "the target is empty or contains a NUL",
+        ));
+    }
+    Ok(target)
+}
+
 fn place_link(
     out: &Path,
     store_root: &PlatformRootedDir,
     out_authority: &mut Option<Rc<OutAuthority>>,
     components: &[String],
-    entry: &checkpoint_format::JsonObject,
+    target: &str,
 ) -> Result<(), String> {
-    let target = entry
-        .get("target")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| {
-            // `symlink(undefined, …)` → TypeError, but the catch
-            // counts ANY error from the try, so this too is a counted failure;
-            // `Received undefined` is the message body.
-            link_failure_message(
-                "The \"target\" argument must be of type string. Received undefined",
-            )
-        })?;
     let rel = components.join("/");
     // The counted region yields `error.code ?? error.message`: errno
     // spellings for OS failures, full text for typed refusals.

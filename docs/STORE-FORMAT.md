@@ -139,15 +139,13 @@ has no dedicated test **[no test]** beyond the two-majors test above.
 - `schema_version` is `"2.0"` for new stores; `"1.x"` and `"2.x"` both open.
   `record_schema_version` stays `"1.0"`. A store may hold packs if and only if
   its major is at least 2 (`StoreConfig::allows_packs`).
-- A major outside {1, 2} is refused `store/unknown-schema-major`, which is also
-  what an older binary says when it meets a 2.x store. Test:
-  `format/src/config.rs :: unknown_schema_major_refuses`.
-- A parseable but non-object `store.json` (array or scalar) degrades to
-  `store/unknown-schema-major` in the library's `decode_config`. The CLI and `init`
-  check first and report `store/config-unreadable` (§7.3 N4), so an operator never
-  sees the schema message for it. **[no test]** of the library behaviour alone.
-- An unparseable `store.json` is `store/config-unreadable`. Test:
-  `format/src/config.rs :: unreadable_config_refuses_with_cause`.
+- A major outside {1, 2} is refused as `store/unknown-schema-major`. The
+  verify command reports `verify/unknown-store-schema` and exits 3.
+  The decoder checks the major before applying the integrity rules for supported
+  versions. Tests in `format/src/config.rs` cover a supported config with an
+  invalid hash and an unsupported major with both matching and mismatched hashes.
+- Unparseable JSON and non-object values are refused as `store/config-unreadable`.
+  See `format/src/config.rs :: unreadable_config_refuses_with_cause`.
 - A config naming a different project or root than the one asked for refuses
   `store/foreign-store`. Test: `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
 - Optional, validated settings: `retention` and the workspace-rescue age

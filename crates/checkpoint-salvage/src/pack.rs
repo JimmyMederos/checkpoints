@@ -27,7 +27,7 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::RootedDir;
 
-use crate::scan::{is_hex_address, BlobScan, CAS_OBJECT_BUDGET};
+use crate::scan::{BlobScan, CAS_OBJECT_BUDGET};
 use crate::verdict::{classify_error, State};
 
 const MAGIC: &[u8; 8] = b"CKPTPACK";
@@ -100,9 +100,25 @@ pub fn read_packed<D: DirHandle>(
         Ok(None) => return Ok(None),
         Err(error) => return Err(error.code.to_string()),
     };
-    let mut bytes = vec![0u8; len as usize];
-    read_exact_at(&file, &mut bytes, offset).map_err(|e| e.to_string())?;
-    Ok(Some(bytes))
+    read_range(&file, offset, len)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn read_range(file: &File, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+    let file_len = file.metadata()?.len();
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "pack range lies outside the file",
+        ));
+    }
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
+    read_exact_at(file, &mut bytes, offset)?;
+    Ok(bytes)
 }
 
 struct Entry {
@@ -154,8 +170,7 @@ fn load_index(file: &File, name_stem: &str) -> Result<Vec<Entry>, String> {
     {
         return Err("index length disagrees with the count".into());
     }
-    let mut index = vec![0u8; index_len as usize];
-    read_exact_at(file, &mut index, index_offset).map_err(|e| e.to_string())?;
+    let index = read_range(file, index_offset, index_len).map_err(|e| e.to_string())?;
     let digest = sha256_hex(&index);
     if hex(&footer[16..48]) != digest {
         return Err("index checksum mismatch".into());
@@ -272,11 +287,11 @@ pub fn scan_packs<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy) -> P
         .collect();
     names.sort();
     for file_name in names {
-        let Some(stem) = file_name
-            .strip_suffix(".pack")
-            .filter(|s| is_hex_address(s))
-        else {
-            continue; // unknown files are not store members
+        // A misplaced pack can still carry recoverable bytes. Its name
+        // will fail index validation and the independent entry walk can
+        // recover blobs whose contents authenticate.
+        let Some(stem) = file_name.strip_suffix(".pack") else {
+            continue;
         };
         let rel = format!("objects/pack/{file_name}");
         let file = match root.open_regular_file(&rel) {
@@ -341,21 +356,23 @@ pub fn scan_packs<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy) -> P
                 });
                 continue;
             }
-            let mut bytes = vec![0u8; entry.len as usize];
-            if let Err(error) = read_exact_at(&file, &mut bytes, entry.offset) {
-                scan.blobs.push(BlobScan {
-                    filed_hash: Some(entry.hash),
-                    state: State::Unreadable {
-                        code: "EIO".to_string(),
-                        detail: format!("the packed bytes could not be read: {error}"),
-                    },
-                    actual_hash: None,
-                    bytes: entry.len,
-                    misplaced: false,
-                    rel_path: rel.clone(),
-                });
-                continue;
-            }
+            let bytes = match read_range(&file, entry.offset, entry.len) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    scan.blobs.push(BlobScan {
+                        filed_hash: Some(entry.hash),
+                        state: State::Unreadable {
+                            code: "EIO".to_string(),
+                            detail: format!("the packed bytes could not be read: {error}"),
+                        },
+                        actual_hash: None,
+                        bytes: entry.len,
+                        misplaced: false,
+                        rel_path: rel.clone(),
+                    });
+                    continue;
+                }
+            };
             let actual = sha256_hex(&bytes);
             let authentic = actual == entry.hash;
             if authentic {

@@ -146,3 +146,28 @@ fn a_damaged_loose_copy_does_not_hide_a_good_packed_one() {
     go(&store, &id, &out).unwrap();
     assert_eq!(std::fs::read(out.join("readme.md")).unwrap(), readme);
 }
+
+#[test]
+fn a_cached_pack_entry_is_checked_against_the_current_file_length() {
+    use checkpoint_recover::store::StoreRoot;
+
+    let (dir, pack, _) = packed_store();
+    let store = StoreRoot::open(&dir.path().join(".checkpoints")).unwrap();
+    let hash = sha256_hex(b"top level\n");
+    let policy = BudgetPolicy::new();
+    assert_eq!(store.read_blob(&policy, &hash).unwrap(), b"top level\n");
+    // Preserve the entry header and truncate the body after the index was cached.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(pack)
+        .unwrap()
+        .set_len(16 + 41 + 2)
+        .unwrap();
+    let error = store.read_blob(&policy, &hash).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pack range lies outside the file"),
+        "{error}"
+    );
+}

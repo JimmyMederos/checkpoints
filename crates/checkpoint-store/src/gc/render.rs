@@ -88,6 +88,12 @@ pub(crate) fn sweep(outcome: &JsonObject) -> Vec<String> {
             number("announced_objects"), number("announced_bytes"), absent
         ));
     }
+    if count("deferred_objects") > 0 {
+        lines.push(format!(
+            "{} object(s) were deferred to keep the receipts readable. Run `ckpt gc --yes` again to continue.",
+            number("deferred_objects")
+        ));
+    }
     if let Some(rows) = outcome.get("resurrected").and_then(JsonValue::as_array) {
         for row in rows {
             let Some(row) = row.as_object() else { continue };

@@ -29,6 +29,8 @@ pub const VERIFY_INTACT: &str = "intact";
 pub const VERIFY_DAMAGED: &str = "damaged";
 /// The check could not be run: an I/O condition, a missing key, --quick.
 pub const VERIFY_CANNOT_TELL: &str = "cannot-tell";
+/// A store member declares a schema this verifier cannot interpret.
+pub const VERIFY_UNKNOWN_SCHEMA: &str = "unknown-schema";
 /// Missing, and the sweep's own receipts say the collector took it.
 pub const VERIFY_RETIRED: &str = "retired";
 

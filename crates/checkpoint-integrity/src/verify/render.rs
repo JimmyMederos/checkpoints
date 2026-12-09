@@ -4,6 +4,7 @@ use crate::jsval::field;
 
 use super::{
     FINDING_SAMPLE, OBJECT_BLOB, OBJECT_RECORD, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT,
+    VERIFY_UNKNOWN_SCHEMA,
 };
 const HEADLINE_INTACT: &str = "INTACT — every object read back exactly as it was written";
 const HEADLINE_DAMAGED: &str = "DAMAGED — this store did not answer for all of its bytes";
@@ -14,6 +15,7 @@ fn headline(state: &str) -> &str {
     match state {
         VERIFY_INTACT => HEADLINE_INTACT,
         VERIFY_DAMAGED => HEADLINE_DAMAGED,
+        VERIFY_UNKNOWN_SCHEMA => "UNKNOWN SCHEMA — this version cannot verify every store member",
         _ => HEADLINE_CANNOT_TELL,
     }
 }
@@ -131,6 +133,12 @@ pub(super) fn render_verify(verdict: &JsonValue) -> Vec<String> {
         num(&counts, "cannot-tell"),
         num(&counts, "retired")
     ));
+    if num(&counts, VERIFY_UNKNOWN_SCHEMA) > 0 {
+        lines.push(format!(
+            "unknown schema: {} finding(s)",
+            num(&counts, VERIFY_UNKNOWN_SCHEMA)
+        ));
+    }
     if num(&counts, "retired") > 0 {
         lines.push(format!(
             "{} object(s) are gone BY RETENTION, which the sweep's own receipts account for. That is the collector working, not damage.",

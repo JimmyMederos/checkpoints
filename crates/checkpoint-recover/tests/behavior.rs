@@ -319,6 +319,36 @@ fn verify_only_counts_and_writes_nothing() {
 }
 
 #[test]
+fn an_invalid_file_mode_is_reported_in_dry_runs_and_recovery() {
+    let dir = TempDir::new("invalid-file-mode");
+    let store = dir.path().join(".checkpoints");
+    let hash = put_blob(&store, b"data");
+    let entries = format!(
+        r#"[{{"path":"invalid","kind":"file","size":4,"hash":"{hash}","mode":-1}},{{"path":"good","kind":"file","size":4,"hash":"{hash}"}}]"#
+    );
+    let manifest = put_manifest(&store, &entries);
+    let id = mint_record(&store, &manifest);
+    let out = dir.path().join("rebuilt");
+    for verify_only in [true, false] {
+        let outcome = recover(
+            &store,
+            &id,
+            Some(&out),
+            verify_only,
+            &default_policy(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.receipt.bad.len(), 1);
+        assert_eq!(outcome.receipt.bad[0].path, "invalid");
+        assert!(outcome.receipt.bad[0].error.contains("entry mode"));
+        assert!(!out.join("invalid").exists());
+    }
+    assert_eq!(std::fs::read(out.join("good")).unwrap(), b"data");
+}
+
+#[test]
 fn escaping_entry_paths_are_refused_typed_and_counted() {
     // THE SAFETY CORRECTION (contract-compatible, C5): a plain
     // `path.join(out, "../escapee.txt")` writes OUTSIDE the output root; this
@@ -482,4 +512,34 @@ fn ambiguous_and_unknown_refs_refuse_through_the_binary() {
     let (code, _, stderr) = run_bin(&["--store", &store_s, "--ref", "zz"], dir.path());
     assert_eq!(code, 1);
     assert_eq!(stderr.trim(), "no record matching zz");
+}
+
+#[test]
+fn verify_only_reports_a_malformed_link() {
+    let dir = TempDir::new("malformed-link-verify");
+    let store = dir.path().join(".checkpoints");
+    let manifest = put_manifest(&store, r#"[{"path":"bad-link","kind":"link","target":42}]"#);
+    let id = mint_record(&store, &manifest);
+    let outcome = recover(&store, &id, None, true, &default_policy(), false).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.bad[0].path, "bad-link");
+    assert!(outcome.receipt.bad[0].error.contains("target"));
+}
+
+#[test]
+fn an_unknown_entry_kind_cannot_succeed_as_a_file() {
+    let dir = TempDir::new("unknown-entry-kind");
+    let store = dir.path().join(".checkpoints");
+    let hash = put_blob(&store, b"content");
+    let manifest = put_manifest(
+        &store,
+        &format!(r#"[{{"path":"future","kind":"future","hash":"{hash}","size":7}}]"#),
+    );
+    let id = mint_record(&store, &manifest);
+    let out = dir.path().join("recovered");
+    let outcome = recover(&store, &id, Some(&out), false, &default_policy(), false).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.files, 0);
+    assert_eq!(outcome.receipt.bad[0].path, "future");
+    assert!(!out.join("future").exists());
 }

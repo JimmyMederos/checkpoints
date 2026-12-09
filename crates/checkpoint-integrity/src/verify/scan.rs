@@ -16,6 +16,7 @@ use crate::receipts::StoreFs;
 use super::{
     CURRENT_HEAD_BUDGET, HEAD_BUDGET, OBJECT_BLOB, OBJECT_BUDGET, OBJECT_RECORD,
     VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT, VERIFY_SCHEMA_VERSION,
+    VERIFY_UNKNOWN_SCHEMA,
 };
 /// `verify_store({store, registry, keyProvider, readData, now})`.
 ///
@@ -31,6 +32,21 @@ pub(super) fn verify_store(
 ) -> Result<JsonValue, Error> {
     let started = now();
     let fs = StoreFs::open(&store.paths.root);
+    // CLI admission validates the config before resolving keys. Direct users
+    // of StoreReader also need to distinguish an unsupported format from damage.
+    let config_budget = checkpoint_fs::budget::BudgetPolicy::from_env()?
+        .apply(checkpoint_fs::ByteBudget::STORE_CONFIG);
+    if let Some(bytes) = fs.read_file(checkpoint_format::config::STORE_FILE, config_budget)? {
+        let root = store.paths.root.to_string_lossy();
+        let config = std::str::from_utf8(&bytes).map_err(|_| {
+            checkpoint_format::error::refusal(
+                "store/config-unreadable",
+                format!("store config at {root} is not valid UTF-8"),
+                JsonObject::from([("root", JsonValue::from(root.as_ref()))]),
+            )
+        })?;
+        checkpoint_format::config::decode_config(config, &root)?;
+    }
     let live = Live::new(store, started);
     let mut recorder = Recorder::new();
     let mut referenced = Referenced::default();
@@ -382,6 +398,28 @@ pub(super) fn verify_store(
                 continue;
             }
         };
+        // Existing heads are unversioned. Respect an explicit version
+        // before interpreting a tip written by a future head schema.
+        if let Some(version) = field(&head, "schema_version") {
+            if checkpoint_format::records::schema_major(Some(version)) != Some(1) {
+                recorder.record(
+                    VERIFY_UNKNOWN_SCHEMA,
+                    JsonObject::from([
+                        ("q", JsonValue::from("head-schema-supported")),
+                        ("kind", JsonValue::from("head")),
+                        ("id", JsonValue::from(name)),
+                        ("code", JsonValue::from("head/unknown-schema-major")),
+                        ("found", version.clone()),
+                        (
+                            "detail",
+                            JsonValue::from("this head declares an unsupported schema"),
+                        ),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+        }
         let at = field(&head, "checkpoint_id").and_then(JsonValue::as_str);
         let Some(at) = at.filter(|at| !at.is_empty()) else {
             recorder.record(
@@ -825,6 +863,18 @@ pub(super) fn verify_store(
 
     let state = recorder.worst();
     let elapsed = now() - started;
+    let mut counts = JsonObject::from([
+        ("intact", JsonValue::Int(recorder.intact as i64)),
+        ("damaged", JsonValue::Int(recorder.damaged as i64)),
+        ("cannot-tell", JsonValue::Int(recorder.cannot_tell as i64)),
+        ("retired", JsonValue::Int(recorder.retired as i64)),
+    ]);
+    if recorder.unknown_schema != 0 {
+        counts.set(
+            VERIFY_UNKNOWN_SCHEMA,
+            JsonValue::Int(recorder.unknown_schema as i64),
+        );
+    }
     let mut report = JsonObject::from([
         ("schema_version", JsonValue::Int(VERIFY_SCHEMA_VERSION)),
         (
@@ -844,15 +894,7 @@ pub(super) fn verify_store(
                 ("bytes_read", JsonValue::Int(bytes_read as i64)),
             ])),
         ),
-        (
-            "counts",
-            JsonValue::Object(JsonObject::from([
-                ("intact", JsonValue::Int(recorder.intact as i64)),
-                ("damaged", JsonValue::Int(recorder.damaged as i64)),
-                ("cannot-tell", JsonValue::Int(recorder.cannot_tell as i64)),
-                ("retired", JsonValue::Int(recorder.retired as i64)),
-            ])),
-        ),
+        ("counts", JsonValue::Object(counts)),
         (
             "journal",
             JsonValue::Object(JsonObject::from([

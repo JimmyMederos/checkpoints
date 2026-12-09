@@ -86,6 +86,7 @@ pub(super) struct SweptLog<'a> {
     dir_synced: bool,
     unsynced_rows: usize,
     unsynced_bytes: usize,
+    written_bytes: u64,
 }
 
 impl<'a> SweptLog<'a> {
@@ -98,12 +99,21 @@ impl<'a> SweptLog<'a> {
             dir_synced: false,
             unsynced_rows: 0,
             unsynced_bytes: 0,
+            written_bytes: 0,
         }
     }
 
     pub(super) fn append(&mut self, row: JsonValue) -> Result<(), CheckpointError> {
         use std::io::Write;
         let bytes = line(row)?;
+        let written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+        if written_bytes > RECEIPT_BUDGET.bytes {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "the swept receipt would exceed its read budget",
+                JsonObject::from([("reason", JsonValue::from("receipt-budget"))]),
+            ));
+        }
         if self.file.is_none() {
             self.file = Some(self.authority.create_append_file(&self.rel)?);
         }
@@ -112,6 +122,7 @@ impl<'a> SweptLog<'a> {
             .expect("opened above")
             .write_all(&bytes)
             .map_err(|e| checkpoint_fs::error::io(e, "append swept receipt", &self.rel))?;
+        self.written_bytes = written_bytes;
         self.unsynced_rows += 1;
         self.unsynced_bytes += bytes.len();
         if self.unsynced_rows >= SWEPT_SYNC_BATCH_ROWS
@@ -246,7 +257,17 @@ pub(crate) fn append_row(
     let mut bytes = authority
         .read_file_bounded(rel, RECEIPT_BUDGET)?
         .unwrap_or_default();
-    bytes.extend(line(row)?);
+    let row = line(row)?;
+    let next = (bytes.len() as u64).saturating_add(row.len() as u64);
+    if next > RECEIPT_BUDGET.bytes {
+        return Err(checkpoint_fs::error::budget_exceeded(
+            rel,
+            RECEIPT_BUDGET.role,
+            next,
+            RECEIPT_BUDGET.bytes,
+        ));
+    }
+    bytes.extend(row);
     authority.durable_write(rel, &bytes, PublishOptions::DURABLE)?;
     Ok(())
 }

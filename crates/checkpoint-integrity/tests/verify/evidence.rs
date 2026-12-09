@@ -616,3 +616,106 @@ fn an_unlistable_pack_folder_makes_a_missing_loose_blob_cannot_tell() {
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
+
+#[test]
+fn a_future_head_schema_is_reported_separately_from_damage() {
+    let root = fixture_copy("single-files", "head-schema");
+    let path = root.join("heads/main.json");
+    let mut head = checkpoint_format::parse_json_bytes(&std::fs::read(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    head.set("schema_version", JsonValue::from("99.0"));
+    std::fs::write(
+        &path,
+        checkpoint_format::canonicalize(&JsonValue::Object(head)).unwrap(),
+    )
+    .unwrap();
+    let verdict = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&verdict), "unknown-schema");
+    let row = &findings(&verdict)[0];
+    assert_eq!(
+        field(row, "code").and_then(JsonValue::as_str),
+        Some("head/unknown-schema-major")
+    );
+    assert_eq!(field(row, "id").and_then(JsonValue::as_str), Some("main"));
+
+    std::fs::write(path, b"{").unwrap();
+    let verdict = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn direct_verify_differentiates_unsupported_and_damaged_store_configs() {
+    let root = fixture_copy("single-files", "store-schema");
+    let path = root.join("store.json");
+    let mut config = checkpoint_format::parse_json_bytes(&std::fs::read(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    config.set("schema_version", JsonValue::from("99.0"));
+    std::fs::write(
+        &path,
+        checkpoint_format::canonicalize(&JsonValue::Object(config)).unwrap(),
+    )
+    .unwrap();
+    let error = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap_err();
+    assert_eq!(error.code_string(), "store/unknown-schema-major");
+
+    std::fs::write(path, b"{").unwrap();
+    let error = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap_err();
+    assert_eq!(error.code_string(), "store/config-unreadable");
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn sealed_values_are_verified_with_their_manifest_in_one_of_several_packs() {
+    let root = fixture_copy("full-lanes", "packed-sealed");
+    let pack_dir = root.join("objects/pack");
+    // The fixture is a 1.x store. Upgrade the config as a real pack writer does.
+    let config_path = root.join("store.json");
+    let mut config = checkpoint_format::parse_json_bytes(&std::fs::read(&config_path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    config.remove("integrity");
+    config.set("schema_version", JsonValue::from("2.0"));
+    let integrity = checkpoint_format::hash_canonical(&JsonValue::Object(config.clone())).unwrap();
+    config.set("integrity", JsonValue::from(integrity));
+    std::fs::write(
+        config_path,
+        checkpoint_format::canonicalize(&JsonValue::Object(config)).unwrap(),
+    )
+    .unwrap();
+    let blobs: Vec<_> = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(blobs.len() > 1);
+    std::fs::create_dir(&pack_dir).unwrap();
+    for blob in &blobs {
+        let bytes = std::fs::read(blob).unwrap();
+        let (pack, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 0)]);
+        std::fs::write(pack_dir.join(format!("{name}.pack")), pack).unwrap();
+        std::fs::remove_file(blob).unwrap();
+    }
+    let store = StoreReader::new(&root);
+    let keyless = verify_store(&store, None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&keyless), VERIFY_CANNOT_TELL);
+    assert_eq!(findings(&keyless).len(), 1);
+    assert_eq!(
+        field(&findings(&keyless)[0], "q").and_then(JsonValue::as_str),
+        Some("sealed-entries-open")
+    );
+
+    let key = StaticKeyProvider::new().insert("conformance-key", "1", &[0x03; 32]);
+    let keyed = verify_store(&store, Some(&key), true, || 0.0).unwrap();
+    assert_eq!(state_of(&keyed), VERIFY_INTACT, "{keyed:?}");
+    assert_eq!(
+        field(field(&keyed, "packs").unwrap(), "count").and_then(JsonValue::as_int),
+        Some(blobs.len() as i64)
+    );
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}

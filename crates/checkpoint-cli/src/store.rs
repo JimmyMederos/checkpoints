@@ -106,12 +106,8 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
     let text = match checkpoint_history::StoreFs::open(&root)
         .read_file(STORE_FILE, checkpoint_history::ByteBudget::STORE_CONFIG)
     {
-        Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "store.json is not valid UTF-8",
-            )
-        })?,
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|_| config_unreadable(&root, "it is not valid UTF-8"))?,
         // NEVER MINT. An absent store.json is the no-store refusal, and an
         // UNREADABLE one is an error in its own right — it must not read as
         // "no store here yet" (the same absent-vs-unreadable law the head
