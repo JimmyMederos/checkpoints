@@ -1,6 +1,6 @@
 use super::read::stream_hash_under_budget;
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io;
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
@@ -846,15 +846,13 @@ fn finish_write<D: DirHandle>(
     if let WritePlacement::Guarded(_, Some(check)) = &mut placement {
         check(dir, staging, WriteStagingPhase::Created)?;
     }
-    staged
-        .write_all(bytes)
-        .map_err(|e| io_err(e, "write staging", rel))?;
+    crate::write_file_at(&mut staged, bytes, rel).map_err(|e| io_err(e, "write staging", rel))?;
     #[cfg(target_os = "macos")]
     if let Some(mode) = mode {
         chmod_staged_file(&staged, mode, rel)?;
     }
     if options.fsync {
-        crate::sync_regular_file(&staged).map_err(|e| io_err(e, "fsync file", rel))?;
+        crate::sync_file_at(&staged, rel).map_err(|e| io_err(e, "fsync file", rel))?;
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(mode) = mode {
@@ -877,7 +875,7 @@ fn finish_write<D: DirHandle>(
         }
     }
     let dir_synced = if options.fsync && sync_parent {
-        dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))?
+        crate::sync_parent_at(dir, rel).map_err(|e| io_err(e, "sync dir", rel))?
     } else {
         false
     };

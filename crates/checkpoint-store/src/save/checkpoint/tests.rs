@@ -111,26 +111,27 @@ fn unchanged_files_still_drop_an_omitted_known_lane() {
 
 #[cfg(unix)]
 #[test]
-fn first_save_retry_keeps_one_journal_row_after_a_directory_sync_failure() {
-    let store = Store::new("retry-first-journal-sync");
-    assert_save_retry_keeps_journal_rows(&store, &args(), &[1]);
+fn first_save_retains_the_row_after_journal_parent_sync_fails() {
+    use checkpoint_fs::directory_sync_test::WritePhase;
+
+    for empty in [false, true] {
+        let store = Store::new("retry-first-journal-parent-sync");
+        if empty {
+            std::fs::File::create(store.root.join(crate::JOURNAL_FILE)).unwrap();
+        }
+        assert_save_retry_journal(&store, &args(), WritePhase::ParentSync, &[1]);
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn first_save_retry_keeps_one_row_in_an_existing_empty_journal() {
-    let store = Store::new("retry-empty-journal-sync");
-    std::fs::File::create(store.root.join(crate::JOURNAL_FILE)).unwrap();
-    assert_save_retry_keeps_journal_rows(&store, &args(), &[1]);
-}
+fn later_save_retry_keeps_the_row_after_journal_parent_sync_fails() {
+    use checkpoint_fs::directory_sync_test::WritePhase;
 
-#[cfg(unix)]
-#[test]
-fn later_save_retry_keeps_the_row_after_a_directory_sync_failure() {
     crate::journal::FORCE_SYNC_APPENDS.set(true);
     for tail in [None, Some(""), Some("{\"seq\":2")] {
-        let store = Store::new("retry-existing-journal-sync");
-        checkpoint_if_changed(&store.publisher(), "project", "root", || FIXED_MS, &args()).unwrap();
+        let store = Store::new("retry-existing-journal-parent-sync");
+        let changed = later_save(&store);
         if let Some(tail) = tail {
             let path = store.root.join(crate::JOURNAL_FILE);
             let mut bytes = std::fs::read(&path).unwrap();
@@ -141,57 +142,113 @@ fn later_save_retry_keeps_the_row_after_a_directory_sync_failure() {
             }
             std::fs::write(path, bytes).unwrap();
         }
-        let mut changed = args();
-        changed.lanes.push(("state".into(), JsonValue::Int(7)));
-        assert_save_retry_keeps_journal_rows(&store, &changed, &[1, 2]);
+        assert_save_retry_journal(&store, &changed, WritePhase::ParentSync, &[1, 2]);
     }
 }
 
 #[cfg(unix)]
-fn assert_save_retry_keeps_journal_rows(
-    store: &Store,
-    args: &CheckpointArgs<'_>,
-    expected_seqs: &[i64],
-) {
-    use checkpoint_fs::{directory_sync_test::observe, PlatformRootedDir};
-    use std::sync::{atomic::AtomicBool, Arc};
+#[test]
+fn unchanged_save_repairs_an_absent_or_empty_journal_after_write_or_file_sync_failure() {
+    use checkpoint_fs::directory_sync_test::WritePhase;
 
-    let publisher = store.publisher();
-    let root_id = PlatformRootedDir::open(&store.root).unwrap().identity();
-    let journal = CommandJournal::new(&store.root);
-    let journal_path = journal.file();
-    let current_path = store.root.join("current-head.json");
-    let head_path = store.head_path();
-    let old_head = std::fs::read(&head_path).ok();
-    // If the journal already exists on the first save, the root is synced
-    // once to publish current-head.json before the journal is appended.
-    let skip_current_sync = AtomicBool::new(journal_path.exists() && !current_path.exists());
-    let injected = Arc::new(AtomicBool::new(false));
-    let hook = {
-        let injected = Arc::clone(&injected);
-        observe(move |dir| {
-            if dir == root_id
-                && current_path.is_file()
-                && journal_path.is_file()
-                && std::fs::read(&head_path).is_ok_and(|head| Some(head) != old_head)
-                && !skip_current_sync.swap(false, Ordering::SeqCst)
-                && !injected.swap(true, Ordering::SeqCst)
-            {
-                return Err(std::io::Error::from_raw_os_error(5));
+    for phase in [WritePhase::Write, WritePhase::FileSync] {
+        for empty in [false, true] {
+            let store = Store::new("retry-first-journal-row");
+            if empty {
+                std::fs::File::create(store.root.join(crate::JOURNAL_FILE)).unwrap();
             }
-            Ok(())
-        })
-    };
-    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, args);
-    let error = save().unwrap_err();
-    assert!(injected.load(Ordering::SeqCst), "{error:?}");
-    assert_eq!(error.code, "EIO", "{error:?}");
-    drop(hook);
+            assert_save_retry_journal(&store, &args(), phase, &[1]);
+        }
+    }
+}
 
-    let committed = std::fs::read(journal.file()).unwrap();
+#[cfg(unix)]
+#[test]
+fn unchanged_save_repairs_a_later_row_after_write_or_file_sync_failure() {
+    use checkpoint_fs::directory_sync_test::WritePhase;
+
+    crate::journal::FORCE_SYNC_APPENDS.set(true);
+    for phase in [WritePhase::Write, WritePhase::FileSync] {
+        let store = Store::new("retry-later-journal-row");
+        let changed = later_save(&store);
+        assert_save_retry_journal(&store, &changed, phase, &[1, 2]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_save_leaves_history_alone_when_another_move_changes_the_head() {
+    use checkpoint_fs::directory_sync_test::{with_write_fault, WritePhase};
+
+    let store = Store::new("retry-different-move");
+    let changed = later_save(&store);
+    let publisher = store.publisher();
+    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &changed);
+    with_write_fault(crate::JOURNAL_FILE, WritePhase::Write, save).unwrap_err();
+    let moved = store.head();
+    let tip = moved
+        .get("checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    HeadStore::new(&publisher)
+        .with_now_epoch_ms(|| FIXED_MS)
+        .move_head(
+            HEAD,
+            tip,
+            &crate::MoveOptions {
+                reason: "overwrite",
+            },
+        )
+        .unwrap();
+
     let retry = save().unwrap();
     assert!(retry.unchanged);
-    assert_eq!(std::fs::read(journal.file()).unwrap(), committed);
+    assert!(retry.notices.iter().any(|notice| {
+        notice.get("code").and_then(JsonValue::as_str) == Some("save/journal-repair-uncertain")
+    }));
+    assert_eq!(CommandJournal::new(&store.root).entries().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+fn later_save(store: &Store) -> CheckpointArgs<'static> {
+    checkpoint_if_changed(&store.publisher(), "project", "root", || FIXED_MS, &args()).unwrap();
+    let mut changed = args();
+    changed.lanes.push(("state".into(), JsonValue::Int(7)));
+    changed
+}
+
+#[cfg(unix)]
+fn assert_save_retry_journal(
+    store: &Store,
+    args: &CheckpointArgs<'_>,
+    phase: checkpoint_fs::directory_sync_test::WritePhase,
+    expected_seqs: &[i64],
+) {
+    use checkpoint_fs::directory_sync_test::{with_write_fault, WritePhase};
+
+    let publisher = store.publisher();
+    let journal = CommandJournal::new(&store.root);
+    let save = || checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, args);
+    let error = with_write_fault(crate::JOURNAL_FILE, phase, save).unwrap_err();
+    assert_eq!(error.code, "EIO", "{error:?}");
+    assert_eq!(
+        error.detail.get("path").and_then(JsonValue::as_str),
+        Some(crate::JOURNAL_FILE),
+    );
+    let head = store.head();
+    let complete_before_retry = if phase == WritePhase::ParentSync {
+        expected_seqs.len()
+    } else {
+        expected_seqs.len() - 1
+    };
+    assert_eq!(journal.entries().unwrap().len(), complete_before_retry);
+    let retry = save().unwrap();
+    assert!(retry.unchanged);
+    assert_eq!(store.head(), head);
+    let reported_repair = retry.notices.iter().any(|notice| {
+        notice.get("code").and_then(JsonValue::as_str) == Some("save/journal-repaired")
+    });
+    assert_eq!(reported_repair, phase != WritePhase::ParentSync);
     let scan = journal.scan().unwrap();
     assert!(scan.torn.is_none());
     assert!(!scan.unterminated_tail);
@@ -208,6 +265,13 @@ fn assert_save_retry_keeps_journal_rows(
         })
         .collect();
     assert_eq!(seqs, expected_seqs);
+    if phase == WritePhase::ParentSync {
+        assert!(error.message.contains("head moved"));
+        assert!(error.message.contains("journal row is visible"));
+    }
+    let bytes = std::fs::read(journal.file()).unwrap();
+    assert!(save().unwrap().unchanged);
+    assert_eq!(std::fs::read(journal.file()).unwrap(), bytes);
 }
 
 #[cfg(unix)]

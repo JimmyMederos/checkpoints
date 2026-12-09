@@ -116,6 +116,14 @@ impl CommandJournal {
         now: impl Fn() -> u64 + Send + 'static,
     ) -> Result<Self, CheckpointError> {
         publisher.rooted().check_append_target(JOURNAL_FILE)?;
+        Self::with_publisher(publisher, now)
+    }
+
+    /// Bind save intents, their journal scans and their appends to the same root.
+    pub(crate) fn with_publisher(
+        publisher: &Publisher,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<Self, CheckpointError> {
         let mut journal = Self::new(&publisher.paths().root).with_now_epoch_ms(now);
         journal.authority = Some(publisher.rooted().try_clone()?);
         Ok(journal)
@@ -170,16 +178,28 @@ impl CommandJournal {
     /// Callers run this under the real store lock ([`crate::lock`]) — the
     /// verb wraps, the library does not.
     pub fn append(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
+        if let Some(authority) = &self.authority {
+            // Replay may already see the desired names after a rename or
+            // unlink whose sync failed. Sync both head directories even
+            // when this run skipped every head effect.
+            authority.sync_directory("heads")?;
+            authority.sync_directory("")?;
+        }
+        self.append_with_sync(entry, sync_each_append())
+    }
+
+    pub(crate) fn append_synced(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
+        self.append_with_sync(entry, true)
+    }
+
+    fn append_with_sync(
+        &self,
+        entry: &JsonObject,
+        sync_each: bool,
+    ) -> Result<JsonValue, CheckpointError> {
         let opened;
         let authority = match &self.authority {
-            Some(authority) => {
-                // Replay may already see the desired names after a rename
-                // or unlink whose sync failed. Sync both head directories
-                // even when this run skipped every head effect.
-                authority.sync_directory("heads")?;
-                authority.sync_directory("")?;
-                authority
-            }
+            Some(authority) => authority,
             None => {
                 #[cfg(target_os = "macos")]
                 {
@@ -276,7 +296,7 @@ impl CommandJournal {
                 PublishOptions::DURABLE,
             )?;
         } else {
-            let sync = sync_each_append() || scan.torn.is_some() || scan.unterminated_tail;
+            let sync = sync_each || scan.torn.is_some() || scan.unterminated_tail;
             authority.append_regular_file_with_parent_sync(
                 JOURNAL_FILE,
                 &bytes,

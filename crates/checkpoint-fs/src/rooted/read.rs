@@ -223,15 +223,14 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "seek to append", rel))?;
         let durable = sync || start == 0;
         if durable && parent_sync == AppendParentSync::BeforeWrite {
-            dir.sync_dir()
+            crate::sync_parent_at(&dir, rel)
                 .map_err(|e| io_err(e, "sync append-file parent", rel))?;
         }
-        let written = file
-            .write_all(bytes)
+        let written = crate::write_file_at(&mut file, bytes, rel)
             .map_err(|e| io_err(e, "append", rel))
             .and_then(|()| {
                 if durable {
-                    file.sync_all().map_err(|e| io_err(e, "sync append", rel))?;
+                    crate::sync_file_at(&file, rel).map_err(|e| io_err(e, "sync append", rel))?;
                 }
                 Ok(())
             });
@@ -245,7 +244,7 @@ impl<D: DirHandle> RootedDir<D> {
         }
         written?;
         if durable && parent_sync == AppendParentSync::AfterWrite {
-            dir.sync_dir()
+            crate::sync_parent_at(&dir, rel)
                 .map_err(|e| io_err(e, "sync append-file parent", rel))?;
         }
         Ok(())

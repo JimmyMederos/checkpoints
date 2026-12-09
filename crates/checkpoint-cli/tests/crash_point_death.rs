@@ -74,3 +74,64 @@ fn an_armed_crash_point_kills_ckpt_with_sigkill() {
     );
     assert!(!out.status.core_dumped(), "no core may be dumped");
 }
+
+#[test]
+fn an_unchanged_save_reports_and_repairs_its_interrupted_journal() {
+    let base = std::env::temp_dir().join(format!("ckpt-save-journal-retry-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let scratch = Scratch(base);
+    let home = scratch.0.join("home");
+    let proj = home.join("proj");
+    let store = scratch.0.join("store");
+    let store_arg = store.to_str().unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("README.md"), "first version\n").unwrap();
+    let init = ckpt(
+        &home,
+        &proj,
+        &["init", "--store", store_arg, "--project", "demo"],
+        None,
+    );
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let save = [
+        "save",
+        "--store",
+        store_arg,
+        "--root",
+        proj.to_str().unwrap(),
+        "--files",
+        "--json",
+    ];
+    let seam = "save:head-moved-journal-unwritten";
+    let interrupted = ckpt(&home, &proj, &save, Some(seam));
+    assert!(String::from_utf8_lossy(&interrupted.stdout).contains(seam));
+    assert_eq!(interrupted.status.signal(), Some(9));
+
+    let retried = ckpt(&home, &proj, &save, None);
+    let stdout = String::from_utf8_lossy(&retried.stdout);
+    assert!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert!(stdout.contains("\"unchanged\": true"), "{stdout}");
+    assert!(stdout.contains("save/journal-repaired"), "{stdout}");
+    let journal = store.join("journal.jsonl");
+    let row = fs::read_to_string(&journal).unwrap();
+    assert_eq!(row.lines().count(), 1);
+
+    let repeated = ckpt(&home, &proj, &save, None);
+    let stdout = String::from_utf8_lossy(&repeated.stdout);
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert!(stdout.contains("\"unchanged\": true"), "{stdout}");
+    assert!(!stdout.contains("save/journal-repaired"), "{stdout}");
+    assert_eq!(fs::read_to_string(journal).unwrap(), row);
+}

@@ -273,7 +273,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // parent/promote: None/false — derivation and rescue live inside
     // checkpoint(); the head is the current one, checked above.
     // Like `git commit`, a save that would record exactly the head's tip
-    // writes nothing unless asked to (--allow-unchanged).
+    // writes no new checkpoint unless asked to (--allow-unchanged).
     let ts = now_iso();
     let skip_unchanged = !parsed.flag_bool("allow-unchanged");
     let save = |args: &CheckpointArgs<'_>| {
@@ -381,6 +381,20 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         );
         notice_rows.push(JsonValue::Object(row));
     }
+    notice_rows.extend(
+        receipt
+            .notices
+            .iter()
+            .filter(|notice| {
+                let code = notice.get("code").and_then(JsonValue::as_str);
+                matches!(
+                    code,
+                    Some("save/journal-repaired" | "save/journal-repair-uncertain")
+                )
+            })
+            .cloned()
+            .map(JsonValue::Object),
+    );
 
     let mut payload = JsonObject::from([
         ("record", JsonValue::Object(record.value().clone())),

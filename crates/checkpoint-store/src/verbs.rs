@@ -58,6 +58,4 @@ pub use load::{load_head, LoadArgs, LoadReceipt};
 pub use mutation::{rescue_head_name, VerbClock, REWIND_CONFIRM_LIMIT, VERB_CRASH_POINTS};
 pub use overwrite::{overwrite_head, OverwriteArgs, OverwriteReceipt};
 
-pub(crate) use mutation::{
-    append_command, crash_point, displaced_tip, head_state, lock_notice_rows,
-};
+pub(crate) use mutation::{crash_point, displaced_tip, head_state, lock_notice_rows};

@@ -9,12 +9,15 @@ use crate::record::flatten;
 use checkpoint_format::error::refusal;
 use checkpoint_history::heads::HeadStoreReader;
 
-use crate::heads::{CreateOptions, HeadStore, MoveOptions, DEFAULT_HEAD_NAME};
+use crate::heads::{CreateOptions, HeadStore, DEFAULT_HEAD_NAME};
 use crate::journal::CommandJournal;
 use crate::verbs::{
-    append_command, crash_point, displaced_tip, head_state, lock_notice_rows, rescue_head_name,
-    VerbClock, REWIND_CONFIRM_LIMIT,
+    crash_point, displaced_tip, head_state, lock_notice_rows, rescue_head_name, VerbClock,
+    REWIND_CONFIRM_LIMIT,
 };
+
+#[path = "checkpoint/journal_intent.rs"]
+mod journal_intent;
 
 /// Arguments of [`checkpoint`]: `{lanes, head, parent, promote, ts}`.
 pub struct CheckpointArgs<'a> {
@@ -69,8 +72,8 @@ pub struct CheckpointReceipt {
     pub displaced_tip: Option<String>,
     pub notices: Vec<JsonObject>,
     /// [`checkpoint_if_changed`] only: the lanes were identical to the
-    /// head's tip, so nothing was written; `record` is that tip and `head`
-    /// is the head as it already stood.
+    /// head's tip. The existing record and head are returned. A pending
+    /// journal entry for that tip may have been repaired.
     pub unchanged: bool,
 }
 
@@ -83,7 +86,8 @@ pub struct CheckpointReceipt {
 /// 3. snapshot BOTH heads BEFORE anything moves;
 /// 4. manifests → record (the hardened prefix above, same seams);
 /// 5. create the rescue HEAD at the displaced tip — before the move;
-/// 6. create-or-move the head, optional promotion, setCurrent fallback;
+/// 6. stage the journal intent, publish the head with any promotion,
+///    and set the current-head fallback;
 /// 7. seam, then the journal command row carrying both snapshots.
 pub fn checkpoint<F: VerbClock>(
     publisher: &Publisher,
@@ -399,7 +403,8 @@ fn checkpoint_locked<F: VerbClock>(
     };
     // The name gate runs here even though every head-store entry re-gates:
     // an invalid name refuses before ANY read or write.
-    checkpoint_format::heads::head_filename(&chosen)?;
+    let intent = journal_intent::path(&chosen)?;
+    let journal = CommandJournal::with_publisher(publisher, now.clone())?;
 
     let head_exists = heads.exists(&chosen)?;
     let head_before: Option<JsonObject> = if head_exists {
@@ -415,9 +420,8 @@ fn checkpoint_locked<F: VerbClock>(
         None
     };
 
-    // Nothing changed since the head's tip: publish nothing. This runs before
-    // the rewound-head check on purpose: skipping leaves a rewound head and
-    // its displaced line exactly as they were, which is never destructive.
+    // An unchanged save can repair history before returning the existing tip.
+    // This runs before the rewound-head check so the heads stay as they were.
     if skip_unchanged && args.parent.is_none() {
         let tip = head_before
             .as_ref()
@@ -430,6 +434,16 @@ fn checkpoint_locked<F: VerbClock>(
                 // the store root, which holds current-head.json.
                 #[cfg(unix)]
                 publisher.rooted().sync_directory("heads")?;
+                let notices = journal_intent::recover(
+                    publisher.rooted(),
+                    &intent,
+                    &journal,
+                    &heads_reader,
+                    &chosen,
+                    head,
+                )?
+                .into_iter()
+                .collect();
                 let mut head = head.clone();
                 head.set("name", JsonValue::from(chosen.as_str()));
                 return Ok(CheckpointReceipt {
@@ -437,7 +451,7 @@ fn checkpoint_locked<F: VerbClock>(
                     head,
                     rescue_head: None,
                     displaced_tip: None,
-                    notices: Vec::new(),
+                    notices,
                     unchanged: true,
                 });
             }
@@ -545,39 +559,57 @@ fn checkpoint_locked<F: VerbClock>(
         notices.push(notice);
     }
 
-    // Head create-or-move, optional promotion, current-head fallback.
-    let head_json = if head_exists {
-        heads.move_head(
-            &chosen,
-            &record_id,
-            &MoveOptions {
-                reason: "checkpoint",
-            },
-        )?
-    } else {
-        heads.create(&chosen, &record_id, &CreateOptions::default())?
-    };
-    if args.promote {
-        heads.set_promoted(&chosen, true)?;
-    }
+    let mut entry = JsonObject::from([
+        ("kind", JsonValue::from("command")),
+        ("command", JsonValue::from("checkpoint")),
+        (
+            "summary",
+            JsonValue::from(format!(
+                "checkpoint {} on \"{}\"",
+                record.short_serial().unwrap_or_default(),
+                chosen,
+            )),
+        ),
+        ("inverse", JsonValue::Object(before)),
+    ]);
+    let head_json = heads.publish_checkpoint(
+        &chosen,
+        &record_id,
+        head_before.as_ref(),
+        args.promote,
+        |head| {
+            let mut forward = head_state(&heads_reader, &snapshot_names)?;
+            let mut named = forward
+                .get("heads")
+                .and_then(JsonValue::as_object)
+                .cloned()
+                .expect("head_state builds a heads object");
+            named.set(&chosen, JsonValue::Object(head.clone()));
+            forward.set("heads", JsonValue::Object(named));
+            if heads.current()?.is_none() {
+                forward.set("current", JsonValue::from(chosen.as_str()));
+            }
+            entry.set("forward", JsonValue::Object(forward));
+            journal_intent::stage(publisher.rooted(), &intent, &journal, &entry)
+        },
+    )?;
     if heads.current()?.is_none() {
         heads.set_current(&chosen)?;
     }
 
     crash_point("save:head-moved-journal-unwritten");
 
-    let forward = head_state(&heads_reader, &snapshot_names)?;
-    let summary = format!(
-        "checkpoint {} on \"{}\"",
-        record.short_serial().unwrap_or_default(),
-        chosen
+    entry.set(
+        "forward",
+        JsonValue::Object(head_state(&heads_reader, &snapshot_names)?),
     );
-    append_command(
-        &CommandJournal::new(&paths.root).with_now_epoch_ms(now),
-        "checkpoint",
-        summary,
-        before,
-        forward,
+    journal_intent::finish(
+        publisher.rooted(),
+        &intent,
+        &journal,
+        &entry,
+        &chosen,
+        &record_id,
     )?;
 
     Ok(CheckpointReceipt {
