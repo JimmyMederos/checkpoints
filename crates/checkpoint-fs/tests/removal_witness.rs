@@ -285,6 +285,12 @@ fn finish_staged_removal_refuses_when_exchange_is_unavailable_without_blind_repl
         fn remove_file(&self, name: &OsStr) -> io::Result<()> {
             self.0.remove_file(name)
         }
+        fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
+            self.0.open_entry_for_removal(name)
+        }
+        fn remove_opened_file(&self, name: &OsStr, opened: &File) -> io::Result<()> {
+            self.0.remove_opened_file(name, opened)
+        }
         fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
             self.0.remove_dir(name)
         }
