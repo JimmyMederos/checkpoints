@@ -43,13 +43,26 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     })?;
     checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
     names.clear();
-    let case_insensitive_non_apfs =
-        site.apfs.is_none() && site.authority.name_semantics().is_proven_case_insensitive();
+    let case_insensitive_non_apfs = site.apfs.is_none()
+        && !site.authority.supports_per_dir_casefold()
+        && site.authority.name_semantics().is_proven_case_insensitive();
     let bindings = if site.apfs.is_none() {
         non_apfs_required_rescue_paths(names, &site.plan.entries, site.skipped_writes)?
     } else {
         Vec::new()
     };
+    let mut resolved_bindings = bindings.clone();
+    if site.apfs.is_none() {
+        for path in &site.plan.delete_paths {
+            let existing = names.resolve(path)?;
+            if existing.folded
+                && existing.path != *path
+                && matches!(existing.kind, Some(EntryKind::File | EntryKind::Symlink))
+            {
+                resolved_bindings.push((path.clone(), existing.path));
+            }
+        }
+    }
     let coverage_paths = if site.apfs.is_none() {
         non_apfs_coverage_paths(site, announcement, names)?
     } else {
@@ -94,7 +107,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             ));
         }
     };
-    let digests = digests.with_resolved_names(bindings);
+    let digests = digests.with_resolved_names(resolved_bindings);
     Ok(WitnessedRescue {
         ref_: rescue_ref,
         head: rescue_head,
@@ -160,7 +173,7 @@ pub(crate) fn verify_pre_intent_coverage(
     supersede: Option<&RestoreIntent>,
 ) -> Result<(), CheckpointError> {
     let prior = supersede.map(|p| (p, site.control_dir));
-    let ci = site.authority.name_semantics().case_insensitive;
+    let ci = site.authority.name_semantics().is_proven_case_insensitive();
     let apfs = site.authority.apfs_names();
     let exact_paths: Vec<&str> = match site.apfs {
         Some(bindings) => bindings.required_rescue_paths(),
@@ -234,85 +247,75 @@ pub(crate) fn mint_intent(
     ctx: &RestoreContext,
 ) -> Result<RestoreIntent, CheckpointError> {
     let root_id = authority.identity_summary();
-    let intent = {
-        {
-            let token = verified.token;
-            // WHERE THIS RESTORE CAME FROM. A first run records what it is for
-            // and the rescue it just took. A run that SUPERSEDES an interrupted
-            // record keeps that record's origin: its target, its ORIGINAL
-            // rescue (the one `--abort` goes back to, however many passes
-            // follow) and every rescue taken since, and adds the rescue this
-            // pass just took.
-            let (rescue_ref, rescue_head, lineage) = match &ctx.supersede {
-                Some(prior) => {
-                    let Some(mut lineage) = prior.lineage.clone() else {
-                        return Err(refuse(
-                            "restore/no-lineage",
-                            "the interrupted record does not say what the restore was for, so it cannot be superseded",
-                            JsonObject::new(),
-                        ));
-                    };
-                    lineage.attempt += 1;
-                    lineage.resolved_planned_paths = true;
-                    if rescue.rescue_ref != crate::NOTHING_TO_RESCUE {
-                        lineage.later_rescues.push(rescue.clone());
-                    }
-                    (
-                        prior.rescue_ref.clone(),
-                        prior.rescue_head.clone(),
-                        Some(lineage),
-                    )
-                }
-                None => (
-                    rescue.rescue_ref.clone(),
-                    rescue.rescue_head.clone(),
-                    ctx.target.clone().map(|target| Lineage {
-                        target,
-                        rescue_id: rescue.rescue_id.clone(),
-                        later_rescues: Vec::new(),
-                        attempt: 1,
-                        durability_unconfirmed: false,
-                        durability_dirs: None,
-                        resolved_planned_paths: true,
-                    }),
-                ),
+    let token = verified.token;
+    // A first run records its target and rescue; a superseding run keeps the
+    // original target and rescue while appending the new rescue to `later_rescues`.
+    let (rescue_ref, rescue_head, lineage) = match &ctx.supersede {
+        Some(prior) => {
+            let Some(mut lineage) = prior.lineage.clone() else {
+                return Err(refuse(
+                    "restore/no-lineage",
+                    "the interrupted record does not say what the restore was for, so it cannot be superseded",
+                    JsonObject::new(),
+                ));
             };
-            // A scoped abort may use the recorded write paths as delete
-            // candidates. Do not include manifest rows blocked by a floor
-            // or another boundary.
-            let skipped_writes = if ctx.target.as_ref().is_some_and(|target| {
-                target.scope.is_some() && target.verb != crate::describe::VERB_TAKE
-            }) {
-                plan.skipped_writes()
-            } else {
-                Default::default()
-            };
-            let (planned_deletes, planned_writes) =
-                resolved_intent_paths(plan, apfs, names, &skipped_writes)?;
-            RestoreIntent {
-                phase: RestorePhase::Rescued,
-                root: authority.root_real().to_string_lossy().to_string(),
-                root_id: root_id.clone(),
-                rescue_ref,
-                rescue_head,
-                announced: crate::describe::AnnouncedTotals {
-                    count: announcement.count(),
-                    total_bytes: announcement.total_bytes(),
-                    overwrite_count: announcement.overwrite_count(),
-                    overwrite_bytes: announcement.overwrite_bytes(),
-                },
-                confirmed_unusual: token.confirmed_unusual,
-                unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
-                planned_deletes,
-                planned_writes,
-                plan_digest: Some(token.plan_digest.clone()),
-                started_at: now_iso(),
-                finished_at: None,
-                lineage,
+            lineage.attempt += 1;
+            lineage.resolved_planned_paths = true;
+            if rescue.rescue_ref != crate::NOTHING_TO_RESCUE {
+                lineage.later_rescues.push(rescue.clone());
             }
+            (
+                prior.rescue_ref.clone(),
+                prior.rescue_head.clone(),
+                Some(lineage),
+            )
         }
+        None => (
+            rescue.rescue_ref.clone(),
+            rescue.rescue_head.clone(),
+            ctx.target.clone().map(|target| Lineage {
+                target,
+                rescue_id: rescue.rescue_id.clone(),
+                later_rescues: Vec::new(),
+                attempt: 1,
+                durability_unconfirmed: false,
+                durability_dirs: None,
+                resolved_planned_paths: true,
+            }),
+        ),
     };
-    Ok(intent)
+    // Scoped aborts may undo recorded writes; skip rows blocked by boundaries.
+    let skipped_writes =
+        if ctx.target.as_ref().is_some_and(|target| {
+            target.scope.is_some() && target.verb != crate::describe::VERB_TAKE
+        }) {
+            plan.skipped_writes()
+        } else {
+            Default::default()
+        };
+    let (planned_deletes, planned_writes) =
+        resolved_intent_paths(plan, apfs, names, &skipped_writes)?;
+    Ok(RestoreIntent {
+        phase: RestorePhase::Rescued,
+        root: authority.root_real().to_string_lossy().to_string(),
+        root_id,
+        rescue_ref,
+        rescue_head,
+        announced: crate::describe::AnnouncedTotals {
+            count: announcement.count(),
+            total_bytes: announcement.total_bytes(),
+            overwrite_count: announcement.overwrite_count(),
+            overwrite_bytes: announcement.overwrite_bytes(),
+        },
+        confirmed_unusual: token.confirmed_unusual,
+        unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
+        planned_deletes,
+        planned_writes,
+        plan_digest: Some(token.plan_digest.clone()),
+        started_at: now_iso(),
+        finished_at: None,
+        lineage,
+    })
 }
 
 fn resolved_intent_paths(

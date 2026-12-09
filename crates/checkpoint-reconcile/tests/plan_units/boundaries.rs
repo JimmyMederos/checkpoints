@@ -797,3 +797,45 @@ fn folding_dirs_does_not_fold_case_sensitive_child_inside_folding_parent() {
         rp_boundary.effects
     );
 }
+
+#[test]
+fn collision_folding_dirs_allows_cs_child_pair_and_refuses_folding_parent_pair() {
+    // Per-directory case-collision checking (Finding 5a): a `+F` root (`""`)
+    // with a `-F` child (`"cs"`) allows `cs/a.txt` + `cs/A.txt` while still
+    // refusing collisions inside `""` (`a.txt` + `A.txt`, `cs/a.txt` + `CS/b.txt`)
+    // and inside folding subdirectories (`"box"`).
+    let policy = ReconcilePolicy {
+        collision_folding_dirs: vec![String::new(), "box".into()],
+        ..posix_policy()
+    };
+    let dest = observation(vec![]);
+
+    let cs_child = manifest(vec![
+        mfile("cs/a.txt", 'a', 3, None),
+        mfile("cs/A.txt", 'b', 3, None),
+    ]);
+    let rp = plan_reconcile(&cs_child, &dest, &policy)
+        .expect("cs/{a.txt,A.txt} in a -F subdir must be allowed");
+    assert_eq!(rp.effects.len(), 2);
+
+    let root_pair = manifest(vec![
+        mfile("a.txt", 'a', 3, None),
+        mfile("A.txt", 'b', 3, None),
+    ]);
+    let err = plan_reconcile(&root_pair, &dest, &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+
+    let dir_pair = manifest(vec![
+        mfile("cs/a.txt", 'a', 3, None),
+        mfile("CS/b.txt", 'b', 3, None),
+    ]);
+    let err = plan_reconcile(&dir_pair, &dest, &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+
+    let folding_sub = manifest(vec![
+        mfile("box/a.txt", 'a', 3, None),
+        mfile("box/A.txt", 'b', 3, None),
+    ]);
+    let err = plan_reconcile(&folding_sub, &dest, &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+}

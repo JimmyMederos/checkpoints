@@ -31,7 +31,7 @@
 //! refuses (`ENOTEMPTY`) before `write_pass` runs and nothing unrescued is
 //! deleted.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use checkpoint_capture::walk::WalkBudgets;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -62,8 +62,10 @@ enum DeleteLookup<'a> {
         observed: ObservedPaths,
         listed: HashSet<String>,
     },
-    Folded(HashSet<String>),
-    Exact(HashSet<&'a str>),
+    NonApfs {
+        exact: HashSet<&'a str>,
+        folded: HashMap<String, Vec<&'a str>>,
+    },
 }
 
 impl<'a> DeleteLookup<'a> {
@@ -84,31 +86,46 @@ impl<'a> DeleteLookup<'a> {
             let observed = ObservedPaths::new(policy, listed.iter().map(String::as_str));
             return Self::Apfs { observed, listed };
         }
-        if authority.name_semantics().case_insensitive {
-            let folded = deletes.iter().map(|row| fold_for_ntfs(&row.path)).collect();
-            return Self::Folded(folded);
+        let exact: HashSet<&'a str> = deletes.iter().map(|row| row.path.as_str()).collect();
+        let mut folded: HashMap<String, Vec<&'a str>> = HashMap::new();
+        if authority.name_semantics().is_proven_case_insensitive() || authority.can_probe_subdirs()
+        {
+            for row in deletes {
+                folded
+                    .entry(fold_for_ntfs(&row.path))
+                    .or_default()
+                    .push(row.path.as_str());
+            }
         }
-        let exact = deletes.iter().map(|row| row.path.as_str()).collect();
-        Self::Exact(exact)
+        Self::NonApfs { exact, folded }
     }
 
-    fn contains(&self, rel: &str) -> bool {
+    fn contains(&self, authority: &LiveTreeAuthority, rel: &str) -> bool {
         match self {
             Self::Apfs { observed, listed } => observed
                 .find(rel)
                 .ok()
                 .flatten()
                 .is_some_and(|matched| listed.contains(&matched)),
-            Self::Folded(set) => set.contains(&fold_for_ntfs(rel)),
-            Self::Exact(set) => set.contains(rel),
+            Self::NonApfs { exact, folded } => {
+                exact.contains(rel)
+                    || (!folded.is_empty()
+                        && folded.get(&fold_for_ntfs(rel)).is_some_and(|candidates| {
+                            candidates
+                                .iter()
+                                .any(|del| authority.paths_fold_equal(rel, del))
+                        }))
+            }
         }
     }
 }
 
 enum SurvivingWrites<'a> {
     Apfs(ObservedPaths),
-    Folded(HashSet<String>),
-    Exact(HashSet<&'a str>),
+    NonApfs {
+        exact: HashSet<&'a str>,
+        folded: HashMap<String, Vec<&'a str>>,
+    },
 }
 
 impl<'a> SurvivingWrites<'a> {
@@ -125,29 +142,33 @@ impl<'a> SurvivingWrites<'a> {
         if let Some(policy) = authority.apfs_names() {
             return Self::Apfs(ObservedPaths::new(policy, writable));
         }
-        if authority.name_semantics().case_insensitive {
-            let mut dirs = HashSet::new();
-            for path in writable {
-                for (at, _) in path.match_indices('/') {
-                    dirs.insert(fold_for_ntfs(&path[..at]));
-                }
-            }
-            return Self::Folded(dirs);
-        }
-        let mut dirs = HashSet::new();
+        let index_folded = authority.name_semantics().is_proven_case_insensitive()
+            || authority.can_probe_subdirs();
+        let mut exact = HashSet::new();
+        let mut folded: HashMap<String, Vec<&'a str>> = HashMap::new();
         for path in writable {
             for (at, _) in path.match_indices('/') {
-                dirs.insert(&path[..at]);
+                let dir = &path[..at];
+                if exact.insert(dir) && index_folded {
+                    folded.entry(fold_for_ntfs(dir)).or_default().push(dir);
+                }
             }
         }
-        Self::Exact(dirs)
+        Self::NonApfs { exact, folded }
     }
 
-    fn has_descendant(&self, dir: &str) -> bool {
+    fn has_descendant(&self, authority: &LiveTreeAuthority, dir: &str) -> bool {
         match self {
             Self::Apfs(observed) => observed.contains_directory(dir),
-            Self::Folded(dirs) => dirs.contains(&fold_for_ntfs(dir)),
-            Self::Exact(dirs) => dirs.contains(dir),
+            Self::NonApfs { exact, folded } => {
+                exact.contains(dir)
+                    || (!folded.is_empty()
+                        && folded.get(&fold_for_ntfs(dir)).is_some_and(|candidates| {
+                            candidates
+                                .iter()
+                                .any(|wdir| authority.paths_fold_equal(dir, wdir))
+                        }))
+            }
         }
     }
 }
@@ -195,7 +216,7 @@ fn collect_clearable_subtree(
         dirs: &mut Vec<String>,
     ) -> bool {
         if depth > budgets.max_depth
-            || surviving.has_descendant(dir)
+            || surviving.has_descendant(authority, dir)
             || hits_boundary(authority, plan, dir)
         {
             return false;
@@ -240,7 +261,7 @@ fn collect_clearable_subtree(
                     }
                 }
                 EntryKind::File | EntryKind::Symlink => {
-                    if !deletes.contains(&rel) {
+                    if !deletes.contains(authority, &rel) {
                         return false;
                     }
                 }

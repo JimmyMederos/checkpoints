@@ -392,8 +392,12 @@ pub(crate) fn plan_restore(
             (logical.clone(), logical, None, None)
         }
         RestoreSelection::Recorded(run) => {
-            let restricted =
-                scope::restrict_restore_scope(run.selectors.as_deref(), manifest.scope(), &policy)?;
+            let restricted = scope::restrict_restore_scope(
+                run.selectors.as_deref(),
+                manifest.scope(),
+                &policy,
+                authority,
+            )?;
             let logical = restricted
                 .as_deref()
                 .or(manifest.scope())
@@ -478,6 +482,17 @@ pub(crate) fn plan_restore(
             authority,
             &manifest,
             &observation,
+            effective_scope.as_deref(),
+            apfs_names,
+        );
+    }
+    if policy.apfs_names.is_none()
+        && !policy.case_insensitive
+        && authority.supports_per_dir_casefold()
+    {
+        policy.collision_folding_dirs = scope::collect_collision_folding_dirs(
+            authority,
+            &manifest,
             effective_scope.as_deref(),
             apfs_names,
         );

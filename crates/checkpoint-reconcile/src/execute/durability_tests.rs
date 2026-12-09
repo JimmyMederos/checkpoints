@@ -546,3 +546,213 @@ fn phase_rescue_clears_stale_name_resolver_after_pre_rescue_pause() {
     );
     drop(scratch);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_outcome_after_written_before_verify_clears_cached_dir_probes() {
+    let base = std::env::temp_dir().join(format!(
+        "ckpt-verify-stale-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let scratch = Scratch(base.clone());
+    let tree = base.join("tree");
+    let store = base.join("store");
+    let control_dir = store.join("restore");
+    std::fs::create_dir_all(tree.join("box/sub/.GIT")).unwrap();
+    std::fs::create_dir_all(&control_dir).unwrap();
+    let bytes = b"project data\n";
+    let hash = checkpoint_format::sha256_hex(bytes);
+    let shard = store.join("objects").join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&hash), bytes).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
+    std::fs::write(tree.join("box/sub/.GIT/a.txt"), b"old data\n").unwrap();
+
+    // Writing `box/sub/.GIT/a.txt` on a CS ext4/tmpfs tree triggers
+    // `authority.folds_under("box/sub/.GIT/a.txt")` during `write_pass`, which
+    // populates `auth.dir_probes` with `box` and `box/sub` AFTER
+    // `restore:rescued-before-intent` and BEFORE `restore:written-before-verify`.
+    // Clearing `dir_probes` at `restore:written-before-verify` must leave the
+    // probe cache empty when `verify_outcome` starts (0 deletes => 0 re-probes).
+    let auth = authority(&tree);
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![],
+        entries: vec![ManifestEntry::File {
+            path: "box/sub/.GIT/a.txt".into(),
+            digest: hash,
+            size: bytes.len() as u64,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let prior = crate::describe::RestoreIntent {
+        phase: crate::describe::RestorePhase::Writing,
+        root: auth.root_real().to_string_lossy().to_string(),
+        root_id: auth.identity_summary(),
+        rescue_ref: "pre-restore@00000000".into(),
+        rescue_head: Some("pre-restore".into()),
+        announced: crate::describe::AnnouncedTotals {
+            count: 0,
+            total_bytes: 0,
+            overwrite_count: 1,
+            overwrite_bytes: 9,
+        },
+        confirmed_unusual: true,
+        unusual_reasons: vec![],
+        planned_deletes: vec![],
+        planned_writes: vec!["box/sub/.GIT/a.txt".into()],
+        plan_digest: None,
+        started_at: "2026-08-25T12:00:00.000Z".into(),
+        finished_at: None,
+        lineage: Some(crate::describe::Lineage {
+            target: crate::describe::RestoreTarget {
+                verb: crate::VERB_RESTORE_FILES.into(),
+                target_id: "0".repeat(64),
+                target_head: Some("main".into()),
+                target_ref: "main".into(),
+                scope: None,
+                resolved_scope: None,
+            },
+            rescue_id: None,
+            later_rescues: vec![],
+            attempt: 1,
+            durability_unconfirmed: false,
+            durability_dirs: None,
+            resolved_planned_paths: true,
+        }),
+    };
+    crate::describe::record_intent(&control_dir, &prior).unwrap();
+
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    execute_restore_with(
+        &auth,
+        &plan,
+        &ExecuteArgs {
+            control_dir: control_dir.clone(),
+            control: None,
+            dry_run: false,
+        },
+        Some(&token),
+        Some(&ScanRescue),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext {
+            target: None,
+            supersede: Some(prior),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        auth.probed_dir_count(),
+        0,
+        "dir_probes populated during write_pass must be cleared at restore:written-before-verify"
+    );
+    drop(scratch);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn per_dir_casefold_rescue_digests_do_not_fold_unrescued_case_sibling_in_cs_subdir() {
+    let base = std::env::temp_dir().join(format!(
+        "ckpt-r4-4a-rescue-digests-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let scratch = Scratch(base.clone());
+    let tree = base.join("tree");
+    let store = base.join("store");
+    let control_dir = store.join("restore");
+    std::fs::create_dir_all(tree.join("cs")).unwrap();
+    std::fs::create_dir_all(&control_dir).unwrap();
+    // Before rescue: only `cs/a.txt` exists inside `-F` `cs/`; `cs/A.txt` does not.
+    std::fs::write(tree.join("cs/a.txt"), b"precious same bytes\n").unwrap();
+
+    // Simulate a `+F` ext4 root (`case_insensitive: true`, `per_dir_casefold: true`)
+    // containing a real CS `-F` subdirectory `cs/`.
+    let mut auth = authority(&tree);
+    auth.names = checkpoint_fs::NameSemantics {
+        case_insensitive: true,
+        ..checkpoint_fs::NameSemantics::default()
+    };
+    auth.per_dir_casefold = true;
+
+    let ckpt_bytes = b"from ckpt\n";
+    let ckpt_hash = checkpoint_format::sha256_hex(ckpt_bytes);
+    let shard = store.join("objects").join(&ckpt_hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&ckpt_hash), ckpt_bytes).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store));
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["cs/a.txt".into()],
+        entries: vec![ManifestEntry::File {
+            path: "cs/A.txt".into(),
+            digest: ckpt_hash,
+            size: ckpt_bytes.len() as u64,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+
+    // Rescue captures `cs/a.txt`, then simulates the post-rescue window by
+    // creating unrescued `cs/A.txt` with the EXACT SAME bytes as `cs/a.txt`.
+    struct PostRescueCreateSibling {
+        tree: PathBuf,
+    }
+    impl RescueSink for PostRescueCreateSibling {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            let digests = RescueDigests::scan(root)?;
+            std::fs::write(self.tree.join("cs/A.txt"), b"precious same bytes\n").unwrap();
+            Ok(RescueRef {
+                ref_: "pre-restore@12345678".into(),
+                head: Some("pre-restore".into()),
+                id: None,
+                digests: Some(digests),
+            })
+        }
+    }
+
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let err = execute_restore_with(
+        &auth,
+        &plan,
+        &ExecuteArgs {
+            control_dir,
+            control: None,
+            dry_run: false,
+        },
+        Some(&token),
+        Some(&PostRescueCreateSibling { tree: tree.clone() }),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .expect_err("unrescued cs/A.txt in -F cs/ must NOT be overwritten via cs/a.txt's digest");
+    assert_eq!(err.code, "restore/changed-after-rescue", "{err}");
+    assert_eq!(
+        std::fs::read(tree.join("cs/A.txt")).unwrap(),
+        b"precious same bytes\n",
+        "unrescued cs/A.txt must remain intact"
+    );
+    drop(scratch);
+}

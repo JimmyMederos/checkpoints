@@ -305,6 +305,7 @@ impl RescueDigests {
         }
         let rooted = checkpoint_fs::PlatformRootedDir::open(root)?;
         let case_insensitive = !cfg!(target_os = "macos")
+            && !rooted.supports_per_dir_casefold()
             && rooted
                 .name_semantics()
                 .or(checkpoint_fs::NameSemantics::PLATFORM)

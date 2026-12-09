@@ -32,6 +32,7 @@ impl<'a> NameResolver<'a> {
 
     pub fn clear(&mut self) {
         self.listings.clear();
+        self.authority.clear_dir_probes();
     }
 
     pub fn resolve(&mut self, rel: &str) -> Result<ResolvedPath, CheckpointError> {
@@ -831,6 +832,28 @@ mod tests {
                 .resolve_undo_paths(&["PROGRA~1/new.txt".into()])
                 .unwrap_err();
             assert_eq!(alias.code, "restore/rescue-name-unproven");
+        });
+    }
+
+    #[test]
+    fn name_resolver_clear_also_clears_cached_dir_probes() {
+        with_tree("clear-dir-probes", |root, authority| {
+            std::fs::create_dir_all(root.join("box")).unwrap();
+            // Seed a stale cached `dir_probes["box"] = true` (simulating a
+            // directory whose `+F` / `-F` state changed across a pause).
+            authority.seed_stale_dir_probe("box", true);
+            assert!(authority.dir_proven_folds("box"));
+            let mut resolver = NameResolver::new(&authority);
+            resolver.clear();
+            assert_eq!(
+                authority.probed_dir_count(),
+                0,
+                "NameResolver::clear must clear cached dir_probes"
+            );
+            assert!(
+                !authority.dir_proven_folds("box"),
+                "re-probing real CS box/ after NameResolver::clear must observe false"
+            );
         });
     }
 }

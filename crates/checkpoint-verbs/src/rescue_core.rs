@@ -165,10 +165,12 @@ impl StoreRescue {
 
         // What the capture read, per path: the restore compares each file it
         // deletes or replaces with this (docs/HAZARDS.md S2-1, H179). Off APFS,
-        // case-insensitive destinations (Windows NTFS, Linux vfat/exFAT/SMB/
-        // ntfs3/casefold ext4) fold keys so manifest spellings find the rescue
-        // row recorded under the on-disk spelling.
+        // whole-volume case-insensitive destinations (Windows NTFS, Linux
+        // vfat/exFAT/SMB/ntfs3) fold keys; per-directory-casefold filesystems
+        // (ext4/f2fs/tmpfs/bcachefs) use exact keys plus per-directory
+        // witnessed bindings so a `-F` child never folds through a `+F` root.
         let case_insensitive = authority.apfs_names().is_none()
+            && !authority.supports_per_dir_casefold()
             && authority.name_semantics().is_proven_case_insensitive();
         let digests = Some(RescueDigests::from_payload_for(
             &outcome.payload,

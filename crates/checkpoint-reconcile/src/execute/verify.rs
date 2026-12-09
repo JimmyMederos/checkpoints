@@ -20,6 +20,7 @@ use super::{refuse, Site};
 use crate::announce::ManifestEntry;
 use crate::apfs::ObservedPaths;
 use crate::describe::{measure_content, MeasurementFailure};
+use crate::paths_fold_equal_with;
 
 fn unverified(path: &str, what: &str) -> CheckpointError {
     refuse(
@@ -58,41 +59,6 @@ enum RecreatedPaths<'a> {
         folded_dirs: HashMap<String, Vec<&'a str>>,
         folded_entries: HashMap<String, Vec<(&'a str, EntryKind)>>,
     },
-}
-
-/// True when `on_disk` and `manifest_path` name the exact same entry under the
-/// destination's per-directory proven folding rule: every component where the
-/// two spellings differ must live inside a directory that is PROVEN to fold
-/// (component by component — never inheriting folding across a `-F` child,
-/// and never folding on `uncertain` or `may_fold_case`).
-fn paths_fold_equal(
-    on_disk: &str,
-    manifest_path: &str,
-    mut dir_proven_folds: impl FnMut(&str) -> bool,
-) -> bool {
-    if on_disk == manifest_path {
-        return true;
-    }
-    let mut disk_parts = on_disk.split('/');
-    let mut man_parts = manifest_path.split('/');
-    let mut disk_prefix = String::new();
-    loop {
-        match (disk_parts.next(), man_parts.next()) {
-            (Some(d), Some(m)) => {
-                if d != m
-                    && (fold_for_ntfs(d) != fold_for_ntfs(m) || !dir_proven_folds(&disk_prefix))
-                {
-                    return false;
-                }
-                if !disk_prefix.is_empty() {
-                    disk_prefix.push('/');
-                }
-                disk_prefix.push_str(d);
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
 }
 
 impl<'a> RecreatedPaths<'a> {
@@ -171,7 +137,7 @@ impl<'a> RecreatedPaths<'a> {
                     .is_some_and(|candidates| {
                         candidates
                             .iter()
-                            .any(|dir| paths_fold_equal(path, dir, &mut dir_proven_folds))
+                            .any(|dir| paths_fold_equal_with(path, dir, &mut dir_proven_folds))
                     })
             }
         }
@@ -199,7 +165,7 @@ impl<'a> RecreatedPaths<'a> {
                         candidates.iter().any(|&(entry_path, entry_kind)| {
                             entry_path != path
                                 && entry_kind == kind
-                                && paths_fold_equal(path, entry_path, &mut dir_proven_folds)
+                                && paths_fold_equal_with(path, entry_path, &mut dir_proven_folds)
                         })
                     })
             }
@@ -242,7 +208,7 @@ impl<'a> RecreatedPaths<'a> {
                                 candidates
                                     .iter()
                                     .find(|&&(entry_path, _)| {
-                                        paths_fold_equal(
+                                        paths_fold_equal_with(
                                             ancestor,
                                             entry_path,
                                             &mut dir_proven_folds,

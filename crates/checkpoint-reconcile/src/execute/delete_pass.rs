@@ -88,7 +88,10 @@ pub(crate) fn phase_delete_pass(
                 let advice = rescue_check::AdviceContext {
                     resolve_with: &site.resolve_with,
                     intent: Some((intent, site.control_dir)),
-                    case_insensitive: site.authority.name_semantics().case_insensitive,
+                    case_insensitive: site
+                        .authority
+                        .name_semantics()
+                        .is_proven_case_insensitive(),
                     apfs: site.authority.apfs_names(),
                 };
                 let removed = site.rooted.remove_entry_no_xdev_guarded(destination, &|existing| {

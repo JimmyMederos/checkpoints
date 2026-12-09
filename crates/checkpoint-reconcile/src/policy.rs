@@ -82,6 +82,11 @@ pub struct ReconcilePolicy {
     /// the caller only for directories where manifest and destination names
     /// actually differ by case.
     pub destination_folding_dirs: Vec<String>,
+    /// Root-relative directories PROVEN to fold their own immediate children
+    /// (or newly created directories whose nearest existing ancestor folds)
+    /// for manifest case-collision checks on per-directory-casefold
+    /// filesystems. Filled by the caller only when candidate collisions exist.
+    pub collision_folding_dirs: Vec<String>,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -110,6 +115,7 @@ impl Default for ReconcilePolicy {
             refuse_aliases: cfg!(windows),
             folding_dirs: Vec::new(),
             destination_folding_dirs: Vec::new(),
+            collision_folding_dirs: Vec::new(),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
@@ -146,6 +152,7 @@ impl ReconcilePolicy {
         };
         if authority.supports_per_dir_casefold() {
             policy.fold_destination_dirs = false;
+            policy.case_insensitive = false;
         }
         policy
     }
