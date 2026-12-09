@@ -1,5 +1,7 @@
-//! The `ws` verb namespace (Workspaces v1). `status` is read-only; `adopt`
-//! and `list` (in `ws_registry_verbs`) are the registry; `save` and
+//! The `ws` verb namespace (Workspaces v1). `status` observes the tree.
+//! Configured Git clean or process filters may run and write when Git
+//! rechecks files. `adopt` and `list` (in `ws_registry_verbs`) are the
+//! registry. `save` and
 //! `reclaim` (in `ws_reclaim_verbs`) and `restore` (in `ws_restore_verbs`)
 //! are the lifecycle.
 //!

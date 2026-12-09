@@ -54,10 +54,11 @@ resumed on Windows.
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
-`reachability`) run. Workspace support includes plain `ws list`, `ws path
+`reachability`) run. Workspace support includes `ws status`, `ws list` with
+optional `--status`, `ws path
 <name|id>` and `ws release <name|id>` with optional `--undo` (both select a
 workspace only by its exact name or id on macOS). Other
-commands and workspace modes, including `ws list --status`, refuse
+commands and workspace modes refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a
 usage error (exit 2). `checkpoint-recover --out` and
@@ -725,6 +726,10 @@ their existing cache bookkeeping. Save and diff keep their existing behavior.
 Because status no longer warms those hints, a later capture may need to write a
 derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
+
+Both status modes ask Git for repository-wide facts. Checkpoints disables
+Git's optional index refresh. Configured Git clean or process filters may
+run and write when Git rechecks tracked files.
 
 ## `.ckptignore`: what a save leaves out
 
