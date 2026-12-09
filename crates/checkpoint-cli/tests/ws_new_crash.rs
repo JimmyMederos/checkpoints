@@ -245,6 +245,33 @@ fn an_unplaced_run_is_abandoned_without_a_trace() {
     }
 }
 
+#[test]
+fn continue_and_abandon_refuse_a_mismatched_private_registration() {
+    let w = World::new("private-path");
+    kill(&w, "ws-new:staged-private", &[]);
+    let record = creating(&w).pop().unwrap();
+    let record_path = w
+        .store()
+        .join("workspaces")
+        .join(format!("{}.json", text(&record, &["workspace_id"])));
+    let old = text(&record, &["create", "register", "private"]);
+    let kept = w.proj().join("keep-me");
+    write(&kept, "file", "keep these bytes");
+    let saved = std::fs::read_to_string(&record_path).unwrap();
+    assert!(saved.contains(old));
+    std::fs::write(&record_path, saved.replace(old, kept.to_str().unwrap())).unwrap();
+
+    for mode in ["--continue", "--abandon"] {
+        let out = w.ckpt(&["ws", "new", "agent", mode]);
+        assert_eq!(out.code_word(), "ws/new-register-failed");
+        assert_eq!(
+            std::fs::read(kept.join("file")).unwrap(),
+            b"keep these bytes"
+        );
+        assert_eq!(creating(&w).len(), 1);
+    }
+}
+
 /// A tree placed before git got to it is never deleted (H148): `--abandon`
 /// lets go of it (unregistered, ckpt's marker removed) and keeps every file,
 /// the owner's included, and says so. One git has registered is kept

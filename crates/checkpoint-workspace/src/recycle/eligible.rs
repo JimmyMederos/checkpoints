@@ -473,7 +473,7 @@ pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), Checkpoi
             "ws/cannot-tell",
             format!(
                 "whether any process uses {} cannot be told ({} of your processes cannot be \
-                 inspected without privilege: {}); --sudo-scan reads them",
+                 inspected without privilege: {}). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
                 tree.display(),
                 seen.unreadable_processes.len(),
                 names.join(", ")

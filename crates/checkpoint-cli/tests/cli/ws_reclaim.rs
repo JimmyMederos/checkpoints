@@ -618,6 +618,10 @@ fn a_linked_worktree_whose_commits_are_pushed_needs_no_flag() {
     let sb = Sandbox::new("git-pushed");
     let main = repo(&sb, "main");
     with_origin(&sb, &main, "main");
+    dirty(&main);
+    git(&main, &["stash", "push", "-q"]);
+    let stash = git(&main, &["stash", "list"]);
+    assert_eq!(stash.lines().count(), 1);
     let wt = sb.ws_dir().join("wt1");
     git(
         &main,
@@ -636,6 +640,8 @@ fn a_linked_worktree_whose_commits_are_pushed_needs_no_flag() {
     git(&wt, &["push", "-q", "origin", "feature"]);
     dirty(&wt);
     sb.adopt(&wt);
+    let plan = sb.ckpt(&["ws", "reclaim", "wt1", "--dry-run"]);
+    assert!(!plan.stdout.contains("stash entr"), "{}", plan.stdout);
     let out = sb.ckpt(&["ws", "reclaim", "wt1", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!wt.exists());
