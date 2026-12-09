@@ -654,5 +654,8 @@ mod tests {
         );
         // Neither exact spelling matches `K`, so lookup refuses to guess.
         assert!(table.get("K").is_none());
+        let witnessed = table.with_resolved_names(vec![("K".into(), "k".into())]);
+        assert_eq!(witnessed.get("K"), witnessed.get_exact("k"));
+        assert_ne!(witnessed.get("K"), witnessed.get_exact("\u{212A}"));
     }
 }

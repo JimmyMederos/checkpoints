@@ -353,4 +353,24 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn both_observation_walks_keep_the_same_error_contract() {
+        use checkpoint_capture::{ignore::IgnoreSet, walk::Boundary};
+        use std::os::unix::ffi::OsStringExt;
+
+        with_tree("observe-error", |root, authority| {
+            let invalid = std::ffi::OsString::from_vec(b"invalid-\xff".to_vec());
+            std::fs::write(root.join(invalid), b"bytes").unwrap();
+            let boundary = Boundary::new(root);
+            let ignore = IgnoreSet::none();
+            let whole = authority.walk_observed(&boundary, &ignore).unwrap_err();
+            let scoped = authority
+                .walk_observed_matching(&boundary, &ignore, &|_| true)
+                .unwrap_err();
+            assert_eq!(whole.code, "verbs/observe-failed");
+            assert_eq!(scoped.code, whole.code);
+            assert_eq!(scoped.message, whole.message);
+        });
+    }
 }

@@ -297,7 +297,11 @@ and `ckpt show`.
   in the text and all of them in `--json` (HAZARDS.md H73).
 - **Scoped restores.** The live-tree plan and the rescue cover the selected
   paths. For example, `ckpt take main -- path/a` can restore the selected file
-  even when a sibling is unreadable.
+  even when a sibling is unreadable. When a filesystem resolves a selected
+  name to a different spelling, the restore verifies the spelling before
+  capturing it. If it cannot identify the entry, `restore/rescue-name-unproven`
+  stops the restore before it changes the destination. Retry using the
+  spelling shown by a directory listing.
 - **macOS restore destinations.** `load` and `restore-files` require an
   APFS destination, including for `--dry-run`, `--continue` and `--abort`.
   `restore/unsupported-filesystem` (exit 1) names the type reported by the
