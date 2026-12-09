@@ -412,9 +412,10 @@ impl BlobReader {
         set: &PackSet,
         loc: &pack::Loc,
         hash: &ContentHash,
+        max_bytes: u64,
     ) -> Result<Vec<u8>, CheckpointError> {
-        if loc.entry.len > MAX_READ_BYTES {
-            return Err(too_large(hash, loc.entry.len));
+        if loc.entry.len > max_bytes {
+            return Err(too_large(hash, loc.entry.len, max_bytes));
         }
         let bytes = set
             .pack(loc)
@@ -456,20 +457,32 @@ impl BlobReader {
     /// bytes are NEVER served. The corrupt object is left in
     /// place (read-only nucleus; see crate docs).
     pub fn read_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+        self.read_bytes_bounded(hash, MAX_READ_BYTES)
+    }
+
+    /// Read and verify an object with a ceiling at most `max_bytes`, up to
+    /// the normal CAS read limit. The limit also applies to fallback copies
+    /// and to loose objects that grow during the read.
+    pub fn read_bytes_bounded(
+        &self,
+        hash: &ContentHash,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, CheckpointError> {
+        let max_bytes = max_bytes.min(MAX_READ_BYTES);
         let raw: RawHash = raw_from_hex(hash.as_str()).expect("ContentHash is validated hex");
         let mut set = self.pack_set_for(hash)?;
         let mut packed_failure: Option<CheckpointError> = None;
         let mut retried = false;
         loop {
             for loc in set.locations(&raw) {
-                match self.read_packed(&set, &loc, hash) {
+                match self.read_packed(&set, &loc, hash, max_bytes) {
                     Ok(bytes) => return Ok(bytes),
                     Err(error) => {
                         packed_failure.get_or_insert(error);
                     }
                 }
             }
-            match self.read_loose(hash) {
+            match self.read_loose(hash, max_bytes) {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) if error.code == "cas/missing-object" => {
                     if let Some(failure) = packed_failure.take() {
@@ -549,12 +562,12 @@ impl BlobReader {
 
     /// The loose-object half of [`BlobReader::read_bytes`]. A mismatch is
     /// `cas/corrupt-object` and the bytes are NEVER served.
-    fn read_loose(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+    fn read_loose(&self, hash: &ContentHash, max_bytes: u64) -> Result<Vec<u8>, CheckpointError> {
         if let Some(authority) = &self.authority {
             let bytes = authority
                 .read_file_bounded(
                     &self.rel_for(hash),
-                    checkpoint_fs::ByteBudget::custom("cas-object", MAX_READ_BYTES),
+                    checkpoint_fs::ByteBudget::custom("cas-object", max_bytes),
                 )?
                 .ok_or_else(|| missing(hash))?;
             let actual = sha256_hex(&bytes);
@@ -567,8 +580,8 @@ impl BlobReader {
             Some(metadata) => metadata,
             None => return Err(missing(hash)),
         };
-        if metadata.len() > MAX_READ_BYTES {
-            return Err(too_large(hash, metadata.len()));
+        if metadata.len() > max_bytes {
+            return Err(too_large(hash, metadata.len(), max_bytes));
         }
         let file = File::open(self.path_for(hash)).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -580,11 +593,11 @@ impl BlobReader {
         })?;
         // Bounded even if the file grew between metadata and open.
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_READ_BYTES + 1)
+        file.take(max_bytes + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| unreadable_io(hash, &error))?;
-        if bytes.len() as u64 > MAX_READ_BYTES {
-            return Err(too_large(hash, bytes.len() as u64));
+        if bytes.len() as u64 > max_bytes {
+            return Err(too_large(hash, bytes.len() as u64, max_bytes));
         }
         let actual = sha256_hex(&bytes);
         if actual != hash.as_str() {
@@ -703,14 +716,14 @@ fn unreadable(
 
 /// `cas/object-too-large` (Rust-only): over the read cap, refused rather
 /// than read into memory.
-fn too_large(hash: &ContentHash, size: u64) -> CheckpointError {
+fn too_large(hash: &ContentHash, size: u64, limit: u64) -> CheckpointError {
     refusal(
         "cas/object-too-large",
-        format!("object {hash} is {size} bytes, over the {MAX_READ_BYTES}-byte read cap"),
+        format!("object {hash} is {size} bytes, over the {limit}-byte read cap"),
         JsonObject::from([
             ("hash", JsonValue::from(hash.as_str())),
             ("size", JsonValue::Int(clamp_i64(size))),
-            ("limit", JsonValue::Int(MAX_READ_BYTES as i64)),
+            ("limit", JsonValue::Int(limit as i64)),
         ]),
     )
 }

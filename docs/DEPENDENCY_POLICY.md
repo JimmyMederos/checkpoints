@@ -43,7 +43,7 @@ record here.
 | `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
 | `libc` 0.2.189 (macOS only as a direct dependency) | The held APFS directory's `_PC_CASE_SENSITIVE` value comes from `fpathconf`. The existing safe bindings do not expose this selector. | `checkpoint-fs/tests/name_semantics.rs` and `checkpoint-reconcile/tests/macos_restore_names.rs` on both APFS images |
 | `unicode-normalization` 0.1 (no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
-| `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
+| `aes-gcm` 0.11 (features `aes`, `alloc`, `zeroize`) | RustCrypto provides AES-GCM and wipes the AES key schedule and GHASH state on drop. | `checkpoint-integrity/src/crypto.rs :: gcm_cipher_and_entry_key_zeroize_on_drop`; `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
 | `scrypt` 0.11 | Same reasoning for scrypt (RFC 7914). | `crypto/tests.rs :: scrypt_rfc7914_empty_both_implementations`, `scrypt_rfc7914_password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
 | `base64` 0.22 (feature `std`) | The envelope wire encoding; a thin compatibility shim sits over the crate's engine. | `checkpoint-integrity/src/b64.rs` unit tests; both directions of `crypto_seal.rs` |
@@ -52,7 +52,7 @@ record here.
 | `subtle` 2.6 | Reviewed constant-time comparison for the one exported secret-compare seam. | `crypto/tests.rs :: same_secret_constant_time_semantics`; `envelope/tests.rs :: same_secret_compares_in_constant_time_semantics` |
 | `cap-std` 3 (Linux) | **Not used by any production path.** A second, independent containment backend that the containment tests compare the production backend against. It is compiled on Linux because the comparison module lives in `checkpoint-fs`; moving it behind a dev-only feature is a welcome cleanup. | `checkpoint-fs/tests/cap_eval.rs` |
 
-Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
+Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.11.1, hkdf
 0.12.4, scrypt 0.11.0, base64 0.22.1, getrandom 0.2.17, zeroize 1.9.0, subtle
 2.6.1, rustix 1.1.4, nix 0.32.0, libc 0.2.189, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
 (subtle: BSD-3-Clause).
@@ -382,7 +382,7 @@ implementation of each primitive is kept **in tests only**, as an independent
 cross-check against the crate (the "legacy" implementations in the test names).
 
 - `aes-gcm`: carries seal and open with a pinned tag length. Transitives: `aead`,
-  `aes`, `cipher`, `ctr`, `ghash` (and `polyval`), `subtle`. The crate itself
+  `aes`, `cipher`, `ctr`, `ghash` (and `polyval`), `ctutils`, `zeroize`. The crate itself
   forbids unsafe; the SIMD backends of `aes` and `polyval` contain reviewed
   intrinsics-only unsafe, unreachable on targets without those accelerations.
   RustCrypto-owned.

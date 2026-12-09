@@ -1,10 +1,12 @@
 //! The full envelope surface — sealed ENV values, both directions.
 //!
-//! Wire format (format-locked): `{key_id, key_version, salt, nonce,
-//! ciphertext, tag}`, all base64; key = HKDF-SHA256(master, salt,
-//! `checkpoint-engine/env/v1|<captureId>|<scope>|<name>`); AES-256-GCM with
-//! a 16-byte tag and AAD = canonical bytes of `{key_id, key_version, label,
-//! salt}` where `salt` is the standard-base64 re-encode of the DECODED salt
+//! Wire format: `{key_id, key_version, salt, nonce, ciphertext, tag}`.
+//! The byte fields use base64. The key is HKDF-SHA256(master, salt,
+//! `checkpoint-engine/env/v1|<captureId>|<scope>|<name>` for legacy labels,
+//! or `checkpoint-engine/env/v2|<canonical JSON array>` for labels with a
+//! pipe in a component. AES-256-GCM uses a 16-byte tag and AAD is the
+//! canonical bytes of `{key_id, key_version, label, salt}`, where `salt` is
+//! the standard-base64 re-encode of the DECODED salt
 //! bytes. The primitives live in [`crate::crypto`]
 //! (established crates; the earlier hand-rolled
 //! decrypt path survives only as test-only cross-check vectors there).
@@ -161,13 +163,11 @@ pub use key_material::{
 ///    `env/key-missing`, wrong length → `env/bad-key-length`);
 /// 3. fresh random salt (16 B) AND nonce (12 B) per entry —
 ///    EQUALITY IS NOT LEAKABLE THROUGH DEDUP;
-/// 4. per-entry key = HKDF-SHA256(master, raw salt,
-///    `"checkpoint-engine/env/v1|" + captureId + "|" + scope + "|" + name`)
+/// 4. the per-entry key is HKDF-SHA256(master, raw salt, the versioned label info).
 /// 5. AES-256-GCM over the UTF-8 plaintext with AAD = canonical JSON bytes
-///    of `{key_id, key_version, label: "<captureId>|<scope>|<name>",
-///    salt: <std-b64>}`;
-/// 6. envelope `{key_id, key_version, salt, nonce, ciphertext, tag}`, all
-///    base64 fields standard-padded.
+///    of `{key_id, key_version, label, salt: <std-b64>}`.
+/// 6. the envelope contains `{key_id, key_version, salt, nonce, ciphertext, tag}`
+///    with standard-padded base64 byte fields. Version 2 adds `label_version: 2`.
 ///
 /// The value is accepted as `&str`: the sealed value is `String(value)`, which
 /// for any caller here is already a string — non-strings are a type
@@ -194,26 +194,29 @@ pub fn seal_value(
             ]),
         ));
     }
-    let master = Zeroizing::new(require_key(provider, key_id, key_version, name, scope)?);
+    let master = require_key(provider, key_id, key_version, name, scope)?;
     let salt = crypto::random_bytes(SALT_BYTES); // MUTANT:dedup-equality-leak
     let nonce = crypto::random_bytes(NONCE_BYTES);
-    let label = entry_label(name, scope, capture_id);
-    let info = format!("checkpoint-engine/env/v1|{label}");
-    let key = Zeroizing::new(crypto::hkdf_sha256(
-        &master,
-        &salt,
-        info.as_bytes(),
-        KEY_BYTES,
-    ));
+    let fields = entry_label_fields(name, scope, capture_id);
+    // Labels with no pipe in any field have exactly two separators. They
+    // cannot alias a tuple with a pipe in one of its fields, so those new
+    // envelopes can retain the original format for older readers.
+    let version = if fields.iter().any(|field| field.contains('|')) {
+        LabelVersion::V2
+    } else {
+        LabelVersion::V1
+    };
+    let (label, info) = version.encode(fields);
+    let mut key = Zeroizing::new([0; KEY_BYTES]);
+    crypto::derive_entry_key(&master, &salt, info.as_bytes(), &mut key);
     // The AAD is built from the CALLER's key id/version exactly as given.
     // A non-representable key id (ECMAScript `undefined`) refuses from the
     // canonical writer here — typed refusal instead of a stack trace
     // (unreachable through StaticKeyProvider).
     let aad = additional_data(key_id, key_version, &label, &salt)?;
     let nonce: [u8; NONCE_BYTES] = nonce.try_into().expect("random nonce length");
-    let key: [u8; KEY_BYTES] = key.as_slice().try_into().expect("HKDF length");
     let (ciphertext, tag) = crypto::gcm256_seal(&key, &nonce, &aad, value.as_bytes());
-    Ok(JsonValue::Object(JsonObject::from([
+    let mut envelope = JsonObject::from([
         ("key_id", key_id.clone()),
         ("key_version", key_version.clone()),
         ("salt", JsonValue::from(b64::encode_standard(&salt))),
@@ -223,18 +226,45 @@ pub fn seal_value(
             JsonValue::from(b64::encode_standard(&ciphertext)),
         ),
         ("tag", JsonValue::from(b64::encode_standard(&tag))),
-    ])))
+    ]);
+    if matches!(version, LabelVersion::V2) {
+        envelope.set("label_version", JsonValue::Int(2));
+    }
+    Ok(envelope.into())
 }
 
-/// `entryLabel(name, scope, captureId)` — feeds BOTH the HKDF info and the
-/// AAD, so both bindings go through one seam.
-fn entry_label(name: &JsonValue, scope: &JsonValue, capture_id: Option<&JsonValue>) -> String {
-    format!(
-        "{}|{}|{}",
+fn entry_label_fields(
+    name: &JsonValue,
+    scope: &JsonValue,
+    capture_id: Option<&JsonValue>,
+) -> [String; 3] {
+    [
         js_string_undefined(capture_id),
         js_string(scope),
-        js_string(name)
-    )
+        js_string(name),
+    ]
+}
+
+enum LabelVersion {
+    V1,
+    V2,
+}
+
+impl LabelVersion {
+    /// Use one label encoding for both HKDF and AAD. Each version has its
+    /// own HKDF domain, so editing or removing the marker also fails AEAD.
+    fn encode(&self, fields: [String; 3]) -> (String, String) {
+        let (version, label) = match self {
+            Self::V1 => (1, fields.join("|")),
+            Self::V2 => {
+                let tuple = JsonValue::Array(fields.into_iter().map(JsonValue::Str).collect());
+                let label = checkpoint_format::canonicalize(&tuple).expect("three JSON strings");
+                (2, label)
+            }
+        };
+        let info = format!("checkpoint-engine/env/v{version}|{label}");
+        (label, info)
+    }
 }
 
 /// `additionalData(...)`: canonical bytes of `{key_id, key_version, label,
@@ -294,7 +324,7 @@ fn require_key(
     key_version: &JsonValue,
     name: &JsonValue,
     scope: &JsonValue,
-) -> Result<Vec<u8>, CheckpointError> {
+) -> Result<Zeroizing<Vec<u8>>, CheckpointError> {
     let key = provider.get_key(key_id, key_version)?;
     let Some(key) = key else {
         return Err(key_error(
@@ -312,6 +342,7 @@ fn require_key(
             ]),
         ));
     };
+    let key = Zeroizing::new(key);
     if key.len() != KEY_BYTES {
         return Err(refusal(
             "env/bad-key-length",
@@ -347,7 +378,7 @@ pub fn open_value(
     let key_version = field(envelope, "key_version").unwrap_or(&absent);
     // Master key material lives in a zeroizing buffer for the whole open
     // (`requireKey` result).
-    let master = Zeroizing::new(require_key(provider, key_id, key_version, name, scope)?);
+    let master = require_key(provider, key_id, key_version, name, scope)?;
 
     // The whole decode body sits inside one try: any structural failure
     // (non-string fields included) is re-raised
@@ -395,8 +426,22 @@ pub fn open_value(
                 ]),
             ));
         }
-        let label = entry_label(name, scope, capture_id);
-        let info = format!("checkpoint-engine/env/v1|{label}");
+        let version = match field(envelope, "label_version") {
+            // Existing stores may have pipes in a v1 label. Open them with
+            // the original derivation, since the old bytes carry no version.
+            None => LabelVersion::V1,
+            Some(JsonValue::Int(2)) => LabelVersion::V2,
+            _ => {
+                return Err(authentication_failed(
+                    key_id,
+                    key_version,
+                    name,
+                    scope,
+                    "unsupported envelope label version",
+                ));
+            }
+        };
+        let (label, info) = version.encode(entry_label_fields(name, scope, capture_id));
         let aad = additional_data(key_id, key_version, &label, &salt).map_err(|_| {
             authentication_failed(
                 key_id,
@@ -415,13 +460,8 @@ pub fn open_value(
         // authenticates wins, and none authenticating is the same failure
         // as without fallbacks.
         let try_master = |master: &[u8]| -> Option<Vec<u8>> {
-            let key = Zeroizing::new(crypto::hkdf_sha256(
-                master,
-                &salt,
-                info.as_bytes(),
-                KEY_BYTES,
-            ));
-            let key: [u8; 32] = key.as_slice().try_into().expect("HKDF length");
+            let mut key = Zeroizing::new([0; KEY_BYTES]);
+            crypto::derive_entry_key(master, &salt, info.as_bytes(), &mut key);
             crypto::gcm256_open(&key, &nonce, &aad, &ciphertext, &tag)
         };
         if let Some(plaintext) = try_master(master) {

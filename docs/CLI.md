@@ -218,6 +218,10 @@ and `ckpt show`.
 
 ## Other commands
 
+- **`diff`** reports changed paths and limits line hunks to text files whose
+  sides each fit within 8 MiB. Larger files still appear in the path list with
+  `hunks_state: "too-large"` in JSON. Live file hashes can be computed by
+  streaming under the usual FILES read limit.
 - **`log`** prints one line per checkpoint: short id, age, files changed against
   its parent, the heads naming it, and the first line of the message
   (`3fa9c1d2  3h ago    1 file changed        (main)  before the refactor`). It

@@ -671,11 +671,7 @@ fn fill_tree_row_hunks(
 
     let mut to_bytes = SideBytes::Bytes(Vec::new());
     if let SideEntry::Present {
-        kind,
-        size,
-        hash,
-        target,
-        ..
+        kind, hash, target, ..
     } = &mut holder.to
     {
         // An unreadable tree fact was recorded at observation time: the read
@@ -689,45 +685,22 @@ fn fill_tree_row_hunks(
         let unreadable = |code: &str| {
             unreadable_envelope(&format!("{path} could not be read from the tree ({code})"))
         };
-        let over = |bytes: u64| usize::try_from(bytes).map_or(true, |b| b > MAX_DIFF_FILE_BYTES);
         if kind == "link" {
             to_bytes =
                 SideBytes::Bytes(format!("{}\n", target.clone().unwrap_or_default()).into_bytes());
         } else {
-            if size.is_some_and(|s| u64::try_from(s).is_ok_and(over)) {
-                // Over the ceiling when observed: hashed as it streams, so
-                // its hash is still reported, but never held whole.
-                match rooted.hash_file_streaming(observed, ByteBudget::FILES_CONTENT) {
-                    Ok(Some((streamed, hex))) if over(streamed.bytes) => {
-                        *hash = Some(hex);
-                        to_bytes = SideBytes::TooLarge;
-                    }
-                    // It shrank since the observation: read it below.
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        holder.assign_envelope(unreadable("ENOENT"));
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        holder.assign_envelope(unreadable(error.code));
-                        return Ok(());
-                    }
+            match read_tree_file_for_diff(rooted, observed) {
+                Ok(Some((side_bytes, digest))) => {
+                    *hash = Some(digest);
+                    to_bytes = side_bytes;
                 }
-            }
-            if !matches!(to_bytes, SideBytes::TooLarge) {
-                match rooted.read_file_bounded(observed, ByteBudget::FILES_CONTENT) {
-                    Ok(Some(bytes)) => {
-                        *hash = Some(checkpoint_format::sha256_hex(&bytes));
-                        to_bytes = SideBytes::Bytes(bytes);
-                    }
-                    Ok(None) => {
-                        holder.assign_envelope(unreadable("ENOENT"));
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        holder.assign_envelope(unreadable(error.code));
-                        return Ok(());
-                    }
+                Ok(None) => {
+                    holder.assign_envelope(unreadable("ENOENT"));
+                    return Ok(());
+                }
+                Err(error) => {
+                    holder.assign_envelope(unreadable(error.code));
+                    return Ok(());
                 }
             }
         }
@@ -740,11 +713,32 @@ fn fill_tree_row_hunks(
     let diff = crate::text_diff::diff_file_content(
         &from_bytes,
         &to_bytes,
-        usize::try_from(options.context.max(0)).unwrap_or(0),
+        options.context_lines(),
         options.max_rows,
     );
     holder.assign_envelope(Envelope::from(diff));
     Ok(())
+}
+
+fn read_tree_file_for_diff(
+    rooted: &PlatformRootedDir,
+    path: &str,
+) -> Result<Option<(SideBytes, String)>, checkpoint_format::CheckpointError> {
+    let budget = ByteBudget::custom("diff-hunks", MAX_DIFF_FILE_BYTES as u64);
+    match rooted.read_file_bounded(path, budget) {
+        Ok(bytes) => Ok(bytes.map(|bytes| {
+            let digest = checkpoint_format::sha256_hex(&bytes);
+            (SideBytes::Bytes(bytes), digest)
+        })),
+        Err(error) if error.code == "fs/budget-exceeded" => {
+            // The opened file exceeded the line-diff ceiling. Stream it
+            // under the capture ceiling to keep reporting its content hash.
+            Ok(rooted
+                .hash_file_streaming(path, ByteBudget::FILES_CONTENT)?
+                .map(|(_, digest)| (SideBytes::TooLarge, digest)))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn unreadable_envelope(detail: &str) -> Envelope {
