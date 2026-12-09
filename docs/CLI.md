@@ -303,6 +303,20 @@ and `ckpt show`.
   capturing it. If it cannot identify the entry, `restore/rescue-name-unproven`
   stops the restore before it changes the destination. Retry using the
   spelling shown by a directory listing.
+- **Per-directory case rules (known limit, issue #136).** On Linux ext4,
+  f2fs, tmpfs and bcachefs every directory carries its own casefold flag
+  (`chattr +F`). A `load`, `restore-files` or `take`, and their `--continue`
+  and `--abort`, that would change anything inside a case-insensitive
+  directory there (the root included), or inside a directory that cannot be
+  checked, is refused `restore/per-dir-casefold-unsupported` (exit 1) while it
+  is planned, `--dry-run` included, before anything is rescued, deleted or
+  written. The message names the directory. Where the root's case rule cannot
+  be confirmed (NFS, 9p, an xfs `ascii-ci` or overlay volume whose probe had
+  nothing to answer with) the same code refuses a change whose name, or one
+  of whose directories, differs only by case from another path in the
+  checkpoint or on disk. A plan with no changes is not refused. Whole volumes
+  that are case-insensitive (NTFS, FAT, exFAT, SMB) or case-sensitive (btrfs,
+  ext4 without `+F` directories) and APFS are not affected.
 - **macOS restore destinations.** `load` and `restore-files` require an
   APFS destination, including for `--dry-run`, `--continue` and `--abort`.
   `restore/unsupported-filesystem` (exit 1) names the type reported by the

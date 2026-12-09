@@ -134,8 +134,10 @@ fn a_restore_onto_fat_never_writes_into_git_through_an_alias() {
 /// W24 review: the casefold flag was read on the root only, so a `chattr +F`
 /// directory below a case-sensitive ext4 root (a Steam / Proton / Wine
 /// prefix) was judged by exact names: `steam/.GIT/hooks/pre-commit` was
-/// written into `steam/.git/hooks`. The directories above such a path are now
-/// asked. Real ext4 image with the casefold feature, private mount namespace.
+/// written into `steam/.git/hooks`. A restore that changes paths in such a
+/// directory is now refused before anything is written (#136), and nothing
+/// reaches `.git/hooks`. Real ext4 image with the casefold feature, private
+/// mount namespace.
 #[test]
 fn a_casefold_directory_below_a_posix_root_protects_its_git() {
     let test = "a_casefold_directory_below_a_posix_root_protects_its_git";
@@ -212,9 +214,10 @@ fn a_casefold_directory_below_a_posix_root_protects_its_git() {
         "something was written into the casefold directory's .git/hooks:\n{all}"
     );
     assert!(
-        all.contains("protected boundary"),
-        "reported as skipped:\n{all}"
+        all.contains("restore/per-dir-casefold-unsupported"),
+        "refused before anything was written:\n{all}"
     );
+    assert!(all.contains("Nothing was changed"), "{all}");
 }
 
 /// Issue #65 item 1 (docs/HAZARDS.md H179): on a real vfat loop mount,

@@ -392,12 +392,8 @@ pub(crate) fn plan_restore(
             (logical.clone(), logical, None, None)
         }
         RestoreSelection::Recorded(run) => {
-            let restricted = scope::restrict_restore_scope(
-                run.selectors.as_deref(),
-                manifest.scope(),
-                &policy,
-                authority,
-            )?;
+            let restricted =
+                scope::restrict_restore_scope(run.selectors.as_deref(), manifest.scope(), &policy)?;
             let logical = restricted
                 .as_deref()
                 .or(manifest.scope())
@@ -477,26 +473,6 @@ pub(crate) fn plan_restore(
         policy.folding_dirs =
             scope::collect_boundary_folding_dirs(authority, &manifest, &observation, &policy);
     }
-    if policy.apfs_names.is_none() && !policy.fold_destination_dirs {
-        policy.destination_folding_dirs = scope::collect_destination_folding_dirs(
-            authority,
-            &manifest,
-            &observation,
-            effective_scope.as_deref(),
-            apfs_names,
-        );
-    }
-    if policy.apfs_names.is_none()
-        && !policy.case_insensitive
-        && authority.supports_per_dir_casefold()
-    {
-        policy.collision_folding_dirs = scope::collect_collision_folding_dirs(
-            authority,
-            &manifest,
-            effective_scope.as_deref(),
-            apfs_names,
-        );
-    }
     let resolved_undo = if let (Some(intent), Some(_)) = (undo_record, effective_scope.as_deref()) {
         scope::collect_undo_paths(authority, &manifest, &policy, intent)?
     } else {
@@ -504,6 +480,16 @@ pub(crate) fn plan_restore(
     };
     let undo_paths = resolved_undo.iter().map(String::as_str).collect();
     let rp = plan_reconcile_with_scoped_undo(&manifest, &observation, &policy, &undo_paths)?;
+    // Before consent, rescue or any change: a restore whose outcome would
+    // depend on per-directory or unconfirmed case folding is refused (#136).
+    checkpoint_reconcile::casefold_guard::refuse_unsupported_case_rule(
+        authority,
+        &rp.effects,
+        policy.observed_scope.as_deref(),
+        policy.scope.as_deref(),
+        &manifest,
+        &observation,
+    )?;
 
     // ENTRIES LAW: strict parse of every row of the EFFECTIVE selection of
     // the raw payload — never derived from effects, so chmod repair keeps

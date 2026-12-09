@@ -43,26 +43,12 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     })?;
     checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
     names.clear();
-    let case_insensitive_non_apfs = site.apfs.is_none()
-        && !site.authority.supports_per_dir_casefold()
-        && site.authority.name_semantics().is_proven_case_insensitive();
+    let case_insensitive_non_apfs = site.apfs.is_none() && site.authority.proven_case_insensitive();
     let bindings = if site.apfs.is_none() {
         non_apfs_required_rescue_paths(names, &site.plan.entries, site.skipped_writes)?
     } else {
         Vec::new()
     };
-    let mut resolved_bindings = bindings.clone();
-    if site.apfs.is_none() {
-        for path in &site.plan.delete_paths {
-            let existing = names.resolve(path)?;
-            if existing.folded
-                && existing.path != *path
-                && matches!(existing.kind, Some(EntryKind::File | EntryKind::Symlink))
-            {
-                resolved_bindings.push((path.clone(), existing.path));
-            }
-        }
-    }
     let coverage_paths = if site.apfs.is_none() {
         non_apfs_coverage_paths(site, announcement, names)?
     } else {
@@ -107,7 +93,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             ));
         }
     };
-    let digests = digests.with_resolved_names(resolved_bindings);
+    let digests = digests.with_resolved_names(bindings);
     Ok(WitnessedRescue {
         ref_: rescue_ref,
         head: rescue_head,
@@ -173,7 +159,7 @@ pub(crate) fn verify_pre_intent_coverage(
     supersede: Option<&RestoreIntent>,
 ) -> Result<(), CheckpointError> {
     let prior = supersede.map(|p| (p, site.control_dir));
-    let ci = site.authority.name_semantics().is_proven_case_insensitive();
+    let ci = site.authority.proven_case_insensitive();
     let apfs = site.authority.apfs_names();
     let exact_paths: Vec<&str> = match site.apfs {
         Some(bindings) => bindings.required_rescue_paths(),

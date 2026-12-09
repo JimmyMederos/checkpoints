@@ -42,6 +42,7 @@
 
 pub mod announce;
 mod apfs;
+pub mod casefold_guard;
 pub mod consequence_json;
 pub mod describe;
 pub mod engine;
@@ -101,8 +102,8 @@ pub use materialize::{
     EntryOutcome, MaterializeOptions, MaterializeReport, ScratchMaterializeAuthority,
 };
 pub use plan::{
-    candidate_collision_parents, plan_reconcile, Boundary, Conflict, DestinationMatcher, Effect,
-    ObservedKind, PlanSummary, ReconcilePlan, RootOverride,
+    plan_reconcile, Boundary, Conflict, DestinationMatcher, Effect, ObservedKind, PlanSummary,
+    ReconcilePlan, RootOverride,
 };
 pub use policy::{boundary_differs_by_case, ReconcilePolicy};
 pub use rescued::{RescueDigests, RescuedEntry};
@@ -248,10 +249,10 @@ pub struct LiveTreeAuthority {
     native_apfs: bool,
     #[cfg(target_os = "macos")]
     filesystem_type: std::io::Result<String>,
-    /// Per-directory semantics probes cached on demand (W24).
-    dir_probes:
-        std::sync::Mutex<std::collections::HashMap<String, checkpoint_fs::DirSemanticsProbe>>,
-    /// Test-only directory semantics overrides preserved across `clear_dir_probes`.
+    /// Directories below the root probed for their case rule, counted (W24).
+    /// Never cached: see [`Self::probe_dir`].
+    dir_probes: std::sync::atomic::AtomicUsize,
+    /// Test-only directory semantics overrides.
     #[cfg(any(test, feature = "test-seams"))]
     dir_probe_overrides:
         std::sync::Mutex<std::collections::HashMap<String, checkpoint_fs::DirSemanticsProbe>>,
@@ -323,7 +324,7 @@ impl LiveTreeAuthority {
             native_apfs: false,
             #[cfg(target_os = "macos")]
             filesystem_type,
-            dir_probes: std::sync::Mutex::new(std::collections::HashMap::new()),
+            dir_probes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-seams"))]
             dir_probe_overrides: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
@@ -420,40 +421,19 @@ impl LiveTreeAuthority {
 
     /// Whether subdirectories on this root's filesystem carry independent
     /// per-directory case-folding flags (`FS_CASEFOLD_FL` on Linux ext4, f2fs,
-    /// tmpfs, bcachefs), so a `-F` child can sit inside a `+F` parent or root.
+    /// tmpfs, bcachefs). A restore there refuses when a directory it touches
+    /// folds ([`crate::casefold_guard`]; #136).
     pub fn supports_per_dir_casefold(&self) -> bool {
         self.per_dir_casefold
     }
 
-    /// Whether probing subdirectories can ever reveal a different case rule
-    /// than the root (either a per-directory casefold filesystem, or a root
-    /// whose own case probe was inconclusive `may_fold_case`).
-    pub fn can_probe_subdirs(&self) -> bool {
-        if self.per_dir_casefold || self.names.may_fold_case {
-            return true;
-        }
-        #[cfg(any(test, feature = "test-seams"))]
-        if self
-            .dir_probe_overrides
-            .lock()
-            .ok()
-            .is_some_and(|overrides| !overrides.is_empty())
-        {
-            return true;
-        }
-        self.dir_probes
-            .lock()
-            .ok()
-            .is_some_and(|cache| !cache.is_empty())
-    }
-
-    /// Clear cached per-directory case-folding probes so subsequent phases
-    /// re-probe directories whose flags or identities may have changed across
-    /// a pause point or long-running operation.
-    pub fn clear_dir_probes(&self) {
-        if let Ok(mut cache) = self.dir_probes.lock() {
-            cache.clear();
-        }
+    /// The whole destination volume is PROVEN to fold case (NTFS, FAT, exFAT,
+    /// SMB, a case probe that saw it on xfs/zfs): never on a filesystem with
+    /// per-directory flags, never on an `uncertain` or `may_fold_case` root.
+    /// Off APFS, only here do matching, rescue lookups, deletes and outcome
+    /// verification fold names.
+    pub fn proven_case_insensitive(&self) -> bool {
+        !self.per_dir_casefold && self.names.is_proven_case_insensitive()
     }
 
     #[cfg(any(test, feature = "test-seams"))]
@@ -466,13 +446,9 @@ impl LiveTreeAuthority {
     #[cfg(any(test, feature = "test-seams"))]
     #[doc(hidden)]
     pub fn set_dir_folds_for_test(&self, rel_dir: &str, folds: bool) {
-        let sem = if folds {
-            checkpoint_fs::NameSemantics {
-                case_insensitive: true,
-                ..checkpoint_fs::NameSemantics::default()
-            }
-        } else {
-            checkpoint_fs::NameSemantics::default()
+        let sem = checkpoint_fs::NameSemantics {
+            case_insensitive: folds,
+            ..checkpoint_fs::NameSemantics::default()
         };
         if let Ok(mut overrides) = self.dir_probe_overrides.lock() {
             overrides.insert(
@@ -482,140 +458,53 @@ impl LiveTreeAuthority {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn set_dir_folds(&self, rel_dir: &str, folds: bool) {
-        self.set_dir_folds_for_test(rel_dir, folds);
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn seed_stale_dir_probe(&self, rel_dir: &str, folds: bool) {
-        let sem = if folds {
-            checkpoint_fs::NameSemantics {
-                case_insensitive: true,
-                ..checkpoint_fs::NameSemantics::default()
-            }
-        } else {
-            checkpoint_fs::NameSemantics::default()
-        };
-        if let Ok(mut cache) = self.dir_probes.lock() {
-            cache.insert(
-                rel_dir.to_string(),
-                checkpoint_fs::DirSemanticsProbe::Dir(sem),
-            );
-        }
-    }
-
+    /// How many directories below the root were probed for their case rule
+    /// since this authority was minted.
     #[cfg(any(test, feature = "test-seams"))]
     #[doc(hidden)]
-    pub fn probed_dir_count(&self) -> usize {
-        self.dir_probes.lock().map_or(0, |cache| cache.len())
+    pub fn dir_probe_count(&self) -> usize {
+        self.dir_probes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn lookup_dir_probe(&self, rel_dir: &str) -> Option<checkpoint_fs::DirSemanticsProbe> {
-        #[cfg(any(test, feature = "test-seams"))]
-        if let Ok(overrides) = self.dir_probe_overrides.lock() {
-            if let Some(&known) = overrides.get(rel_dir) {
-                return Some(known);
-            }
-        }
+    /// Ask the directory `rel_dir` (root-relative, never the root itself) for
+    /// its case rule NOW. Never cached: a `chattr +F` between two questions
+    /// is seen by the second one.
+    pub(crate) fn probe_dir(&self, rel_dir: &str) -> checkpoint_fs::DirSemanticsProbe {
         self.dir_probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(&known) = self
+            .dir_probe_overrides
             .lock()
             .ok()
-            .and_then(|cache| cache.get(rel_dir).copied())
-    }
-
-    fn probe_dir_cached(&self, rel_dir: &str) -> checkpoint_fs::DirSemanticsProbe {
-        if let Some(known) = self.lookup_dir_probe(rel_dir) {
+            .and_then(|overrides| overrides.get(rel_dir).copied())
+            .as_ref()
+        {
             return known;
         }
-        let probe = self.rooted.probe_dir_name_semantics(rel_dir);
-        if let Ok(mut cache) = self.dir_probes.lock() {
-            cache.insert(rel_dir.to_string(), probe);
-        }
-        probe
+        self.rooted.probe_dir_name_semantics(rel_dir)
     }
 
-    /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
-    /// the root when empty) open names in another case? Fail-closed for
-    /// boundaries and conservative name resolution: unreadable directories
-    /// report `true`, while a proven `-F` directory inside a `+F` ext4 root
-    /// reports `false`.
-    pub fn dir_folds(&self, rel_dir: &str) -> bool {
-        if let Some(known) = self.lookup_dir_probe(rel_dir) {
-            return known.folds_boundaries();
-        }
-        if rel_dir.is_empty() || !self.per_dir_casefold {
-            return self.names.folds_boundaries();
-        }
-        self.probe_dir_cached(rel_dir).folds_boundaries()
-    }
-
-    /// Is the directory `rel_dir` (root-relative, `""` for the root) PROVEN to
-    /// fold case? Never fails open on `uncertain`, `may_fold_case`, `STRICTEST`,
-    /// absent paths, or unreadable errors. Used by destination matching and
-    /// outcome verification so deletes and verify never widen on uncertainty.
-    pub fn dir_proven_folds(&self, rel_dir: &str) -> bool {
-        if let Some(known) = self.lookup_dir_probe(rel_dir) {
-            return known.is_proven_case_insensitive();
-        }
-        if rel_dir.is_empty() {
-            return self.names.is_proven_case_insensitive();
-        }
-        if !self.per_dir_casefold && !self.names.may_fold_case {
-            return self.names.is_proven_case_insensitive();
-        }
-        self.probe_dir_cached(rel_dir).is_proven_case_insensitive()
-    }
-
-    /// Is `rel_dir` — or, when `rel_dir` does not yet exist as a directory on
-    /// disk, the nearest existing ancestor from which a newly created `rel_dir`
-    /// inherits its casefold flag — proven to fold case?
-    ///
-    /// Stops at an existing `-F` directory (never inherits folding across a
-    /// case-sensitive child) and never fails open on `Unreadable`.
-    pub fn dir_or_nearest_ancestor_proven_folds(&self, rel_dir: &str) -> bool {
-        let mut cur = rel_dir.trim_matches('/');
-        loop {
-            if let Some(known) = self.lookup_dir_probe(cur) {
-                match known {
-                    checkpoint_fs::DirSemanticsProbe::Dir(sem) => {
-                        return sem.is_proven_case_insensitive();
-                    }
-                    checkpoint_fs::DirSemanticsProbe::Unreadable => return false,
-                    checkpoint_fs::DirSemanticsProbe::NotDir => {}
-                }
-            } else if cur.is_empty() || (!self.per_dir_casefold && !self.names.may_fold_case) {
-                return self.names.is_proven_case_insensitive();
-            } else {
-                match self.probe_dir_cached(cur) {
-                    checkpoint_fs::DirSemanticsProbe::Dir(sem) => {
-                        return sem.is_proven_case_insensitive();
-                    }
-                    checkpoint_fs::DirSemanticsProbe::Unreadable => return false,
-                    checkpoint_fs::DirSemanticsProbe::NotDir => {}
-                }
-            }
-            if cur.is_empty() {
-                return false;
-            }
-            cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
-        }
-    }
-
-    /// True when `a` and `b` name the same path under this destination's
-    /// per-directory proven folding rule.
-    pub(crate) fn paths_fold_equal(&self, a: &str, b: &str) -> bool {
-        paths_fold_equal_with(a, b, |dir| self.dir_proven_folds(dir))
+    /// Does the existing directory `rel_dir` open names in another case? The
+    /// root's whole-volume answer, fail-closed (`uncertain` and
+    /// `may_fold_case` fold). A directory with its own `+F` flag below a
+    /// case-sensitive root is not asked here: a restore that touches one is
+    /// refused before planning finishes ([`crate::casefold_guard`]), and the
+    /// boundary guard ([`Self::folds_under`]) asks such directories live.
+    pub fn dir_folds(&self, _rel_dir: &str) -> bool {
+        self.names.folds_boundaries()
     }
 
     /// Does any EXISTING ancestor directory of `rel` fold boundaries? Fail-
     /// closed for `BoundaryPolicy` and `resolve.rs`; asked only when a path's
-    /// boundary status actually differs by case.
+    /// boundary status actually differs by case. Every directory is probed
+    /// LIVE: a directory flipped to `+F` after planning still makes `.GIT`
+    /// the `.git` boundary for the write or unlink that follows.
     pub fn folds_under(&self, rel: &str) -> bool {
         if self.names.folds_boundaries() {
             return true;
         }
-        if !self.can_probe_subdirs() {
+        if !self.per_dir_casefold {
             return false;
         }
         let rel = rel.trim_matches('/');
@@ -628,12 +517,14 @@ impl LiveTreeAuthority {
                 dir.push('/');
             }
             dir.push_str(part);
-            match self.probe_dir_cached(&dir) {
+            match self.probe_dir(&dir) {
                 checkpoint_fs::DirSemanticsProbe::Dir(sem) => {
                     if sem.folds_boundaries() {
                         return true;
                     }
                 }
+                // The chain ends: what follows is created by the restore and
+                // inherits the last existing directory's rule.
                 checkpoint_fs::DirSemanticsProbe::NotDir => return false,
                 checkpoint_fs::DirSemanticsProbe::Unreadable => return true,
             }
@@ -867,54 +758,6 @@ mod authority_tests {
         let rooted2 = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
         assert!(LiveTreeAuthority::from_rooted(rooted2, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// True when `a` and `b` name the same entry under a per-directory proven
-/// folding rule: every component where the two spellings differ must live
-/// inside a directory that is PROVEN to fold (component by component — never
-/// inheriting folding across a `-F` child, and never folding on `uncertain`
-/// or `may_fold_case`).
-pub(crate) fn paths_fold_equal_with(
-    a: &str,
-    b: &str,
-    mut dir_proven_folds: impl FnMut(&str) -> bool,
-) -> bool {
-    if a == b {
-        return true;
-    }
-    let mut a_parts = a.split('/');
-    let mut b_parts = b.split('/');
-    let mut a_prefix = String::new();
-    let mut b_prefix = String::new();
-    loop {
-        match (a_parts.next(), b_parts.next()) {
-            (Some(ap), Some(bp)) => {
-                if ap != bp {
-                    if checkpoint_fs::ntfs::fold_for_ntfs(ap)
-                        != checkpoint_fs::ntfs::fold_for_ntfs(bp)
-                    {
-                        return false;
-                    }
-                    let folds = if a_prefix == b_prefix {
-                        dir_proven_folds(&a_prefix)
-                    } else {
-                        dir_proven_folds(&a_prefix) || dir_proven_folds(&b_prefix)
-                    };
-                    if !folds {
-                        return false;
-                    }
-                }
-                if !a_prefix.is_empty() {
-                    a_prefix.push('/');
-                    b_prefix.push('/');
-                }
-                a_prefix.push_str(ap);
-                b_prefix.push_str(bp);
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
     }
 }
 

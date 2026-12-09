@@ -32,7 +32,6 @@ impl<'a> NameResolver<'a> {
 
     pub fn clear(&mut self) {
         self.listings.clear();
-        self.authority.clear_dir_probes();
     }
 
     pub fn resolve(&mut self, rel: &str) -> Result<ResolvedPath, CheckpointError> {
@@ -629,6 +628,14 @@ mod tests {
     use super::*;
     use checkpoint_fs::NameSemantics;
 
+    /// A whole volume proven to fold case (the resolver's folding branch).
+    const FOLDING: NameSemantics = NameSemantics {
+        case_insensitive: true,
+        ntfs_names: false,
+        uncertain: false,
+        may_fold_case: false,
+    };
+
     fn with_tree(test: &str, run: impl FnOnce(&std::path::Path, LiveTreeAuthority)) {
         let root =
             std::env::temp_dir().join(format!("ckpt-resolve-names-{test}-{}", std::process::id()));
@@ -680,15 +687,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_fold_alias_below_a_posix_root_refuses_before_capture() {
+    fn a_full_fold_alias_on_a_folding_volume_refuses_before_capture() {
         with_tree("full-fold", |root, mut authority| {
-            authority.names = NameSemantics::default();
+            authority.names = FOLDING;
             std::fs::create_dir(root.join("Selected")).unwrap();
             std::fs::write(root.join("Selected/Straße"), b"original").unwrap();
             std::fs::hard_link(root.join("Selected/Straße"), root.join("Selected/STRASSE"))
                 .unwrap();
             assert_ne!(fold_for_ntfs("Straße"), fold_for_ntfs("STRASSE"));
-            authority.set_dir_folds("Selected", true);
             let mut resolver = NameResolver::new(&authority);
             resolver
                 .listings
@@ -724,11 +730,11 @@ mod tests {
 
     #[test]
     fn resolve_undo_paths_matches_folded_spellings_and_refuses_ambiguity_or_aliases() {
-        with_tree("undo-paths", |root, authority| {
+        with_tree("undo-paths", |root, mut authority| {
+            authority.names = FOLDING;
             std::fs::create_dir_all(root.join("box/dir")).unwrap();
             std::fs::write(root.join("box/dir/new.txt"), b"created").unwrap();
             std::fs::hard_link(root.join("box/dir/new.txt"), root.join("box/dir/New.txt")).unwrap();
-            authority.set_dir_folds("box/dir", true);
 
             // `resolve_for_write` resolves parent components through the
             // folding listing while keeping the checkpoint's exact leaf name
@@ -794,7 +800,7 @@ mod tests {
             std::fs::write(root.join("box/new.txt"), b"created").unwrap();
             std::fs::hard_link(root.join("box/new.txt"), root.join("box/New.txt")).unwrap();
             std::fs::hard_link(root.join("box/new.txt"), root.join("box/NEW.txt")).unwrap();
-            authority.set_dir_folds("box", true);
+            authority.names = FOLDING;
             // Live listing has `new.txt`, `New.txt`, `NEW.txt`, while `nEw.txt`
             // resolves to the same inode via a fourth hardlink only in a real
             // folding FS; simulate a 2-candidate listing via `NameResolver`.
@@ -807,6 +813,7 @@ mod tests {
 
             // On a case-sensitive volume, `Dir/new.txt` never folds to `dir/new.txt`
             // (and absent `Dir` yields no undo target).
+            authority.names = NameSemantics::default();
             std::fs::create_dir(root.join("dir")).unwrap();
             std::fs::write(root.join("dir/new.txt"), b"untouched").unwrap();
             let cs = authority
@@ -832,28 +839,6 @@ mod tests {
                 .resolve_undo_paths(&["PROGRA~1/new.txt".into()])
                 .unwrap_err();
             assert_eq!(alias.code, "restore/rescue-name-unproven");
-        });
-    }
-
-    #[test]
-    fn name_resolver_clear_also_clears_cached_dir_probes() {
-        with_tree("clear-dir-probes", |root, authority| {
-            std::fs::create_dir_all(root.join("box")).unwrap();
-            // Seed a stale cached `dir_probes["box"] = true` (simulating a
-            // directory whose `+F` / `-F` state changed across a pause).
-            authority.seed_stale_dir_probe("box", true);
-            assert!(authority.dir_proven_folds("box"));
-            let mut resolver = NameResolver::new(&authority);
-            resolver.clear();
-            assert_eq!(
-                authority.probed_dir_count(),
-                0,
-                "NameResolver::clear must clear cached dir_probes"
-            );
-            assert!(
-                !authority.dir_proven_folds("box"),
-                "re-probing real CS box/ after NameResolver::clear must observe false"
-            );
         });
     }
 }

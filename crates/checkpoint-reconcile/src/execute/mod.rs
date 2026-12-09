@@ -314,7 +314,6 @@ fn confirm_plan_impl(
     clear_blocking_dirs: bool,
     prune_dirs: bool,
 ) -> Result<ConsentToken, CheckpointError> {
-    authority.clear_dir_probes();
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
     let (announcement, _, _) = build_announcement(
@@ -480,7 +479,6 @@ fn execute_restore_impl<S: RescueSink>(
     let prune_dirs = prune_empty_dirs(ctx);
     #[cfg(target_os = "macos")]
     authority.require_apfs_restore_destination()?;
-    authority.clear_dir_probes();
 
     // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved
@@ -524,7 +522,6 @@ fn execute_restore_impl<S: RescueSink>(
     // preflight refuses the plan.
     let control = args.held_control();
     checkpoint_format::seam::pause_point("restore:guard-held-before-admission");
-    authority.clear_dir_probes();
     let existing = match control {
         Some(control) => inspect_intent_at(control),
         None => args.inspect(),
@@ -758,7 +755,6 @@ fn execute_restore_impl<S: RescueSink>(
             &[]
         };
         let doomed = listed_deletes(site.apfs, husk_targets);
-        authority.clear_dir_probes();
         let (emptied_for_husks, _kept_derive) =
             crate::describe::derive_emptied_directories(authority, &doomed, &plan.entries)
                 .map_err(|e| {
@@ -775,7 +771,6 @@ fn execute_restore_impl<S: RescueSink>(
         // ONLY AFTER THE TREE HAS BEEN LOOKED AT AGAIN AND AGREES WITH THE PLAN.
         if ctx.supersede.is_some() {
             checkpoint_format::seam::pause_point("restore:written-before-verify");
-            authority.clear_dir_probes();
             verify::verify_outcome(&site)?;
         }
 

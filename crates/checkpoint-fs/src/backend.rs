@@ -340,25 +340,6 @@ pub enum DirSemanticsProbe {
     Unreadable,
 }
 
-impl DirSemanticsProbe {
-    /// Fail-closed boundary check: unreadable directories fold boundaries.
-    pub fn folds_boundaries(self) -> bool {
-        match self {
-            Self::Dir(sem) => sem.folds_boundaries(),
-            Self::NotDir => false,
-            Self::Unreadable => true,
-        }
-    }
-
-    /// Proven-only matching/verification check: never folds unless proven.
-    pub fn is_proven_case_insensitive(self) -> bool {
-        match self {
-            Self::Dir(sem) => sem.is_proven_case_insensitive(),
-            Self::NotDir | Self::Unreadable => false,
-        }
-    }
-}
-
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.
 /// Windows returns `Ok(None)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

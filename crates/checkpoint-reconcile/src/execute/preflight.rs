@@ -108,30 +108,11 @@ pub(crate) fn known_refusals(
     known_refusals_for(announcement, case_insensitive, apfs, false)
 }
 
-#[cfg(test)]
 pub(crate) fn known_refusals_for(
     announcement: &Announcement,
     case_insensitive: bool,
     apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     aborting: bool,
-) -> Vec<KnownRefusal> {
-    known_refusals_with_dir_folding(
-        announcement,
-        case_insensitive,
-        false,
-        apfs,
-        aborting,
-        |_| case_insensitive,
-    )
-}
-
-fn known_refusals_with_dir_folding(
-    announcement: &Announcement,
-    case_insensitive: bool,
-    per_dir_folding: bool,
-    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
-    aborting: bool,
-    mut dir_proven_folds: impl FnMut(&str) -> bool,
 ) -> Vec<KnownRefusal> {
     let mut out = Vec::new();
     let mut push = |path: &str, kind: ErrorKind, code: &'static str, why: String| {
@@ -197,22 +178,21 @@ fn known_refusals_with_dir_folding(
             why.to_string(),
         );
     }
-    // On a case-insensitive destination or inside a proven `+F` directory,
-    // `README` (or `box/dir`) on the delete list clears the blocker of
-    // `readme/x` (or `box/Dir/a.txt`), checked component-by-component.
-    let deleted_paths = || announcement.deletes.iter().map(|row| row.path.as_str());
-    let index_folded = apfs.is_none() && (case_insensitive || per_dir_folding);
-    let exact_deleted: std::collections::HashSet<&str> = deleted_paths().collect();
-    let mut folded_deleted: std::collections::HashMap<String, Vec<&str>> =
-        std::collections::HashMap::new();
-    if index_folded {
-        for path in deleted_paths() {
-            folded_deleted
-                .entry(checkpoint_fs::ntfs::fold_for_ntfs(path))
-                .or_default()
-                .push(path);
+    // On a case-insensitive destination `README` on the delete list clears the
+    // blocker of `readme/x`: the names are compared under NTFS's fold.
+    let key = |path: &str| -> String {
+        if case_insensitive {
+            checkpoint_fs::ntfs::fold_for_ntfs(path)
+        } else {
+            path.to_string()
         }
-    }
+    };
+    let deleted_paths = || announcement.deletes.iter().map(|row| row.path.as_str());
+    let deleted: std::collections::HashSet<String> = if apfs.is_none() {
+        deleted_paths().map(key).collect()
+    } else {
+        deleted_paths().map(str::to_string).collect()
+    };
     let apfs_deletes = apfs.map(|policy| crate::apfs::ObservedPaths::new(policy, deleted_paths()));
     for row in &announcement.write_refused {
         match &row.kind {
@@ -240,32 +220,19 @@ fn known_refusals_with_dir_folding(
                 // by this restore when it is on the delete list; the write
                 // that follows then succeeds. Only a refusal no delete clears
                 // is raised here.
-                let cleared = row.path.match_indices('/').any(|(at, _)| {
-                    let parent = &row.path[..at];
-                    if let Some(paths) = &apfs_deletes {
-                        paths
-                            .find(parent)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|matched| exact_deleted.contains(matched.as_str()))
-                    } else if exact_deleted.contains(parent) {
-                        true
-                    } else if index_folded {
-                        folded_deleted
-                            .get(&checkpoint_fs::ntfs::fold_for_ntfs(parent))
-                            .is_some_and(|candidates| {
-                                candidates.iter().any(|del| {
-                                    crate::paths_fold_equal_with(
-                                        del,
-                                        parent,
-                                        &mut dir_proven_folds,
-                                    )
-                                })
+                let cleared = row
+                    .path
+                    .match_indices('/')
+                    .any(|(at, _)| {
+                        let parent = &row.path[..at];
+                        if let Some(paths) = &apfs_deletes {
+                            paths.find(parent).ok().flatten().is_some_and(|matched| {
+                                deleted.contains(&matched)
                             })
-                    } else {
-                        false
-                    }
-                });
+                        } else {
+                            deleted.contains(&key(parent))
+                        }
+                    });
                 if !cleared {
                     push(
                         &row.path,
@@ -327,17 +294,14 @@ pub(super) fn refuse_if_blocked_for(
     announcement: &Announcement,
     aborting: bool,
 ) -> Result<(), CheckpointError> {
-    // Case-insensitive where the destination filesystem says so (NTFS on
-    // Windows; FAT, exFAT, SMB, NTFS or per-directory `+F` on Linux: W24).
-    let whole_volume_ci = !authority.supports_per_dir_casefold()
-        && authority.name_semantics().is_proven_case_insensitive();
-    let known = known_refusals_with_dir_folding(
+    // Case-insensitive where the whole destination volume is proven to fold
+    // (NTFS on Windows; FAT, exFAT, SMB or NTFS on Linux: W24). A folding
+    // directory on a per-directory casefold filesystem refused the plan.
+    let known = known_refusals_for(
         announcement,
-        whole_volume_ci,
-        authority.can_probe_subdirs(),
+        authority.proven_case_insensitive(),
         authority.apfs_names(),
         aborting,
-        |dir| authority.dir_proven_folds(dir),
     );
     if !known.is_empty() {
         return Err(known_refusal_error(&known));
@@ -742,39 +706,5 @@ mod tests {
             "{}",
             abort[0].why
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn preflight_clears_file_to_dir_swap_in_folding_subdir_under_cs_root() {
-        let base = std::env::temp_dir().join(format!(
-            "ckpt-preflight-fold-subdir-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("box")).unwrap();
-        std::fs::write(base.join("box/dir"), b"plain file\n").unwrap();
-        let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
-        let authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
-        authority.set_dir_folds("box", true);
-
-        let mut a = Announcement::default();
-        a.deletes.push(delete_row("box/dir"));
-        a.write_refused.push(RefusedWrite {
-            path: "box/Dir/a.txt".into(),
-            kind: RefusalKind::StructuralRefusal(CheckpointError::new(
-                ErrorKind::Refusal,
-                "fs/type-mismatch",
-                "\"box/Dir/a.txt\": expected directory, found non-directory component",
-                JsonObject::new(),
-            )),
-        });
-        let res = refuse_if_blocked_for(&authority, &a, false);
-        let _ = std::fs::remove_dir_all(&base);
-        res.expect("deleting box/dir in folding box/ must clear box/Dir/a.txt type-mismatch");
     }
 }

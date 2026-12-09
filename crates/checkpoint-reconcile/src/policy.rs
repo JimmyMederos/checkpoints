@@ -76,17 +76,6 @@ pub struct ReconcilePolicy {
     /// is judged by folded boundaries. Filled by the caller for the paths it
     /// matters for ([`boundary_differs_by_case`]).
     pub folding_dirs: Vec<String>,
-    /// Root-relative directories PROVEN to fold their own immediate children
-    /// for destination matching (never merely `uncertain` or `may_fold_case`,
-    /// and never inherited across a case-sensitive child directory). Filled by
-    /// the caller only for directories where manifest and destination names
-    /// actually differ by case.
-    pub destination_folding_dirs: Vec<String>,
-    /// Root-relative directories PROVEN to fold their own immediate children
-    /// (or newly created directories whose nearest existing ancestor folds)
-    /// for manifest case-collision checks on per-directory-casefold
-    /// filesystems. Filled by the caller only when candidate collisions exist.
-    pub collision_folding_dirs: Vec<String>,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -114,8 +103,6 @@ impl Default for ReconcilePolicy {
             fold_boundaries: cfg!(windows),
             refuse_aliases: cfg!(windows),
             folding_dirs: Vec::new(),
-            destination_folding_dirs: Vec::new(),
-            collision_folding_dirs: Vec::new(),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
@@ -141,9 +128,9 @@ impl ReconcilePolicy {
 
     /// Set the name rules from a held restore destination. Native APFS uses
     /// its component policy. On filesystems with per-directory casefold flags
-    /// (Linux ext4/f2fs/tmpfs/bcachefs), even a `+F` root can contain `-F`
-    /// children, so `fold_destination_dirs` stays `false` and the caller
-    /// populates [`Self::destination_folding_dirs`] per differing parent.
+    /// (Linux ext4/f2fs/tmpfs/bcachefs) names compare exactly: a restore that
+    /// touches a folding directory there, the root included, is refused by
+    /// [`crate::casefold_guard`] (#136).
     pub fn for_live_destination(self, authority: &crate::LiveTreeAuthority) -> Self {
         let mut policy = Self {
             apfs_names: authority.apfs_names(),

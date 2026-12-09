@@ -1,0 +1,374 @@
+//! Refuse a restore whose outcome would depend on a case rule this engine
+//! cannot hold for the whole destination (docs/HAZARDS.md W24, issue #136).
+//!
+//! Off APFS, a restore folds names only where the WHOLE volume is proven to
+//! fold (NTFS, FAT, exFAT, SMB, a case probe that saw it) and compares them
+//! exactly where the whole volume is proven exact. Two kinds of destination
+//! are neither:
+//!
+//! - **Per-directory flags** (Linux ext4, f2fs, tmpfs, bcachefs): every
+//!   directory carries its own `FS_CASEFOLD_FL` (`chattr +F`), so a `+F`
+//!   directory can sit under a case-sensitive root and a `-F` one inside a
+//!   `+F` parent. The plan compares names exactly there. Every directory the
+//!   plan touches (the scope roots, the parents of every planned write and
+//!   delete, which are also the rescue's required paths, and every ancestor
+//!   up to the root) must be proven exact. A `+F` directory or one that cannot
+//!   be asked refuses, naming that directory.
+//! - **Unproven** (an `uncertain` root such as 9p or NFS, or a
+//!   `may_fold_case` root such as xfs `ascii-ci` or an overlay whose case
+//!   probe had nothing to answer with): the plan compares exactly, which is
+//!   right only if two spellings of one name never meet. A planned write or
+//!   delete whose path (or an ancestor directory of it) has a case variant
+//!   among the selected checkpoint paths, the observed destination paths or
+//!   the other planned changes refuses, naming the directory and both
+//!   spellings. No directory is probed: the answer could not be trusted.
+//!
+//! A plan with no changes is never refused: nothing it does depends on a
+//! case rule.
+//!
+//! Cost: nothing for a plan with no changes, nothing on APFS, on a proven case-insensitive volume, or on a
+//! proven exact one without per-directory flags (btrfs, ramfs, a probed xfs).
+//! On a per-directory filesystem, one probe (a no-follow walk to the
+//! directory, `fstatfs` and `FS_IOC_GETFLAGS`) per distinct existing
+//! directory on the paths from the root to each planned change and scope
+//! root; the root itself is answered from the held handle. Directories below
+//! one that does not exist are not probed. An unproven root costs one fold
+//! per path component of the planned changes and the context paths.
+//!
+//! The check runs while the plan is made, before consent, rescue or any
+//! change. A directory flipped to `+F` afterwards is caught where it matters
+//! most by the live boundary guard ([`crate::LiveTreeAuthority::folds_under`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::ntfs::fold_for_ntfs;
+use checkpoint_fs::{DirSemanticsProbe, NameSemantics};
+
+use crate::manifest::{TreeManifest, TreeObservation};
+use crate::plan::Effect;
+use crate::LiveTreeAuthority;
+
+/// The refusal code.
+pub const CODE: &str = "restore/per-dir-casefold-unsupported";
+
+/// Where proper support is tracked.
+pub const TRACKING_ISSUE: &str = "https://github.com/JimmyMederos/checkpoints/issues/136";
+
+/// How the destination root's case rule reaches the rest of the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationCaseRule {
+    /// One proven rule for the whole volume (APFS through its own policy,
+    /// NTFS/FAT/exFAT/SMB, btrfs, ramfs, a probed xfs or zfs): nothing to ask.
+    Uniform,
+    /// Every directory carries its own casefold flag (ext4, f2fs, tmpfs,
+    /// bcachefs).
+    PerDirectory,
+    /// The root could not prove its rule (`uncertain` or `may_fold_case`).
+    Unproven,
+}
+
+impl DestinationCaseRule {
+    /// The rule for a root with these semantics.
+    pub fn of(names: NameSemantics, per_dir_casefold: bool, apfs: bool) -> Self {
+        if apfs {
+            Self::Uniform
+        } else if per_dir_casefold {
+            Self::PerDirectory
+        } else if names.is_proven_case_insensitive() {
+            Self::Uniform
+        } else if names.uncertain || names.may_fold_case {
+            Self::Unproven
+        } else {
+            Self::Uniform
+        }
+    }
+}
+
+/// Why a restore was refused (before it is rendered as an error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaseRuleRefusal {
+    /// This directory (root-relative, `""` for the root) folds case on its
+    /// own.
+    FoldingDirectory(String),
+    /// This directory could not be asked.
+    UnreadableDirectory(String),
+    /// On an unproven root, these two spellings of one name meet in `dir`.
+    UnprovenVariants { dir: String, spellings: [String; 2] },
+}
+
+impl CaseRuleRefusal {
+    fn dir(&self) -> &str {
+        match self {
+            Self::FoldingDirectory(dir) | Self::UnreadableDirectory(dir) => dir,
+            Self::UnprovenVariants { dir, .. } => dir,
+        }
+    }
+
+    /// The refusal, naming the directory under `root`.
+    pub fn to_error(&self, root: &std::path::Path) -> CheckpointError {
+        let dir = self.dir();
+        let shown = if dir.is_empty() {
+            root.display().to_string()
+        } else {
+            root.join(dir).display().to_string()
+        };
+        let (reason, why) = match self {
+            Self::FoldingDirectory(_) => (
+                "casefold-directory",
+                format!(
+                    "{shown} is a case-insensitive (casefold, `chattr +F`) directory on a \
+                     filesystem where each directory has its own case rule, and this restore \
+                     changes paths there"
+                ),
+            ),
+            Self::UnreadableDirectory(_) => (
+                "unreadable-directory",
+                format!(
+                    "{shown} could not be checked for its case rule on a filesystem where each \
+                     directory has its own case rule, and this restore changes paths there"
+                ),
+            ),
+            Self::UnprovenVariants { spellings, .. } => (
+                "case-folding-unproven",
+                format!(
+                    "this filesystem may treat names that differ only by case as one name and \
+                     cannot be asked, and this restore changes {:?} where {:?} also exists in \
+                     {shown}",
+                    spellings[0], spellings[1]
+                ),
+            ),
+        };
+        let mut detail = JsonObject::from([
+            ("directory", JsonValue::from(dir)),
+            ("reason", JsonValue::from(reason)),
+            ("issue", JsonValue::from(TRACKING_ISSUE)),
+            (
+                "hint",
+                JsonValue::from(
+                    "restore into a directory whose case rule is the same as the whole volume's \
+                     (for example remove the casefold flag with `chattr -F` on an empty \
+                     directory), or onto a filesystem that is case-sensitive or \
+                     case-insensitive throughout",
+                ),
+            ),
+        ]);
+        if let Self::UnprovenVariants { spellings, .. } = self {
+            detail.set(
+                "paths",
+                JsonValue::Array(
+                    spellings
+                        .iter()
+                        .map(|s| JsonValue::from(s.as_str()))
+                        .collect(),
+                ),
+            );
+        }
+        refusal(
+            CODE,
+            format!(
+                "{why}. Restores that depend on per-directory or unconfirmed case folding are not \
+                 supported yet (see {TRACKING_ISSUE}). Nothing was changed"
+            ),
+            detail,
+        )
+    }
+}
+
+/// Every directory on the way from the root to each planned change's parent
+/// and to each scope root, the root (`""`) included, shallowest first.
+pub fn touched_dirs<'a>(
+    effect_paths: impl IntoIterator<Item = &'a str>,
+    scope_roots: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut dirs: BTreeSet<(usize, String)> = BTreeSet::new();
+    dirs.insert((0, String::new()));
+    let mut add_with_ancestors = |dir: &str| {
+        let dir = dir.trim_matches('/');
+        if dir.is_empty() {
+            return;
+        }
+        for (depth, (at, _)) in dir
+            .match_indices('/')
+            .chain(std::iter::once((dir.len(), "")))
+            .enumerate()
+        {
+            dirs.insert((depth + 1, dir[..at].to_string()));
+        }
+    };
+    for path in effect_paths {
+        if let Some((parent, _)) = path.trim_matches('/').rsplit_once('/') {
+            add_with_ancestors(parent);
+        }
+    }
+    for root in scope_roots {
+        add_with_ancestors(root);
+    }
+    dirs.into_iter().map(|(_, dir)| dir).collect()
+}
+
+/// Check every touched directory on a per-directory filesystem: the root by
+/// its held answer, every other EXISTING one by `probe`, shallowest first.
+/// Directories below one that does not exist are skipped (they do not exist
+/// either, and are created under the last existing directory's rule).
+pub fn check_per_directory(
+    root_names: NameSemantics,
+    dirs: &[String],
+    probe: &mut dyn FnMut(&str) -> DirSemanticsProbe,
+) -> Result<(), CaseRuleRefusal> {
+    let mut missing: HashSet<&str> = HashSet::new();
+    for dir in dirs {
+        if dir.is_empty() {
+            if root_names.folds_boundaries() {
+                return Err(CaseRuleRefusal::FoldingDirectory(String::new()));
+            }
+            continue;
+        }
+        let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if missing.contains(parent) {
+            missing.insert(dir);
+            continue;
+        }
+        match probe(dir) {
+            DirSemanticsProbe::Dir(sem) if sem.folds_boundaries() => {
+                return Err(CaseRuleRefusal::FoldingDirectory(dir.clone()));
+            }
+            DirSemanticsProbe::Dir(_) => {}
+            DirSemanticsProbe::NotDir => {
+                missing.insert(dir);
+            }
+            DirSemanticsProbe::Unreadable => {
+                return Err(CaseRuleRefusal::UnreadableDirectory(dir.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// On an unproven root: refuse when a planned change's path, or one of its
+/// ancestor directories, has a case variant (under NTFS's fold, which
+/// covers xfs `ascii-ci`'s ASCII fold) among the planned changes and
+/// `context_paths`. Pure: nothing is probed.
+pub fn check_unproven<'a>(
+    effect_paths: &[&'a str],
+    context_paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), CaseRuleRefusal> {
+    // folded prefix -> every exact spelling of it.
+    let mut spellings: BTreeMap<String, BTreeSet<&'a str>> = BTreeMap::new();
+    for path in effect_paths.iter().copied().chain(context_paths) {
+        for (folded, exact) in folded_prefixes(path) {
+            spellings.entry(folded).or_default().insert(exact);
+        }
+    }
+    for path in effect_paths {
+        for (folded, mine) in folded_prefixes(path) {
+            if let Some(other) = spellings
+                .get(&folded)
+                .and_then(|set| set.iter().find(|spelling| **spelling != mine))
+            {
+                let dir = mine.rsplit_once('/').map_or("", |(parent, _)| parent);
+                return Err(CaseRuleRefusal::UnprovenVariants {
+                    dir: dir.to_string(),
+                    spellings: [mine.to_string(), other.to_string()],
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every component prefix of `path` (`a`, `a/b`, `a/b/c`), folded component
+/// by component, beside its exact spelling.
+fn folded_prefixes(path: &str) -> Vec<(String, &str)> {
+    let path = path.trim_matches('/');
+    let mut out = Vec::new();
+    let mut folded = String::with_capacity(path.len());
+    let mut start = 0;
+    for end in path
+        .match_indices('/')
+        .map(|(at, _)| at)
+        .chain(std::iter::once(path.len()))
+    {
+        if !folded.is_empty() {
+            folded.push('/');
+        }
+        folded.push_str(&fold_for_ntfs(&path[start..end]));
+        out.push((folded.clone(), &path[..end]));
+        start = end + 1;
+    }
+    out
+}
+
+/// The check for one plan, decided by the rule.
+pub fn check_case_rule<'a>(
+    rule: DestinationCaseRule,
+    root_names: NameSemantics,
+    effect_paths: &[&'a str],
+    scope_roots: &[&'a str],
+    context_paths: impl IntoIterator<Item = &'a str>,
+    probe: &mut dyn FnMut(&str) -> DirSemanticsProbe,
+) -> Result<(), CaseRuleRefusal> {
+    if effect_paths.is_empty() {
+        // Nothing is written, rescued or deleted: no case rule can change
+        // the outcome.
+        return Ok(());
+    }
+    match rule {
+        DestinationCaseRule::Uniform => Ok(()),
+        DestinationCaseRule::PerDirectory => check_per_directory(
+            root_names,
+            &touched_dirs(effect_paths.iter().copied(), scope_roots.iter().copied()),
+            probe,
+        ),
+        DestinationCaseRule::Unproven => check_unproven(effect_paths, context_paths),
+    }
+}
+
+/// Refuse a planned restore onto `authority` whose outcome would depend on
+/// per-directory or unconfirmed case folding. `scope_roots` is the selection
+/// as spelled on disk and `selection` as spelled in the checkpoint (`None`
+/// for the whole root); `source` is the checkpoint and `dest` the
+/// observation the plan was made from.
+pub fn refuse_unsupported_case_rule(
+    authority: &LiveTreeAuthority,
+    effects: &[Effect],
+    scope_roots: Option<&[String]>,
+    selection: Option<&[String]>,
+    source: &TreeManifest,
+    dest: &TreeObservation,
+) -> Result<(), CheckpointError> {
+    let rule = DestinationCaseRule::of(
+        authority.name_semantics(),
+        authority.supports_per_dir_casefold(),
+        authority.apfs_names().is_some(),
+    );
+    if rule == DestinationCaseRule::Uniform {
+        return Ok(());
+    }
+    let effect_paths: Vec<&str> = effects.iter().map(Effect::path).collect();
+    let roots: Vec<&str> = scope_roots
+        .map(|selectors| selectors.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let selected = source
+        .entries()
+        .iter()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            selection
+                .is_none_or(|selectors| checkpoint_capture::in_selection_for(selectors, path, None))
+        });
+    let observed = dest.entries.iter().map(|entry| entry.path());
+    check_case_rule(
+        rule,
+        authority.name_semantics(),
+        &effect_paths,
+        &roots,
+        selected.chain(observed),
+        &mut |dir| authority.probe_dir(dir),
+    )
+    .map_err(|refused| refused.to_error(authority.root_real()))
+}
+
+#[cfg(test)]
+#[path = "casefold_guard_tests.rs"]
+mod tests;

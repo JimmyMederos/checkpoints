@@ -1,9 +1,7 @@
-//! Case-folding manifest collision detection (whole-volume and per-directory).
-
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! Case-folding manifest collision detection for a whole-volume
+//! case-insensitive destination.
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_fs::ntfs::fold_for_ntfs;
 
 /// One way two manifest paths cannot both exist on a case-insensitive
 /// destination, or cannot come back from it as they went in.
@@ -55,50 +53,29 @@ impl Collision {
     }
 }
 
-/// Every collision among `paths` once the whole destination folds case the way
-/// NTFS does (`checkpoint_fs::ntfs::fold_for_ntfs`, per code point).
+/// Every collision among `paths` once the destination folds case the way NTFS
+/// does (`checkpoint_fs::ntfs::fold_for_ntfs`, per code point, so the fold of
+/// a path is the fold of its components joined). Pure and independent of the
+/// order of `paths`: ties break on the spelling, and a directory is shown by
+/// the least entry path below it.
+///
+/// Three kinds (docs/HAZARDS.md W8): two entries with one folded path; an
+/// entry whose folded path is the folded ancestor directory of another entry
+/// (`Foo` and `foo/bar`: one name as both a file and a directory); and one
+/// directory spelled two ways (`Dir/x` and `dir/y`: NTFS merges the two, so
+/// `dir/y` would come back as `Dir/y` and the tree would not round-trip).
+/// Directories are implicit in a manifest, so they are read off the entry
+/// paths.
 pub(super) fn case_collisions(paths: &[&str]) -> Vec<Collision> {
-    collisions_with_key(paths, fold_for_ntfs)
-}
-
-/// Collisions among `paths` when ONLY directories in `folding_dirs` (exact
-/// root-relative spellings, `""` for the root) fold their immediate children.
-/// Component by component: a `-F` child inside a `+F` parent does NOT inherit
-/// folding.
-pub(super) fn case_collisions_for_dirs(paths: &[&str], folding_dirs: &[String]) -> Vec<Collision> {
-    if folding_dirs.is_empty() {
-        return Vec::new();
-    }
-    let folding: HashSet<&str> = folding_dirs.iter().map(String::as_str).collect();
-    collisions_with_key(paths, |path| key_for_folding_dirs(path, &folding))
-}
-
-fn key_for_folding_dirs(path: &str, folding: &HashSet<&str>) -> String {
-    let mut key = String::with_capacity(path.len());
-    let mut exact_prefix = String::new();
-    for (idx, part) in path.split('/').enumerate() {
-        if idx > 0 {
-            key.push('/');
-        }
-        if folding.contains(exact_prefix.as_str()) {
-            key.push_str(&fold_for_ntfs(part));
-        } else {
-            key.push_str(part);
-        }
-        if !exact_prefix.is_empty() {
-            exact_prefix.push('/');
-        }
-        exact_prefix.push_str(part);
-    }
-    key
-}
-
-fn collisions_with_key(paths: &[&str], key_of: impl Fn(&str) -> String) -> Vec<Collision> {
+    use std::collections::BTreeMap;
     let mut out: Vec<Collision> = Vec::new();
 
-    // File and file: the same key. One row per ADJACENT equal pair in
-    // (key, spelling) order.
-    let mut folded: Vec<(String, &str)> = paths.iter().map(|p| (key_of(p), *p)).collect();
+    // File and file: the same folded whole path. One row per ADJACENT equal
+    // pair in (folded, spelling) order.
+    let mut folded: Vec<(String, &str)> = paths
+        .iter()
+        .map(|p| (checkpoint_fs::ntfs::fold_for_ntfs(p), *p))
+        .collect();
     folded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
     for pair in folded.windows(2) {
         if pair[0].0 == pair[1].0 {
@@ -110,7 +87,8 @@ fn collisions_with_key(paths: &[&str], key_of: impl Fn(&str) -> String) -> Vec<C
         }
     }
 
-    // Every directory the entries imply: key -> spelling -> least entry below it.
+    // Every directory the entries imply: folded -> spelling -> least entry
+    // path below it.
     let mut dirs: BTreeMap<String, BTreeMap<&str, &str>> = BTreeMap::new();
     for path in paths {
         let mut end = 0;
@@ -118,7 +96,7 @@ fn collisions_with_key(paths: &[&str], key_of: impl Fn(&str) -> String) -> Vec<C
             end += at;
             let spelling = &path[..end];
             let below = dirs
-                .entry(key_of(spelling))
+                .entry(checkpoint_fs::ntfs::fold_for_ntfs(spelling))
                 .or_default()
                 .entry(spelling)
                 .or_insert(path);
@@ -142,6 +120,7 @@ fn collisions_with_key(paths: &[&str], key_of: impl Fn(&str) -> String) -> Vec<C
     // File and directory: an entry named like a directory some entry sits in.
     for (fold, path) in &folded {
         if let Some(spellings) = dirs.get(fold) {
+            // The least spelling's least entry stands for the directory.
             if let Some(below) = spellings.values().next() {
                 out.push(Collision {
                     kind: CollisionKind::FileDirectory,
@@ -151,52 +130,7 @@ fn collisions_with_key(paths: &[&str], key_of: impl Fn(&str) -> String) -> Vec<C
             }
         }
     }
-    out
-}
-
-/// Parent directories (root-relative, `""` for the root) that could affect
-/// case-collision outcomes on a per-directory-casefold filesystem.
-///
-/// Returns an empty list whenever no two manifest paths collide even under
-/// whole-volume NTFS folding, so ordinary manifests make ZERO directory probes.
-pub fn candidate_collision_parents(paths: &[&str]) -> Vec<String> {
-    let mut file_groups: HashMap<String, Vec<&str>> = HashMap::with_capacity(paths.len());
-    let mut dir_groups: HashMap<String, HashSet<&str>> = HashMap::new();
-    for &path in paths {
-        file_groups
-            .entry(fold_for_ntfs(path))
-            .or_default()
-            .push(path);
-        for (at, _) in path.match_indices('/') {
-            let dir = &path[..at];
-            dir_groups
-                .entry(fold_for_ntfs(dir))
-                .or_default()
-                .insert(dir);
-        }
-    }
-    let mut parents = HashSet::new();
-    let mut push_parents = |rel: &str| {
-        parents.insert(String::new());
-        for (at, _) in rel.match_indices('/') {
-            parents.insert(rel[..at].to_string());
-        }
-    };
-    for (fold, group) in &file_groups {
-        if group.len() > 1 || dir_groups.contains_key(fold) {
-            for &path in group {
-                push_parents(path);
-            }
-        }
-    }
-    for (fold, spellings) in &dir_groups {
-        if spellings.len() > 1 || file_groups.contains_key(fold) {
-            for &dir in spellings {
-                push_parents(dir);
-            }
-        }
-    }
-    let mut out: Vec<String> = parents.into_iter().collect();
-    out.sort();
+    // Each phase above emits in folded order and the phases run in a fixed
+    // order, so the rows are already in one order whatever the input order.
     out
 }

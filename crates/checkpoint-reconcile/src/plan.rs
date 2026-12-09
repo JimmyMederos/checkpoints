@@ -74,8 +74,7 @@ use crate::text::utf16_cmp;
 mod collisions;
 mod destination;
 use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
-pub use collisions::candidate_collision_parents;
-use collisions::{case_collisions, case_collisions_for_dirs, Collision};
+use collisions::{case_collisions, Collision};
 pub use destination::DestinationMatcher;
 
 /// Kind of an on-disk entry as the plan reports it (`"file"` / `"link"`,
@@ -544,19 +543,12 @@ pub fn plan_reconcile_with_scoped_undo(
         }
     }
 
-    // --- case-insensitive destinations (or proven folding directories on
-    // per-directory-casefold filesystems) cannot hold manifest paths that fold
+    // --- case-insensitive destinations cannot hold manifest paths that fold
     // to the same name. The fold is NTFS's, per code point (see
     // `checkpoint_fs::ntfs::fold_for_ntfs`): `str::to_lowercase` is not it.
-    if policy.apfs_names.is_none()
-        && (policy.case_insensitive || !policy.collision_folding_dirs.is_empty())
-    {
+    if policy.apfs_names.is_none() && policy.case_insensitive {
         let paths: Vec<&str> = admitted_paths().collect();
-        let collisions = if policy.case_insensitive {
-            case_collisions(&paths)
-        } else {
-            case_collisions_for_dirs(&paths, &policy.collision_folding_dirs)
-        };
+        let collisions = case_collisions(&paths);
         if !collisions.is_empty() {
             let shown: Vec<String> = collisions
                 .iter()
