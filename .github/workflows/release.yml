@@ -156,6 +156,39 @@ jobs:
           if CKPT_INSTALL_DIR="$blocked" sh scripts/install.sh; then echo "installed over a directory" >&2; exit 1; fi
           test -d "$blocked/ckpt"
           if [ -n "$(ls -A "$blocked/ckpt")" ]; then echo "binary moved into the directory" >&2; exit 1; fi
+          # Refuse the second rename only after observing the new ckpt.
+          fixture="$RUNNER_TEMP/install-mv-fixture"
+          mkdir -p "$fixture"
+          CKPT_TEST_REAL_MV=$(command -v mv)
+          CKPT_TEST_NEW_CKPT="$RUNNER_TEMP/ckpt-$TARGET/ckpt"
+          export CKPT_TEST_REAL_MV CKPT_TEST_NEW_CKPT
+          cat > "$fixture/mv" <<'EOF'
+          #!/bin/sh
+          case "$2" in
+              *.old) ;;
+              */.checkpoint-recover.installing.*)
+                  if cmp -s "$CKPT_TEST_NEW_CKPT" "$CKPT_INSTALL_DIR/ckpt"; then
+                      touch "$CKPT_INSTALL_DIR/second-rename-attempted"
+                  fi
+                  exit 1
+                  ;;
+          esac
+          exec "$CKPT_TEST_REAL_MV" "$@"
+          EOF
+          chmod +x "$fixture/mv"
+          for cmd in ckpt checkpoint-recover; do
+            printf 'old %s\n' "$cmd" > "$fixture/$cmd.old"
+            cp "$fixture/$cmd.old" "$dir/$cmd"
+          done
+          if PATH="$fixture:$PATH" sh scripts/install.sh; then echo "upgrade succeeded after a refused rename" >&2; exit 1; fi
+          test -f "$dir/second-rename-attempted"
+          cmp "$fixture/ckpt.old" "$dir/ckpt"
+          cmp "$fixture/checkpoint-recover.old" "$dir/checkpoint-recover"
+          first="$RUNNER_TEMP/install test rollback first"
+          if CKPT_INSTALL_DIR="$first" PATH="$fixture:$PATH" sh scripts/install.sh; then echo "first install succeeded after a refused rename" >&2; exit 1; fi
+          test -f "$first/second-rename-attempted"
+          test ! -e "$first/ckpt"
+          test ! -e "$first/checkpoint-recover"
       - name: Installer test, PowerShell 7 (unpublished archive)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -169,9 +202,27 @@ jobs:
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           # A second run swaps the existing commands in place.
+          $staleBackup = Join-Path $dir 'ckpt.exe.old-test'
+          Copy-Item -LiteralPath (Join-Path $dir 'ckpt.exe') -Destination $staleBackup
           ./scripts/install.ps1
+          if (Test-Path -LiteralPath $staleBackup) { throw "stale backup was left behind" }
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Deny delete sharing on the second command so the first must roll back.
+          $ckpt = Join-Path $dir 'ckpt.exe'
+          $recover = Join-Path $dir 'checkpoint-recover.exe'
+          [IO.File]::WriteAllText($ckpt, 'old ckpt')
+          [IO.File]::WriteAllText($recover, 'old checkpoint-recover')
+          $held = [IO.File]::Open($recover, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+          try {
+            $run = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList '-NoProfile', '-NonInteractive', '-File', './scripts/install.ps1' -NoNewWindow -Wait -PassThru
+            if ($run.ExitCode -eq 0) { throw "upgrade succeeded with checkpoint-recover.exe locked" }
+          } finally {
+            $held.Dispose()
+          }
+          if ([IO.File]::ReadAllText($ckpt) -cne 'old ckpt' -or [IO.File]::ReadAllText($recover) -cne 'old checkpoint-recover') {
+            throw "the failed upgrade changed an installed command"
+          }
           # Without a checksum listing, nothing is installed.
           $env:CKPT_SHA256SUMS = ''
           $refused = $false
@@ -191,26 +242,44 @@ jobs:
         shell: powershell
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'install test 5'
-          # An existing user PATH with an unexpanded variable and a trailing
-          # separator; both must survive the update exactly.
-          $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-          $seed = '%USERPROFILE%\ckpt-path-probe;C:\ckpt-path-probe-2\'
-          $key.SetValue('Path', $seed, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-          # A user variable the installer must not touch while it notifies.
-          $key.SetValue('CKPT_INSTALL_NOTIFY', 'keep', [Microsoft.Win32.RegistryValueKind]::String)
           $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
           $env:CKPT_SHA256SUMS = '${{ steps.package.outputs.sums }}'
           $env:CKPT_INSTALL_DIR = $dir
-          ./scripts/install.ps1
-          ./scripts/install.ps1
-          $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          $kind = $key.GetValueKind('Path')
-          $key.Close()
-          Write-Host "PATH after: $raw ($kind)"
-          if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "PATH lost its expandable type" }
-          if (-not $raw.StartsWith($seed)) { throw "PATH entries were rewritten" }
-          if (($raw -split ';' | Where-Object { $_ -eq $dir }).Count -ne 1) { throw "install folder not added exactly once" }
-          if ([Environment]::GetEnvironmentVariable('CKPT_INSTALL_NOTIFY', 'User') -ne 'keep') { throw "the PATH notification changed an unrelated user variable" }
+          $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+          $rawOption = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+          $expand = [Microsoft.Win32.RegistryValueKind]::ExpandString
+          $savedPath = $key.GetValue('Path', $null, $rawOption)
+          $savedNotify = $key.GetValue('CKPT_INSTALL_NOTIFY', $null, $rawOption)
+          if ($null -ne $savedPath) { $savedPathKind = $key.GetValueKind('Path') }
+          if ($null -ne $savedNotify) { $savedNotifyKind = $key.GetValueKind('CKPT_INSTALL_NOTIFY') }
+          try {
+            $key.DeleteValue('Path', $false)
+            $key.SetValue('CKPT_INSTALL_NOTIFY', 'keep', [Microsoft.Win32.RegistryValueKind]::String)
+            ./scripts/install.ps1
+            if ($key.GetValue('Path', '', $rawOption) -cne $dir -or $key.GetValueKind('Path') -ne $expand) {
+              throw "first install did not create an expandable user PATH"
+            }
+            # Preserve an existing expandable PATH and deduplicate its expanded entries.
+            $seed = '%USERPROFILE%\ckpt-path-probe;C:\ckpt-path-probe-2\'
+            $key.SetValue('Path', $seed, $expand)
+            ./scripts/install.ps1
+            if ($key.GetValue('Path', '', $rawOption) -cne "$seed;$dir" -or $key.GetValueKind('Path') -ne $expand) {
+              throw "the existing PATH text or type changed when appending the install directory"
+            }
+            $equivalentPath = $seed + ';%CKPT_INSTALL_DIR%\'
+            $key.SetValue('Path', $equivalentPath, $expand)
+            ./scripts/install.ps1
+            if ($key.GetValue('Path', '', $rawOption) -cne $equivalentPath -or $key.GetValueKind('Path') -ne $expand) {
+              throw "the installer duplicated a PATH entry after expansion"
+            }
+            if ([Environment]::GetEnvironmentVariable('CKPT_INSTALL_NOTIFY', 'User') -ne 'keep') { throw "the PATH notification changed an unrelated user variable" }
+          } finally {
+            if ($null -ne $savedPath) { $key.SetValue('Path', $savedPath, $savedPathKind) }
+            else { $key.DeleteValue('Path', $false) }
+            if ($null -ne $savedNotify) { $key.SetValue('CKPT_INSTALL_NOTIFY', $savedNotify, $savedNotifyKind) }
+            else { $key.DeleteValue('CKPT_INSTALL_NOTIFY', $false) }
+            $key.Close()
+          }
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Keep the archive for the release

@@ -12,9 +12,9 @@
 #
 # The archive is always checked against a SHA256SUMS listing before it is
 # unpacked. The new commands are copied beside the old ones and run once
-# (`ckpt --version`); only when that works are they moved over the installed
-# ones, so a failed install leaves the previous one as it was. The folder is
-# added to the user PATH without rewriting the entries already there.
+# (`ckpt --version`) before either is moved over an installed command. If a
+# replacement fails, the installer rolls back the changes to both commands.
+# The folder is added to the user PATH without rewriting existing entries.
 # Nothing needs administrator rights. Works in Windows PowerShell 5.1 and
 # PowerShell 7.
 
@@ -38,7 +38,7 @@ function Get-PathKey([string]$entry) {
 }
 
 function Add-ToUserPath([string]$dir) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     try {
         # The raw value, %VARIABLES% unexpanded, and its registry type, so
         # the existing entries are written back exactly as they were.
@@ -73,19 +73,28 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wP
     [void][CkptInstall.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 }
 
-# Put a staged file at its final name. An existing command is swapped in
-# one ReplaceFile call, so the working one stays until the new one is in
-# place (Move-Item -Force deletes the destination first). A first install
-# is a plain rename, which fails rather than overwrite a racing install.
-function Set-StagedFile([string]$staged, [string]$final) {
-    if (Test-Path -LiteralPath $final -PathType Container) {
-        throw "ckpt install: $final is a directory; move it away and run the installer again"
+# ReplaceFile can fail after renaming the original to its backup. Restore
+# that command as well as any commands whose replacements succeeded.
+function Restore-InstalledCommands($commands) {
+    $restored = $true
+    foreach ($command in $commands) {
+        try {
+            if ($command.HadOriginal) {
+                if (-not [IO.File]::Exists($command.Final)) {
+                    [IO.File]::Move($command.Backup, $command.Final)
+                } elseif ($command.Replaced) {
+                    [IO.File]::Replace($command.Backup, $command.Final, $command.Staged)
+                }
+            } elseif ($command.Replaced) {
+                [IO.File]::Delete($command.Final)
+            }
+        } catch {
+            $restored = $false
+            $command.KeepStaged = $true
+            Write-Warning "Could not restore $($command.Final). Check the backup at $($command.Backup) and staged file at $($command.Staged). $($_.Exception.Message)"
+        }
     }
-    if (Test-Path -LiteralPath $final) {
-        [IO.File]::Replace($staged, $final, [NullString]::Value)
-    } else {
-        [IO.File]::Move($staged, $final)
-    }
+    return $restored
 }
 
 function Install-Ckpt {
@@ -101,7 +110,8 @@ function Install-Ckpt {
 
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("ckpt-install-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
-    $staged = @()
+    $commands = @()
+    $installLock = $null
     try {
         $zip = Join-Path $tmp "$name.zip"
         $sums = Join-Path $tmp 'SHA256SUMS'
@@ -139,29 +149,64 @@ function Install-Ckpt {
         # run uses, then run the new ckpt before anything is replaced.
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $suffix = [Guid]::NewGuid().ToString('N')
-        $commands = @()
         foreach ($cmd in 'ckpt.exe', 'checkpoint-recover.exe') {
             $src = Join-Path $from $cmd
             if (Test-Path -LiteralPath $src) {
                 $part = Join-Path $dir ".$cmd.$suffix.installing.exe"
+                $commands += [pscustomobject]@{
+                    Name = $cmd
+                    Staged = $part
+                    Final = Join-Path $dir $cmd
+                    Backup = Join-Path $dir "$cmd.old-$suffix"
+                    HadOriginal = $false
+                    Replaced = $false
+                    KeepStaged = $false
+                }
                 Copy-Item -LiteralPath $src -Destination $part
-                $staged += $part
-                $commands += $cmd
             }
         }
         $installed = & (Join-Path $dir ".ckpt.exe.$suffix.installing.exe") --version 2>&1
         if ($LASTEXITCODE -ne 0) {
             throw "ckpt install: the downloaded ckpt does not run on this system ($installed); nothing was installed"
         }
-        foreach ($cmd in $commands) {
-            if (Test-Path -LiteralPath (Join-Path $dir $cmd) -PathType Container) {
-                throw "ckpt install: $(Join-Path $dir $cmd) is a directory; move it away and run the installer again. Nothing was installed"
+        $lockPath = Join-Path $dir '.ckpt-install.lock'
+        try {
+            $installLock = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite,
+                [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        } catch {
+            throw "ckpt install: could not lock $dir for installation. $($_.Exception.Message)"
+        }
+        foreach ($command in $commands) {
+            if (Test-Path -LiteralPath $command.Final -PathType Container) {
+                throw "ckpt install: $($command.Final) is a directory; move it away and run the installer again. Nothing was installed"
             }
         }
-        foreach ($cmd in $commands) {
-            Set-StagedFile (Join-Path $dir ".$cmd.$suffix.installing.exe") (Join-Path $dir $cmd)
+        try {
+            foreach ($command in $commands) {
+                $command.HadOriginal = [IO.File]::Exists($command.Final)
+                if ($command.HadOriginal) {
+                    [IO.File]::Replace($command.Staged, $command.Final, $command.Backup)
+                } else {
+                    [IO.File]::Move($command.Staged, $command.Final)
+                }
+                $command.Replaced = $true
+            }
+        } catch {
+            $failure = "ckpt install: could not replace $($command.Final). $($_.Exception.Message)"
+            $outcome = if (Restore-InstalledCommands $commands) { 'Previous installation restored.' } else { 'Rollback incomplete. See the recovery paths above.' }
+            throw "$failure $outcome"
         }
-        $staged = @()
+        # A previous run may have left a backup while the old executable was
+        # in use. Clean these up only once the new installation is complete.
+        foreach ($command in $commands) {
+            foreach ($backup in Get-ChildItem -LiteralPath $dir -Filter "$($command.Name).old-*" -File -Force) {
+                try {
+                    Remove-Item -LiteralPath $backup.FullName -Force
+                } catch {
+                    Write-Warning "Could not remove backup $($backup.FullName). The next install will retry."
+                }
+            }
+        }
         Write-Host "ckpt install: installed $installed in $dir"
 
         if ($env:CKPT_NO_PATH -ne '1') {
@@ -170,7 +215,12 @@ function Install-Ckpt {
             }
         }
     } finally {
-        foreach ($part in $staged) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+        foreach ($command in $commands) {
+            if (-not $command.KeepStaged) {
+                Remove-Item -LiteralPath $command.Staged -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($null -ne $installLock) { $installLock.Dispose() }
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

@@ -12,8 +12,8 @@
 #
 # The archive is always checked against a SHA256SUMS listing before anything
 # is unpacked. The new commands are copied beside the old ones and run once
-# (`ckpt --version`); only when both copies work are they renamed over the
-# installed ones, so a failed install leaves the previous one as it was.
+# (`ckpt --version`) before either is renamed over an installed command.
+# If a rename fails, the installer rolls back the changes to both commands.
 # Nothing outside CKPT_INSTALL_DIR is changed, and nothing needs root.
 #
 # Everything runs from main at the very end, so a download cut short runs
@@ -106,6 +106,30 @@ verify_archive() { # archive sums name
     [ "$want" = "$got" ] || fail "checksum mismatch for $3 (expected $want, got $got); nothing was installed"
 }
 
+cleanup() {
+    trap '' HUP INT TERM
+    for cmd in $commands; do
+        part="$dir/.$cmd.installing.$suffix"
+        backup="$part.old"
+        final="$dir/$cmd"
+        # A successful rename consumes the staged file. Check here as well
+        # as on errors so an interrupt between renames rolls back the pair.
+        if [ -n "$replacing" ] && [ ! -e "$part" ]; then
+            if [ -e "$backup" ] || [ -L "$backup" ]; then
+                if [ -d "$final" ] || ! mv -f "$backup" "$final"; then
+                    printf 'ckpt install: could not restore %s; backup kept at %s\n' "$final" "$backup" >&2
+                fi
+            elif ! rm -f "$final"; then
+                printf 'ckpt install: could not remove new command %s\n' "$final" >&2
+            fi
+        else
+            rm -f "$part" "$backup" || :
+        fi
+    done
+    if [ -n "$lock" ]; then rmdir "$lock" || :; fi
+    rm -rf "$tmp"
+}
+
 main() {
     repo=${CKPT_REPO:-JimmyMederos/checkpoints}
     dir=${CKPT_INSTALL_DIR:-"$HOME/.local/bin"}
@@ -113,9 +137,12 @@ main() {
     name="ckpt-$triple"
 
     tmp=$(mktemp -d 2> /dev/null || mktemp -d -t ckpt-install)
-    staged=""
-    trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$dir/.ckpt.installing.$$" "$dir/.checkpoint-recover.installing.$$"' EXIT
-    trap 'exit 1' INT TERM
+    suffix=${tmp##*/}
+    commands=""
+    replacing=""
+    lock=""
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
 
     if [ -n "${CKPT_ARCHIVE:-}" ]; then
         [ -n "${CKPT_SHA256SUMS:-}" ] || fail "CKPT_ARCHIVE needs CKPT_SHA256SUMS, a SHA256SUMS file that lists it"
@@ -140,32 +167,39 @@ main() {
     mkdir -p "$dir"
     # Stage every command beside its final name (same filesystem, so the
     # rename below is atomic), under a name no other run uses.
-    commands=""
     for cmd in ckpt checkpoint-recover; do
         [ -f "$tmp/$name/$cmd" ] || continue
-        part="$dir/.$cmd.installing.$$"
-        staged=yes
+        part="$dir/.$cmd.installing.$suffix"
+        commands="$commands $cmd"
         cp "$tmp/$name/$cmd" "$part" || fail "could not write into $dir; nothing was installed"
         chmod 755 "$part"
-        commands="$commands $cmd"
     done
 
     # The new ckpt must run here before it replaces anything.
-    if ! version=$("$dir/.ckpt.installing.$$" --version 2>&1); then
+    if ! version=$("$dir/.ckpt.installing.$suffix" --version 2>&1); then
         fail "the downloaded ckpt does not run on this system ($version); nothing was installed"
     fi
 
-    # mv onto a directory would move the binary inside it and leave no
-    # command at the advertised path; refuse before anything is replaced.
+    lock_path="$dir/.ckpt-install.lock"
+    mkdir "$lock_path" || fail "could not acquire $lock_path; another installer may be running"
+    lock="$lock_path"
+
+    # Prepare all backups before the first rename. Preserve symbolic links
+    # so that a rollback restores the original directory entries.
     for cmd in $commands; do
-        if [ -d "$dir/$cmd" ]; then
-            fail "$dir/$cmd is a directory; move it away and run the installer again. Nothing was installed"
+        final="$dir/$cmd"
+        if [ -d "$final" ]; then
+            fail "$final is a directory; move it away and run the installer again. Nothing was installed"
+        fi
+        if [ -e "$final" ] || [ -L "$final" ]; then
+            cp -pPR "$final" "$dir/.$cmd.installing.$suffix.old" || fail "could not back up $final; nothing was installed"
         fi
     done
+    replacing=yes
     for cmd in $commands; do
-        mv -f "$dir/.$cmd.installing.$$" "$dir/$cmd" || fail "could not replace $dir/$cmd"
+        mv -f "$dir/.$cmd.installing.$suffix" "$dir/$cmd" || fail "could not replace $dir/$cmd; rolling back installation"
     done
-    staged=""
+    replacing=""
 
     say "installed $version in $dir"
     case ":$PATH:" in
