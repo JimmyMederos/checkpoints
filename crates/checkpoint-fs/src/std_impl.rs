@@ -871,36 +871,11 @@ impl DirHandle for StdDir {
         // directory (Unicode full folding, which the NTFS fold approximates;
         // HAZARDS W24), xfs ascii-ci, zfs casesensitivity, an overlay over
         // any of them. Ask this directory: its casefold flag first.
-        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
-        let may_fold = NameSemantics {
-            may_fold_case: true,
-            ..NameSemantics::default()
-        };
-        match rustix::fs::ioctl_getflags(&self.file) {
-            Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => {
-                return NameSemantics {
-                    case_insensitive: true,
-                    ..NameSemantics::default()
-                };
-            }
-            Ok(_) | Err(Errno::NOTTY | Errno::OPNOTSUPP) => {}
-            Err(_) => return may_fold,
-        }
-        // A type that folds only through that flag (ext4, f2fs, tmpfs,
-        // btrfs, ramfs, bcachefs) is exact here. One that can fold
-        // filesystem-wide (xfs ascii-ci, zfs, overlayfs, ecryptfs) is probed
-        // and folds the boundaries when the probe cannot answer.
-        if !NameSemantics::linux_type_may_fold(stat.f_type as u32) {
-            return NameSemantics::default();
-        }
-        match self.case_probe() {
-            Some(false) => NameSemantics::default(),
-            Some(true) => NameSemantics {
-                case_insensitive: true,
-                ..NameSemantics::default()
-            },
-            None => may_fold,
-        }
+        NameSemantics::for_linux_directory(
+            rustix::fs::ioctl_getflags(&self.file),
+            NameSemantics::linux_type_may_fold(stat.f_type as u32),
+            || self.case_probe(),
+        )
     }
 
     fn identity(&self) -> io::Result<HandleIdentity> {

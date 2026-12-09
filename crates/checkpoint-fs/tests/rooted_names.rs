@@ -83,6 +83,18 @@ fn walking_refuses_names_outside_the_component_contract() {
             );
         }
     }
+    for name in ["", ".", "..", "parent/child", "parent/", "parent\0"] {
+        for error in [
+            root.walk_open_listed_dir(&dir, name, name).err(),
+            root.walk_listed_metadata(&dir, name, name).err(),
+        ] {
+            assert_eq!(
+                error.expect("invalid listing name accepted").code,
+                "fs/path-invalid",
+                "{name:?}"
+            );
+        }
+    }
 }
 
 #[test]

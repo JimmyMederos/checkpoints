@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use checkpoint_format::CheckpointError;
 
@@ -270,6 +271,29 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
         validate_walk_name(rel, name)?;
+        self.open_walk_child(parent, name, rel)
+    }
+
+    /// Inspect a child directory named by a listing of the held `parent`.
+    /// The native name must be a single component. It may be unsuitable for
+    /// a portable checkpoint path. Descent is still no-follow and applies the
+    /// rooted authority's mount and forbidden-identity checks.
+    pub fn walk_open_listed_dir(
+        &self,
+        parent: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<D>, CheckpointError> {
+        validate_listed_name(rel, name)?;
+        self.open_walk_child(parent, name, rel)
+    }
+
+    fn open_walk_child(
+        &self,
+        parent: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<D>, CheckpointError> {
         // An authority told to refuse mount crossing observes that way too:
         // a late mount is not entered by a read any more than by a write.
         let opened = if self.no_cross_mounts {
@@ -343,6 +367,28 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
     ) -> Result<Option<EntryMeta>, CheckpointError> {
         validate_walk_name(rel, name)?;
+        self.walk_child_metadata(dir, name, rel)
+    }
+
+    /// Inspect a name returned by a listing of the held `dir` without
+    /// following links. Accepts a single native component, including names
+    /// unsuitable for a portable checkpoint path.
+    pub fn walk_listed_metadata(
+        &self,
+        dir: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<EntryMeta>, CheckpointError> {
+        validate_listed_name(rel, name)?;
+        self.walk_child_metadata(dir, name, rel)
+    }
+
+    fn walk_child_metadata(
+        &self,
+        dir: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<EntryMeta>, CheckpointError> {
         #[cfg(feature = "test-dt-unknown")]
         if let Err(e) = crate::dt_unknown_test::before_metadata(rel) {
             if is_absent(&e) {
@@ -492,6 +538,16 @@ impl<D: DirHandle> RootedDir<D> {
 fn validate_walk_name(rel: &str, name: &str) -> Result<(), CheckpointError> {
     let parent_depth = rel.bytes().filter(|&byte| byte == b'/').count();
     validate_child_name(rel, name, parent_depth)
+}
+
+fn validate_listed_name(rel: &str, name: &str) -> Result<(), CheckpointError> {
+    if Path::new(name).file_name() != Some(OsStr::new(name))
+        || name.contains('\0')
+        || (cfg!(windows) && name.contains(':'))
+    {
+        return Err(crate::error::path_invalid(rel, "expected one native name"));
+    }
+    Ok(())
 }
 
 /// Stream-hash an OPENED file handle to sha256 hex under `budget` (the

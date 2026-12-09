@@ -215,6 +215,39 @@ impl NameSemantics {
         may_fold_case: true,
     };
 
+    /// Combine the flag and probe for a known POSIX directory. A failed
+    /// flag query leaves case folding possible, even if the probe does
+    /// not see it. A positive probe still establishes case insensitivity.
+    #[cfg(target_os = "linux")]
+    fn for_linux_directory(
+        flags: rustix::io::Result<rustix::fs::IFlags>,
+        may_fold_without_flag: bool,
+        probe: impl FnOnce() -> Option<bool>,
+    ) -> Self {
+        use rustix::io::Errno;
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        let insensitive = Self {
+            case_insensitive: true,
+            ..Self::default()
+        };
+        let flags_unknown = match flags {
+            Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => return insensitive,
+            Ok(_) | Err(Errno::NOTTY | Errno::OPNOTSUPP) => false,
+            Err(_) => true,
+        };
+        if !flags_unknown && !may_fold_without_flag {
+            return Self::default();
+        }
+        match probe() {
+            Some(true) => insensitive,
+            Some(false) if !flags_unknown => Self::default(),
+            _ => Self {
+                may_fold_case: true,
+                ..Self::default()
+            },
+        }
+    }
+
     /// Compare the restore boundaries (`.git`, the store, the floors) under
     /// the NTFS fold: wherever one name can, or might, open another.
     pub fn folds_boundaries(self) -> bool {
@@ -308,6 +341,37 @@ impl NameSemantics {
             | 0x794C_7630 // OVERLAYFS_SUPER_MAGIC
             | 0xF15F // ECRYPTFS_SUPER_MAGIC
         )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_name_probe_preserves_positive_evidence_after_a_flags_error() {
+    use rustix::io::Errno;
+    for may_fold_without_flag in [false, true] {
+        let insensitive =
+            NameSemantics::for_linux_directory(Err(Errno::IO), may_fold_without_flag, || {
+                Some(true)
+            });
+        assert!(insensitive.case_insensitive);
+        assert!(!insensitive.may_fold_case);
+        for probe in [Some(false), None] {
+            let unknown =
+                NameSemantics::for_linux_directory(Err(Errno::IO), may_fold_without_flag, || probe);
+            assert!(!unknown.case_insensitive);
+            assert!(unknown.may_fold_case);
+            assert!(!unknown.refuses_aliases());
+        }
+    }
+    for unsupported in [Errno::NOTTY, Errno::OPNOTSUPP] {
+        assert_eq!(
+            NameSemantics::for_linux_directory(Err(unsupported), false, || panic!("no probe")),
+            NameSemantics::default()
+        );
+        assert!(
+            NameSemantics::for_linux_directory(Err(unsupported), true, || Some(true))
+                .case_insensitive
+        );
     }
 }
 
