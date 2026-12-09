@@ -414,8 +414,9 @@ impl StoreLock {
             }
 
             let foreign = owner.host.as_deref() != Some(self.host.as_str());
-            let alive = !foreign && !owner_provably_dead(&owner);
-            if foreign || alive {
+            // A hostname is the locality boundary for legacy stamps. A
+            // stamped machine identity can establish locality across a rename.
+            if (foreign && owner.machine_id.is_none()) || !owner_provably_dead(&owner) {
                 return Err(lock_held(
                     format!(
                         "store is locked by pid {} on {}",

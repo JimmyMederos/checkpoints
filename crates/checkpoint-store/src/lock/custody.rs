@@ -101,7 +101,6 @@ impl StoreLock {
             pid_start: None,
             pid_ns: None,
             boot_id: None,
-            #[cfg(windows)]
             machine_id: None,
             unreadable: true,
         };
@@ -278,7 +277,6 @@ impl StoreLock {
                 pid_start: None,
                 pid_ns: None,
                 boot_id: None,
-                #[cfg(windows)]
                 machine_id: None,
                 unreadable: true,
             })),

@@ -643,6 +643,7 @@ mod procfs {
             pid_start: start.map(str::to_string),
             pid_ns: ns.map(str::to_string),
             boot_id: boot.map(str::to_string),
+            machine_id: None,
             unreadable: false,
         }
     }
@@ -651,12 +652,16 @@ mod procfs {
     fn a_missing_pid_is_dead_only_when_proc_is_visible_unhidden_and_the_namespace_is_ours() {
         let dead = owner(999, Some(NS), None, Some("boot-A"));
         // The baseline: everything lines up, so the missing entry proves it.
-        assert!(owner_provably_dead_in(&Fake::host().build("a").proc, &dead));
+        assert!(owner_provably_dead_in(
+            &Fake::host().build("a").proc,
+            &dead,
+            None
+        ));
 
         // No /proc of our own (a chroot or sandbox): every pid looks absent.
         let mut f = Fake::host();
         f.sees_itself = false;
-        assert!(!owner_provably_dead_in(&f.build("b").proc, &dead));
+        assert!(!owner_provably_dead_in(&f.build("b").proc, &dead, None));
 
         // hidepid hides other users' live processes; it, or an unreadable
         // mount table, leaves "absent" unproven.
@@ -664,25 +669,26 @@ mod procfs {
             let mut f = Fake::host();
             f.hidepid = Some(hidepid);
             assert!(
-                !owner_provably_dead_in(&f.build("c").proc, &dead),
+                !owner_provably_dead_in(&f.build("c").proc, &dead, None),
                 "hidepid={hidepid}"
             );
         }
         let mut f = Fake::host();
         f.hidepid = None;
         assert!(
-            !owner_provably_dead_in(&f.build("d").proc, &dead),
+            !owner_provably_dead_in(&f.build("d").proc, &dead, None),
             "no mount line"
         );
 
         // Our own namespace unknown, or the stamp's different.
         let mut f = Fake::host();
         f.namespace = None;
-        assert!(!owner_provably_dead_in(&f.build("e").proc, &dead));
+        assert!(!owner_provably_dead_in(&f.build("e").proc, &dead, None));
         let elsewhere = owner(999, Some("pid:[4026539999]"), None, Some("boot-A"));
         assert!(!owner_provably_dead_in(
             &Fake::host().build("f").proc,
-            &elsewhere
+            &elsewhere,
+            None
         ));
     }
 
@@ -691,7 +697,8 @@ mod procfs {
         let owner = owner(999, None, None, Some("boot-A"));
         assert!(!owner_provably_dead_in(
             &Fake::host().build("no-namespace").proc,
-            &owner
+            &owner,
+            None
         ));
     }
 
@@ -702,9 +709,9 @@ mod procfs {
         let unrecorded = owner(500, Some(NS), None, Some("boot-A"));
         let built = Fake::host().build("j");
         let proc = &built.proc;
-        assert!(!owner_provably_dead_in(proc, &same));
-        assert!(owner_provably_dead_in(proc, &reused));
-        assert!(!owner_provably_dead_in(proc, &unrecorded));
+        assert!(!owner_provably_dead_in(proc, &same, None));
+        assert!(owner_provably_dead_in(proc, &reused, None));
+        assert!(!owner_provably_dead_in(proc, &unrecorded, None));
     }
 
     #[test]
@@ -712,12 +719,16 @@ mod procfs {
         let built = Fake::host().build("boot");
         for boot in [None, Some("boot-OTHER")] {
             let other = owner(999, Some(NS), None, boot);
-            assert!(!owner_provably_dead_in(&built.proc, &other));
+            assert!(!owner_provably_dead_in(&built.proc, &other, None));
         }
         let same = owner(999, Some(NS), None, Some("boot-A"));
-        assert!(owner_provably_dead_in(&built.proc, &same));
+        assert!(owner_provably_dead_in(&built.proc, &same, None));
         let mut f = Fake::host();
         f.boot_id = None;
-        assert!(!owner_provably_dead_in(&f.build("no-boot").proc, &same));
+        assert!(!owner_provably_dead_in(
+            &f.build("no-boot").proc,
+            &same,
+            None
+        ));
     }
 }

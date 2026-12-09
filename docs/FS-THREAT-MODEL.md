@@ -433,19 +433,21 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock`,
   `release_leaves_a_lock_swapped_in_after_the_ownership_check`,
   `release_never_deletes_another_owners_stamp`.
-- A HOSTNAME CAN BE SHARED. On Linux, reclaim requires the stamp's boot ID
-  to match the local boot before checking the PID namespace and process.
-  A missing or different boot ID leaves the holder's locality unknown.
-  Once locality is established, an absent process in a visible, unhidden
-  `/proc` or a reused pid with a different recorded start time proves death.
-  A missing or different PID namespace, or a failed probe, leaves the lock held.
-  macOS checks the boot-session UUID before probing with `kill(pid, 0)`.
-  Windows checks an application-specific digest of its installation GUID
-  before probing and uses `GetProcessTimes` to detect pid reuse.
-  Recovery for a Linux or macOS lock left after reboot, or a legacy stamp without
-  local identity, requires verifying the original holder has stopped and
-  removing the stamp by hand. Tests: `store/tests/lock_identity.rs`,
-  `store/tests/lock.rs :: killed_holder_is_reclaimed_loudly` (H40).
+- A HOSTNAME CAN BE SHARED. The stamp carries an application-specific digest
+  of the OS machine identity when available. Linux reads the machine ID with
+  the D-Bus file as a fallback. macOS reads the platform UUID, and Windows
+  reads its installation GUID. A Linux or macOS stamp from a different boot
+  of the same machine can be reclaimed before consulting the current PID
+  table. Within a boot, Linux also requires a matching PID namespace, then
+  checks for an absent process in visible, unhidden `/proc` or for PID reuse.
+  macOS probes with `kill(pid, 0)`. Windows checks the installation identity
+  before probing and uses `GetProcessTimes` to detect PID reuse.
+  On Linux and macOS, a legacy stamp with a matching boot can still be
+  probed using the available PID evidence. A legacy stamp from a different
+  or unknown boot has no evidence of which machine wrote it. Verify that
+  the original holder has stopped before removing such a stamp by hand.
+  Tests: `store/tests/lock_identity.rs`, `store/tests/lock.rs ::
+  only_a_matching_machine_can_reclaim_a_previous_boot` (H40).
 - A STORE LOCK ATTEMPTS RELEASE ON DROP. It uses the same witnessed release
   as an explicit call, including when work panics and unwinds. A process
   that is killed can leave a stamp for stale-lock recovery.

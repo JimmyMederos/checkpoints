@@ -372,6 +372,55 @@ fn live_holder_is_never_reclaimed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_a_matching_machine_can_reclaim_a_previous_boot() {
+    use checkpoint_format::{canonicalize, parse_json, JsonValue};
+
+    let root = temp_root("previous-boot");
+    let mut original = StoreLock::new(&root).unwrap();
+    original.acquire("original").unwrap();
+    let path = original.file().to_path_buf();
+    let stamp = parse_json(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    assert!(stamp
+        .get("machine_id")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(stamp.get("boot_id").and_then(JsonValue::as_str).is_some());
+    assert!(original.release().unwrap());
+
+    let mut prior = stamp.clone();
+    prior.set(
+        "boot_id",
+        JsonValue::from("00000000-0000-4000-8000-000000000001"),
+    );
+    let mut foreign = prior.clone();
+    foreign.set("machine_id", JsonValue::from("1".repeat(64)));
+    let mut legacy_prior = prior.clone();
+    legacy_prior.remove("machine_id");
+    for stamp in [foreign, legacy_prior] {
+        let bytes = canonicalize(&JsonValue::Object(stamp)).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut next = StoreLock::new(&root).unwrap();
+        assert_eq!(next.acquire("next").unwrap_err().code, "lock/held");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes.as_bytes());
+    }
+
+    std::fs::write(&path, canonicalize(&JsonValue::Object(prior)).unwrap()).unwrap();
+    let mut next = StoreLock::new(&root).unwrap();
+    next.acquire("next")
+        .expect("the old boot was on this machine");
+    assert!(next
+        .notices()
+        .iter()
+        .any(|notice| notice.kind == "stale-lock-reclaimed"));
+    assert!(next.release().unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// FOREIGN HOSTNAME → lock/held REGARDLESS of pid liveness: we cannot see
 /// another machine's process table, and guessing is how two writers end up
 /// in one store.

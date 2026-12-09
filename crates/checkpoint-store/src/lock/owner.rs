@@ -40,10 +40,9 @@ pub(super) struct OwnerStamp {
     /// The holder's pid namespace, when it recorded one (Linux): a pid from
     /// another namespace cannot be looked up here.
     pub(super) pid_ns: Option<String>,
-    /// The boot ID establishes locality before probing a Linux or macOS pid.
+    /// This holder's boot UUID on Linux and macOS.
     pub(super) boot_id: Option<String>,
-    /// Application-specific digest of the Windows installation identity.
-    #[cfg(windows)]
+    /// Application-specific digest of the stable OS machine identity.
     pub(super) machine_id: Option<String>,
     pub(super) unreadable: bool,
 }
@@ -171,8 +170,7 @@ fn boot_id() -> Option<String> {
             if !output.status.success() {
                 return None;
             }
-            let id = std::str::from_utf8(&output.stdout).ok()?.trim();
-            (!id.is_empty()).then(|| id.to_string())
+            normalize_uuid(std::str::from_utf8(&output.stdout).ok()?.trim())
         })
         .clone()
     }
@@ -180,13 +178,98 @@ fn boot_id() -> Option<String> {
     None
 }
 
+fn normalize_uuid(id: &str) -> Option<String> {
+    (id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+        && id.bytes().any(|byte| byte != b'0' && byte != b'-'))
+    .then(|| id.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "linux")]
+fn read_machine_id() -> Option<String> {
+    use std::io::Read;
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|path| {
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(128)
+                .read_to_string(&mut text)
+                .ok()?;
+            let id = text.trim();
+            (text.len() < 128
+                && id.len() == 32
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && id.bytes().any(|byte| byte != b'0'))
+            .then(|| id.to_ascii_lowercase())
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn read_machine_id() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .env_clear()
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    text.lines().find_map(|line| {
+        let (_, value) = line.split_once("\"IOPlatformUUID\" = ")?;
+        normalize_uuid(value.strip_prefix('"')?.strip_suffix('"')?)
+    })
+}
+
 #[cfg(windows)]
-fn machine_id() -> Option<String> {
-    let id = checkpoint_fs::windows_machine_guid()?;
-    let mut hash = checkpoint_format::Sha256::new();
-    hash.update(b"ckpt-store-lock:windows:");
-    hash.update(id);
-    Some(checkpoint_cas::pack::hex_from_raw(&hash.finalize()))
+fn read_machine_id() -> Option<String> {
+    checkpoint_fs::windows_machine_guid()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn read_machine_id() -> Option<String> {
+    None
+}
+
+fn machine_id() -> Option<&'static str> {
+    static MACHINE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MACHINE
+        .get_or_init(|| {
+            let mut hash = checkpoint_format::Sha256::new();
+            hash.update(b"ckpt-store-lock:");
+            hash.update(std::env::consts::OS);
+            hash.update(b":");
+            hash.update(read_machine_id()?);
+            Some(checkpoint_cas::pack::hex_from_raw(&hash.finalize()))
+        })
+        .as_deref()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(PartialEq, Eq)]
+enum OwnerBoot {
+    Current,
+    Previous,
+    Unverified,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn owner_boot(owner: &OwnerStamp, machine: Option<&str>, boot: Option<&str>) -> OwnerBoot {
+    let (Some(theirs), Some(ours)) = (owner.boot_id.as_deref(), boot) else {
+        return OwnerBoot::Unverified;
+    };
+    match owner.machine_id.as_deref() {
+        Some(id) if Some(id) != machine => OwnerBoot::Unverified,
+        _ if theirs == ours => OwnerBoot::Current,
+        Some(_) => OwnerBoot::Previous,
+        // A legacy stamp's different boot may belong to a live machine
+        // with the same hostname. Only a matching boot proves locality.
+        None => OwnerBoot::Unverified,
+    }
 }
 
 /// The Linux `/proc` as a value, so that every judgement made from it can be
@@ -302,29 +385,33 @@ pub(super) fn stamp_payload(stamp: &LockStamp) -> Result<Vec<u8>, CheckpointErro
     if let Some(boot) = boot_id() {
         object.set("boot_id", JsonValue::from(boot));
     }
-    #[cfg(windows)]
     if let Some(machine) = machine_id() {
         object.set("machine_id", JsonValue::from(machine));
     }
     canonical_bytes(&JsonValue::Object(object))
 }
 
-/// Prove that the owner belongs to this boot and PID namespace before
-/// probing its pid. A hostname may be shared by several live machines,
-/// so a different or missing boot ID establishes no locality.
+/// Probe only a holder whose boot and namespace are local. A previous
+/// boot proves death when the stamp identifies this same machine.
 #[cfg(target_os = "linux")]
 pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
-    owner_provably_dead_in(&Procfs::real(), owner)
+    owner_provably_dead_in(&Procfs::real(), owner, machine_id())
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn owner_provably_dead_in(proc: &Procfs, owner: &OwnerStamp) -> bool {
-    if !matches!((&owner.boot_id, proc.boot_id()), (Some(theirs), Some(ours)) if *theirs == ours) {
-        return false;
-    }
+pub(super) fn owner_provably_dead_in(
+    proc: &Procfs,
+    owner: &OwnerStamp,
+    machine: Option<&str>,
+) -> bool {
     let Some(pid) = owner.pid.filter(|pid| *pid > 0) else {
         return false;
     };
+    match owner_boot(owner, machine, proc.boot_id().as_deref()) {
+        OwnerBoot::Previous => return true,
+        OwnerBoot::Unverified => return false,
+        OwnerBoot::Current => {}
+    }
     if !matches!((&owner.pid_ns, proc.namespace()), (Some(theirs), Some(ours)) if *theirs == ours) {
         return false;
     }
@@ -340,20 +427,20 @@ pub(super) fn owner_provably_dead_in(proc: &Procfs, owner: &OwnerStamp) -> bool 
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
-    #[cfg(target_os = "macos")]
-    let local =
-        matches!((&owner.boot_id, boot_id()), (Some(theirs), Some(ours)) if *theirs == ours);
-    #[cfg(windows)]
-    let local =
-        matches!((&owner.machine_id, machine_id()), (Some(theirs), Some(ours)) if *theirs == ours);
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let local = false;
-    if !local {
-        return false;
-    }
     let Some(pid) = owner.pid.filter(|pid| *pid > 0) else {
         return false;
     };
+    #[cfg(target_os = "macos")]
+    match owner_boot(owner, machine_id(), boot_id().as_deref()) {
+        OwnerBoot::Previous => return true,
+        OwnerBoot::Unverified => return false,
+        OwnerBoot::Current => {}
+    }
+    #[cfg(not(target_os = "macos"))]
+    if !matches!((owner.machine_id.as_deref(), machine_id()), (Some(theirs), Some(ours)) if theirs == ours)
+    {
+        return false;
+    }
     match probe_process(pid) {
         Probe::Absent => true,
         Probe::Unknown => false,
@@ -373,7 +460,6 @@ pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
         pid_start: None,
         pid_ns: None,
         boot_id: None,
-        #[cfg(windows)]
         machine_id: None,
         unreadable: true,
     };
@@ -406,14 +492,10 @@ pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
     owner.boot_id = object
         .get("boot_id")
         .and_then(JsonValue::as_str)
-        .map(str::to_string);
-    #[cfg(windows)]
-    {
-        owner.machine_id = object
-            .get("machine_id")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string);
-    }
+        .and_then(normalize_uuid);
+    owner.machine_id = object
+        .get("machine_id")
+        .map(|value| value.as_str().unwrap_or_default().to_string());
     owner.unreadable = false;
     owner
 }
