@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn pruning_syncs_child_removals_before_unsealing_a_run() {
         let root = std::env::temp_dir().join(format!("gc-prune-sync-{}", std::process::id()));
-        let run = root.join("gc/finished");
+        let run = root.join("gc").join("finished");
         let removals = run.join("removals");
         std::fs::create_dir_all(&removals).unwrap();
         std::fs::write(removals.join("blob"), b"").unwrap();
