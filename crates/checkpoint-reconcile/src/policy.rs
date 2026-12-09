@@ -76,6 +76,12 @@ pub struct ReconcilePolicy {
     /// is judged by folded boundaries. Filled by the caller for the paths it
     /// matters for ([`boundary_differs_by_case`]).
     pub folding_dirs: Vec<String>,
+    /// Root-relative directories PROVEN to fold their own immediate children
+    /// for destination matching (never merely `uncertain` or `may_fold_case`,
+    /// and never inherited across a case-sensitive child directory). Filled by
+    /// the caller only for directories where manifest and destination names
+    /// actually differ by case.
+    pub destination_folding_dirs: Vec<String>,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -103,6 +109,7 @@ impl Default for ReconcilePolicy {
             fold_boundaries: cfg!(windows),
             refuse_aliases: cfg!(windows),
             folding_dirs: Vec::new(),
+            destination_folding_dirs: Vec::new(),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
@@ -120,21 +127,27 @@ impl ReconcilePolicy {
     pub fn for_destination(mut self, names: checkpoint_fs::NameSemantics) -> Self {
         self.case_insensitive |= names.case_insensitive;
         self.ntfs_names |= names.ntfs_names;
-        self.fold_destination_dirs |= names.case_insensitive;
+        self.fold_destination_dirs |= names.is_proven_case_insensitive();
         self.fold_boundaries |= names.folds_boundaries();
         self.refuse_aliases |= names.refuses_aliases();
         self
     }
 
     /// Set the name rules from a held restore destination. Native APFS uses
-    /// its component policy. The macOS fallback also protects boundaries
-    /// under the destination's own fold when that fold applies.
+    /// its component policy. On filesystems with per-directory casefold flags
+    /// (Linux ext4/f2fs/tmpfs/bcachefs), even a `+F` root can contain `-F`
+    /// children, so `fold_destination_dirs` stays `false` and the caller
+    /// populates [`Self::destination_folding_dirs`] per differing parent.
     pub fn for_live_destination(self, authority: &crate::LiveTreeAuthority) -> Self {
-        Self {
+        let mut policy = Self {
             apfs_names: authority.apfs_names(),
             fold_boundaries: authority.folds_restore_boundaries(),
             ..self.for_destination(authority.name_semantics())
+        };
+        if authority.supports_per_dir_casefold() {
+            policy.fold_destination_dirs = false;
         }
+        policy
     }
 
     /// Classify a root-relative restore path against the plan's boundaries.

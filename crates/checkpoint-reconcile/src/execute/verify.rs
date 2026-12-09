@@ -55,53 +55,51 @@ enum RecreatedPaths<'a> {
     NonApfs {
         exact_dirs: HashSet<&'a str>,
         exact_entries: HashMap<&'a str, EntryKind>,
-        folded_dirs: HashSet<String>,
-        folded_entries: HashMap<String, (&'a str, EntryKind)>,
+        folded_dirs: HashMap<String, Vec<&'a str>>,
+        folded_entries: HashMap<String, Vec<(&'a str, EntryKind)>>,
     },
 }
 
-fn fold_below(prefix: &str, path: &str) -> String {
-    if prefix.is_empty() {
-        fold_for_ntfs(path)
-    } else {
-        format!("{prefix}/{}", fold_for_ntfs(&path[prefix.len() + 1..]))
+/// True when `on_disk` and `manifest_path` name the exact same entry under the
+/// destination's per-directory proven folding rule: every component where the
+/// two spellings differ must live inside a directory that is PROVEN to fold
+/// (component by component — never inheriting folding across a `-F` child,
+/// and never folding on `uncertain` or `may_fold_case`).
+fn paths_fold_equal(
+    on_disk: &str,
+    manifest_path: &str,
+    mut dir_proven_folds: impl FnMut(&str) -> bool,
+) -> bool {
+    if on_disk == manifest_path {
+        return true;
     }
-}
-
-fn authority_fold_key(authority: &crate::LiveTreeAuthority, path: &str) -> Option<String> {
-    if authority.apfs_names().is_some() {
-        return None;
+    let mut disk_parts = on_disk.split('/');
+    let mut man_parts = manifest_path.split('/');
+    let mut disk_prefix = String::new();
+    loop {
+        match (disk_parts.next(), man_parts.next()) {
+            (Some(d), Some(m)) => {
+                if d != m
+                    && (fold_for_ntfs(d) != fold_for_ntfs(m) || !dir_proven_folds(&disk_prefix))
+                {
+                    return false;
+                }
+                if !disk_prefix.is_empty() {
+                    disk_prefix.push('/');
+                }
+                disk_prefix.push_str(d);
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
     }
-    authority
-        .folding_ancestor_case(path)
-        .map(|prefix| fold_below(&prefix, path))
 }
 
 impl<'a> RecreatedPaths<'a> {
-    #[cfg(test)]
     fn new(
         apfs: Option<ApfsNamePolicy>,
-        case_insensitive: bool,
+        index_folded: bool,
         writable: &[&'a ManifestEntry],
-    ) -> Self {
-        Self::build(apfs, writable, |path| {
-            case_insensitive.then(|| fold_for_ntfs(path))
-        })
-    }
-
-    fn new_for_authority(
-        authority: &crate::LiveTreeAuthority,
-        writable: &[&'a ManifestEntry],
-    ) -> Self {
-        Self::build(authority.apfs_names(), writable, |path| {
-            authority_fold_key(authority, path)
-        })
-    }
-
-    fn build(
-        apfs: Option<ApfsNamePolicy>,
-        writable: &[&'a ManifestEntry],
-        fold_key: impl Fn(&str) -> Option<String>,
     ) -> Self {
         if let Some(policy) = apfs {
             let observed = ObservedPaths::new(policy, writable.iter().map(|e| e.path()));
@@ -113,21 +111,23 @@ impl<'a> RecreatedPaths<'a> {
         }
         let mut exact_dirs = HashSet::new();
         let mut exact_entries = HashMap::with_capacity(writable.len());
-        let mut folded_dirs = HashSet::new();
-        let mut folded_entries = HashMap::new();
+        let mut folded_dirs: HashMap<String, Vec<&'a str>> = HashMap::new();
+        let mut folded_entries: HashMap<String, Vec<(&'a str, EntryKind)>> = HashMap::new();
         for entry in writable {
             let path = entry.path();
             let kind = entry_kind(entry);
             for (at, _) in path.match_indices('/') {
                 let dir = &path[..at];
-                exact_dirs.insert(dir);
-                if let Some(key) = fold_key(dir) {
-                    folded_dirs.insert(key);
+                if exact_dirs.insert(dir) && index_folded {
+                    folded_dirs.entry(fold_for_ntfs(dir)).or_default().push(dir);
                 }
             }
             exact_entries.insert(path, kind);
-            if let Some(key) = fold_key(path) {
-                folded_entries.insert(key, (path, kind));
+            if index_folded {
+                folded_entries
+                    .entry(fold_for_ntfs(path))
+                    .or_default()
+                    .push((path, kind));
             }
         }
         Self::NonApfs {
@@ -138,7 +138,21 @@ impl<'a> RecreatedPaths<'a> {
         }
     }
 
-    fn contains_directory(&self, path: &str, fold_key: impl Fn(&str) -> Option<String>) -> bool {
+    fn new_for_authority(
+        authority: &crate::LiveTreeAuthority,
+        writable: &[&'a ManifestEntry],
+    ) -> Self {
+        let index_folded = authority.apfs_names().is_none()
+            && (authority.name_semantics().is_proven_case_insensitive()
+                || authority.can_probe_subdirs());
+        Self::new(authority.apfs_names(), index_folded, writable)
+    }
+
+    fn contains_directory(
+        &self,
+        path: &str,
+        mut dir_proven_folds: impl FnMut(&str) -> bool,
+    ) -> bool {
         match self {
             Self::Apfs { observed, .. } => observed.contains_directory(path),
             Self::NonApfs {
@@ -146,14 +160,25 @@ impl<'a> RecreatedPaths<'a> {
                 folded_dirs,
                 ..
             } => {
-                exact_dirs.contains(path)
-                    || fold_key(path).is_some_and(|key| folded_dirs.contains(&key))
+                if exact_dirs.contains(path) {
+                    return true;
+                }
+                if folded_dirs.is_empty() {
+                    return false;
+                }
+                folded_dirs
+                    .get(&fold_for_ntfs(path))
+                    .is_some_and(|candidates| {
+                        candidates
+                            .iter()
+                            .any(|dir| paths_fold_equal(path, dir, &mut dir_proven_folds))
+                    })
             }
         }
     }
 
-    /// On a folding folder off APFS (Windows, FAT, SMB, ext4 `+F` root or
-    /// subfolder), a case-only rename puts the old spelling (`README`) in
+    /// On a proven folding folder off APFS (Windows, FAT, SMB, ext4 `+F` root
+    /// or subfolder), a case-only rename puts the old spelling (`README`) in
     /// `delete_paths` and the new spelling (`readme`) in `entries`. Looking up
     /// `README` afterwards finds the new entry of the expected kind; the
     /// write-verification loop verifies its bytes or link target right after.
@@ -161,16 +186,23 @@ impl<'a> RecreatedPaths<'a> {
         &self,
         path: &str,
         kind: EntryKind,
-        fold_key: impl Fn(&str) -> Option<String>,
+        mut dir_proven_folds: impl FnMut(&str) -> bool,
     ) -> bool {
         match self {
-            Self::NonApfs { folded_entries, .. } => fold_key(path).is_some_and(|key| {
+            Self::NonApfs { folded_entries, .. } => {
+                if folded_entries.is_empty() {
+                    return false;
+                }
                 folded_entries
-                    .get(&key)
-                    .is_some_and(|&(entry_path, entry_kind)| {
-                        entry_path != path && entry_kind == kind
+                    .get(&fold_for_ntfs(path))
+                    .is_some_and(|candidates| {
+                        candidates.iter().any(|&(entry_path, entry_kind)| {
+                            entry_path != path
+                                && entry_kind == kind
+                                && paths_fold_equal(path, entry_path, &mut dir_proven_folds)
+                        })
                     })
-            }),
+            }
             Self::Apfs { .. } => false,
         }
     }
@@ -183,7 +215,7 @@ impl<'a> RecreatedPaths<'a> {
         &self,
         rooted: &PlatformRootedDir,
         path: &str,
-        fold_key: impl Fn(&str) -> Option<String>,
+        mut dir_proven_folds: impl FnMut(&str) -> bool,
     ) -> bool {
         for (at, _) in path.match_indices('/') {
             let ancestor = &path[..at];
@@ -201,11 +233,23 @@ impl<'a> RecreatedPaths<'a> {
                     .get(ancestor)
                     .map(|&kind| (ancestor.to_string(), kind))
                     .or_else(|| {
-                        fold_key(ancestor).and_then(|key| {
-                            folded_entries
-                                .get(&key)
-                                .map(|&(entry_path, kind)| (entry_path.to_string(), kind))
-                        })
+                        if folded_entries.is_empty() {
+                            return None;
+                        }
+                        folded_entries
+                            .get(&fold_for_ntfs(ancestor))
+                            .and_then(|candidates| {
+                                candidates
+                                    .iter()
+                                    .find(|&&(entry_path, _)| {
+                                        paths_fold_equal(
+                                            ancestor,
+                                            entry_path,
+                                            &mut dir_proven_folds,
+                                        )
+                                    })
+                                    .map(|&(entry_path, kind)| (entry_path.to_string(), kind))
+                            })
                     }),
             };
             if let Some((leaf_path, expected_kind)) = matched {
@@ -238,7 +282,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         !site.skipped_writes.contains(path)
     };
     {
-        let fold_key = |path: &str| authority_fold_key(site.authority, path);
+        let dir_folds = |dir: &str| site.authority.dir_proven_folds(dir);
         let mut recreated: Option<RecreatedPaths<'_>> = None;
         let build_recreated = || {
             let writable: Vec<&ManifestEntry> = site
@@ -256,8 +300,8 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                     let paths = recreated.get_or_insert_with(&build_recreated);
                     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                     VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
-                    if !paths.contains_directory(path, fold_key)
-                        && !paths.is_replaced_case_variant(path, meta.kind, fold_key)
+                    if !paths.contains_directory(path, dir_folds)
+                        && !paths.is_replaced_case_variant(path, meta.kind, dir_folds)
                     {
                         return Err(unverified(path, "is still there"));
                     }
@@ -265,13 +309,13 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                 Ok(Some(meta))
                     if recreated
                         .get_or_insert_with(&build_recreated)
-                        .is_replaced_case_variant(path, meta.kind, fold_key) => {}
+                        .is_replaced_case_variant(path, meta.kind, dir_folds) => {}
                 Ok(Some(_)) => return Err(unverified(path, "is still there")),
                 Err(e)
                     if e.code == "fs/type-mismatch"
                         && recreated
                             .get_or_insert_with(&build_recreated)
-                            .replaced_by_ancestor_leaf(site.rooted, path, fold_key) => {}
+                            .replaced_by_ancestor_leaf(site.rooted, path, dir_folds) => {}
                 Err(e) => {
                     return Err(unverified(
                         path,
@@ -350,7 +394,7 @@ mod tests {
         let entries = [file("a/b/c"), link("dir/ln")];
         let refs: Vec<_> = entries.iter().collect();
         let recreated = RecreatedPaths::new(None, false, &refs);
-        let no_fold = |_: &str| None;
+        let no_fold = |_: &str| false;
         assert!(recreated.contains_directory("a", no_fold));
         assert!(recreated.contains_directory("a/b", no_fold));
         assert!(recreated.contains_directory("dir", no_fold));
@@ -370,7 +414,7 @@ mod tests {
         ];
         let refs: Vec<_> = entries.iter().collect();
         let recreated = RecreatedPaths::new(None, true, &refs);
-        let fold = |p: &str| Some(fold_for_ntfs(p));
+        let fold = |_: &str| true;
 
         // Case-folded file->directory swaps (ASCII + NTFS Unicode fold).
         assert!(recreated.contains_directory("dir", fold));
@@ -408,7 +452,7 @@ mod tests {
         let refs: Vec<_> = entries.iter().collect();
 
         let exact = RecreatedPaths::new(None, false, &refs);
-        let no_fold = |_: &str| None;
+        let no_fold = |_: &str| false;
         assert!(exact.replaced_by_ancestor_leaf(&rooted, "a/b", no_fold));
         assert!(exact.replaced_by_ancestor_leaf(&rooted, "a/sub/c", no_fold));
         assert!(!exact.replaced_by_ancestor_leaf(&rooted, "A/b", no_fold));
@@ -416,7 +460,7 @@ mod tests {
         assert!(!exact.replaced_by_ancestor_leaf(&rooted, "other/b", no_fold));
 
         let folded = RecreatedPaths::new(None, true, &refs);
-        let fold = |p: &str| Some(fold_for_ntfs(p));
+        let fold = |_: &str| true;
         assert!(folded.replaced_by_ancestor_leaf(&rooted, "A/b", fold));
         assert!(!folded.replaced_by_ancestor_leaf(&rooted, "STILL_DIR/b", fold));
 
@@ -460,16 +504,10 @@ mod tests {
 
         let held = PlatformRootedDir::open(&root).unwrap();
         let authority = crate::LiveTreeAuthority::from_rooted(held, &root).unwrap();
-        authority
-            .dir_folds
-            .lock()
-            .unwrap()
-            .insert("box".into(), true);
-        authority
-            .dir_folds
-            .lock()
-            .unwrap()
-            .insert("Box".into(), true);
+        authority.set_dir_folds("box", true);
+        authority.set_dir_folds("box/dir", true);
+        authority.set_dir_folds("Box", true);
+        authority.set_dir_folds("Box/dir", true);
         let control = PlatformRootedDir::open(&control_dir).unwrap();
         let skipped = HashSet::new();
 
@@ -520,5 +558,272 @@ mod tests {
         assert_eq!(err.code, "restore/outcome-unverified", "{err}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn may_fold_case_and_uncertain_roots_never_fold_verify_outcome() {
+        use checkpoint_fs::NameSemantics;
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-verify-uncertain-fold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("work");
+        let control_dir = base.join("control");
+        std::fs::create_dir_all(root.join("2026")).unwrap();
+        std::fs::create_dir_all(root.join("locked/sub")).unwrap();
+        std::fs::create_dir_all(&control_dir).unwrap();
+
+        let bytes = b"lower a\n";
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::write(root.join("2026/a.txt"), bytes).unwrap();
+        std::fs::write(root.join("2026/A.txt"), b"recreated A\n").unwrap();
+        std::fs::write(root.join("locked/sub/a.txt"), bytes).unwrap();
+        std::fs::write(root.join("locked/sub/A.txt"), b"recreated A\n").unwrap();
+
+        let control = PlatformRootedDir::open(&control_dir).unwrap();
+        let skipped = HashSet::new();
+        let plan = super::super::RestorePlan {
+            source_tip: None,
+            delete_paths: vec!["2026/A.txt".into()],
+            entries: vec![ManifestEntry::File {
+                path: "2026/a.txt".into(),
+                digest: digest.clone(),
+                size: bytes.len() as u64,
+                mode: None,
+            }],
+            store_root_real: None,
+            floor_paths: vec![],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![],
+            root_override: None,
+        };
+
+        for (label, names) in [
+            (
+                "may_fold_case (overlayfs numeric root)",
+                NameSemantics {
+                    may_fold_case: true,
+                    ..NameSemantics::default()
+                },
+            ),
+            (
+                "uncertain (9p/NFS)",
+                NameSemantics {
+                    uncertain: true,
+                    ..NameSemantics::default()
+                },
+            ),
+            ("STRICTEST fallback", NameSemantics::STRICTEST),
+        ] {
+            let held = PlatformRootedDir::open(&root).unwrap();
+            let mut authority = crate::LiveTreeAuthority::from_rooted(held, &root).unwrap();
+            authority.names = names;
+            let site = Site {
+                authority: &authority,
+                rooted: authority.rooted(),
+                plan: &plan,
+                skipped_writes: &skipped,
+                apfs: None,
+                control: &control,
+                control_dir: &control_dir,
+                root_real: authority.root_real().to_path_buf(),
+                rescued: None,
+                resolve_with: String::new(),
+                rewrite_files: false,
+            };
+            let err = verify_outcome(&site)
+                .expect_err(&format!("{label} must refuse leftover 2026/A.txt"));
+            assert_eq!(err.code, "restore/outcome-unverified", "{label}: {err}");
+        }
+
+        // Unreadable intermediate dir must fail closed (never treat as folding).
+        let locked_dir = root.join("locked");
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let held = PlatformRootedDir::open(&root).unwrap();
+        let authority = crate::LiveTreeAuthority::from_rooted(held, &root).unwrap();
+        let locked_plan = super::super::RestorePlan {
+            delete_paths: vec!["locked/sub/A.txt".into()],
+            entries: vec![ManifestEntry::File {
+                path: "locked/sub/a.txt".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: None,
+            }],
+            ..plan
+        };
+        let site = Site {
+            authority: &authority,
+            rooted: authority.rooted(),
+            plan: &locked_plan,
+            skipped_writes: &skipped,
+            apfs: None,
+            control: &control,
+            control_dir: &control_dir,
+            root_real: authority.root_real().to_path_buf(),
+            rescued: None,
+            resolve_with: String::new(),
+            rewrite_files: false,
+        };
+        let locked_res = verify_outcome(&site);
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        let err = locked_res.expect_err("unreadable directory must not fold in verify_outcome");
+        assert_eq!(err.code, "restore/outcome-unverified", "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_outcome_does_not_fold_case_sensitive_child_inside_folding_parent_or_root() {
+        use checkpoint_fs::NameSemantics;
+        use sha2::{Digest, Sha256};
+
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-verify-cs-child-in-fold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("work");
+        let control_dir = base.join("control");
+        std::fs::create_dir_all(root.join("box/cs")).unwrap();
+        std::fs::create_dir_all(root.join("cs")).unwrap();
+        std::fs::create_dir_all(&control_dir).unwrap();
+
+        let bytes = b"lower a\n";
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        std::fs::write(root.join("box/cs/a.txt"), bytes).unwrap();
+        std::fs::write(root.join("box/cs/A.txt"), b"leftover\n").unwrap();
+        std::fs::write(root.join("cs/a.txt"), bytes).unwrap();
+        std::fs::write(root.join("cs/A.txt"), b"leftover\n").unwrap();
+
+        let control = PlatformRootedDir::open(&control_dir).unwrap();
+        let skipped = HashSet::new();
+
+        // Case A: CS root, `box/` is +F, `box/cs/` is -F (case-sensitive).
+        let held = PlatformRootedDir::open(&root).unwrap();
+        let authority = crate::LiveTreeAuthority::from_rooted(held, &root).unwrap();
+        authority.set_dir_folds("box", true);
+        authority.set_dir_folds("box/cs", false);
+        let plan_a = super::super::RestorePlan {
+            source_tip: None,
+            delete_paths: vec!["box/cs/A.txt".into()],
+            entries: vec![ManifestEntry::File {
+                path: "box/cs/a.txt".into(),
+                digest: digest.clone(),
+                size: bytes.len() as u64,
+                mode: None,
+            }],
+            store_root_real: None,
+            floor_paths: vec![],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![],
+            root_override: None,
+        };
+        let site_a = Site {
+            authority: &authority,
+            rooted: authority.rooted(),
+            plan: &plan_a,
+            skipped_writes: &skipped,
+            apfs: None,
+            control: &control,
+            control_dir: &control_dir,
+            root_real: authority.root_real().to_path_buf(),
+            rescued: None,
+            resolve_with: String::new(),
+            rewrite_files: false,
+        };
+        let err_a = verify_outcome(&site_a)
+            .expect_err("box/cs (-F) inside box (+F) must refuse leftover box/cs/A.txt");
+        assert_eq!(err_a.code, "restore/outcome-unverified", "{err_a}");
+
+        // Case B: +F root, `cs/` is -F (case-sensitive).
+        let held_b = PlatformRootedDir::open(&root).unwrap();
+        let mut auth_b = crate::LiveTreeAuthority::from_rooted(held_b, &root).unwrap();
+        auth_b.names = NameSemantics {
+            case_insensitive: true,
+            ..NameSemantics::default()
+        };
+        auth_b.set_dir_folds("cs", false);
+        let plan_b = super::super::RestorePlan {
+            delete_paths: vec!["cs/A.txt".into()],
+            entries: vec![ManifestEntry::File {
+                path: "cs/a.txt".into(),
+                digest,
+                size: bytes.len() as u64,
+                mode: None,
+            }],
+            ..plan_a
+        };
+        let site_b = Site {
+            authority: &auth_b,
+            rooted: auth_b.rooted(),
+            plan: &plan_b,
+            skipped_writes: &skipped,
+            apfs: None,
+            control: &control,
+            control_dir: &control_dir,
+            root_real: auth_b.root_real().to_path_buf(),
+            rescued: None,
+            resolve_with: String::new(),
+            rewrite_files: false,
+        };
+        let err_b = verify_outcome(&site_b)
+            .expect_err("cs (-F) inside +F root must refuse leftover cs/A.txt");
+        assert_eq!(err_b.code, "restore/outcome-unverified", "{err_b}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recreated_paths_build_does_not_probe_directories_on_large_tree() {
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-verify-zero-probes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("work");
+        let mut owned = Vec::new();
+        for i in 0..40 {
+            let dir = format!("g{:02}/d{:02}", i / 10, i);
+            std::fs::create_dir_all(root.join(&dir)).unwrap();
+            let path = format!("{dir}/f{i:02}.txt");
+            std::fs::write(root.join(&path), b"x").unwrap();
+            owned.push(ManifestEntry::File {
+                path,
+                digest: "0".repeat(64),
+                size: 1,
+                mode: None,
+            });
+        }
+        let held = PlatformRootedDir::open(&root).unwrap();
+        let authority = crate::LiveTreeAuthority::from_rooted(held, &root).unwrap();
+        let refs: Vec<&ManifestEntry> = owned.iter().collect();
+        let _recreated = RecreatedPaths::new_for_authority(&authority, &refs);
+        let probed = authority.probed_dir_count();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            probed, 0,
+            "RecreatedPaths::build must not probe every parent directory (probed {probed})"
+        );
     }
 }

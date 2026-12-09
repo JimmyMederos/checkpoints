@@ -837,3 +837,137 @@ fn tampered_resolved_scope_cannot_widen_abort_or_continue_onto_case_sibling() {
         take_out.stdout, take_out.stderr
     );
 }
+
+#[test]
+fn scoped_abort_succeeds_when_widened_target_is_pruned_and_maps_corrupt_rescue() {
+    // Finding 2: a legitimate restore of a scoped checkpoint T (scope=["Dir"],
+    // resolved_selectors=["dir"]) onto a folding tree where `Dir/` existed
+    // records `resolved_scope: ["Dir", "dir"]` in the intent while the rescue
+    // omits `resolved_selectors` (because `Dir` matched on disk). If T is
+    // later pruned, `--abort` must still succeed using the intact rescue.
+    let temp = project("r3-pruned-target-abort");
+    write(&temp, "Dir/a.txt", "target overwritten\n");
+    let (rescue_id, rescue_ref) = mint_scoped_rescue_head(
+        &temp,
+        "pre-restore-1209",
+        &["Dir"],
+        None,
+        &[("Dir/a.txt", "local Dir a\n")],
+    );
+    write_interrupted_intent(
+        &temp,
+        "restore-files",
+        &["Dir"],
+        "pre-restore-1209",
+        &rescue_ref,
+        &rescue_id,
+        &["Dir/a.txt"],
+    );
+    // Point the intent at a pruned (non-existent) target id and record the
+    // widened `resolved_scope: ["Dir", "dir"]` that the target carried.
+    let intent_path = temp.0.join(".checkpoints/restore/restore-intent.json");
+    let parsed =
+        checkpoint_format::parse_json(&std::fs::read_to_string(&intent_path).unwrap()).unwrap();
+    let mut obj = parsed.as_object().unwrap().clone();
+    let mut lin = obj.get("lineage").unwrap().as_object().unwrap().clone();
+    lin.set("target_id", JsonValue::from("deadbeef".repeat(8)));
+    lin.set(
+        "resolved_scope",
+        JsonValue::Array(vec![JsonValue::from("Dir"), JsonValue::from("dir")]),
+    );
+    obj.set("lineage", JsonValue::Object(lin));
+    std::fs::write(
+        &intent_path,
+        checkpoint_format::stringify_json(&JsonValue::Object(obj)).unwrap(),
+    )
+    .unwrap();
+
+    let out = run(
+        &temp.0,
+        &["restore-files", "--abort", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(
+        out.code, 0,
+        "scoped --abort must succeed when target is pruned and rescue is intact:\n{}{}",
+        out.stdout, out.stderr
+    );
+    assert_eq!(phase(&temp), "complete");
+    assert_eq!(
+        std::fs::read_to_string(temp.0.join("work/Dir/a.txt")).unwrap(),
+        "local Dir a\n"
+    );
+
+    // Also verify a malformed rescue manifest in abort_from_store is mapped
+    // through `restore/rescue-damaged` (matching `continue_from_store`).
+    let corrupt = project("r3-corrupt-rescue-abort");
+    let publisher = Publisher::open(&corrupt.0.join(".checkpoints")).unwrap();
+    let paths = publisher.paths();
+    let main_head = HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
+        .read("main")
+        .unwrap();
+    let main_id =
+        RecordId::from_json_field(main_head.as_object().unwrap().get("checkpoint_id")).unwrap();
+    let main_record = RecordStoreReader::new(&paths.records_dir)
+        .read(&main_id)
+        .unwrap();
+    // Publish a rescue whose files payload fails TreeManifest::from_payload
+    // (missing required `entries` field), while `read_manifest` itself succeeds.
+    let bad_payload = JsonValue::Object(JsonObject::from([
+        ("root_id", JsonValue::from("r2-bad")),
+        ("captured_at", JsonValue::from("2026-08-25T12:00:00.000Z")),
+    ]));
+    let mut args = CheckpointArgs::new(
+        vec![(FILES_LANE.to_string(), bad_payload)],
+        "2026-08-25T12:00:00.000Z",
+    );
+    args.head = Some("pre-restore-bad");
+    let bad_receipt = checkpoint(
+        &publisher,
+        main_record.project_id().unwrap(),
+        main_record.root_id().unwrap(),
+        || 1_767_225_600_001,
+        &args,
+    )
+    .unwrap();
+    let bad_id = bad_receipt.record.id().as_str().to_string();
+    let bad_ref = format!(
+        "pre-restore-bad@{}",
+        bad_receipt.record.short_serial().unwrap_or_default()
+    );
+    write_interrupted_intent(
+        &corrupt,
+        "restore-files",
+        &["Dir"],
+        "pre-restore-bad",
+        &bad_ref,
+        &bad_id,
+        &["Dir/a.txt"],
+    );
+    let bad_intent_path = corrupt.0.join(".checkpoints/restore/restore-intent.json");
+    let parsed =
+        checkpoint_format::parse_json(&std::fs::read_to_string(&bad_intent_path).unwrap()).unwrap();
+    let mut obj = parsed.as_object().unwrap().clone();
+    let mut lin = obj.get("lineage").unwrap().as_object().unwrap().clone();
+    lin.set(
+        "resolved_scope",
+        JsonValue::Array(vec![JsonValue::from("Dir"), JsonValue::from("dir")]),
+    );
+    obj.set("lineage", JsonValue::Object(lin));
+    std::fs::write(
+        &bad_intent_path,
+        checkpoint_format::stringify_json(&JsonValue::Object(obj)).unwrap(),
+    )
+    .unwrap();
+
+    let bad_out = run(
+        &corrupt.0,
+        &["restore-files", "--abort", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(bad_out.code, 1, "{}{}", bad_out.stdout, bad_out.stderr);
+    assert_eq!(
+        code_of(&bad_out),
+        "restore/rescue-damaged",
+        "corrupt rescue manifest must map through restore/rescue-damaged: {}",
+        bad_out.stderr
+    );
+}

@@ -70,8 +70,8 @@ pub(crate) fn sync_regular_file(file: &std::fs::File) -> std::io::Result<()> {
 #[cfg(unix)]
 pub use backend::open_directory_nofollow;
 pub use backend::{
-    file_id, open_regular_nofollow, DirEntryInfo, EntryKind, EntryMeta, FileId, HandleIdentity,
-    NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,
+    file_id, open_regular_nofollow, DirEntryInfo, DirSemanticsProbe, EntryKind, EntryMeta, FileId,
+    HandleIdentity, NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,
 };
 pub use budget::ByteBudget;
 pub use path::{

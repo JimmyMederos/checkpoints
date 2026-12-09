@@ -648,7 +648,7 @@ fn folding_dirs_matches_renamed_subdir_without_folding_sibling_case_sensitive_di
         ofile("other/DIR/b.txt", 7, Some('f'), None),
     ]);
     let policy = ReconcilePolicy {
-        folding_dirs: vec!["box".into()],
+        destination_folding_dirs: vec!["box".into()],
         ..posix_policy()
     };
     let undo = HashSet::from(["box/DIR/a.txt", "box/DIR/new.txt", "other/DIR/b.txt"]);
@@ -738,5 +738,62 @@ fn scoped_undo_resolves_apfs_parents_without_folding_leaf_names() {
                 path: "dir/NEW.txt".into(),
             },
         ]
+    );
+}
+
+#[test]
+fn folding_dirs_does_not_fold_case_sensitive_child_inside_folding_parent() {
+    // Finding 4: on ext4, a case-sensitive `-F` folder (`box/cs/`) can sit
+    // inside a `+F` folder (`box/`). Folding `box/` must NOT fold `box/cs/dir`
+    // onto `box/cs/Dir`.
+    let source = TreeManifest::new(
+        None,
+        vec![],
+        None,
+        vec![
+            mfile("box/dir/b.txt", 'b', 5, None),
+            mfile("box/cs/Dir/a.txt", 'a', 5, None),
+        ],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("box/DIR/b.txt", 5, Some('c'), None),
+        ofile("box/cs/dir/a.txt", 5, Some('d'), None),
+    ]);
+    let policy = ReconcilePolicy {
+        destination_folding_dirs: vec!["box".into()],
+        ..posix_policy()
+    };
+    let rp = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(
+        rp.effects.contains(&Effect::Delete {
+            path: "box/cs/dir/a.txt".into(),
+            kind: ObservedKind::File,
+        }),
+        "case-sensitive box/cs/dir/a.txt inside folding box/ must be deleted, got {:?}",
+        rp.effects
+    );
+    assert!(
+        rp.effects.iter().any(|e| matches!(
+            e,
+            Effect::CreateFile { path, .. } if path == "box/cs/Dir/a.txt"
+        )),
+        "expected CreateFile for box/cs/Dir/a.txt, got {:?}",
+        rp.effects
+    );
+    // And `folding_dirs` (boundaries-only fail-closed list) must NEVER widen
+    // destination matching on its own.
+    let boundary_only = ReconcilePolicy {
+        folding_dirs: vec![String::new()],
+        ..posix_policy()
+    };
+    let rp_boundary = plan_reconcile(&source, &dest, &boundary_only).unwrap();
+    assert!(
+        rp_boundary.effects.contains(&Effect::Delete {
+            path: "box/DIR/b.txt".into(),
+            kind: ObservedKind::File,
+        }),
+        "boundary folding_dirs alone must not widen DestinationMatcher: {:?}",
+        rp_boundary.effects
     );
 }

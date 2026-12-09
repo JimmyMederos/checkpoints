@@ -241,13 +241,16 @@ pub struct LiveTreeAuthority {
     rooted: PlatformRootedDir,
     /// The root's name rules, asked once of the held handle (W24).
     names: checkpoint_fs::NameSemantics,
+    /// Whether subdirectories on this root's filesystem can carry independent
+    /// per-directory case-folding flags (`FS_CASEFOLD_FL` on ext4/f2fs/tmpfs/bcachefs).
+    per_dir_casefold: bool,
     apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     native_apfs: bool,
     #[cfg(target_os = "macos")]
     filesystem_type: std::io::Result<String>,
-    /// Directories below the root already asked whether they fold names
-    /// (a `chattr +F` directory under a POSIX root; W24).
-    dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    /// Per-directory semantics probes cached on demand (W24).
+    dir_probes:
+        std::sync::Mutex<std::collections::HashMap<String, checkpoint_fs::DirSemanticsProbe>>,
 }
 
 impl LiveTreeAuthority {
@@ -306,15 +309,17 @@ impl LiveTreeAuthority {
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
+        let per_dir_casefold = rooted.supports_per_dir_casefold();
         let authority = LiveTreeAuthority {
             root_real,
             rooted,
             names,
+            per_dir_casefold,
             apfs_names: None,
             native_apfs: false,
             #[cfg(target_os = "macos")]
             filesystem_type,
-            dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
+            dir_probes: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         #[cfg(target_os = "macos")]
         let authority = authority.with_macos_apfs_probe(apfs_probe);
@@ -407,96 +412,129 @@ impl LiveTreeAuthority {
             })
     }
 
-    /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
-    /// the root when empty) open names in another case? The root's answer
-    /// covers the whole tree where it already folds; below a POSIX root a
-    /// directory may still (`chattr +F` on ext4, f2fs, tmpfs), so it is
-    /// asked of that directory, once. Unreachable: yes (fail closed).
-    pub fn dir_folds(&self, rel_dir: &str) -> bool {
-        if self.names.folds_boundaries() {
-            return true;
-        }
-        if rel_dir.is_empty() {
-            return false;
-        }
-        if let Ok(cache) = self.dir_folds.lock() {
-            if let Some(known) = cache.get(rel_dir) {
-                return *known;
-            }
-        }
-        let folds = self.rooted.dir_name_semantics(rel_dir).folds_boundaries();
-        if let Ok(mut cache) = self.dir_folds.lock() {
-            cache.insert(rel_dir.to_string(), folds);
-        }
-        folds
+    /// Whether subdirectories on this root's filesystem carry independent
+    /// per-directory case-folding flags (`FS_CASEFOLD_FL` on Linux ext4, f2fs,
+    /// tmpfs, bcachefs), so a `-F` child can sit inside a `+F` parent or root.
+    pub fn supports_per_dir_casefold(&self) -> bool {
+        self.per_dir_casefold
     }
 
-    /// The shallowest existing directory along `rel_dir` (inclusive) that
-    /// folds names (`""` when the root itself folds), or `None` when none does.
-    pub fn folding_ancestor_of_dir(&self, rel_dir: &str) -> Option<String> {
-        if self.names.folds_boundaries() {
-            return Some(String::new());
-        }
-        self.folding_subdir_of(rel_dir)
-    }
-
-    /// Like [`Self::folding_ancestor_of_dir`], but requires an explicitly
-    /// case-insensitive root (not merely `uncertain` / `may_fold_case`) before
-    /// returning `""`, matching destination-matching and verification rules.
-    pub(crate) fn folding_ancestor_case(&self, rel: &str) -> Option<String> {
-        if self.names.case_insensitive
+    /// Whether probing subdirectories can ever reveal a different case rule
+    /// than the root (either a per-directory casefold filesystem, or a root
+    /// whose own case probe was inconclusive `may_fold_case`).
+    pub fn can_probe_subdirs(&self) -> bool {
+        self.per_dir_casefold
+            || self.names.may_fold_case
             || self
-                .dir_folds
+                .dir_probes
                 .lock()
                 .ok()
-                .and_then(|cache| cache.get("").copied())
-                .unwrap_or(false)
-        {
-            return Some(String::new());
-        }
-        let rel = rel.trim_matches('/');
-        let (parent, _) = rel.rsplit_once('/')?;
-        self.folding_subdir_of(parent)
+                .is_some_and(|cache| !cache.is_empty())
     }
 
-    fn folding_subdir_of(&self, rel_dir: &str) -> Option<String> {
-        let rel_dir = rel_dir.trim_matches('/');
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_dir_folds(&self, rel_dir: &str, folds: bool) {
+        let sem = if folds {
+            checkpoint_fs::NameSemantics {
+                case_insensitive: true,
+                ..checkpoint_fs::NameSemantics::default()
+            }
+        } else {
+            checkpoint_fs::NameSemantics::default()
+        };
+        if let Ok(mut cache) = self.dir_probes.lock() {
+            cache.insert(
+                rel_dir.to_string(),
+                checkpoint_fs::DirSemanticsProbe::Dir(sem),
+            );
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn probed_dir_count(&self) -> usize {
+        self.dir_probes.lock().map_or(0, |cache| cache.len())
+    }
+
+    fn probe_dir_cached(&self, rel_dir: &str) -> checkpoint_fs::DirSemanticsProbe {
+        if let Ok(cache) = self.dir_probes.lock() {
+            if let Some(&known) = cache.get(rel_dir) {
+                return known;
+            }
+        }
+        let probe = self.rooted.probe_dir_name_semantics(rel_dir);
+        if let Ok(mut cache) = self.dir_probes.lock() {
+            cache.insert(rel_dir.to_string(), probe);
+        }
+        probe
+    }
+
+    /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
+    /// the root when empty) open names in another case? Fail-closed for
+    /// boundaries and conservative name resolution: unreadable directories
+    /// report `true`, while a proven `-F` directory inside a `+F` ext4 root
+    /// reports `false`.
+    pub fn dir_folds(&self, rel_dir: &str) -> bool {
+        if let Ok(cache) = self.dir_probes.lock() {
+            if let Some(&known) = cache.get(rel_dir) {
+                return known.folds_boundaries();
+            }
+        }
+        if rel_dir.is_empty() || !self.per_dir_casefold {
+            return self.names.folds_boundaries();
+        }
+        self.probe_dir_cached(rel_dir).folds_boundaries()
+    }
+
+    /// Is the directory `rel_dir` (root-relative, `""` for the root) PROVEN to
+    /// fold case? Never fails open on `uncertain`, `may_fold_case`, `STRICTEST`,
+    /// absent paths, or unreadable errors. Used by destination matching and
+    /// outcome verification so deletes and verify never widen on uncertainty.
+    pub fn dir_proven_folds(&self, rel_dir: &str) -> bool {
+        if let Ok(cache) = self.dir_probes.lock() {
+            if let Some(&known) = cache.get(rel_dir) {
+                return known.is_proven_case_insensitive();
+            }
+        }
         if rel_dir.is_empty() {
-            return None;
+            return self.names.is_proven_case_insensitive();
         }
-        let mut dir = String::new();
-        for part in rel_dir.split('/') {
-            if !dir.is_empty() {
-                dir.push('/');
-            }
-            dir.push_str(part);
-            match self.rooted.metadata(&dir) {
-                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir => {
-                    if self.dir_folds(&dir) {
-                        return Some(dir);
-                    }
-                }
-                // The chain ends: what follows is created by the restore
-                // and inherits the last existing directory's rule.
-                Ok(_) => return None,
-                Err(_) => return Some(dir),
-            }
+        if !self.per_dir_casefold && !self.names.may_fold_case {
+            return self.names.is_proven_case_insensitive();
         }
-        None
+        self.probe_dir_cached(rel_dir).is_proven_case_insensitive()
     }
 
-    /// Does any EXISTING ancestor directory of `rel` fold names? Asked only
-    /// where it changes the answer: for a path that a folded boundary
-    /// protects and an exact one does not.
+    /// Does any EXISTING ancestor directory of `rel` fold boundaries? Fail-
+    /// closed for `BoundaryPolicy` and `resolve.rs`; asked only when a path's
+    /// boundary status actually differs by case.
     pub fn folds_under(&self, rel: &str) -> bool {
         if self.names.folds_boundaries() {
             return true;
         }
-        let rel = rel.trim_matches('/');
-        match rel.rsplit_once('/') {
-            Some((parent, _)) => self.folding_subdir_of(parent).is_some(),
-            None => false,
+        if !self.can_probe_subdirs() {
+            return false;
         }
+        let rel = rel.trim_matches('/');
+        let Some((parent, _)) = rel.rsplit_once('/') else {
+            return false;
+        };
+        let mut dir = String::new();
+        for part in parent.split('/') {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+            match self.probe_dir_cached(&dir) {
+                checkpoint_fs::DirSemanticsProbe::Dir(sem) => {
+                    if sem.folds_boundaries() {
+                        return true;
+                    }
+                }
+                checkpoint_fs::DirSemanticsProbe::NotDir => return false,
+                checkpoint_fs::DirSemanticsProbe::Unreadable => return true,
+            }
+        }
+        false
     }
 
     /// The REAL root this authority resolves to.

@@ -482,6 +482,46 @@ impl<D: DirHandle> RootedDir<D> {
         }
         Ok(Some(StreamOutcome { bytes: total }))
     }
+
+    /// How the filesystem holding this root compares and accepts names
+    /// ([`DirHandle::name_semantics`], asked of the held root handle).
+    pub fn name_semantics(&self) -> crate::backend::NameSemantics {
+        self.root.name_semantics()
+    }
+
+    /// Whether subdirectories on this root's filesystem can carry independent
+    /// per-directory case-folding flags (`FS_CASEFOLD_FL`).
+    pub fn supports_per_dir_casefold(&self) -> bool {
+        self.root.supports_per_dir_casefold()
+    }
+
+    /// Probe [`Self::name_semantics`] of the directory at `rel` without
+    /// conflating absent/non-directory paths with unreadable errors.
+    pub fn probe_dir_name_semantics(&self, rel: &str) -> crate::backend::DirSemanticsProbe {
+        use crate::backend::DirSemanticsProbe;
+        if rel.is_empty() {
+            return DirSemanticsProbe::Dir(self.root.name_semantics());
+        }
+        let Ok(components) = validate_rel_path(rel) else {
+            return DirSemanticsProbe::Unreadable;
+        };
+        match self.walk(&components, rel) {
+            Ok(Some(dir)) => DirSemanticsProbe::Dir(dir.name_semantics()),
+            Ok(None) => DirSemanticsProbe::NotDir,
+            Err(error) if error.code == "fs/type-mismatch" => DirSemanticsProbe::NotDir,
+            Err(_) => DirSemanticsProbe::Unreadable,
+        }
+    }
+
+    /// [`Self::name_semantics`] of the directory at `rel` (the root itself
+    /// when empty), reached through the authority's no-follow walk. A
+    /// directory that cannot be reached is judged by the strictest rules.
+    pub fn dir_name_semantics(&self, rel: &str) -> crate::backend::NameSemantics {
+        match self.probe_dir_name_semantics(rel) {
+            crate::backend::DirSemanticsProbe::Dir(sem) => sem,
+            _ => crate::backend::NameSemantics::STRICTEST,
+        }
+    }
 }
 
 fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {

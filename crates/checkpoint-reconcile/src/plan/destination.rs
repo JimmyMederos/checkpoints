@@ -6,17 +6,49 @@ use crate::policy::ReconcilePolicy;
 /// Matching of a destination entry to a manifest entry whose DIRECTORY part is
 /// spelled differently by case only (see
 /// [`ReconcilePolicy::fold_destination_dirs`] and
-/// [`ReconcilePolicy::folding_dirs`]). The key folds directory components
-/// beneath a folding root or listed folding directory while keeping every
-/// case-sensitive prefix and the last component exact. A key is used only when
-/// exactly one manifest entry and exactly one destination entry carry it.
+/// [`ReconcilePolicy::destination_folding_dirs`]).
+///
+/// When `fold_destination_dirs` is set (uniformly case-insensitive mounts such
+/// as Windows NTFS, FAT, exFAT, SMB), every directory component folds and the
+/// leaf stays exact. Otherwise, only directories listed in
+/// `destination_folding_dirs` fold their OWN immediate child component —
+/// component by component, so a case-sensitive `-F` folder inside a `+F`
+/// parent or root stays exact. A key is used only when exactly one manifest
+/// entry and exactly one destination entry carry it.
 pub struct DestinationMatcher<'a> {
     apfs: Option<crate::apfs::ObservedPaths>,
     observed: Option<std::collections::HashMap<&'a str, &'a ObservedEntry>>,
     fold_all: bool,
-    folding_dirs: Vec<String>,
+    folding_dirs: std::collections::HashSet<String>,
     manifest_keys: std::collections::HashMap<String, usize>,
     dest: std::collections::HashMap<String, (usize, &'a ObservedEntry)>,
+}
+
+fn dir_depth(dir: &str) -> usize {
+    if dir.is_empty() {
+        0
+    } else {
+        dir.bytes().filter(|&b| b == b'/').count() + 1
+    }
+}
+
+fn canonicalize_dir(dir: &str, folding_dirs: &std::collections::HashSet<String>) -> String {
+    if dir.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(dir.len());
+    for part in dir.split('/') {
+        let parent_folds = folding_dirs.contains(&out);
+        if !out.is_empty() {
+            out.push('/');
+        }
+        if parent_folds {
+            out.push_str(&checkpoint_fs::ntfs::fold_for_ntfs(part));
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
 }
 
 impl<'a> DestinationMatcher<'a> {
@@ -32,12 +64,19 @@ impl<'a> DestinationMatcher<'a> {
             )
         });
         let fold_all = apfs.is_none() && policy.fold_destination_dirs;
-        let mut folding_dirs: Vec<String> = if apfs.is_none() && !fold_all {
-            policy.folding_dirs.clone()
-        } else {
-            Vec::new()
-        };
-        folding_dirs.sort_by_key(String::len);
+        let mut folding_dirs = std::collections::HashSet::new();
+        if apfs.is_none() && !fold_all && !policy.destination_folding_dirs.is_empty() {
+            let mut sorted: Vec<&str> = policy
+                .destination_folding_dirs
+                .iter()
+                .map(|dir| dir.trim_matches('/'))
+                .collect();
+            sorted.sort_by_key(|dir| (dir_depth(dir), *dir));
+            for dir in sorted {
+                let canonical = canonicalize_dir(dir, &folding_dirs);
+                folding_dirs.insert(canonical);
+            }
+        }
         let enabled = fold_all || !folding_dirs.is_empty();
         let mut out = DestinationMatcher {
             observed: apfs.as_ref().map(|_| dest.index()),
@@ -80,26 +119,26 @@ impl<'a> DestinationMatcher<'a> {
         let at = path.rfind('/')?;
         let dir_part = &path[..at];
         let leaf = &path[at + 1..];
-        let prefix = self.folding_dirs.iter().find(|dir| {
-            dir.is_empty()
-                || (dir_part.len() > dir.len()
-                    && dir_part.as_bytes().get(dir.len()) == Some(&b'/')
-                    && dir_part.starts_with(dir.as_str()))
-        })?;
-        if prefix.is_empty() {
-            Some(format!(
-                "{}/{}",
-                checkpoint_fs::ntfs::fold_for_ntfs(dir_part),
-                leaf
-            ))
-        } else {
-            Some(format!(
-                "{}/{}/{}",
-                prefix,
-                checkpoint_fs::ntfs::fold_for_ntfs(&dir_part[prefix.len() + 1..]),
-                leaf
-            ))
+        let mut out = String::with_capacity(path.len());
+        let mut folded_any = false;
+        for part in dir_part.split('/') {
+            let parent_folds = self.folding_dirs.contains(&out);
+            if !out.is_empty() {
+                out.push('/');
+            }
+            if parent_folds {
+                folded_any = true;
+                out.push_str(&checkpoint_fs::ntfs::fold_for_ntfs(part));
+            } else {
+                out.push_str(part);
+            }
         }
+        if !folded_any {
+            return None;
+        }
+        out.push('/');
+        out.push_str(leaf);
+        Some(out)
     }
 
     /// The destination entry that stands for the manifest path `path` with

@@ -220,6 +220,14 @@ impl NameSemantics {
         self.case_insensitive || self.ntfs_names || self.uncertain || self.may_fold_case
     }
 
+    /// True only when the directory is PROVEN to fold case — never when it is
+    /// merely `uncertain` (9p, NFS, `STRICTEST` fallback) or `may_fold_case`
+    /// (empty/numeric overlayfs, XFS, ZFS). Deletes and outcome verification
+    /// may fold only where this is true.
+    pub fn is_proven_case_insensitive(self) -> bool {
+        self.case_insensitive && !self.uncertain
+    }
+
     /// Refuse names that may be aliases of other names (8.3 shapes, a
     /// trailing dot or space): where Win32 rules apply or might.
     pub fn refuses_aliases(self) -> bool {
@@ -284,13 +292,23 @@ impl NameSemantics {
     /// ramfs): with the flag
     /// clear, a directory there is exact.
     pub fn linux_type_folds_only_by_flag(f_type: u32) -> bool {
+        Self::linux_type_supports_per_dir_casefold(f_type)
+            || matches!(
+                f_type,
+                0x9123_683E // BTRFS_SUPER_MAGIC
+                | 0x8584_58F6 // RAMFS_MAGIC
+            )
+    }
+
+    /// Known POSIX types on Linux where individual directories carry an
+    /// independent `FS_CASEFOLD_FL` (`+F` / `-F`) flag (so a `+F` subdir can
+    /// sit under a CS root and a `-F` subdir can sit under a `+F` parent).
+    pub fn linux_type_supports_per_dir_casefold(f_type: u32) -> bool {
         matches!(
             f_type,
             0xEF53 // EXT2/3/4_SUPER_MAGIC
             | 0xF2F5_2010 // F2FS_SUPER_MAGIC
-            | 0x9123_683E // BTRFS_SUPER_MAGIC
             | 0x0102_1994 // TMPFS_MAGIC
-            | 0x8584_58F6 // RAMFS_MAGIC
             | 0xCA45_1A4E // BCACHEFS_SUPER_MAGIC
         )
     }
@@ -307,6 +325,37 @@ impl NameSemantics {
             | 0x794C_7630 // OVERLAYFS_SUPER_MAGIC
             | 0xF15F // ECRYPTFS_SUPER_MAGIC
         )
+    }
+}
+
+/// Outcome of probing one directory's [`NameSemantics`] without conflating
+/// missing/non-directory paths with unreadable errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirSemanticsProbe {
+    /// The directory exists and reported these semantics.
+    Dir(NameSemantics),
+    /// The path does not exist or is not a directory.
+    NotDir,
+    /// The directory could not be opened or inspected.
+    Unreadable,
+}
+
+impl DirSemanticsProbe {
+    /// Fail-closed boundary check: unreadable directories fold boundaries.
+    pub fn folds_boundaries(self) -> bool {
+        match self {
+            Self::Dir(sem) => sem.folds_boundaries(),
+            Self::NotDir => false,
+            Self::Unreadable => true,
+        }
+    }
+
+    /// Proven-only matching/verification check: never folds unless proven.
+    pub fn is_proven_case_insensitive(self) -> bool {
+        match self {
+            Self::Dir(sem) => sem.is_proven_case_insensitive(),
+            Self::NotDir | Self::Unreadable => false,
+        }
     }
 }
 
@@ -804,6 +853,14 @@ pub trait DirHandle: Sized {
     /// the filesystem itself, since Linux mounts FAT, exFAT, SMB and NTFS too.
     fn name_semantics(&self) -> NameSemantics {
         NameSemantics::PLATFORM
+    }
+
+    /// Can subdirectories on this filesystem carry independent per-directory
+    /// case-folding flags (`FS_CASEFOLD_FL` on Linux ext4/f2fs/tmpfs/bcachefs)?
+    /// False on filesystems whose case rule is uniform across the mount
+    /// (Windows, FAT/exFAT/SMB/NTFS, btrfs, ramfs, APFS).
+    fn supports_per_dir_casefold(&self) -> bool {
+        false
     }
 
     /// The APFS name policy identified from this held directory, if available.

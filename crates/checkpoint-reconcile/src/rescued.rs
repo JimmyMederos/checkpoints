@@ -308,7 +308,7 @@ impl RescueDigests {
             && rooted
                 .name_semantics()
                 .or(checkpoint_fs::NameSemantics::PLATFORM)
-                .case_insensitive;
+                .is_proven_case_insensitive();
         let outcome = checkpoint_capture::payload::capture_files(
             root,
             &rooted,

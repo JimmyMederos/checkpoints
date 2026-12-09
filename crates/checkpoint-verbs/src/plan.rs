@@ -469,8 +469,12 @@ pub(crate) fn plan_restore(
         policy.observed_scope.as_deref(),
     )?;
 
+    if policy.apfs_names.is_none() && !policy.fold_boundaries {
+        policy.folding_dirs =
+            scope::collect_boundary_folding_dirs(authority, &manifest, &observation, &policy);
+    }
     if policy.apfs_names.is_none() && !policy.fold_destination_dirs {
-        policy.folding_dirs = scope::collect_folding_dirs(
+        policy.destination_folding_dirs = scope::collect_destination_folding_dirs(
             authority,
             &manifest,
             &observation,

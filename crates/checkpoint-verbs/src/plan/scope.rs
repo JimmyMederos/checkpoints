@@ -1,13 +1,14 @@
 //! Scope widening, intersection, and unselectable-rescue guards shared by
 //! restore planning and `take --abort`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use checkpoint_capture::in_selection_for;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::ntfs::fold_for_ntfs;
 use checkpoint_reconcile::{
-    LiveTreeAuthority, ReconcilePolicy, RestoreIntent, TreeManifest, TreeObservation,
+    boundary_differs_by_case, LiveTreeAuthority, ReconcilePolicy, RestoreIntent, TreeManifest,
+    TreeObservation,
 };
 
 use crate::interrupted::RestoreRun;
@@ -185,37 +186,99 @@ pub(crate) fn refuse_unselectable_rescue(
     ))
 }
 
-/// Below a root that does not fold, a directory still may (`chattr +F` on ext4,
-/// f2fs, tmpfs; W24). Discover the shallowest folding ancestor for every
-/// in-scope manifest and observed parent directory so both boundaries and
-/// destination matching use each folder's actual folding rule.
-pub(crate) fn collect_folding_dirs(
+/// Below a root that does not fold boundaries, a directory still may
+/// (`chattr +F` on ext4, f2fs, tmpfs; W24). Probe ONLY paths whose boundary
+/// verdict actually differs by case (`boundary_differs_by_case`) so ordinary
+/// trees make zero subdirectory probes.
+pub(crate) fn collect_boundary_folding_dirs(
+    authority: &LiveTreeAuthority,
+    manifest: &TreeManifest,
+    observation: &TreeObservation,
+    policy: &ReconcilePolicy,
+) -> Vec<String> {
+    if policy.apfs_names.is_some() || policy.fold_boundaries || !authority.can_probe_subdirs() {
+        return Vec::new();
+    }
+    let mut folding: Vec<String> = manifest
+        .entries()
+        .iter()
+        .map(|entry| entry.path())
+        .chain(observation.entries.iter().map(|entry| entry.path()))
+        .chain(observation.specials.iter().map(|entry| entry.path.as_str()))
+        .filter(|rel| boundary_differs_by_case(policy, rel) && authority.folds_under(rel))
+        .filter_map(|rel| rel.rsplit_once('/').map(|(dir, _)| dir.to_string()))
+        .collect();
+    folding.sort();
+    folding.dedup();
+    folding
+}
+
+/// Discover directories PROVEN to fold case for destination matching, probing
+/// ONLY parent directories where an in-scope manifest entry and an observed
+/// destination entry actually share a folded directory + exact leaf with
+/// differing directory spellings.
+///
+/// Ordinary trees with no case-differing directory spellings make ZERO
+/// directory probes; filesystems that cannot have per-directory folding return
+/// immediately in O(1); `uncertain`, `may_fold_case`, and unreadable dirs
+/// never widen matching.
+pub(crate) fn collect_destination_folding_dirs(
     authority: &LiveTreeAuthority,
     manifest: &TreeManifest,
     observation: &TreeObservation,
     effective_scope: Option<&[String]>,
     apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
 ) -> Vec<String> {
-    let mut parents = HashSet::new();
-    for rel in manifest
-        .entries()
-        .iter()
-        .map(|entry| entry.path())
-        .filter(|rel| {
-            effective_scope.is_none_or(|selectors| in_selection_for(selectors, rel, apfs_names))
-        })
-        .chain(observation.entries.iter().map(|entry| entry.path()))
-    {
-        if let Some((parent, _)) = rel.rsplit_once('/') {
-            parents.insert(parent);
+    if apfs_names.is_some() || !authority.can_probe_subdirs() {
+        return Vec::new();
+    }
+    let mut manifest_by_folded: HashMap<(String, &str), Vec<&str>> = HashMap::new();
+    for entry in manifest.entries() {
+        let rel = entry.path();
+        if effective_scope.is_some_and(|selectors| !in_selection_for(selectors, rel, apfs_names)) {
+            continue;
+        }
+        let Some((parent, leaf)) = rel.rsplit_once('/') else {
+            continue;
+        };
+        manifest_by_folded
+            .entry((fold_for_ntfs(parent), leaf))
+            .or_default()
+            .push(parent);
+    }
+    if manifest_by_folded.is_empty() {
+        return Vec::new();
+    }
+    let mut candidate_parents = HashSet::new();
+    for entry in &observation.entries {
+        let Some((dest_parent, leaf)) = entry.path().rsplit_once('/') else {
+            continue;
+        };
+        let Some(manifest_parents) = manifest_by_folded.get(&(fold_for_ntfs(dest_parent), leaf))
+        else {
+            continue;
+        };
+        for &man_parent in manifest_parents {
+            if man_parent == dest_parent {
+                continue;
+            }
+            let mut dest_prefix = String::new();
+            for (m_part, d_part) in man_parent.split('/').zip(dest_parent.split('/')) {
+                if m_part != d_part {
+                    candidate_parents.insert(dest_prefix.clone());
+                }
+                if !dest_prefix.is_empty() {
+                    dest_prefix.push('/');
+                }
+                dest_prefix.push_str(d_part);
+            }
         }
     }
-    let mut folding: Vec<String> = parents
+    let mut folding: Vec<String> = candidate_parents
         .into_iter()
-        .filter_map(|parent| authority.folding_ancestor_of_dir(parent))
+        .filter(|dir| authority.dir_proven_folds(dir))
         .collect();
     folding.sort();
-    folding.dedup();
     folding
 }
 
@@ -240,4 +303,96 @@ pub(crate) fn collect_undo_paths(
         .as_ref()
         .is_some_and(|lineage| lineage.resolved_planned_paths);
     authority.resolve_undo_paths_for(&raw, exact_leaf, |path| manifest.contains(path))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use checkpoint_format::ContentHash;
+    use checkpoint_fs::PlatformRootedDir;
+    use checkpoint_reconcile::{ManifestEntry, ObservedEntry};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn collect_folding_dirs_skips_matching_dirs_without_probing_unreadable_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-scope-zero-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("work");
+        std::fs::create_dir_all(root.join("g00/locked")).unwrap();
+        std::fs::create_dir_all(root.join("2026/dir")).unwrap();
+        std::fs::write(root.join("g00/locked/a.txt"), b"x").unwrap();
+        std::fs::write(root.join("2026/dir/a.txt"), b"x").unwrap();
+        // Make `g00/locked` unreadable: because `g00/locked/a.txt` has the
+        // exact same spelling in manifest and observation, destination-folding
+        // collection must NOT probe `g00/locked` (and must never fail open!).
+        let locked = root.join("g00/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let held = PlatformRootedDir::open(&root).unwrap();
+        let authority = LiveTreeAuthority::from_rooted(held, &root).unwrap();
+        let hash = ContentHash::new("a".repeat(64)).unwrap();
+        let manifest = TreeManifest::new(
+            None,
+            vec![],
+            None,
+            vec![
+                ManifestEntry::File {
+                    path: "g00/locked/a.txt".into(),
+                    hash: Some(hash.to_string()),
+                    size: Some(1),
+                    mode: None,
+                },
+                ManifestEntry::File {
+                    path: "2026/Dir/a.txt".into(),
+                    hash: Some(hash.to_string()),
+                    size: Some(1),
+                    mode: None,
+                },
+            ],
+        )
+        .unwrap();
+        let observation = TreeObservation {
+            root_id: None,
+            entries: vec![
+                ObservedEntry::File {
+                    path: "g00/locked/a.txt".into(),
+                    hash: Some(hash.clone()),
+                    size: 1,
+                    mode: None,
+                },
+                ObservedEntry::File {
+                    path: "2026/dir/a.txt".into(),
+                    hash: Some(hash),
+                    size: 1,
+                    mode: None,
+                },
+            ],
+            specials: vec![],
+        };
+
+        let dest_folding =
+            collect_destination_folding_dirs(&authority, &manifest, &observation, None, None);
+        let boundary_folding = collect_boundary_folding_dirs(
+            &authority,
+            &manifest,
+            &observation,
+            &ReconcilePolicy::for_live_destination(ReconcilePolicy::default(), &authority),
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            dest_folding.is_empty(),
+            "matching CS dirs and unreadable dirs must never be treated as folding; got {dest_folding:?}"
+        );
+        assert!(
+            boundary_folding.is_empty(),
+            "ordinary non-boundary paths must not trigger boundary probes; got {boundary_folding:?}"
+        );
+    }
 }

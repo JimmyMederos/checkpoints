@@ -687,11 +687,7 @@ mod tests {
             std::fs::hard_link(root.join("Selected/Straße"), root.join("Selected/STRASSE"))
                 .unwrap();
             assert_ne!(fold_for_ntfs("Straße"), fold_for_ntfs("STRASSE"));
-            authority
-                .dir_folds
-                .lock()
-                .unwrap()
-                .insert("Selected".into(), true);
+            authority.set_dir_folds("Selected", true);
             let mut resolver = NameResolver::new(&authority);
             resolver
                 .listings
@@ -731,11 +727,7 @@ mod tests {
             std::fs::create_dir_all(root.join("box/dir")).unwrap();
             std::fs::write(root.join("box/dir/new.txt"), b"created").unwrap();
             std::fs::hard_link(root.join("box/dir/new.txt"), root.join("box/dir/New.txt")).unwrap();
-            authority
-                .dir_folds
-                .lock()
-                .unwrap()
-                .insert("box/dir".into(), true);
+            authority.set_dir_folds("box/dir", true);
 
             // `resolve_for_write` resolves parent components through the
             // folding listing while keeping the checkpoint's exact leaf name
@@ -801,11 +793,7 @@ mod tests {
             std::fs::write(root.join("box/new.txt"), b"created").unwrap();
             std::fs::hard_link(root.join("box/new.txt"), root.join("box/New.txt")).unwrap();
             std::fs::hard_link(root.join("box/new.txt"), root.join("box/NEW.txt")).unwrap();
-            authority
-                .dir_folds
-                .lock()
-                .unwrap()
-                .insert("box".into(), true);
+            authority.set_dir_folds("box", true);
             // Live listing has `new.txt`, `New.txt`, `NEW.txt`, while `nEw.txt`
             // resolves to the same inode via a fourth hardlink only in a real
             // folding FS; simulate a 2-candidate listing via `NameResolver`.

@@ -759,9 +759,10 @@ pub fn abort_from_store(
     let instruction =
         finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
     let by_hand = format!("{instruction} {}", open.by_hand);
-    let (source_id, empty_source, source_payload) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
+    let (source_id, empty_source, source_manifest) = if open.intent.rescue_ref == NOTHING_TO_RESCUE
+    {
         let id = target.target_id.clone();
-        let payload = record_present(store, &id)
+        let manifest = record_present(store, &id)
             .ok()
             .flatten()
             .and_then(|record| {
@@ -772,8 +773,9 @@ pub fn abort_from_store(
                     FILES_LANE,
                 )
                 .ok()
-            });
-        let Some(payload) = payload else {
+            })
+            .and_then(|payload| checkpoint_reconcile::TreeManifest::from_payload(&payload).ok());
+        let Some(manifest) = manifest else {
             let area = if target.scope.is_some() {
                 "the selected paths"
             } else {
@@ -791,7 +793,7 @@ pub fn abort_from_store(
                 JsonObject::from([("target", JsonValue::from(id.as_str()))]),
             ));
         };
-        (id, true, payload)
+        (id, true, manifest)
     } else {
         let Some(id) = open.lineage.rescue_id.clone() else {
             return Err(refusal(
@@ -851,15 +853,29 @@ pub fn abort_from_store(
             Ok(payload) => payload,
             Err(error) => return Err(damaged(&flatten(error))),
         };
+        let manifest = checkpoint_reconcile::TreeManifest::from_payload(&payload)
+            .map_err(|error| damaged(&error))?;
         confirm_rescue_is_on_its_head(store, open, &id)?;
-        (id, false, payload)
+        (id, false, manifest)
     };
+    let mut resolved_selectors = target.resolved_scope.clone();
     if let Some(resolved_scope) = target.resolved_scope.as_deref() {
         let base_scope = target.scope.as_deref().unwrap_or(&[]);
-        let source_manifest = checkpoint_reconcile::TreeManifest::from_payload(&source_payload)?;
         let mut supported =
             crate::plan::scope::include_rescued_spellings(&source_manifest, base_scope);
-        if !empty_source && !resolved_scope.iter().all(|path| supported.contains(path)) {
+        if empty_source {
+            crate::plan::scope::validate_recorded_resolved_scope(
+                resolved_scope,
+                &supported,
+                Some(&open.by_hand),
+            )?;
+        } else if !resolved_scope.iter().all(|path| supported.contains(path)) {
+            // On a folding destination, the rescue may have resolved the target's
+            // widened spellings back to the on-disk spelling (omitting them from
+            // the rescue's `resolved_selectors`). Check the original target when
+            // it is still present to reject tampered intents; if the target was
+            // pruned or damaged, `--abort` is the recovery path and planning
+            // derives its scope strictly from the content-addressed rescue.
             if let Some(target_manifest) = record_present(store, &target.target_id)
                 .ok()
                 .flatten()
@@ -879,20 +895,22 @@ pub fn abort_from_store(
                     base_scope,
                 ));
                 crate::plan::scope::dedup_preserve_order(&mut supported);
+                crate::plan::scope::validate_recorded_resolved_scope(
+                    resolved_scope,
+                    &supported,
+                    Some(&open.by_hand),
+                )?;
+            } else {
+                resolved_selectors = None;
             }
         }
-        crate::plan::scope::validate_recorded_resolved_scope(
-            resolved_scope,
-            &supported,
-            Some(&open.by_hand),
-        )?;
     }
     Ok(RestoreRun {
         supersede: Some(open.intent.clone()),
         basis: Some("abort"),
         source_id: Some(source_id),
         selectors: target.scope.clone(),
-        resolved_selectors: target.resolved_scope.clone(),
+        resolved_selectors,
         lenient_scope: target.scope.is_some(),
         empty_source,
         by_hand: Some(open.by_hand.clone()),
