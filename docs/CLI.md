@@ -645,8 +645,10 @@ print the lines a dry run would (`destructive: yes`, `delete: path (N bytes)`,
 to choose from, and `take` refusals the selectors that were not found. Nothing
 else is printed on stdout for a refusal.
 
-Text `ckpt diff` renders control characters in file content as `\xNN`.
-A carriage return at the end of a line is shown as `<CR>`.
+Text `ckpt diff` doubles literal backslashes and shows control characters as
+`\xNN`, including a trailing carriage return as `\x0d`. Hidden Unicode
+characters such as U+202E and U+200B use `\u{HEX}`. The same escaping applies
+to paths, selectors, and hunk contents.
 
 ## `--json`
 

@@ -94,12 +94,12 @@ fn piped_diff_escapes_controls_and_json_keeps_the_data() {
     let project = Project::new();
     fs::write(project.0.join("tracked.txt"), b"before\n").unwrap();
     project.ok(&["save"]);
-    let changed = "\x1b[31mafter\x1b[0m\x07\x08\t\r\u{9b}end\r";
+    let changed = "\x1b[31mafter\x1b[0m\x07\x08\t\r\u{9b}\u{202e}\u{200b}end\r";
     fs::write(project.0.join("tracked.txt"), format!("{changed}\n")).unwrap();
 
     let text = project.ok(&["diff"]).stdout;
     let text = std::str::from_utf8(&text).unwrap();
-    let expected = r"  +\x1b[31mafter\x1b[0m\x07\x08\x09\x0d\x9bend<CR>";
+    let expected = r"  +\x1b[31mafter\x1b[0m\x07\x08\x09\x0d\x9b\u{202E}\u{200B}end\x0d";
     assert!(text.lines().any(|line| line == "  -before"), "{text}");
     assert!(text.lines().any(|line| line == expected), "{text}");
 
@@ -139,6 +139,54 @@ fn piped_diff_escapes_controls_and_json_keeps_the_data() {
         }));
     }
     assert!(texts.contains(&changed));
+}
+
+#[test]
+fn piped_diff_distinguishes_controls_from_their_literal_spellings() {
+    let project = Project::new();
+    let file = project.0.join("tracked.txt");
+    fs::write(&file, b"\x1b[31m\nline\r\n").unwrap();
+    project.ok(&["save"]);
+    fs::write(&file, b"\\x1b[31m\nline<CR>\n").unwrap();
+
+    let text = String::from_utf8(project.ok(&["diff"]).stdout).unwrap();
+    for expected in [
+        r"  -\x1b[31m",
+        r"  +\\x1b[31m",
+        r"  -line\x0d",
+        "  +line<CR>",
+    ] {
+        assert!(
+            text.lines().any(|line| line == expected),
+            "{expected}: {text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_diff_escapes_file_rows_selectors_and_notices() {
+    let project = Project::new();
+    let name = "tracked\x1b\t\n\u{202e}\u{200b}.txt";
+    let file = project.0.join(name);
+    fs::write(&file, b"before\n").unwrap();
+    project.ok(&["save"]);
+    fs::write(&file, b"after\n").unwrap();
+
+    let args = ["diff", "--", name, "missing\x1b\t\n.txt"];
+    let text = String::from_utf8(project.ok(&args).stdout).unwrap();
+    let escaped = r"tracked\x1b\x09\x0a\u{202E}\u{200B}.txt";
+    let matching = format!(r"matching: {escaped}, missing\x1b\x09\x0a.txt");
+    assert!(text.lines().any(|line| line == matching), "{text}");
+    assert!(text.contains(&format!("~ {escaped} (")), "{text}");
+    assert!(
+        text.contains(r"!! missing\x1b\x09\x0a.txt matches nothing"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(['\x1b', '\t', '\u{202e}', '\u{200b}']),
+        "{text}"
+    );
 }
 
 #[test]

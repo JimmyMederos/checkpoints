@@ -103,7 +103,8 @@ fn since_fork_renders_identical_edits_additions_and_deletions() {
     ok(&["init"]);
     ok(&["save", "-m", "common base"]);
     std::fs::write(scratch.0.join("changed.txt"), "after\n").unwrap();
-    std::fs::write(scratch.0.join("added.txt"), "new file\n").unwrap();
+    let added = "added\u{202e}\u{200b}.txt";
+    std::fs::write(scratch.0.join(added), "new file\n").unwrap();
     std::fs::remove_file(scratch.0.join("removed.txt")).unwrap();
 
     for branch in ["left", "right"] {
@@ -116,6 +117,7 @@ fn since_fork_renders_identical_edits_additions_and_deletions() {
     for line in ["+new file", "-before", "+after", "-remove me"] {
         assert!(human.contains(line), "{line:?}: {human}");
     }
+    assert!(human.contains(r"== added\u{202E}\u{200B}.txt"), "{human}");
 
     let raw = ok(&[&args[..], &["--json"]].concat());
     let document = parse_json(&raw).unwrap();
@@ -126,7 +128,7 @@ fn since_fork_renders_identical_edits_additions_and_deletions() {
     let files = document.get("files").unwrap().as_array().unwrap();
     assert_eq!(files.len(), 3);
     for (row, (path, status, expected)) in files.iter().zip([
-        ("added.txt", "added", &[("add", "new file")][..]),
+        (added, "added", &[("add", "new file")][..]),
         (
             "changed.txt",
             "changed",

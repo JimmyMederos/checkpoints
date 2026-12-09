@@ -2,6 +2,7 @@
 //! `summarizeDetail`, `emit`, and the CLI's `bytes()` — every terminal line
 //! and every machine byte derives here so text and `--json` cannot drift.
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 use checkpoint_format::canonical::stringify_json;
@@ -172,6 +173,18 @@ pub fn emit(
     lines: &[String],
     stdout: &mut impl Write,
 ) -> Result<(), CheckpointError> {
+    emit_with_notice_text(flags, payload, lines, stdout, |message| {
+        Cow::Borrowed(message)
+    })
+}
+
+pub(crate) fn emit_with_notice_text(
+    flags: &ParsedArgs,
+    payload: &JsonValue,
+    lines: &[String],
+    stdout: &mut impl Write,
+    notice_text: fn(&str) -> Cow<'_, str>,
+) -> Result<(), CheckpointError> {
     // A verb that changes a store the person did not name says which one.
     let store = crate::store::announced_store(flags);
     let named_payload = match (&store, payload) {
@@ -205,7 +218,8 @@ pub fn emit(
                 .and_then(|n| n.get("message"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            if lines.iter().any(|line| line.contains(message)) {
+            let message = notice_text(message);
+            if lines.iter().any(|line| line.contains(message.as_ref())) {
                 continue;
             }
             let loud = notice
