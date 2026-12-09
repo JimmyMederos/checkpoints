@@ -119,6 +119,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             strace btrfs-progs dosfstools e2fsprogs
           sudo -n true
+      - name: Install the holder-scan helper on the test VM
+        run: |
+          cargo build --locked -p checkpoint-holder-scan --bin ckpt-holder-scan
+          sudo -n install -d -o root -g root -m 0755 /usr/local/libexec
+          sudo -n install -o root -g root -m 0755 \
+            target/debug/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
       - name: Test scratch on tmpfs, as on the machines that qualified the suite
         # Tests put their scratch in /tmp/ckpt-tests (.cargo/config.toml).
         # mapped_capture keeps a page of a mapped file dirty for seconds; on
