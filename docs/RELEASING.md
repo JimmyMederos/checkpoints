@@ -18,7 +18,9 @@ runners. Pushing a `v*` tag publishes one.
 
 3. The workflow checks that the tag matches the manifest's version, then
    builds and smoke-tests every target on its own runner, runs each installer
-   against its freshly built archive, and publishes the release:
+   against its freshly built archive through the same checksum check a real
+   install uses (on Windows under both PowerShell 7 and Windows PowerShell
+   5.1, including the PATH update), and publishes the release:
    the archives, `install.sh`, `install.ps1` and `SHA256SUMS`. Release
    notes are generated from the merged pull requests. Edit them on GitHub
    afterwards if needed.
@@ -41,7 +43,7 @@ Every archive also holds the licenses and the README. The binaries come from
 the `dist` profile (stripped, thin LTO) and carry the commit they were built
 from: `ckpt --version`.
 
-The Linux builds need glibc 2.35 or later. musl systems (Alpine) build from
+The Linux builds need glibc 2.34 or later (RHEL 9, Debian 12, Ubuntu 22.04 and newer). `install.sh` checks before it installs. musl systems (Alpine) build from
 source. `ckpt-holder-scan` is not installed by `install.sh`: it only works
 from a root-owned path that a sudoers rule allows (`ckpt help ws reclaim`,
 `--sudo-scan`).

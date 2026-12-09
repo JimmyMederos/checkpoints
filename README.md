@@ -44,7 +44,7 @@ capability.
 
 ## Install
 
-Linux (x86-64 or Arm, glibc 2.35 or later) and macOS (15 or later):
+Linux (x86-64 or Arm, glibc 2.34 or later) and macOS (15 or later):
 
 ```sh
 curl -fsSL https://github.com/JimmyMederos/checkpoints/releases/latest/download/install.sh | sh
@@ -56,7 +56,8 @@ Windows (PowerShell):
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/JimmyMederos/checkpoints/releases/latest/download/install.ps1 | iex"
 ```
 
-Both installers check the download against the release's `SHA256SUMS`. They
+Both installers check the download against the release's `SHA256SUMS`, and
+run the new `ckpt` once before replacing an installed one. They
 put `ckpt` and `checkpoint-recover` in `~/.local/bin` (Windows:
 `%LOCALAPPDATA%\Programs\ckpt\bin`, added to your user PATH), and need no
 root or administrator rights. Set `CKPT_VERSION=0.1.0` to pin a release, or

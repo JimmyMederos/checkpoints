@@ -63,8 +63,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Built on the oldest hosted Ubuntu, so the binaries need glibc 2.35
-          # or later (Ubuntu 22.04, Debian 12, RHEL 9, Fedora 36 and newer).
+          # Built on the oldest hosted Ubuntu (glibc 2.35); the binaries
+          # import glibc symbols up to 2.34, so RHEL 9, Debian 12, Ubuntu
+          # 22.04 and newer run them. install.sh checks for 2.34.
           - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04, archive: tar.gz }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm, archive: tar.gz }
           - { target: aarch64-apple-darwin, runner: macos-15, archive: tar.gz }
@@ -126,27 +127,63 @@ jobs:
           cd "$RUNNER_TEMP"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a -tzip "$name.zip" "$name" > /dev/null
-            echo "file=$RUNNER_TEMP/$name.zip" >> "$GITHUB_OUTPUT"
+            file="$name.zip"
           else
             tar -czf "$name.tar.gz" "$name"
-            echo "file=$RUNNER_TEMP/$name.tar.gz" >> "$GITHUB_OUTPUT"
+            file="$name.tar.gz"
           fi
+          # A one-line SHA256SUMS for this archive alone, in the format the
+          # release's combined file uses, so the installer tests below take
+          # the same checksum path as a real install.
+          if command -v sha256sum > /dev/null; then sha256sum "$file" > "$name.sha256sums"; else shasum -a 256 "$file" > "$name.sha256sums"; fi
+          echo "file=$RUNNER_TEMP/$file" >> "$GITHUB_OUTPUT"
+          echo "sums=$RUNNER_TEMP/$name.sha256sums" >> "$GITHUB_OUTPUT"
       - name: Installer test (unpublished archive)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          dir="$RUNNER_TEMP/install-test"
-          CKPT_ARCHIVE="${{ steps.package.outputs.file }}" CKPT_INSTALL_DIR="$dir" sh scripts/install.sh
+          dir="$RUNNER_TEMP/install test"
+          export CKPT_ARCHIVE="${{ steps.package.outputs.file }}" CKPT_SHA256SUMS="${{ steps.package.outputs.sums }}" CKPT_INSTALL_DIR="$dir"
+          sh scripts/install.sh
           "$dir/ckpt" --version
-      - name: Installer test (unpublished archive)
+          # A second run replaces the first in place.
+          sh scripts/install.sh
+          # Without a checksum listing, nothing is installed.
+          if CKPT_SHA256SUMS= sh scripts/install.sh; then echo "installed without a checksum" >&2; exit 1; fi
+      - name: Installer test, PowerShell 7 (unpublished archive)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'install-test'
+          $dir = Join-Path $env:RUNNER_TEMP 'install test 7'
           $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
+          $env:CKPT_SHA256SUMS = '${{ steps.package.outputs.sums }}'
           $env:CKPT_INSTALL_DIR = $dir
           $env:CKPT_NO_PATH = '1'
           ./scripts/install.ps1
+          & (Join-Path $dir 'ckpt.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Installer test, Windows PowerShell 5.1 with the PATH update
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'install test 5'
+          # An existing user PATH with an unexpanded variable and a trailing
+          # separator; both must survive the update exactly.
+          $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+          $seed = '%USERPROFILE%\ckpt-path-probe;C:\ckpt-path-probe-2\'
+          $key.SetValue('Path', $seed, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+          $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
+          $env:CKPT_SHA256SUMS = '${{ steps.package.outputs.sums }}'
+          $env:CKPT_INSTALL_DIR = $dir
+          ./scripts/install.ps1
+          ./scripts/install.ps1
+          $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $kind = $key.GetValueKind('Path')
+          $key.Close()
+          Write-Host "PATH after: $raw ($kind)"
+          if ($kind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw "PATH lost its expandable type" }
+          if (-not $raw.StartsWith($seed)) { throw "PATH entries were rewritten" }
+          if (($raw -split ';' | Where-Object { $_ -eq $dir }).Count -ne 1) { throw "install folder not added exactly once" }
           & (Join-Path $dir 'ckpt.exe') --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Keep the archive for the release
