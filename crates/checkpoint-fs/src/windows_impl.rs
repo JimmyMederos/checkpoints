@@ -120,13 +120,13 @@ mod process;
 pub use process::{process_probe, ProcessProbe};
 
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
-    let mut info = std::mem::MaybeUninit::uninit();
-    // Safety: the caller holds the handle and the API initializes info on success.
+    // Safety: all fields allow zero, even for partial results, and the caller holds the handle.
     unsafe {
-        if GetFileInformationByHandle(handle, info.as_mut_ptr()) == 0 {
+        let mut info = zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(info.assume_init())
+        Ok(info)
     }
 }
 
