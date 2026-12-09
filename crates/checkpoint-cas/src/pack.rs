@@ -225,6 +225,23 @@ pub fn encode_tail(entries: &mut Vec<IndexEntry>, index_offset: u64) -> EncodedT
     }
 }
 
+/// Bound a packed entry's allocation length in `u64` before converting to
+/// `usize` so a 4 GiB+ entry cannot truncate to zero on 32-bit targets.
+pub fn checked_entry_alloc_len(len: u64, max_addr: u64) -> io::Result<usize> {
+    if len > max_addr {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pack entry length {len} exceeds addressable limit {max_addr}"),
+        ));
+    }
+    usize::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pack entry length {len} exceeds addressable memory"),
+        )
+    })
+}
+
 /// Compute the next streaming read chunk size without truncating `remaining`
 /// to `usize` first (avoiding a zero-length chunk when `remaining >= 4 GiB`
 /// on 32-bit targets).
@@ -430,7 +447,18 @@ impl PackFile {
 
     /// The object bytes of `entry` (NOT rehashed; callers rehash).
     pub fn read_entry(&self, entry: &IndexEntry) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; entry.len as usize];
+        let available = self.index.index_offset.saturating_sub(entry.data_offset());
+        if entry.len > available {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pack entry length {} exceeds available entry region ({available} bytes)",
+                    entry.len
+                ),
+            ));
+        }
+        let len = checked_entry_alloc_len(entry.len, usize::MAX as u64)?;
+        let mut buf = vec![0u8; len];
         read_exact_at(&self.file, &mut buf, entry.data_offset())?;
         Ok(buf)
     }
@@ -637,6 +665,25 @@ impl PackSet {
 pub fn pack_stem(file_name: &str) -> Option<&str> {
     let stem = file_name.strip_suffix(".pack")?;
     raw_from_hex(stem).map(|_| stem)
+}
+
+/// `<64 lowercase hex>.replacing-<pid hex>-<16 hex>.pack` -> the `<64 hex>` stem.
+///
+/// Created inside `objects/pack/` during Windows conditional replacement so an
+/// already-verified committed pack never leaves `objects/pack/` and remains
+/// readable until the replacement takes the canonical name.
+pub fn pack_replacing_stem(file_name: &str) -> Option<&str> {
+    let rest = file_name.strip_suffix(".pack")?;
+    let (stem, suffix) = rest.split_once(".replacing-")?;
+    raw_from_hex(stem)?;
+    let (pid, random) = suffix.split_once('-')?;
+    let lower_hex = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    (random.len() == 16 && lower_hex(random) && lower_hex(pid) && pid.len() <= 8).then_some(stem)
 }
 
 /// Build a complete pack file in memory from `(bytes, written_at_ms)`

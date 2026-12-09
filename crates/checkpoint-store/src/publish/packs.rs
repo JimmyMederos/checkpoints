@@ -348,6 +348,55 @@ pub fn plan_merge_within(sizes: &[(usize, u64)], cap: u64) -> Option<Vec<usize>>
     (group.len() >= 2).then_some(group)
 }
 
+/// Plan one consolidation merge bounded by BOTH total bytes (`byte_cap`, at
+/// most [`PACK_TARGET_BYTES`]) AND total entry count (`entry_cap`, at most
+/// [`PACK_MAX_ENTRIES`]).
+///
+/// Packs already at or above either cap are excluded so a store of entry-full
+/// tiny-blob packs is never repeatedly rewritten for zero reduction.
+pub(crate) fn plan_merge_packs(
+    packs: &[(usize, u64, usize)],
+    byte_cap: u64,
+    entry_cap: usize,
+) -> Option<Vec<usize>> {
+    let byte_cap = byte_cap.min(PACK_TARGET_BYTES);
+    let entry_cap = entry_cap.min(PACK_MAX_ENTRIES);
+    if byte_cap == 0 || entry_cap < 2 {
+        return None;
+    }
+    let effective_cost = |len: u64, entries: usize| -> u64 {
+        let entry_scaled = (entries as u64)
+            .saturating_mul(byte_cap)
+            .checked_div(entry_cap as u64)
+            .unwrap_or(byte_cap);
+        len.max(entry_scaled)
+    };
+    let mut sorted: Vec<(usize, u64, usize, u64)> = packs
+        .iter()
+        .copied()
+        .filter(|&(_, len, entries)| len < byte_cap && entries < entry_cap)
+        .map(|(idx, len, entries)| (idx, len, entries, effective_cost(len, entries)))
+        .collect();
+    sorted.sort_by_key(|&(_, len, entries, cost)| (cost, len, entries));
+    let mut group: Vec<usize> = Vec::new();
+    let mut byte_sum: u64 = 0;
+    let mut entry_sum: usize = 0;
+    let mut cost_sum: u64 = 0;
+    for (i, &(index, len, entries, cost)) in sorted.iter().enumerate() {
+        let fits_bytes = byte_sum.saturating_add(len) <= byte_cap;
+        let fits_entries = entry_sum.saturating_add(entries) <= entry_cap;
+        let geometric = i < 2 || cost <= cost_sum.saturating_mul(2);
+        if !(fits_bytes && fits_entries && geometric) {
+            break;
+        }
+        group.push(index);
+        byte_sum = byte_sum.saturating_add(len);
+        entry_sum = entry_sum.saturating_add(entries);
+        cost_sum = cost_sum.saturating_add(cost);
+    }
+    (group.len() >= 2).then_some(group)
+}
+
 impl Publisher {
     /// Whether this store may hold packs: its `store.json` speaks schema
     /// major >= 2. Read once. Anything unreadable answers `false`: writing
@@ -558,19 +607,19 @@ impl Publisher {
             if set.packs().len() <= PACK_MERGE_TRIGGER {
                 break;
             }
-            let sizes: Vec<(usize, u64)> = set
+            let candidates: Vec<(usize, u64, usize)> = set
                 .packs()
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| !left_alone.contains(&p.name))
-                .map(|(i, p)| (i, p.index.file_len))
+                .map(|(i, p)| (i, p.index.file_len, p.index.entries.len()))
                 .collect();
             let allowed = *budget.get_or_insert(if set.packs().len() > PACK_MERGE_HARD_LIMIT {
                 PACK_TARGET_BYTES
             } else {
                 PACK_MERGE_BYTES_PER_SAVE
             });
-            let Some(group) = plan_merge_within(&sizes, allowed) else {
+            let Some(group) = plan_merge_packs(&candidates, allowed, PACK_MAX_ENTRIES) else {
                 break;
             };
             let total: u64 = group.iter().map(|&i| set.packs()[i].index.file_len).sum();

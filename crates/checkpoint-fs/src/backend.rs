@@ -143,8 +143,13 @@ pub enum ReplaceVerified {
     TargetAbsent,
     /// `(dest_dir, to)` did not hold `expected_id` (a different file, symlink,
     /// or directory was there). The substitute at `(dest_dir, to)` was left
-    /// intact and `(self, from)` was not consumed.
+    /// intact and `(self, from)` was confirmed to still hold `source_id`.
     IdentityChanged,
+    /// `(dest_dir, to)` did not hold `expected_id`, AND rollback could not
+    /// confirm `(self, from)` still holds `source_id` (rollback failed or a
+    /// different file landed at `(self, from)`). Callers MUST NOT unlink
+    /// `(self, from)` — keep it untouched and refuse.
+    IdentityChangedSourceUncertain,
 }
 
 /// What the filesystem says about replacing or deleting one direct child right
@@ -728,6 +733,8 @@ pub trait DirHandle: Sized {
 
     /// Atomically replace `(dest_dir, to)` with `(self, from)` ONLY IF
     /// `(dest_dir, to)` currently names the regular file `expected_id`.
+    /// `source_id` is the caller's own inode at `(self, from)` so rollback
+    /// verifies ownership before the caller is permitted to clean up `from`.
     ///
     /// Backends without an identity-verified swap or handle-pinned replace
     /// refuse (`Unsupported`), never falling back to a blind overwrite.
@@ -737,8 +744,9 @@ pub trait DirHandle: Sized {
         dest_dir: &Self,
         to: &OsStr,
         expected_id: FileId,
+        source_id: FileId,
     ) -> io::Result<ReplaceVerified> {
-        let _ = (from, dest_dir, to, expected_id);
+        let _ = (from, dest_dir, to, expected_id, source_id);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "identity-verified atomic replace is unavailable",
@@ -883,53 +891,10 @@ impl std::fmt::Display for PlatformGap {
 
 impl std::error::Error for PlatformGap {}
 
-/// Shared Linux/macOS implementation of [`DirHandle::replace_verified`] using
-/// atomic `renameat2(RENAME_EXCHANGE)` / `renameatx_np(RENAME_SWAP)`.
-///
-/// Exchanges `(source, from)` with `(dest_dir, to)` atomically, verifies the
-/// displaced entry now at `(source, from)` matches `expected_id`, and unlinks
-/// `(source, from)` only on match; otherwise exchanges back immediately so any
-/// substituted file, symlink, or directory at `(dest_dir, to)` survives intact.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn unix_replace_verified<D, F>(
-    source: &D,
-    from: &OsStr,
-    dest_dir: &D,
-    to: &OsStr,
-    expected_id: FileId,
-    exchange: F,
-) -> io::Result<ReplaceVerified>
-where
-    D: DirHandle,
-    F: Fn(&D, &OsStr, &D, &OsStr) -> io::Result<()>,
-{
-    match exchange(source, from, dest_dir, to) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if source.symlink_metadata(from).is_ok() {
-                return Ok(ReplaceVerified::TargetAbsent);
-            }
-            return Err(e);
-        }
-        Err(e) => return Err(e),
-    }
-    let matched = match source.open_file(from) {
-        Ok(swapped) => {
-            let ok = swapped.metadata().is_ok_and(|m| m.is_file())
-                && file_id(&swapped).ok() == Some(expected_id);
-            drop(swapped);
-            ok
-        }
-        Err(_) => false,
-    };
-    if matched {
-        source.remove_file(from)?;
-        Ok(ReplaceVerified::Replaced)
-    } else {
-        exchange(dest_dir, to, source, from)?;
-        Ok(ReplaceVerified::IdentityChanged)
-    }
-}
+mod exchange;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use exchange::unix_replace_verified;
 
 /// The descriptor backend: `*at` syscalls relative to held descriptors
 /// through rustix. Linux and macOS select it as [`crate::PlatformDir`].

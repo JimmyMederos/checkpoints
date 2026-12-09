@@ -217,3 +217,28 @@ fn hard_linked_stale_staging_file_keeps_outside_copy_intact() {
     std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn non_sweepable_swap_keep_file_is_never_deleted_by_tmp_sweep() {
+    let root = support::fixture();
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let keep_name = "swap.1a2b-0123456789abcdef.keep";
+    let keep_path = tmp.join(keep_name);
+    let foreign = b"foreign file S stranded between exchanges";
+    std::fs::write(&keep_path, foreign).unwrap();
+
+    let outcome = gc(&root, true, FAR_FUTURE);
+    if let Some(report) = cleanup(&outcome.payload) {
+        assert!(
+            !names(report).contains(&keep_name.to_string()),
+            "swap.*.keep must never be selected by tmp_sweep"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&keep_path).unwrap(),
+        foreign,
+        "tmp_sweep must never delete a non-sweepable swap.*.keep file"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

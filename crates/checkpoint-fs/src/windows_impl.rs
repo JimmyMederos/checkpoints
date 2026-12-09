@@ -101,11 +101,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
-    SYNCHRONIZE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -754,8 +754,9 @@ impl DirHandle for WinDir {
         dest_dir: &Self,
         to: &OsStr,
         expected_id: crate::backend::FileId,
+        source_id: crate::backend::FileId,
     ) -> io::Result<crate::backend::ReplaceVerified> {
-        replace::replace_verified(self, from, dest_dir, to, expected_id)
+        replace::replace_verified(self, from, dest_dir, to, expected_id, source_id)
     }
 
     fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
@@ -771,7 +772,7 @@ impl DirHandle for WinDir {
             FILE_DIRECTORY_FILE,
             Reparse::NoFollow,
         )?;
-        mark_deleted(&file)
+        mark_deleted(&file, false)
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
@@ -786,7 +787,7 @@ impl DirHandle for WinDir {
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             Reparse::OpenTheLink,
         )?;
-        mark_deleted(&file)
+        mark_deleted(&file, false)
     }
 
     fn open_file_for_removal(&self, name: &OsStr) -> io::Result<File> {
@@ -812,7 +813,7 @@ impl DirHandle for WinDir {
     }
 
     fn remove_opened_file(&self, _name: &OsStr, opened: &File) -> io::Result<()> {
-        mark_deleted(opened)
+        mark_deleted(opened, false)
     }
 
     fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
@@ -1009,27 +1010,19 @@ fn extended_unsupported(code: Option<i32>) -> bool {
     matches!(code, Some(1 | 50 | 87))
 }
 
-/// Unlink the file or empty directory `file` is a handle to (it must have been
-/// opened with DELETE access).
-///
-/// POSIX semantics are asked for first (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`,
-/// Windows 10 1709 on NTFS): the name leaves the directory at once even while
-/// other handles are open, those handles keep reading the unlinked file, and
-/// the name can be recreated immediately. The legacy disposition
-/// (`FileDispositionInfo`) leaves the name "delete pending" until the last
-/// handle closes: it stays listed but cannot be opened (ERROR_ACCESS_DENIED),
-/// which made a pack that GC or a merge had just removed unreadable, and
-/// unrecreatable, for as long as any reader held it.
-///
-/// Another process's handle opened WITHOUT FILE_SHARE_DELETE still makes the
-/// DELETE open fail (a sharing violation) before this runs: nothing is
-/// removed. Only "this filesystem does not know the extended disposition"
-/// falls back to the legacy one (the same effect, the old delay); every other
-/// error, a non-empty directory and a read-only file included, is returned.
-fn mark_deleted(file: &File) -> io::Result<()> {
-    let extended = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
+/// Unlink the file or empty directory `file` is a handle to (DELETE access).
+/// Asks for POSIX semantics first (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`)
+/// plus `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` when `ignore_readonly`
+/// is set; falls back to legacy `FileDispositionInfo` only on `extended_unsupported`.
+fn mark_deleted(file: &File, ignore_readonly: bool) -> io::Result<()> {
+    let flags = FILE_DISPOSITION_FLAG_DELETE
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        | if ignore_readonly {
+            FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        } else {
+            0
+        };
+    let extended = FILE_DISPOSITION_INFO_EX { Flags: flags };
     let first: io::Result<()> = match forced_win32_error("posix-unlink") {
         Some(code) => Err(io::Error::from_raw_os_error(code)),
         // Safety: `extended` is a live struct of the declared size and `file`

@@ -272,10 +272,15 @@ pub fn scan_packs<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy) -> P
         .collect();
     names.sort();
     for file_name in names {
-        let Some(stem) = file_name
-            .strip_suffix(".pack")
-            .filter(|s| is_hex_address(s))
-        else {
+        let Some(stem) = file_name.strip_suffix(".pack").and_then(|rest| {
+            if is_hex_address(rest) {
+                Some(rest)
+            } else {
+                rest.split_once(".replacing-")
+                    .map(|(stem, _)| stem)
+                    .filter(|s| is_hex_address(s))
+            }
+        }) else {
             continue; // unknown files are not store members
         };
         let rel = format!("objects/pack/{file_name}");

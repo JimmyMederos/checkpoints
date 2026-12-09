@@ -285,3 +285,39 @@ fn pack_writer_rolls_over_by_entry_count() {
         assert_eq!(reader.read_bytes(&hash).unwrap(), *expected);
     }
 }
+
+#[test]
+fn plan_merge_packs_skips_entry_full_packs_and_caps_total_entries() {
+    let m = 1024 * 1024;
+    // 20 entry-full packs of tiny blobs (~24.5 MiB each, 262,144 entries each):
+    // merging them would produce the exact same number of packs, so plan_merge_packs
+    // must select nothing.
+    let entry_full: Vec<(usize, u64, usize)> =
+        (0..20).map(|i| (i, 25 * m, PACK_MAX_ENTRIES)).collect();
+    assert_eq!(
+        plan_merge_packs(&entry_full, PACK_TARGET_BYTES, PACK_MAX_ENTRIES),
+        None,
+        "entry-full packs must not be selected for no-progress merges"
+    );
+
+    // Two packs at 60% of PACK_MAX_ENTRIES each (~15 MiB) would exceed
+    // PACK_MAX_ENTRIES combined: must not be merged together.
+    let over_half = [
+        (0usize, 15 * m, PACK_MAX_ENTRIES * 6 / 10),
+        (1, 15 * m, PACK_MAX_ENTRIES * 6 / 10),
+    ];
+    assert_eq!(
+        plan_merge_packs(&over_half, PACK_TARGET_BYTES, PACK_MAX_ENTRIES),
+        None
+    );
+
+    // 20 entry-full packs plus 3 small packs: only the 3 small packs are chosen.
+    let mut mixed = entry_full;
+    mixed.push((20, 100 * 1024, 1_000));
+    mixed.push((21, 100 * 1024, 1_000));
+    mixed.push((22, 100 * 1024, 1_000));
+    let mut chosen =
+        plan_merge_packs(&mixed, PACK_TARGET_BYTES, PACK_MAX_ENTRIES).expect("small packs merge");
+    chosen.sort_unstable();
+    assert_eq!(chosen, vec![20, 21, 22]);
+}

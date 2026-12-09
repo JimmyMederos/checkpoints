@@ -36,6 +36,10 @@ pub(crate) fn recover_pending_transitions(
     pending: &[PendingRun],
     now: f64,
 ) -> Result<Vec<JsonValue>, CheckpointError> {
+    markers::heal_replacing_packs(authority)?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
     // canonical path -> validated stranded bytes, first claim wins
     let mut restore_plan: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
     // canonical pack path -> every stranded copy whose index matches its
@@ -112,67 +116,13 @@ pub(crate) fn recover_pending_transitions(
             }
         }
         let removals_rel = format!("gc/{}/removals", run.run);
-        if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
-            for entry in entries {
-                let name = entry.name.to_str().ok_or_else(|| {
-                    refusal(
-                        "gc/cannot-assess",
-                        "a pending GC transition has a non-UTF-8 name",
-                        JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
-                    )
-                })?;
-                let rel = format!("{removals_rel}/{name}");
-                let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
-                    continue;
-                };
-                if entry_kind != EntryKind::File {
-                    return Err(refusal(
-                        "gc/cannot-assess",
-                        "a pending GC run contains an unexplained removal transition",
-                        JsonObject::from([
-                            ("run", JsonValue::from(run.run.as_str())),
-                            ("name", JsonValue::from(name)),
-                            ("kind", JsonValue::from(entry_kind.describe())),
-                        ]),
-                    ));
-                }
-                if checkpoint_fs::is_removal_marker_name(name) {
-                    let Some(meta) = authority.metadata(&rel)? else {
-                        continue;
-                    };
-                    if meta.kind != EntryKind::File
-                        || (meta.len != 0
-                            && !has_finished_expected_transition(
-                                authority,
-                                &removals_rel,
-                                &expected,
-                            )?)
-                    {
-                        return Err(refusal(
-                            "gc/cannot-assess",
-                            "a pending GC run contains an unexplained removal transition",
-                            JsonObject::from([
-                                ("run", JsonValue::from(run.run.as_str())),
-                                ("name", JsonValue::from(name)),
-                                ("kind", JsonValue::from(meta.kind.describe())),
-                            ]),
-                        ));
-                    }
-                    continue;
-                }
-                if !expected.contains(name) {
-                    return Err(refusal(
-                        "gc/cannot-assess",
-                        "a pending GC run contains an unexplained removal transition",
-                        JsonObject::from([
-                            ("run", JsonValue::from(run.run.as_str())),
-                            ("name", JsonValue::from(name)),
-                            ("kind", JsonValue::from(entry_kind.describe())),
-                        ]),
-                    ));
-                }
-            }
-        }
+        let stranded_markers = markers::scan_removals_and_markers(
+            authority,
+            &run.run,
+            &removals_rel,
+            &expected,
+            "contains",
+        )?;
         for decision in &run.decisions {
             if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
                 continue;
@@ -186,17 +136,24 @@ pub(crate) fn recover_pending_transitions(
             let Some(rel) = canonical_rel(kind, id) else {
                 continue;
             };
+            let budget = match kind {
+                "record" => checkpoint_fs::ByteBudget::RECORD,
+                "blob" => checkpoint_fs::ByteBudget::FILES_CONTENT,
+                _ => continue,
+            };
             let staged_rel = transition_rel(&run.run, kind, id);
-            let Some(bytes) = authority.read_file_bounded(
-                &staged_rel,
-                match kind {
-                    "record" => checkpoint_fs::ByteBudget::RECORD,
-                    "blob" => checkpoint_fs::ByteBudget::FILES_CONTENT,
-                    _ => continue,
-                },
-            )?
-            else {
-                continue;
+            let (source_rel, bytes) = match authority.read_file_bounded(&staged_rel, budget)? {
+                Some(bytes) => (staged_rel, bytes),
+                None => {
+                    let target_key = format!("{kind}-{id}");
+                    let Some(marker_rel) = stranded_markers.get(&target_key) else {
+                        continue;
+                    };
+                    let Some(bytes) = authority.read_file_bounded(marker_rel, budget)? else {
+                        continue;
+                    };
+                    (marker_rel.clone(), bytes)
+                }
             };
             if bytes.is_empty() {
                 finished_loose
@@ -220,7 +177,7 @@ pub(crate) fn recover_pending_transitions(
                     JsonObject::from([
                         ("kind", JsonValue::from(kind)),
                         ("id", JsonValue::from(id)),
-                        ("path", JsonValue::from(staged_rel)),
+                        ("path", JsonValue::from(source_rel)),
                     ]),
                 ));
             }
@@ -246,12 +203,22 @@ pub(crate) fn recover_pending_transitions(
         for pack in &run.packs {
             let name = &pack.name;
             let staged_rel = pack_transition_rel(&run.run, name);
-            let Some(staged) = authority.open_regular_file(&staged_rel)? else {
-                continue;
+            let (source_rel, staged) = match authority.open_regular_file(&staged_rel)? {
+                Some(file) => (staged_rel, file),
+                None => {
+                    let target_key = format!("pack-{name}");
+                    let Some(marker_rel) = stranded_markers.get(&target_key) else {
+                        continue;
+                    };
+                    let Some(file) = authority.open_regular_file(marker_rel)? else {
+                        continue;
+                    };
+                    (marker_rel.clone(), file)
+                }
             };
             let len = staged
                 .metadata()
-                .map_err(|e| checkpoint_fs::error::io(e, "fstat", &staged_rel))?
+                .map_err(|e| checkpoint_fs::error::io(e, "fstat", &source_rel))?
                 .len();
             if len == 0 {
                 // Finished (0-byte marker) transition: nothing to put back, but
@@ -278,7 +245,7 @@ pub(crate) fn recover_pending_transitions(
                     "a stranded removal transition does not match its claimed pack",
                     JsonObject::from([
                         ("pack", JsonValue::from(name.as_str())),
-                        ("path", JsonValue::from(staged_rel)),
+                        ("path", JsonValue::from(source_rel)),
                     ]),
                 ));
             };
@@ -288,68 +255,17 @@ pub(crate) fn recover_pending_transitions(
                 .or_default()
                 .push(PackCopy {
                     run: run.run.clone(),
-                    staged_rel,
+                    staged_rel: source_rel,
                     pack: opened,
                 });
         }
-        if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
-            for entry in entries {
-                let name = entry.name.to_str().ok_or_else(|| {
-                    refusal(
-                        "gc/cannot-assess",
-                        "a pending GC transition has a non-UTF-8 name after recovery",
-                        JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
-                    )
-                })?;
-                let rel = format!("{removals_rel}/{name}");
-                let Some(entry_kind) = resolve_entry_kind(authority, &rel, entry.kind)? else {
-                    continue;
-                };
-                if entry_kind != EntryKind::File {
-                    return Err(refusal(
-                        "gc/cannot-assess",
-                        "a pending GC run gained an unexplained removal transition during recovery",
-                        JsonObject::from([
-                            ("run", JsonValue::from(run.run.as_str())),
-                            ("name", JsonValue::from(name)),
-                        ]),
-                    ));
-                }
-                if checkpoint_fs::is_removal_marker_name(name) {
-                    let Some(meta) = authority.metadata(&rel)? else {
-                        continue;
-                    };
-                    if meta.kind != EntryKind::File
-                        || (meta.len != 0
-                            && !has_finished_expected_transition(
-                                authority,
-                                &removals_rel,
-                                &expected,
-                            )?)
-                    {
-                        return Err(refusal(
-                            "gc/cannot-assess",
-                            "a pending GC run gained an unexplained removal transition during recovery",
-                            JsonObject::from([
-                                ("run", JsonValue::from(run.run.as_str())),
-                                ("name", JsonValue::from(name)),
-                            ]),
-                        ));
-                    }
-                    continue;
-                }
-                if !expected.contains(name) {
-                    return Err(refusal(
-                        "gc/cannot-assess",
-                        "a pending GC run gained an unexplained removal transition during recovery",
-                        JsonObject::from([
-                            ("run", JsonValue::from(run.run.as_str())),
-                            ("name", JsonValue::from(name)),
-                        ]),
-                    ));
-                }
-            }
-        }
+        let _ = markers::scan_removals_and_markers(
+            authority,
+            &run.run,
+            &removals_rel,
+            &expected,
+            "gained",
+        )?;
     }
     // The pack's NAME commits only to its index; the index commits to every
     // entry's content address. A copy is restorable whole only when its
@@ -723,7 +639,9 @@ fn present_packed_hashes(
             )
         })?;
         let rel = format!("{dir}/{name}");
-        let Some(stem) = checkpoint_cas::pack::pack_stem(name) else {
+        let Some(stem) = checkpoint_cas::pack::pack_stem(name)
+            .or_else(|| checkpoint_cas::pack::pack_replacing_stem(name))
+        else {
             return Err(refusal(
                 "gc/cannot-assess",
                 "objects/pack contains an unrecognized entry during recovery",
@@ -917,24 +835,7 @@ fn is_not_found_error(error: &CheckpointError) -> bool {
         && matches!(error.code, "ENOENT" | "NotFound" | "ERROR_FILE_NOT_FOUND")
 }
 
-/// True if at least one expected transition in `removals_rel` is a 0-byte
-/// regular file (meaning a marker swap succeeded and may have crashed before
-/// unlinking the swapped-out `marker-*.tmp` name).
-fn has_finished_expected_transition(
-    authority: &PlatformRootedDir,
-    removals_rel: &str,
-    expected: &std::collections::BTreeSet<String>,
-) -> Result<bool, CheckpointError> {
-    for name in expected {
-        let rel = format!("{removals_rel}/{name}");
-        if let Some(meta) = authority.metadata(&rel)? {
-            if meta.kind == EntryKind::File && meta.len == 0 {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
+mod markers;
 
 fn promote_recovered_pack(
     staged: checkpoint_fs::StagedPublication<'_, checkpoint_fs::PlatformDir>,

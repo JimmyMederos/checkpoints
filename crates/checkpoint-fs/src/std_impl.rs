@@ -788,6 +788,7 @@ impl DirHandle for StdDir {
         dest_dir: &Self,
         to: &OsStr,
         expected_id: crate::backend::FileId,
+        source_id: crate::backend::FileId,
     ) -> io::Result<crate::backend::ReplaceVerified> {
         crate::backend::unix_replace_verified(
             self,
@@ -795,6 +796,7 @@ impl DirHandle for StdDir {
             dest_dir,
             to,
             expected_id,
+            source_id,
             |a, f, b, t| {
                 retry_on_intr(|| {
                     rustix::fs::renameat_with(

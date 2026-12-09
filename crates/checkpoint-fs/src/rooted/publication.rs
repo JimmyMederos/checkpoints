@@ -30,7 +30,7 @@ impl<D: DirHandle> Drop for StagedPublication<'_, D> {
             // if `<root>/tmp` itself was renamed or re-linked mid-flight.
             // Best-effort: a sweep error must
             // not mask the operation's own outcome.
-            let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
+            staging::remove_if_owned(self.tmp_dir(), OsStr::new(&self.staging), &self.staged_file);
         }
     }
 }
@@ -261,6 +261,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         staging::execute_promote_rename(
             self.tmp_dir(),
             OsStr::new(&self.staging),
+            &self.staged_file,
             &dest_dir,
             dest_parent_rel,
             final_name,
@@ -498,7 +499,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// discarding a vanished staging file is success.
     pub fn discard(mut self) {
         self.live = false;
-        let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
+        staging::remove_if_owned(self.tmp_dir(), OsStr::new(&self.staging), &self.staged_file);
     }
 }
 

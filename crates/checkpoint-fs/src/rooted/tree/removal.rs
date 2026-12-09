@@ -310,7 +310,7 @@ impl<D: DirHandle> RootedDir<D> {
 
         let mut marker = None;
         for _ in 0..16 {
-            let candidate = super::super::publication::staging_name("marker")?;
+            let candidate = crate::rooted::removal_marker_name(last)?;
             match dir.create_staging(OsStr::new(&candidate)) {
                 Ok(file) => {
                     marker = Some((candidate, file));
@@ -327,25 +327,38 @@ impl<D: DirHandle> RootedDir<D> {
                 &staged.staged_rel,
             )
         })?;
+        let marker_id = crate::backend::file_id(&marker_file)
+            .map_err(|e| io_err(e, "witness removal marker", &staged.staged_rel))?;
         let sync_res = marker_file.sync_all();
         drop(marker_file);
         if let Err(e) = sync_res {
-            let _ = dir.remove_file(OsStr::new(&marker_name));
+            remove_file_if_id(&dir, OsStr::new(&marker_name), marker_id);
             return Err(io_err(e, "sync removal marker", &staged.staged_rel));
         }
         checkpoint_format::seam::crash_point("gc:removal-marker-created-before-swap");
         checkpoint_format::seam::pause_point("fs:removal-before-marker-swap");
-        match dir.replace_verified(OsStr::new(&marker_name), &dir, staged_name, expected_id) {
+        match dir.replace_verified(
+            OsStr::new(&marker_name),
+            &dir,
+            staged_name,
+            expected_id,
+            marker_id,
+        ) {
             Ok(crate::backend::ReplaceVerified::Replaced) => {}
+            Ok(crate::backend::ReplaceVerified::IdentityChangedSourceUncertain) => {
+                // Rollback failed or a different inode landed at `marker_name`:
+                // NEVER unlink `marker_name`; keep it intact and refuse.
+                return Err(removal_identity_changed(&staged.staged_rel));
+            }
             Ok(
                 crate::backend::ReplaceVerified::IdentityChanged
                 | crate::backend::ReplaceVerified::TargetAbsent,
             ) => {
-                let _ = dir.remove_file(OsStr::new(&marker_name));
+                remove_file_if_id(&dir, OsStr::new(&marker_name), marker_id);
                 return Err(removal_identity_changed(&staged.staged_rel));
             }
             Err(e) => {
-                let _ = dir.remove_file(OsStr::new(&marker_name));
+                remove_file_if_id(&dir, OsStr::new(&marker_name), marker_id);
                 return Err(io_err(
                     e,
                     "swap verified removal marker",
@@ -727,5 +740,19 @@ fn remove_in_place_checked<D: DirHandle>(
             dir.remove_opened_file(name, &file)
                 .map_err(|e| io_err(e, "unlink", rel))
         }
+    }
+}
+
+/// Unlink `(dir, name)` ONLY after confirming no-follow that it still denotes
+/// `expected_id` as a regular file. Never unlinks a foreign or displaced file.
+fn remove_file_if_id<D: DirHandle>(dir: &D, name: &OsStr, expected_id: crate::backend::FileId) {
+    let Ok(current) = dir.open_file(name) else {
+        return;
+    };
+    let same = current.metadata().is_ok_and(|m| m.is_file())
+        && crate::backend::file_id(&current).ok() == Some(expected_id);
+    drop(current);
+    if same {
+        let _ = dir.remove_file(name);
     }
 }

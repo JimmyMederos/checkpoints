@@ -179,19 +179,207 @@ fn recovery_needs_replace_replaces_verified_and_preserves_racing_publish() {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // 4. Crash between rename_exchange and remove_file(marker): a non-empty
-    //    marker-*.tmp alongside a 0-byte expected transition recovers cleanly.
+    // 4. Crash between rename_exchange and remove_file(marker): an attributable
+    //    non-empty `marker.pack-<name>.*.tmp` whose content matches the pack
+    //    alongside a 0-byte `pack-<name>` recovers cleanly.
     {
         let root = temp_store("post-exchange-marker");
         let staged = strand_pack(&root, "gc-rec-post-exchange", &name, b"");
         let swapped_old = staged
             .parent()
             .unwrap()
-            .join("marker-1a2b-0123456789abcdef.tmp");
+            .join(format!("marker.pack-{name}.1a2b-0123456789abcdef.tmp"));
         std::fs::write(&swapped_old, &pack_bytes).unwrap();
-        run_gc(&root)
-            .expect("post-exchange leftover marker alongside 0-byte staged entry must recover");
+        run_gc(&root).expect(
+            "post-exchange leftover attributable marker alongside 0-byte staged entry must recover",
+        );
         assert!(root.join("gc/gc-rec-post-exchange/done.json").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn recovery_attributable_markers_and_replacing_packs() {
+    use checkpoint_format::sha256_hex;
+
+    let write_blob_decisions = |root: &Path, run: &str, ids: &[(&str, usize)]| {
+        let dir = root.join("gc").join(run);
+        std::fs::create_dir_all(dir.join("removals")).unwrap();
+        let mut lines = String::new();
+        for (id, len) in ids {
+            lines.push_str(&format!(
+                r#"{{"record_type":"checkpoint-gc-decision","run":"{run}","kind":"blob","id":"{id}","bytes":{len},"verdict":"collectable"}}"#
+            ));
+            lines.push('\n');
+        }
+        std::fs::write(dir.join("decisions.jsonl"), lines).unwrap();
+        dir
+    };
+
+    // 1a (Item 1 — first transition): Windows crash between move-aside and
+    // marker install leaves `blob-<id>` absent and `marker.blob-<id>.*.tmp`
+    // holding the verified blob. Recovery restores it cleanly (no wedge).
+    {
+        let root = temp_store("win-move-aside-first");
+        let bytes = b"first stranded blob via attributable marker";
+        let id = sha256_hex(bytes);
+        let dir = write_blob_decisions(&root, "gc-win-first", &[(&id, bytes.len())]);
+        std::fs::write(
+            dir.join("removals")
+                .join(format!("marker.blob-{id}.1a2b-0123456789abcdef.tmp")),
+            bytes,
+        )
+        .unwrap();
+
+        run_gc(&root).expect("recovery must restore attributable displaced marker");
+        assert!(dir.join("done.json").is_file());
+        let restored = root.join("objects").join(&id[..2]).join(&id);
+        assert_eq!(
+            std::fs::read(&restored).unwrap(),
+            bytes,
+            "first displaced blob must be restored to its canonical address"
+        );
+        assert!(
+            !dir.join("swept.jsonl").exists(),
+            "restored blob must not receive a false swept row"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 1b (Item 1 — second transition after an unrelated 0-byte transition):
+    // `blob-<id1>` is 0-byte (finished), `blob-<id2>` is absent with its bytes
+    // in `marker.blob-<id2>.*.tmp`. Recovery must reconcile `id1` as swept AND
+    // restore `id2` (never skip `id2` because of unrelated `id1`).
+    {
+        let root = temp_store("win-move-aside-second");
+        let b1 = b"earlier finished blob";
+        let b2 = b"second displaced blob that must be restored";
+        let id1 = sha256_hex(b1);
+        let id2 = sha256_hex(b2);
+        let dir = write_blob_decisions(
+            &root,
+            "gc-win-second",
+            &[(&id1, b1.len()), (&id2, b2.len())],
+        );
+        std::fs::write(dir.join("removals").join(format!("blob-{id1}")), b"").unwrap();
+        std::fs::write(
+            dir.join("removals")
+                .join(format!("marker.blob-{id2}.1a2b-0123456789abcdef.tmp")),
+            b2,
+        )
+        .unwrap();
+
+        run_gc(&root).expect("recovery must reconcile id1 and restore id2");
+        assert!(dir.join("done.json").is_file());
+        let swept = std::fs::read_to_string(dir.join("swept.jsonl")).unwrap();
+        assert!(swept.contains(&id1), "id1 should be reconciled as swept");
+        assert!(!swept.contains(&id2), "id2 must NOT be marked swept");
+        let restored2 = root.join("objects").join(&id2[..2]).join(&id2);
+        assert_eq!(
+            std::fs::read(&restored2).unwrap(),
+            b2,
+            "id2 must be restored to its canonical path"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 1c (Item 1): an unattributable non-empty `marker-<pid>-<rand>.tmp` is
+    // refused even when an unrelated 0-byte transition exists in the same run.
+    {
+        let root = temp_store("unattributable-nonempty");
+        let b1 = b"finished blob";
+        let id1 = sha256_hex(b1);
+        let dir = write_blob_decisions(&root, "gc-unattrib", &[(&id1, b1.len())]);
+        std::fs::write(dir.join("removals").join(format!("blob-{id1}")), b"").unwrap();
+        std::fs::write(
+            dir.join("removals")
+                .join("marker-1a2b-0123456789abcdef.tmp"),
+            b"unattributable payload",
+        )
+        .unwrap();
+
+        let err = run_gc(&root).unwrap_err();
+        assert_eq!(err.code, "gc/cannot-assess", "{err}");
+        assert!(!dir.join("done.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 3(c) (Item 3c — removal crash between exchanges): a foreign substitute S
+    // displaced into `marker.blob-<id>.*.tmp` alongside 0-byte `blob-<id>`
+    // fails content-address verification, so recovery refuses and preserves S.
+    {
+        let root = temp_store("foreign-s-in-marker");
+        let b1 = b"genuine old blob";
+        let id1 = sha256_hex(b1);
+        let dir = write_blob_decisions(&root, "gc-foreign-s", &[(&id1, b1.len())]);
+        std::fs::write(dir.join("removals").join(format!("blob-{id1}")), b"").unwrap();
+        let marker = dir
+            .join("removals")
+            .join(format!("marker.blob-{id1}.1a2b-0123456789abcdef.tmp"));
+        let foreign_s = b"foreign substitute S - must NEVER be deleted";
+        std::fs::write(&marker, foreign_s).unwrap();
+
+        let err = run_gc(&root).unwrap_err();
+        assert_eq!(err.code, "gc/cannot-assess", "{err}");
+        assert!(!dir.join("done.json").exists());
+        assert!(!dir.join("swept.jsonl").exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), foreign_s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 2 (Item 2 — Windows replacing pack healing inside `objects/pack/`):
+    let payload = b"committed pack payload";
+    let (pack_bytes, name) = encode_pack(&[(payload.as_slice(), 4_000_000_000_000)]);
+    let replacing_name = format!("{name}.replacing-1a2b-0123456789abcdef.pack");
+
+    // 2(i): canonical absent, replacing pack present -> healed back to canonical.
+    {
+        let root = temp_store("heal-replacing-restore");
+        let pack_dir = root.join("objects/pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join(&replacing_name), &pack_bytes).unwrap();
+
+        run_gc(&root).expect("heal_replacing_packs must restore absent canonical pack");
+        assert!(!pack_dir.join(&replacing_name).exists());
+        assert_eq!(
+            std::fs::read(pack_dir.join(format!("{name}.pack"))).unwrap(),
+            pack_bytes
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 2(ii): both canonical (valid) and replacing pack present -> replacing cleaned.
+    {
+        let root = temp_store("heal-replacing-clean");
+        let pack_dir = root.join("objects/pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join(format!("{name}.pack")), &pack_bytes).unwrap();
+        std::fs::write(pack_dir.join(&replacing_name), &pack_bytes).unwrap();
+
+        run_gc(&root).expect("heal_replacing_packs must clean redundant replacing pack");
+        assert!(!pack_dir.join(&replacing_name).exists());
+        assert_eq!(
+            std::fs::read(pack_dir.join(format!("{name}.pack"))).unwrap(),
+            pack_bytes
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 2(iii): canonical corrupt, replacing pack present -> refuses and preserves replacing pack.
+    {
+        let root = temp_store("heal-replacing-corrupt");
+        let pack_dir = root.join("objects/pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join(format!("{name}.pack")), b"truncated").unwrap();
+        std::fs::write(pack_dir.join(&replacing_name), &pack_bytes).unwrap();
+
+        let err = run_gc(&root).unwrap_err();
+        assert_eq!(err.code, "pack/existing-unverified", "{err}");
+        assert_eq!(
+            std::fs::read(pack_dir.join(&replacing_name)).unwrap(),
+            pack_bytes,
+            "replacing pack must stay intact when canonical fails verification"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

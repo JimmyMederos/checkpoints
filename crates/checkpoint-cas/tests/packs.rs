@@ -509,3 +509,60 @@ fn reader_accepts_pack_at_writer_max_entries() {
         opened.verify_entry(entry).unwrap();
     }
 }
+
+#[test]
+fn replacing_pack_in_objects_pack_remains_readable() {
+    use checkpoint_cas::pack::pack_replacing_stem;
+
+    let t = Temp::new();
+    let payload = b"live committed blob during windows replace";
+    let (bytes, name) = encode_pack(&[(payload.as_slice(), 100)]);
+    let replacing = format!("{name}.replacing-1a2b-0123456789abcdef.pack");
+    assert_eq!(pack_replacing_stem(&replacing), Some(name.as_str()));
+    assert_eq!(
+        pack_replacing_stem("not-hex.replacing-1a2b-0123456789abcdef.pack"),
+        None
+    );
+
+    fs::write(t.root.join(PACK_DIR).join(&replacing), &bytes).unwrap();
+    let reader = t.reader_path();
+    let set = reader.refresh_pack_set().unwrap();
+    assert_eq!(set.packs().len(), 1);
+    assert!(set.unknown.is_empty());
+    let hash = ContentHash::new(sha256_hex(payload)).unwrap();
+    assert_eq!(reader.read_bytes(&hash).unwrap(), payload);
+}
+
+#[test]
+fn read_entry_and_verify_entry_bytes_reject_u64_lengths_above_address_limit() {
+    use checkpoint_cas::pack::{checked_entry_alloc_len, IndexEntry, PackFile, HEADER_LEN};
+    use checkpoint_format::Sha256;
+
+    // On 32-bit targets, 1u64 << 32 truncated to 0 via `as usize`; bounded
+    // conversion must reject any length above the addressable limit.
+    let err = checked_entry_alloc_len(1u64 << 32, u64::from(u32::MAX)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let err = checked_entry_alloc_len(u64::from(u32::MAX) + 1, u64::from(u32::MAX)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        checked_entry_alloc_len(4096, u64::from(u32::MAX)).unwrap(),
+        4096
+    );
+
+    // Fabricated IndexEntry claiming 4 GiB with the empty-string SHA-256 hash
+    // must be rejected by both `read_entry` and `verify_entry_bytes`, never
+    // silently reading 0 bytes and verifying as empty.
+    let t = Temp::new();
+    let (bytes, name) = encode_pack(&[(b"tiny".as_slice(), 1)]);
+    let path = t.root.join(PACK_DIR).join(format!("{name}.pack"));
+    fs::write(&path, &bytes).unwrap();
+    let opened = PackFile::open(name, fs::File::open(&path).unwrap()).unwrap();
+    let bogus = IndexEntry {
+        hash: Sha256::digest(b""),
+        offset: HEADER_LEN,
+        len: 1u64 << 32,
+        written_at_ms: 1,
+    };
+    assert!(opened.read_entry(&bogus).is_err());
+    assert!(opened.verify_entry_bytes(&bogus).is_err());
+}

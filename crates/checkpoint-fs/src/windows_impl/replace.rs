@@ -11,12 +11,24 @@
 //! 2. Verify `file_id(&target) == expected_id`. Any absence, reparse point,
 //!    directory, or ID mismatch returns without mutating the filesystem.
 //! 3. Rename `target` BY HANDLE (`FileRenameInformationEx` / `FileRenameInformation`,
-//!    `replace = false`) into `source` under a fresh non-colliding `marker-*` name.
+//!    `replace = false`) **within `dest_dir`** under an attributable name that
+//!    readers and recovery recognize:
+//!    - when `source == dest_dir` (removal finish in `gc/<run>/removals/`):
+//!      `marker.<to>.<pid>-<16hex>.tmp`, so a crash before step 4 attributes
+//!      the displaced object directly to `<to>` and restores it;
+//!    - when `source != dest_dir` (pack replacement in `objects/pack/`):
+//!      `<stem>.replacing-<pid>-<16hex>.pack`, so the committed pack never
+//!      leaves `objects/pack/`, readers keep seeing every object, and GC
+//!      recovery heals it on crash.
 //! 4. Immediately place `(source, from)` at `(dest_dir, to)` with
 //!    `rename_noreplace` so any concurrent newcomer that fills the brief vacancy
 //!    is never overwritten.
-//! 5. Mark the displaced `target` handle deleted by handle (`mark_deleted`) once
-//!    `(source, from)` takes the name (never truncating its inode).
+//! 5. Once `(source, from)` holds `(dest_dir, to)`, unlink `target` by handle
+//!    with `mark_deleted(&target, true)` (passing
+//!    `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` so read-only packs are
+//!    cleaned up, and propagating any error instead of dropping it). On
+//!    `AlreadyExists` (a concurrent newcomer filled the vacancy), leave BOTH
+//!    the newcomer and the displaced verified file intact.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -26,7 +38,7 @@ use super::{
     check_component, mark_deleted, nt_err, nt_open, nt_open_shared, rename_handle, Reparse, WinDir,
     ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, STATUS_FILE_IS_A_DIRECTORY,
 };
-use crate::backend::{DirHandle, FileId, ReplaceVerified};
+use crate::backend::{file_id, DirHandle, FileId, ReplaceVerified};
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT,
 };
@@ -66,6 +78,7 @@ pub(super) fn replace_verified(
     dest_dir: &WinDir,
     to: &OsStr,
     expected_id: FileId,
+    source_id: FileId,
 ) -> io::Result<ReplaceVerified> {
     check_component(from)?;
     check_component(to)?;
@@ -87,32 +100,33 @@ pub(super) fn replace_verified(
         }
         Err(e) => return Err(e),
     };
-    if crate::backend::file_id(&target)? != expected_id {
+    if file_id(&target)? != expected_id {
         return Ok(ReplaceVerified::IdentityChanged);
     }
-    move_aside_by_handle(&target, source)?;
+    let same_dir = source.identity()? == dest_dir.identity()?;
+    let to_str = to.to_str().unwrap_or("");
+    move_aside_by_handle(&target, dest_dir, to_str, same_dir)?;
     match source.rename_noreplace(from, dest_dir, to) {
         Ok(()) => {
-            let _ = mark_deleted(&target);
+            let unlink_res = mark_deleted(&target, true);
             drop(target);
+            unlink_res?;
             Ok(ReplaceVerified::Replaced)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             // A concurrent writer placed a new entry at `(dest_dir, to)` during
-            // the brief vacancy. Leave the newcomer intact. If `source` is a
-            // separate staging directory (pack replacement), clean up the
-            // displaced duplicate; if `source == dest_dir` (removal finish),
-            // leave the displaced file unharmed so nothing is lost on refusal.
-            let same_dir = source
-                .identity()
-                .ok()
-                .zip(dest_dir.identity().ok())
-                .is_some_and(|(a, b)| a == b);
-            if !same_dir {
-                let _ = mark_deleted(&target);
-            }
+            // the brief vacancy. Never overwrite the newcomer and never delete
+            // the displaced verified file (it remains in `dest_dir` under its
+            // attributable recovery/replacing name).
             drop(target);
-            Ok(ReplaceVerified::IdentityChanged)
+            let own_intact = source.open_file(from).ok().is_some_and(|f| {
+                f.metadata().is_ok_and(|m| m.is_file()) && file_id(&f).ok() == Some(source_id)
+            });
+            if own_intact {
+                Ok(ReplaceVerified::IdentityChanged)
+            } else {
+                Ok(ReplaceVerified::IdentityChangedSourceUncertain)
+            }
         }
         Err(e) => {
             let _ = rename_handle(&target, dest_dir, to, false);
@@ -128,15 +142,38 @@ fn is_identity_mismatch_open(e: &io::Error) -> bool {
     ) || e.kind() == io::ErrorKind::IsADirectory
 }
 
-fn move_aside_by_handle(target: &File, aside_dir: &WinDir) -> io::Result<()> {
+fn move_aside_by_handle(
+    target: &File,
+    dest_dir: &WinDir,
+    to_name: &str,
+    same_dir: bool,
+) -> io::Result<()> {
     for _ in 0..16 {
-        let candidate =
-            crate::rooted::staging_name("marker").map_err(|err| io::Error::other(err.message))?;
-        match rename_handle(target, aside_dir, OsStr::new(&candidate), false) {
+        let candidate = if same_dir {
+            crate::rooted::removal_marker_name(to_name)
+                .map_err(|err| io::Error::other(err.message))?
+        } else {
+            replacing_aside_name(to_name)?
+        };
+        match rename_handle(target, dest_dir, OsStr::new(&candidate), false) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+fn replacing_aside_name(to_name: &str) -> io::Result<String> {
+    let raw = crate::rooted::staging_name("r").map_err(|err| io::Error::other(err.message))?;
+    // `raw` is `r-<pid hex>-<16 hex>.tmp`; extract `<pid hex>-<16 hex>`.
+    let core = raw
+        .strip_prefix("r-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .unwrap_or(&raw);
+    if let Some(stem) = to_name.strip_suffix(".pack") {
+        Ok(format!("{stem}.replacing-{core}.pack"))
+    } else {
+        Ok(format!("{to_name}.replacing-{core}.tmp"))
+    }
 }
