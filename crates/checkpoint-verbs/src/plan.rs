@@ -401,12 +401,20 @@ pub(crate) fn plan_restore(
             let effective = logical
                 .as_deref()
                 .map(|selectors| {
+                    // Widening is anchored to the content-addressed manifest's
+                    // `resolved_selectors` (and live folding on legacy aborts
+                    // without `resolved_selectors`), never to mutable fields
+                    // edited into `restore-intent.json`.
                     let mut widened = scope::include_rescued_spellings(&manifest, selectors);
-                    scope::include_recorded_resolved_spellings(
-                        &mut widened,
-                        run.selectors.as_deref(),
-                        run.resolved_selectors.as_deref(),
-                    );
+                    if (!run.is_abort() || run.empty_source) && run.resolved_selectors.is_some() {
+                        if let Some(recorded_resolved) = run.resolved_selectors.as_deref() {
+                            scope::validate_recorded_resolved_scope(
+                                recorded_resolved,
+                                &widened,
+                                run.by_hand.as_deref(),
+                            )?;
+                        }
+                    }
                     if run.is_abort()
                         && !run.empty_source
                         && apfs_names.is_none()
@@ -461,35 +469,17 @@ pub(crate) fn plan_restore(
         policy.observed_scope.as_deref(),
     )?;
 
-    // Below a root that does not fold, a directory still may (`chattr +F`
-    // on ext4, f2fs, tmpfs; W24). Asked only for the paths it decides: one
-    // that a folded boundary protects and an exact one does not.
-    if policy.apfs_names.is_none() && !policy.fold_boundaries {
-        let candidates = manifest
-            .entries()
-            .iter()
-            .map(|entry| entry.path())
-            .chain(observation.entries.iter().map(|entry| entry.path()))
-            .filter(|rel| checkpoint_reconcile::boundary_differs_by_case(&policy, rel));
-        let mut folding: Vec<String> = Vec::new();
-        for rel in candidates {
-            if authority.folds_under(rel) {
-                let parent = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-                folding.push(parent.to_string());
-            }
-        }
-        folding.sort();
-        folding.dedup();
-        policy.folding_dirs = folding;
+    if policy.apfs_names.is_none() && !policy.fold_destination_dirs {
+        policy.folding_dirs = scope::collect_folding_dirs(
+            authority,
+            &manifest,
+            &observation,
+            effective_scope.as_deref(),
+            apfs_names,
+        );
     }
     let resolved_undo = if let (Some(intent), Some(_)) = (undo_record, effective_scope.as_deref()) {
-        let mut raw = Vec::new();
-        for path in intent.planned_writes.iter().chain(&intent.planned_deletes) {
-            if policy.boundary_for(path).is_none() && !raw.contains(path) {
-                raw.push(path.clone());
-            }
-        }
-        authority.resolve_undo_paths(&raw)?
+        scope::collect_undo_paths(authority, &manifest, &policy, intent)?
     } else {
         Vec::new()
     };

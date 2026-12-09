@@ -65,6 +65,7 @@ pub(super) fn seam_abort_dir_removed_stops_between_blocking_rmdirs() -> Result<(
             attempt: 1,
             durability_unconfirmed: false,
             durability_dirs: None,
+            resolved_planned_paths: false,
         }),
     };
     record_intent(&control, &prior).unwrap();

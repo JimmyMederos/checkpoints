@@ -163,6 +163,7 @@ mod tests {
                 later_rescues: vec![],
                 durability_unconfirmed: false,
                 durability_dirs: None,
+                resolved_planned_paths: false,
             }),
         };
         record_intent(&control, &prior).unwrap();

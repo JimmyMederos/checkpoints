@@ -207,6 +207,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
             attempt: 1,
             durability_unconfirmed: false,
             durability_dirs: None,
+            resolved_planned_paths: false,
         }),
     };
     record_intent(&control, &prior).unwrap();

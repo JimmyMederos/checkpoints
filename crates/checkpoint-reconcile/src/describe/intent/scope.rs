@@ -17,6 +17,9 @@ pub(super) fn parse_resolved_scope(
     if matches!(value, JsonValue::Null) {
         return Ok(None);
     }
+    if verb == VERB_TAKE {
+        return Err("intent.lineage.resolved_scope is not valid for take".to_string());
+    }
     let Some(base) = scope else {
         return Err("intent.lineage.resolved_scope requires intent.lineage.scope".to_string());
     };
@@ -31,14 +34,10 @@ pub(super) fn parse_resolved_scope(
                 .ok_or_else(|| "intent.lineage.resolved_scope holds a non-string".to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if verb != VERB_TAKE {
-        let normalized = checkpoint_history::normalize_scope_selectors(Some(value.clone()))
-            .map_err(|error| format!("intent.lineage.resolved_scope is invalid: {error}"))?;
-        if normalized.as_ref() != Some(&paths) {
-            return Err("intent.lineage.resolved_scope is not normalized".to_string());
-        }
-    } else if paths.is_empty() {
-        return Err("intent.lineage.resolved_scope is empty".to_string());
+    let normalized = checkpoint_history::normalize_scope_selectors(Some(value.clone()))
+        .map_err(|error| format!("intent.lineage.resolved_scope is invalid: {error}"))?;
+    if normalized.as_ref() != Some(&paths) {
+        return Err("intent.lineage.resolved_scope is not normalized".to_string());
     }
     let folded_base: Vec<String> = base.iter().map(|path| fold_for_ntfs(path)).collect();
     let folded_paths: Vec<String> = paths.iter().map(|path| fold_for_ntfs(path)).collect();

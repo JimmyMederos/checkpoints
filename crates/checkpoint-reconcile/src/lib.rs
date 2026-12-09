@@ -431,6 +431,60 @@ impl LiveTreeAuthority {
         folds
     }
 
+    /// The shallowest existing directory along `rel_dir` (inclusive) that
+    /// folds names (`""` when the root itself folds), or `None` when none does.
+    pub fn folding_ancestor_of_dir(&self, rel_dir: &str) -> Option<String> {
+        if self.names.folds_boundaries() {
+            return Some(String::new());
+        }
+        self.folding_subdir_of(rel_dir)
+    }
+
+    /// Like [`Self::folding_ancestor_of_dir`], but requires an explicitly
+    /// case-insensitive root (not merely `uncertain` / `may_fold_case`) before
+    /// returning `""`, matching destination-matching and verification rules.
+    pub(crate) fn folding_ancestor_case(&self, rel: &str) -> Option<String> {
+        if self.names.case_insensitive
+            || self
+                .dir_folds
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get("").copied())
+                .unwrap_or(false)
+        {
+            return Some(String::new());
+        }
+        let rel = rel.trim_matches('/');
+        let (parent, _) = rel.rsplit_once('/')?;
+        self.folding_subdir_of(parent)
+    }
+
+    fn folding_subdir_of(&self, rel_dir: &str) -> Option<String> {
+        let rel_dir = rel_dir.trim_matches('/');
+        if rel_dir.is_empty() {
+            return None;
+        }
+        let mut dir = String::new();
+        for part in rel_dir.split('/') {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+            match self.rooted.metadata(&dir) {
+                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir => {
+                    if self.dir_folds(&dir) {
+                        return Some(dir);
+                    }
+                }
+                // The chain ends: what follows is created by the restore
+                // and inherits the last existing directory's rule.
+                Ok(_) => return None,
+                Err(_) => return Some(dir),
+            }
+        }
+        None
+    }
+
     /// Does any EXISTING ancestor directory of `rel` fold names? Asked only
     /// where it changes the answer: for a path that a folded boundary
     /// protects and an exact one does not.
@@ -439,28 +493,10 @@ impl LiveTreeAuthority {
             return true;
         }
         let rel = rel.trim_matches('/');
-        let mut dir = String::new();
-        for part in rel
-            .split('/')
-            .take(rel.split('/').count().saturating_sub(1))
-        {
-            if !dir.is_empty() {
-                dir.push('/');
-            }
-            dir.push_str(part);
-            match self.rooted.metadata(&dir) {
-                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir => {
-                    if self.dir_folds(&dir) {
-                        return true;
-                    }
-                }
-                // The chain ends: what follows is created by the restore
-                // and inherits the last existing directory's rule.
-                Ok(_) => return false,
-                Err(_) => return true,
-            }
+        match rel.rsplit_once('/') {
+            Some((parent, _)) => self.folding_subdir_of(parent).is_some(),
+            None => false,
         }
-        false
     }
 
     /// The REAL root this authority resolves to.

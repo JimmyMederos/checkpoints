@@ -152,6 +152,10 @@ pub struct Lineage {
     /// Their ancestors are derived at the barrier. `None` means no set was
     /// recorded; `Some([])` means the attempt has no directory work.
     pub durability_dirs: Option<Vec<String>>,
+    /// `planned_writes` / `planned_deletes` were recorded with their resolved
+    /// destination spellings (exact written leaf inside resolved parent).
+    /// Written only when true; absent on older intents.
+    pub resolved_planned_paths: bool,
 }
 
 impl Lineage {
@@ -209,6 +213,9 @@ impl Lineage {
                 "durability_dirs",
                 JsonValue::Array(dirs.iter().map(|p| jstr(p)).collect()),
             );
+        }
+        if self.resolved_planned_paths {
+            o.set("resolved_planned_paths", JsonValue::Bool(true));
         }
         Ok(JsonValue::Object(o))
     }
@@ -330,6 +337,13 @@ impl Lineage {
                         .collect::<Result<Vec<_>, String>>()?,
                 ),
                 Some(_) => return Err("intent.lineage.durability_dirs is not an array".into()),
+            },
+            resolved_planned_paths: match obj.get("resolved_planned_paths") {
+                None => false,
+                Some(JsonValue::Bool(v)) => *v,
+                Some(_) => {
+                    return Err("intent.lineage.resolved_planned_paths is not a boolean".into())
+                }
             },
         })
     }

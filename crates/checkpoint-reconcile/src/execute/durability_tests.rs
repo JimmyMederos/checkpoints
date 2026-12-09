@@ -269,12 +269,14 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
         let sink = CountingRescue {
             called: &rescue_called,
         };
+        let mut names = crate::restore_names::NameResolver::new(&auth);
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut intent = super::rescue_intent::mint_intent(
             &verified,
             &auth,
             &plan,
             _apfs.as_ref(),
+            &mut names,
             &sink.intent_identity_budget().largest_note(),
             &announcement,
             &assessment,

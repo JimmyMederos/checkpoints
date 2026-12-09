@@ -215,6 +215,7 @@ pub(super) fn select_entries(
     let all_paths = payload_entry_paths(payload);
     let mut per_selector: Vec<(String, usize)> = Vec::new();
     let mut taking: Vec<String> = Vec::new();
+    let mut taking_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut empty: Vec<(String, Vec<String>)> = Vec::new();
     for selector in selectors {
         let matched: Vec<&String> = all_paths
@@ -230,7 +231,7 @@ pub(super) fn select_entries(
             continue;
         }
         for path in matched {
-            if !taking.contains(path) {
+            if taking_seen.insert(path.as_str()) {
                 taking.push(path.clone());
             }
         }
@@ -313,6 +314,7 @@ pub(super) fn select_entries_for_abort(
     let all_paths = payload_entry_paths(payload);
     let mut per_selector: Vec<(String, usize)> = Vec::new();
     let mut taking: Vec<String> = Vec::new();
+    let mut taking_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for selector in selectors {
         let selector_folded = checkpoint_fs::ntfs::fold_for_ntfs(selector);
         let mut candidates: Vec<String> = effective
@@ -332,7 +334,7 @@ pub(super) fn select_entries_for_abort(
             .collect();
         per_selector.push((selector.clone(), matched.len()));
         for path in matched {
-            if !taking.contains(path) {
+            if taking_seen.insert(path.as_str()) {
                 taking.push(path.clone());
             }
         }

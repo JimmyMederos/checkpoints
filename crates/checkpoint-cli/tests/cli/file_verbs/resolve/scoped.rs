@@ -352,6 +352,7 @@ fn write_interrupted_intent(
             attempt: 1,
             durability_unconfirmed: false,
             durability_dirs: None,
+            resolved_planned_paths: false,
         }),
     };
     record_intent(&temp.0.join(".checkpoints/restore"), &intent).unwrap();
@@ -427,6 +428,11 @@ fn take_abort_uses_rescued_spellings_and_refuses_unselectable_nonempty_rescue() 
             code_of(&refused),
             "restore/record-scope-invalid",
             "{verb}: {}",
+            refused.stderr
+        );
+        assert!(
+            !refused.stderr.contains(".. Nothing was changed"),
+            "{verb}: double period in refusal message:\n{}",
             refused.stderr
         );
         assert_eq!(
@@ -602,4 +608,232 @@ fn restoring_scoped_rescue_with_resolved_selectors_onto_cs_root_rescues_and_reso
             );
         }
     }
+}
+
+#[test]
+fn take_abort_with_legacy_whole_tree_rescue_succeeds_on_cs_root_with_case_sibling() {
+    // Repro X5: an older unscoped (whole-tree) rescue on a case-sensitive root
+    // holds unrelated `dir/new.txt` and `other.txt` because `Dir/new.txt` did
+    // not exist before `take -- Dir/new.txt`. `take --abort` must succeed and
+    // leave `dir/new.txt` untouched instead of refusing `record-scope-invalid`.
+    let temp = TempDir::new("x5-legacy-whole-tree-take-abort");
+    write(&temp, "Dir/new.txt", "ckpt new\n");
+    write(&temp, "dir/new.txt", "unrelated lower\n");
+    write(&temp, "other.txt", "other\n");
+    assert_eq!(run(&temp.0, &["init", "--project", "x5"]).code, 0);
+    assert_eq!(
+        run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"]
+        )
+        .code,
+        0
+    );
+
+    // Build an unscoped (whole-tree) rescue without `Dir/new.txt`.
+    std::fs::remove_dir_all(temp.0.join("work/Dir")).unwrap();
+    assert_eq!(
+        run(
+            &temp.0,
+            &[
+                "fork",
+                "main",
+                "pre-take-legacy",
+                "--load",
+                "--store",
+                ".checkpoints",
+                "--yes",
+            ]
+        )
+        .code,
+        0
+    );
+    let _ = std::fs::remove_dir_all(temp.0.join("work/Dir"));
+    assert_eq!(
+        run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"]
+        )
+        .code,
+        0
+    );
+    let legacy_head = checkpoint_format::parse_json(
+        &std::fs::read_to_string(temp.0.join(".checkpoints/heads/pre-take-legacy.json")).unwrap(),
+    )
+    .unwrap();
+    let legacy_id = legacy_head
+        .as_object()
+        .unwrap()
+        .get("checkpoint_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rescue_ref = format!("pre-take-legacy@{}", &legacy_id[..8]);
+
+    // Simulate a crashed `take main -- Dir/new.txt` whose rescue is that
+    // legacy whole-tree checkpoint (no `scope`).
+    write(&temp, "Dir/new.txt", "ckpt new\n");
+    write_interrupted_intent(
+        &temp,
+        "take",
+        &["Dir/new.txt"],
+        "pre-take-legacy",
+        &rescue_ref,
+        &legacy_id,
+        &["Dir/new.txt"],
+    );
+
+    let out = run(&temp.0, &["take", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(phase(&temp), "complete");
+    assert_eq!(files(&temp)["dir/new.txt"], "unrelated lower\n");
+    assert_eq!(files(&temp)["other.txt"], "other\n");
+}
+
+#[test]
+fn tampered_resolved_scope_cannot_widen_abort_or_continue_onto_case_sibling() {
+    // Repro X6: on a case-sensitive root with `Dir/a.txt` and unrelated
+    // `dir/secret.txt`, tampering `restore-intent.json` to add
+    // `resolved_scope: ["Dir", "dir"]` and `planned_writes += ["dir/secret.txt"]`
+    // must be refused before deleting `dir/secret.txt` (on both --abort and
+    // --continue), and `take` must reject any non-null `resolved_scope`.
+    let temp = TempDir::new("x6-tampered-resolved-scope");
+    write(&temp, "Dir/a.txt", "v1 Dir a\n");
+    write(&temp, "dir/secret.txt", "LOCAL PRECIOUS\n");
+    assert_eq!(run(&temp.0, &["init", "--project", "x6"]).code, 0);
+    assert_eq!(
+        run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"]
+        )
+        .code,
+        0
+    );
+
+    // Mint a scoped checkpoint covering ONLY `Dir` (no `resolved_selectors`).
+    let (target_id, _target_ref) = mint_scoped_rescue_head(
+        &temp,
+        "scoped-dir",
+        &["Dir"],
+        None,
+        &[("Dir/a.txt", "target Dir a\n")],
+    );
+    let _ = target_id;
+    write(&temp, "Dir/a.txt", "newer Dir a\n");
+
+    let crashed = run_crash(
+        &temp.0,
+        "restore:writes-done-husks-pending",
+        &[
+            "restore-files",
+            "scoped-dir",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert!(
+        crashed
+            .stdout
+            .contains("CRASH-POINT restore:writes-done-husks-pending"),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
+
+    // Tamper `restore-intent.json` to claim `resolved_scope: ["Dir", "dir"]`
+    // and add `dir/secret.txt` to `planned_writes`.
+    let intent_path = temp.0.join(".checkpoints/restore/restore-intent.json");
+    let raw = std::fs::read_to_string(&intent_path).unwrap();
+    let parsed = checkpoint_format::parse_json(&raw).unwrap();
+    let mut obj = parsed.as_object().unwrap().clone();
+    let mut lin = obj.get("lineage").unwrap().as_object().unwrap().clone();
+    lin.set(
+        "resolved_scope",
+        JsonValue::Array(vec![JsonValue::from("Dir"), JsonValue::from("dir")]),
+    );
+    obj.set("lineage", JsonValue::Object(lin));
+    let mut writes = obj
+        .get("planned_writes")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .to_vec();
+    writes.push(JsonValue::from("dir/secret.txt"));
+    obj.set("planned_writes", JsonValue::Array(writes));
+    std::fs::write(
+        &intent_path,
+        checkpoint_format::stringify_json(&JsonValue::Object(obj)).unwrap(),
+    )
+    .unwrap();
+
+    for resolution in ["--abort", "--continue"] {
+        let out = run(
+            &temp.0,
+            &["restore-files", resolution, "--yes", "--confirm-unusual"],
+        );
+        assert_eq!(
+            out.code, 1,
+            "{resolution} must refuse tampered resolved_scope:\n{}{}",
+            out.stdout, out.stderr
+        );
+        assert_eq!(
+            code_of(&out),
+            "restore/record-scope-invalid",
+            "{resolution}: {}",
+            out.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("work/dir/secret.txt")).unwrap(),
+            "LOCAL PRECIOUS\n",
+            "{resolution} must leave unrelated dir/secret.txt untouched"
+        );
+        assert_eq!(phase(&temp), "writing");
+    }
+
+    // A `take` intent tampered with `resolved_scope` must be unreadable/refused.
+    let take_temp = project("x6-tampered-take-resolved-scope");
+    let (rescue_id, rescue_ref) = mint_scoped_rescue_head(
+        &take_temp,
+        "pre-take-1209",
+        &["Dir"],
+        None,
+        &[("Dir/a.txt", "local a\n")],
+    );
+    write_interrupted_intent(
+        &take_temp,
+        "take",
+        &["Dir"],
+        "pre-take-1209",
+        &rescue_ref,
+        &rescue_id,
+        &["Dir/a.txt"],
+    );
+    let take_intent_path = take_temp.0.join(".checkpoints/restore/restore-intent.json");
+    let parsed =
+        checkpoint_format::parse_json(&std::fs::read_to_string(&take_intent_path).unwrap())
+            .unwrap();
+    let mut obj = parsed.as_object().unwrap().clone();
+    let mut lin = obj.get("lineage").unwrap().as_object().unwrap().clone();
+    lin.set(
+        "resolved_scope",
+        JsonValue::Array(vec![JsonValue::from("Dir"), JsonValue::from("dir")]),
+    );
+    obj.set("lineage", JsonValue::Object(lin));
+    std::fs::write(
+        &take_intent_path,
+        checkpoint_format::stringify_json(&JsonValue::Object(obj)).unwrap(),
+    )
+    .unwrap();
+    let take_out = run(
+        &take_temp.0,
+        &["take", "--abort", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(
+        take_out.code, 1,
+        "tampered take resolved_scope must refuse:\n{}{}",
+        take_out.stdout, take_out.stderr
+    );
 }

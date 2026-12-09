@@ -21,6 +21,7 @@ use crate::RescueSink;
 pub(crate) fn phase_rescue<S: RescueSink>(
     site: &Site<'_>,
     announcement: &Announcement,
+    names: &mut NameResolver<'_>,
     rescue: Option<&S>,
 ) -> Result<WitnessedRescue, CheckpointError> {
     // Preflight already refused a rescue-less destructive run; restated
@@ -44,12 +45,12 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     let case_insensitive_non_apfs =
         site.apfs.is_none() && site.authority.name_semantics().case_insensitive;
     let bindings = if site.apfs.is_none() {
-        non_apfs_required_rescue_paths(site.authority, &site.plan.entries, site.skipped_writes)?
+        non_apfs_required_rescue_paths(names, &site.plan.entries, site.skipped_writes)?
     } else {
         Vec::new()
     };
     let coverage_paths = if site.apfs.is_none() {
-        non_apfs_coverage_paths(site, announcement)?
+        non_apfs_coverage_paths(site, announcement, names)?
     } else {
         Vec::new()
     };
@@ -109,8 +110,8 @@ pub(crate) fn phase_rescue<S: RescueSink>(
 fn non_apfs_coverage_paths(
     site: &Site<'_>,
     announcement: &Announcement,
+    names: &mut NameResolver<'_>,
 ) -> Result<Vec<String>, CheckpointError> {
-    let mut names = NameResolver::new(site.authority);
     let mut raw: Vec<&str> = announcement
         .deletes
         .iter()
@@ -199,11 +200,10 @@ pub(crate) fn verify_pre_intent_coverage(
 /// including a leaf behind an ignore rule. Use the witnessed spelling for
 /// capture and for digest lookup, even if the root itself is case-sensitive.
 fn non_apfs_required_rescue_paths(
-    authority: &crate::LiveTreeAuthority,
+    names: &mut NameResolver<'_>,
     entries: &[ManifestEntry],
     skipped_writes: &HashSet<&str>,
 ) -> Result<Vec<(String, String)>, CheckpointError> {
-    let mut names = NameResolver::new(authority);
     let mut paths = Vec::new();
     for entry in entries {
         let rel = entry.path();
@@ -226,6 +226,7 @@ pub(crate) fn mint_intent(
     authority: &crate::LiveTreeAuthority,
     plan: &super::RestorePlan,
     apfs: Option<&super::apfs::Bindings>,
+    names: &mut NameResolver<'_>,
     rescue: &RescueNote,
     announcement: &Announcement,
     assessment: &crate::announce::Assessment,
@@ -251,6 +252,7 @@ pub(crate) fn mint_intent(
                         ));
                     };
                     lineage.attempt += 1;
+                    lineage.resolved_planned_paths = true;
                     if rescue.rescue_ref != crate::NOTHING_TO_RESCUE {
                         lineage.later_rescues.push(rescue.clone());
                     }
@@ -270,6 +272,7 @@ pub(crate) fn mint_intent(
                         attempt: 1,
                         durability_unconfirmed: false,
                         durability_dirs: None,
+                        resolved_planned_paths: true,
                     }),
                 ),
             };
@@ -284,7 +287,7 @@ pub(crate) fn mint_intent(
                 Default::default()
             };
             let (planned_deletes, planned_writes) =
-                resolved_intent_paths(authority, plan, apfs, &skipped_writes)?;
+                resolved_intent_paths(plan, apfs, names, &skipped_writes)?;
             RestoreIntent {
                 phase: RestorePhase::Rescued,
                 root: authority.root_real().to_string_lossy().to_string(),
@@ -312,9 +315,9 @@ pub(crate) fn mint_intent(
 }
 
 fn resolved_intent_paths(
-    authority: &crate::LiveTreeAuthority,
     plan: &super::RestorePlan,
     apfs: Option<&super::apfs::Bindings>,
+    names: &mut NameResolver<'_>,
     excluded_writes: &HashSet<&str>,
 ) -> Result<(Vec<String>, Vec<String>), CheckpointError> {
     if let Some(bindings) = apfs {
@@ -333,7 +336,6 @@ fn resolved_intent_paths(
         return Ok((deletes, writes));
     }
     let all_skipped = plan.skipped_writes();
-    let mut names = NameResolver::new(authority);
     let mut deletes = Vec::with_capacity(plan.delete_paths.len());
     for path in &plan.delete_paths {
         deletes.push(names.resolve(path)?.path);
@@ -508,7 +510,7 @@ mod non_apfs_required_tests {
     use checkpoint_format::{sha256_hex, JsonValue};
     use checkpoint_fs::{NameSemantics, PlatformRootedDir};
 
-    use super::non_apfs_required_rescue_paths;
+    use super::{non_apfs_required_rescue_paths, NameResolver};
     use crate::announce::ManifestEntry;
     use crate::{LiveTreeAuthority, RescueDigests};
     // Only the executor test below, which does not run on macOS (APFS).
@@ -607,7 +609,9 @@ mod non_apfs_required_tests {
         ];
         let skipped = HashSet::from(["skipped/file"]);
         let authority = non_apfs_ci_authority(&root);
-        let required = non_apfs_required_rescue_paths(&authority, &entries, &skipped).unwrap();
+        let required =
+            non_apfs_required_rescue_paths(&mut NameResolver::new(&authority), &entries, &skipped)
+                .unwrap();
 
         let mut expected = vec![
             "build/sub/Y".to_string(),
@@ -625,7 +629,8 @@ mod non_apfs_required_tests {
         // Also works when listings report DT_UNKNOWN (EntryKind::Unknown).
         let required_dt_unknown = {
             let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
-            non_apfs_required_rescue_paths(&authority, &entries, &skipped).unwrap()
+            non_apfs_required_rescue_paths(&mut NameResolver::new(&authority), &entries, &skipped)
+                .unwrap()
         };
         let mut actual: Vec<_> = required_dt_unknown
             .into_iter()
@@ -652,8 +657,12 @@ mod non_apfs_required_tests {
             write_entry("foo.tmp", b"from-checkpoint"),
             write_entry("keep.txt", b"from-checkpoint"),
         ];
-        let required =
-            non_apfs_required_rescue_paths(&authority, &entries, &HashSet::new()).unwrap();
+        let required = non_apfs_required_rescue_paths(
+            &mut NameResolver::new(&authority),
+            &entries,
+            &HashSet::new(),
+        )
+        .unwrap();
         let req_refs: Vec<&str> = required.iter().map(|(_, path)| path.as_str()).collect();
         assert_eq!(req_refs, ["build/x", "foo.tmp", "keep.txt"]);
 
@@ -717,8 +726,12 @@ mod non_apfs_required_tests {
                 ..non_apfs_ci_authority(&dir.0)
             };
             let entries = [write_entry("build/kept", b"checkpoint bytes")];
-            let required =
-                non_apfs_required_rescue_paths(&authority, &entries, &HashSet::new()).unwrap();
+            let required = non_apfs_required_rescue_paths(
+                &mut NameResolver::new(&authority),
+                &entries,
+                &HashSet::new(),
+            )
+            .unwrap();
             assert_eq!(
                 required,
                 [(String::from("build/kept"), String::from("build/kept"))]

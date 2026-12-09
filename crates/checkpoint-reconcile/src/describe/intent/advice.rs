@@ -571,6 +571,7 @@ mod by_hand_advice_tests {
                 attempt: 1,
                 durability_unconfirmed: false,
                 durability_dirs: None,
+                resolved_planned_paths: false,
             }),
         }
     }

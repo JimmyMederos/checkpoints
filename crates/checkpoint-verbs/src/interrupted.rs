@@ -667,13 +667,25 @@ pub fn continue_from_store(
     // The target must READ: a lane that is damaged would fail in the middle of
     // the write pass, after the delete pass.
     let blobs = BlobReader::new(store);
-    if let Err(error) = read_manifest(
+    let target_payload = match read_manifest(
         &blobs,
         &LaneRegistryReader::engine_lanes(),
         &record,
         FILES_LANE,
     ) {
-        return Err(damaged(&flatten(error)));
+        Ok(payload) => payload,
+        Err(error) => return Err(damaged(&flatten(error))),
+    };
+    if let Some(resolved_scope) = target.resolved_scope.as_deref() {
+        let manifest = checkpoint_reconcile::TreeManifest::from_payload(&target_payload)
+            .map_err(|error| damaged(&error))?;
+        let base_scope = target.scope.as_deref().unwrap_or(&[]);
+        let supported = crate::plan::scope::include_rescued_spellings(&manifest, base_scope);
+        crate::plan::scope::validate_recorded_resolved_scope(
+            resolved_scope,
+            &supported,
+            Some(&open.by_hand),
+        )?;
     }
     if verb == checkpoint_reconcile::VERB_LOAD {
         let head = target.target_head.as_deref().unwrap_or_default();
@@ -747,21 +759,21 @@ pub fn abort_from_store(
     let instruction =
         finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
     let by_hand = format!("{instruction} {}", open.by_hand);
-    let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
+    let (source_id, empty_source, source_payload) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
         let id = target.target_id.clone();
-        let readable = record_present(store, &id)
+        let payload = record_present(store, &id)
             .ok()
             .flatten()
-            .is_some_and(|record| {
+            .and_then(|record| {
                 read_manifest(
                     &blobs,
                     &LaneRegistryReader::engine_lanes(),
                     &record,
                     FILES_LANE,
                 )
-                .is_ok()
+                .ok()
             });
-        if !readable {
+        let Some(payload) = payload else {
             let area = if target.scope.is_some() {
                 "the selected paths"
             } else {
@@ -778,8 +790,8 @@ pub fn abort_from_store(
                 ),
                 JsonObject::from([("target", JsonValue::from(id.as_str()))]),
             ));
-        }
-        (id, true)
+        };
+        (id, true, payload)
     } else {
         let Some(id) = open.lineage.rescue_id.clone() else {
             return Err(refusal(
@@ -830,17 +842,51 @@ pub fn abort_from_store(
             }
             Err(error) => return Err(damaged(&error)),
         };
-        if let Err(error) = read_manifest(
+        let payload = match read_manifest(
             &blobs,
             &LaneRegistryReader::engine_lanes(),
             &record,
             FILES_LANE,
         ) {
-            return Err(damaged(&flatten(error)));
-        }
+            Ok(payload) => payload,
+            Err(error) => return Err(damaged(&flatten(error))),
+        };
         confirm_rescue_is_on_its_head(store, open, &id)?;
-        (id, false)
+        (id, false, payload)
     };
+    if let Some(resolved_scope) = target.resolved_scope.as_deref() {
+        let base_scope = target.scope.as_deref().unwrap_or(&[]);
+        let source_manifest = checkpoint_reconcile::TreeManifest::from_payload(&source_payload)?;
+        let mut supported =
+            crate::plan::scope::include_rescued_spellings(&source_manifest, base_scope);
+        if !empty_source && !resolved_scope.iter().all(|path| supported.contains(path)) {
+            if let Some(target_manifest) = record_present(store, &target.target_id)
+                .ok()
+                .flatten()
+                .and_then(|record| {
+                    read_manifest(
+                        &blobs,
+                        &LaneRegistryReader::engine_lanes(),
+                        &record,
+                        FILES_LANE,
+                    )
+                    .ok()
+                })
+                .and_then(|payload| checkpoint_reconcile::TreeManifest::from_payload(&payload).ok())
+            {
+                supported.extend(crate::plan::scope::include_rescued_spellings(
+                    &target_manifest,
+                    base_scope,
+                ));
+                crate::plan::scope::dedup_preserve_order(&mut supported);
+            }
+        }
+        crate::plan::scope::validate_recorded_resolved_scope(
+            resolved_scope,
+            &supported,
+            Some(&open.by_hand),
+        )?;
+    }
     Ok(RestoreRun {
         supersede: Some(open.intent.clone()),
         basis: Some("abort"),

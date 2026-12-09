@@ -616,3 +616,127 @@ fn scoped_undo_matches_apfs_case_and_normalization_spellings_and_refuses_ambigui
             .expect_err("ambiguous APFS undo target must refuse");
     assert_eq!(err.code, "restore/apfs-name-unproven", "{err}");
 }
+
+#[test]
+fn folding_dirs_matches_renamed_subdir_without_folding_sibling_case_sensitive_dirs() {
+    use checkpoint_reconcile::plan::plan_reconcile_with_scoped_undo;
+    use std::collections::HashSet;
+
+    // CS root with a `+F` subfolder `box/`: `box/dir/a.txt` matches renamed
+    // `box/DIR/a.txt`, while `Box/dir/a.txt` (CS root) and `other/DIR/b.txt`
+    // (CS sibling dir) must stay exact.
+    let source = TreeManifest::new(
+        None,
+        vec![],
+        Some(vec![
+            "box/dir".into(),
+            "box/DIR".into(),
+            "other/dir".into(),
+            "other/DIR".into(),
+            "Box/dir".into(),
+        ]),
+        vec![
+            mfile("box/dir/a.txt", 'a', 7, None),
+            mfile("other/dir/b.txt", 'b', 7, None),
+        ],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("box/DIR/a.txt", 7, Some('c'), None),
+        ofile("box/DIR/new.txt", 3, Some('d'), None),
+        ofile("Box/dir/a.txt", 7, Some('e'), None),
+        ofile("other/DIR/b.txt", 7, Some('f'), None),
+    ]);
+    let policy = ReconcilePolicy {
+        folding_dirs: vec!["box".into()],
+        ..posix_policy()
+    };
+    let undo = HashSet::from(["box/DIR/a.txt", "box/DIR/new.txt", "other/DIR/b.txt"]);
+    let rp = plan_reconcile_with_scoped_undo(&source, &dest, &policy, &undo).unwrap();
+    // `box/dir/a.txt` matched `box/DIR/a.txt` as WriteFile, NOT Delete + CreateFile.
+    assert!(
+        rp.effects.iter().any(|e| matches!(
+            e,
+            Effect::WriteFile { path, .. } if path == "box/dir/a.txt"
+        )),
+        "expected WriteFile for box/dir/a.txt under folding dir `box`, got {:?}",
+        rp.effects
+    );
+    assert!(
+        !rp.effects.iter().any(|e| matches!(
+            e,
+            Effect::Delete { path, .. } if path == "box/DIR/a.txt"
+        )),
+        "must not plan Delete for matched box/DIR/a.txt: {:?}",
+        rp.effects
+    );
+    assert!(
+        rp.effects.contains(&Effect::Delete {
+            path: "box/DIR/new.txt".into(),
+            kind: ObservedKind::File,
+        }),
+        "expected Delete for created box/DIR/new.txt: {:?}",
+        rp.effects
+    );
+    // CS sibling `other/DIR/b.txt` must NOT fold onto `other/dir/b.txt`.
+    assert!(
+        rp.effects.iter().any(|e| matches!(
+            e,
+            Effect::CreateFile { path, .. } if path == "other/dir/b.txt"
+        )),
+        "CS sibling other/dir/b.txt must stay exact: {:?}",
+        rp.effects
+    );
+    // CS root component `Box/dir/a.txt` must NOT fold onto `box/dir/a.txt`.
+    assert!(
+        rp.conflicts.contains(&Conflict::LeftAlone {
+            path: "Box/dir/a.txt".into(),
+        }),
+        "CS root sibling Box/dir/a.txt must not fold into box/: {:?}",
+        rp.conflicts
+    );
+}
+
+#[test]
+fn scoped_undo_resolves_apfs_parents_without_folding_leaf_names() {
+    use checkpoint_fs::apfs::ApfsNamePolicy;
+    use checkpoint_reconcile::plan::plan_reconcile_with_scoped_undo;
+    use std::collections::HashSet;
+
+    // A user-created case variant of the leaf (`dir/NEW.txt`, `NEW.txt`) must
+    // NOT be matched by recorded undo paths `dir/new.txt` / `Dir/new.txt` /
+    // `new.txt`: only parent directory components fold.
+    let empty_rescue = TreeManifest::new(
+        None,
+        vec![],
+        Some(vec!["Dir".into(), "new.txt".into()]),
+        vec![],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("dir/NEW.txt", 18, Some('1'), None),
+        ofile("NEW.txt", 18, Some('2'), None),
+    ]);
+    let apfs_policy = ReconcilePolicy {
+        apfs_names: Some(ApfsNamePolicy::CONSERVATIVE),
+        ..posix_policy()
+    };
+    let undo = HashSet::from(["dir/new.txt", "Dir/new.txt", "new.txt"]);
+    let rp = plan_reconcile_with_scoped_undo(&empty_rescue, &dest, &apfs_policy, &undo).unwrap();
+    assert!(
+        rp.effects.is_empty(),
+        "user-created leaf case variants must be left alone, got {:?}",
+        rp.effects
+    );
+    assert_eq!(
+        rp.conflicts,
+        vec![
+            Conflict::LeftAlone {
+                path: "NEW.txt".into(),
+            },
+            Conflict::LeftAlone {
+                path: "dir/NEW.txt".into(),
+            },
+        ]
+    );
+}

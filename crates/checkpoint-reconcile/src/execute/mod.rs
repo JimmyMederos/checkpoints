@@ -571,12 +571,14 @@ fn execute_restore_impl<S: RescueSink>(
     let identity_budget = rescue
         .map(RescueSink::intent_identity_budget)
         .unwrap_or_default();
+    let mut names = crate::restore_names::NameResolver::new(authority);
     {
         let largest = rescue_intent::mint_intent(
             &verified,
             authority,
             plan,
             apfs.as_ref(),
+            &mut names,
             &identity_budget.largest_note(),
             &announcement,
             &assessment,
@@ -660,7 +662,7 @@ fn execute_restore_impl<S: RescueSink>(
     };
 
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
-    let witnessed = rescue_intent::phase_rescue(&site, &announcement, rescue)?;
+    let witnessed = rescue_intent::phase_rescue(&site, &announcement, &mut names, rescue)?;
     // From here on a file is deleted or replaced only if it is what that
     // rescue holds.
     let site = Site {
@@ -676,6 +678,7 @@ fn execute_restore_impl<S: RescueSink>(
         // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
         // and no interrupted restore (nothing was changed, and nothing blocks).
         checkpoint_format::seam::pause_point("restore:rescued-before-intent");
+        names.clear();
         let mut reprobed = apfs::Bindings::probe(authority, plan, &skipped_writes)?;
         if let Some(bindings) = reprobed.as_mut() {
             bindings.clear_blocking_write_targets(&blocking_dirs.cleared_writes);
@@ -708,6 +711,7 @@ fn execute_restore_impl<S: RescueSink>(
             authority,
             plan,
             site.apfs,
+            &mut names,
             &note,
             &announcement,
             &assessment,

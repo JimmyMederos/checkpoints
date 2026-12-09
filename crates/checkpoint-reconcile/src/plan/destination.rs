@@ -5,20 +5,22 @@ use crate::policy::ReconcilePolicy;
 
 /// Matching of a destination entry to a manifest entry whose DIRECTORY part is
 /// spelled differently by case only (see
-/// [`ReconcilePolicy::fold_destination_dirs`]). The key is the directory part
-/// under NTFS's fold plus the last component exactly. A key is used only when
+/// [`ReconcilePolicy::fold_destination_dirs`] and
+/// [`ReconcilePolicy::folding_dirs`]). The key folds directory components
+/// beneath a folding root or listed folding directory while keeping every
+/// case-sensitive prefix and the last component exact. A key is used only when
 /// exactly one manifest entry and exactly one destination entry carry it.
 pub struct DestinationMatcher<'a> {
     apfs: Option<crate::apfs::ObservedPaths>,
     observed: Option<std::collections::HashMap<&'a str, &'a ObservedEntry>>,
-    enabled: bool,
+    fold_all: bool,
+    folding_dirs: Vec<String>,
     manifest_keys: std::collections::HashMap<String, usize>,
     dest: std::collections::HashMap<String, (usize, &'a ObservedEntry)>,
 }
 
 impl<'a> DestinationMatcher<'a> {
-    /// A matcher for `source` against `dest` under `policy` (only
-    /// [`ReconcilePolicy::fold_destination_dirs`] is read).
+    /// A matcher for `source` against `dest` under `policy`.
     pub fn new(policy: &ReconcilePolicy, source: &TreeManifest, dest: &'a TreeObservation) -> Self {
         let apfs = policy.apfs_names.map(|apfs| {
             crate::apfs::ObservedPaths::new(
@@ -29,11 +31,19 @@ impl<'a> DestinationMatcher<'a> {
                     .chain(dest.specials.iter().map(|entry| entry.path.as_str())),
             )
         });
-        let enabled = apfs.is_none() && policy.fold_destination_dirs;
+        let fold_all = apfs.is_none() && policy.fold_destination_dirs;
+        let mut folding_dirs: Vec<String> = if apfs.is_none() && !fold_all {
+            policy.folding_dirs.clone()
+        } else {
+            Vec::new()
+        };
+        folding_dirs.sort_by_key(String::len);
+        let enabled = fold_all || !folding_dirs.is_empty();
         let mut out = DestinationMatcher {
             observed: apfs.as_ref().map(|_| dest.index()),
             apfs,
-            enabled,
+            fold_all,
+            folding_dirs,
             manifest_keys: std::collections::HashMap::new(),
             dest: std::collections::HashMap::new(),
         };
@@ -41,27 +51,54 @@ impl<'a> DestinationMatcher<'a> {
             return out;
         }
         for entry in source.entries() {
-            *out.manifest_keys
-                .entry(Self::key(entry.path()))
-                .or_insert(0) += 1;
+            if let Some(key) = out.key(entry.path()) {
+                *out.manifest_keys.entry(key).or_insert(0) += 1;
+            }
         }
         for entry in &dest.entries {
-            out.dest
-                .entry(Self::key(entry.path()))
-                .and_modify(|slot| slot.0 += 1)
-                .or_insert((1, entry));
+            if let Some(key) = out.key(entry.path()) {
+                out.dest
+                    .entry(key)
+                    .and_modify(|slot| slot.0 += 1)
+                    .or_insert((1, entry));
+            }
         }
         out
     }
 
-    fn key(path: &str) -> String {
-        match path.rfind('/') {
-            Some(at) => format!(
+    fn key(&self, path: &str) -> Option<String> {
+        if self.fold_all {
+            return Some(match path.rfind('/') {
+                Some(at) => format!(
+                    "{}/{}",
+                    checkpoint_fs::ntfs::fold_for_ntfs(&path[..at]),
+                    &path[at + 1..]
+                ),
+                None => path.to_string(),
+            });
+        }
+        let at = path.rfind('/')?;
+        let dir_part = &path[..at];
+        let leaf = &path[at + 1..];
+        let prefix = self.folding_dirs.iter().find(|dir| {
+            dir.is_empty()
+                || (dir_part.len() > dir.len()
+                    && dir_part.as_bytes().get(dir.len()) == Some(&b'/')
+                    && dir_part.starts_with(dir.as_str()))
+        })?;
+        if prefix.is_empty() {
+            Some(format!(
                 "{}/{}",
-                checkpoint_fs::ntfs::fold_for_ntfs(&path[..at]),
-                &path[at + 1..]
-            ),
-            None => path.to_string(),
+                checkpoint_fs::ntfs::fold_for_ntfs(dir_part),
+                leaf
+            ))
+        } else {
+            Some(format!(
+                "{}/{}/{}",
+                prefix,
+                checkpoint_fs::ntfs::fold_for_ntfs(&dir_part[prefix.len() + 1..]),
+                leaf
+            ))
         }
     }
 
@@ -80,10 +117,9 @@ impl<'a> DestinationMatcher<'a> {
                 .find(path)?
                 .and_then(|name| observed.get(name.as_str()).copied()));
         }
-        if !self.enabled {
+        let Some(key) = self.key(path) else {
             return Ok(None);
-        }
-        let key = Self::key(path);
+        };
         if self.manifest_keys.get(&key) != Some(&1) {
             return Ok(None);
         }
@@ -96,16 +132,16 @@ impl<'a> DestinationMatcher<'a> {
     /// Whether the destination path `rel` is the unambiguous counterpart of
     /// some manifest entry (so it is neither a stray nor a delete).
     pub(super) fn is_counterpart_of_a_manifest_entry(&self, rel: &str) -> bool {
-        if !self.enabled {
+        let Some(key) = self.key(rel) else {
             return false;
-        }
-        let key = Self::key(rel);
+        };
         self.manifest_keys.get(&key) == Some(&1) && matches!(self.dest.get(&key), Some((1, _)))
     }
 
-    /// Resolve scoped undo paths through the APFS observed index so case or
-    /// normalization variants match their on-disk spelling and ambiguous
-    /// spellings refuse rather than guess.
+    /// Resolve scoped undo paths through the APFS observed index: parent
+    /// directory components match by APFS comparison (refusing ambiguity),
+    /// while the leaf component stays exact so a user-created case variant
+    /// is never deleted.
     pub(super) fn resolve_undo_paths<'p>(
         &self,
         scoped: bool,
@@ -124,8 +160,12 @@ impl<'a> DestinationMatcher<'a> {
             if is_boundary(path) {
                 continue;
             }
-            if let Some(found) = apfs.find(path)? {
-                resolved.insert(found);
+            if let Some((parent, leaf)) = path.rsplit_once('/') {
+                if let Some(actual_parent) = apfs.find(parent)? {
+                    resolved.insert(format!("{actual_parent}/{leaf}"));
+                }
+            } else {
+                resolved.insert(path.to_string());
             }
         }
         Ok(Some(resolved))

@@ -30,6 +30,10 @@ impl<'a> NameResolver<'a> {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.listings.clear();
+    }
+
     pub fn resolve(&mut self, rel: &str) -> Result<ResolvedPath, CheckpointError> {
         self.resolve_inner(rel, None, false)
     }
@@ -60,9 +64,12 @@ impl<'a> NameResolver<'a> {
             let names_fold = self.authority.dir_folds(&parent);
             folded |= names_fold;
             let requested = join_rel(&parent, part);
-            if !folded && parts.peek().is_none() {
-                // An exact POSIX leaf needs no rescue spelling probe. The
-                // observation walk will classify it if it is selected.
+            if parts.peek().is_none() && (doomed.is_some() || !folded) {
+                // `resolve_for_write` (`doomed.is_some()`) always records the
+                // checkpoint's exact leaf inside the resolved parent directory,
+                // because `durable_write_replacing` displaces any prior leaf
+                // aside and publishes the leaf under the requested spelling.
+                // An exact POSIX leaf also needs no rescue spelling probe.
                 return Ok(ResolvedPath {
                     path: requested,
                     kind: None,
@@ -135,15 +142,6 @@ impl<'a> NameResolver<'a> {
                 None => (requested.clone(), None),
             };
             if parts.peek().is_none() {
-                if let Some(doomed) = doomed {
-                    if kind.is_some() && doomed.contains(next.as_str()) {
-                        return Ok(ResolvedPath {
-                            path: requested,
-                            kind: None,
-                            folded,
-                        });
-                    }
-                }
                 return Ok(ResolvedPath {
                     path: next,
                     kind,
@@ -172,6 +170,77 @@ impl<'a> NameResolver<'a> {
             parent = next;
         }
         unreachable!("split always yields at least one component")
+    }
+
+    fn resolve_undo_path(
+        &mut self,
+        rel: &str,
+        exact_leaf: bool,
+        is_rescued: &impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, CheckpointError> {
+        let root = self.authority.rooted();
+        let (parent_spec, leaf) = match rel.rsplit_once('/') {
+            Some((dir, leaf)) => (Some(dir), leaf),
+            None => (None, rel),
+        };
+        let mut parent = String::new();
+        if let Some(dir_spec) = parent_spec {
+            for part in dir_spec.split('/') {
+                let names_fold = self.authority.dir_folds(&parent);
+                let requested = join_rel(&parent, part);
+                let found = if names_fold {
+                    if !self.listings.contains_key(&parent) {
+                        let listing = load_listing(root, &parent)?;
+                        self.listings.insert(parent.clone(), listing);
+                    }
+                    match self.listings.get_mut(&parent).and_then(Option::as_mut) {
+                        Some(listing) => listing.lookup(root, &parent, part)?,
+                        None => None,
+                    }
+                } else {
+                    metadata(root, &requested)?.map(|meta| (part.to_string(), meta.kind))
+                };
+                let Some((name, kind)) = found else {
+                    return Ok(None);
+                };
+                let actual = join_rel(&parent, &name);
+                let kind = if kind == EntryKind::Unknown {
+                    metadata(root, &actual)?.map(|meta| meta.kind)
+                } else {
+                    Some(kind)
+                };
+                if kind != Some(EntryKind::Dir) {
+                    return Ok(None);
+                }
+                parent = actual;
+            }
+        }
+        let candidate = join_rel(&parent, leaf);
+        if !self.authority.dir_folds(&parent) {
+            return Ok(Some(candidate));
+        }
+        if !self.listings.contains_key(&parent) {
+            let listing = load_listing(root, &parent)?;
+            self.listings.insert(parent.clone(), listing);
+        }
+        let Some(listing) = self.listings.get_mut(&parent).and_then(Option::as_mut) else {
+            return Ok(None);
+        };
+        if listing.exact.contains_key(leaf) {
+            return Ok(Some(candidate));
+        }
+        if exact_leaf {
+            return Ok(None);
+        }
+        if metadata(root, &candidate)?.is_none() {
+            return Ok(None);
+        }
+        if let Ok(Some((other, _))) = listing.lookup(root, &parent, leaf) {
+            if is_rescued(&join_rel(&parent, &other)) {
+                return Ok(None);
+            }
+        }
+        Err(unproven_name(&candidate))
     }
 }
 
@@ -361,7 +430,7 @@ fn apfs_list(
     root: &PlatformRootedDir,
     parent: &str,
     policy: ApfsNamePolicy,
-) -> Result<crate::apfs::Names, CheckpointError> {
+) -> Result<(crate::apfs::Names, HashSet<String>), CheckpointError> {
     let listing = if parent.is_empty() {
         root.walk_list(&root.walk_root()?, ".", LIST_BUDGET)?
     } else {
@@ -369,21 +438,25 @@ fn apfs_list(
             .ok_or_else(|| crate::apfs::unproven(parent))?
     };
     let mut names = crate::apfs::Names::default();
+    let mut exact = HashSet::with_capacity(listing.len());
     for item in listing {
         if let Some(name) = item.name.to_str() {
             names.insert(policy, name);
+            exact.insert(name.to_string());
         }
     }
-    Ok(names)
+    Ok((names, exact))
 }
 
 fn apfs_resolve_undo_paths(
     authority: &LiveTreeAuthority,
     policy: ApfsNamePolicy,
     paths: &[String],
+    exact_leaf: bool,
+    is_rescued: &impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, CheckpointError> {
     let root = authority.rooted();
-    let mut directories: HashMap<String, crate::apfs::Names> = HashMap::new();
+    let mut directories: HashMap<String, (crate::apfs::Names, HashSet<String>)> = HashMap::new();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for path in paths {
@@ -393,12 +466,42 @@ fn apfs_resolve_undo_paths(
         let mut found = None;
         while let Some(name) = parts.next() {
             if !directories.contains_key(&parent) {
-                let names = apfs_list(root, &parent, policy)?;
-                directories.insert(parent.clone(), names);
+                let dir = apfs_list(root, &parent, policy)?;
+                directories.insert(parent.clone(), dir);
             }
             let requested = join_rel(&parent, name);
+            if parts.peek().is_none() {
+                let (names, exact) = &directories[&parent];
+                if exact.contains(name) {
+                    if apfs_identity(root, &requested)?.is_none() {
+                        return Err(crate::apfs::unproven(&requested));
+                    }
+                    found = Some(requested);
+                } else if !exact_leaf {
+                    let native = apfs_identity(root, &requested)?;
+                    let listed = names
+                        .find(policy, name)
+                        .map_err(|()| crate::apfs::unproven(&requested))?;
+                    match (listed, native) {
+                        (None, None) => {}
+                        (Some(listed_name), Some(witness)) => {
+                            let listed_path = join_rel(&parent, listed_name);
+                            if apfs_identity(root, &listed_path)? != Some(witness)
+                                || !is_rescued(&listed_path)
+                            {
+                                return Err(crate::apfs::unproven(&requested));
+                            }
+                        }
+                        (None, Some(_)) | (Some(_), None) => {
+                            return Err(crate::apfs::unproven(&requested));
+                        }
+                    }
+                }
+                break;
+            }
             let native = apfs_identity(root, &requested)?;
             let listed = directories[&parent]
+                .0
                 .find(policy, name)
                 .map_err(|()| crate::apfs::unproven(&requested))?;
             match (listed, native) {
@@ -412,10 +515,6 @@ fn apfs_resolve_undo_paths(
                         && apfs_identity(root, &listed_path)? != Some(witness)
                     {
                         return Err(crate::apfs::unproven(&requested));
-                    }
-                    if parts.peek().is_none() {
-                        found = Some(listed_path);
-                        break;
                     }
                     if witness.kind != EntryKind::Dir {
                         break;
@@ -478,14 +577,29 @@ impl LiveTreeAuthority {
     }
 
     /// Resolve recorded undo paths through the live tree's per-directory name
-    /// resolution so scoped `--abort` deletes the exact on-disk spelling the
-    /// interrupted restore wrote, and refuses when a spelling cannot be proved.
+    /// resolution for a new intent whose `planned_writes` hold exact written
+    /// leaf spellings (only parent directory components fold).
     pub fn resolve_undo_paths(&self, paths: &[String]) -> Result<Vec<String>, CheckpointError> {
+        self.resolve_undo_paths_for(paths, true, |_| false)
+    }
+
+    /// Resolve recorded undo paths through the live tree's per-directory name
+    /// resolution. Only parent directory components fold; the leaf must match
+    /// exactly. When only a folded variant of the leaf exists:
+    /// - if `exact_leaf` (new intent), leave the case variant alone;
+    /// - if `!exact_leaf` (older intent), refuse rather than guess unless
+    ///   `is_rescued` reports the rescue already holds that on-disk path.
+    pub fn resolve_undo_paths_for(
+        &self,
+        paths: &[String],
+        exact_leaf: bool,
+        is_rescued: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, CheckpointError> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
         if let Some(policy) = self.apfs_names() {
-            return apfs_resolve_undo_paths(self, policy, paths);
+            return apfs_resolve_undo_paths(self, policy, paths, exact_leaf, &is_rescued);
         }
         let mut names = NameResolver::new(self);
         let semantics = self.name_semantics();
@@ -499,9 +613,10 @@ impl LiveTreeAuthority {
             {
                 return Err(unproven_name(path));
             }
-            let resolved = names.resolve(path)?.path;
-            if seen.insert(resolved.clone()) {
-                out.push(resolved);
+            if let Some(resolved) = names.resolve_undo_path(path, exact_leaf, &is_rescued)? {
+                if seen.insert(resolved.clone()) {
+                    out.push(resolved);
+                }
             }
         }
         Ok(out)
@@ -622,8 +737,9 @@ mod tests {
                 .unwrap()
                 .insert("box/dir".into(), true);
 
-            // Simulated folding directory listing with one on-disk spelling:
-            // `NameResolver` resolves the checkpoint spelling to the listed spelling.
+            // `resolve_for_write` resolves parent components through the
+            // folding listing while keeping the checkpoint's exact leaf name
+            // (`durable_write_replacing` displaces the old leaf aside).
             let mut resolver = NameResolver::new(&authority);
             resolver
                 .listings
@@ -631,7 +747,40 @@ mod tests {
             let resolved = resolver
                 .resolve_for_write("box/dir/New.txt", &HashSet::new())
                 .unwrap();
-            assert_eq!(resolved.path, "box/dir/new.txt");
+            assert_eq!(resolved.path, "box/dir/New.txt");
+
+            // Undo path resolution never folds the leaf: when only `NEW.txt`
+            // is listed in a folding directory, a new intent leaves it alone
+            // while an older intent refuses rather than guessing.
+            resolver
+                .listings
+                .insert("box/dir".into(), Some(listing(&["new.txt"])));
+            assert_eq!(
+                resolver
+                    .resolve_undo_path("box/dir/New.txt", true, &|_| false)
+                    .unwrap(),
+                None,
+                "new intent must leave case-variant leaf alone"
+            );
+            let legacy_err = resolver
+                .resolve_undo_path("box/dir/New.txt", false, &|_| false)
+                .unwrap_err();
+            assert_eq!(legacy_err.code, "restore/rescue-name-unproven");
+            // When the rescue already holds the on-disk variant, older intents
+            // do not spuriously refuse.
+            assert_eq!(
+                resolver
+                    .resolve_undo_path("box/dir/New.txt", false, &|p| p == "box/dir/new.txt")
+                    .unwrap(),
+                None
+            );
+            // Exact leaf matches cleanly for both new and older intents.
+            assert_eq!(
+                resolver
+                    .resolve_undo_path("box/dir/new.txt", true, &|_| false)
+                    .unwrap(),
+                Some("box/dir/new.txt".to_string())
+            );
 
             // A doomed regular file at the ancestor lets `resolve_for_write`
             // keep the checkpoint's spelling for the replacement directory.
@@ -667,13 +816,18 @@ mod tests {
             let ambiguous = resolver.resolve("box/NEW.txt").err().unwrap();
             assert_eq!(ambiguous.code, "restore/rescue-name-unproven");
 
-            // On a case-sensitive volume, `Dir/new.txt` never folds to `dir/new.txt`.
+            // On a case-sensitive volume, `Dir/new.txt` never folds to `dir/new.txt`
+            // (and absent `Dir` yields no undo target).
             std::fs::create_dir(root.join("dir")).unwrap();
             std::fs::write(root.join("dir/new.txt"), b"untouched").unwrap();
             let cs = authority
                 .resolve_undo_paths(&["Dir/new.txt".into()])
                 .unwrap();
-            assert_eq!(cs, vec!["Dir/new.txt".to_string()]);
+            assert!(cs.is_empty(), "{cs:?}");
+            let exact = authority
+                .resolve_undo_paths(&["dir/new.txt".into()])
+                .unwrap();
+            assert_eq!(exact, vec!["dir/new.txt".to_string()]);
 
             // Invalid paths and Windows short-name aliases refuse cleanly.
             let bad = authority

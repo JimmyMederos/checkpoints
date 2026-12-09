@@ -59,6 +59,7 @@ fn sample_lineage(durability_unconfirmed: bool, durability_dirs: Option<Vec<Stri
         attempt: 1,
         durability_unconfirmed,
         durability_dirs,
+        resolved_planned_paths: false,
     }
 }
 
@@ -331,4 +332,35 @@ fn resolved_scope_round_trips_and_rejects_mismatched_or_unscoped_values() {
     unscoped_lin.set("scope", JsonValue::Null);
     unscoped_obj.set("lineage", JsonValue::Object(unscoped_lin));
     assert!(RestoreIntent::try_from(&JsonValue::Object(unscoped_obj)).is_err());
+
+    // resolved_scope on a take intent is rejected (take never legitimately mints one).
+    let mut take_obj = json.as_object().unwrap().clone();
+    let mut take_lin = take_obj
+        .get("lineage")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    take_lin.set("verb", JsonValue::from(crate::VERB_TAKE));
+    take_obj.set("lineage", JsonValue::Object(take_lin));
+    assert!(RestoreIntent::try_from(&JsonValue::Object(take_obj)).is_err());
+
+    // resolved_planned_paths is omitted when false and round-trips when true.
+    assert!(
+        plain
+            .as_object()
+            .unwrap()
+            .get("lineage")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("resolved_planned_paths")
+            .is_none(),
+        "resolved_planned_paths must be omitted when false"
+    );
+    let mut exact_lineage = sample_lineage(false, None);
+    exact_lineage.resolved_planned_paths = true;
+    let exact_intent = sample_rescued(Some(exact_lineage));
+    let exact_json = exact_intent.to_json().unwrap();
+    assert_eq!(RestoreIntent::try_from(&exact_json).unwrap(), exact_intent);
 }

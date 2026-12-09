@@ -1,23 +1,20 @@
 //! Scope widening, intersection, and unselectable-rescue guards shared by
 //! restore planning and `take --abort`.
 
+use std::collections::HashSet;
+
 use checkpoint_capture::in_selection_for;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::ntfs::fold_for_ntfs;
-use checkpoint_reconcile::{ReconcilePolicy, TreeManifest};
+use checkpoint_reconcile::{
+    LiveTreeAuthority, ReconcilePolicy, RestoreIntent, TreeManifest, TreeObservation,
+};
 
 use crate::interrupted::RestoreRun;
 
 pub(crate) fn dedup_preserve_order(paths: &mut Vec<String>) {
-    let mut seen = Vec::with_capacity(paths.len());
-    paths.retain(|path| {
-        if seen.contains(path) {
-            false
-        } else {
-            seen.push(path.clone());
-            true
-        }
-    });
+    let mut seen = HashSet::with_capacity(paths.len());
+    paths.retain(|path| seen.insert(path.clone()));
 }
 
 pub(crate) fn include_rescued_spellings(manifest: &TreeManifest, scope: &[String]) -> Vec<String> {
@@ -44,32 +41,45 @@ pub(crate) fn include_rescued_spellings(manifest: &TreeManifest, scope: &[String
     selection
 }
 
-pub(crate) fn include_recorded_resolved_spellings(
-    selection: &mut Vec<String>,
-    recorded_scope: Option<&[String]>,
-    recorded_resolved: Option<&[String]>,
-) {
-    let Some((recorded, resolved)) = recorded_scope.zip(recorded_resolved) else {
-        return;
-    };
-    let existing = selection.clone();
-    for actual in resolved {
-        let actual_folded = fold_for_ntfs(actual);
-        for requested in recorded {
-            if requested == actual || fold_for_ntfs(requested) != actual_folded {
-                continue;
-            }
-            for path in &existing {
-                if let Some(suffix) = path
-                    .strip_prefix(requested)
-                    .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-                {
-                    selection.push(format!("{actual}{suffix}"));
-                }
-            }
-        }
+/// Verify every widened spelling recorded in `intent.lineage.resolved_scope`
+/// is supported by the content-addressed checkpoint or rescue manifest's
+/// `resolved_selectors`, so tampering `restore-intent.json` cannot widen what
+/// `--abort` or `--continue` touches.
+pub(crate) fn validate_recorded_resolved_scope(
+    recorded_resolved: &[String],
+    supported: &[String],
+    by_hand: Option<&str>,
+) -> Result<(), CheckpointError> {
+    let unsupported: Vec<&str> = recorded_resolved
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !supported.iter().any(|allowed| allowed == path))
+        .collect();
+    if unsupported.is_empty() {
+        return Ok(());
     }
-    dedup_preserve_order(selection);
+    let by_hand = by_hand
+        .unwrap_or(
+            "By hand: move restore/restore-intent.json in the store aside (rename it, keep it)",
+        )
+        .trim_end_matches('.');
+    Err(error::refusal(
+        "restore/record-scope-invalid",
+        format!(
+            "the interrupted restore's record names widened paths {unsupported:?} that are not \
+             supported by the checkpoint's recorded spellings {supported:?}. {by_hand}. Nothing \
+             was changed"
+        ),
+        JsonObject::from([(
+            "scope",
+            JsonValue::Array(
+                recorded_resolved
+                    .iter()
+                    .map(|p| JsonValue::from(p.as_str()))
+                    .collect(),
+            ),
+        )]),
+    ))
 }
 
 pub(crate) fn restrict_restore_scope(
@@ -110,10 +120,9 @@ pub(crate) fn restrict_restore_scope(
                 .filter(|path| contains(left.as_deref().unwrap_or(recorded), path)),
         )
     {
-        if !scope.contains(path) {
-            scope.push(path.clone());
-        }
+        scope.push(path.clone());
     }
+    dedup_preserve_order(&mut scope);
     if scope.is_empty() {
         return Err(error::refusal(
             "restore/record-scope-invalid",
@@ -124,14 +133,13 @@ pub(crate) fn restrict_restore_scope(
     Ok(Some(scope))
 }
 
-/// Refuse an `--abort` when a non-empty rescue has entries that could not be
-/// selected by the abort's scope (never silently restore 0 files and mark the
-/// intent complete).
+/// Refuse an `--abort` when a non-empty **scoped** rescue has entries that
+/// could not be selected by the abort's scope (never silently restore 0 files
+/// and mark the intent complete).
 ///
-/// For a scoped rescue (`manifest.scope().is_some()`), every entry in the
-/// rescue was captured for that scope, so selecting zero of them is always a
-/// mismatch. For a legacy whole-tree rescue (`manifest.scope().is_none()`),
-/// refuse if any rescue entry matches `selectors` under case folding.
+/// For an unscoped (legacy whole-tree) rescue (`manifest.scope().is_none()`),
+/// selecting zero entries is normal when the selected paths did not exist
+/// before the restore began.
 pub(crate) fn refuse_unselectable_rescue(
     manifest: &TreeManifest,
     selectors: &[String],
@@ -139,21 +147,21 @@ pub(crate) fn refuse_unselectable_rescue(
     selected_empty: bool,
     run: &RestoreRun,
 ) -> Result<(), CheckpointError> {
-    if !run.is_abort() || run.empty_source || all_paths.is_empty() || !selected_empty {
+    if !run.is_abort()
+        || run.empty_source
+        || all_paths.is_empty()
+        || !selected_empty
+        || manifest.scope().is_none()
+    {
         return Ok(());
     }
-    let has_folded_match = || {
-        let folded_selectors: Vec<String> = selectors.iter().map(|s| fold_for_ntfs(s)).collect();
-        all_paths
-            .iter()
-            .any(|path| in_selection_for(&folded_selectors, &fold_for_ntfs(path), None))
-    };
-    if manifest.scope().is_none() && !has_folded_match() {
-        return Ok(());
-    }
-    let by_hand = run.by_hand.as_deref().unwrap_or(
-        "By hand: move restore/restore-intent.json in the store aside (rename it, keep it)",
-    );
+    let by_hand = run
+        .by_hand
+        .as_deref()
+        .unwrap_or(
+            "By hand: move restore/restore-intent.json in the store aside (rename it, keep it)",
+        )
+        .trim_end_matches('.');
     Err(error::refusal(
         "restore/record-scope-invalid",
         format!(
@@ -175,4 +183,61 @@ pub(crate) fn refuse_unselectable_rescue(
             ("rescue_entries", JsonValue::Int(all_paths.len() as i64)),
         ]),
     ))
+}
+
+/// Below a root that does not fold, a directory still may (`chattr +F` on ext4,
+/// f2fs, tmpfs; W24). Discover the shallowest folding ancestor for every
+/// in-scope manifest and observed parent directory so both boundaries and
+/// destination matching use each folder's actual folding rule.
+pub(crate) fn collect_folding_dirs(
+    authority: &LiveTreeAuthority,
+    manifest: &TreeManifest,
+    observation: &TreeObservation,
+    effective_scope: Option<&[String]>,
+    apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+) -> Vec<String> {
+    let mut parents = HashSet::new();
+    for rel in manifest
+        .entries()
+        .iter()
+        .map(|entry| entry.path())
+        .filter(|rel| {
+            effective_scope.is_none_or(|selectors| in_selection_for(selectors, rel, apfs_names))
+        })
+        .chain(observation.entries.iter().map(|entry| entry.path()))
+    {
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            parents.insert(parent);
+        }
+    }
+    let mut folding: Vec<String> = parents
+        .into_iter()
+        .filter_map(|parent| authority.folding_ancestor_of_dir(parent))
+        .collect();
+    folding.sort();
+    folding.dedup();
+    folding
+}
+
+/// Resolve the undo-eligible paths recorded in `intent` onto the live tree,
+/// skipping boundary-protected paths and honoring whether `intent` recorded
+/// exact written spellings or raw checkpoint spellings.
+pub(crate) fn collect_undo_paths(
+    authority: &LiveTreeAuthority,
+    manifest: &TreeManifest,
+    policy: &ReconcilePolicy,
+    intent: &RestoreIntent,
+) -> Result<Vec<String>, CheckpointError> {
+    let mut seen = HashSet::new();
+    let mut raw = Vec::new();
+    for path in intent.planned_writes.iter().chain(&intent.planned_deletes) {
+        if policy.boundary_for(path).is_none() && seen.insert(path.as_str()) {
+            raw.push(path.clone());
+        }
+    }
+    let exact_leaf = intent
+        .lineage
+        .as_ref()
+        .is_some_and(|lineage| lineage.resolved_planned_paths);
+    authority.resolve_undo_paths_for(&raw, exact_leaf, |path| manifest.contains(path))
 }

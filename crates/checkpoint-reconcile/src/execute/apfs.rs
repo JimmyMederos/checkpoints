@@ -826,6 +826,7 @@ mod tests {
                     attempt: 1,
                     durability_unconfirmed: false,
                     durability_dirs: None,
+                    resolved_planned_paths: false,
                 }),
             };
             record_intent(&control, &prior).unwrap();

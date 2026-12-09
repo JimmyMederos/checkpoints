@@ -292,6 +292,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         attempt: 1,
                         durability_unconfirmed: false,
                         durability_dirs: None,
+                        resolved_planned_paths: false,
                     }),
                 };
                 let store = temp.0.join("stores").join(value).join(".checkpoints");

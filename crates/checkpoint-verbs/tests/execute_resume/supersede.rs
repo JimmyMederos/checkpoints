@@ -59,6 +59,7 @@ fn lineage() -> Lineage {
         attempt: 1,
         durability_unconfirmed: false,
         durability_dirs: None,
+        resolved_planned_paths: false,
     }
 }
 
