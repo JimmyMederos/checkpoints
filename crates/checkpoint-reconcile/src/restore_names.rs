@@ -125,6 +125,10 @@ impl DirListing {
         let Some(meta) = metadata(root, &path)? else {
             return Ok(None);
         };
+        #[cfg(windows)]
+        if meta.kind == EntryKind::Symlink {
+            return Err(checkpoint_fs::error::link_unsupported(&path));
+        }
         let folded = self.folded.get_or_insert_with(|| {
             let mut folded: HashMap<String, Vec<String>> = HashMap::new();
             for name in self.exact.keys() {
