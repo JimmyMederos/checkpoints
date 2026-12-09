@@ -82,23 +82,17 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         )
         .into());
     };
-    let output = std::process::Command::new("/usr/bin/id")
+    let resolved_name = std::process::Command::new("/usr/bin/id")
         .arg("-un")
-        .output()?;
-    let account = std::str::from_utf8(&output.stdout)
+        .output()
         .ok()
-        .and_then(|name| name.strip_suffix('\n'))
-        .filter(|_| output.status.success())
-        .and_then(sudoers_account)
-        .ok_or_else(|| {
-            refusal(
-                "cli/usage",
-                format!(
-                    "could not resolve an account name for uid {uid} that can be used in sudoers"
-                ),
-                JsonObject::from([("uid", JsonValue::from(i64::from(uid)))]),
-            )
-        })?;
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    let name = resolved_name
+        .as_deref()
+        .map(|out| out.strip_suffix('\n').unwrap_or(out))
+        .unwrap_or("");
+    let rule = sudoers_rule(name, uid);
     let dir = std::path::Path::new(HOLDER_SCAN_PATH)
         .parent()
         .unwrap()
@@ -111,8 +105,7 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
          sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan {HOLDER_SCAN_PATH}\n\n\
          Open the sudoers drop-in and paste the two lines below.\n\n\
          sudo visudo -f /etc/sudoers.d/ckpt-holder-scan-{uid}\n\n\
-         # Account UID: {uid}\n\
-         {account} ALL=(root) NOPASSWD: {HOLDER_SCAN_PATH}\n"
+         {rule}"
     )?;
     match check_holder_scan_setup() {
         Ok(()) => {
@@ -132,33 +125,74 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     }
 }
 
-fn sudoers_account(name: &str) -> Option<String> {
-    // Sudoers still interprets user-list prefixes inside quotes. Restrict
-    // this rule to a literal account and escape quote and backslash.
-    if name.is_empty()
-        || name == "ALL"
-        || name.starts_with(['#', '%', '+', '!'])
-        || name.chars().any(char::is_control)
-    {
-        return None;
+/// Linux `UT_NAMESIZE` / `useradd(8)` account-name bound (32 bytes), well
+/// below sudo-rs's 255-byte token limit.
+const MAX_SUDOERS_ACCOUNT_LEN: usize = 32;
+
+/// Emit a literal sudoers account name only when both classic sudo and
+/// sudo-rs parse and match it literally without quoting or escaping; fall
+/// back to `#<uid>` for everything else.
+fn sudoers_account(name: &str, uid: u32) -> String {
+    if is_safe_sudoers_account(name) {
+        name.to_string()
+    } else {
+        format!("#{uid}")
     }
-    Some(format!(
-        "\"{}\"",
-        name.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
 }
 
-#[cfg(test)]
-#[test]
-fn sudoers_account_quotes_names_and_refuses_user_list_syntax() {
-    assert_eq!(sudoers_account("alice").as_deref(), Some("\"alice\""));
-    assert_eq!(
-        sudoers_account(r#"DOMAIN\a"b"#).as_deref(),
-        Some(r#""DOMAIN\\a\"b""#)
-    );
-    for name in ["", "ALL", "#123", "%staff", "+netgroup", "!alice", "a\nb"] {
-        assert!(sudoers_account(name).is_none(), "{name:?}");
+fn is_safe_sudoers_account(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_SUDOERS_ACCOUNT_LEN {
+        return false;
     }
+    let stem = name.strip_suffix('$').unwrap_or(name);
+    let Some(&first) = stem.as_bytes().first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !stem
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    // Sudoers lexes unquoted `[A-Z][A-Z0-9_]*` (including `ALL` and keywords
+    // such as `CHROOT`, `CWD`, `TYPE`, `ROLE`) as a User_Alias or keyword
+    // rather than a literal username.
+    let is_alias_shape = first.is_ascii_uppercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if is_alias_shape {
+        return false;
+    }
+    // Unquoted directives and keywords rejected by classic sudo or sudo-rs
+    // (sudo-rs matches `Defaults` as a prefix, e.g. `Defaults_1`).
+    if name.starts_with("Defaults")
+        || matches!(
+            name,
+            "User_Alias"
+                | "Host_Alias"
+                | "Cmnd_Alias"
+                | "Cmd_Alias"
+                | "Runas_Alias"
+                | "sudoedit"
+                | "sha224"
+                | "sha256"
+                | "sha384"
+                | "sha512"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn sudoers_rule(name: &str, uid: u32) -> String {
+    let account = sudoers_account(name, uid);
+    let helper = checkpoint_workspace::activity::HOLDER_SCAN_PATH;
+    format!("# Account UID: {uid}\n{account} ALL=(root) NOPASSWD: {helper}\n")
 }
 
 fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
@@ -374,5 +408,201 @@ pub(crate) fn saved_text(saved: &Saved) -> String {
             )
         }
         Saved::CannotTell { reason } => format!("CANNOT TELL: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod sudoers_tests {
+    use super::*;
+
+    #[test]
+    fn sudoers_account_accepts_strict_subset_and_falls_back_to_numeric_uid() {
+        let uid = 1000;
+        let max_plain = "a".repeat(MAX_SUDOERS_ACCOUNT_LEN);
+        let max_dollar = format!("{}$", "a".repeat(MAX_SUDOERS_ACCOUNT_LEN - 1));
+        for safe in [
+            "a",
+            "_",
+            "alice",
+            "Alice",
+            "_svc",
+            "a.b-c_1",
+            "host$",
+            "_$",
+            "A.b",
+            "A-b",
+            "ALL$",
+            max_plain.as_str(),
+            max_dollar.as_str(),
+        ] {
+            assert_eq!(sudoers_account(safe, uid), safe, "{safe:?}");
+            assert_eq!(
+                sudoers_rule(safe, uid),
+                format!(
+                    "# Account UID: {uid}\n{safe} ALL=(root) NOPASSWD: {}\n",
+                    checkpoint_workspace::activity::HOLDER_SCAN_PATH
+                ),
+                "{safe:?}"
+            );
+        }
+
+        let over_plain = "a".repeat(MAX_SUDOERS_ACCOUNT_LEN + 1);
+        let over_dollar = format!("{}$", "a".repeat(MAX_SUDOERS_ACCOUNT_LEN));
+        let over_255 = "a".repeat(256);
+        let leading_rejected: Vec<String> = [
+            '&', '\'', '*', '/', ';', '<', '>', '?', '@', '[', ']', '^', '`', '{', '|', '}', '~',
+            '#', '%', '+', '!', '0', '.', '-',
+        ]
+        .into_iter()
+        .map(|ch| format!("{ch}alice"))
+        .collect();
+
+        let mut rejected: Vec<&str> = vec![
+            "",
+            "$",
+            "ALL",
+            "ADMIN",
+            "A",
+            "CHROOT",
+            "CWD",
+            "TYPE",
+            "ROLE",
+            "Defaults",
+            "Defaults_1",
+            "Defaults1",
+            "Defaults$",
+            "User_Alias",
+            "Host_Alias",
+            "Cmnd_Alias",
+            "Cmd_Alias",
+            "Runas_Alias",
+            "sudoedit",
+            "sha224",
+            "sha256",
+            "sha384",
+            "sha512",
+            r#"a"b"#,
+            r#""alice""#,
+            r"a\",
+            r"DOMAIN\alice",
+            r"\alice",
+            "a$b",
+            "a$$",
+            "$alice",
+            "alice bob",
+            "alice\tbob",
+            "alice\u{00a0}bob",
+            "alice\u{2003}bob",
+            "alice\u{3000}bob",
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "alicé",
+            over_plain.as_str(),
+            over_dollar.as_str(),
+            over_255.as_str(),
+        ];
+        rejected.extend(leading_rejected.iter().map(String::as_str));
+
+        for bad in rejected {
+            assert_eq!(sudoers_account(bad, uid), "#1000", "{bad:?}");
+            assert_eq!(
+                sudoers_rule(bad, uid),
+                format!(
+                    "# Account UID: {uid}\n#1000 ALL=(root) NOPASSWD: {}\n",
+                    checkpoint_workspace::activity::HOLDER_SCAN_PATH
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn find_visudo() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("CKPT_TEST_VISUDO") {
+            let path = std::path::PathBuf::from(path);
+            assert!(
+                path.is_file(),
+                "CKPT_TEST_VISUDO points to missing binary: {}",
+                path.display()
+            );
+            return Some(path);
+        }
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            let candidate = dir.join("visudo");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        for fallback in ["/usr/sbin/visudo", "/sbin/visudo"] {
+            let candidate = std::path::PathBuf::from(fallback);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn emitted_sudoers_rules_pass_visudo_check() {
+        let Some(visudo) = find_visudo() else {
+            eprintln!("SKIPPED: visudo is not available");
+            return;
+        };
+        let max_plain = "a".repeat(MAX_SUDOERS_ACCOUNT_LEN);
+        let max_dollar = format!("{}$", "a".repeat(MAX_SUDOERS_ACCOUNT_LEN - 1));
+        let cases = [
+            "alice",
+            "Alice",
+            "_svc",
+            "a.b-c_1",
+            "host$",
+            "_$",
+            "ALL$",
+            max_plain.as_str(),
+            max_dollar.as_str(),
+            // Rejected inputs emit the `#<uid>` fallback rule, which must also pass.
+            "ALL",
+            "ADMIN",
+            "Defaults",
+            "Defaults_1",
+            "User_Alias",
+            "Cmd_Alias",
+            "sudoedit",
+            "sha256",
+            r#"a"b"#,
+            r"a\",
+            r"DOMAIN\alice",
+            "a$b",
+            "&alice",
+            "alice\u{00a0}bob",
+            "",
+        ];
+        let tmp = std::env::temp_dir().join(format!(
+            "ckpt-visudo-unit-{}-{}.sudoers",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        for case in cases {
+            let rule = sudoers_rule(case, 1000);
+            std::fs::write(&tmp, &rule).unwrap();
+            let output = std::process::Command::new(&visudo)
+                .arg("-cf")
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                output.status.success(),
+                "visudo ({}) rejected rule for {case:?}:\n{rule}\nstdout: {}\nstderr: {}",
+                visudo.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

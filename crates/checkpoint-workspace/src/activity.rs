@@ -282,91 +282,11 @@ fn command_of(dir: &Path) -> String {
 #[cfg(target_os = "linux")]
 const SUDO_PATH: &str = "/usr/bin/sudo";
 
-/// Where `ckpt-holder-scan` (crates/checkpoint-holder-scan) is installed
-/// unless `CKPT_HOLDER_SCAN` names another path.
-pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
-
-/// The configured holder-scan helper, if it is safe to hand to sudo: an
-/// absolute path whose file name is `ckpt-holder-scan`, a regular file owned
-/// by root that neither group nor others can write, every directory above it
-/// owned by root and writable by neither group nor others. A helper the user
-/// could replace would be a way to run anything as root, and any other
-/// root-owned program (a shell, an interpreter) handed pids as arguments
-/// would do something else entirely, so one that fails these checks is not
-/// used and the scan stays cannot tell.
-#[cfg(target_os = "linux")]
-fn trusted_helper() -> Result<PathBuf, String> {
-    let path = std::env::var_os("CKPT_HOLDER_SCAN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(HOLDER_SCAN_PATH));
-    trusted_helper_at(path)
-}
+mod helper;
 
 #[cfg(target_os = "linux")]
-fn root_owned_and_protected(meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.uid() == 0 && meta.mode() & 0o022 == 0
-}
-
-#[cfg(target_os = "linux")]
-fn holder_scan_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
-    std::fs::symlink_metadata(path)
-        .map_err(|err| format!("cannot inspect holder-scan path {}: {err}", path.display()))
-}
-
-#[cfg(target_os = "linux")]
-fn check_helper_parents(path: &Path, allow_symlinks: bool) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    for dir in path.ancestors().skip(1) {
-        let meta = holder_scan_metadata(dir)?;
-        if allow_symlinks && meta.file_type().is_symlink() && meta.uid() == 0 {
-            continue;
-        }
-        if !(meta.is_dir() && root_owned_and_protected(&meta)) {
-            return Err(format!(
-                "holder-scan parent {} must be a root-owned directory with no group or other write access",
-                dir.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn check_helper_file(path: &Path) -> Result<(), String> {
-    let meta = holder_scan_metadata(path)?;
-    if meta.is_file() && root_owned_and_protected(&meta) {
-        Ok(())
-    } else {
-        Err(format!(
-            "holder-scan helper {} must be a root-owned regular file with no group or other write access",
-            path.display()
-        ))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn trusted_helper_at(path: PathBuf) -> Result<PathBuf, String> {
-    if !path.is_absolute() || path.file_name() != Some(std::ffi::OsStr::new("ckpt-holder-scan")) {
-        return Err(format!(
-            "holder-scan helper {} must be an absolute path named ckpt-holder-scan",
-            path.display()
-        ));
-    }
-    check_helper_file(&path)?;
-    // A root-owned ancestor symlink is acceptable when the destination
-    // and every parent of the resolved path also pass the checks.
-    check_helper_parents(&path, true)?;
-    let real = std::fs::canonicalize(&path).map_err(|err| {
-        format!(
-            "cannot resolve holder-scan helper {}: {err}",
-            path.display()
-        )
-    })?;
-    check_helper_file(&real)?;
-    check_helper_parents(&real, false)?;
-    Ok(path)
-}
+use helper::trusted_helper;
+pub use helper::HOLDER_SCAN_PATH;
 
 /// Check the configured helper and its sudo authorization without prompting.
 #[cfg(target_os = "linux")]
@@ -675,50 +595,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_root_owned_ckpt_holder_scan_under_root_owned_directories_is_used() {
-        // Root-owned and unwritable all the way up, but not the helper's name:
-        // a shell or an interpreter given pids would do something else.
-        assert!(trusted_helper_at(PathBuf::from("/etc/passwd")).is_err());
-        // The right name in a directory the user owns: replaceable, never used.
-        let dir = scratch("helper");
-        let own = dir.join("ckpt-holder-scan");
-        std::fs::write(&own, b"#!/bin/sh\n").unwrap();
-        assert!(trusted_helper_at(own).is_err());
-        // A relative path, a missing file and a symlink are never used.
-        assert!(trusted_helper_at(PathBuf::from("ckpt-holder-scan")).is_err());
-        assert!(trusted_helper_at(dir.join("missing")).is_err());
-        let link_dir = dir.join("bin");
-        std::fs::create_dir_all(&link_dir).unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", link_dir.join("ckpt-holder-scan")).unwrap();
-        assert!(trusted_helper_at(link_dir.join("ckpt-holder-scan")).is_err());
-        // Installed for real (root-owned, under root-owned directories): used.
-        let installed = PathBuf::from(HOLDER_SCAN_PATH);
-        if std::fs::symlink_metadata(&installed).is_ok() {
-            assert_eq!(trusted_helper_at(installed.clone()), Ok(installed));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn helper_parent_refusal_names_the_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = scratch("helper-parent");
-        let parent = dir.join("writable");
-        std::fs::create_dir(&parent).unwrap();
-        let helper = parent.join("ckpt-holder-scan");
-        for mode in [0o2775, 0o777] {
-            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
-            let why = check_helper_parents(&helper, true).unwrap_err();
-            assert!(why.contains(&parent.display().to_string()), "{why}");
-            assert!(why.contains("no group or other write access"), "{why}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    fn scratch(tag: &str) -> PathBuf {
+    pub(super) fn scratch(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(

@@ -21,6 +21,41 @@ fn sudo_ok() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn find_visudo() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("CKPT_TEST_VISUDO") {
+        let path = std::path::PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "CKPT_TEST_VISUDO points to missing binary: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("visudo");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for fallback in ["/usr/sbin/visudo", "/sbin/visudo"] {
+        let candidate = std::path::PathBuf::from(fallback);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn extract_sudoers_rule(stdout: &str, uid: u32) -> String {
+    let header = format!("# Account UID: {uid}");
+    let mut lines = stdout.lines();
+    let rule = lines
+        .find(|line| *line == header)
+        .and_then(|_| lines.next())
+        .unwrap_or_else(|| panic!("missing sudoers rule block in stdout:\n{stdout}"));
+    format!("{header}\n{rule}\n")
+}
+
 #[test]
 fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() {
     let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
@@ -38,13 +73,12 @@ fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() 
     let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
     assert!(account.status.success());
     let account = String::from_utf8(account.stdout).unwrap();
-    let account = account
-        .trim_end_matches('\n')
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    assert!(stdout.contains(&format!(
-        "# Account UID: {uid}\n\"{account}\" ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan"
-    )), "{stdout}");
+    let account = account.trim_end_matches('\n');
+    let emitted = extract_sudoers_rule(&stdout, uid);
+    let expected = format!(
+        "# Account UID: {uid}\n{account} ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan\n"
+    );
+    assert_eq!(emitted, expected, "{stdout}");
     match out.status.code() {
         Some(0) => assert!(stdout.contains("without a password")),
         Some(3) => assert!(stdout.contains("Setup check failed")),
@@ -53,6 +87,40 @@ fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() 
             String::from_utf8_lossy(&out.stderr)
         ),
     }
+}
+
+#[test]
+fn holder_scan_setup_emitted_sudoers_rule_passes_visudo() {
+    let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
+        return;
+    };
+    let Some(visudo) = find_visudo() else {
+        eprintln!("SKIPPED: visudo is not available");
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(std::env::temp_dir())
+        .env_remove("CKPT_HOLDER_SCAN")
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let rule = extract_sudoers_rule(&stdout, uid);
+    let sb = Sandbox::bare("holder-setup-visudo");
+    let rule_path = sb.0.join("ckpt-holder-scan.sudoers");
+    std::fs::write(&rule_path, &rule).unwrap();
+    let check = Command::new(&visudo)
+        .arg("-cf")
+        .arg(&rule_path)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "visudo ({}) rejected emitted rule:\n{rule}\nstdout: {}\nstderr: {}",
+        visudo.display(),
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
 }
 
 #[test]
