@@ -415,14 +415,27 @@ fn seam_first_save_current_unwritten() -> Result<(), String> {
     assert_eq!(heads.current().unwrap(), None);
     assert_journal_after_death(&root.0, "checkpoint", &[], seam);
 
-    let retry = checkpoint_if_changed(
-        &publisher,
-        "proj",
-        "root",
-        || FIXED_MS,
-        &CheckpointArgs::new(vec![("files".to_string(), payload("a"))], "t2"),
-    )
-    .unwrap();
+    let save = || {
+        let mut args = CheckpointArgs::new(vec![("files".to_string(), payload("a"))], "t2");
+        args.head = Some("main");
+        checkpoint_if_changed(&publisher, "proj", "root", || FIXED_MS, &args)
+    };
+    let current = root.0.join("current-head.json");
+    let intent = root.0.join("journal-pending/main.json");
+    let pending = std::fs::read(&intent).unwrap();
+    for (value, code) in [
+        (r#"{}"#, "head/bad-shape"),
+        (r#"{"name":"other"}"#, "head/moved"),
+    ] {
+        std::fs::write(&current, value).unwrap();
+        let error = save().expect_err("recovery must refuse an unexpected current head");
+        assert_eq!(error.code, code);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), value);
+        assert_eq!(std::fs::read(&intent).unwrap(), pending);
+        assert_journal_after_death(&root.0, "checkpoint", &[], seam);
+    }
+    std::fs::remove_file(current).unwrap();
+    let retry = save().unwrap();
     assert!(retry.unchanged);
     assert_eq!(heads.current().unwrap().as_deref(), Some("main"));
     let scan = JournalReader::new(&root.0).scan().unwrap();

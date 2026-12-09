@@ -379,6 +379,53 @@ fn comparable(payload: &JsonValue) -> Result<Vec<u8>, CheckpointError> {
     }
 }
 
+/// Identify the save inputs independently of generated timestamps and the
+/// implicitly derived parent, which is the newly published tip on a retry.
+fn save_request(
+    project_id: &str,
+    root_id: &str,
+    args: &CheckpointArgs<'_>,
+    skip_unchanged: bool,
+) -> Result<JsonValue, CheckpointError> {
+    use checkpoint_format::{canonical_bytes, sha256_hex};
+
+    let lanes = args
+        .lanes
+        .iter()
+        .map(|(name, value)| {
+            Ok(JsonValue::Array(vec![
+                JsonValue::from(name.as_str()),
+                JsonValue::from(sha256_hex(&comparable(value)?)),
+            ]))
+        })
+        .collect::<Result<Vec<_>, CheckpointError>>()?;
+    let request = JsonValue::Object(JsonObject::from([
+        ("project", JsonValue::from(project_id)),
+        ("root", JsonValue::from(root_id)),
+        (
+            "source",
+            args.source_tree.map_or(JsonValue::Null, |path| {
+                JsonValue::from(sha256_hex(path.as_os_str().as_encoded_bytes()))
+            }),
+        ),
+        ("app", JsonValue::from(args.producer_app)),
+        ("version", JsonValue::from(args.producer_version)),
+        ("head", args.head.map_or(JsonValue::Null, JsonValue::from)),
+        (
+            "parent",
+            args.parent.map_or(JsonValue::Null, JsonValue::from),
+        ),
+        (
+            "message",
+            args.message.map_or(JsonValue::Null, JsonValue::from),
+        ),
+        ("promote", JsonValue::from(args.promote)),
+        ("skip_unchanged", JsonValue::from(skip_unchanged)),
+        ("lanes", JsonValue::Array(lanes)),
+    ]));
+    Ok(JsonValue::from(sha256_hex(&canonical_bytes(&request)?)))
+}
+
 fn checkpoint_locked<F: VerbClock>(
     publisher: &Publisher,
     project_id: &str,
@@ -420,39 +467,37 @@ fn checkpoint_locked<F: VerbClock>(
         None
     };
 
-    // Retry a matching pending save before a forced save can replace its intent.
-    if args.parent.is_none() && (skip_unchanged || publisher.rooted().metadata(&intent)?.is_some())
-    {
-        let tip = head_before
-            .as_ref()
-            .and_then(|head| head.get("checkpoint_id"))
-            .and_then(JsonValue::as_str);
-        if let (Some(tip), Some(head)) = (tip, head_before.as_ref()) {
-            if let Some(record) = identical_tip(publisher, &records, tip, &args.lanes)? {
-                // A failed save can leave the head visible before its
-                // destination is durable. The lock claim already synced
-                // the store root, which holds current-head.json.
+    let request = save_request(project_id, root_id, args, skip_unchanged)?;
+    let mut notices = Vec::new();
+    if let Some(head) = &head_before {
+        let repair_forced = !skip_unchanged && publisher.rooted().metadata(&intent)?.is_some();
+        let may_skip = skip_unchanged && args.parent.is_none();
+        let tip = head.get("checkpoint_id").and_then(JsonValue::as_str);
+        if let Some(tip) = tip.filter(|_| repair_forced || may_skip) {
+            let identical = identical_tip(publisher, &records, tip, &args.lanes)?;
+            let skip = may_skip && identical.is_some();
+            if repair_forced || skip {
+                // The interrupted head publication may still need its directory barrier.
                 #[cfg(unix)]
                 publisher.rooted().sync_directory("heads")?;
-                if let Some(notices) = journal_intent::recover(
-                    publisher,
-                    &intent,
-                    &journal,
-                    &heads,
-                    &chosen,
-                    head,
-                    skip_unchanged,
+                if let Some(recovery) = journal_intent::recover(
+                    publisher, &intent, &journal, &heads, &chosen, head, skip,
                 )? {
-                    let mut head = head.clone();
-                    head.set("name", JsonValue::from(chosen.as_str()));
-                    return Ok(CheckpointReceipt {
-                        record,
-                        head,
-                        rescue_head: None,
-                        displaced_tip: None,
-                        notices,
-                        unchanged: true,
-                    });
+                    notices = recovery.notices;
+                    if let Some(record) =
+                        identical.filter(|_| skip || recovery.request.as_ref() == Some(&request))
+                    {
+                        let mut head = head.clone();
+                        head.set("name", JsonValue::from(chosen.as_str()));
+                        return Ok(CheckpointReceipt {
+                            record,
+                            head,
+                            rescue_head: None,
+                            displaced_tip: None,
+                            notices,
+                            unchanged: true,
+                        });
+                    }
                 }
             }
         }
@@ -511,7 +556,6 @@ fn checkpoint_locked<F: VerbClock>(
     // Mint the rescue BEFORE the head moves: a crash in
     // the window between them leaves the displaced line NAMED and the save
     // simply not taken — the safe direction.
-    let mut notices = Vec::new();
     if save.republished > 0 {
         let mut notice = JsonObject::new();
         notice.set("level", JsonValue::from("notice"));
@@ -590,7 +634,7 @@ fn checkpoint_locked<F: VerbClock>(
                 forward.set("current", JsonValue::from(chosen.as_str()));
             }
             entry.set("forward", JsonValue::Object(forward));
-            journal_intent::stage(publisher.rooted(), &intent, &journal, &entry)
+            journal_intent::stage(publisher.rooted(), &intent, &journal, &entry, &request)
         },
     )?;
     if heads.current()?.is_none() {

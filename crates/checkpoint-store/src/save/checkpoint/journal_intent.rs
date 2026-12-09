@@ -2,6 +2,7 @@
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
+use checkpoint_format::layout::CURRENT_HEAD_FILE;
 use checkpoint_format::{
     canonical_bytes, parse_json_bytes, sha256_hex, CheckpointError, JsonObject, JsonValue,
 };
@@ -22,9 +23,11 @@ pub(super) fn stage(
     rel: &str,
     journal: &CommandJournal,
     entry: &JsonObject,
+    request: &JsonValue,
 ) -> Result<(), CheckpointError> {
     let receipt = JsonObject::from([
         ("entry", JsonValue::Object(entry.clone())),
+        ("request", request.clone()),
         ("journal_tail", tail_digest(journal.last()?.as_ref())?),
     ]);
     root.durable_write(
@@ -60,6 +63,12 @@ pub(super) fn finish(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct Recovery {
+    pub request: Option<JsonValue>,
+    pub notices: Vec<JsonObject>,
+}
+
 pub(super) fn recover(
     publisher: &Publisher,
     rel: &str,
@@ -68,13 +77,16 @@ pub(super) fn recover(
     name: &str,
     live: &JsonObject,
     skip_unchanged: bool,
-) -> Result<Option<Vec<JsonObject>>, CheckpointError> {
+) -> Result<Option<Recovery>, CheckpointError> {
     let root = publisher.rooted();
     let uncertain = || {
-        skip_unchanged.then(|| vec![notice(
-        "save/journal-repair-uncertain",
-        format!("could not establish a missing journal entry for head {name:?}. History was left alone."),
-    )])
+        skip_unchanged.then(|| Recovery {
+            notices: vec![notice(
+                "save/journal-repair-uncertain",
+                format!("could not establish a missing journal entry for head {name:?}. History was left alone."),
+            )],
+            ..Recovery::default()
+        })
     };
     let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
         if !skip_unchanged {
@@ -87,7 +99,7 @@ pub(super) fn recover(
         {
             return Ok(uncertain());
         }
-        return Ok(Some(Vec::new()));
+        return Ok(Some(Recovery::default()));
     };
     let parsed = parse_json_bytes(&bytes)?;
     let malformed = || {
@@ -112,21 +124,27 @@ pub(super) fn recover(
     let names: Vec<_> = named.keys().collect();
     let paths = publisher.paths();
     let reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    // The history view folds a missing name into null, while the mutation
+    // reader refuses an existing malformed pointer.
+    let current = heads.current()?.map_or(JsonValue::Null, JsonValue::from);
     let observed = head_state(&reader, &names)?;
-    let current_matches = observed.get("current") == forward.get("current");
-    let needs_current = observed.get("current").is_some_and(JsonValue::is_null)
-        && observed.get("current") == before.get("current")
-        && forward.get("current").and_then(JsonValue::as_str) == Some(name);
     if !same_value(observed.get("heads"), forward.get("heads"))?
         || same_value(
             object(before, "heads").and_then(|heads| heads.get(name)),
             named.get(name),
         )?
-        || (!current_matches && !needs_current)
     {
         return Ok(uncertain());
     }
 
+    let current_moved = || {
+        refusal(
+            "head/moved",
+            format!("{CURRENT_HEAD_FILE} changed before the pending save could finish"),
+            JsonObject::from([("file", JsonValue::from(CURRENT_HEAD_FILE))]),
+        )
+    };
+    let request = receipt.get("request").cloned();
     let rows = journal.entries()?;
     if tail_digest(rows.last())? != *anchor {
         // A completed row can coexist with its intent after a failed parent
@@ -143,7 +161,10 @@ pub(super) fn recover(
                 present |= matches_entry(row, entry)?;
             }
         }
-        if anchored && present && current_matches {
+        if anchored && present {
+            if Some(&current) != forward.get("current") {
+                return Err(current_moved());
+            }
             // A killed writer may have written the entire row without syncing
             // it. Re-establish both barriers without appending another row.
             root.append_regular_file_with_parent_sync(
@@ -153,7 +174,10 @@ pub(super) fn recover(
                 AppendParentSync::AfterWrite,
             )?;
             let _ = root.remove_entry(rel);
-            return Ok(Some(Vec::new()));
+            return Ok(Some(Recovery {
+                request,
+                notices: Vec::new(),
+            }));
         }
         return Ok(uncertain());
     }
@@ -161,14 +185,22 @@ pub(super) fn recover(
         .get("checkpoint_id")
         .and_then(JsonValue::as_str)
         .ok_or_else(malformed)?;
-    if needs_current {
+    if Some(&current) != forward.get("current") {
+        if Some(&current) != before.get("current")
+            || forward.get("current").and_then(JsonValue::as_str) != Some(name)
+        {
+            return Err(current_moved());
+        }
         heads.set_current(name)?;
     }
     finish(root, rel, journal, entry, name, tip)?;
-    Ok(Some(vec![notice(
-        "save/journal-repaired",
-        format!("repaired the save journal for head {name:?} at {tip}."),
-    )]))
+    Ok(Some(Recovery {
+        request,
+        notices: vec![notice(
+            "save/journal-repaired",
+            format!("repaired the save journal for head {name:?} at {tip}."),
+        )],
+    }))
 }
 
 fn matches_entry(row: &JsonObject, entry: &JsonObject) -> Result<bool, CheckpointError> {

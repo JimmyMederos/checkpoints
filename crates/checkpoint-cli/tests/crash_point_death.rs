@@ -139,12 +139,25 @@ fn an_unchanged_save_reports_and_repairs_its_interrupted_journal() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn repeating_the_forced_save_after_journal_sync_failure_repairs_the_original_row() {
+    assert_forced_save_after_journal_sync_failure(None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_different_forced_save_repairs_the_original_and_records_its_own_message() {
+    assert_forced_save_after_journal_sync_failure(Some("new message"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_forced_save_after_journal_sync_failure(new_message: Option<&str>) {
     use checkpoint_format::{parse_json, JsonValue};
     use checkpoint_fs::directory_sync_test::{with_write_fault, WritePhase};
 
-    let scratch = Scratch(
-        std::env::temp_dir().join(format!("ckpt-forced-save-retry-{}", std::process::id())),
-    );
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "ckpt-forced-save-retry-{}-{}",
+        std::process::id(),
+        new_message.is_some()
+    )));
     let home = scratch.0.join("home");
     let proj = home.join("proj");
     let store = scratch.0.join("store");
@@ -172,6 +185,8 @@ fn repeating_the_forced_save_after_journal_sync_failure_repairs_the_original_row
         "--files",
         "--allow-unchanged",
         "--json",
+        "--message",
+        "original message",
     ];
     let argv = save.map(str::to_owned);
     let mut stdout = Vec::new();
@@ -190,7 +205,11 @@ fn repeating_the_forced_save_after_journal_sync_failure_repairs_the_original_row
         Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
     }
 
-    let retried = ckpt(&home, &proj, &save, None);
+    let mut retry = save;
+    if let Some(message) = new_message {
+        *retry.last_mut().unwrap() = message;
+    }
+    let retried = ckpt(&home, &proj, &retry, None);
     let output = String::from_utf8_lossy(&retried.stdout);
     assert!(
         retried.status.success(),
@@ -198,15 +217,40 @@ fn repeating_the_forced_save_after_journal_sync_failure_repairs_the_original_row
         String::from_utf8_lossy(&retried.stderr)
     );
     assert!(output.contains("save/journal-repaired"), "{output}");
-    assert_eq!(fs::read_to_string(head_path).unwrap(), original);
+    let current = fs::read_to_string(head_path).unwrap();
     let journal = fs::read_to_string(journal_path).unwrap();
-    assert_eq!(journal.lines().count(), 1);
-    let row = parse_json(&journal).unwrap();
+    let rows: Vec<_> = journal
+        .lines()
+        .map(|line| parse_json(line).unwrap())
+        .collect();
+    assert_eq!(
+        rows.len(),
+        if new_message.is_some() { 2 } else { 1 },
+        "{output}"
+    );
+    let row = &rows[0];
     let original = parse_json(&original).unwrap();
     let get = |value: &JsonValue, key| value.as_object().unwrap().get(key).unwrap().clone();
-    let named = get(&get(&row, "forward"), "heads");
+    let named = get(&get(row, "forward"), "heads");
     assert_eq!(
         get(&get(&named, "main"), "checkpoint_id"),
         get(&original, "checkpoint_id")
     );
+    let current = parse_json(&current).unwrap();
+    if let Some(message) = new_message {
+        let id = get(&current, "checkpoint_id");
+        assert_ne!(id, get(&original, "checkpoint_id"));
+        let records = checkpoint_history::records::RecordStoreReader::new(store.join("records"));
+        let record = records
+            .read(&checkpoint_format::RecordId::new(id.as_str().unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(
+            record.value().get("message").and_then(JsonValue::as_str),
+            Some(message)
+        );
+        let named = get(&get(&rows[1], "forward"), "heads");
+        assert_eq!(get(&get(&named, "main"), "checkpoint_id"), id);
+    } else {
+        assert_eq!(current, original);
+    }
 }
