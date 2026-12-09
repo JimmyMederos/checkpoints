@@ -272,6 +272,9 @@ canonical bytes of `{key_id, key_version, label, salt}`. A truncated tag is
   `label_version: 2`. Their label is the canonical JSON array
   `[captureId, scope, name]` of component strings. Each string keeps its own
   boundary. Pipe-free components still use version 1.
+  Older versions of ckpt report `env/authentication-failed` when they read a
+  version 2 envelope, which their verifier classifies as damage, an accepted
+  compatibility limitation before 0.1.0.
 
 Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the_wire_spec`,
 `seal_then_open_roundtrips`, `every_seal_gets_a_fresh_salt_and_nonce`,

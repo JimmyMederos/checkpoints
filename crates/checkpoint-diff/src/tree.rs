@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_capture::payload::root_identity;
 use checkpoint_capture::walk::{lexical_resolve, walk_tree, Boundary, WalkBudgets, WalkEntryKind};
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_format::{ContentHash, RecordId};
+use checkpoint_format::{CheckpointError, ContentHash, RecordId};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::error::Error;
 use checkpoint_history::lanes::{read_manifest_if_present, STATE_LANE};
@@ -660,7 +660,7 @@ fn fill_tree_row_hunks(
     }
 
     // The manifest side first, as before: its verdict answers before the
-    // tree is looked at. A side over the line-diff ceiling is not read.
+    // tree is looked at.
     let from_bytes = match manifest_side_bytes(store, from)? {
         SideBytes::Verdict(state, detail) => {
             holder.assign_envelope(verdict_envelope(state, detail));
@@ -723,21 +723,32 @@ fn fill_tree_row_hunks(
 fn read_tree_file_for_diff(
     rooted: &PlatformRootedDir,
     path: &str,
-) -> Result<Option<(SideBytes, String)>, checkpoint_format::CheckpointError> {
+) -> Result<Option<(SideBytes, String)>, CheckpointError> {
     let budget = ByteBudget::custom("diff-hunks", MAX_DIFF_FILE_BYTES as u64);
-    match rooted.read_file_bounded(path, budget) {
-        Ok(bytes) => Ok(bytes.map(|bytes| {
+    let read_bounded = || -> Result<_, CheckpointError> {
+        let bytes = rooted.read_file_bounded(path, budget)?;
+        Ok(bytes.map(|bytes| {
             let digest = checkpoint_format::sha256_hex(&bytes);
             (SideBytes::Bytes(bytes), digest)
-        })),
+        }))
+    };
+    match read_bounded() {
         Err(error) if error.code == "fs/budget-exceeded" => {
+            #[cfg(test)]
+            tests::before_streaming_fallback();
             // The opened file exceeded the line-diff ceiling. Stream it
             // under the capture ceiling to keep reporting its content hash.
-            Ok(rooted
-                .hash_file_streaming(path, ByteBudget::FILES_CONTENT)?
-                .map(|(_, digest)| (SideBytes::TooLarge, digest)))
+            match rooted.hash_file_streaming(path, ByteBudget::FILES_CONTENT)? {
+                Some((streamed, digest)) if streamed.bytes > budget.bytes => {
+                    Ok(Some((SideBytes::TooLarge, digest)))
+                }
+                // The file shrank between reads. Hash the bounded reread
+                // so the reported digest matches the bytes used for hunks.
+                Some(_) => read_bounded(),
+                None => Ok(None),
+            }
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -777,4 +788,76 @@ fn slice12(value: Option<&str>) -> String {
         .get(..12)
         .unwrap_or("")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BEFORE_STREAMING_FALLBACK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn before_streaming_fallback() {
+        if let Some(hook) = BEFORE_STREAMING_FALLBACK.take() {
+            hook();
+        }
+    }
+
+    #[test]
+    fn live_file_that_shrinks_before_streaming_gets_hunks() {
+        let root = std::env::temp_dir().join(format!("ckpt-diff-shrink-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("live.txt");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_DIFF_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let view = TreeView {
+            rooted: PlatformRootedDir::open(&root).unwrap(),
+            dest: TreeObservation::empty(),
+            unreadable: HashMap::new(),
+            floor_paths: Vec::new(),
+        };
+        let mut row = two_way_row(
+            STATUS_ADDED,
+            "live.txt",
+            SideEntry::Absent,
+            SideEntry::Present {
+                kind: "file".to_string(),
+                size: Some(MAX_DIFF_FILE_BYTES as i64 + 1),
+                hash: None,
+                mode: None,
+                target: None,
+                source: SideSource::Tree,
+                unreadable: None,
+            },
+        );
+        let small = b"short enough for hunks\n";
+        BEFORE_STREAMING_FALLBACK.set(Some(Box::new(move || {
+            std::fs::write(path, small).unwrap();
+        })));
+
+        let store = StoreReader::new(root.join("store"));
+        let result = fill_tree_row_hunks(
+            &store,
+            &view.rooted,
+            &view,
+            &mut row,
+            "live.txt",
+            &DiffOptions::default(),
+        );
+        drop(view);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(BEFORE_STREAMING_FALLBACK.take().is_none());
+        result.unwrap();
+        let json = row.to_json();
+        let row = json.as_object().unwrap();
+        assert_eq!(row.get("hunks_state").unwrap().as_str(), Some("complete"));
+        assert_eq!(row.get("hunks").unwrap().as_array().unwrap().len(), 1);
+        let digest = checkpoint_format::sha256_hex(small);
+        let to = row.get("to").unwrap().as_object().unwrap();
+        assert_eq!(to.get("hash").unwrap().as_str(), Some(digest.as_str()));
+    }
 }

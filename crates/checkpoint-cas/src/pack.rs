@@ -24,7 +24,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::sync::Arc;
 
-use checkpoint_format::sha256_hex;
+use checkpoint_format::{sha256_hex, Sha256};
 
 pub const PACK_MAGIC: [u8; 8] = *b"CKPTPACK";
 pub const FOOTER_MAGIC: [u8; 8] = *b"CKPTPEND";
@@ -374,6 +374,22 @@ impl PackFile {
         let mut buf = vec![0u8; entry.len as usize];
         read_exact_at(&self.file, &mut buf, entry.data_offset())?;
         Ok(buf)
+    }
+
+    /// Hash an entry using positional reads and a fixed-size buffer.
+    pub(super) fn hash_entry(&self, entry: &IndexEntry) -> io::Result<RawHash> {
+        let mut digest = Sha256::new();
+        let mut chunk = [0; 64 * 1024];
+        let mut offset = entry.data_offset();
+        let mut remaining = entry.len;
+        while remaining != 0 {
+            let len = remaining.min(chunk.len() as u64) as usize;
+            read_exact_at(&self.file, &mut chunk[..len], offset)?;
+            digest.update(&chunk[..len]);
+            offset += len as u64;
+            remaining -= len as u64;
+        }
+        Ok(digest.finalize())
     }
 
     /// The entry header as stored, for consistency checks.

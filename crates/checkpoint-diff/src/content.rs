@@ -171,9 +171,7 @@ pub(crate) fn manifest_side_bytes(
         .read_bytes_bounded(&address, MAX_DIFF_FILE_BYTES as u64)
     {
         Ok(bytes) => Ok(SideBytes::Bytes(bytes)),
-        Err(error) if matches!(error.code, "cas/object-too-large" | "fs/budget-exceeded") => {
-            Ok(SideBytes::TooLarge)
-        }
+        Err(error) if error.code == "cas/object-too-large" => Ok(SideBytes::TooLarge),
         Err(error) if error.code == "cas/missing-object" => {
             let fs = StoreFs::open(&store.paths.root);
             let gone = explain_missing_object(&fs, &store.paths.root, "blob", hash);

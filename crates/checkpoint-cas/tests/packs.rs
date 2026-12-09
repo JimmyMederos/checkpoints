@@ -100,10 +100,7 @@ fn caller_limit_applies_to_packs_and_loose_objects() {
             let size = bytes.len() as u64;
             assert_eq!(reader.read_bytes_bounded(&address, size).unwrap(), bytes);
             let error = reader.read_bytes_bounded(&address, size - 1).unwrap_err();
-            assert!(matches!(
-                error.code,
-                "cas/object-too-large" | "fs/budget-exceeded"
-            ));
+            assert_eq!(error.code, "cas/object-too-large");
             assert_eq!(
                 error.detail.get("limit").and_then(|v| v.as_int()),
                 Some(size as i64 - 1)
@@ -125,8 +122,12 @@ fn corrupt_packed_entry_falls_back_to_loose_then_to_corrupt() {
     let h = hash(b"alpha-bytes");
     let err = t.reader_path().read_bytes(&h).unwrap_err();
     assert_eq!(err.code, "cas/corrupt-object");
+    let err = t.reader_rooted().read_bytes_bounded(&h, 1).unwrap_err();
+    assert_eq!(err.code, "cas/corrupt-object");
     t.put_loose(b"alpha-bytes");
     assert_eq!(t.reader_path().read_bytes(&h).unwrap(), b"alpha-bytes");
+    let err = t.reader_rooted().read_bytes_bounded(&h, 1).unwrap_err();
+    assert_eq!(err.code, "cas/object-too-large");
 }
 
 #[test]
