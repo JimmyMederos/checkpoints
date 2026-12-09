@@ -171,11 +171,14 @@ fn abort_headline(open: &OpenRestore, command: &str) -> String {
             short(id),
         )),
         (None, Some(_)) => lines.push(format!(
-            "{command}: aborting the interrupted {verb} into {}. There was nothing to +             rescue in the selection. The undo removes files the restore planned to +             write within that selection, after rescuing their current state.",
+            "{command}: aborting the interrupted {verb} into {}. There was nothing to \
+             rescue in the selection. The undo removes files the restore planned to \
+             write within that selection, after rescuing their current state.",
             root.display(),
         )),
         (Some(id), Some(_)) => lines.push(format!(
-            "{command}: aborting the interrupted {verb} into {}. The undo uses rescue +             checkpoint {} within the recorded selection.",
+            "{command}: aborting the interrupted {verb} into {}. The undo uses rescue \
+             checkpoint {} within the recorded selection.",
             root.display(),
             short(id),
         )),

@@ -92,15 +92,16 @@ fn interrupt(temp: &TempDir, verb: &str, selected_file: &str) {
     );
 }
 
-fn resolve_printed(temp: &TempDir, verb: &str, flag: &str) {
+fn resolve_printed(temp: &TempDir, verb: &str, flag: &str) -> String {
     let blocked = run(&temp.0, &[verb, "main", "--root", "./work", "--dry-run"]);
     assert_eq!(blocked.code, 1, "{}", blocked.stderr);
     let command = assert_short_restore_advice(&blocked.stderr)
         .into_iter()
         .find(|line| line.starts_with(&format!("ckpt {verb} {flag}")) && line.ends_with(" --yes"))
         .unwrap_or_else(|| panic!("{}", blocked.stderr));
-    run_printed_command(&temp.0, &format!("{command} --confirm-unusual"));
+    let stdout = run_printed_command(&temp.0, &format!("{command} --confirm-unusual"));
     assert_eq!(phase(temp), "complete");
+    stdout
 }
 
 #[test]
@@ -124,7 +125,11 @@ fn scoped_abort_with_an_empty_rescue_keeps_unselected_files() {
         write(&temp, "b.txt", "changed after the interruption\n");
         let mut before = files(&temp);
         before.remove(selected);
-        resolve_printed(&temp, verb, "--abort");
+        let receipt = resolve_printed(&temp, verb, "--abort");
+        assert!(
+            receipt.contains("nothing to rescue in the selection"),
+            "{receipt}"
+        );
         assert_eq!(files(&temp), before, "{verb}");
         assert!(
             temp.0.join("work/dir").is_dir(),
@@ -154,7 +159,13 @@ fn abort_and_continue_of_a_directory_selection_preserve_unselected_bytes() {
             if flag == "--abort" {
                 expected.insert("dir/d.txt".into(), "edited dir/d.txt\n".into());
             }
-            resolve_printed(&temp, verb, flag);
+            let receipt = resolve_printed(&temp, verb, flag);
+            if flag == "--abort" {
+                assert!(
+                    receipt.contains("within the recorded selection"),
+                    "{receipt}"
+                );
+            }
             assert_eq!(files(&temp), expected, "{verb} {flag}");
         }
     }

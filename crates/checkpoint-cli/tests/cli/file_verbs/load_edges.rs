@@ -326,7 +326,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                     let parsed =
                         assert_command(legacy_commands[1], store, Some(recorded_root), "load");
                     assert_eq!(parsed.positional, ["pre-load-1206"]);
-                    assert!(parsed.flag_bool("yes"));
+                    assert!(parsed.flag_bool("dry-run"));
                 }
 
                 let unreadable = unreadable_intent_advice("test record", &control).recover;
@@ -627,7 +627,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         &legacy,
         &[
             &format!(
-                "load verb for checkpoint “{}” with --yes",
+                "load verb for checkpoint “{}” with --dry-run",
                 intent.rescue_head.as_deref().unwrap()
             ),
             "verifying the original destination independently and supplying its absolute path with --root",

@@ -84,7 +84,15 @@ fn legacy_advice_uses_the_original_store_from_the_recorded_destination() {
     )
     .unwrap();
 
+    let before_preview = fs::read(destination.join("one.txt")).unwrap();
+    assert!(command.ends_with(" --dry-run"), "{command}");
     run_printed_command(&destination, command);
+    assert_eq!(
+        fs::read(destination.join("one.txt")).unwrap(),
+        before_preview
+    );
+    let confirmed = format!("{} --yes", command.strip_suffix(" --dry-run").unwrap());
+    run_printed_command(&destination, &confirmed);
     assert_eq!(
         fs::read(destination.join("one.txt")).unwrap(),
         original_bytes

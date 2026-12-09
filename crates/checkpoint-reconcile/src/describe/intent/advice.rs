@@ -371,7 +371,7 @@ fn interrupted_in_store(
                     "load",
                     Some(head),
                     None,
-                    &["--yes"],
+                    &["--dry-run"],
                     Destination {
                         root: Some(Root::Recorded(Path::new(root.unwrap_or(&prior.root)))),
                         ..Destination::default()
@@ -380,7 +380,7 @@ fn interrupted_in_store(
                 command.describe(|code| format!(
                     "Rerun the restore to save the tree as it is now on a new rescue head.\n\
                      \x20   Or preview the rescue with --dry-run and check its selection before applying it.\n\
-                     \x20   Add --confirm-unusual if it asks.\n\
+                     \x20   Replace --dry-run with --yes after checking the plan. Add --confirm-unusual if it asks.\n\
                      \x20   {code}"
                 ))
             }
