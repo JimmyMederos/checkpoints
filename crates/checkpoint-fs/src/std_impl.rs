@@ -322,19 +322,15 @@ mod whole_listing;
 mod apfs_case;
 
 impl StdDir {
-    /// Does this directory open a name spelled in another case? Asked of
-    /// existing entries whose names have an ASCII letter: look the name up
-    /// with every ASCII letter's case flipped. The same file: yes. Another
-    /// file, or absent while the original is still there: no. An entry that
-    /// vanished between the listing and the lookup is passed over for the
-    /// next (a few are tried). Nothing conclusive (no such entry, an empty
-    /// directory, an error, every candidate vanishing): `None`, never "no".
-    /// Read-only: one directory listing and a few lookups, nothing written.
+    /// Look up a few existing names with their ASCII case flipped. A
+    /// separate entry or a miss with the original still present means
+    /// exact names. Skip vanished candidates and return `None` when the
+    /// directory provides no conclusive evidence.
     fn case_probe(&self) -> Option<bool> {
         const TRIES: usize = 8;
         let entries = self.entries().ok()?;
         let inode = |n: &str| {
-            self.symlink_metadata(std::ffi::OsStr::new(n))
+            self.symlink_metadata(OsStr::new(n))
                 .map(|meta| meta.facts.and_then(|facts| facts.inode))
         };
         let candidates = entries.iter().filter_map(|entry| {
@@ -349,17 +345,26 @@ impl StdDir {
                     }
                 })
                 .collect();
-            (flipped != name).then(|| (name.to_string(), flipped))
+            (flipped != name).then_some((name, flipped))
         });
         for (name, flipped) in candidates.take(TRIES) {
             match inode(&flipped) {
                 Ok(other) => {
-                    return match (inode(&name).ok()?, other) {
-                        (Some(a), Some(b)) => Some(a == b),
+                    return match (inode(name).ok()?, other) {
+                        (Some(a), Some(b)) if a != b => Some(false),
+                        (Some(_), Some(_)) => {
+                            // Hard links can share an inode. Check the exact
+                            // spellings on a listing taken after the lookups.
+                            let current = self.entries().ok()?;
+                            if !current.iter().any(|entry| entry.name == name) {
+                                continue;
+                            }
+                            Some(!current.iter().any(|entry| entry.name == flipped.as_str()))
+                        }
                         _ => None,
                     };
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => match inode(&name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match inode(name) {
                     // The original is there and its other spelling is not.
                     Ok(_) => return Some(false),
                     // Vanished since the listing: ask the next one.
@@ -972,5 +977,21 @@ mod case_probe_tests {
         for path in [empty, digits, lettered] {
             let _ = std::fs::remove_dir_all(path);
         }
+    }
+
+    #[test]
+    fn hard_links_are_not_case_folding_when_the_flag_query_fails() {
+        use crate::backend::NameSemantics;
+
+        let path = dir("hard-linked-case-pair");
+        std::fs::write(path.join("alpha"), b"shared inode").unwrap();
+        std::fs::hard_link(path.join("alpha"), path.join("ALPHA")).unwrap();
+        let dir = StdDir::open_root(&path).unwrap();
+        let semantics =
+            NameSemantics::for_linux_directory(Err(Errno::IO), false, || dir.case_probe());
+        std::fs::remove_dir_all(path).unwrap();
+
+        assert!(!semantics.case_insensitive, "{semantics:?}");
+        assert!(semantics.may_fold_case, "{semantics:?}");
     }
 }
