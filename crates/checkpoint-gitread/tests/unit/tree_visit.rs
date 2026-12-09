@@ -209,15 +209,45 @@ fn repeated_empty_subtrees_spend_the_directory_budget() {
     assert_eq!(result.unwrap_err().reason, Reason::BudgetCount);
     assert_eq!(directories, 16);
 
-    let error = walk_tree(
-        &odb,
-        &root,
-        &budget,
-        &mut |_, _| true,
-        &mut |_, _, _| panic!("omitted subtrees emit no leaves"),
-    )
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _| true, &mut |_, _, _| {
+        panic!("omitted subtrees emit no leaves")
+    })
     .unwrap_err();
     assert_eq!(error.reason, Reason::BudgetCount);
+
+    // Exact boundary: 2 subdirectories fit max_listed == 2 and refuse max_listed == 1.
+    let empty = fixture.object(b"");
+    let mut two_dirs = row("40000", "a", empty);
+    two_dirs.extend(row("40000", "b", empty));
+    let two_root = fixture.object(&two_dirs);
+    let exact = Budget::new(&crate::Limits {
+        max_listed: 2,
+        ..crate::Limits::default()
+    });
+    walk_tree(
+        &odb,
+        &two_root,
+        &exact,
+        &mut |_, _| false,
+        &mut |_, _, _| panic!("no leaves"),
+    )
+    .unwrap();
+    let short = Budget::new(&crate::Limits {
+        max_listed: 1,
+        ..crate::Limits::default()
+    });
+    assert_eq!(
+        walk_tree(
+            &odb,
+            &two_root,
+            &short,
+            &mut |_, _| false,
+            &mut |_, _, _| { panic!("no leaves") }
+        )
+        .unwrap_err()
+        .reason,
+        Reason::BudgetCount
+    );
 }
 
 #[test]
