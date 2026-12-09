@@ -135,3 +135,78 @@ fn an_unchanged_save_reports_and_repairs_its_interrupted_journal() {
     assert!(!stdout.contains("save/journal-repaired"), "{stdout}");
     assert_eq!(fs::read_to_string(journal).unwrap(), row);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn repeating_the_forced_save_after_journal_sync_failure_repairs_the_original_row() {
+    use checkpoint_format::{parse_json, JsonValue};
+    use checkpoint_fs::directory_sync_test::{with_write_fault, WritePhase};
+
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("ckpt-forced-save-retry-{}", std::process::id())),
+    );
+    let home = scratch.0.join("home");
+    let proj = home.join("proj");
+    let store = scratch.0.join("store");
+    let store_arg = store.to_str().unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("README.md"), "first version\n").unwrap();
+    let init = ckpt(
+        &home,
+        &proj,
+        &["init", "--store", store_arg, "--project", "demo"],
+        None,
+    );
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let save = [
+        "save",
+        "--store",
+        store_arg,
+        "--root",
+        proj.to_str().unwrap(),
+        "--files",
+        "--allow-unchanged",
+        "--json",
+    ];
+    let argv = save.map(str::to_owned);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = with_write_fault("journal.jsonl", WritePhase::FileSync, || {
+        checkpoint_cli::run_with(&argv, &mut stdout, &mut stderr)
+    });
+    assert_ne!(status, 0);
+    let refusal = String::from_utf8(stdout).unwrap();
+    assert!(refusal.contains("Retry the same save"), "{refusal}");
+    let head_path = store.join("heads/main.json");
+    let original = fs::read_to_string(&head_path).unwrap();
+    let journal_path = store.join("journal.jsonl");
+    match fs::read_to_string(&journal_path) {
+        Ok(journal) => assert!(journal.is_empty()),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+
+    let retried = ckpt(&home, &proj, &save, None);
+    let output = String::from_utf8_lossy(&retried.stdout);
+    assert!(
+        retried.status.success(),
+        "{output}{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert!(output.contains("save/journal-repaired"), "{output}");
+    assert_eq!(fs::read_to_string(head_path).unwrap(), original);
+    let journal = fs::read_to_string(journal_path).unwrap();
+    assert_eq!(journal.lines().count(), 1);
+    let row = parse_json(&journal).unwrap();
+    let original = parse_json(&original).unwrap();
+    let get = |value: &JsonValue, key| value.as_object().unwrap().get(key).unwrap().clone();
+    let named = get(&get(&row, "forward"), "heads");
+    assert_eq!(
+        get(&get(&named, "main"), "checkpoint_id"),
+        get(&original, "checkpoint_id")
+    );
+}

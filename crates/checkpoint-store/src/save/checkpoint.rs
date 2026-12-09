@@ -420,9 +420,9 @@ fn checkpoint_locked<F: VerbClock>(
         None
     };
 
-    // An unchanged save can repair history before returning the existing tip.
-    // This runs before the rewound-head check so the heads stay as they were.
-    if skip_unchanged && args.parent.is_none() {
+    // Retry a matching pending save before a forced save can replace its intent.
+    if args.parent.is_none() && (skip_unchanged || publisher.rooted().metadata(&intent)?.is_some())
+    {
         let tip = head_before
             .as_ref()
             .and_then(|head| head.get("checkpoint_id"))
@@ -434,26 +434,26 @@ fn checkpoint_locked<F: VerbClock>(
                 // the store root, which holds current-head.json.
                 #[cfg(unix)]
                 publisher.rooted().sync_directory("heads")?;
-                let notices = journal_intent::recover(
-                    publisher.rooted(),
+                if let Some(notices) = journal_intent::recover(
+                    publisher,
                     &intent,
                     &journal,
-                    &heads_reader,
+                    &heads,
                     &chosen,
                     head,
-                )?
-                .into_iter()
-                .collect();
-                let mut head = head.clone();
-                head.set("name", JsonValue::from(chosen.as_str()));
-                return Ok(CheckpointReceipt {
-                    record,
-                    head,
-                    rescue_head: None,
-                    displaced_tip: None,
-                    notices,
-                    unchanged: true,
-                });
+                    skip_unchanged,
+                )? {
+                    let mut head = head.clone();
+                    head.set("name", JsonValue::from(chosen.as_str()));
+                    return Ok(CheckpointReceipt {
+                        record,
+                        head,
+                        rescue_head: None,
+                        displaced_tip: None,
+                        notices,
+                        unchanged: true,
+                    });
+                }
             }
         }
     }
@@ -594,6 +594,7 @@ fn checkpoint_locked<F: VerbClock>(
         },
     )?;
     if heads.current()?.is_none() {
+        crash_point("save:head-moved-current-unwritten");
         heads.set_current(&chosen)?;
     }
 

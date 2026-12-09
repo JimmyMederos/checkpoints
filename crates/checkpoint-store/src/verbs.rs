@@ -36,6 +36,7 @@
 //! in the shared [`crate::seam::CRASH_POINTS`] authority, and fired through
 //! that one protocol:
 //! - `rewound-save:rescue-created-head-unmoved` (checkpoint's rescue window)
+//! - `save:head-moved-current-unwritten`
 //! - `save:head-moved-journal-unwritten`
 //! - `fork:head-created-current-unmoved`
 //! - `fork:head-created-journal-unwritten`

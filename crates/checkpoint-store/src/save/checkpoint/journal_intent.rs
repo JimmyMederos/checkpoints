@@ -8,8 +8,10 @@ use checkpoint_format::{
 use checkpoint_fs::{rooted::AppendParentSync, ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::heads::HeadStoreReader;
 
+use crate::heads::HeadStore;
 use crate::journal::CommandJournal;
 use crate::verbs::head_state;
+use crate::Publisher;
 
 pub(super) fn path(name: &str) -> Result<String, CheckpointError> {
     Ok(format!("journal-pending/{}", head_filename(name)?))
@@ -59,20 +61,25 @@ pub(super) fn finish(
 }
 
 pub(super) fn recover(
-    root: &PlatformRootedDir,
+    publisher: &Publisher,
     rel: &str,
     journal: &CommandJournal,
-    reader: &HeadStoreReader,
+    heads: &HeadStore<'_>,
     name: &str,
     live: &JsonObject,
-) -> Result<Option<JsonObject>, CheckpointError> {
+    skip_unchanged: bool,
+) -> Result<Option<Vec<JsonObject>>, CheckpointError> {
+    let root = publisher.rooted();
     let uncertain = || {
-        Some(notice(
+        skip_unchanged.then(|| vec![notice(
         "save/journal-repair-uncertain",
         format!("could not establish a missing journal entry for head {name:?}. History was left alone."),
-    ))
+    )])
     };
     let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
+        if !skip_unchanged {
+            return Ok(None);
+        }
         if !journal
             .entries()?
             .iter()
@@ -80,7 +87,7 @@ pub(super) fn recover(
         {
             return Ok(uncertain());
         }
-        return Ok(None);
+        return Ok(Some(Vec::new()));
     };
     let parsed = parse_json_bytes(&bytes)?;
     let malformed = || {
@@ -103,21 +110,24 @@ pub(super) fn recover(
     }
 
     let names: Vec<_> = named.keys().collect();
-    let observed = head_state(reader, &names)?;
+    let paths = publisher.paths();
+    let reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    let observed = head_state(&reader, &names)?;
+    let current_matches = observed.get("current") == forward.get("current");
+    let needs_current = observed.get("current").is_some_and(JsonValue::is_null)
+        && observed.get("current") == before.get("current")
+        && forward.get("current").and_then(JsonValue::as_str) == Some(name);
     if !same_value(observed.get("heads"), forward.get("heads"))?
         || same_value(
             object(before, "heads").and_then(|heads| heads.get(name)),
             named.get(name),
         )?
-        || (observed.get("current") != forward.get("current")
-            && observed.get("current") != before.get("current"))
+        || (!current_matches && !needs_current)
     {
         return Ok(uncertain());
     }
 
     let rows = journal.entries()?;
-    let mut repaired = entry.clone();
-    repaired.set("forward", JsonValue::Object(observed));
     if tail_digest(rows.last())? != *anchor {
         // A completed row can coexist with its intent after a failed parent
         // sync or a crash before cleanup. Require it to follow the anchor
@@ -130,10 +140,10 @@ pub(super) fn recover(
                 break;
             }
             if let Some(row) = row.as_object() {
-                present |= matches_entry(row, &repaired)?;
+                present |= matches_entry(row, entry)?;
             }
         }
-        if anchored && present {
+        if anchored && present && current_matches {
             // A killed writer may have written the entire row without syncing
             // it. Re-establish both barriers without appending another row.
             root.append_regular_file_with_parent_sync(
@@ -143,7 +153,7 @@ pub(super) fn recover(
                 AppendParentSync::AfterWrite,
             )?;
             let _ = root.remove_entry(rel);
-            return Ok(None);
+            return Ok(Some(Vec::new()));
         }
         return Ok(uncertain());
     }
@@ -151,11 +161,14 @@ pub(super) fn recover(
         .get("checkpoint_id")
         .and_then(JsonValue::as_str)
         .ok_or_else(malformed)?;
-    finish(root, rel, journal, &repaired, name, tip)?;
-    Ok(Some(notice(
+    if needs_current {
+        heads.set_current(name)?;
+    }
+    finish(root, rel, journal, entry, name, tip)?;
+    Ok(Some(vec![notice(
         "save/journal-repaired",
         format!("repaired the save journal for head {name:?} at {tip}."),
-    )))
+    )]))
 }
 
 fn matches_entry(row: &JsonObject, entry: &JsonObject) -> Result<bool, CheckpointError> {
