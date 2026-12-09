@@ -41,7 +41,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     })?;
     checkpoint_format::seam::pause_point("restore:root-checked-before-rescue");
     let case_insensitive_non_apfs =
-        site.apfs.is_none() && site.authority.name_semantics().folds_boundaries();
+        site.apfs.is_none() && site.authority.name_semantics().case_insensitive;
     let bindings = if site.apfs.is_none() {
         non_apfs_required_rescue_paths(site.authority, &site.plan.entries, site.skipped_writes)?
     } else {

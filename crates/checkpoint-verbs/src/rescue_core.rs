@@ -153,7 +153,7 @@ impl StoreRescue {
         // ntfs3/casefold ext4) fold keys so manifest spellings find the rescue
         // row recorded under the on-disk spelling.
         let case_insensitive =
-            authority.apfs_names().is_none() && authority.name_semantics().folds_boundaries();
+            authority.apfs_names().is_none() && authority.name_semantics().case_insensitive;
         let digests = Some(RescueDigests::from_payload_for(
             &outcome.payload,
             case_insensitive,

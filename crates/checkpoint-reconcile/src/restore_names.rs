@@ -38,6 +38,15 @@ impl<'a> NameResolver<'a> {
             let names_fold = self.authority.dir_folds(&parent);
             folded |= names_fold;
             let requested = join_rel(&parent, part);
+            if !folded && parts.peek().is_none() {
+                // An exact POSIX leaf needs no rescue spelling probe. The
+                // observation walk will classify it if it is selected.
+                return Ok(ResolvedPath {
+                    path: requested,
+                    kind: None,
+                    folded,
+                });
+            }
             let found = if names_fold {
                 if !self.listings.contains_key(&parent) {
                     let listing = load_listing(root, &parent)?;
