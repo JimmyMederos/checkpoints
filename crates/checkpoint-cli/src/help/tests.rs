@@ -59,7 +59,13 @@ fn every_page_renders_and_names_every_flag_in_its_table() {
             assert!(!description.is_empty());
         }
         for flag in COMMON_FLAGS {
-            assert!(text.contains(&format!("--{flag}")), "{}: {flag}", verb.name);
+            let expected = verb.name != workspace::SETUP_HOLDER_SCAN.name;
+            assert_eq!(
+                text.contains(&format!("--{flag}")),
+                expected,
+                "{}: {flag}",
+                verb.name
+            );
         }
         assert!(!verb.examples.is_empty(), "{} has no example", verb.name);
         assert!(verb.about.len() > 20, "{}", verb.name);

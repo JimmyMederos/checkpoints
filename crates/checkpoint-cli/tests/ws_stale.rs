@@ -21,6 +21,32 @@ fn sudo_ok() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[test]
+fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() {
+    let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(std::env::temp_dir())
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("cargo build --release -p checkpoint-holder-scan"));
+    assert!(stdout.contains("sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan"));
+    assert!(stdout.contains(&format!(
+        "#{uid} ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan"
+    )));
+    match out.status.code() {
+        Some(0) => assert!(stdout.contains("without a password")),
+        Some(3) => assert!(stdout.contains("Setup check failed")),
+        other => panic!(
+            "unexpected status {other:?}: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
 /// The report, as JSON. A machine always has processes of the user that do
 /// not allow inspection (`ssh-agent`, `systemd --user`): where passwordless
 /// sudo exists the report reads them (`--sudo-scan`) so the verdicts are the
@@ -429,6 +455,7 @@ fn an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_fin
         .find(|r| text(r, &["code"]) == "stale/process-unreadable")
         .expect("unreadable reason");
     assert!(text(unreadable, &["message"]).contains("--sudo-scan"));
+    assert!(text(unreadable, &["message"]).contains("ckpt ws setup-holder-scan"));
     let listed = get(w1, &["uninspectable"])
         .as_array()
         .unwrap()
