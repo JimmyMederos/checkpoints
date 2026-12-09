@@ -121,7 +121,12 @@ const MACOS_CHANGES_STORE: &str =
 const MACOS_GENERAL_WHY: &str = "it is not reviewed for macOS yet";
 
 /// The macOS workspace subcommands and the extra flags each admits.
-const MACOS_WS_MODES: &[(&str, &[&str])] = &[("list", &[]), ("path", &[]), ("release", &["undo"])];
+const MACOS_WS_MODES: &[(&str, &[&str])] = &[
+    ("list", &["status"]),
+    ("status", &[]),
+    ("path", &[]),
+    ("release", &["undo"]),
+];
 
 /// The `ws` subcommands Windows runs.
 const WINDOWS_WS_SUBCOMMANDS: &[&str] = &["new", "list", "status", "path", "release", "verify"];
@@ -217,9 +222,9 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                     "on macOS, `ckpt init`, `ckpt save`, `ckpt load`, `ckpt restore-files`, \
                      `ckpt undo`, `ckpt redo`, `ckpt fork`, `ckpt delete`, `ckpt overwrite` and \
                      the verbs that only read (heads, log, journal, show, graph, diff, \
-                     size-report, verify, ids, reachability) run. Workspace support includes plain \
-                     list, path and release with optional --undo. Store writes and restore \
-                     destinations require APFS",
+                     size-report, verify, ids, reachability) run. Workspace support includes \
+                     status, list with optional --status, path and release with optional --undo. \
+                     Store writes and restore destinations require APFS",
                 ),
             ),
         ]),
@@ -439,7 +444,7 @@ mod tests {
             &["upgrade"],
             &["ws"],
             &["ws", "new", "a"],
-            &["ws", "list", "--status"],
+            &["ws", "verify", "a"],
         ] {
             let Ok(parsed) = parse_args(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
             else {
@@ -465,26 +470,22 @@ mod tests {
     }
 
     #[test]
-    fn macos_workspace_modes_allow_only_registry_operations() {
+    fn macos_workspace_modes_allow_observation_and_registry_operations() {
         for words in [
             &["ws", "list"][..],
             &["ws", "list", "--store=store", "--json"],
+            &["ws", "list", "--status", "--json"],
+            &["ws", "status"],
+            &["ws", "status", "tree", "--store=store"],
             &["ws", "path", "agent"],
             &["ws", "release", "agent"],
             &["ws", "release", "agent", "--undo"],
         ] {
             assert!(refuse_on_macos(&parsed(words)).is_ok(), "{words:?}");
         }
-        for option in ["--status", "--status="] {
-            // Dispatch retains the mode for platform admission even when
-            // the same option has invalid boolean syntax.
-            let argv = ["ws", "list", option].map(str::to_string);
-            let (parsed, boolean_error) = crate::args::parse_for_dispatch(&argv).unwrap();
-            assert_eq!(boolean_error.is_some(), option.ends_with('='));
-            let error = refuse_on_macos(&parsed).unwrap_err();
-            assert_eq!(error.code, UNSUPPORTED_ON_MACOS);
-            assert_eq!(error.detail.get("flag"), Some(&JsonValue::from("status")));
-        }
+        let error = refuse_on_macos(&parsed(&["ws", "list", "--stale"])).unwrap_err();
+        assert_eq!(error.code, UNSUPPORTED_ON_MACOS);
+        assert_eq!(error.detail.get("flag"), Some(&JsonValue::from("stale")));
     }
 
     #[test]

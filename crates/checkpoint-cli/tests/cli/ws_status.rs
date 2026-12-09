@@ -1,7 +1,7 @@
 //! `ckpt ws status` end to end through the compiled binary: usage, the five
 //! `saved` answers, the stable `--json` document, git facts from real
 //! repositories (skipped when `git` is not installed), unreadable paths, and
-//! the promise that nothing in the tree is ever written.
+//! the scope of status's read-only behavior.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -374,7 +374,7 @@ fn the_json_document_has_the_documented_shape() {
 }
 
 #[test]
-fn status_never_writes_to_the_tree() {
+fn status_with_no_git_filter_leaves_the_tree_untouched() {
     if !git_available() {
         return;
     }
@@ -584,6 +584,58 @@ impl Registered {
             .join(format!("{}.json", self.id))
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn both_status_modes_disclose_and_preserve_git_clean_filter_behavior() {
+    if !git_available() {
+        return;
+    }
+    let registered = Registered::new("status-clean-filter");
+    let tree = registered.tree.path();
+    registered
+        .tree
+        .write(".gitattributes", "a.txt filter=status-test\n");
+    git(tree, &["init", "-q"]);
+    git(tree, &["config", "filter.status-test.clean", "cat"]);
+    git(tree, &["add", "a.txt", ".gitattributes"]);
+    git(tree, &["commit", "-qm", "filtered file"]);
+    git(
+        tree,
+        &[
+            "config",
+            "filter.status-test.clean",
+            "printf called > .git/filter-called; cat",
+        ],
+    );
+    // The index's stat tuple is stale but the bytes still match after cleaning.
+    fs::File::open(tree.join("a.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let called = tree.join(".git/filter-called");
+    let index = fs::read(tree.join(".git/index")).unwrap();
+    for probe in [Registered::status, Registered::list] {
+        let out = probe(&registered);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(fs::read(&called).unwrap(), b"called");
+        assert_eq!(fs::read(tree.join(".git/index")).unwrap(), index);
+        fs::remove_file(&called).unwrap();
+    }
+    for sub in ["status", "list"] {
+        let help = registered.project.ckpt(&["ws", sub, "--help"]);
+        assert_eq!(help.code, 0, "{}", help.stderr);
+        assert!(
+            help.stdout.contains("Git clean or process"),
+            "{}",
+            help.stdout
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "ws_status/git_traces.rs"]
+mod git_traces;
 
 fn listed_status(out: &Out) -> JsonValue {
     assert_eq!(out.code, 0, "{}", out.stderr);

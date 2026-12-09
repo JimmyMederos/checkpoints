@@ -9,19 +9,14 @@
 //! The walk stops at an ignored directory without listing it, which is what
 //! makes it fast on a tree with a 10 GiB `target/`. A status still has to
 //! say how big the ignored content is ("reclaim frees this much"), so each
-//! outermost ignored path is then measured here, by a bounded pool of
-//! threads. That measurement only counts: it reads no file content,
-//! `read_dir`/`DirEntry::file_type` do not follow links, and a failure to
-//! read any directory beneath is reported as `cannot_tell` for that path
-//! rather than skipped. The same pass looks at every NAME it lists for
+//! outermost ignored path is then measured here. The measurement reads no
+//! file content and reports failures as `cannot_tell`. On macOS it lists
+//! and inspects names relative to held directories and checks for mounts
+//! at each descent. The same pass looks at every NAME it lists for
 //! protected metadata (`.git`, `.jj`, `.sl`, a workspace marker, a Checkpoints
 //! store): the walk prunes an ignored directory without listing it, so a
 //! repository inside `third_party/` is invisible to it, and reclaim deletes
 //! what it cannot see. They are returned in [`Walked::protected_in_ignored`].
-//! It uses ordinary path-based calls rather than the
-//! rooted authority because it takes no action and shares no result with
-//! anything that does. Capture's content decisions use rooted reads; cache
-//! metadata is only a hint.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +31,9 @@ use checkpoint_format::{os_code, CheckpointError};
 use checkpoint_fs::{EntryKind, PlatformRootedDir};
 
 use crate::classify::{CannotTell, IgnoredRoot, Policy, TreeFile, EXTRA_PROTECTED_NAMES};
+
+#[cfg(target_os = "macos")]
+mod darwin;
 
 /// Everything one look at the tree found.
 #[derive(Debug, Clone, Default)]
@@ -115,6 +113,8 @@ fn observe_inner(
     let started_at_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128);
+    #[cfg(target_os = "macos")]
+    let mount_observation = measure_under.map(|path| darwin::MountObservation::start(rooted, path));
     let observed = observe_tree(
         rooted,
         &policy.boundary,
@@ -131,6 +131,9 @@ fn observe_inner(
         mounts: mounts_in_ignored,
         aside: aside_in_ignored,
     } = match measure_under {
+        #[cfg(target_os = "macos")]
+        Some(path) => darwin::measure_ignored(rooted, path, &observed.ignored),
+        #[cfg(not(target_os = "macos"))]
         Some(root) => measure_ignored(root, &observed.ignored),
         None => Measured {
             roots: observed
@@ -149,6 +152,15 @@ fn observe_inner(
     mounts.extend(mounts_in_ignored);
     mounts.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
     mounts.dedup();
+    #[cfg(target_os = "macos")]
+    match mount_observation {
+        Some(Ok(observation)) => observation.check_mounts(&mounts, &mut cannot_tell),
+        Some(Err(code)) => cannot_tell.push(CannotTell {
+            path: ".".into(),
+            code,
+        }),
+        None => {}
+    }
     cannot_tell.extend(observed.unreadable.into_iter().map(|row| CannotTell {
         path: row.path,
         code: row.code,

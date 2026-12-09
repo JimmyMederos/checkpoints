@@ -112,7 +112,13 @@ pub(crate) fn registered(
             Ok(Some((*record).clone()))
         }
         (None, None) if listing.damaged.is_empty() => Ok(None),
-        (None, None) => Err(invalid("the workspace registry is damaged, so this tree's saved head cannot be established")),
-        _ => Err(invalid("the workspace marker and ready registry record do not agree on this tree; use `ckpt ws adopt <path>` with its project store to repair the registration")),
+        (None, None) => Err(invalid(
+            "the workspace registry is damaged, so this tree's saved head cannot be established",
+        )),
+        _ => Err(invalid(if cfg!(target_os = "macos") {
+            "the workspace marker and ready registry record do not agree on this tree. +             Use `ckpt ws list --store <dir>` with the project store to inspect the registration."
+        } else {
+            "the workspace marker and ready registry record do not agree on this tree; use `ckpt ws adopt <path>` with its project store to repair the registration"
+        })),
     }
 }
