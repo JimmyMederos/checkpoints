@@ -240,7 +240,7 @@ fn restart(
             ));
         }
     }
-    admin::remove_private(Path::new(&info.private))
+    admin::remove_private(&run.plan.common_dir, Path::new(&info.private))
         .map_err(|why| fail("ws/new-register-failed", why))?;
     if run.remove_staging()? {
         run.notes
@@ -535,7 +535,7 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
         ));
     }
     if plan.remove_private {
-        admin::remove_private(Path::new(&info.private)).map_err(failed)?;
+        admin::remove_private(&run.plan.common_dir, Path::new(&info.private)).map_err(failed)?;
     }
     let removed = plan.remove_staging && run.remove_staging()?;
     if ev.may_have_been_public() {

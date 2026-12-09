@@ -181,7 +181,12 @@ dist_seam_guard() {
 
 linux_setup() {
     local uid
+    local holder_scan="${CKPT_HOLDER_SCAN:-/usr/local/libexec/ckpt-holder-scan}"
     sudo -n true || { echo "passwordless sudo is required"; return 1; }
+    if ! [ -x "$holder_scan" ] || ! /usr/bin/sudo -n -l -- "$holder_scan" --help >/dev/null; then
+        echo "Install the holder-scan helper before running the Linux tests. See docs/CLI.md."
+        return 1
+    fi
     for tool in strace mkfs.btrfs mkfs.vfat mkfs.ext4 python3 node; do
         command -v "$tool" >/dev/null || { echo "missing: $tool"; return 1; }
     done
