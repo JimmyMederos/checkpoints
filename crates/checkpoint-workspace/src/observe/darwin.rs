@@ -1,15 +1,73 @@
 //! Measure ignored paths through the same authority as the capture walk.
 
+use std::path::{Path, PathBuf};
+
 use checkpoint_format::os_code;
 use checkpoint_fs::backend::DirHandle;
-use checkpoint_fs::{ByteBudget, EntryKind, EntryMeta, PlatformDir, PlatformRootedDir};
+use checkpoint_fs::mounts::DarwinMounts;
+use checkpoint_fs::{
+    ByteBudget, EntryKind, EntryMeta, HandleIdentity, PlatformDir, PlatformRootedDir,
+};
 
 use super::{
     is_aside_name, is_metadata_name, looks_like_bare_repo, looks_like_store, CannotTell,
     IgnoredRoot, Measured, PrunedRow, WalkBudgets,
 };
 
-pub(super) fn measure_ignored(root: &PlatformRootedDir, pruned: &[PrunedRow]) -> Measured {
+pub(super) struct MountObservation {
+    canonical: PathBuf,
+    initial: DarwinMounts,
+}
+
+impl MountObservation {
+    pub(super) fn start(root: &PlatformRootedDir, path: &Path) -> Result<Self, String> {
+        let canonical = std::fs::canonicalize(path).map_err(|e| os_code(&e))?;
+        root.assert_path_binding(&canonical)
+            .map_err(|e| e.code.to_string())?;
+        let initial =
+            DarwinMounts::snapshot().map_err(|e| format!("mount-table-unreadable: {e}"))?;
+        Ok(Self { canonical, initial })
+    }
+
+    pub(super) fn check_mounts(&self, mounts: &[String], cannot_tell: &mut Vec<CannotTell>) {
+        if mounts.is_empty() {
+            return;
+        }
+        let later = DarwinMounts::snapshot();
+        if let Err(err) = &later {
+            cannot_tell.push(CannotTell {
+                path: ".".into(),
+                code: format!("mount-table-unreadable: {err}"),
+            });
+        }
+        let already_uncertain: std::collections::HashSet<_> = cannot_tell
+            .iter()
+            .filter(|row| row.code == "fs/mount-boundary")
+            .map(|row| row.path.as_str())
+            .collect();
+        let newly_uncertain: Vec<_> = mounts
+            .iter()
+            .filter(|path| {
+                !already_uncertain.contains(path.as_str())
+                    && !later.as_ref().is_ok_and(|later| {
+                        self.initial
+                            .same_mount_at(later, &self.canonical.join(path))
+                    })
+            })
+            .map(|path| CannotTell {
+                path: path.clone(),
+                code: "fs/mount-boundary".into(),
+            })
+            .collect();
+        cannot_tell.extend(newly_uncertain);
+    }
+}
+
+pub(super) fn measure_ignored(
+    root: &PlatformRootedDir,
+    path: &Path,
+    pruned: &[PrunedRow],
+) -> Measured {
     if pruned.is_empty() {
         return Measured::default();
     }
@@ -44,8 +102,17 @@ pub(super) fn measure_ignored(root: &PlatformRootedDir, pruned: &[PrunedRow]) ->
             files: 0,
             bytes: 0,
         };
-        walk.measure_path(&dir, row, &mut totals);
+        walk.measure_path(&dir, &row.path, 0, 0, row.kind, &mut totals);
         walk.out.roots.push(totals);
+    }
+    if let Err(err) = root.assert_path_binding(path) {
+        return Measured {
+            cannot_tell: vec![CannotTell {
+                path: ".".into(),
+                code: err.code.into(),
+            }],
+            ..Measured::default()
+        };
     }
     let by_path = |a: &String, b: &String| checkpoint_capture::utf16_code_unit_cmp(a, b);
     walk.out.metadata.sort_by(by_path);
@@ -58,7 +125,7 @@ pub(super) fn measure_ignored(root: &PlatformRootedDir, pruned: &[PrunedRow]) ->
 }
 
 enum Entry {
-    Directory(PlatformDir),
+    Directory(PlatformDir, HandleIdentity),
     Leaf(EntryMeta),
 }
 
@@ -77,26 +144,72 @@ impl IgnoredWalk<'_> {
         });
     }
 
-    fn measure_path(&mut self, dir: &PlatformDir, row: &PrunedRow, totals: &mut IgnoredRoot) {
-        let mut parent = None;
-        let mut end = 0;
-        for (depth, name) in row.path.split('/').enumerate() {
-            end += name.len();
-            let rel = &row.path[..end];
-            let is_root = end == row.path.len();
-            let expected = if is_root { row.kind } else { EntryKind::Dir };
-            let Some(entry) =
-                self.inspect(parent.as_ref().unwrap_or(dir), name, rel, expected, false)
-            else {
-                return;
-            };
-            match entry {
-                Entry::Directory(child) if !is_root => parent = Some(child),
-                Entry::Directory(child) => self.scan(&child, rel, depth + 1, totals),
-                Entry::Leaf(meta) => self.count_leaf(meta, rel, totals),
+    fn measure_path(
+        &mut self,
+        parent: &PlatformDir,
+        path: &str,
+        offset: usize,
+        depth: usize,
+        kind: EntryKind,
+        totals: &mut IgnoredRoot,
+    ) {
+        let remaining = &path[offset..];
+        let name = remaining.split('/').next().expect("one component");
+        let end = offset + name.len();
+        let rel = &path[..end];
+        let at_pruned_root = end == path.len();
+        let expected = if at_pruned_root { kind } else { EntryKind::Dir };
+        match self.inspect(parent, name, rel, expected, false) {
+            Some(Entry::Directory(child, identity)) => {
+                self.with_bound_dir(parent, name, rel, identity, totals, |walk, totals| {
+                    if at_pruned_root {
+                        walk.scan(&child, rel, depth + 1, totals);
+                    } else {
+                        walk.measure_path(&child, path, end + 1, depth + 1, kind, totals);
+                    }
+                });
             }
-            end += 1; // the separator before the next component
+            Some(Entry::Leaf(meta)) => self.count_leaf(meta, rel, totals),
+            None => {}
         }
+    }
+
+    /// Leave observations in the report only while each directory is still
+    /// bound to its held parent. The recursion checks the chain back to the
+    /// root and rolls back everything below the first unbound component.
+    fn with_bound_dir(
+        &mut self,
+        parent: &PlatformDir,
+        name: &str,
+        rel: &str,
+        identity: HandleIdentity,
+        totals: &mut IgnoredRoot,
+        visit: impl FnOnce(&mut Self, &mut IgnoredRoot),
+    ) -> bool {
+        let (files, bytes) = (totals.files, totals.bytes);
+        let (metadata, aside, mounts, errors) = (
+            self.out.metadata.len(),
+            self.out.aside.len(),
+            self.out.mounts.len(),
+            self.out.cannot_tell.len(),
+        );
+        visit(self, totals);
+        let bound = match self.root.walk_metadata(parent, name, rel) {
+            Ok(Some(meta)) if meta.kind == EntryKind::Dir => meta.facts.is_some_and(|facts| {
+                facts.device == Some(identity.device) && facts.inode == Some(identity.inode)
+            }),
+            _ => false,
+        };
+        if !bound {
+            totals.files = files;
+            totals.bytes = bytes;
+            self.out.metadata.truncate(metadata);
+            self.out.aside.truncate(aside);
+            self.out.mounts.truncate(mounts);
+            self.out.cannot_tell.truncate(errors);
+            self.fail(rel, "entry-changed");
+        }
+        bound
     }
 
     fn inspect(
@@ -161,7 +274,7 @@ impl IgnoredWalk<'_> {
         if (opened.device, opened.inode) != (device, inode) {
             return Err("entry-changed".into());
         }
-        Ok(Some(Entry::Directory(child)))
+        Ok(Some(Entry::Directory(child, opened)))
     }
 
     fn scan(&mut self, dir: &PlatformDir, rel: &str, depth: usize, totals: &mut IgnoredRoot) {
@@ -183,6 +296,7 @@ impl IgnoredWalk<'_> {
                 return;
             }
         };
+        checkpoint_format::seam::pause_point("ws-status:ignored-listed-before-stat");
         self.remaining -= listing.len() as u64;
         let mut names = Vec::new();
         for info in &listing {
@@ -197,16 +311,29 @@ impl IgnoredWalk<'_> {
             let Some(entry) = self.inspect(dir, name, &path, info.kind, true) else {
                 continue;
             };
-            if is_metadata_name(name) {
+            // Remember only names whose entry is still bound after visiting.
+            let listed = match entry {
+                Entry::Directory(child, identity) => {
+                    let bound =
+                        self.with_bound_dir(dir, name, &path, identity, totals, |walk, totals| {
+                            walk.scan(&child, &path, depth + 1, totals);
+                        });
+                    if bound {
+                        names.push((name, true));
+                    }
+                    bound
+                }
+                Entry::Leaf(meta) => {
+                    names.push((name, false));
+                    self.count_leaf(meta, &path, totals);
+                    true
+                }
+            };
+            if listed && is_metadata_name(name) {
                 self.out.metadata.push(path.clone());
             }
-            if is_aside_name(name) {
-                self.out.aside.push(path.clone());
-            }
-            names.push((name, matches!(entry, Entry::Directory(_))));
-            match entry {
-                Entry::Directory(child) => self.scan(&child, &path, depth + 1, totals),
-                Entry::Leaf(meta) => self.count_leaf(meta, &path, totals),
+            if listed && is_aside_name(name) {
+                self.out.aside.push(path);
             }
         }
         if looks_like_store(names.iter().copied()) || looks_like_bare_repo(names.into_iter()) {

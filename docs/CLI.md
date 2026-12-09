@@ -716,6 +716,10 @@ Because status no longer warms those hints, a later capture may need to write a
 derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
 
+Both status modes ask Git for repository-wide facts. Checkpoints disables
+Git's optional index refresh. Git can still run configured clean filters
+when it rechecks tracked files, and those programs can write.
+
 ## `.ckptignore`: what a save leaves out
 
 Everything in the project directory is saved except what the `.ckptignore` at

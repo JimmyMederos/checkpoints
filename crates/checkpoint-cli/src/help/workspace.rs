@@ -6,14 +6,16 @@ and cannot-tell. Reports git facts and whether the workspace's save head
 already holds the tree. An unmanaged tree compares the current project head.
 <path> defaults to here. The store defaults to the root's valid workspace
 marker, then <path>/.checkpoints. Marker and registry identity must agree
-for a registered tree. Status leaves the store, Git index and tree unchanged.
+for a registered tree. Checkpoints skips stat cache updates and disables Git's
+optional index refresh. Git clean filters can write when Git rechecks files.
 On macOS, Checkpoints skips and reports mounted volumes inside the tree,
 including under ignored paths.";
 
 pub(super) const LIST_ABOUT: &str = "\
 Lists registered workspaces with a cheap health check (path present, marker
 agrees). A vanished tree stays listed as MISSING. --status adds the full
-`ckpt ws status` of each present tree, which walks every tree.";
+`ckpt ws status` of each present tree. Git clean filters can write when
+Git rechecks files.";
 
 /// macOS selects a workspace to release only by exact name or id (#79).
 pub(super) const RELEASE_USAGE: &str = if cfg!(target_os = "macos") {

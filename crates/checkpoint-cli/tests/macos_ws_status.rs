@@ -16,6 +16,17 @@ use macos_support::{
     ckpt, hdiutil, listing, ok, one_image_test_at_a_time, Attached, Outcome, Scratch,
 };
 
+const IGNORED_LISTED: &str = "ws-status:ignored-listed-before-stat";
+const IGNORED_CHILD_STATTED: &str = "ws-status:ignored-child-before-open";
+
+#[test]
+fn the_status_pause_slice_is_owned_by_this_suite() {
+    assert_eq!(
+        checkpoint_format::seam::WS_STATUS_PAUSE_POINTS,
+        &[IGNORED_LISTED, IGNORED_CHILD_STATTED]
+    );
+}
+
 fn sandbox(tag: &str) -> (Scratch, PathBuf) {
     let scratch = Scratch::new(tag);
     let project = scratch.0.join("project");
@@ -258,9 +269,8 @@ fn mounted_images_under_ignored_and_ordinary_paths_are_reported_and_skipped() {
     }
 }
 
-/// Run the change after the ignored walk stats the sole nested directory and
-/// before it opens that name. The signal witnesses the interleaving.
-fn paused_status(scratch: &Path, project: &Path, change: impl FnOnce()) -> JsonValue {
+/// The signal witnesses that status reached the requested interleaving.
+fn paused_status(scratch: &Path, project: &Path, seam: &str, change: impl FnOnce()) -> JsonValue {
     let signal = scratch.join("paused");
     let release = scratch.join("release");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
@@ -268,7 +278,7 @@ fn paused_status(scratch: &Path, project: &Path, change: impl FnOnce()) -> JsonV
         .current_dir(project)
         .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", "ws-status:ignored-child-before-open")
+        .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
         .stdout(Stdio::piped())
@@ -279,7 +289,7 @@ fn paused_status(scratch: &Path, project: &Path, change: impl FnOnce()) -> JsonV
     while !signal.exists() {
         assert!(
             child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-            "status never reached the ignored child open"
+            "status never reached {seam}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -303,20 +313,25 @@ fn a_mount_attached_during_the_ignored_walk_makes_status_uncertain() {
         return;
     }
     let _images = one_image_test_at_a_time();
-    let (scratch, project) = sandbox("status-late-mount");
-    let mount = project.join("build/child");
-    fs::create_dir_all(&mount).unwrap();
-    let image = create_image(&scratch.0, "APFS");
-    let mut attached = None;
-    let doc = paused_status(&scratch.0, &project, || {
-        attached = Some(attach(&image, &mount));
-        fs::create_dir(mount.join(".jj")).unwrap();
-        fs::write(mount.join("foreign"), b"other volume's data").unwrap();
-    });
-    assert_eq!(paths(&doc, "mounts"), ["build/child"]);
-    assert_uncertain(&doc, "build/child", "fs/mount-boundary");
-    tally(&doc, "ignored", 0, 0);
-    assert!(!paths(&doc, "protected").contains(&"build/child/.jj"));
+    for (tag, seam) in [
+        ("status-late-mount-before-stat", IGNORED_LISTED),
+        ("status-late-mount-before-open", IGNORED_CHILD_STATTED),
+    ] {
+        let (scratch, project) = sandbox(tag);
+        let mount = project.join("build/child");
+        fs::create_dir_all(&mount).unwrap();
+        let image = create_image(&scratch.0, "APFS");
+        let mut attached = None;
+        let doc = paused_status(&scratch.0, &project, seam, || {
+            attached = Some(attach(&image, &mount));
+            fs::create_dir(mount.join(".jj")).unwrap();
+            fs::write(mount.join("foreign"), b"other volume's data").unwrap();
+        });
+        assert_eq!(paths(&doc, "mounts"), ["build/child"]);
+        assert_uncertain(&doc, "build/child", "fs/mount-boundary");
+        tally(&doc, "ignored", 0, 0);
+        assert!(!paths(&doc, "protected").contains(&"build/child/.jj"));
+    }
 }
 
 #[test]
@@ -327,11 +342,28 @@ fn a_directory_swapped_for_a_symlink_during_the_ignored_walk_is_uncertain() {
     fs::create_dir_all(&child).unwrap();
     fs::create_dir_all(outside.join(".jj")).unwrap();
     fs::write(outside.join("foreign"), b"outside bytes").unwrap();
-    let doc = paused_status(&scratch.0, &project, || {
+    let doc = paused_status(&scratch.0, &project, IGNORED_CHILD_STATTED, || {
         fs::rename(&child, scratch.0.join("parked")).unwrap();
         symlink(&outside, &child).unwrap();
     });
     assert_uncertain(&doc, "build/child", "fs/type-mismatch");
+    tally(&doc, "ignored", 0, 0);
+    assert!(!paths(&doc, "protected").contains(&"build/child/.jj"));
+}
+
+#[test]
+fn a_held_ignored_directory_moved_outside_loses_its_observations() {
+    let (scratch, project) = sandbox("status-relocated-ancestor");
+    fs::create_dir_all(project.join("build/child")).unwrap();
+    fs::write(project.join("build/child/data"), b"inside initially").unwrap();
+    let moved = scratch.0.join("moved");
+    let doc = paused_status(&scratch.0, &project, IGNORED_CHILD_STATTED, || {
+        fs::rename(project.join("build"), &moved).unwrap();
+        fs::create_dir_all(project.join("build")).unwrap();
+        fs::create_dir(moved.join("child/.jj")).unwrap();
+        fs::write(moved.join("child/outside"), b"introduced outside").unwrap();
+    });
+    assert_uncertain(&doc, "build", "entry-changed");
     tally(&doc, "ignored", 0, 0);
     assert!(!paths(&doc, "protected").contains(&"build/child/.jj"));
 }

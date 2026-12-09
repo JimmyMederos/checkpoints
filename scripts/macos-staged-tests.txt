@@ -68,7 +68,7 @@ checkpoint-cli macos_scope 10
 checkpoint-cli macos_restore_scope 14
 checkpoint-cli macos_history_scope 4
 checkpoint-cli macos_ws_registry 8
-checkpoint-cli macos_ws_status 6
+checkpoint-cli macos_ws_status 8
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1

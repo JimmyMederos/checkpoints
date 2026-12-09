@@ -113,6 +113,8 @@ fn observe_inner(
     let started_at_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128);
+    #[cfg(target_os = "macos")]
+    let mount_observation = measure_under.map(|path| darwin::MountObservation::start(rooted, path));
     let observed = observe_tree(
         rooted,
         &policy.boundary,
@@ -130,7 +132,7 @@ fn observe_inner(
         aside: aside_in_ignored,
     } = match measure_under {
         #[cfg(target_os = "macos")]
-        Some(_) => darwin::measure_ignored(rooted, &observed.ignored),
+        Some(path) => darwin::measure_ignored(rooted, path, &observed.ignored),
         #[cfg(not(target_os = "macos"))]
         Some(root) => measure_ignored(root, &observed.ignored),
         None => Measured {
@@ -150,6 +152,15 @@ fn observe_inner(
     mounts.extend(mounts_in_ignored);
     mounts.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
     mounts.dedup();
+    #[cfg(target_os = "macos")]
+    match mount_observation {
+        Some(Ok(observation)) => observation.check_mounts(&mounts, &mut cannot_tell),
+        Some(Err(code)) => cannot_tell.push(CannotTell {
+            path: ".".into(),
+            code,
+        }),
+        None => {}
+    }
     cannot_tell.extend(observed.unreadable.into_iter().map(|row| CannotTell {
         path: row.path,
         code: row.code,

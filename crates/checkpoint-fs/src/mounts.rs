@@ -12,17 +12,23 @@
 //! the whole table, never a line quietly dropped, because the dropped line
 //! could be the one that matters.
 //!
-//! Only Linux has such a table. Elsewhere there is nothing to read and the
+//! The generic table helpers use Linux mountinfo. On other platforms the
 //! answer is "none found" (Windows volume mount points and junctions are
 //! reparse points, which the Windows backend's no-reparse open refuses to
 //! enter and classifies as links). On macOS every rooted authority refuses
 //! to cross a mount (`crate::UNPRIVILEGED_MOUNTS`): each directory it opens
 //! is compared with its parent by device and by the path its filesystem is
 //! mounted at (`fstatfs` `f_mntonname`, `DirHandle::open_subdir_no_xdev`), so
-//! a nullfs or FUSE volume that shares a device number is caught too.
+//! a nullfs or FUSE volume that shares a device number is caught too. Darwin
+//! status snapshots mounts separately to distinguish known and late mounts.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+pub use darwin::DarwinMounts;
 
 /// Why the mount table could not be read or understood.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -30,8 +30,9 @@ unicode-normalization = { version = "0.1", default-features = false }
 rustix = { version = "1", features = ["fs", "process", "system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# The held APFS case query (FS-THREAT-MODEL §6 U2). Already locked transitively.
-libc = "0.2.189"
+# Held APFS case query and the mount census (FS-THREAT-MODEL §6 U2).
+# extra_traits compares Darwin's opaque filesystem identifiers.
+libc = { version = "0.2.189", features = ["extra_traits"] }
 # Directory Services account lookup (docs/DEPENDENCY_POLICY.md).
 nix = { version = "0.32", default-features = false, features = ["user"] }
 

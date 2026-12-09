@@ -7,8 +7,9 @@
 //! those makes the facts **unknown**, with the reason; none of them is ever
 //! turned into a guess. A path is called vcs-tracked only on git's word.
 //!
-//! Read-only by construction: `GIT_OPTIONAL_LOCKS=0` stops `git status` from
-//! refreshing the index on disk, and nothing here runs a command that writes.
+//! `GIT_OPTIONAL_LOCKS=0` stops `git status` from refreshing the index on
+//! disk. Git may run configured clean filters when rechecking tracked
+//! files, and those external programs can write.
 //! Every ambient variable that redirects git (`GIT_DIR`, `GIT_WORK_TREE`,
 //! `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`,
 //! `GIT_CONFIG*`...) is removed so the answer is about the directory asked
