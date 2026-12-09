@@ -181,6 +181,46 @@ fn cursor_walker_keeps_leaf_count_and_full_path_limits() {
 }
 
 #[test]
+fn repeated_empty_subtrees_spend_the_directory_budget() {
+    let fixture = Fixture::new();
+    let mut root = fixture.object(b"");
+    // Thirteen objects represent 8,190 directory edges and no leaves.
+    for _ in 0..12 {
+        let mut raw = row("40000", "a", root);
+        raw.extend(row("40000", "b", root));
+        root = fixture.object(&raw);
+    }
+    let odb = fixture.odb();
+    let budget = Budget::new(&crate::Limits {
+        max_listed: 16,
+        ..crate::Limits::default()
+    });
+    let mut directories = 0;
+    let result = walk_tree(
+        &odb,
+        &root,
+        &budget,
+        &mut |path, _| {
+            directories += usize::from(!path.is_empty());
+            false
+        },
+        &mut |_, _, _| panic!("the fixture has no leaves"),
+    );
+    assert_eq!(result.unwrap_err().reason, Reason::BudgetCount);
+    assert_eq!(directories, 16);
+
+    let error = walk_tree(
+        &odb,
+        &root,
+        &budget,
+        &mut |_, _| true,
+        &mut |_, _, _| panic!("omitted subtrees emit no leaves"),
+    )
+    .unwrap_err();
+    assert_eq!(error.reason, Reason::BudgetCount);
+}
+
+#[test]
 fn cursor_walker_accepts_the_depth_boundary_and_refuses_one_more() {
     let fixture = Fixture::new();
     let mut root = fixture.object(b"");
