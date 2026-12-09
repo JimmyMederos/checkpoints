@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Check Cargo/libtest output from hosted and local CI.
+set -euo pipefail
+
+mode=${1:?usage: check-test-log.sh <no-skips|failed-target-count> <log>}
+log=${2:?missing test log}
+# Strip Cargo's colour escapes and Windows CRLF before matching.
+plain() { sed -E $'s/\033\\[[0-9;]*m//g; s/\r$//' "$log"; }
+
+case "$mode" in
+    no-skips)
+        plain | awk '
+            # These four tests need operator-supplied Git corpora.
+            {
+                sub(/SKIP-LOUD: optional corpus absent for (gitea_matches_git|linux_shallow_matches_git_and_refuses_history|checkpoints_snapshot_matches_git|status_on_the_linux_corpus_against_git)$/, "")
+            }
+            # SKIP-BY-GIT describes an expected inapplicable matrix action.
+            /SKIP(PED|-LOUD)?[[:space:](:]/ || /WARNING: EACCES test skipped/ {
+                print NR ":" $0
+                skipped = 1
+            }
+            END { exit skipped }
+        '
+        ;;
+    failed-target-count)
+        plain | awk '
+            /^error: [0-9]+ targets? failed:$/ { total = $2 }
+            /^error: (test|doctest) failed, to rerun pass `[^`]+`$/ { single++ }
+            END {
+                if (total) print total
+                else if (single) print single
+            }
+        '
+        ;;
+    *) exit 2 ;;
+esac
