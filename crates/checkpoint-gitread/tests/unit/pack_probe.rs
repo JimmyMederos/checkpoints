@@ -210,7 +210,7 @@ fn packed_read_and_cache_returns_still_verify_requested_object_identity() {
         let db = fixture.db();
         let b = budget(1 << 20);
         let mut p = fixture.pack(&b);
-        let mut index = vec![0; SHA_TABLE + 28];
+        let mut index = vec![0; SHA_TABLE + 28 + 40];
         for first in requested.0[0] as usize..256 {
             index[FANOUT + first * 4..FANOUT + first * 4 + 4].copy_from_slice(&1u32.to_be_bytes());
         }
@@ -226,5 +226,36 @@ fn packed_read_and_cache_returns_still_verify_requested_object_identity() {
                 assert_eq!(answer.unwrap_err().reason, Reason::CorruptObject);
             }
         }
+    }
+}
+
+#[test]
+fn entry_head_never_reads_into_the_pack_trailer() {
+    let fixture = Fixture::new(0, &[]);
+    // Replace the fixture pack with 12-byte header + 1 ref-delta header byte + 20-byte trailer.
+    let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+    bytes.push(0x70); // ref-delta (type 7, size 0), missing its 20-byte base oid
+    bytes.extend_from_slice(&[0xaa; 20]); // pack trailer (must not be parsed as base oid)
+    std::fs::write(fixture.path.join("pack"), &bytes).unwrap();
+    let db = fixture.db();
+    let b = budget(1 << 20);
+    let mut p = fixture.pack(&b);
+    p.len = bytes.len() as u64;
+    let err = db
+        .entry_head(&p, 12)
+        .err()
+        .expect("truncated ref-delta must fail");
+    assert_eq!(err.reason, Reason::CorruptPack);
+    assert!(
+        err.detail.ends_with(": truncated ref-delta header"),
+        "{err}"
+    );
+    // Offsets into header or trailer are also refused directly.
+    for bad_off in [0, 11, bytes.len() as u64 - 20, bytes.len() as u64] {
+        let err = db
+            .entry_head(&p, bad_off)
+            .err()
+            .expect("out-of-bounds offset must fail");
+        assert_eq!(err.reason, Reason::CorruptPack);
     }
 }
