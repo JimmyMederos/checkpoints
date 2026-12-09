@@ -214,6 +214,70 @@ fn a_command_name_ending_in_a_newline_and_its_arguments_are_verbatim() {
 }
 
 #[test]
+fn a_leading_dash_command_runs_once_without_running_other_path_entries() {
+    if !user_systemd("run-leading-dash") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new("ws-run-leading-dash");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let bin = sb.project().join("bin");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    for (name, script) in [
+        ("-demo", "printf 'demo:%s|' \"$@\""),
+        ("--", "printf '%s\\n' 'unexpected --' >> probe-ran"),
+        ("-a", "printf '%s\\n' 'unexpected -a' >> probe-ran"),
+    ] {
+        ws_sandbox::write(&bin, name, &format!("#!/bin/sh\n{script}\n"));
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let locate = |name: &str| {
+        let out = Command::new("/bin/sh")
+            .args(["-c", "command -v \"$1\"", "sh", name])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap().trim_end().to_owned())
+    };
+    let launcher = locate("systemd-run").unwrap();
+    for shell in [Some("/bin/sh".to_owned()), locate("dash")]
+        .into_iter()
+        .flatten()
+    {
+        if shell != "/bin/sh" {
+            fake_systemd_run(
+                &bin,
+                r#"
+for arg do
+    shift
+    if [ "$arg" = /bin/sh ]; then arg=$CKPT_TEST_SHELL; fi
+    set -- "$@" "$arg"
+done
+exec "$CKPT_TEST_SYSTEMD_RUN" "$@"
+"#,
+            );
+        }
+        let out = Command::new(ws_sandbox::BIN)
+            .current_dir(sb.project())
+            .args(["ws", "run", "w1", "--", "-demo", "two words", "-x"])
+            .env("PATH", &path)
+            .env("CKPT_TEST_SHELL", &shell)
+            .env("CKPT_TEST_SYSTEMD_RUN", &launcher)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{shell}: {:?}", out.stderr);
+        assert!(
+            !tree.join("probe-ran").exists(),
+            "{shell} ran a probe command"
+        );
+        assert_eq!(out.stdout, b"demo:two words|demo:-x|", "{shell}");
+    }
+}
+
+#[test]
 fn a_launcher_that_returns_success_without_running_the_command_is_refused() {
     if !user_systemd("run-false-success") {
         return;

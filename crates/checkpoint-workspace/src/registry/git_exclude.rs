@@ -72,17 +72,13 @@ fn append_marker(tree: &Path) -> Option<()> {
         Some(at) if at > 0 && current[at - 1] == b'\r' => b"\r\n",
         _ => b"\n",
     };
-    let separator = if current.is_empty() || current.ends_with(b"\n") {
-        b"".as_slice()
-    } else {
-        newline
-    };
-    let suffix = [separator, MARKER_FILE.as_bytes(), newline].concat();
+    let suffix = [newline, MARKER_FILE.as_bytes(), newline].concat();
     #[cfg(all(test, unix))]
     if let Some(append) = BEFORE_APPEND.with(std::cell::Cell::take) {
         append();
     }
     // Other Git processes need not take our lock. The append handle places
-    // this single write after any bytes they added since our read.
+    // this single write after any bytes they added since our read. The leading
+    // newline separates our entry even if those bytes did not end a line.
     (file.write(&suffix).ok()? == suffix.len()).then_some(())
 }

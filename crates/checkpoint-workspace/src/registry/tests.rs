@@ -103,7 +103,7 @@ fn git_exclude_uses_the_shared_directory_for_worktrees_and_the_submodules_own_di
     git(&linked, &["check-ignore", MARKER_FILE]);
     let main_exclude = main.join(".git/info/exclude");
     let before = fs::read(&main_exclude).unwrap();
-    assert_eq!(before, b".checkpoint-workspace\n");
+    assert_eq!(before, b"\n.checkpoint-workspace\n");
     assert!(!main.join(".git/worktrees/linked/info").exists());
 
     git(

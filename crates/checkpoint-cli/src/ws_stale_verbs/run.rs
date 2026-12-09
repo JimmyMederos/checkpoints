@@ -271,12 +271,16 @@ if [ "$(dd if="$executable" bs=2 count=1 2>/dev/null)" = "#!" ]; then
   [ -f "$interpreter" ] && [ -x "$interpreter" ] ||
     fail 126 "$1: its interpreter $interpreter cannot be run"
 fi
-# Keep the original command spelling and argv. Shells such as bash can
-# parse options to exec; dash instead treats -- as the command name.
-case $1 in
-  -*) if (exec -- /bin/sh -c :) 2>/dev/null; then set -- -- "$@"; fi ;;
-esac
-: > "$0" && exec "$@""##;
+# Shells that parse exec options need an explicit argv[0] for a name
+# beginning with -. Disable PATH lookup so the probe cannot run a file named -a.
+if [ "${1#-}" != "$1" ] &&
+   (PATH=/dev/null exec -a sh /bin/sh -c '[ "$0" = sh ]') 2>/dev/null; then
+  name=$1
+  shift
+  : > "$0" && exec -a "$name" "$executable" "$@"
+else
+  : > "$0" && exec "$@"
+fi"##;
 
 /// Start markers left by a `ws run` that was killed are older than any
 /// start-up: remove those over an hour old (clutter; the registry ignores
