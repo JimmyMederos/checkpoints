@@ -46,6 +46,48 @@ fn windows_backend_roundtrip_and_publication() {
 }
 
 #[test]
+fn root_open_refuses_a_directory_symlink_and_a_regular_file() {
+    let tmp = TempDir::new("win-root-open");
+    let directory = tmp.path().join("real");
+    let link = tmp.path().join("link");
+    let file = tmp.path().join("file");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(&file, b"file").unwrap();
+    WinRootedDir::open(&directory).unwrap();
+
+    assert!(plant_link(&directory, &link));
+    let err = WinRootedDir::open(&link)
+        .err()
+        .expect("refuse a reparse root");
+    assert!(err.message.contains("reparse point"), "{err:?}");
+    let err = WinRootedDir::open(&file).err().expect("refuse a file root");
+    assert_eq!(err.code, "ENOTDIR");
+}
+
+#[test]
+fn chmod_clears_readonly_when_it_is_the_only_attribute() {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY};
+
+    let tmp = TempDir::new("win-chmod");
+    let path = tmp.path().join("plain");
+    std::fs::write(&path, b"plain").unwrap();
+    let cleared = std::process::Command::new("attrib")
+        .arg("-A")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(cleared.status.success(), "{cleared:?}");
+    let attributes = || std::fs::metadata(&path).unwrap().file_attributes();
+    assert_eq!(attributes(), FILE_ATTRIBUTE_NORMAL);
+    let root = WinRootedDir::open(tmp.path()).unwrap();
+    root.chmod("plain", 0o466).unwrap().unwrap();
+    assert_eq!(attributes(), FILE_ATTRIBUTE_READONLY);
+    root.chmod("plain", 0o600).unwrap().unwrap();
+    assert_eq!(attributes(), FILE_ATTRIBUTE_NORMAL);
+}
+
+#[test]
 fn windows_backend_containment_and_effects() {
     let tmp = TempDir::new("win-contain");
     let root_path = tmp.path().join("root");
@@ -468,6 +510,10 @@ fn the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory() {
         .open_child_root_no_xdev("jct")
         .err()
         .expect("a junction is refused, never entered");
+    let err = WinRootedDir::open(&root_path.join("jct"))
+        .err()
+        .expect("a junction cannot be the root");
+    assert!(err.message.contains("reparse point"), "{err:?}");
     assert_eq!(
         std::fs::read(outside_dir.join("inner.txt")).unwrap(),
         b"INNER-SENTINEL"

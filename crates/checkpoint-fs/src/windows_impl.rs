@@ -74,7 +74,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -83,14 +84,14 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FileFullDirectoryInformation, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
     NtQueryDirectoryFile, NtSetInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
-    FILE_FULL_DIR_INFORMATION, FILE_INFORMATION_CLASS, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
-    FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
+    FILE_INFORMATION_CLASS, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
     ERROR_CANT_RESOLVE_FILENAME as WIN_ERROR_CANT_RESOLVE_FILENAME,
-    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILENAME_EXCED_RANGE, FILETIME, GENERIC_READ,
+    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILENAME_EXCED_RANGE, GENERIC_READ,
     GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK,
     UNICODE_STRING,
 };
@@ -101,9 +102,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
@@ -114,6 +115,9 @@ use super::{
     DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity,
     ReplaceProbe, SharingConflict,
 };
+
+#[path = "windows_impl/directory_entries.rs"]
+mod directory_entries;
 
 #[path = "windows_impl/process.rs"]
 mod process;
@@ -186,7 +190,6 @@ impl WinDir {
         checkpoint_format::seam::pause_point("fs:enumerate-opened-before-read");
         // 64 KiB, 8-aligned (the entries are 8-aligned within the buffer).
         let mut buffer = vec![0u64; 8192];
-        let name_at = std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
         let mut out = Vec::new();
         let mut restart: u8 = 1;
         loop {
@@ -216,78 +219,19 @@ impl WinDir {
             if status < 0 {
                 return Err(nt_err(status));
             }
-            let written = iosb.Information;
-            let bytes = buffer.as_ptr().cast::<u8>();
-            let mut offset = 0usize;
-            loop {
-                // The kernel wrote `written` bytes; never read past them.
-                if offset + name_at > written {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "directory listing entry runs past the returned buffer",
-                    ));
-                }
-                // Safety: `offset + name_at <= written <= buffer size`, so
-                // every field read below lies inside the written bytes. The
-                // kernel aligns entries to 8 bytes, but nothing here depends
-                // on it: each field is read unaligned, by value, and no
-                // reference to the struct is ever formed.
-                let entry = unsafe { bytes.add(offset).cast::<FILE_FULL_DIR_INFORMATION>() };
-                let name_len =
-                    unsafe { ptr::addr_of!((*entry).FileNameLength).read_unaligned() } as usize;
-                let attributes = unsafe { ptr::addr_of!((*entry).FileAttributes).read_unaligned() };
-                let next =
-                    unsafe { ptr::addr_of!((*entry).NextEntryOffset).read_unaligned() } as usize;
-                if offset + name_at + name_len > written || !name_len.is_multiple_of(2) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "directory listing name runs past the returned buffer",
-                    ));
-                }
-                let mut units = vec![0u16; name_len / 2];
-                // Safety: the range was bounds-checked above; `units` is a
-                // separate allocation of exactly `name_len` bytes.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        bytes.add(offset + name_at),
-                        units.as_mut_ptr().cast::<u8>(),
-                        name_len,
-                    );
-                }
-                let name = OsString::from_wide(&units);
-                if name != "." && name != ".." {
-                    #[cfg(test)]
-                    if limit.is_some() {
-                        ENTRIES_LIMITED_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if let Some(limit) = limit {
-                        if out.len() as u64 >= limit {
-                            // The (limit + 1)-th entry: stop NOW.
-                            return Err(io::Error::new(
-                                io::ErrorKind::QuotaExceeded,
-                                format!(
-                                    "directory holds more than {limit} entries (limit crossed during enumeration)"
-                                ),
-                            ));
-                        }
-                    }
-                    out.push(DirEntryInfo {
-                        name,
-                        kind: kind_of_attributes(attributes),
-                    });
-                }
-                if next == 0 {
-                    break;
-                }
-                offset += next;
-            }
+            // Safety: the buffer consists of initialized u64s; all of their
+            // bytes can be read and the byte slice stays within the allocation.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 8)
+            };
+            directory_entries::append_entries(bytes, iosb.Information, limit, &mut out)?;
         }
     }
 }
 
 /// Test-only witness for the incrementality claim of
 /// [`WinDir::entries_limited`]: counts entries actually consumed from the
-/// FindNextFile walk, so the leg test can prove the walk STOPPED at the
+/// NtQueryDirectoryFile walk, so the leg test can prove the walk STOPPED at the
 /// limit instead of slurping the directory whole (the std_impl
 /// `ENTRIES_LIMITED_READ` discipline).
 #[cfg(test)]
@@ -528,12 +472,6 @@ fn target_is_directory(dir: &WinDir, target: &OsStr) -> bool {
         .is_some_and(|resolved| std::fs::metadata(resolved).is_ok_and(|m| m.is_dir()))
 }
 
-/// FILETIME (two u32 halves) → the i64 LARGE_INTEGER shape FILE_BASIC_INFO
-/// wants. Used only to pass existing times back unchanged.
-fn filetime_to_i64(ft: FILETIME) -> i64 {
-    ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64
-}
-
 /// Classify win32 attributes (I3; reparse = link-like, never followed).
 fn kind_of_attributes(attributes: u32) -> EntryKind {
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -547,20 +485,22 @@ fn kind_of_attributes(attributes: u32) -> EntryKind {
 
 impl DirHandle for WinDir {
     fn open_root(path: &Path) -> io::Result<Self> {
-        // Authority acquisition: the one ambient-path resolution in the
-        // crate; a symlinked root path is followed (no OPEN_REPARSE_POINT).
-        // FILE_FLAG_BACKUP_SEMANTICS is what permits opening a directory.
-        // Through `std` rather than a raw `CreateFileW`: std prefixes a path
-        // longer than MAX_PATH with `\?\`, so a project whose own path is
-        // over 260 characters opens; the raw call refused it as "not found".
-        // Everything below the root is opened one component at a time relative
-        // to this handle and has no length limit of its own.
+        // Keep std's long-path handling and inspect the actual opened handle.
+        // BACKUP_SEMANTICS permits a directory open. OPEN_REPARSE_POINT keeps
+        // the final component itself so a link or mount can be refused.
         use std::os::windows::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
-            .read(true)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
             .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
+        let attributes = file.metadata()?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+        }
+        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
+        }
         Ok(WinDir { file })
     }
 
@@ -979,24 +919,27 @@ impl DirHandle for WinDir {
             FILE_OPEN,
             0,
         )?;
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-        // Safety: `info` is a live out-param of the right size.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
+        let attributes = file.metadata()?.file_attributes();
+        let readonly = mode & 0o200 == 0;
+        if (attributes & FILE_ATTRIBUTE_READONLY != 0) == readonly {
+            return Ok(());
         }
-        let mut attributes = info.dwFileAttributes;
-        if mode & 0o200 == 0 {
+        let mut attributes = attributes & !(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL);
+        if readonly {
             attributes |= FILE_ATTRIBUTE_READONLY;
-        } else {
-            attributes &= !FILE_ATTRIBUTE_READONLY;
         }
         let basic = FILE_BASIC_INFO {
-            // Times are passed back unchanged.
-            CreationTime: filetime_to_i64(info.ftCreationTime),
-            LastAccessTime: filetime_to_i64(info.ftLastAccessTime),
-            LastWriteTime: filetime_to_i64(info.ftLastWriteTime),
-            ChangeTime: filetime_to_i64(info.ftLastWriteTime),
-            FileAttributes: attributes,
+            // Zero leaves the timestamps to the filesystem.
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            // Zero here would leave the read-only bit set.
+            FileAttributes: if attributes == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                attributes
+            },
         };
         // Safety: `basic` is a live struct of the declared size.
         if unsafe {
@@ -1009,6 +952,12 @@ impl DirHandle for WinDir {
         } == 0
         {
             return Err(io::Error::last_os_error());
+        }
+        if file.metadata()?.permissions().readonly() != readonly {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem did not apply the requested read-only attribute",
+            ));
         }
         Ok(())
     }

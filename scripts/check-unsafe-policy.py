@@ -9,7 +9,7 @@ MACOS = "crates/checkpoint-fs/src/std_impl/apfs_case.rs"
 WINDOWS = "crates/checkpoint-fs/src/windows_impl.rs"
 UNSAFE_COUNTS = {
     MACOS: 1,
-    WINDOWS: 28,
+    WINDOWS: 22,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
     "crates/checkpoint-fs/src/windows_impl/process.rs": 1,
     "crates/checkpoint-fs/tests/windows_leg/sharing.rs": 2,

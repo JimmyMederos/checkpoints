@@ -80,6 +80,12 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
     if op == "readlink" && err.kind() == std::io::ErrorKind::Unsupported {
         return link_unsupported(path);
     }
+    #[cfg(windows)]
+    if op == "open root"
+        && err.raw_os_error() == Some(crate::backend::windows_impl::ERROR_CANT_RESOLVE_FILENAME)
+    {
+        return type_mismatch(path, "directory", "reparse point");
+    }
     CheckpointError::io(
         err,
         format!("{op} failed for {path:?}"),
