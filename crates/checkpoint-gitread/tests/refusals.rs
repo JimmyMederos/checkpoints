@@ -41,6 +41,74 @@ fn point_main_at(repo: &Path, oid: &Oid) {
     std::fs::write(repo.join(".git/refs/heads/main"), format!("{oid}\n")).unwrap();
 }
 
+#[test]
+fn pack_index_large_offsets_are_confined_to_their_table() {
+    let s = Scratch::new("large-pack-offsets");
+    let repo = init(&s, "r");
+    let commit = commit_text("large offset");
+    let id = commit_oid(&commit);
+    let (pack, offsets) = build_pack(&[Entry::whole(1, &commit)]);
+    let original = build_idx(&pack, &[(id, offsets[0])]);
+    let trailer = original.len() - 40;
+
+    for (slot, large_offsets) in [
+        (0, &[][..]),
+        (1, &offsets[..]),
+        (u32::MAX >> 1, &offsets[..]),
+    ] {
+        let mut idx = original[..trailer - 4].to_vec();
+        idx.extend((0x8000_0000 | slot).to_be_bytes());
+        for offset in large_offsets {
+            idx.extend(offset.to_be_bytes());
+        }
+        idx.extend(&original[trailer..trailer + 20]);
+        idx.extend(checkpoint_gitread::sha1(&idx).unwrap());
+        install_pack(&repo, &pack, &idx);
+        let err = open_repo(&repo).unwrap().commit_exists(&id).unwrap_err();
+        assert_eq!(err.reason, Reason::CorruptPack);
+        assert!(err.detail.ends_with(": large offset out of range"), "{err}");
+    }
+
+    let mut idx = original[..trailer - 4].to_vec();
+    idx.extend(0x8000_0000u32.to_be_bytes());
+    idx.extend(offsets[0].to_be_bytes());
+    idx.extend(&original[trailer..trailer + 20]);
+    idx.extend(checkpoint_gitread::sha1(&idx).unwrap());
+    install_pack(&repo, &pack, &idx);
+    assert!(open_repo(&repo).unwrap().commit_exists(&id).unwrap());
+}
+
+#[test]
+fn ofs_delta_base_into_pack_header_is_refused() {
+    let s = Scratch::new("ofs-delta-header");
+    let commit = commit_text("ofs-delta base");
+    let id = commit_oid(&commit);
+    // Entry 0 starts at offset 12 (right after the 12-byte PACK header).
+    // Distances 1..=12 land at offsets 11..=0 inside the pack header.
+    for target in [0u64, 4, 11] {
+        let repo = init(&s, &format!("r-{target}"));
+        let distance = 12 - target;
+        let entry = Entry {
+            body: Body::OfsRaw {
+                distance,
+                delta: vec![0, 0],
+            },
+            declared: None,
+            stream: None,
+        };
+        let (pack, offsets) = build_pack(&[entry]);
+        assert_eq!(offsets[0], 12);
+        let idx = build_idx(&pack, &[(id, offsets[0])]);
+        install_pack(&repo, &pack, &idx);
+        let err = open_repo(&repo).unwrap().commit_exists(&id).unwrap_err();
+        assert_eq!(err.reason, Reason::CorruptPack, "target {target}: {err}");
+        assert!(
+            err.detail.ends_with(": an ofs-delta base outside the pack"),
+            "target {target}: {err}"
+        );
+    }
+}
+
 /// A chain of `n` commit objects, each an ofs-delta of the previous.
 fn delta_chain(repo: &Path, n: usize) -> Oid {
     let mut entries = vec![Entry::whole(1, &commit_text("m0"))];
