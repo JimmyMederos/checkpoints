@@ -112,6 +112,10 @@ linux_tests() {
     grep -xF -f "$out/known.txt" "$out/failed.txt" >"$out/known-failures.txt" || true
     grep -vxF -f "$out/known.txt" "$out/failed.txt" >"$out/unexpected-failures.txt" || true
     cat "$out/unexpected-failures.txt"
+    if [ "$status" -ne 0 ]; then
+        scripts/check-test-log.sh failed-targets "$out/test.plain.log" \
+            | sed 's/^/Failed Cargo target /' || return 1
+    fi
     if [ "$status" -ne 0 ] && [ -s "$out/unexpected-failures.txt" ]; then
         return 1
     fi

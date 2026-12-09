@@ -208,16 +208,15 @@ def main():
     root = Path(__file__).resolve().parent.parent
     seen = set()
     failures = []
-    for directory in ("crates", "checkpoint-conformance"):
+    for directory in ("crates", "checkpoint-conformance", "scripts/perf"):
         for source in sorted((root / directory).rglob("*.rs")):
             path = source.relative_to(root).as_posix()
             seen.add(path)
             code = list(tokens(source.read_bytes().decode("utf-8")))
             failures.extend(check_source(path, code))
-            # Library and binary roots (#75): a binary root that skipped
-            # the attribute could hold unsafe the compiler never refuses. The
-            # attribute must sit in the crate preamble, not in a nested module.
-            if re.fullmatch(
+            # Require compiler enforcement at the root of every library and
+            # binary, including the standalone perf tool.
+            if path == "scripts/perf/main.rs" or re.fullmatch(
                 r"(crates/[^/]+|checkpoint-conformance)/src/(lib|main|bin/[^/]+)\.rs", path
             ):
                 lint = "deny" if path == "crates/checkpoint-fs/src/lib.rs" else "forbid"
