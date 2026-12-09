@@ -91,6 +91,18 @@ fn h68_a_verb_that_changes_a_store_found_above_you_names_it() {
 }
 
 #[test]
+fn a_relative_home_still_blocks_discovery_of_its_store_on_unix() {
+    let (w, _) = home_store("relative-home");
+    let out = run_as(&w, &w.proj(), &["heads"], Some(".."), Some(&w.base));
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/discovered-home]"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
 fn h68_an_unset_empty_or_nonexistent_home_still_recognises_the_account_home() {
     let (w, newproj) = home_store("home-unresolved");
     let before = w.heads(&w.home());
