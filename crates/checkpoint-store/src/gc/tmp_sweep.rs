@@ -106,10 +106,9 @@ impl TmpReport {
     }
 }
 
-/// Is `name` exactly what the engine's staging generator makes:
-/// `<label>-<pid hex>-<16 hex>.tmp`, label non-empty `[a-z0-9-]` and not a
-/// lock-protocol file?
-pub(crate) fn is_engine_staging_name(name: &str) -> bool {
+/// Is `name` an ordinary engine staging file (`<label>-<pid hex>-<16 hex>.tmp`,
+/// label non-empty `[a-z0-9-]` and not a lock-protocol file)?
+fn is_plain_engine_staging_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".tmp") else {
         return false;
     };
@@ -132,6 +131,20 @@ pub(crate) fn is_engine_staging_name(name: &str) -> bool {
         && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Is `name` either an ordinary engine staging file OR a leftover attributable
+/// removal marker created by `tmp_sweep` itself while finishing a `swept-*.tmp`
+/// transition (`marker.swept-<pid>-<16 hex>.tmp.<pid2>-<16 hex>.tmp`)?
+pub(crate) fn is_engine_staging_name(name: &str) -> bool {
+    if is_plain_engine_staging_name(name) {
+        return true;
+    }
+    matches!(
+        checkpoint_fs::parse_removal_marker_name(name),
+        Some(Some(target))
+            if target.starts_with("swept-") && is_plain_engine_staging_name(target)
+    )
 }
 
 /// The stale staging files of `tmp/`. Never fails: trouble is a `skipped`

@@ -129,19 +129,23 @@ fn promote_pack_verifies_existing_and_racing_entries() {
         .unwrap_err();
     assert_eq!(err.code, "fs/promote-unverified", "{err}");
 
-    // 5. Production promote_pack driven through NeedsReplace:
-    //    (a) normal NeedsReplace atomically swaps in the synced staging inode;
-    //    (b) identity change before flush refuses without replacing;
-    //    (c) racing publish right before promote_replace_verified refuses and
-    //        preserves the newly published pack's inode and bytes;
-    //    (d) flush failure still runs the final identity check (an inode swap
-    //        during flush refuses instead of returning NeedsReplace).
+    // 5. Production promote_pack durability & identity guards:
+    //    (a) FlushOutcome::Unavailable fails closed with reason "unsynced" and
+    //        leaves the existing pack's inode and bytes completely untouched at
+    //        its canonical name (never moves or replaces it);
+    //    (b) FlushOutcome::IdentityChanged refuses with reason "identity" and
+    //        leaves the occupant untouched;
+    //    (c) an inode swap during flush still runs the final identity check
+    //        and reports reason "identity" rather than "unsynced";
+    //    (d) a read-only existing pack is verified and flushed in place,
+    //        keeping its exact inode and read-only permissions.
     let p5 = make_pack(b"unflushable existing pack");
     let dest5 = root.0.join(PACK_DIR).join(format!("{}.pack", p5.name));
     let source5 = root.0.join("tmp").join(p5.staged.staging_name());
     std::fs::copy(&source5, &dest5).unwrap();
     let before_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap();
-    with_test_flush_outcome(FlushOutcome::Unavailable, || {
+    let before_bytes = std::fs::read(&dest5).unwrap();
+    let err = with_test_flush_outcome(FlushOutcome::Unavailable, || {
         publisher.promote_pack(
             p5.staged,
             &p5.name,
@@ -149,12 +153,19 @@ fn promote_pack_verifies_existing_and_racing_entries() {
             PublishOptions::ATOMIC_ONLY,
         )
     })
-    .unwrap();
-    let after_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap();
-    assert_ne!(
-        before_id, after_id,
-        "NeedsReplace through promote_pack must install the synced staging inode"
+    .unwrap_err();
+    assert_eq!(err.code, "pack/existing-unverified", "{err}");
+    assert_eq!(
+        err.detail.get("reason").and_then(JsonValue::as_str),
+        Some("unsynced"),
+        "{err}"
     );
+    assert_eq!(
+        checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap(),
+        before_id,
+        "failed in-place flush must leave the existing pack inode untouched"
+    );
+    assert_eq!(std::fs::read(&dest5).unwrap(), before_bytes);
 
     // (b) FlushOutcome::IdentityChanged refuses without replacing.
     let p5b = make_pack(b"unflushable existing pack");
@@ -175,51 +186,12 @@ fn promote_pack_verifies_existing_and_racing_entries() {
     );
     assert_eq!(
         checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap(),
-        after_id,
+        before_id,
         "identity mismatch before flush must never replace the occupant"
     );
 
-    // (c) Racing publish right before promote_replace_verified survives untouched.
-    let p5c = make_pack(b"unflushable existing pack");
-    let racing_bytes = std::fs::read(&dest5).unwrap();
-    let racing_id_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let racing_id_write = std::sync::Arc::clone(&racing_id_slot);
-    let dest5_clone = dest5.clone();
-    let race_before_replace = move || {
-        let tmp = dest5_clone.with_extension("racer");
-        std::fs::write(&tmp, &racing_bytes).unwrap();
-        let id = checkpoint_fs::file_id(&std::fs::File::open(&tmp).unwrap()).unwrap();
-        std::fs::rename(&tmp, &dest5_clone).unwrap();
-        *racing_id_write.lock().unwrap() = Some(id);
-    };
-    let err = with_test_flush_outcome(FlushOutcome::Unavailable, || {
-        publisher.promote_pack(
-            p5c.staged,
-            &p5c.name,
-            &p5c.required,
-            PublishOptions {
-                on_pre_promote: Some(&race_before_replace),
-                ..PublishOptions::ATOMIC_ONLY
-            },
-        )
-    })
-    .unwrap_err();
-    assert_eq!(err.code, "pack/existing-unverified", "{err}");
-    assert_eq!(
-        err.detail.get("reason").and_then(JsonValue::as_str),
-        Some("identity"),
-        "{err}"
-    );
-    let racing_id = racing_id_slot.lock().unwrap().expect("racer ran");
-    assert_eq!(
-        checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap(),
-        racing_id,
-        "newly published pack must survive when promote_replace_verified sees a swapped inode"
-    );
-
-    // (d) Flush failure still re-checks identity before returning NeedsReplace.
+    // (c) Flush failure still re-checks identity and reports "identity".
     let rel5 = format!("{PACK_DIR}/{}.pack", p5.name);
-    let bytes_for_swap = std::fs::read(&dest5).unwrap();
     let err = verify::verify_existing_pack_with_flush(
         &publisher.root,
         &rel5,
@@ -227,7 +199,7 @@ fn promote_pack_verifies_existing_and_racing_entries() {
         &p5.required,
         |_, _, _, _| {
             let tmp = dest5.with_extension("during-flush");
-            std::fs::write(&tmp, &bytes_for_swap).unwrap();
+            std::fs::write(&tmp, &before_bytes).unwrap();
             std::fs::rename(&tmp, &dest5).unwrap();
             FlushOutcome::Unavailable
         },
@@ -239,6 +211,38 @@ fn promote_pack_verifies_existing_and_racing_entries() {
         Some("identity"),
         "{err}"
     );
+
+    // (d) Read-only existing pack is verified and flushed in place without
+    // leaving its canonical name or losing its read-only permission.
+    let p5d = make_pack(b"read-only existing pack");
+    let dest5d = root.0.join(PACK_DIR).join(format!("{}.pack", p5d.name));
+    let source5d = root.0.join("tmp").join(p5d.staged.staging_name());
+    std::fs::copy(&source5d, &dest5d).unwrap();
+    let mut perms = std::fs::metadata(&dest5d).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&dest5d, perms).unwrap();
+    let ro_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5d).unwrap()).unwrap();
+    publisher
+        .promote_pack(
+            p5d.staged,
+            &p5d.name,
+            &p5d.required,
+            PublishOptions::ATOMIC_ONLY,
+        )
+        .unwrap();
+    assert_eq!(
+        checkpoint_fs::file_id(&std::fs::File::open(&dest5d).unwrap()).unwrap(),
+        ro_id,
+        "read-only verified pack must be kept in place"
+    );
+    assert!(
+        std::fs::metadata(&dest5d).unwrap().permissions().readonly(),
+        "read-only attribute must be preserved after in-place flush"
+    );
+    let mut rw = std::fs::metadata(&dest5d).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw.set_readonly(false);
+    let _ = std::fs::set_permissions(&dest5d, rw);
 }
 
 #[test]

@@ -54,9 +54,7 @@ use checkpoint_fs::{PlatformDir, StagedPublication};
 use super::*;
 
 mod verify;
-pub(crate) use verify::{
-    refuse_existing_pack_identity, verify_existing_pack_file, ExistingPackSync,
-};
+pub(crate) use verify::verify_existing_pack_file;
 #[cfg(test)]
 pub(crate) use verify::{with_test_flush_outcome, FlushOutcome};
 
@@ -480,81 +478,20 @@ impl Publisher {
         let file_name = format!("{pack_name}.pack");
         let rel = format!("{PACK_DIR}/{file_name}");
         if self.root.metadata(&rel)?.is_some() {
-            return self.reuse_or_replace_existing_pack(
-                staged, &rel, &file_name, pack_name, required, options,
-            );
+            verify_existing_pack_file(&self.root, &rel, pack_name, required)?;
+            staged.discard();
+            return Ok(());
         }
-        if let Err((error, staged)) =
-            staged.promote_noreplace_or_keep(PACK_DIR, &file_name, options)
-        {
+        if let Err(error) = staged.promote_noreplace(PACK_DIR, &file_name, options) {
             // Only a collision reported by the rename itself can be a lost
             // race. Post-rename verification failures and other errors still
             // refuse immediately on every platform.
             if !is_promote_collision(&error) {
                 return Err(error);
             }
-            let replace_options = checkpoint_fs::PublishOptions {
-                on_pre_promote: None,
-                ..options
-            };
-            return self.reuse_or_replace_existing_pack(
-                staged,
-                &rel,
-                &file_name,
-                pack_name,
-                required,
-                replace_options,
-            );
+            verify_existing_pack_file(&self.root, &rel, pack_name, required)?;
         }
         Ok(())
-    }
-
-    fn reuse_or_replace_existing_pack(
-        &self,
-        staged: StagedPublication<'_, PlatformDir>,
-        rel: &str,
-        file_name: &str,
-        pack_name: &str,
-        required: &[RawHash],
-        options: checkpoint_fs::PublishOptions<'_>,
-    ) -> Result<(), CheckpointError> {
-        match verify_existing_pack_file(&self.root, rel, pack_name, required)? {
-            ExistingPackSync::Synced => {
-                staged.discard();
-                Ok(())
-            }
-            ExistingPackSync::NeedsReplace(verified_id) => {
-                // Existing pack verified intact, but could not be flushed in
-                // place (e.g. Windows without write access for FlushFileBuffers).
-                // Conditionally replace ONLY `verified_id` (atomic exchange +
-                // verify on Unix, handle-pinned replace on Windows) so an entry
-                // verification never saw is never overwritten.
-                match staged.promote_replace_verified(PACK_DIR, file_name, verified_id, options) {
-                    Ok(_) => Ok(()),
-                    Err((error, staged)) if error.code == "fs/file-identity-changed" => {
-                        staged.discard();
-                        Err(refuse_existing_pack_identity(
-                            rel,
-                            pack_name,
-                            "existing pack entry changed identity before replacement",
-                        ))
-                    }
-                    Err((error, staged)) if is_promote_not_found(&error) => {
-                        let no_replace_options = checkpoint_fs::PublishOptions {
-                            on_pre_promote: None,
-                            ..options
-                        };
-                        staged
-                            .promote_noreplace(PACK_DIR, file_name, no_replace_options)
-                            .map(|_| ())
-                    }
-                    Err((error, staged)) => {
-                        staged.discard();
-                        Err(error)
-                    }
-                }
-            }
-        }
     }
 
     /// Sync the held staging parents on Linux and macOS, and
@@ -814,11 +751,6 @@ fn is_promote_collision(error: &CheckpointError) -> bool {
             "EEXIST" | "AlreadyExists" | "ERROR_FILE_EXISTS" | "ERROR_ALREADY_EXISTS"
         )
         && error.detail.get("op").and_then(JsonValue::as_str) == Some("promote")
-}
-
-fn is_promote_not_found(error: &CheckpointError) -> bool {
-    error.kind == checkpoint_format::ErrorKind::Io
-        && matches!(error.code, "ENOENT" | "NotFound" | "ERROR_FILE_NOT_FOUND")
 }
 
 enum MergeStep {

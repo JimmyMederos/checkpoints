@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use checkpoint_cas::pack::{hex_from_raw, pack_replacing_stem, pack_stem, PackFile};
+use checkpoint_cas::pack::{hex_from_raw, pack_stem, PackFile};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{ApiNumber, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
 use checkpoint_fs::{ByteBudget, EntryKind, FileObservation, PlatformRootedDir, RemovalWitness};
@@ -225,10 +225,7 @@ fn inventory_packs(authority: &PlatformRootedDir) -> Result<Vec<PlannedPack>, Ch
             .to_str()
             .ok_or_else(|| bad_inventory(dir, "non-UTF-8 pack name"))?;
         let rel = format!("{dir}/{name}");
-        let Some(stem) = pack_stem(name)
-            .or_else(|| pack_replacing_stem(name))
-            .map(str::to_string)
-        else {
+        let Some(stem) = pack_stem(name).map(str::to_string) else {
             return Err(bad_inventory(&rel, "not a pack file name"));
         };
         let entry_kind = resolve_entry_kind(authority, &rel, entry.kind)?

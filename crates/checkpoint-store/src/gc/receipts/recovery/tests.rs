@@ -65,93 +65,79 @@ fn run_gc(root: &Path) -> Result<crate::GcOutcome, checkpoint_format::Checkpoint
 }
 
 #[test]
-fn recovery_needs_replace_replaces_verified_and_preserves_racing_publish() {
+fn recovery_existing_pack_durability_and_racing_publish() {
     let _guard = HookGuard;
     let payload = b"recovered pack payload";
     // Use a recent timestamp inside the grace window so the fresh GC pass that
     // runs after pending recovery does not immediately sweep the recovered pack.
     let (pack_bytes, name) = encode_pack(&[(payload.as_slice(), 4_000_000_000_000)]);
 
-    // 1. Production recovery driven through NeedsReplace atomically replaces
-    //    the verified unflushable canonical pack with the synced stranded copy.
+    // 1. When an existing verified canonical pack cannot be flushed durably in
+    //    place (`FlushOutcome::Unavailable`), recovery fails closed with
+    //    `pack/existing-unverified` (reason "unsynced") and leaves the existing
+    //    pack's inode and canonical name untouched.
     {
-        let root = temp_store("replace-ok");
-        let _staged = strand_pack(&root, "gc-rec-replace-ok", &name, &pack_bytes);
+        let root = temp_store("flush-unavailable");
+        let _staged = strand_pack(&root, "gc-rec-flush-unavail", &name, &pack_bytes);
         let canonical = root.join(format!("objects/pack/{name}.pack"));
         std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
         std::fs::write(&canonical, &pack_bytes).unwrap();
         let before_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
 
-        with_test_flush_outcome(FlushOutcome::Unavailable, || run_gc(&root)).unwrap();
-
-        let after_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
-        assert_ne!(
-            before_id, after_id,
-            "NeedsReplace must install the synced recovery inode"
-        );
-        assert_eq!(std::fs::read(&canonical).unwrap(), pack_bytes);
-        assert!(root.join("gc/gc-rec-replace-ok/done.json").is_file());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    // 2. Racing publish right before promote_replace_verified: a brand-new
-    //    pack inode takes the canonical name; recovery refuses and the newly
-    //    published inode survives untouched.
-    {
-        let root = temp_store("replace-race");
-        let _staged = strand_pack(&root, "gc-rec-replace-race", &name, &pack_bytes);
-        let canonical = root.join(format!("objects/pack/{name}.pack"));
-        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
-        std::fs::write(&canonical, &pack_bytes).unwrap();
-
-        let racing_id_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let racing_id_write = std::sync::Arc::clone(&racing_id_slot);
-        let canonical_clone = canonical.clone();
-        let bytes_clone = pack_bytes.clone();
-        PRE_PROMOTE.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(move || {
-                let tmp = canonical_clone.with_extension("racer");
-                std::fs::write(&tmp, &bytes_clone).unwrap();
-                let id = checkpoint_fs::file_id(&std::fs::File::open(&tmp).unwrap()).unwrap();
-                std::fs::rename(&tmp, &canonical_clone).unwrap();
-                *racing_id_write.lock().unwrap() = Some(id);
-            }));
-        });
-
         let err = with_test_flush_outcome(FlushOutcome::Unavailable, || run_gc(&root)).unwrap_err();
         assert_eq!(err.code, "pack/existing-unverified", "{err}");
         assert_eq!(
             err.detail.get("reason").and_then(JsonValue::as_str),
-            Some("identity"),
+            Some("unsynced"),
             "{err}"
         );
-        let racing_id = racing_id_slot.lock().unwrap().expect("racer ran");
-        let survivor_id =
-            checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
+        let after_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
         assert_eq!(
-            survivor_id, racing_id,
-            "newly published pack must survive when conditional replace sees an identity change"
+            before_id, after_id,
+            "unflushable canonical pack must stay untouched at its canonical name"
         );
+        assert_eq!(std::fs::read(&canonical).unwrap(), pack_bytes);
+        assert!(!root.join("gc/gc-rec-flush-unavail/done.json").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // 3. Destination present (NeedsReplace) at check 1, removed before check 2,
-    //    then a racing publisher fills the vacancy before promote: recovery
-    //    must NOT carry replace forward from check 1; it uses promote_noreplace,
-    //    refuses, and preserves the newly published pack.
+    // 2. A read-only canonical pack is verified and flushed durably in place,
+    //    keeps its exact inode and read-only mode, and recovery closes cleanly.
     {
-        let root = temp_store("absent-at-check2");
-        let _staged = strand_pack(&root, "gc-rec-absent-check2", &name, &pack_bytes);
+        let root = temp_store("readonly-in-place");
+        let _staged = strand_pack(&root, "gc-rec-ro", &name, &pack_bytes);
         let canonical = root.join(format!("objects/pack/{name}.pack"));
         std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
         std::fs::write(&canonical, &pack_bytes).unwrap();
+        let mut perms = std::fs::metadata(&canonical).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&canonical, perms).unwrap();
+        let before_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
 
-        let canonical_for_preflight = canonical.clone();
-        AFTER_PREFLIGHT.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(move || {
-                std::fs::remove_file(&canonical_for_preflight).unwrap();
-            }));
-        });
+        run_gc(&root).expect("read-only verified canonical pack must flush in place");
+
+        let after_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
+        assert_eq!(before_id, after_id);
+        assert!(std::fs::metadata(&canonical)
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(root.join("gc/gc-rec-ro/done.json").is_file());
+        let mut rw = std::fs::metadata(&canonical).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        let _ = std::fs::set_permissions(&canonical, rw);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 3. Racing publish when canonical is absent at preflight: recovery uses
+    //    `promote_noreplace`, refuses `gc/cannot-assess`, and preserves the
+    //    newly published pack untouched.
+    {
+        let root = temp_store("racing-publish");
+        let _staged = strand_pack(&root, "gc-rec-race", &name, &pack_bytes);
+        let canonical = root.join(format!("objects/pack/{name}.pack"));
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
 
         let racing_id_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let racing_id_write = std::sync::Arc::clone(&racing_id_slot);
@@ -167,14 +153,14 @@ fn recovery_needs_replace_replaces_verified_and_preserves_racing_publish() {
             }));
         });
 
-        let err = with_test_flush_outcome(FlushOutcome::Unavailable, || run_gc(&root)).unwrap_err();
+        let err = run_gc(&root).unwrap_err();
         assert_eq!(err.code, "gc/cannot-assess", "{err}");
         let racing_id = racing_id_slot.lock().unwrap().expect("racer ran");
         let survivor_id =
             checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
         assert_eq!(
             survivor_id, racing_id,
-            "absent destination at check 2 must use no-replace and keep the racing publisher's pack"
+            "recovery promote_noreplace must keep the racing publisher's pack"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -199,7 +185,7 @@ fn recovery_needs_replace_replaces_verified_and_preserves_racing_publish() {
 }
 
 #[test]
-fn recovery_attributable_markers_and_replacing_packs() {
+fn recovery_attributable_markers_and_edge_cases() {
     use checkpoint_format::sha256_hex;
 
     let write_blob_decisions = |root: &Path, run: &str, ids: &[(&str, usize)]| {
@@ -327,58 +313,88 @@ fn recovery_attributable_markers_and_replacing_packs() {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // 2 (Item 2 — Windows replacing pack healing inside `objects/pack/`):
-    let payload = b"committed pack payload";
-    let (pack_bytes, name) = encode_pack(&[(payload.as_slice(), 4_000_000_000_000)]);
-    let replacing_name = format!("{name}.replacing-1a2b-0123456789abcdef.pack");
-
-    // 2(i): canonical absent, replacing pack present -> healed back to canonical.
+    // Item 5: a body-damaged pack stranded in `marker.pack-<name>.*.tmp` (with
+    // `pack-<name>` absent) flows into `salvage_pack` rather than wedging with
+    // `gc/cannot-assess`, salvaging its intact entries as loose objects.
     {
-        let root = temp_store("heal-replacing-restore");
-        let pack_dir = root.join("objects/pack");
-        std::fs::create_dir_all(&pack_dir).unwrap();
-        std::fs::write(pack_dir.join(&replacing_name), &pack_bytes).unwrap();
+        let root = temp_store("marker-damaged-pack-salvage");
+        let good = b"intact blob inside damaged marker pack";
+        let bad = b"corrupt blob inside damaged marker pack";
+        let good_id = sha256_hex(good);
+        let (mut pack_bytes, name) = encode_pack(&[
+            (good.as_slice(), 4_000_000_000_000),
+            (bad.as_slice(), 4_000_000_000_000),
+        ]);
+        // Corrupt only `bad`'s payload bytes while keeping header/index valid.
+        let pos = pack_bytes
+            .windows(bad.len())
+            .position(|w| w == bad)
+            .expect("locate bad payload in pack");
+        pack_bytes[pos] ^= 0xff;
 
-        run_gc(&root).expect("heal_replacing_packs must restore absent canonical pack");
-        assert!(!pack_dir.join(&replacing_name).exists());
+        let dir = root.join("gc/gc-marker-salvage");
+        std::fs::create_dir_all(dir.join("removals")).unwrap();
+        std::fs::write(
+            dir.join("packs.jsonl"),
+            format!(
+                r#"{{"pack":"{name}","record_type":"checkpoint-gc-pack","run":"gc-marker-salvage"}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("removals")
+                .join(format!("marker.pack-{name}.1a2b-0123456789abcdef.tmp")),
+            &pack_bytes,
+        )
+        .unwrap();
+
+        let outcome = run_gc(&root).expect("body-damaged pack marker must salvage, not wedge");
+        assert!(dir.join("done.json").is_file());
+        assert!(
+            dir.join(format!("salvage-{name}.json")).is_file(),
+            "salvage receipt must be written for damaged marker pack"
+        );
+        assert!(
+            outcome.payload.get("pack_salvage").is_some(),
+            "outcome must report pack_salvage"
+        );
+        let salvaged_good = root.join("objects").join(&good_id[..2]).join(&good_id);
         assert_eq!(
-            std::fs::read(pack_dir.join(format!("{name}.pack"))).unwrap(),
-            pack_bytes
+            std::fs::read(&salvaged_good).unwrap(),
+            good,
+            "intact entry in body-damaged marker pack must be salvaged as loose object"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // 2(ii): both canonical (valid) and replacing pack present -> replacing cleaned.
-    {
-        let root = temp_store("heal-replacing-clean");
-        let pack_dir = root.join("objects/pack");
-        std::fs::create_dir_all(&pack_dir).unwrap();
-        std::fs::write(pack_dir.join(format!("{name}.pack")), &pack_bytes).unwrap();
-        std::fs::write(pack_dir.join(&replacing_name), &pack_bytes).unwrap();
+    // Item 9b: a displaced 0-byte empty blob (`e3b0...`) with `blob-e3b0...`
+    // absent (including Windows's two 0-byte markers: pre-swap marker +
+    // moved-aside empty blob) is restored cleanly as `b""`.
+    for marker_count in [1usize, 2usize] {
+        let root = temp_store(&format!("empty-blob-{marker_count}"));
+        let empty_id = sha256_hex(b"");
+        let dir = write_blob_decisions(&root, "gc-empty-blob", &[(&empty_id, 0)]);
+        for idx in 0..marker_count {
+            std::fs::write(
+                dir.join("removals").join(format!(
+                    "marker.blob-{empty_id}.1a2b-0123456789abcd0{idx}.tmp"
+                )),
+                b"",
+            )
+            .unwrap();
+        }
 
-        run_gc(&root).expect("heal_replacing_packs must clean redundant replacing pack");
-        assert!(!pack_dir.join(&replacing_name).exists());
+        run_gc(&root).expect("displaced empty blob marker must restore cleanly");
+        assert!(dir.join("done.json").is_file());
+        let restored = root.join("objects").join(&empty_id[..2]).join(&empty_id);
         assert_eq!(
-            std::fs::read(pack_dir.join(format!("{name}.pack"))).unwrap(),
-            pack_bytes
+            std::fs::read(&restored).unwrap(),
+            b"",
+            "displaced empty blob must be restored (marker_count={marker_count})"
         );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    // 2(iii): canonical corrupt, replacing pack present -> refuses and preserves replacing pack.
-    {
-        let root = temp_store("heal-replacing-corrupt");
-        let pack_dir = root.join("objects/pack");
-        std::fs::create_dir_all(&pack_dir).unwrap();
-        std::fs::write(pack_dir.join(format!("{name}.pack")), b"truncated").unwrap();
-        std::fs::write(pack_dir.join(&replacing_name), &pack_bytes).unwrap();
-
-        let err = run_gc(&root).unwrap_err();
-        assert_eq!(err.code, "pack/existing-unverified", "{err}");
-        assert_eq!(
-            std::fs::read(pack_dir.join(&replacing_name)).unwrap(),
-            pack_bytes,
-            "replacing pack must stay intact when canonical fails verification"
+        assert!(
+            !dir.join("swept.jsonl").exists(),
+            "restored empty blob must not receive a false swept row"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -152,6 +152,16 @@ pub enum ReplaceVerified {
     IdentityChangedSourceUncertain,
 }
 
+/// Outcome of [`DirHandle::sync_file_verified`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncVerified {
+    /// Confirmed `(dir, name)` still denotes regular file `expected_id` and
+    /// flushed it durably to storage.
+    Synced,
+    /// `(dir, name)` vanished, became non-regular, or changed `FileId`.
+    IdentityChanged,
+}
+
 /// What the filesystem says about replacing or deleting one direct child right
 /// now, asked WITHOUT changing it (Windows only; PR #3 review, F1c). The same
 /// facts that would make the real delete or replace fail part way through a
@@ -753,6 +763,46 @@ pub trait DirHandle: Sized {
         ))
     }
 
+    /// Flush `(self, name)` durably to storage ONLY while it still denotes
+    /// regular file `expected_id`.
+    ///
+    /// On Unix, `fsync` works on a read-only descriptor (falling back to a
+    /// verified write handle if a filesystem rejects read-only `fsync`). On
+    /// Windows (`WinDir`), `FlushFileBuffers` requires write access; if the
+    /// verified file carries `FILE_ATTRIBUTE_READONLY`, `WinDir` clears it
+    /// through the verified handle, flushes via a verified write handle, and
+    /// restores `FILE_ATTRIBUTE_READONLY` on that handle before returning.
+    fn sync_file_verified(&self, name: &OsStr, expected_id: FileId) -> io::Result<SyncVerified> {
+        let file = match self.open_file(name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(SyncVerified::IdentityChanged);
+            }
+            Err(e) if is_nofollow_or_dir(&e) => return Ok(SyncVerified::IdentityChanged),
+            Err(e) => return Err(e),
+        };
+        if !file.metadata()?.is_file() || file_id(&file)? != expected_id {
+            return Ok(SyncVerified::IdentityChanged);
+        }
+        if crate::sync_regular_file(&file).is_ok() {
+            return Ok(SyncVerified::Synced);
+        }
+        drop(file);
+        let writable = match self.open_file_write(name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(SyncVerified::IdentityChanged);
+            }
+            Err(e) if is_nofollow_or_dir(&e) => return Ok(SyncVerified::IdentityChanged),
+            Err(e) => return Err(e),
+        };
+        if !writable.metadata()?.is_file() || file_id(&writable)? != expected_id {
+            return Ok(SyncVerified::IdentityChanged);
+        }
+        crate::sync_regular_file(&writable)?;
+        Ok(SyncVerified::Synced)
+    }
+
     /// Best-effort removal of a direct child file (staging cleanup, and the
     /// unlink-for-replace half of [`RootedDir::create_symlink`](crate::RootedDir::create_symlink)).
     /// Removes the NAME, never a target: a symlink is unlinked as a link
@@ -890,6 +940,17 @@ impl std::fmt::Display for PlatformGap {
 }
 
 impl std::error::Error for PlatformGap {}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_nofollow_or_dir(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::IsADirectory
+        || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_nofollow_or_dir(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::IsADirectory
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod exchange;

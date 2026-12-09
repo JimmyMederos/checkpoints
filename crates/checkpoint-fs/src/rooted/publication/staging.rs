@@ -237,47 +237,54 @@ fn stage_file(
     Ok(staged)
 }
 
-/// Unlink `(dir, name)` ONLY after confirming no-follow that it still denotes
-/// `owned`'s exact regular-file inode. Never unlinks a foreign or displaced file.
+/// Unlink `(dir, name)` after confirming no-follow that it still denotes
+/// `owned`'s regular-file inode.
+///
+/// On Windows, removal is handle-pinned (`open_entry_for_removal` +
+/// `remove_opened_file`) with no path-reopen gap. On Unix, POSIX has no
+/// unlink-by-fd syscall, so a narrow window remains between the `fstat`
+/// identity check and `unlinkat` (narrowed by the private staging name inside
+/// a locked store directory).
 pub(super) fn remove_if_owned<D: DirHandle>(dir: &D, name: &OsStr, owned: &std::fs::File) {
     let Ok(expected) = crate::backend::file_id(owned) else {
         return;
     };
-    let Ok(current) = dir.open_file(name) else {
-        return;
-    };
-    let same = current.metadata().is_ok_and(|m| m.is_file())
-        && crate::backend::file_id(&current).ok() == Some(expected);
-    drop(current);
-    if same {
-        let _ = dir.remove_file(name);
+    #[cfg(windows)]
+    {
+        let Ok(current) = dir.open_entry_for_removal(name) else {
+            return;
+        };
+        if current
+            .metadata()
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            && crate::backend::file_id(&current).ok() == Some(expected)
+        {
+            let _ = dir.remove_opened_file(name, &current);
+        }
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn non_sweepable_swap_name() -> Result<String, CheckpointError> {
-    let raw = staging_name("s")?;
-    // `raw` is `s-<pid hex>-<16 hex>.tmp`; use `.keep` with a dotted label so
-    // `gc/tmp_sweep::is_engine_staging_name` never deletes a foreign file S
-    // stranded here by a crash between the two exchanges.
-    let core = raw
-        .strip_prefix("s-")
-        .and_then(|s| s.strip_suffix(".tmp"))
-        .unwrap_or(&raw);
-    Ok(format!("swap.{core}.keep"))
+    #[cfg(not(windows))]
+    {
+        let Ok(current) = dir.open_file(name) else {
+            return;
+        };
+        let same = current.metadata().is_ok_and(|m| m.is_file())
+            && crate::backend::file_id(&current).ok() == Some(expected);
+        drop(current);
+        if same {
+            let _ = dir.remove_file(name);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum PromoteMode {
     Replace,
     NoReplace,
-    ReplaceVerified(crate::backend::FileId),
 }
 
 pub(super) fn execute_promote_rename<D: DirHandle>(
     tmp_dir: &D,
     staging: &OsStr,
-    staged_file: &std::fs::File,
     dest_dir: &D,
     dest_parent_rel: &str,
     final_name: &str,
@@ -291,156 +298,5 @@ pub(super) fn execute_promote_rename<D: DirHandle>(
         PromoteMode::NoReplace => tmp_dir
             .rename_noreplace(staging, dest_dir, dest_name)
             .map_err(|e| io_err(e, "promote", dest_parent_rel)),
-        PromoteMode::ReplaceVerified(expected_id) => {
-            let source_id = crate::backend::file_id(staged_file)
-                .map_err(|e| io_err(e, "witness staged source identity", dest_parent_rel))?;
-            match tmp_dir.replace_verified(staging, dest_dir, dest_name, expected_id, source_id) {
-                Ok(crate::backend::ReplaceVerified::Replaced) => Ok(()),
-                Ok(
-                    crate::backend::ReplaceVerified::IdentityChanged
-                    | crate::backend::ReplaceVerified::IdentityChangedSourceUncertain,
-                ) => Err(checkpoint_format::error::refusal(
-                    "fs/file-identity-changed",
-                    format!(
-                        "destination {final_name:?} in {dest_parent_rel:?} changed identity \
-                         before verified replacement"
-                    ),
-                    JsonObject::from([
-                        ("path", JsonValue::from(dest_parent_rel)),
-                        ("name", JsonValue::from(final_name)),
-                    ]),
-                )),
-                Ok(crate::backend::ReplaceVerified::TargetAbsent) => Err(io_err(
-                    io::Error::from(io::ErrorKind::NotFound),
-                    "promote-replace-verified",
-                    dest_parent_rel,
-                )),
-                Err(e) => Err(io_err(e, "promote-replace-verified", dest_parent_rel)),
-            }
-        }
-    }
-}
-
-impl<'a, D: DirHandle> StagedPublication<'a, D> {
-    /// Like [`Self::promote_noreplace`], but keeps `self` alive on error so a
-    /// caller that meets a rename collision can still promote it (for example
-    /// if the existing occupant cannot be flushed durably) or discard it.
-    // The error hands the staged file back on a cold path; boxing it would
-    // only complicate every caller.
-    #[allow(clippy::result_large_err)]
-    pub fn promote_noreplace_or_keep(
-        mut self,
-        dest_parent_rel: &str,
-        final_name: &str,
-        options: PublishOptions,
-    ) -> Result<super::PublishOutcome, (CheckpointError, Self)> {
-        match self.promote_inner(
-            dest_parent_rel,
-            final_name,
-            options,
-            PromoteMode::NoReplace,
-            false,
-        ) {
-            Ok(outcome) => {
-                self.live = false;
-                Ok(outcome)
-            }
-            Err(error) => Err((error, self)),
-        }
-    }
-
-    /// Atomically replace `(dest_parent_rel, final_name)` with this staged
-    /// file ONLY while that destination still holds `expected_id`.
-    ///
-    /// Keeps `self` alive on error (such as `fs/file-identity-changed` or
-    /// `NotFound` when the verified target vanished) so the caller can decide
-    /// whether to refuse or fall back to [`Self::promote_noreplace`].
-    ///
-    /// On Linux/macOS, moves the staged file inside `tmp/` to a non-sweepable
-    /// `swap.<pid>-<hex>.keep` name before exchanging so a crash between
-    /// exchanges cannot leave a displaced foreign file under a name `tmp_sweep`
-    /// would later delete. `Drop` / `discard` only ever unlink `self.staging`
-    /// after verifying it still holds `self.staged_file`'s inode.
-    // The error hands the staged file back on a cold path; boxing it would
-    // only complicate every caller.
-    #[allow(clippy::result_large_err)]
-    pub fn promote_replace_verified(
-        mut self,
-        dest_parent_rel: &str,
-        final_name: &str,
-        expected_id: crate::backend::FileId,
-        options: PublishOptions,
-    ) -> Result<super::PublishOutcome, (CheckpointError, Self)> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let mut moved = None;
-            for _ in 0..16 {
-                let candidate = match non_sweepable_swap_name() {
-                    Ok(name) => name,
-                    Err(err) => return Err((err, self)),
-                };
-                match self.tmp_dir().rename_noreplace(
-                    OsStr::new(&self.staging),
-                    self.tmp_dir(),
-                    OsStr::new(&candidate),
-                ) {
-                    Ok(()) => {
-                        moved = Some(candidate);
-                        break;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        return Err((
-                            io_err(e, "prepare verified replacement", dest_parent_rel),
-                            self,
-                        ));
-                    }
-                }
-            }
-            let Some(swap_name) = moved else {
-                return Err((
-                    io_err(
-                        io::Error::from(io::ErrorKind::AlreadyExists),
-                        "prepare verified replacement",
-                        dest_parent_rel,
-                    ),
-                    self,
-                ));
-            };
-            self.staging = swap_name;
-        }
-        match self.promote_inner(
-            dest_parent_rel,
-            final_name,
-            options,
-            PromoteMode::ReplaceVerified(expected_id),
-            false,
-        ) {
-            Ok(outcome) => {
-                self.live = false;
-                Ok(outcome)
-            }
-            Err(error) => {
-                // If `self.staging` no longer holds `self.staged_file` (e.g.
-                // rollback failed or another file S2 landed there), disarm
-                // `live` so neither `Drop` nor `discard` touches it.
-                let still_ours = crate::backend::file_id(&self.staged_file)
-                    .ok()
-                    .and_then(|mine| {
-                        self.tmp_dir()
-                            .open_file(OsStr::new(&self.staging))
-                            .ok()
-                            .map(|cur| {
-                                cur.metadata().is_ok_and(|m| m.is_file())
-                                    && crate::backend::file_id(&cur).ok() == Some(mine)
-                            })
-                    })
-                    .unwrap_or(false);
-                if !still_ours {
-                    self.live = false;
-                }
-                Err((error, self))
-            }
-        }
     }
 }

@@ -70,6 +70,11 @@ fn run_test_after_first_exchange() {
 /// `(source, from)` only on match; otherwise exchange back immediately and
 /// confirm `(source, from)` holds our own `source_id` before allowing the
 /// caller to clean it up.
+///
+/// Note on POSIX unlink: POSIX has no unlink-by-fd syscall, so on the matched
+/// path a narrow window remains between the `fstat` identity check on
+/// `(source, from)` and `unlinkat(source, from)` (narrowed by the private
+/// random marker name inside a locked store directory).
 pub(crate) fn unix_replace_verified<D, F>(
     source: &D,
     from: &OsStr,
@@ -138,7 +143,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PlatformRootedDir, PublishOptions};
+    use crate::PlatformRootedDir;
     use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -269,139 +274,6 @@ mod tests {
                 "3(b): finish_staged_removal must preserve S2 after changed rollback"
             );
             drop(staged);
-            let _ = std::fs::remove_dir_all(&root);
-        }
-
-        // 3(a) Promote path: S1 is substituted at destination via on_pre_promote;
-        // after Exchange 1 moves S1 into tmp/swap.*.keep, destination is removed
-        // so rollback fails. Neither promote_replace_verified nor Drop/discard
-        // may unlink tmp/swap.*.keep — S1 must survive intact!
-        {
-            let root = temp_dir("prom-3a");
-            std::fs::create_dir_all(root.join("objects/pack")).unwrap();
-            let dest = root.join("objects/pack/target.pack");
-            std::fs::write(&dest, b"verified-old-pack").unwrap();
-            let expected_id = file_id(&std::fs::File::open(&dest).unwrap()).unwrap();
-
-            let authority = PlatformRootedDir::open(&root).unwrap();
-            let staged = authority
-                .stage_publication(
-                    "tmp",
-                    "pack",
-                    b"new-staged-pack",
-                    PublishOptions::ATOMIC_ONLY,
-                )
-                .unwrap();
-
-            let dest_for_pre = dest.clone();
-            let s1_bytes = b"foreign-S1-only-copy";
-            let swap_to_s1 = move || {
-                let tmp = dest_for_pre.with_extension("s1");
-                std::fs::write(&tmp, s1_bytes).unwrap();
-                std::fs::rename(&tmp, &dest_for_pre).unwrap();
-            };
-            let dest_for_hook = dest.clone();
-            let (err, returned) = with_test_after_first_exchange(
-                move || {
-                    // Remove destination between Exchange 1 and rollback so
-                    // rollback fails with ENOENT while S1 is in tmp/swap.*.keep.
-                    std::fs::remove_file(&dest_for_hook).unwrap();
-                },
-                || {
-                    staged
-                        .promote_replace_verified(
-                            "objects/pack",
-                            "target.pack",
-                            expected_id,
-                            PublishOptions {
-                                on_pre_promote: Some(&swap_to_s1),
-                                ..PublishOptions::ATOMIC_ONLY
-                            },
-                        )
-                        .unwrap_err()
-                },
-            );
-            assert_eq!(err.code, "fs/file-identity-changed", "{err}");
-            let kept_name = returned.staging_name().to_string();
-            assert!(
-                kept_name.starts_with("swap.") && kept_name.ends_with(".keep"),
-                "swap file must use non-sweepable name, got {kept_name}"
-            );
-            // Explicitly call discard() (and drop): must NEVER unlink S1!
-            returned.discard();
-            let kept_path = root.join("tmp").join(&kept_name);
-            assert_eq!(
-                std::fs::read(&kept_path).unwrap(),
-                s1_bytes,
-                "3(a): S1 must survive untouched when rollback exchange fails"
-            );
-            let _ = std::fs::remove_dir_all(&root);
-        }
-
-        // 3(b) Promote path: S1 is at destination; after Exchange 1 moves S1
-        // into tmp/swap.*.keep, S2 arrives at destination. Rollback puts S1
-        // back at destination and moves S2 into tmp/swap.*.keep. BOTH S1 and
-        // S2 must survive intact even after discard()/Drop!
-        {
-            let root = temp_dir("prom-3b");
-            std::fs::create_dir_all(root.join("objects/pack")).unwrap();
-            let dest = root.join("objects/pack/target.pack");
-            std::fs::write(&dest, b"verified-old-pack").unwrap();
-            let expected_id = file_id(&std::fs::File::open(&dest).unwrap()).unwrap();
-
-            let authority = PlatformRootedDir::open(&root).unwrap();
-            let staged = authority
-                .stage_publication(
-                    "tmp",
-                    "pack",
-                    b"new-staged-pack",
-                    PublishOptions::ATOMIC_ONLY,
-                )
-                .unwrap();
-
-            let dest_for_pre = dest.clone();
-            let s1_bytes = b"foreign-S1-only-copy";
-            let s2_bytes = b"foreign-S2-only-copy";
-            let swap_to_s1 = move || {
-                let tmp = dest_for_pre.with_extension("s1");
-                std::fs::write(&tmp, s1_bytes).unwrap();
-                std::fs::rename(&tmp, &dest_for_pre).unwrap();
-            };
-            let dest_for_hook = dest.clone();
-            let (err, returned) = with_test_after_first_exchange(
-                move || {
-                    // Plant S2 at destination between Exchange 1 and rollback.
-                    let tmp = dest_for_hook.with_extension("s2");
-                    std::fs::write(&tmp, s2_bytes).unwrap();
-                    std::fs::rename(&tmp, &dest_for_hook).unwrap();
-                },
-                || {
-                    staged
-                        .promote_replace_verified(
-                            "objects/pack",
-                            "target.pack",
-                            expected_id,
-                            PublishOptions {
-                                on_pre_promote: Some(&swap_to_s1),
-                                ..PublishOptions::ATOMIC_ONLY
-                            },
-                        )
-                        .unwrap_err()
-                },
-            );
-            assert_eq!(err.code, "fs/file-identity-changed", "{err}");
-            let kept_name = returned.staging_name().to_string();
-            returned.discard();
-            assert_eq!(
-                std::fs::read(&dest).unwrap(),
-                s1_bytes,
-                "3(b): S1 must be restored intact at destination"
-            );
-            assert_eq!(
-                std::fs::read(root.join("tmp").join(&kept_name)).unwrap(),
-                s2_bytes,
-                "3(b): S2 must survive untouched at swap path and never be unlinked"
-            );
             let _ = std::fs::remove_dir_all(&root);
         }
 

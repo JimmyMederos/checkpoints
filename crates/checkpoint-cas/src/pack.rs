@@ -667,25 +667,6 @@ pub fn pack_stem(file_name: &str) -> Option<&str> {
     raw_from_hex(stem).map(|_| stem)
 }
 
-/// `<64 lowercase hex>.replacing-<pid hex>-<16 hex>.pack` -> the `<64 hex>` stem.
-///
-/// Created inside `objects/pack/` during Windows conditional replacement so an
-/// already-verified committed pack never leaves `objects/pack/` and remains
-/// readable until the replacement takes the canonical name.
-pub fn pack_replacing_stem(file_name: &str) -> Option<&str> {
-    let rest = file_name.strip_suffix(".pack")?;
-    let (stem, suffix) = rest.split_once(".replacing-")?;
-    raw_from_hex(stem)?;
-    let (pid, random) = suffix.split_once('-')?;
-    let lower_hex = |text: &str| {
-        !text.is_empty()
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    (random.len() == 16 && lower_hex(random) && lower_hex(pid) && pid.len() <= 8).then_some(stem)
-}
-
 /// Build a complete pack file in memory from `(bytes, written_at_ms)`
 /// objects, returning `(file bytes, pack name)`. For fixtures and small
 /// rewrites; the batch writer streams instead.

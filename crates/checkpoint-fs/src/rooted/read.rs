@@ -108,6 +108,27 @@ impl<D: DirHandle> RootedDir<D> {
         self.open_regular_file_with(rel, true)
     }
 
+    /// Flush the regular file at `rel` durably to storage ONLY while it still
+    /// denotes `expected_id`.
+    ///
+    /// On Windows, if the verified file carries `FILE_ATTRIBUTE_READONLY`,
+    /// clears read-only through the verified handle, flushes via a verified
+    /// write handle, and restores `FILE_ATTRIBUTE_READONLY` on that handle
+    /// before returning — keeping the file in place at its canonical name.
+    pub fn sync_regular_file_verified(
+        &self,
+        rel: &str,
+        expected_id: crate::backend::FileId,
+    ) -> Result<crate::backend::SyncVerified, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        self.revalidate_binding()?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(crate::backend::SyncVerified::IdentityChanged);
+        };
+        dir.sync_file_verified(OsStr::new(last), expected_id)
+            .map_err(|e| io_err(e, "sync verified file", rel))
+    }
+
     fn open_regular_file_with(
         &self,
         rel: &str,

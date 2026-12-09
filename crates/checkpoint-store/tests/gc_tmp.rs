@@ -219,26 +219,26 @@ fn hard_linked_stale_staging_file_keeps_outside_copy_intact() {
 }
 
 #[test]
-fn non_sweepable_swap_keep_file_is_never_deleted_by_tmp_sweep() {
+fn leftover_tmp_sweep_removal_marker_is_reclaimed_and_foreign_marker_is_kept() {
     let root = support::fixture();
     let tmp = root.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    let keep_name = "swap.1a2b-0123456789abcdef.keep";
-    let keep_path = tmp.join(keep_name);
-    let foreign = b"foreign file S stranded between exchanges";
-    std::fs::write(&keep_path, foreign).unwrap();
+    let swept_marker = "marker.swept-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp";
+    let foreign_marker = "marker.other-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp";
+    std::fs::write(tmp.join(swept_marker), b"").unwrap();
+    std::fs::write(tmp.join(foreign_marker), b"foreign").unwrap();
 
     let outcome = gc(&root, true, FAR_FUTURE);
-    if let Some(report) = cleanup(&outcome.payload) {
-        assert!(
-            !names(report).contains(&keep_name.to_string()),
-            "swap.*.keep must never be selected by tmp_sweep"
-        );
-    }
+    let report = cleanup(&outcome.payload).expect("sweep reclaims its own stale removal marker");
+    assert_eq!(names(report), vec![swept_marker.to_string()]);
+    assert!(
+        !tmp.join(swept_marker).exists(),
+        "stale marker.swept-*.tmp leftover must be reclaimed"
+    );
     assert_eq!(
-        std::fs::read(&keep_path).unwrap(),
-        foreign,
-        "tmp_sweep must never delete a non-sweepable swap.*.keep file"
+        std::fs::read(tmp.join(foreign_marker)).unwrap(),
+        b"foreign",
+        "markers not owned by tmp_sweep must not be deleted"
     );
     std::fs::remove_dir_all(root).unwrap();
 }

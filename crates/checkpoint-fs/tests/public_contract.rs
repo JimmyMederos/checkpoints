@@ -317,3 +317,44 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
     }
     let _ = promote_noreplace_compiles;
 }
+
+#[test]
+fn removal_marker_name_contract_is_exact() {
+    use checkpoint_fs::{is_removal_marker_name, parse_removal_marker_name};
+
+    let blob_target = format!("blob-{}", "a".repeat(64));
+    let attributable = format!("marker.{blob_target}.1a2b-0123456789abcdef.tmp");
+    assert_eq!(
+        parse_removal_marker_name(&attributable),
+        Some(Some(blob_target.as_str()))
+    );
+    assert!(is_removal_marker_name(&attributable));
+
+    let swept_target = "swept-1a2b-0123456789abcdef.tmp";
+    let swept_marker = format!("marker.{swept_target}.1a2b-fedcba9876543210.tmp");
+    assert_eq!(
+        parse_removal_marker_name(&swept_marker),
+        Some(Some(swept_target))
+    );
+    assert!(is_removal_marker_name(&swept_marker));
+
+    let fallback = "marker-1a2b-0123456789abcdef.tmp";
+    assert_eq!(parse_removal_marker_name(fallback), Some(None));
+    assert!(is_removal_marker_name(fallback));
+
+    for rejected in [
+        "marker..1a2b-0123456789abcdef.tmp",
+        "marker.blob-abc.1a2b-short.tmp",
+        "marker.blob-abc.1a2b-0123456789ABCDEF.tmp",
+        "marker-1a2b-0123456789abcdef.keep",
+        "other.blob-abc.1a2b-0123456789abcdef.tmp",
+        "swept-1a2b-0123456789abcdef.tmp",
+    ] {
+        assert_eq!(
+            parse_removal_marker_name(rejected),
+            None,
+            "must reject {rejected:?}"
+        );
+        assert!(!is_removal_marker_name(rejected));
+    }
+}

@@ -1,4 +1,4 @@
-//! Verification and durability flushing for an existing entry at
+//! Verification and in-place durability flushing for an existing entry at
 //! `objects/pack/<name>.pack` before reusing it on pack publication or GC
 //! recovery.
 
@@ -6,32 +6,19 @@
 use checkpoint_cas::pack::PACK_DIR;
 use checkpoint_cas::pack::{hex_from_raw, PackError, PackFile, RawHash};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{FileId, PlatformRootedDir};
+use checkpoint_fs::{FileId, PlatformRootedDir, SyncVerified};
 
-/// Result of verifying an existing regular file at `objects/pack/<name>.pack`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExistingPackSync {
-    /// Verified regular file, flushed durably to disk, and identity-confirmed.
-    Synced,
-    /// Verified regular file with exact identity [`FileId`], confirmed still at
-    /// the destination after flushing failed in place (for example on Windows
-    /// when a write-capable handle for `FlushFileBuffers` cannot be opened);
-    /// the caller may replace ONLY this verified inode via conditional
-    /// identity-pinned replace (`promote_replace_verified`).
-    NeedsReplace(FileId),
-}
-
-/// Outcome of attempting to flush an already-verified existing pack file.
+/// Outcome of attempting to flush an already-verified existing pack file in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlushOutcome {
-    /// The verified inode was flushed durably to storage.
+    /// The verified inode was flushed durably to storage in place.
     Flushed,
-    /// Flushing could not be performed on the verified inode (e.g. write-open
-    /// refused); the caller may conditionally replace the verified inode ONLY
-    /// after the final identity re-check still confirms it is at the name.
+    /// Flushing could not be confirmed durable on the verified inode (for
+    /// example an ACL-denied write handle or I/O error). Callers fail closed
+    /// and leave the existing pack untouched at its canonical name.
     Unavailable,
     /// The destination vanished, became non-regular, or changed `FileId`
-    /// between verification and flush. Never means replace — must refuse.
+    /// between verification and flush. Must refuse.
     IdentityChanged,
 }
 
@@ -52,14 +39,6 @@ pub(crate) fn with_test_flush_outcome<T>(outcome: FlushOutcome, run: impl FnOnce
     let prev = TEST_FLUSH_OVERRIDE.with(|cell| cell.replace(Some(outcome)));
     let _guard = Reset(prev);
     run()
-}
-
-pub(crate) fn refuse_existing_pack_identity(
-    rel: &str,
-    pack_name: &str,
-    detail: &str,
-) -> CheckpointError {
-    refuse_existing_pack(rel, pack_name, "identity", detail.to_string())
 }
 
 fn refuse_existing_pack(
@@ -86,26 +65,26 @@ fn refuse_existing_pack(
     )
 }
 
-/// Verify an existing entry at `rel` (`objects/pack/<pack_name>.pack`) before
-/// trusting it:
+/// Verify an existing entry at `rel` (`objects/pack/<pack_name>.pack`) and
+/// make it durable in place before reusing it:
 ///
 /// 1. Open no-follow as a regular file through the held store authority.
 /// 2. Validate header, version, footer, index checksum, entry ranges, and name
 ///    binding (`PackFile::open`).
 /// 3. Stream-verify every entry header and payload SHA-256 (`PackFile::verify_body`).
 /// 4. Confirm every hash in `required` is present in the index.
-/// 5. Flush the file through a handle that allows `sync_all` (`FlushFileBuffers`
-///    needs write access on Windows). An identity mismatch before flush refuses
-///    `pack/existing-unverified` (never triggers replacement).
-/// 6. Re-witness the entry's identity and root binding on EVERY return path —
-///    both `Synced` and `NeedsReplace(verified_id)` confirm `verified_id` is
-///    still at `rel`.
+/// 5. Flush the verified inode durably in place (`sync_regular_file_verified`,
+///    which on Windows clears `FILE_ATTRIBUTE_READONLY` on the verified handle,
+///    calls `FlushFileBuffers` through a verified write handle, and restores
+///    the attribute). If durability cannot be confirmed, fail closed and leave
+///    the existing pack untouched at its canonical name.
+/// 6. Re-witness the entry's identity and root binding on EVERY return path.
 pub(crate) fn verify_existing_pack_file(
     root: &PlatformRootedDir,
     rel: &str,
     pack_name: &str,
     required: &[RawHash],
-) -> Result<ExistingPackSync, CheckpointError> {
+) -> Result<(), CheckpointError> {
     verify_existing_pack_with_flush(root, rel, pack_name, required, flush_existing_pack)
 }
 
@@ -115,7 +94,7 @@ pub(super) fn verify_existing_pack_with_flush<F>(
     pack_name: &str,
     required: &[RawHash],
     flush: F,
-) -> Result<ExistingPackSync, CheckpointError>
+) -> Result<(), CheckpointError>
 where
     F: FnOnce(&PlatformRootedDir, &str, &PackFile, FileId) -> FlushOutcome,
 {
@@ -156,18 +135,15 @@ where
             ));
         }
     }
-    let flushed = match flush(root, rel, &pack, verified_id) {
-        FlushOutcome::Flushed => true,
-        FlushOutcome::Unavailable => false,
-        FlushOutcome::IdentityChanged => {
-            return Err(refuse(
-                "identity",
-                "existing pack entry changed identity before flush".to_string(),
-            ));
-        }
-    };
+    let flush_outcome = flush(root, rel, &pack, verified_id);
+    if flush_outcome == FlushOutcome::IdentityChanged {
+        return Err(refuse(
+            "identity",
+            "existing pack entry changed identity before flush".to_string(),
+        ));
+    }
     #[cfg(target_os = "macos")]
-    if flushed {
+    if flush_outcome == FlushOutcome::Flushed {
         root.sync_ancestor_directories(PACK_DIR)?;
     }
     let fresh = match root.open_regular_file(rel) {
@@ -192,21 +168,18 @@ where
         ));
     }
     root.revalidate_binding()?;
-    if flushed {
-        Ok(ExistingPackSync::Synced)
-    } else {
-        Ok(ExistingPackSync::NeedsReplace(verified_id))
+    match flush_outcome {
+        FlushOutcome::Flushed => Ok(()),
+        FlushOutcome::Unavailable => Err(refuse(
+            "unsynced",
+            "existing pack verified intact but could not be flushed durably in place; left untouched at its canonical name"
+                .to_string(),
+        )),
+        FlushOutcome::IdentityChanged => unreachable!(),
     }
 }
 
-/// Flush the verified pack file through a handle that permits `sync_all`.
-///
-/// On Unix, `fsync` works on the already-held read-only descriptor (falling
-/// back to a write-open handle if a filesystem refuses `fsync` on read-only).
-/// On Windows, `FlushFileBuffers` requires `GENERIC_WRITE`, so we open a
-/// no-follow write handle through the held authority, confirm it names the
-/// exact verified inode (returning `IdentityChanged` if another inode took the
-/// name), and flush it.
+/// Flush the verified pack file durably in place through the held authority.
 fn flush_existing_pack(
     root: &PlatformRootedDir,
     rel: &str,
@@ -223,20 +196,9 @@ fn flush_existing_pack(
     }
     #[cfg(not(unix))]
     let _ = pack;
-    match root.open_regular_file_write(rel) {
-        Ok(Some(writable)) => match checkpoint_fs::file_id(&writable) {
-            Ok(id) if id != verified_id => FlushOutcome::IdentityChanged,
-            Ok(_) => {
-                if writable.sync_all().is_ok() {
-                    FlushOutcome::Flushed
-                } else {
-                    FlushOutcome::Unavailable
-                }
-            }
-            Err(_) => FlushOutcome::Unavailable,
-        },
-        Ok(None) => FlushOutcome::IdentityChanged,
-        Err(err) if err.code == "fs/type-mismatch" => FlushOutcome::IdentityChanged,
+    match root.sync_regular_file_verified(rel, verified_id) {
+        Ok(SyncVerified::Synced) => FlushOutcome::Flushed,
+        Ok(SyncVerified::IdentityChanged) => FlushOutcome::IdentityChanged,
         Err(_) => FlushOutcome::Unavailable,
     }
 }

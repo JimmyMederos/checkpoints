@@ -36,7 +36,6 @@ pub(crate) fn recover_pending_transitions(
     pending: &[PendingRun],
     now: f64,
 ) -> Result<Vec<JsonValue>, CheckpointError> {
-    markers::heal_replacing_packs(authority)?;
     if pending.is_empty() {
         return Ok(Vec::new());
     }
@@ -116,13 +115,8 @@ pub(crate) fn recover_pending_transitions(
             }
         }
         let removals_rel = format!("gc/{}/removals", run.run);
-        let stranded_markers = markers::scan_removals_and_markers(
-            authority,
-            &run.run,
-            &removals_rel,
-            &expected,
-            "contains",
-        )?;
+        let mut scanned =
+            markers::scan_removals_and_markers(authority, &run.run, &removals_rel, &expected)?;
         for decision in &run.decisions {
             if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
                 continue;
@@ -142,45 +136,46 @@ pub(crate) fn recover_pending_transitions(
                 _ => continue,
             };
             let staged_rel = transition_rel(&run.run, kind, id);
-            let (source_rel, bytes) = match authority.read_file_bounded(&staged_rel, budget)? {
-                Some(bytes) => (staged_rel, bytes),
+            let bytes = match authority.read_file_bounded(&staged_rel, budget)? {
+                Some(bytes) => {
+                    if bytes.is_empty() {
+                        finished_loose
+                            .entry(run_index)
+                            .or_default()
+                            .insert((kind.to_string(), id.to_string()));
+                        continue;
+                    }
+                    let valid = match kind {
+                        "blob" => checkpoint_format::sha256_hex(&bytes) == id,
+                        "record" => std::str::from_utf8(&bytes)
+                            .ok()
+                            .and_then(|text| checkpoint_format::records::decode_record(text).ok())
+                            .is_some_and(|record| record.id().as_str() == id),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(refusal(
+                            "gc/cannot-assess",
+                            "a stranded removal transition does not match its claimed content address",
+                            JsonObject::from([
+                                ("kind", JsonValue::from(kind)),
+                                ("id", JsonValue::from(id)),
+                                ("path", JsonValue::from(staged_rel)),
+                            ]),
+                        ));
+                    }
+                    bytes
+                }
                 None => {
                     let target_key = format!("{kind}-{id}");
-                    let Some(marker_rel) = stranded_markers.get(&target_key) else {
+                    let Some((_, bytes)) = scanned.stranded_objects.remove(&target_key) else {
                         continue;
                     };
-                    let Some(bytes) = authority.read_file_bounded(marker_rel, budget)? else {
-                        continue;
-                    };
-                    (marker_rel.clone(), bytes)
+                    // Already bounded-read and content-address-verified once in
+                    // `scan_removals_and_markers` (including the 0-byte empty blob).
+                    bytes
                 }
             };
-            if bytes.is_empty() {
-                finished_loose
-                    .entry(run_index)
-                    .or_default()
-                    .insert((kind.to_string(), id.to_string()));
-                continue;
-            }
-            let valid = match kind {
-                "blob" => checkpoint_format::sha256_hex(&bytes) == id,
-                "record" => std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| checkpoint_format::records::decode_record(text).ok())
-                    .is_some_and(|record| record.id().as_str() == id),
-                _ => false,
-            };
-            if !valid {
-                return Err(refusal(
-                    "gc/cannot-assess",
-                    "a stranded removal transition does not match its claimed content address",
-                    JsonObject::from([
-                        ("kind", JsonValue::from(kind)),
-                        ("id", JsonValue::from(id)),
-                        ("path", JsonValue::from(source_rel)),
-                    ]),
-                ));
-            }
             crate::seam::pause_point("gc:transition-validated-before-restore");
             match restore_plan.get(&rel) {
                 // Another pending run stranded the same object: one restore.
@@ -203,51 +198,50 @@ pub(crate) fn recover_pending_transitions(
         for pack in &run.packs {
             let name = &pack.name;
             let staged_rel = pack_transition_rel(&run.run, name);
-            let (source_rel, staged) = match authority.open_regular_file(&staged_rel)? {
-                Some(file) => (staged_rel, file),
+            let (source_rel, opened) = match authority.open_regular_file(&staged_rel)? {
+                Some(staged) => {
+                    let len = staged
+                        .metadata()
+                        .map_err(|e| checkpoint_fs::error::io(e, "fstat", &staged_rel))?
+                        .len();
+                    if len == 0 {
+                        // Finished (0-byte marker) transition: nothing to put back,
+                        // but record the dropped objects so recovery preserves their
+                        // swept provenance.
+                        if !pack.dropped.is_empty() {
+                            finished_packs
+                                .entry(run_index)
+                                .or_default()
+                                .extend(pack.dropped.iter().cloned());
+                        }
+                        continue;
+                    }
+                    // A stranded old pack is put back only if it still is exactly
+                    // the pack it claims to be (its index hashes to its name; its
+                    // body is checked against that index below).
+                    let opened = staged.try_clone().ok().and_then(|handle| {
+                        checkpoint_cas::pack::PackFile::open(name.clone(), handle).ok()
+                    });
+                    let Some(opened) = opened else {
+                        return Err(refusal(
+                            "gc/cannot-assess",
+                            "a stranded removal transition does not match its claimed pack",
+                            JsonObject::from([
+                                ("pack", JsonValue::from(name.as_str())),
+                                ("path", JsonValue::from(staged_rel)),
+                            ]),
+                        ));
+                    };
+                    (staged_rel, opened)
+                }
                 None => {
                     let target_key = format!("pack-{name}");
-                    let Some(marker_rel) = stranded_markers.get(&target_key) else {
+                    let Some((marker_rel, opened)) = scanned.stranded_packs.remove(&target_key)
+                    else {
                         continue;
                     };
-                    let Some(file) = authority.open_regular_file(marker_rel)? else {
-                        continue;
-                    };
-                    (marker_rel.clone(), file)
+                    (marker_rel, opened)
                 }
-            };
-            let len = staged
-                .metadata()
-                .map_err(|e| checkpoint_fs::error::io(e, "fstat", &source_rel))?
-                .len();
-            if len == 0 {
-                // Finished (0-byte marker) transition: nothing to put back, but
-                // record the dropped objects so recovery preserves their
-                // swept provenance.
-                if !pack.dropped.is_empty() {
-                    finished_packs
-                        .entry(run_index)
-                        .or_default()
-                        .extend(pack.dropped.iter().cloned());
-                }
-                continue;
-            }
-            // A stranded old pack is put back only if it still is exactly
-            // the pack it claims to be (its index hashes to its name; its
-            // body is checked against that index below).
-            let opened = staged
-                .try_clone()
-                .ok()
-                .and_then(|handle| checkpoint_cas::pack::PackFile::open(name.clone(), handle).ok());
-            let Some(opened) = opened else {
-                return Err(refusal(
-                    "gc/cannot-assess",
-                    "a stranded removal transition does not match its claimed pack",
-                    JsonObject::from([
-                        ("pack", JsonValue::from(name.as_str())),
-                        ("path", JsonValue::from(source_rel)),
-                    ]),
-                ));
             };
             crate::seam::pause_point("gc:transition-validated-before-restore");
             pack_candidates
@@ -259,12 +253,12 @@ pub(crate) fn recover_pending_transitions(
                     pack: opened,
                 });
         }
-        let _ = markers::scan_removals_and_markers(
+        markers::verify_no_new_removals_or_markers(
             authority,
             &run.run,
             &removals_rel,
             &expected,
-            "gained",
+            &scanned,
         )?;
     }
     // The pack's NAME commits only to its index; the index commits to every
@@ -293,25 +287,17 @@ pub(crate) fn recover_pending_transitions(
                 .iter()
                 .map(|entry| entry.hash)
                 .collect();
-            match crate::publish::verify_existing_pack_file(
+            crate::publish::verify_existing_pack_file(
                 authority,
                 &rel,
                 &candidates[0].pack.name,
                 &required,
-            )? {
-                crate::publish::ExistingPackSync::Synced => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if let Some((parent, _)) = rel.rsplit_once('/') {
-                        reused_parents.insert(parent.to_string());
-                    }
-                    continue;
-                }
-                crate::publish::ExistingPackSync::NeedsReplace(_) => {
-                    // Do not carry a replace decision forward: the publish step
-                    // below re-checks the destination fresh and only replaces
-                    // an inode verified at that step.
-                }
+            )?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                reused_parents.insert(parent.to_string());
             }
+            continue;
         }
         if let Some(at) = candidates
             .iter()
@@ -398,7 +384,6 @@ pub(crate) fn recover_pending_transitions(
     for (rel, chosen) in pack_restore_plan {
         let staged_rel = chosen.staged_rel;
         let chosen = chosen.pack;
-        let mut replace_verified_id = None;
         if authority.metadata(&rel)?.is_some() {
             let required: Vec<checkpoint_cas::pack::RawHash> = chosen
                 .index
@@ -406,23 +391,12 @@ pub(crate) fn recover_pending_transitions(
                 .iter()
                 .map(|entry| entry.hash)
                 .collect();
-            match crate::publish::verify_existing_pack_file(
-                authority,
-                &rel,
-                &chosen.name,
-                &required,
-            )? {
-                crate::publish::ExistingPackSync::Synced => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if let Some((parent, _)) = rel.rsplit_once('/') {
-                        reused_parents.insert(parent.to_string());
-                    }
-                    continue;
-                }
-                crate::publish::ExistingPackSync::NeedsReplace(verified_id) => {
-                    replace_verified_id = Some(verified_id);
-                }
+            crate::publish::verify_existing_pack_file(authority, &rel, &chosen.name, &required)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                reused_parents.insert(parent.to_string());
             }
+            continue;
         }
         // Copy from the handle that was verified, never the name again.
         let mut source = &chosen.file;
@@ -445,33 +419,36 @@ pub(crate) fn recover_pending_transitions(
         std::io::copy(&mut source, &mut sink)
             .map_err(|e| checkpoint_fs::error::io(e, "copy stranded pack", &staged_rel))?;
         staged.sync_file()?;
+        let map_exists = |error: CheckpointError| {
+            if is_already_exists_code(error.code) {
+                refusal(
+                    "gc/cannot-assess",
+                    "the canonical address was recreated during atomic GC recovery",
+                    JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+                )
+            } else {
+                error
+            }
+        };
         #[cfg(test)]
         {
             let hook = tests::take_pre_promote();
             let hook_ref = hook.as_deref();
-            promote_recovered_pack(
-                staged,
-                parent,
-                name,
-                &rel,
-                &chosen.name,
-                replace_verified_id,
-                PublishOptions {
-                    on_pre_promote: hook_ref,
-                    ..PublishOptions::DURABLE
-                },
-            )?;
+            staged
+                .promote_noreplace(
+                    parent,
+                    name,
+                    PublishOptions {
+                        on_pre_promote: hook_ref,
+                        ..PublishOptions::DURABLE
+                    },
+                )
+                .map_err(map_exists)?;
         }
         #[cfg(not(test))]
-        promote_recovered_pack(
-            staged,
-            parent,
-            name,
-            &rel,
-            &chosen.name,
-            replace_verified_id,
-            PublishOptions::DURABLE,
-        )?;
+        staged
+            .promote_noreplace(parent, name, PublishOptions::DURABLE)
+            .map_err(map_exists)?;
         crate::seam::pause_point("gc:recovery-target-published");
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -639,9 +616,7 @@ fn present_packed_hashes(
             )
         })?;
         let rel = format!("{dir}/{name}");
-        let Some(stem) = checkpoint_cas::pack::pack_stem(name)
-            .or_else(|| checkpoint_cas::pack::pack_replacing_stem(name))
-        else {
+        let Some(stem) = checkpoint_cas::pack::pack_stem(name) else {
             return Err(refusal(
                 "gc/cannot-assess",
                 "objects/pack contains an unrecognized entry during recovery",
@@ -830,60 +805,7 @@ pub(super) fn is_already_exists_code(code: &str) -> bool {
     )
 }
 
-fn is_not_found_error(error: &CheckpointError) -> bool {
-    error.kind == checkpoint_format::ErrorKind::Io
-        && matches!(error.code, "ENOENT" | "NotFound" | "ERROR_FILE_NOT_FOUND")
-}
-
 mod markers;
-
-fn promote_recovered_pack(
-    staged: checkpoint_fs::StagedPublication<'_, checkpoint_fs::PlatformDir>,
-    parent: &str,
-    name: &str,
-    rel: &str,
-    pack_name: &str,
-    replace_verified_id: Option<checkpoint_fs::FileId>,
-    options: PublishOptions<'_>,
-) -> Result<(), CheckpointError> {
-    let map_exists = |error: CheckpointError| {
-        if is_already_exists_code(error.code) {
-            refusal(
-                "gc/cannot-assess",
-                "the canonical address was recreated during atomic GC recovery",
-                JsonObject::from([("path", JsonValue::from(rel))]),
-            )
-        } else {
-            error
-        }
-    };
-    if let Some(verified_id) = replace_verified_id {
-        match staged.promote_replace_verified(parent, name, verified_id, options) {
-            Ok(_) => Ok(()),
-            Err((error, staged)) if error.code == "fs/file-identity-changed" => {
-                staged.discard();
-                Err(crate::publish::refuse_existing_pack_identity(
-                    rel,
-                    pack_name,
-                    "existing pack entry changed identity before recovery replacement",
-                ))
-            }
-            Err((error, staged)) if is_not_found_error(&error) => staged
-                .promote_noreplace(parent, name, PublishOptions::DURABLE)
-                .map(|_| ())
-                .map_err(map_exists),
-            Err((error, staged)) => {
-                staged.discard();
-                Err(error)
-            }
-        }
-    } else {
-        staged
-            .promote_noreplace(parent, name, options)
-            .map(|_| ())
-            .map_err(map_exists)
-    }
-}
 
 #[cfg(test)]
 mod tests;

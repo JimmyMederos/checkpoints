@@ -511,29 +511,6 @@ fn reader_accepts_pack_at_writer_max_entries() {
 }
 
 #[test]
-fn replacing_pack_in_objects_pack_remains_readable() {
-    use checkpoint_cas::pack::pack_replacing_stem;
-
-    let t = Temp::new();
-    let payload = b"live committed blob during windows replace";
-    let (bytes, name) = encode_pack(&[(payload.as_slice(), 100)]);
-    let replacing = format!("{name}.replacing-1a2b-0123456789abcdef.pack");
-    assert_eq!(pack_replacing_stem(&replacing), Some(name.as_str()));
-    assert_eq!(
-        pack_replacing_stem("not-hex.replacing-1a2b-0123456789abcdef.pack"),
-        None
-    );
-
-    fs::write(t.root.join(PACK_DIR).join(&replacing), &bytes).unwrap();
-    let reader = t.reader_path();
-    let set = reader.refresh_pack_set().unwrap();
-    assert_eq!(set.packs().len(), 1);
-    assert!(set.unknown.is_empty());
-    let hash = ContentHash::new(sha256_hex(payload)).unwrap();
-    assert_eq!(reader.read_bytes(&hash).unwrap(), payload);
-}
-
-#[test]
 fn read_entry_and_verify_entry_bytes_reject_u64_lengths_above_address_limit() {
     use checkpoint_cas::pack::{checked_entry_alloc_len, IndexEntry, PackFile, HEADER_LEN};
     use checkpoint_format::Sha256;

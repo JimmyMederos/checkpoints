@@ -94,8 +94,8 @@ use checkpoint_format::{
 pub mod pack;
 
 use pack::{
-    pack_replacing_stem, pack_stem, raw_from_hex, PackFile, PackSet, RawHash, UnreadablePack,
-    UnreadablePackCause, PACK_DIR,
+    pack_stem, raw_from_hex, PackFile, PackSet, RawHash, UnreadablePack, UnreadablePackCause,
+    PACK_DIR,
 };
 
 type PackLoadError = (UnreadablePackCause, String);
@@ -285,10 +285,7 @@ impl BlobReader {
         let mut unreadable = Vec::new();
         let mut unknown = Vec::new();
         for (file_name, kind) in entries {
-            let Some(stem) = pack_stem(&file_name)
-                .or_else(|| pack_replacing_stem(&file_name))
-                .map(str::to_string)
-            else {
+            let Some(stem) = pack_stem(&file_name).map(str::to_string) else {
                 unknown.push(file_name);
                 continue;
             };

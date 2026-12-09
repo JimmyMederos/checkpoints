@@ -261,7 +261,6 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         staging::execute_promote_rename(
             self.tmp_dir(),
             OsStr::new(&self.staging),
-            &self.staged_file,
             &dest_dir,
             dest_parent_rel,
             final_name,
