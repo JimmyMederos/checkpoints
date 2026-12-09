@@ -291,6 +291,9 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                     Some(id) => format!("from the store (checkpoint {})", short(id)),
                     None => "from the store, importing the commit's tree first".to_string(),
                 },
+                Method::Git { reason } if cfg!(target_os = "macos") => {
+                    format!("private Git checkout, because {reason}")
+                }
                 Method::Git { reason } => format!("git worktree add, because {reason}"),
             },
         ));
@@ -364,6 +367,9 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                     bytes(report.bytes as f64),
                     if report.synced { ", synced" } else { "" }
                 ),
+                Method::Git { reason } if cfg!(target_os = "macos") => {
+                    format!("private Git checkout, because {reason}")
+                }
                 Method::Git { reason } => {
                     format!("git worktree add (the slow path), because {reason}")
                 }
@@ -375,6 +381,12 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             .map(|(k, v)| format!("{k} {v} ms"))
             .collect();
         lines.push(row("time", timing.join(", ")));
+        if cfg!(target_os = "macos") && report.record.torn_risk().is_some() {
+            lines.push(format!(
+                "The checkout is unsynced (restart_unknown). Run `ckpt ws verify {}`.",
+                report.record.name
+            ));
+        }
     }
     for note in &report.notes {
         lines.push(row("note", note.clone()));

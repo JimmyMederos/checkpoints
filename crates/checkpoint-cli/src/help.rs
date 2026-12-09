@@ -628,24 +628,7 @@ A command the journal marks (not reversible) cannot be undone.",
             "ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]",
             "ckpt ws new <name> --continue | --abandon",
         ],
-        about: "\
-Makes a new linked git worktree of the project's repository. The commit
-(--rev, default HEAD) is written from the store (imported once per tree)
-beside the target with an index built from it, registered with git, then
-placed with one rename: `git status` is clean at once. When a checkout could
-write anything but the committed bytes (filters, LFS, CRLF, encodings,
-symlinks off, sparse) git does the checkout instead, and says why. A new
-branch (--branch, default the name) is made at the commit; --detach makes
-none. The tree goes to --path, else the lowest free slot <project>.ws/slot-NN
-(`ckpt ws path <name>` finds it). No filter or hook runs on the fast path.
---continue finishes a stopped run, --abandon undoes it.
-A new tree is not synced to disk unless --sync (git has all of it); a run
-resumed after a restart builds it again.
---recycle takes over a RELEASED, unused workspace's tree in place (the one
-whose commit differs least), keeping what .ckptignore names (target/) warm:
-everything else in it is saved and proven, then removed, and tracked files
-are rewritten only where they differ. `ckpt ws restore <old> --to <dir>`
-brings the old files back. With nothing to recycle a fresh one is made.",
+        about: workspace::NEW_ABOUT,
         flags: &[
             ("--rev <git-rev>", "the commit to check out (default: HEAD)"),
             (
@@ -781,15 +764,7 @@ session). Exits with the command's exit code.",
         group: Group::Workspaces,
         summary: "check a workspace `ws new` made without a sync",
         usage: &["ckpt ws verify <name|id|path> [--store <dir>] [--json]"],
-        about: "\
-`ws new` does not sync a new tree by default, so a power loss soon after
-can leave a file torn while git still calls it unmodified (git compares
-stat data, not bytes). `ws list` and `ws status` flag such a workspace once
-the machine has restarted, or always where that cannot be told. This hashes
-every file git calls unmodified and watches, and compares it with the
-index. All equal: their bytes are made durable and the flag is cleared. A
-file that differs (torn, or written unseen by git) is named, nothing is
-changed, and the advice keeps its bytes aside before restoring git's.",
+        about: workspace::VERIFY_ABOUT,
         flags: &[],
         exit: "0 verified or nothing to do; 1 files differ; 3 files changed while being checked.",
         examples: &["ckpt ws verify agent-2"],

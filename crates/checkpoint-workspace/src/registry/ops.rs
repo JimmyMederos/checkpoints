@@ -275,6 +275,15 @@ impl Registry {
 
     /// [`Self::begin_create`] for a caller that already holds the store lock.
     pub fn begin_create_locked(&self, record: &Record) -> Result<(), CheckpointError> {
+        let authority = PlatformRootedDir::open(&self.store)?;
+        self.begin_create_locked_at(record, &authority)
+    }
+
+    pub(crate) fn begin_create_locked_at(
+        &self,
+        record: &Record,
+        authority: &PlatformRootedDir,
+    ) -> Result<(), CheckpointError> {
         {
             let listing = self.list()?;
             if let Some(other) = listing.records.iter().find(|r| {
@@ -324,8 +333,7 @@ impl Registry {
                     detail([("workspace_id", JsonValue::from(other.workspace_id.as_str()))]),
                 ));
             }
-            let authority = PlatformRootedDir::open(&self.store)?;
-            self.write_record(&authority, record)
+            self.write_record(authority, record)
         }
     }
 

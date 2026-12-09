@@ -61,7 +61,14 @@ fn plan_inner(
     match (&interrupted, request.resume) {
         (Some(record), Resume::No) => {
             let create = record.create.as_ref();
-            let message = if cfg!(windows) {
+            let message = if cfg!(target_os = "macos") {
+                format!(
+                    "an earlier `ws new {}` (into {}) did not finish. {}",
+                    record.name,
+                    record.path,
+                    super::INTERRUPTED_ON_MACOS,
+                )
+            } else if cfg!(windows) {
                 format!(
                     "an earlier `ws new {}` (into {}) did not finish. Windows cannot resume or \
                      undo it yet (`--continue` and `--abandon` run on Linux only); use another \
@@ -383,7 +390,7 @@ fn plan_inner(
     // recycle (no target here) keeps its registration and writes no
     // gitfile. A resume returns above, before this (it is Linux only, and
     // unchanged).
-    if with_target {
+    if with_target && !cfg!(target_os = "macos") {
         let fold_root = if target.as_os_str().is_empty() {
             project.to_path_buf()
         } else {
@@ -415,7 +422,7 @@ fn plan_inner(
         }
     }
     steps.push(("plan.tree", step.elapsed().as_millis() as u64));
-    finish_plan(
+    let plan = finish_plan(
         request,
         FinishInputs {
             started,
@@ -434,7 +441,12 @@ fn plan_inner(
             notes,
             steps,
         },
-    )
+    )?;
+    #[cfg(target_os = "macos")]
+    if with_target {
+        darwin::Creation::preflight(registry, &plan)?;
+    }
+    Ok(plan)
 }
 
 /// What [`plan_inner`] hands its last part.
@@ -681,7 +693,13 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
     {
         return (owner.state == STATE_CREATING || owner.state == crate::registry::STATE_RESTORING)
             .then(|| {
-                if cfg!(windows) {
+                if cfg!(target_os = "macos") {
+                    format!(
+                        "{} belongs to the unfinished `{verb}` of {}. Workspace recovery is unavailable on macOS.",
+                        path.display(),
+                        owner.name
+                    )
+                } else if cfg!(windows) {
                     format!(
                         "{} belongs to the unfinished `{verb}` of {}, which Windows cannot \
                          finish or undo yet",

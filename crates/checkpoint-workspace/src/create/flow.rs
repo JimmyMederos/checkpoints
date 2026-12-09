@@ -23,6 +23,40 @@ pub(super) const SEAMS: Seams = Seams {
 };
 
 impl Journal for Run<'_> {
+    #[cfg(target_os = "macos")]
+    fn check_authorities(&self, placed: bool) -> Result<(), CheckpointError> {
+        let auth = self.darwin();
+        auth.check_roots(self.registry, &self.plan)?;
+        auth.check_staging(
+            &self.staging_path(),
+            placed.then_some(self.plan.target.as_path()),
+        )?;
+        if let Some(private) = &auth.private {
+            let info = self.register_info();
+            private.assert_path_binding(
+                auth.published
+                    .as_deref()
+                    .unwrap_or(Path::new(&info.private)),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_branch_authority(&self) -> Result<(), CheckpointError> {
+        self.darwin().check_branch(&self.plan)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fresh_authorities(&self) -> Option<engine::FreshAuthorities<'_>> {
+        let auth = self.darwin();
+        Some(engine::FreshAuthorities {
+            common: &auth.common,
+            parent: auth.parent.as_ref()?,
+            staging: auth.staging.as_ref()?,
+            tree: auth.tree.as_ref()?,
+        })
+    }
     fn phase(&self) -> String {
         self.create().phase.clone()
     }
@@ -54,24 +88,34 @@ impl Journal for Run<'_> {
         // decision is the same. The record is written under the run's own
         // workspace lock, not the store lock (`update_own_creating`).
         let barrier = phase != PHASE_PLACING;
-        let (updated, ()) =
-            self.registry
-                .update_own_creating(&self.record.workspace_id, &op, barrier, |r| {
-                    if let Some(c) = r.create.as_mut() {
-                        c.phase = phase.to_string();
-                        c.boot_id = boot.clone();
-                        if let Some(info) = &register {
-                            c.register = Some(info.clone());
-                        }
+        let (updated, ()) = self.registry.update_own_creating(
+            &self.store_authority()?,
+            &self.record.workspace_id,
+            &op,
+            barrier,
+            |r| {
+                if let Some(c) = r.create.as_mut() {
+                    c.phase = phase.to_string();
+                    c.boot_id = boot.clone();
+                    if let Some(info) = &register {
+                        c.register = Some(info.clone());
                     }
-                    Ok(())
-                })?;
+                }
+                Ok(())
+            },
+        )?;
         self.record = updated;
         Ok(())
     }
 }
 
 impl Run<'_> {
+    #[cfg(target_os = "macos")]
+    pub(super) fn darwin(&self) -> &darwin::Creation {
+        self.darwin
+            .as_ref()
+            .expect("fresh run holds its Darwin authorities")
+    }
     pub(super) fn register_info(&self) -> RegisterInfo {
         self.create()
             .register
@@ -165,44 +209,73 @@ fn planned<'a>(
 
 /// The refusal of a resume that stops with everything kept.
 fn stopped(run: &Run<'_>, stop: Stop) -> CheckpointError {
-    let name = &run.record.name;
-    match stop {
-        Stop::Unanswered(why) => engine::unanswered(engine::Verb::New, &why),
-        Stop::BranchLocked(lock) => fail(
-            "ws/new-branch-locked",
-            format!(
-                "a git lock on the branch this run was creating is in the way ({}): a `git \
+    #[cfg(target_os = "macos")]
+    {
+        let reason = match stop {
+            Stop::Unanswered(why) => why,
+            Stop::BranchLocked(path) => {
+                format!("Git branch lock at {} is in the way", path.display())
+            }
+            Stop::BranchInUse(path) => {
+                format!("the Git branch is checked out at {}", path.display())
+            }
+            Stop::PlacingBlocked => format!("{} is occupied", run.plan.target.display()),
+        };
+        fail(
+            "ws/new-interrupted",
+            format!("{reason}. {}", INTERRUPTED_ON_MACOS),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let name = &run.record.name;
+        match stop {
+            Stop::Unanswered(why) => engine::unanswered(engine::Verb::New, &why),
+            Stop::BranchLocked(lock) => fail(
+                "ws/new-branch-locked",
+                format!(
+                    "a git lock on the branch this run was creating is in the way ({}): a `git \
                  update-ref` that stopped part way leaves one, and so does a git working there \
                  now, and nothing proves whose it is (H166). Nothing was changed; once it is \
                  gone, `ckpt ws new {name} --continue` goes on; `ckpt ws new {name} --abandon` \
                  lets go of this run",
-                lock.display()
+                    lock.display()
+                ),
             ),
-        ),
-        Stop::BranchInUse(other) => fail(
-            "ws/new-branch-in-use",
-            format!(
-                "branch {} is checked out in another worktree ({}); git keeps a branch to one \
+            Stop::BranchInUse(other) => fail(
+                "ws/new-branch-in-use",
+                format!(
+                    "branch {} is checked out in another worktree ({}); git keeps a branch to one \
                  worktree. Nothing was changed: `ckpt ws new {name} --abandon` lets go of this \
                  run and keeps the branch",
-                run.plan.branch.as_deref().unwrap_or(""),
-                other.display()
+                    run.plan.branch.as_deref().unwrap_or(""),
+                    other.display()
+                ),
             ),
-        ),
-        Stop::PlacingBlocked => fail(
-            "ws/new-placing-blocked",
-            format!(
-                "this workspace's tree was being placed and is still in {}, and {} is taken; \
+            Stop::PlacingBlocked => fail(
+                "ws/new-placing-blocked",
+                format!(
+                    "this workspace's tree was being placed and is still in {}, and {} is taken; \
                  nothing was touched. Move one of them, then run the command again",
-                run.staging_path().join("tree").display(),
-                run.plan.target.display()
+                    run.staging_path().join("tree").display(),
+                    run.plan.target.display()
+                ),
             ),
-        ),
+        }
     }
 }
 
 /// The refusal of a resume that is not this run's to finish.
 fn not_ours(run: &Run<'_>, why: &str) -> CheckpointError {
+    #[cfg(target_os = "macos")]
+    return fail(
+        "ws/new-not-ours",
+        format!(
+            "workspace {}: {why}. {}",
+            run.record.name, INTERRUPTED_ON_MACOS
+        ),
+    );
+    #[cfg(not(target_os = "macos"))]
     fail(
         "ws/new-not-ours",
         format!(
@@ -254,7 +327,7 @@ fn restart(
 /// (the fast path's prepared index) as `P/index`; without one, `git
 /// read-tree` of the commit fills it (the slow path's checkout then
 /// rewrites it).
-fn build_private(run: &Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointError> {
+fn build_private(run: &mut Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointError> {
     let info = run.register_info();
     use crate::register::gitio::{config_bool, Answer};
     // Typed boolean (finding 5): `yes`, `1`, `on` are on; unanswered stops.
@@ -279,7 +352,17 @@ fn build_private(run: &Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointEr
         Answer::No => None,
         Answer::Unknown(why) => return Err(engine::unanswered(engine::Verb::New, &why)),
     };
-    admin::build_private(&admin::Build {
+    #[cfg(target_os = "macos")]
+    {
+        run.check_authorities(false)?;
+        let private = run.darwin().make_private(Path::new(&info.private))?;
+        run.darwin
+            .as_mut()
+            .expect("fresh run holds its Darwin authorities")
+            .private = Some(private);
+        run.check_authorities(false)?;
+    }
+    let build = admin::Build {
         common: &run.plan.common_dir,
         private: Path::new(&info.private),
         target: &run.plan.target,
@@ -288,15 +371,26 @@ fn build_private(run: &Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointEr
         lock: &run.lock(),
         worktree_config,
         index,
-    })
-    .map_err(|why| {
+    };
+    #[cfg(not(target_os = "macos"))]
+    let built = admin::build_private(&build);
+    #[cfg(target_os = "macos")]
+    let built = admin::build_private_contents(&build);
+    built.map_err(|why| {
         fail(
             "ws/new-register-failed",
             format!(
                 "building this run's private registration failed ({why}); nothing was published"
             ),
         )
-    })
+    })?;
+    #[cfg(target_os = "macos")]
+    run.darwin()
+        .private
+        .as_ref()
+        .expect("the registration was built")
+        .sync_directory("")?;
+    Ok(())
 }
 
 /// Step 2's end, both paths: the marker excluded from git, then the marker,
@@ -307,13 +401,38 @@ fn build_private(run: &Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointEr
 /// way to the placement passes through one of them, so writing it here as
 /// well only cost a second durable write.
 fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
+    #[cfg(not(target_os = "macos"))]
     let tree = run.staging_path().join("tree");
+    #[cfg(not(target_os = "macos"))]
     let failed = |why: String| fail("ws/new-register-failed", why);
+    #[cfg(not(target_os = "macos"))]
     admin::exclude_marker(&run.plan.common_dir).map_err(failed)?;
+    #[cfg(target_os = "macos")]
+    run.darwin().exclude_marker()?;
     let marker = run
         .registry
         .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;
-    PlatformRootedDir::open(&tree)?.durable_write(MARKER_FILE, &marker, PublishOptions::DURABLE)?;
+    #[cfg(not(target_os = "macos"))]
+    PlatformRootedDir::open(&tree)?.durable_write(
+        MARKER_FILE,
+        &marker,
+        checkpoint_fs::PublishOptions::DURABLE,
+    )?;
+    #[cfg(target_os = "macos")]
+    {
+        let tree = run
+            .darwin()
+            .tree
+            .as_ref()
+            .expect("fresh checkout built its tree");
+        tree.create_file_exclusive_durable(MARKER_FILE, &marker)?
+            .ok_or_else(|| {
+                fail(
+                    "ws/new-register-failed",
+                    "the workspace marker name is already occupied",
+                )
+            })?;
+    }
     Ok(())
 }
 
@@ -367,6 +486,21 @@ pub(super) fn run_new(
             }
         }
         crash_point("ws-new:staged-private");
+        #[cfg(target_os = "macos")]
+        {
+            checkpoint_format::seam::pause_point("ws-new:darwin-staged-before-publication");
+            run.check_authorities(false)?;
+            if std::fs::symlink_metadata(&run.plan.target).is_ok() {
+                return Err(fail(
+                    "ws/new-target-exists",
+                    format!(
+                        "{} became occupied. {}",
+                        run.plan.target.display(),
+                        INTERRUPTED_ON_MACOS
+                    ),
+                ));
+            }
+        }
         next = Next::Branch;
     }
     let head = run.head_spec();
@@ -392,7 +526,14 @@ pub(super) fn run_new(
     // ref and readable commit, the branch free) goes on.
     let placing = match &next {
         Next::Publish => {
-            engine::publish(&spec, run)?;
+            let _published = engine::publish(&spec, run)?;
+            #[cfg(target_os = "macos")]
+            {
+                run.darwin
+                    .as_mut()
+                    .expect("fresh run holds its Darwin authorities")
+                    .published = Some(_published);
+            }
             true
         }
         Next::Adopt(admin_dir) => {
@@ -408,6 +549,7 @@ pub(super) fn run_new(
     }
     match &next {
         Next::Finish(_) => {
+            #[cfg(not(target_os = "macos"))]
             engine::clear_staging(&spec)?;
             // Placed and recorded, the sentinel and S gone, not yet ready.
             crash_point("ws-new:staging-cleared");
@@ -426,7 +568,16 @@ pub(super) fn run_new(
     let record = ready(run, if fast { checkpoint.clone() } else { None })?;
     run.timings.push(("record", t.elapsed().as_millis() as u64));
     crash_point("ws-new:ready-lock-unremoved");
+    #[cfg(not(target_os = "macos"))]
     let left = engine::unlock(&run.plan.common_dir, &lock);
+    #[cfg(target_os = "macos")]
+    let left = match run.darwin().unlock(&lock) {
+        Ok(()) => Vec::new(),
+        Err(err) => vec![format!(
+            "the workspace is ready. ckpt could not remove its Git lock ({})",
+            err.message
+        )],
+    };
     run.notes.extend(left);
     let method = run.plan.method.clone();
     Ok(NewReport {

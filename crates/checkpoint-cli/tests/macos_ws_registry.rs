@@ -399,20 +399,12 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
     let commands: &[&[&str]] = &[
         &[],
         &["unknown"],
-        &["verify", "x"],
         &["save", "x"],
         &["adopt", "x"],
         &["adopt", "x", "--name=y"],
         &["run", "x", "--", "true"],
-        &["new", "x"],
-        &["new", "x", "--rev=HEAD"],
-        &["new", "x", "--branch=y"],
-        &["new", "x", "--detach"],
-        &["new", "x", "--path=y"],
         &["new", "x", "--sync"],
         &["new", "x", "--no-sync"],
-        &["new", "x", "--threads=4"],
-        &["new", "x", "--dry-run"],
         &["new", "x", "--recycle"],
         &["new", "x", "--recycle-from=y"],
         &["new", "x", "--no-fallback"],
@@ -465,7 +457,12 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
                 tail.first().copied(),
                 "{args:?}"
             );
-            assert_eq!(field(details, "flag").as_str(), None, "{args:?}");
+            let flag = tail.first().filter(|&&sub| sub == "new").and_then(|_| {
+                tail[2]
+                    .strip_prefix("--")
+                    .map(|s| s.split('=').next().unwrap())
+            });
+            assert_eq!(field(details, "flag").as_str(), flag, "{args:?}");
         }
         assert_eq!(listing(&scratch.0), before);
     }
@@ -474,13 +471,18 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
 #[test]
 fn help_and_usage_take_precedence_without_a_store() {
     let scratch = Scratch::new("ws-help");
-    for sub in ["list", "path", "release", "new", "status", "reclaim", "run"] {
+    for sub in [
+        "list", "path", "release", "new", "verify", "status", "reclaim", "run",
+    ] {
         let out = ok(&scratch.0, &["ws", sub, "--help"]);
         assert!(
             out.stdout.contains(&format!("ckpt ws {sub}")),
             "{}",
             out.stdout
         );
+        if matches!(sub, "new" | "verify") {
+            assert!(out.stdout.contains("APFS"), "{}", out.stdout);
+        }
     }
     let out = ok(&scratch.0, &["help", "ws", "--json"]);
     assert!(field(&json(&out), "usage")

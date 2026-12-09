@@ -22,12 +22,33 @@ use crate::registry::{
 pub(crate) trait Journal {
     fn phase(&self) -> String;
     fn register(&self) -> RegisterInfo;
+    #[cfg(target_os = "macos")]
+    fn check_authorities(&self, _placed: bool) -> Result<(), CheckpointError> {
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn check_branch_authority(&self) -> Result<(), CheckpointError> {
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn fresh_authorities(&self) -> Option<FreshAuthorities<'_>> {
+        None
+    }
     /// Record `phase` (and `register`, when given) in one durable write.
     fn record(
         &mut self,
         phase: &str,
         register: Option<RegisterInfo>,
     ) -> Result<(), CheckpointError>;
+}
+
+/// The directories held since this operation's APFS preflight and checkout.
+#[cfg(target_os = "macos")]
+pub(crate) struct FreshAuthorities<'a> {
+    pub common: &'a PlatformRootedDir,
+    pub parent: &'a PlatformRootedDir,
+    pub staging: &'a PlatformRootedDir,
+    pub tree: &'a PlatformRootedDir,
 }
 
 /// The crash seams of one verb, step by step.
@@ -93,6 +114,12 @@ fn fail(code: &'static str, message: String) -> CheckpointError {
 
 /// The text every stop of an unanswered git says.
 pub(crate) fn unanswered(verb: Verb, why: &str) -> CheckpointError {
+    if cfg!(target_os = "macos") && verb == Verb::New {
+        return fail(
+            verb.code("git-unanswered"),
+            format!("Git did not answer ({why})"),
+        );
+    }
     fail(
         verb.code("git-unanswered"),
         format!(
@@ -133,16 +160,22 @@ pub(crate) fn make_branch(
     if let Some(seam) = spec.seams.branching {
         crash_point(seam);
     }
+    #[cfg(target_os = "macos")]
+    {
+        journal.check_authorities(false)?;
+        journal.check_branch_authority()?;
+    }
     let full = format!("refs/heads/{branch}");
-    if let Err(why) = gitio::write(
-        spec.common,
-        &[],
-        None,
-        &["update-ref", &full, spec.commit, ""],
-    ) {
+    #[cfg(target_os = "macos")]
+    let args = ["update-ref", "--no-deref", &full, spec.commit, ""];
+    #[cfg(not(target_os = "macos"))]
+    let args = ["update-ref", &full, spec.commit, ""];
+    if let Err(why) = gitio::write(spec.common, &[], None, &args) {
         // What git said is reported; the record stays (a resume looks at
         // the branch again: made, absent, or held by a ref lock, H166).
-        let advice = if cfg!(windows) {
+        let advice = if cfg!(target_os = "macos") {
+            "workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name"
+        } else if cfg!(windows) {
             "Windows cannot resume or undo it yet (`--continue` and `--abandon` run on Linux \
              only)"
         } else {
@@ -167,6 +200,8 @@ pub(crate) fn publish(
     spec: &Spec<'_>,
     journal: &mut dyn Journal,
 ) -> Result<PathBuf, CheckpointError> {
+    #[cfg(target_os = "macos")]
+    journal.check_authorities(false)?;
     let branch = match &spec.head {
         HeadSpec::Branch(b) => Some(b.as_str()),
         HeadSpec::Detached(_) => None,
@@ -185,10 +220,27 @@ pub(crate) fn publish(
     let tree = spec.staging.join("tree");
     loop {
         journal.record(PHASE_REGISTERING, Some(info.clone()))?;
-        admin::write_gitfile(&tree, spec.common, &info.wid)
-            .map_err(|why| fail(spec.verb.code("register-failed"), why))?;
+        #[cfg(target_os = "macos")]
+        journal.check_authorities(false)?;
+        #[cfg(not(target_os = "macos"))]
+        let gitfile = admin::write_gitfile(&tree, spec.common, &info.wid);
+        #[cfg(target_os = "macos")]
+        let gitfile = match journal.fresh_authorities() {
+            Some(auth) => admin::write_gitfile_on_apfs(auth.tree, spec.common, &info.wid),
+            None => admin::write_gitfile(&tree, spec.common, &info.wid),
+        };
+        gitfile.map_err(|why| fail(spec.verb.code("register-failed"), why))?;
         crash_point(spec.seams.registering);
-        match admin::publish(spec.common, &private, &info.wid) {
+        #[cfg(target_os = "macos")]
+        journal.check_authorities(false)?;
+        #[cfg(not(target_os = "macos"))]
+        let published = admin::publish(spec.common, &private, &info.wid);
+        #[cfg(target_os = "macos")]
+        let published = match journal.fresh_authorities() {
+            Some(auth) => admin::publish_on_apfs(auth.common, &private, &info.wid),
+            None => admin::publish(spec.common, &private, &info.wid),
+        };
+        match published {
             Ok(true) => break,
             Ok(false) => info.wid = admin::free_id(spec.common, &info.wid),
             Err(why) => return Err(fail(spec.verb.code("register-failed"), why)),
@@ -235,8 +287,16 @@ pub(crate) fn adopt(
 /// renamed, no-replace, to the target and the parent synced; phase
 /// `placed`; the sentinel and S removed. Nothing in the tree is rewritten.
 pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), CheckpointError> {
+    #[cfg(target_os = "macos")]
+    journal.check_authorities(false)?;
     let parent_path = spec.target.parent().unwrap_or(spec.target);
+    #[cfg(not(target_os = "macos"))]
     let parent = PlatformRootedDir::open(parent_path)?;
+    #[cfg(target_os = "macos")]
+    let parent = match journal.fresh_authorities() {
+        Some(auth) => auth.parent.try_clone()?,
+        None => PlatformRootedDir::open(parent_path)?,
+    };
     let sname = spec
         .staging
         .file_name()
@@ -256,11 +316,19 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         journal.record(PHASE_PLACING, None)?;
     }
     crash_point(spec.seams.placing);
+    #[cfg(target_os = "macos")]
+    journal.check_authorities(false)?;
     if parent.metadata(&format!("{sname}/tree"))?.is_some() {
         if parent.metadata(&tname)?.is_some() {
             return Err(blocked(spec));
         }
+        #[cfg(not(target_os = "macos"))]
         let container = parent.open_child_root(&sname)?;
+        #[cfg(target_os = "macos")]
+        let container = match journal.fresh_authorities() {
+            Some(auth) => auth.staging.try_clone()?,
+            None => parent.open_child_root(&sname)?,
+        };
         if let Err(err) = container.rename_noreplace_into("tree", &parent, &tname) {
             return Err(if parent.metadata(&tname)?.is_some() {
                 blocked(spec)
@@ -276,6 +344,8 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
                 )
             });
         }
+        #[cfg(target_os = "macos")]
+        container.sync_directory("")?;
         parent.sync_directory("").map_err(|err| {
             fail(
                 spec.verb.code("placed-not-durable"),
@@ -290,6 +360,15 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
     }
     journal.record(PHASE_PLACED, None)?;
     crash_point(spec.seams.placed);
+    #[cfg(target_os = "macos")]
+    journal.check_authorities(true)?;
+    #[cfg(target_os = "macos")]
+    if let Some(auth) = journal.fresh_authorities() {
+        auth.staging.remove_entry(SENTINEL)?;
+        parent.remove_empty_dir(&sname)?;
+        parent.sync_directory("")?;
+        return Ok(());
+    }
     clear_staging(spec)
 }
 
@@ -387,6 +466,16 @@ pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
 }
 
 fn blocked(spec: &Spec<'_>) -> CheckpointError {
+    if cfg!(target_os = "macos") && spec.verb == Verb::New {
+        return fail(
+            spec.verb.code("placing-blocked"),
+            format!(
+                "{} is occupied. The staged tree is still at {}",
+                spec.target.display(),
+                spec.staging.join("tree").display()
+            ),
+        );
+    }
     fail(
         spec.verb.code("placing-blocked"),
         format!(

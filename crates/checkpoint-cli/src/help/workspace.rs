@@ -43,6 +43,41 @@ it. --undo takes the release back. Only a ready workspace can be released.
 Changes the registry record only, never the tree."
 };
 
+pub(super) const NEW_ABOUT: &str = "\
+Makes a new linked git worktree of the project's repository. The commit
+(--rev, default HEAD) is written from the store (imported once per tree)
+beside the target with an index built from it, registered with git, then
+placed with one rename: `git status` is clean at once. When a checkout could
+write anything but the committed bytes (filters, LFS, CRLF, encodings,
+symlinks off, sparse) git does the checkout instead, and says why. A new
+branch (--branch, default the name) is made at the commit; --detach makes
+none. The tree goes to --path, else the lowest free slot <project>.ws/slot-NN
+(`ckpt ws path <name>` finds it). No filter or hook runs on the fast path.
+--continue finishes a stopped run, --abandon undoes it.
+A new tree is not synced to disk unless --sync (git has all of it); a run
+resumed after a restart builds it again.
+On macOS, fresh creation uses Git's checkout and requires APFS for the
+destination, store and Git administration. Interrupted creation reserves
+its name and keeps its artifacts. Recovery, recycling and --sync are
+unavailable there. Use `ckpt ws verify <name>` to clear the unsynced warning.
+--recycle takes over a RELEASED, unused workspace's tree in place (the one
+whose commit differs least), keeping what .ckptignore names (target/) warm:
+everything else in it is saved and proven, then removed, and tracked files
+are rewritten only where they differ. `ckpt ws restore <old> --to <dir>`
+brings the old files back. With nothing to recycle a fresh one is made.";
+
+pub(super) const VERIFY_ABOUT: &str = "\
+`ws new` does not sync a new tree by default, so a power loss soon after
+can leave a file torn while git still calls it unmodified (git compares
+stat data, not bytes). `ws list` and `ws status` flag such a workspace once
+the machine has restarted, or always where that cannot be told. This hashes
+every file git calls unmodified and watches, and compares it with the
+index. All equal: their bytes are made durable and the flag is cleared. A
+file that differs (torn, or written unseen by git) is named, nothing is
+changed, and the advice keeps its bytes aside before restoring git's.
+On macOS the workspace and registry must be on APFS. Configured Git clean
+or process filters may run and write.";
+
 pub(super) const RELEASE: Verb = Verb {
     name: "ws release",
     group: Group::Workspaces,

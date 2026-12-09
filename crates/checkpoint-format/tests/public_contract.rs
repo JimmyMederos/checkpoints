@@ -288,6 +288,13 @@ fn verb_pause_surfaces_are_exact() {
         assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
     }
     assert_eq!(
+        checkpoint_format::seam::DARWIN_WS_NEW_PAUSE_POINTS,
+        &["ws-new:darwin-staged-before-publication"]
+    );
+    assert!(
+        checkpoint_format::seam::PAUSE_POINTS.contains(&"ws-new:darwin-staged-before-publication")
+    );
+    assert_eq!(
         checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS,
         &[
             "fs:rename-prepared-before-call",

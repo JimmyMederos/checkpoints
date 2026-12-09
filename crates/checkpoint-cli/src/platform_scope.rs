@@ -27,9 +27,9 @@
 //! only read the store or the tree (`heads`, `log`, `journal`, `show`,
 //! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
 //! and `restore-files` require an APFS destination and admit previews and
-//! recovery. Store writes require APFS. Workspaces admit registry-only `list`,
-//! `path` and `release`. Every other verb or workspace mode refuses until its
-//! macOS review lands.
+//! recovery. Store writes require APFS. Workspaces admit `list`, `status`,
+//! `path` and `release`, plus fresh unsynced `new` and `verify` on APFS.
+//! Every other verb or workspace mode refuses until its macOS review lands.
 //!
 //! The refusal is decided from the command line alone, ahead of store
 //! discovery, so it cannot be skipped by a store that has workspaces in it or
@@ -126,6 +126,11 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
     ("status", &[]),
     ("path", &[]),
     ("release", &["undo"]),
+    (
+        "new",
+        &["rev", "branch", "detach", "path", "threads", "dry-run"],
+    ),
+    ("verify", &[]),
 ];
 
 /// The `ws` subcommands Windows runs.
@@ -223,8 +228,9 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                      `ckpt undo`, `ckpt redo`, `ckpt fork`, `ckpt delete`, `ckpt overwrite` and \
                      the verbs that only read (heads, log, journal, show, graph, diff, \
                      size-report, verify, ids, reachability) run. Workspace support includes \
-                     status, list with optional --status, path and release with optional --undo. \
-                     Store writes and restore destinations require APFS",
+                     status, list with optional --status, path, release with optional --undo, \
+                     fresh unsynced new and verify. Store writes, restore destinations, and \
+                     workspace creation and verification require APFS",
                 ),
             ),
         ]),
@@ -443,8 +449,14 @@ mod tests {
             &["gc"],
             &["upgrade"],
             &["ws"],
-            &["ws", "new", "a"],
-            &["ws", "verify", "a"],
+            &["ws", "new", "a", "--sync"],
+            &["ws", "new", "a", "--continue"],
+            &["ws", "new", "a", "--abandon"],
+            &["ws", "new", "a", "--recycle"],
+            &["ws", "new", "a", "--recycle-from", "other"],
+            &["ws", "new", "a", "--sudo-scan"],
+            &["ws", "new", "a", "--no-fallback"],
+            &["ws", "new", "a", "--no-sync"],
         ] {
             let Ok(parsed) = parse_args(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
             else {
@@ -464,13 +476,12 @@ mod tests {
             );
             assert_eq!(crate::refusal::exit_code_for(error.code), 1);
         }
-        let ws =
-            refuse_unsupported_verbs_on(Platform::MacOs, &parsed(&["ws", "new", "a"])).unwrap_err();
-        assert!(ws.message.contains("`ckpt ws new`"), "{}", ws.message);
+        let ws = refuse_on_macos(&parsed(&["ws", "new", "a", "--continue"])).unwrap_err();
+        assert_eq!(ws.detail.get("flag"), Some(&JsonValue::from("continue")));
     }
 
     #[test]
-    fn macos_workspace_modes_allow_observation_and_registry_operations() {
+    fn macos_workspace_modes_allow_observation_registry_fresh_new_and_verify() {
         for words in [
             &["ws", "list"][..],
             &["ws", "list", "--store=store", "--json"],
@@ -480,6 +491,27 @@ mod tests {
             &["ws", "path", "agent"],
             &["ws", "release", "agent"],
             &["ws", "release", "agent", "--undo"],
+            &["ws", "new", "agent"],
+            &["ws", "new", "agent", "--rev", "HEAD~1", "--detach"],
+            &[
+                "ws",
+                "new",
+                "agent",
+                "--branch",
+                "agent-branch",
+                "--path",
+                "tree",
+            ],
+            &[
+                "ws",
+                "new",
+                "agent",
+                "--threads",
+                "4",
+                "--dry-run",
+                "--json",
+            ],
+            &["ws", "verify", "agent", "--json"],
         ] {
             assert!(refuse_on_macos(&parsed(words)).is_ok(), "{words:?}");
         }

@@ -22,12 +22,13 @@ impl Registry {
     /// empty record), and the run falls back to that earlier phase.
     pub(crate) fn update_own_creating<T>(
         &self,
+        authority: &PlatformRootedDir,
         workspace_id: &str,
         op: &str,
         barrier: bool,
         f: impl FnOnce(&mut Record) -> Result<T, CheckpointError>,
     ) -> Result<(Record, T), CheckpointError> {
-        let authority = PlatformRootedDir::open(&self.store)?;
+        authority.assert_path_binding(&self.store)?;
         let rel = Self::rel(workspace_id);
         let gone = || {
             refusal(
@@ -61,7 +62,7 @@ impl Registry {
         }
         let value = f(&mut record)?;
         if barrier {
-            self.write_record(&authority, &record)?;
+            self.write_record(authority, &record)?;
         } else {
             let mut bytes = canonical_bytes(&record.to_json())?;
             bytes.push(b'\n');

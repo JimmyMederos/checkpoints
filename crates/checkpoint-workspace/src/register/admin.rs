@@ -162,6 +162,10 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     let staging = b.private.parent().expect("P has a parent");
     std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
     std::fs::create_dir(b.private).map_err(|e| fail("creating", b.private, e))?;
+    build_private_contents(b)
+}
+
+pub(crate) fn build_private_contents(b: &Build<'_>) -> Result<(), String> {
     write_file(&b.private.join("commondir"), b"../..\n")?;
     write_file(
         &b.private.join("gitdir"),
@@ -178,8 +182,14 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     match b.index {
         Some(bytes) => write_file(&b.private.join("index"), bytes)?,
         None => {
-            gitio::write(
+            let config: &[&str] = if cfg!(target_os = "macos") {
+                &["core.splitIndex=false"]
+            } else {
+                &[]
+            };
+            gitio::write_with(
                 b.common,
+                config,
                 &[],
                 Some(&b.private.join("index")),
                 &["read-tree", b.commit],
@@ -257,14 +267,27 @@ pub(crate) fn checkout(
         &["config", "--get", "checkout.workers"],
     )
     .map_or(true, |out| out.code != 1);
-    let workers: &[&str] = if configured {
-        &[]
-    } else {
-        &["checkout.workers=0"]
-    };
+    let mut settings = Vec::new();
+    if !configured {
+        settings.push("checkout.workers=0");
+    }
+    if cfg!(target_os = "macos") {
+        settings.push("core.splitIndex=false");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(policy) = checkpoint_fs::PlatformRootedDir::open(tree)
+        .map_err(|err| err.message)?
+        .apfs_name_policy()
+    {
+        settings.push(if policy.folds_case() {
+            "core.ignoreCase=true"
+        } else {
+            "core.ignoreCase=false"
+        });
+    }
     gitio::write_with(
         tree,
-        workers,
+        &settings,
         &env,
         None,
         &["read-tree", "-u", "--reset", commit],
@@ -378,10 +401,36 @@ pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, 
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn publish_on_apfs(
+    common: &checkpoint_fs::PlatformRootedDir,
+    private: &Path,
+    wid: &str,
+) -> Result<bool, String> {
+    let name = private
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or("invalid private registration name")?;
+    let from = format!("ckpt-staging/{name}");
+    let to = format!("worktrees/{wid}");
+    let why = |err: checkpoint_format::CheckpointError| err.message;
+    common.ensure_dir_all("worktrees").map_err(why)?;
+    match common.rename_noreplace(&from, &to) {
+        Ok(()) => {
+            common.sync_directory("worktrees").map_err(why)?;
+            common.sync_directory("ckpt-staging").map_err(why)?;
+            common.sync_directory("").map_err(why)?;
+            Ok(true)
+        }
+        Err(_) if common.metadata(&to).map_err(why)?.is_some() => Ok(false),
+        Err(err) => Err(why(err)),
+    }
+}
+
 /// Is `text` (a `locked` file's content) exactly `lock`, as ckpt writes it
 /// (`ckpt <nonce>\n`; git's `worktree lock --reason` writes no newline)?
 /// Nothing else is ckpt's: no other whitespace is forgiven.
-fn is_lock(text: &str, lock: &str) -> bool {
+pub(crate) fn is_lock(text: &str, lock: &str) -> bool {
     text.strip_suffix('\n')
         .map(|t| t.strip_suffix('\r').unwrap_or(t))
         .unwrap_or(text)
@@ -569,6 +618,25 @@ pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(),
     std::fs::rename(&temp, &path).map_err(|e| fail("writing", &path, e))?;
     sync_dir(tree);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_gitfile_on_apfs(
+    tree: &checkpoint_fs::PlatformRootedDir,
+    common: &Path,
+    wid: &str,
+) -> Result<(), String> {
+    let text = format!(
+        "gitdir: {}\n",
+        git_path_text(&common.join("worktrees").join(wid))
+    );
+    tree.durable_write(
+        ".git",
+        text.as_bytes(),
+        checkpoint_fs::PublishOptions::DURABLE,
+    )
+    .map(|_| ())
+    .map_err(|err| err.message)
 }
 
 /// The admin directory a tree's `.git` gitfile names, exactly as written:

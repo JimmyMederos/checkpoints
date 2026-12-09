@@ -6,9 +6,12 @@
 //! registered (H157, H163, H165).
 
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::register::engine::Journal;
 
 /// S/tree, the slow checkout, made in a new private staging container.
-pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
+pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
+    #[cfg(not(target_os = "macos"))]
     if run.plan.make_parent {
         let parent = run.parent_path();
         if let Err(err) = std::fs::create_dir(&parent) {
@@ -22,11 +25,18 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
         refuse_unsafe_parent(&parent)?;
     }
     let parent_path = run.parent_path();
+    #[cfg(not(target_os = "macos"))]
     let parent = PlatformRootedDir::open(&parent_path)?;
+    #[cfg(target_os = "macos")]
+    let parent = run.darwin().parent(run.plan.make_parent)?;
     let sname = run
         .staging_name()
         .ok_or_else(|| fail("ws/new-staging", "the record names no staging directory"))?;
-    let container = parent.create_child_root_exclusive(&sname).map_err(|err| {
+    #[cfg(not(target_os = "macos"))]
+    let container = parent.create_child_root_exclusive(&sname);
+    #[cfg(target_os = "macos")]
+    let container = parent.create_private_child_root(&sname);
+    let container = container.map_err(|err| {
         fail(
             "ws/new-staging",
             format!(
@@ -36,11 +46,23 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
             ),
         )
     })?;
+    #[cfg(not(target_os = "macos"))]
     parent.chmod_dir(&sname, 0o700)?;
     // Held from before git writes anything, so the barrier below reports a
     // writeback error met by git's checkout too (as H132's review found).
     let tree = container.create_child_root_exclusive("tree")?;
     let private = PathBuf::from(&run.register_info().private);
+    #[cfg(target_os = "macos")]
+    {
+        let auth = run
+            .darwin
+            .as_mut()
+            .expect("fresh run holds its Darwin authorities");
+        auth.parent = Some(parent);
+        auth.staging = Some(container);
+        auth.tree = Some(tree.try_clone()?);
+        run.check_authorities(false)?;
+    }
     crate::register::admin::checkout(
         &run.plan.common_dir,
         &private,
@@ -50,7 +72,13 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
     .map_err(|why| {
         fail(
             "ws/new-git-failed",
-            if cfg!(windows) {
+            if cfg!(target_os = "macos") {
+                format!(
+                    "git's checkout of {} into private staging failed ({why}). {}",
+                    short(&run.plan.commit),
+                    INTERRUPTED_ON_MACOS,
+                )
+            } else if cfg!(windows) {
                 format!(
                     "git's checkout of {} into this run's private staging failed ({why}); \
                      nothing was published. Windows cannot resume or undo it yet (`--continue` \
@@ -69,6 +97,8 @@ pub(super) fn build_slow(run: &Run<'_>) -> Result<(), CheckpointError> {
             },
         )
     })?;
+    #[cfg(target_os = "macos")]
+    run.check_authorities(false)?;
     // `--sync`: one barrier before anything is published from the tree, as
     // on the fast path. Without it the record says the tree was never
     // synced, and a resume in another boot builds it again (H168).
@@ -105,22 +135,26 @@ pub(super) fn ready(run: &Run<'_>, checkpoint: Option<String>) -> Result<Record,
     let op = run.create().op.clone();
     let policy = crate::policy::effective_hash(&run.plan.target, &run.plan.request.store);
     let now = now_iso();
-    let (record, ()) =
-        run.registry
-            .update_own_creating(&run.record.workspace_id, &op, true, |r| {
-                r.state = STATE_READY.to_string();
-                r.policy_hash = policy.clone();
-                r.last_seen_at = now.clone();
-                if checkpoint.is_some() {
-                    r.base_checkpoint = checkpoint.clone();
-                }
-                if let Some(c) = r.create.as_mut() {
-                    c.phase = CREATE_DONE.to_string();
-                    c.finished_at = Some(now.clone());
-                    c.staging = None;
-                    c.git_temp = None;
-                }
-                Ok(())
-            })?;
+    let (record, ()) = run.registry.update_own_creating(
+        &run.store_authority()?,
+        &run.record.workspace_id,
+        &op,
+        true,
+        |r| {
+            r.state = STATE_READY.to_string();
+            r.policy_hash = policy.clone();
+            r.last_seen_at = now.clone();
+            if checkpoint.is_some() {
+                r.base_checkpoint = checkpoint.clone();
+            }
+            if let Some(c) = r.create.as_mut() {
+                c.phase = CREATE_DONE.to_string();
+                c.finished_at = Some(now.clone());
+                c.staging = None;
+                c.git_temp = None;
+            }
+            Ok(())
+        },
+    )?;
     Ok(record)
 }

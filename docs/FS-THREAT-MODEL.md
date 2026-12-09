@@ -41,6 +41,13 @@ the hostile-writer case was left to a separate-principal protected-leaf
 broker, whose design and prototype are archived at tag
 `archive/prototypes-2026-11-02` in the private archive (not on main).
 
+Fresh macOS workspace checkout uses Git and assumes the repository's
+configuration and filters are trusted. Use destination and Git directories
+whose Unix permissions and ACLs grant write access only to trusted accounts.
+The parent check covers ownership and POSIX group and public rename modes.
+Inherited Darwin ACLs can grant additional access to a directory even when
+it was created with mode 0700.
+
 - A1. **Hostile store contents.** Tampered or corrupt objects, records, configs,
   journals, locks. Detection is hash-based (STORE-FORMAT §4). The honest limit
   is that the config hash is unkeyed, so a store writer can recompute it.
@@ -49,7 +56,7 @@ broker, whose design and prototype are archived at tag
   `cas/tests/blob_reader.rs :: corrupt_object_is_reported_and_left_in_place`,
   `salvage/tests/hostile.rs` (the whole file), `recover/tests/hostile/` (all).
 - A2. **Hostile project trees.** Symlinks pointing out of the root, FIFOs,
-  sockets, devices, unreadable files and directories, names containing `\` on
+  sockets, devices, unreadable files and directories, names containing `` on
   POSIX, reserved Windows names, case- and Unicode-colliding names. Capture
   must see the whole tree or refuse: a partial capture is a manifest claiming
   authority over a tree it never saw, and a later restore deletes against it.
@@ -667,7 +674,12 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   and `ws release` with optional `--undo`. Release writes the ready workspace's
   registry record under the store lock through a held APFS authority. Git
   worktree locks stay in place and imported systemd session liveness remains
-  unknown. Status uses the held-directory mount checks for both project data
+  unknown. Fresh unsynced workspace creation checks the destination, registry
+  and Git common directory independently for APFS, verifies names before
+  intent and uses an exclusive rename for placement. Verification requires
+  APFS for the workspace and registry and checks names, bindings and file
+  identities before recording its per-file and directory barriers. Status
+  uses the held-directory mount checks for both project data
   and ignored paths. It reports an already visible nested volume as skipped
   and marks a race or failed probe in the ignored walk as cannot-tell.
   The separate Git probes report repository-wide facts under Git's own rules.
@@ -687,7 +699,10 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   restore refusals, previews and recovery) and `cli/tests/macos_ws_registry.rs`
   (workspace admission, record and marker health, and registry-only release),
   and `cli/tests/macos_ws_status.rs` (workspace observation, nested images and
-  timed mount and symlink swaps).
+  timed mount and symlink swaps), `cli/tests/macos_ws_new.rs` (fresh checkout,
+  aliases, other filesystems and interrupted publication), and
+  `cli/tests/macos_ws_verify.rs` (clean and torn files, index and directory
+  races, and file and directory barrier failures).
   `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
   on macOS too (HAZARDS M5).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
@@ -743,6 +758,8 @@ test and example sites, with comments and string literals skipped.
 | restore intent | durable rewrite per phase | `verbs/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed` |
 | GC sweep | receipts before the first unlink; per-unlink receipt after; pack replacement durable before the old pack moves | `store/tests/crash_seams_gc.rs`, `store/tests/gc/receipts.rs` |
 | upgrade | schema rewrite first, loose files removed only after the pack is durable and read back | `cli/tests/upgrade_crash.rs` |
+| fresh macOS workspace | record intent, build private Git checkout, publish its registration, exclusively rename the tree, sync the publication parents and record ready. The checkout is unsynced. An interrupted run keeps the reserved name and artifacts | `cli/tests/macos_ws_new.rs` |
+| macOS workspace verification | hash witnessed files, flush those file identities and the directories that hold them, recheck the worktree and index, then record verification | `cli/tests/macos_ws_verify.rs` |
 | workspace reclaim | resumable state machine: rescue, verify, trash, delete, record | `cli/tests/ws_reclaim_crash.rs` |
 
 A kill at any row leaves complete objects or operation-owned staging.
@@ -819,7 +836,11 @@ These are not asserted as guarantees.
 - K1. **Concurrent mount changes off Linux.** Darwin checks device and mount
   path on held descriptors as described in §5. Linux's atomic no-cross-mount
   open constraint is specific to `openat2`. An autofs trigger can mount during
-  a Darwin open before the descriptor checks run.
+  a Darwin open before the descriptor checks run. A Git subprocess resolves
+  its own paths. Workspace creation checks their bindings at its Git
+  boundaries. A deliberate, same-account rename between a boundary check
+  and Git's open can evade that witness. Verification runs Git's index and
+  conversion queries, and uses held-path opens for its own reads and flushes.
 - K2. **Windows long-path policy.** Paths are handled component by component
   relative to a handle, and the root is opened through `std`, which prefixes
   long paths (HAZARDS.md W6, tested). No `longPathAware` manifest is asserted,
