@@ -440,18 +440,17 @@ pub(crate) fn recover_pending_transitions(
     for plan in salvage_plan {
         salvaged_packs.push(salvage_pack(authority, plan, now)?);
     }
-    if !finished_packs.is_empty() || !finished_loose.is_empty() {
-        reconcile_finished_swept(authority, pending, &finished_packs, &finished_loose, now)?;
-    }
+    reconcile_pending_swept(authority, pending, &finished_packs, &finished_loose, now)?;
     Ok(salvaged_packs)
 }
 
+/// Heal and sync every pending progress log before it can be sealed.
 /// Write `checkpoint-gc-swept` (`present: true`) rows for objects whose
 /// removal transition finished (truncated to 0 bytes) before the interrupted
 /// run recorded them in `swept.jsonl` and that are no longer present on disk.
 /// Idempotent across repeated crashes and never claims an object that is still
 /// present (for example in another restored pack or a fresh save).
-fn reconcile_finished_swept(
+fn reconcile_pending_swept(
     authority: &PlatformRootedDir,
     pending: &[PendingRun],
     finished_packs: &std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>,
@@ -471,12 +470,7 @@ fn reconcile_finished_swept(
         std::collections::HashSet::new()
     };
     let at = iso_ms_utc(now as i64);
-    let mut run_indices: std::collections::BTreeSet<usize> = Default::default();
-    run_indices.extend(finished_packs.keys().copied());
-    run_indices.extend(finished_loose.keys().copied());
-
-    for run_index in run_indices {
-        let run = &pending[run_index];
+    for (run_index, run) in pending.iter().enumerate() {
         let mut decision_bytes: std::collections::HashMap<(&str, &str), JsonValue> =
             Default::default();
         for decision in &run.decisions {
@@ -508,15 +502,10 @@ fn reconcile_finished_swept(
                 }
             }
         }
-        if candidates.is_empty() {
-            continue;
-        }
-
         let progress_rel = format!("gc/{}/swept.jsonl", run.run);
-        let existing_bytes = authority
-            .read_file_bounded(&progress_rel, RECEIPT_BUDGET)?
-            .unwrap_or_default();
-        let swept = parse_pending_swept_rows(&existing_bytes, &progress_rel)?;
+        let existing = authority.read_file_bounded(&progress_rel, RECEIPT_BUDGET)?;
+        let swept =
+            parse_pending_swept_rows(existing.as_deref().unwrap_or_default(), &progress_rel)?;
         let mut already_swept: std::collections::HashSet<(String, String)> = Default::default();
         for object in &swept.rows {
             if object.get("present") == Some(&JsonValue::Bool(true)) {
@@ -561,6 +550,11 @@ fn reconcile_finished_swept(
             added.extend(line(row)?);
         }
         if !swept.torn_tail && added.is_empty() {
+            // A previous sweep may have left readable rows without syncing
+            // them. Make the exact bytes durable before publishing done.json.
+            if let Some(bytes) = existing {
+                authority.durable_write(&progress_rel, &bytes, PublishOptions::DURABLE)?;
+            }
             continue;
         }
         let mut rebuilt = Vec::with_capacity(

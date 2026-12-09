@@ -60,6 +60,50 @@ fn ledger(root: &Path) -> Vec<JsonObject> {
 }
 
 #[test]
+fn recovery_repairs_swept_logs_even_without_removal_markers() {
+    let root = fixture();
+    let id = "a".repeat(64);
+    let cases = [
+        ("old-tail", b"{\"run\":".as_slice()),
+        ("old-gap", b"\0\0\n"),
+    ];
+    let row = |run: &str| {
+        format!(
+            "{{\"record_type\":\"checkpoint-gc-swept\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"present\":false,\"at\":\"2100-01-01T00:00:00Z\"}}\n"
+        )
+    };
+    for (run, damage) in cases {
+        let dir = root.join("gc").join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("decisions.jsonl"),
+            format!(
+                "{{\"record_type\":\"checkpoint-gc-decision\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"verdict\":\"collectable\"}}\n"
+            ),
+        )
+        .unwrap();
+        let mut log = row(run).into_bytes();
+        log.extend_from_slice(damage);
+        if run == "old-gap" {
+            log.extend_from_slice(row(run).as_bytes());
+        }
+        std::fs::write(dir.join("swept.jsonl"), log).unwrap();
+    }
+
+    gc(&root, true, &BASE.to_string());
+
+    for (run, _) in cases {
+        let dir = root.join("gc").join(run);
+        assert!(dir.join("done.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("swept.jsonl")).unwrap(),
+            row(run)
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_newest_eight_finished_runs_stay_and_older_ones_are_ledgered_then_removed() {
     let root = fixture();
     let mut taken = Vec::new();

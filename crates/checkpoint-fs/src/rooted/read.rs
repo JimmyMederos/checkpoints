@@ -95,20 +95,20 @@ impl<D: DirHandle> RootedDir<D> {
     /// closing the check-to-use window, C4/A3); every component is opened
     /// no-follow (C3). `Ok(None)` = absent.
     pub fn open_regular_file(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
-        self.open_regular_file_with(rel, false)
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
+        };
+        Self::open_regular_file_in(&dir, OsStr::new(last), rel, false)
     }
 
-    fn open_regular_file_with(
-        &self,
+    fn open_regular_file_in(
+        dir: &D,
+        name: &OsStr,
         rel: &str,
         write: bool,
     ) -> Result<Option<std::fs::File>, CheckpointError> {
-        let components = validate_rel_path(rel)?;
-        let (dir, last) = match self.walk_parent(&components, rel)? {
-            Some(pair) => pair,
-            None => return Ok(None),
-        };
-        match dir.symlink_metadata(OsStr::new(last)) {
+        match dir.symlink_metadata(name) {
             Ok(meta) => {
                 if meta.kind != EntryKind::File {
                     return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
@@ -117,7 +117,6 @@ impl<D: DirHandle> RootedDir<D> {
             Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(io_err(e, "inspect", rel)),
         }
-        let name = OsStr::new(last);
         let opened = if write {
             dir.open_file_write(name)
         } else {
@@ -160,24 +159,13 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Check the same open and type rules as an append, without writing.
     pub fn check_append_target(&self, rel: &str) -> Result<(), CheckpointError> {
-        self.open_append_target(rel).map(drop)
-    }
-
-    fn open_append_target(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
-        let file = self.open_regular_file_with(rel, true)?;
-        #[cfg(unix)]
-        if let Some(file) = &file {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
-            if metadata.nlink() != 1 {
-                return Err(type_mismatch(
-                    rel,
-                    "singly linked regular file",
-                    "shared inode",
-                ));
+        let components = validate_rel_path(rel)?;
+        if let Some((dir, last)) = self.walk_parent(&components, rel)? {
+            if let Some(file) = Self::open_regular_file_in(&dir, OsStr::new(last), rel, true)? {
+                check_append_links(&file, rel)?;
             }
         }
-        Ok(file)
+        Ok(())
     }
 
     /// Append through this root. The caller must serialize writers across the
@@ -190,26 +178,51 @@ impl<D: DirHandle> RootedDir<D> {
         sync: bool,
     ) -> Result<(), CheckpointError> {
         self.revalidate_binding()?;
-        let Some(mut file) = self.open_append_target(rel)? else {
-            if self.create_file_exclusive_durable(rel, bytes)?.is_some() {
-                return Ok(());
-            }
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
             return Err(io_err(
-                io::ErrorKind::AlreadyExists.into(),
-                "create append file",
+                io::ErrorKind::NotFound.into(),
+                "open append-file parent",
                 rel,
             ));
         };
-        file.seek(SeekFrom::End(0))
+        let name = OsStr::new(last);
+        let mut file = match Self::open_regular_file_in(&dir, name, rel, true)? {
+            Some(file) => file,
+            None => dir
+                .create_staging(name)
+                .map_err(|e| io_err(e, "create append file", rel))?,
+        };
+        check_append_links(&file, rel)?;
+        let start = file
+            .seek(SeekFrom::End(0))
             .map_err(|e| io_err(e, "seek to append", rel))?;
-        file.write_all(bytes)
-            .map_err(|e| io_err(e, "append", rel))?;
-        if sync {
-            file.sync_all().map_err(|e| io_err(e, "sync append", rel))?;
-            // Cover a retry after a failed first-create directory sync too.
-            self.sync_directory(rel.rsplit_once('/').map_or("", |(parent, _)| parent))?;
+        // Sync the held parent before writing so a failed directory sync
+        // leaves nothing for a retry to append twice. An empty file may be
+        // the name left by a previous attempt that failed at this barrier.
+        let durable = sync || start == 0;
+        if durable {
+            dir.sync_dir()
+                .map_err(|e| io_err(e, "sync append-file parent", rel))?;
         }
-        Ok(())
+        let written = file
+            .write_all(bytes)
+            .map_err(|e| io_err(e, "append", rel))
+            .and_then(|()| {
+                if durable {
+                    file.sync_all().map_err(|e| io_err(e, "sync append", rel))?;
+                }
+                Ok(())
+            });
+        if written.is_err() {
+            file.set_len(start)
+                .map_err(|e| io_err(e, "roll back failed append", rel))?;
+            if durable {
+                file.sync_all()
+                    .map_err(|e| io_err(e, "sync append rollback", rel))?;
+            }
+        }
+        written
     }
 
     /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
@@ -482,6 +495,27 @@ impl<D: DirHandle> RootedDir<D> {
         }
         Ok(Some(StreamOutcome { bytes: total }))
     }
+}
+
+fn check_append_links(file: &std::fs::File, rel: &str) -> Result<(), CheckpointError> {
+    #[cfg(unix)]
+    let links = {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .map_err(|e| io_err(e, "fstat", rel))?
+            .nlink()
+    };
+    #[cfg(windows)]
+    let links = crate::backend::windows_impl::file_link_count(file)
+        .map_err(|e| io_err(e, "read file link count", rel))?;
+    if links != 1 {
+        return Err(type_mismatch(
+            rel,
+            "singly linked regular file",
+            "shared inode",
+        ));
+    }
+    Ok(())
 }
 
 /// Stream-hash an OPENED file handle to sha256 hex under `budget` (the
