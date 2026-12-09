@@ -2,7 +2,7 @@
 //! `summarizeDetail`, `emit`, and the CLI's `bytes()` — every terminal line
 //! and every machine byte derives here so text and `--json` cannot drift.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use checkpoint_format::canonical::stringify_json;
 use checkpoint_format::error::CheckpointError;
@@ -10,6 +10,54 @@ use checkpoint_format::parse::js_number_to_string;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::args::ParsedArgs;
+
+/// Once a reader goes away, discard further writes to that stream. Preserve
+/// the command's own exit status and all other output errors.
+pub(crate) struct Output<W> {
+    writer: W,
+    closed: bool,
+}
+
+impl<W: Write> Output<W> {
+    pub(crate) fn new(writer: W) -> Self {
+        Self {
+            writer,
+            closed: false,
+        }
+    }
+
+    fn write_or_discard<T>(
+        &mut self,
+        discarded: T,
+        write: impl FnOnce(&mut W) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.closed {
+            return Ok(discarded);
+        }
+        match write(&mut self.writer) {
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(discarded)
+            }
+            other => other,
+        }
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_or_discard(bytes.len(), |writer| writer.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.write_or_discard((), Write::flush)
+    }
+}
+
+/// Best-effort diagnostic from a provider callback or a subprocess route.
+pub(crate) fn diagnostic(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{args}");
+}
 
 /// `JSON.stringify(value, null, 2)` exactly: empty `{}`/`[]` inline, a
 /// `": "` key separator, two-space indent, string leaves through the one

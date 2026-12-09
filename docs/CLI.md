@@ -18,6 +18,10 @@ effect of the verb; the destructive verbs rescue before they delete, and a
 reclaim that was interrupted says so and is finished by running it again. Exit
 3 means the answer is unknown, not "fine": treat it as a failure to confirm.
 
+If a downstream reader closes stdout or stderr early, `ckpt` keeps the verb's
+exit code and stops writing to that stream. A successful `ckpt log | head`
+or `ckpt diff | head` still gives `ckpt` exit code 0.
+
 The mapping from a refusal code to an exit code lives in one function,
 `checkpoint_cli::refusal::exit_code_for`, and a test keeps the lists below equal
 to it.
@@ -519,7 +523,9 @@ store accepts (`--store`, `--json`, `--lock-timeout`, `--project`, `--key-file`)
 
 Sealed environment values are opened with the key given by `--key-file <path>`
 (the file's bytes) or, without that flag, the `CHECKPOINT_ENV_KEY` variable (its
-bytes). Both go through one rule:
+bytes). A key file must be a regular file of at most 64 KiB. An oversized
+file refuses with `cli/key-file-too-large`, and a device or pipe refuses with
+`cli/key-file-not-regular`. Both inputs go through one rule:
 
 1. exactly 32 bytes are the key, used as they are;
 2. otherwise the input is read as text and trimmed of surrounding whitespace
@@ -639,11 +645,14 @@ print the lines a dry run would (`destructive: yes`, `delete: path (N bytes)`,
 to choose from, and `take` refusals the selectors that were not found. Nothing
 else is printed on stdout for a refusal.
 
+Text `ckpt diff` renders control characters in file content as `\xNN`.
+A carriage return at the end of a line is shown as `<CR>`.
+
 ## `--json`
 
-With `--json`, stdout holds **exactly one JSON document and nothing else**,
-for every outcome of every verb, success or refusal. Human text goes to
-stderr. The exit code is still set as above.
+With `--json` and an open reader, stdout holds **exactly one JSON document and
+nothing else** for every outcome of every verb, success or refusal. Human text
+goes to stderr. The exit code is still set as above.
 
 The one verb that cannot keep this is `ws run`: the command it runs owns
 stdout, so no document could be all that stdout holds. `ckpt ws run --json`

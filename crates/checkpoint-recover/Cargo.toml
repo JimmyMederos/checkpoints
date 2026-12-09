@@ -3,8 +3,10 @@
 # checkpoint-salvage (store salvage/reconstruction of damaged stores).
 [package]
 name = "checkpoint-recover"
+description = "Recover checkpoint files without relying on a working store"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

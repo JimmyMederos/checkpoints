@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use checkpoint_format::parse::js_number_to_string;
 use checkpoint_format::{JsonObject, JsonValue};
 
@@ -215,11 +217,19 @@ fn push_hunks(row: &JsonValue, indent: &str, lines: &mut Vec<String>) {
                 _ => " ",
             };
             let text = field_str(line, "text").unwrap_or("");
-            lines.push(format!(
-                "{indent}{sign}{}",
-                text.strip_suffix('\r')
-                    .map_or_else(|| text.to_string(), |s| format!("{s}<CR>"))
-            ));
+            let without_cr = text.strip_suffix('\r');
+            let mut rendered = format!("{indent}{sign}");
+            for ch in without_cr.unwrap_or(text).chars() {
+                if ch.is_control() {
+                    write!(rendered, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
+                } else {
+                    rendered.push(ch);
+                }
+            }
+            if without_cr.is_some() {
+                rendered.push_str("<CR>");
+            }
+            lines.push(rendered);
         }
     }
 }
