@@ -771,6 +771,9 @@ pub fn execute(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, 
             JsonObject::new(),
         ));
     }
+    if let Some(op) = &plan.resume {
+        attach::check_staging_paths(&plan.record, op)?;
+    }
     let placed = plan.target_state == TargetState::Placed;
     let mut run = Run {
         store: registry.store().to_path_buf(),
@@ -902,6 +905,7 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, Checkpoin
     }
     let mut note = "abandoned with `ws restore --abandon`".to_string();
     if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {
+        attach::check_staging_paths(record, op)?;
         if op.register.is_some() {
             // A registration this restore was publishing: the state table
             // (design section 4, R3.1), never deleting a tree that may have

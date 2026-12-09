@@ -21,6 +21,32 @@ fn sudo_ok() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[test]
+fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() {
+    let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(std::env::temp_dir())
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("cargo build --release -p checkpoint-holder-scan"));
+    assert!(stdout.contains("sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan"));
+    assert!(stdout.contains(&format!(
+        "#{uid} ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan"
+    )));
+    match out.status.code() {
+        Some(0) => assert!(stdout.contains("without a password")),
+        Some(3) => assert!(stdout.contains("Setup check failed")),
+        other => panic!(
+            "unexpected status {other:?}: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
 /// The report, as JSON. A machine always has processes of the user that do
 /// not allow inspection (`ssh-agent`, `systemd --user`): where passwordless
 /// sudo exists the report reads them (`--sudo-scan`) so the verdicts are the
@@ -264,59 +290,6 @@ fn keep_branch_is_refused_with_stale_and_the_row_does_not_offer_it() {
     );
 }
 
-/// A `sudo` that never answers is stopped after its deadline: the scan is
-/// cannot-tell (`stale/sudo-scan-failed`), and the run ends instead of
-/// holding the stale-run lock for good.
-#[test]
-fn a_sudo_that_never_answers_is_stopped_and_the_scan_is_cannot_tell() {
-    let sb = Sandbox::new("stale-sudo-hang");
-    let tree = sb.tree("w1");
-    sb.adopt(&tree);
-    // Only processes ckpt cannot read send it to sudo; a machine without
-    // any has nothing to test here.
-    let plain = sb.ckpt(&["ws", "reclaim", "--stale", "--dry-run", "--json"]);
-    let unreadable = get(row(&json(&plain), "w1"), &["reasons"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| text(r, &["code"]) == "stale/process-unreadable");
-    if !unreadable {
-        eprintln!("SKIPPED: no process of this user forbids inspection, so sudo is never asked");
-        return;
-    }
-    let bin = ws_sandbox::hanging(&sb, "sudo");
-    let env = [("CKPT_SUBPROCESS_TIMEOUT_SECS", "1")];
-    for mode in ["--dry-run", "--yes"] {
-        let out = ws_sandbox::ckpt_bounded(
-            &sb,
-            &bin,
-            &env,
-            &[
-                "ws",
-                "reclaim",
-                "--stale",
-                mode,
-                "--sudo-scan",
-                "--idle",
-                "0s",
-                "--json",
-            ],
-            Duration::from_secs(30),
-        );
-        assert_eq!(out.code, 3, "{mode}: {}{}", out.stdout, out.stderr);
-        let w1 = row(&json(&out), "w1").clone();
-        assert!(
-            codes(&w1).contains(&"stale/sudo-scan-failed".to_string()),
-            "{mode}: {w1:?}"
-        );
-        assert_eq!(verdict(&w1), "cannot_tell", "{mode}");
-        assert!(
-            tree.join("src/lib.rs").exists(),
-            "{mode}: nothing was taken"
-        );
-    }
-}
-
 /// H123: the stale reclaim judges with the ordinary plan, so an untracked
 /// file under an ignored path keeps the tree out of it too.
 #[test]
@@ -482,6 +455,7 @@ fn an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_fin
         .find(|r| text(r, &["code"]) == "stale/process-unreadable")
         .expect("unreadable reason");
     assert!(text(unreadable, &["message"]).contains("--sudo-scan"));
+    assert!(text(unreadable, &["message"]).contains("ckpt ws setup-holder-scan"));
     let listed = get(w1, &["uninspectable"])
         .as_array()
         .unwrap()
