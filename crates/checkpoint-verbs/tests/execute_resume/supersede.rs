@@ -127,7 +127,7 @@ fn the_lineage_round_trips_and_a_damaged_one_makes_the_record_unreadable() {
     for (from, to) in [
         ("\"verb\": \"load\"", "\"verb\": \"bogus\""),
         ("\"attempt\": 1", "\"attempt\": 0"),
-        ("\"scope\": null", "\"scope\": [\"a.txt\"]"),
+        ("\"scope\": null", "\"scope\": [\"../a.txt\"]"),
         ("\"target_id\"", "\"target_idx\""),
     ] {
         assert!(good.contains(from), "{from}");
