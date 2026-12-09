@@ -37,7 +37,7 @@ repository. It does not back up `.git`.
 |---|---|
 | Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Workspace creation, recycling, reclaim and restore are experimental. |
 | Windows | NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). Workspace creation (a plain `ws new`: no recycling, resume or `--sync`), `ws list`, `ws status`, `ws path`, `ws release` and `ws verify` are experimental; the other `ckpt ws` commands refuse. |
-| macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, plain `ws list`, `ws path <name\|id>` and `ws release` with optional `--undo`. Store writes and restore destinations require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
+| macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status`, `ws path <name\|id>` and `ws release` with optional `--undo`. Store writes and restore destinations require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
 
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) has the details for each
 capability.
@@ -56,6 +56,8 @@ cargo build --release -p checkpoint-cli -p checkpoint-recover
 
 `cargo build --profile dist ...` produces smaller, stripped binaries for
 distribution. Run the test suite with `cargo test --workspace`.
+Linux tests that use `--sudo-scan` require the installed helper. See
+[Installing the holder-scan helper](docs/CLI.md#installing-the-holder-scan-helper).
 
 ## Quick start
 

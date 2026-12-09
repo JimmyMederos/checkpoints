@@ -105,6 +105,39 @@ fn plan_inner(
         &interrupted,
         interrupted.as_ref().and_then(|r| r.create.clone()),
     ) {
+        let common = Path::new(&create.common_dir);
+        if !crate::register::admin::is_attempt_id(&create.op) {
+            return Err(fail(
+                "ws/new-staging-refused",
+                "the recorded operation id is invalid",
+            ));
+        }
+        if let Some(info) = &create.register {
+            crate::register::admin::check_private_path(
+                common,
+                STAGING_PREFIX,
+                &record.workspace_id,
+                &create.op,
+                &info.private,
+            )
+            .map_err(|why| fail("ws/new-register-failed", why))?;
+        }
+        if let Some(staging) = &create.staging {
+            let target = Path::new(&record.path);
+            let expected = target.parent().unwrap_or(target).join(format!(
+                "{STAGING_PREFIX}{}-{}",
+                record.workspace_id, create.op
+            ));
+            if Path::new(staging).as_os_str() != expected.as_os_str() {
+                return Err(fail(
+                    "ws/new-staging-refused",
+                    format!(
+                        "the recorded staging path does not match {}",
+                        expected.display()
+                    ),
+                ));
+            }
+        }
         // Resuming: everything comes from the record.
         let method = if create.method == "fast" {
             Method::Fast

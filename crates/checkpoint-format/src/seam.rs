@@ -373,7 +373,8 @@ pub fn set_crash_death(death: fn() -> !) {
 /// Release is the CHECKPOINT_PAUSE_RELEASE file; engagement is announced by
 /// writing CHECKPOINT_PAUSE_SIGNAL so a harness knows the subject has
 /// ARRIVED rather than guessing from a sleep. A forgotten release fails
-/// loudly on a deadline instead of hanging a suite forever.
+/// after 30000 ms by default. An armed test may set CHECKPOINT_PAUSE_TIMEOUT_MS
+/// to a positive integer, capped at 600000 ms. Invalid values use the default.
 pub const PAUSE_POINTS: &[&str] = &[
     // fork holds the store lock and has NOT yet created the head. This is
     // the window in which every OTHER racer must observe `lock/held`, which
@@ -443,6 +444,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     // Staged restore bytes are ready and the guarded replacement has not
     // displaced the old entry. See APFS_RESTORE_PAUSE_POINTS.
     "fs:staged-before-replace",
+    // Darwin status pauses after listing and after inspecting an ignored child.
+    "ws-status:ignored-listed-before-stat",
+    "ws-status:ignored-child-before-open",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last
@@ -572,6 +576,13 @@ pub const RESTORE_PAUSE_POINTS: &[&str] = &[
 /// `crates/checkpoint-reconcile/tests/macos_restore_names.rs`.
 pub const APFS_RESTORE_PAUSE_POINTS: &[&str] = &["fs:staged-before-replace"];
 
+/// Darwin status's ignored-walk seams, proven by the mount, symlink and
+/// directory-move tests in `checkpoint-cli/tests/macos_ws_status.rs`.
+pub const WS_STATUS_PAUSE_POINTS: &[&str] = &[
+    "ws-status:ignored-listed-before-stat",
+    "ws-status:ignored-child-before-open",
+];
+
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two
 /// real processes in `crates/checkpoint-fs/tests/windows_leg.rs`.
 pub const FS_BACKEND_PAUSE_POINTS: &[&str] = &[
@@ -679,6 +690,15 @@ pub fn pause_point(name: &str) {
 }
 
 #[cfg(feature = "test-seams")]
+fn pause_timeout_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(30_000)
+        .min(600_000)
+}
+
+#[cfg(feature = "test-seams")]
 fn pause_at_registered_point(name: &str) {
     // An UNARMED process runs untouched — an env value nobody consults is
     // inert (an ordinary process may carry one its environment restored).
@@ -739,10 +759,11 @@ fn pause_at_registered_point(name: &str) {
             panic!("pause point {name}: cannot write engagement signal {signal}: {err}")
         });
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let timeout_ms = pause_timeout_ms(std::env::var("CHECKPOINT_PAUSE_TIMEOUT_MS").ok().as_deref());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     while !std::path::Path::new(&release).exists() {
         if std::time::Instant::now() >= deadline {
-            panic!("pause point {name} waited 30000ms for {release} and was never released");
+            panic!("pause point {name} waited {timeout_ms}ms for {release} and was never released");
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

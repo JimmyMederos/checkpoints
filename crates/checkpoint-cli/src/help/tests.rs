@@ -59,7 +59,13 @@ fn every_page_renders_and_names_every_flag_in_its_table() {
             assert!(!description.is_empty());
         }
         for flag in COMMON_FLAGS {
-            assert!(text.contains(&format!("--{flag}")), "{}: {flag}", verb.name);
+            let expected = verb.name != workspace::SETUP_HOLDER_SCAN.name;
+            assert_eq!(
+                text.contains(&format!("--{flag}")),
+                expected,
+                "{}: {flag}",
+                verb.name
+            );
         }
         assert!(!verb.examples.is_empty(), "{} has no example", verb.name);
         assert!(verb.about.len() > 20, "{}", verb.name);
@@ -320,4 +326,11 @@ fn no_page_carries_internal_vocabulary() {
             assert!(!text.contains(word), "{} mentions {word}", verb.name);
         }
     }
+}
+
+#[test]
+fn setup_holder_scan_help_names_override_env_var() {
+    let text = help_text(&topic("ws setup-holder-scan")).unwrap();
+    assert!(text.contains("CKPT_HOLDER_SCAN"), "{text}");
+    assert!(!text.contains("Checks the default installation"), "{text}");
 }

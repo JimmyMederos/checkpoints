@@ -159,7 +159,11 @@ impl Odb {
             valid: 0,
             start: off,
         };
-        let want = p.len.saturating_sub(off).min(ENTRY_PROBE_BYTES as u64) as usize;
+        let body_end = p.len.saturating_sub(20);
+        if off < 12 || off >= body_end {
+            return p.corrupt("object offset outside the pack");
+        }
+        let want = body_end.saturating_sub(off).min(ENTRY_PROBE_BYTES as u64) as usize;
         probe.valid = read_at(&p.file, &mut probe.bytes[..want], off)
             .map_err(|e| crate::error::io_err(&e, "read pack"))?;
         // Keep the original header parser's 64-byte extent. The remaining
@@ -215,11 +219,20 @@ impl Odb {
             1..=4 => {}
             _ => return p.corrupt("unknown entry type"),
         }
+        let data = off
+            .checked_add(i as u64)
+            .filter(|&d| d <= body_end)
+            .ok_or_else(|| {
+                CannotTell::new(
+                    Reason::CorruptPack,
+                    format!("{}: entry header past pack body", p.name),
+                )
+            })?;
         Ok((
             EntryHead {
                 ty,
                 size,
-                data: off + i as u64,
+                data,
                 ofs,
                 base,
             },
@@ -335,12 +348,15 @@ impl Odb {
                     break (kind, d);
                 }
                 6 => {
-                    if h.ofs == 0 || h.ofs > off {
+                    let Some(base_off) = off.checked_sub(h.ofs).filter(|&base| base >= 12) else {
+                        return p.corrupt("an ofs-delta base outside the pack");
+                    };
+                    if h.ofs == 0 {
                         return p.corrupt("an ofs-delta base outside the pack");
                     }
                     let delta = self.payload_with_probe(p, &h, Some(&probe), budget)?;
                     chain.push((delta, (pi, off)))?;
-                    off -= h.ofs;
+                    off = base_off;
                 }
                 _ => {
                     let delta = self.payload_with_probe(p, &h, Some(&probe), budget)?;
@@ -423,6 +439,15 @@ pub(crate) fn apply_delta(base: &[u8], d: &[u8], budget: &Budget) -> Result<Char
                 "delta result layout is not representable",
             )
         })?;
+    let remaining = d.len() - i;
+    let max_output = if base.is_empty() {
+        remaining.saturating_sub(1)
+    } else {
+        remaining.saturating_mul(base.len().min(0x00ff_ffff))
+    };
+    if dst > max_output {
+        return Err(bad("the result size does not match"));
+    }
     let memory = budget.reserve(dst as u64)?;
     let mut out = Vec::new();
     out.try_reserve_exact(dst)

@@ -2,10 +2,10 @@
 //!
 //! Built against `docs/FS-THREAT-MODEL.md`. Ordinary code
 //! in this workspace is unsafe-free (§6 U1). This crate is
-//! `#![deny(unsafe_code)]` with two platform-scoped exceptions (§6 U2/U3):
-//! the Windows backend (`backend::windows_impl`) and the single macOS
-//! `fpathconf` call in `std_impl/apfs_case.rs::StdDir::apfs_name_policy`.
-//! On Linux both exceptions are compiled out.
+//! `#![deny(unsafe_code)]` with platform-scoped exceptions (§6 U2/U3):
+//! the Windows backend (`backend::windows_impl`), the macOS APFS case query
+//! (`std_impl/apfs_case.rs`), and the Darwin mount census (`mounts/darwin.rs`).
+//! On Linux all three exceptions are compiled out.
 //!
 //! What this crate guarantees (the tests under `tests/` are the evidence;
 //! see `docs/FS-THREAT-MODEL.md`):
@@ -120,8 +120,8 @@ pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 
-/// The cap-std backend (a Linux-only comparison backend, not used in production).
-#[cfg(target_os = "linux")]
+/// The cap-std comparison backend, available on Linux with `cap-comparison`.
+#[cfg(all(target_os = "linux", feature = "cap-comparison"))]
 pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 
 /// The Windows process probe (`OpenProcess` / `GetProcessTimes`), for the

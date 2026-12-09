@@ -57,18 +57,34 @@ fn cap_std_default_dir_follows_contained_links_and_refuses_escapes() {
     assert_ne!(std::fs::read(outside_dir.join("target")).unwrap(), b"");
 }
 
-/// Our CapDir backend layers terminal no-follow on top via custom_flags,
-/// because cap-std's public API does not expose FollowSymlinks::No. This
-/// test records that the raw-flags approach behaves identically to the std
-/// backend's O_NOFOLLOW.
 #[test]
-fn cap_backend_terminal_no_follow_via_custom_flags_matches_std() {
+fn cap_backend_terminal_no_follow_matches_std() {
+    use std::ffi::OsStr;
+
+    use checkpoint_fs::backend::{cap_impl::CapDir, std_impl::StdDir, DirHandle};
+    use rustix::io::Errno;
+
     let tmp = TempDir::new("cap-nofollow");
     let root_path = tmp.path().join("root");
     std::fs::create_dir(&root_path).unwrap();
-    let outside = tmp.path().join("outside.txt");
-    std::fs::write(&outside, SENTINEL).unwrap();
-    std::os::unix::fs::symlink(&outside, root_path.join("link")).unwrap();
+    std::fs::write(root_path.join("target"), INSIDE).unwrap();
+    std::os::unix::fs::symlink("target", root_path.join("link")).unwrap();
+
+    // These calls reach the actual open. The target stays within the root,
+    // so cap-std's default containment policy would allow following the link.
+    let link = OsStr::new("link");
+    let cap = CapDir::open_root(&root_path).unwrap();
+    let std = StdDir::open_root(&root_path).unwrap();
+    for opened in [
+        std.open_file(link),
+        cap.open_file(link),
+        cap.open_file_write(link),
+    ] {
+        assert_eq!(
+            opened.unwrap_err().raw_os_error(),
+            Some(Errno::LOOP.raw_os_error())
+        );
+    }
 
     for rooted in [
         StdRootedDir::open(&root_path)
@@ -175,39 +191,33 @@ fn deep_path_cost_stays_linear() {
     }
 }
 
-/// The dir-fsync escape hatch, measured: cap-std has no Dir::sync, its Dir
-/// handles are O_PATH (fsync on one is EBADF — asserted below), and the
-/// working path is reopening the pinned directory via "." and fsyncing
-/// THAT handle. Awkward, possible, and honest.
 #[test]
-fn cap_dir_fsync_requires_std_escape_hatch() {
+fn cap_dir_fsync_uses_the_held_directory() {
+    use checkpoint_fs::backend::{cap_impl::CapDir, DirHandle};
+    use rustix::fs::{fcntl_getfl, OFlags};
+    use rustix::io::Errno;
+
     let tmp = TempDir::new("cap-fsync");
     let dir = Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap();
-    // The naive path fails: O_PATH handles cannot be fsynced.
-    let naive = dir.try_clone().unwrap().into_std_file().sync_all();
-    assert_eq!(
-        naive.unwrap_err().raw_os_error(),
-        Some(9),
-        "EBADF: O_PATH dir handles reject fsync"
-    );
-    // And reopening through cap-std's own API stays O_PATH: also EBADF.
-    let via_cap = dir.open_dir(".").unwrap().into_std_file().sync_all();
-    assert_eq!(
-        via_cap.unwrap_err().raw_os_error(),
-        Some(9),
-        "EBADF: cap-std offers no fsyncable dir handle at all"
-    );
-    // The only working handle-pinned path: reopen the same pinned directory
-    // through /proc/self/fd with a real O_RDONLY descriptor.
-    use std::os::fd::{AsFd, AsRawFd};
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let fd = dir.as_fd().as_raw_fd();
-    let readable = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(0o200000) // O_DIRECTORY
-        .open(format!("/proc/self/fd/{fd}"))
-        .unwrap();
-    readable.sync_all().expect("dir fsync via procfd reopen");
+    // cap-std can return O_PATH descriptors. The ambient open goes through
+    // std, which masks this flag from OpenOptions on musl.
+    for file in [
+        dir.try_clone().unwrap().into_std_file(),
+        dir.open_dir(".").unwrap().into_std_file(),
+    ] {
+        let flags = fcntl_getfl(&file).unwrap();
+        let result = file.sync_all();
+        if flags.contains(OFlags::PATH) {
+            assert_eq!(
+                result.unwrap_err().raw_os_error(),
+                Some(Errno::BADF.raw_os_error())
+            );
+        } else {
+            result.expect("readable directory descriptor supports fsync");
+        }
+    }
+    let backend = CapDir::open_root(tmp.path()).unwrap();
+    assert!(backend.sync_dir().unwrap());
 }
 
 /// Escape refusals from cap-std are SYNTHESIZED errors, not kernel errnos:
