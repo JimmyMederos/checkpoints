@@ -254,23 +254,28 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
     // I/O condition into a damage verdict.
     let store_copy = fixture_copy("single-files", "manifest-eacces");
     let (_hash, manifest) = manifest_blob(&store_copy);
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&manifest)
+            .expect("hold the manifest open exclusively");
+        assert!(std::fs::read(&manifest).is_err());
+        held
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o000);
-    }
-    std::fs::set_permissions(&manifest, perms).expect("chmod");
-    // chmod-based denial is a no-op for euid 0 — a genuine environment
-    // limit (not a missing fixture): prove the sabotage did not bite, say
-    // so, and stop rather than passing vacuously.
-    if std::fs::read(&manifest).is_ok() {
-        eprintln!(
-            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
-        );
-        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
-        return;
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read(&manifest).is_ok() {
+            eprintln!(
+                "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
+            );
+            let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+            return;
+        }
     }
 
     let store = StoreReader::new(&store_copy);
@@ -297,15 +302,14 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
         }),
         "the re-hash leg names the manifest blob itself: {rows:?}"
     );
-    // Restore permissions so the tempdir can be cleaned.
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o644);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod back");
     }
-    std::fs::set_permissions(&manifest, perms).expect("chmod back");
+    #[cfg(windows)]
+    drop(held);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
@@ -557,5 +561,58 @@ fn unreadable_current_head_is_cannot_tell_not_damaged() {
     drop(_held);
     #[cfg(unix)]
     drop(_restore);
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+/// When `objects/pack/` itself cannot be listed, every pack is unread, so a
+/// blob that is not found loose may still be in one: cannot tell, never
+/// damaged.
+#[cfg(unix)]
+#[test]
+fn an_unlistable_pack_folder_makes_a_missing_loose_blob_cannot_tell() {
+    use std::os::unix::fs::PermissionsExt;
+    let store_copy = fixture_copy("single-files", "pack-dir-eacces");
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .is_some_and(|uid| uid.trim() == "0")
+    {
+        eprintln!("SKIP-LOUD: running as root, chmod-based denial is ineffective");
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+        return;
+    }
+    let (_hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove the loose blob");
+    let pack_dir = store_copy.join("objects").join("pack");
+    std::fs::create_dir_all(&pack_dir).expect("pack dir");
+    std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod back");
+
+    assert_eq!(
+        state_of(&verdict),
+        VERIFY_CANNOT_TELL,
+        "{:?}",
+        findings(&verdict)
+    );
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("packs-enumerable")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+        }),
+        "a cannot-tell row for the pack folder: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)),
+        "nothing is called damaged: {rows:?}"
+    );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }

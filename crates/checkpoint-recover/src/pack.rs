@@ -213,7 +213,10 @@ pub fn read_packed(packs: &[LoadedPack], hash: &str, cap: u64) -> Packed {
             || header[0] != 0
             || header[1..33] != raw
             || le64(&header[33..41]) != len
-            || offset + ENTRY_HEADER_LEN + len > pack.index_offset
+            || offset
+                .checked_add(ENTRY_HEADER_LEN)
+                .and_then(|start| start.checked_add(len))
+                .is_none_or(|end| end > pack.index_offset)
         {
             outcome = Packed::Corrupt("(entry header disagrees with the index)".to_string());
             continue;

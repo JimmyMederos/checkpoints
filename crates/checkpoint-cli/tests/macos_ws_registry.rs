@@ -399,7 +399,6 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
     let commands: &[&[&str]] = &[
         &[],
         &["unknown"],
-        &["status"],
         &["verify", "x"],
         &["save", "x"],
         &["adopt", "x"],
@@ -438,8 +437,6 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
         &["restore", "x", "--dry-run"],
         &["restore", "x", "--yes"],
         &["restore", "x", "--abandon"],
-        &["list", "--status"],
-        &["list", "--status="],
     ];
     for planted in [false, true] {
         if planted {
@@ -468,11 +465,7 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
                 tail.first().copied(),
                 "{args:?}"
             );
-            assert_eq!(
-                field(details, "flag").as_str(),
-                (tail.first() == Some(&"list")).then_some("status"),
-                "{args:?}"
-            );
+            assert_eq!(field(details, "flag").as_str(), None, "{args:?}");
         }
         assert_eq!(listing(&scratch.0), before);
     }
@@ -496,6 +489,9 @@ fn help_and_usage_take_precedence_without_a_store() {
         .contains("release"));
     for (tail, code) in [
         (&["list", "extra", "--status"][..], "cli/usage"),
+        (&["list", "--status="][..], "cli/usage"),
+        (&["status", "--dry-run"][..], "cli/unknown-flag"),
+        (&["status", "one", "two"][..], "cli/usage"),
         (&["reclaim", "x", "--dryrun"][..], "cli/unknown-flag"),
         (&["path", "x", "--undo"][..], "cli/unknown-flag"),
         (&["new", "x", "--threads"][..], "cli/flag-missing-value"),

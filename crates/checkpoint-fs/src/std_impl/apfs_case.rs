@@ -7,7 +7,8 @@ use std::os::fd::AsRawFd;
 impl StdDir {
     /// The filesystem name reported for this held directory.
     pub(crate) fn filesystem_type(&self) -> std::io::Result<String> {
-        let stat = rustix::fs::fstatfs(&self.file).map_err(std::io::Error::from)?;
+        let stat = rustix::io::retry_on_intr(|| rustix::fs::fstatfs(&self.file))
+            .map_err(std::io::Error::from)?;
         let bytes: Vec<u8> = stat
             .f_fstypename
             .iter()

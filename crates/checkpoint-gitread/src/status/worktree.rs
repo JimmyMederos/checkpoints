@@ -169,6 +169,10 @@ pub(super) fn racy(e: &IndexEntry, index_mtime: Option<(u32, u32)>) -> bool {
     e.mtime.1 == 0 || ins == 0 || e.mtime.1 >= ins
 }
 
+fn read_chunk_len(remaining: u64, buf_len: usize) -> usize {
+    remaining.min(buf_len as u64) as usize
+}
+
 fn hash_file(
     dir: &Dir,
     name: &OsStr,
@@ -200,7 +204,7 @@ fn hash_file(
     let mut left = len;
     while left > 0 {
         ctx.budget.tick()?;
-        let want = buf.len().min(left as usize);
+        let want = read_chunk_len(left, buf.len());
         let n = f
             .read(&mut buf[..want])
             .map_err(|e| io_err(&e, &format!("read {}", shown())))?;

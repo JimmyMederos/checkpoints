@@ -554,7 +554,9 @@ pub(super) fn verify_store(
         }
     };
     // An unreadable pack may hold anything: "not found" is then not an answer.
-    let pack_unreadable = pack_set.as_ref().is_some_and(|set| set.has_unreadable());
+    // Neither is it when the pack folder itself could not be listed: every
+    // pack is unread then.
+    let pack_unreadable = pack_set.as_ref().is_none_or(|set| set.has_unreadable());
     let pack_cannot_tell = "not found loose, and a pack that could not be read may hold it";
     let object_order = referenced.order.clone();
     for hash in &object_order {

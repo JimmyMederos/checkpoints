@@ -28,7 +28,10 @@ use common::*;
 fn corpus() -> Option<PathBuf> {
     let home = std::env::var_os("CKPT_GITREAD_CORPORA").or_else(|| std::env::var_os("HOME"))?;
     let p = PathBuf::from(home).join("seideas/repos/linux");
-    p.join(".git").exists().then_some(p)
+    p.join(".git")
+        .try_exists()
+        .expect("check optional Linux corpus")
+        .then_some(p)
 }
 
 fn time<T>(f: impl FnOnce() -> T) -> (Duration, T) {
@@ -223,7 +226,7 @@ fn status_on_the_linux_corpus_against_git() {
             !enforce_target,
             "performance admission requires the Linux corpus"
         );
-        println!("SKIP-LOUD: the linux corpus is absent; no performance numbers were taken");
+        println!("SKIP-LOUD: optional corpus absent for status_on_the_linux_corpus_against_git");
         return;
     };
     assert!(

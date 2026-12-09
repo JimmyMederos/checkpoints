@@ -56,10 +56,11 @@ resumed on Windows.
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
-`reachability`) run. Workspace support includes plain `ws list`, `ws path
+`reachability`) run. Workspace support includes `ws status`, `ws list` with
+optional `--status`, `ws path
 <name|id>` and `ws release <name|id>` with optional `--undo` (both select a
 workspace only by its exact name or id on macOS). Other
-commands and workspace modes, including `ws list --status`, refuse
+commands and workspace modes refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a
 usage error (exit 2). `checkpoint-recover --out` and
@@ -721,6 +722,10 @@ Because status no longer warms those hints, a later capture may need to write a
 derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
 
+Both status modes ask Git for repository-wide facts. Checkpoints disables
+Git's optional index refresh. Configured Git clean or process filters may
+run and write when Git rechecks tracked files.
+
 ## `.ckptignore`: what a save leaves out
 
 Everything in the project directory is saved except what the `.ckptignore` at
@@ -827,14 +832,11 @@ only when none of these apply:
   an entry, or one of the user's processes, could not be looked at. A process
   that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
   be inspected without privilege and is listed in `uninspectable`;
-  `--sudo-scan` reads those processes' `/proc` links through `sudo -n` (it only
-  reads, and never prompts). It runs the `ckpt-holder-scan` helper when one is
-  installed at `/usr/local/libexec/ckpt-holder-scan` (or the absolute path in
-  `CKPT_HOLDER_SCAN`), owned by root in a root-owned directory and writable by
-  no one else; otherwise it runs a read-only `/bin/sh` script, which only a
-  sudoers rule allowing the shell (in practice `ALL`) lets through. The helper
-  reports only processes of the account that ran sudo, so it can be allowed on
-  its own (see "Installing the holder-scan helper");
+  `--sudo-scan` runs the read-only `ckpt-holder-scan` helper through
+  `/usr/bin/sudo -n`. It requires a trusted helper at
+  `/usr/local/libexec/ckpt-holder-scan` or at the absolute path in
+  `CKPT_HOLDER_SCAN` (see "Installing the holder-scan helper"). If the helper
+  is missing, the scan stays cannot tell.
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
   sizes the row also carries. A stale reclaim never keeps a branch: a linked
   worktree with unpushed commits stays `ws/unpushed-commits` until they are
@@ -1693,34 +1695,43 @@ approves it, and the next acting run takes it. The hourly run is
 
 ### Installing the holder-scan helper
 
-`cargo build --release -p checkpoint-holder-scan` builds `ckpt-holder-scan`.
-Install it root-owned and allow only it, so `--sudo-scan` no longer needs a
-sudoers rule that allows everything:
+Run this as the Linux account that will use `--sudo-scan`:
 
 ```sh
-sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
-echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan" | sudo tee /etc/sudoers.d/ckpt-holder-scan
-sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
+ckpt ws setup-holder-scan
 ```
 
-The helper only reads `/proc` (`cwd`, `root`, `fd`, `maps`, `status`, `stat`
-of the pids it is given, and its own `status` and `loginuid`), and answers one
-question per pid: does it hold the tree given with `--tree` (its working
-directory, root, an open file or a mapping under it)? It answers only for your
-own processes (every uid is `SUDO_UID`), including setgid ones such as
-`ssh-agent` and ones holding capabilities such as `systemd --user`; for those
-it says how the tree is held but not which path, since the kernel would not
-show you that path either. A setuid program you started and every other
-account's process get no answer (cannot tell). It refuses `SUDO_UID` 0 and a
-`SUDO_UID` that disagrees with a set audit login uid. A pid is answered whole
-or not at all (a list, link or `maps` file it cannot read whole leaves that
-pid cannot tell, never "clear"), and nothing is printed for a pid whose
-credentials or start time changed while it was read (a reused pid). Any
-argument that is not `--tree <absolute path>` followed by plain decimal pids
-refuses the run. `ckpt` uses the helper only when the path's file name is
-`ckpt-holder-scan`, it is a regular root-owned file no one else can write, and
-every directory above it, both as given and resolved, is root-owned and
-writable by no one else (a root-owned symbolic link on the way is accepted).
+The command prints the build and install commands for the helper and a
+sudoers drop-in that allows your account to run that binary. Both name the
+path `sudo` will be handed: `CKPT_HOLDER_SCAN` when set, otherwise
+`/usr/local/libexec/ckpt-holder-scan`, fully resolved once an installed helper
+passes the checks below. The path must be absolute and use only letters,
+digits, `/`, `.`, `_` and `-`, which every sudo reads the same way unescaped;
+otherwise setup refuses `cli/usage` (exit 2). It emits the unquoted account name when it is in
+the literal subset accepted identically by classic sudo and sudo-rs (ASCII
+`[A-Za-z_][A-Za-z0-9._-]*` with an optional single trailing `$`, at most 32
+bytes, and not a sudoers alias or keyword) and falls back to `#<uid>`
+otherwise, keeping the `# Account UID: <uid>` comment. Follow the printed
+instructions from a checkpoints source checkout, then run the setup command
+again. It checks the helper selected for scanning (`CKPT_HOLDER_SCAN` when set,
+otherwise the default path) with `sudo -n -l` and verifies passwordless
+invocation without using cached credentials. It exits 3 if setup cannot be
+confirmed. After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
+
+The helper answers only for a canonical directory owned by the caller. For
+each requested PID whose `/proc/<pid>` directory and four UID fields belong
+to the caller, it reports whether a working directory, root, open file, or
+mapping holds that tree. The output contains the PID and verdict. A PID
+whose inspection fails or whose identity changes stays cannot tell. The
+helper accepts distinct decimal PIDs and limits each `maps` read to 64 MiB.
+
+`ckpt` resolves the helper path component by component from `/` (capped at 40
+symlink hops), resolving `..` against the resolved path. Every traversed
+directory must be owned by root with no group or other write access, every
+followed symlink must be owned by root, and the resolved final
+`ckpt-holder-scan` must be a root-owned regular file with no group or other
+write access. `sudo` is then invoked with that fully resolved path. Upgrade
+an installed helper by rebuilding and reinstalling it with the commands printed by setup.
 
 ## Root identity
 
