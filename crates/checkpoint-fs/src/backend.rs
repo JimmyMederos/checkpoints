@@ -358,7 +358,7 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
 
 #[cfg(windows)]
 pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
-    windows_impl::file_link_count(file)
+    windows_impl::handle_path::file_link_count(file)
 }
 
 /// A file's strong identity, read from an open handle and comparable with
