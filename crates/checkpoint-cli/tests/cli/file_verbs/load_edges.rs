@@ -118,7 +118,7 @@ fn recover(out: &super::support::Outcome) -> String {
 }
 
 #[cfg(unix)]
-fn run_printed_command(cwd: &std::path::Path, command: &str) -> String {
+pub(super) fn run_printed_command(cwd: &std::path::Path, command: &str) -> String {
     let command = command.replacen(
         "ckpt",
         &checkpoint_format::shell_quote(super::support::BIN),
