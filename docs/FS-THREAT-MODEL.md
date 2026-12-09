@@ -202,6 +202,11 @@ path to it: `init`, walking the store path it was given from `/`, enters each
 existing directory whatever it is mounted on (the `/Users` firmlink, a volume
 under `/Volumes`) as long as it is still the directory it inspected, and
 refuses a mount at a directory it created itself.
+Workspace status applies the descriptor checks to both ordinary and ignored
+directories. It compares mount censuses before and after the walk and returns
+cannot-tell for a mount observed during traversal that the censuses cannot
+corroborate. It rechecks ignored directory identities from their held parents
+and discards the counts and names below a component whose binding changed.
 Not claimed: detecting a bind alias of an
 individual descendant by identity alone, any mount defence on Windows, an
 autofs trigger on macOS (the open itself mounts it), or a rename of a mount's
@@ -643,7 +648,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   (`NtCreateFile` with object attributes, no-reparse), reparse-point and
   junction inspection, no directory fsync (R5), reserved-name and
   trailing-dot/space refusals, and a `GetProcessTimes`-based liveness probe. The
-  backend is one of the crate's two scoped unsafe exceptions (§6, U2). Tests: `fs/tests/windows_leg.rs`
+  backend is one of the crate's scoped unsafe exceptions (§6, U2). Tests: `fs/tests/windows_leg.rs`
   (Windows-only), `verbs/tests/g4_conf_windows.rs`; the
   expected-failing set on a given Windows image is recorded in the CI results
   rather than here.
@@ -658,11 +663,17 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
   no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
   `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`,
-  the reading verbs, plain `ws list`, exact-name-or-ID `ws path`
+  the reading verbs, `ws status`, `ws list` with optional `--status`, exact-name-or-ID `ws path`
   and `ws release` with optional `--undo`. Release writes the ready workspace's
   registry record under the store lock through a held APFS authority. Git
   worktree locks stay in place and imported systemd session liveness remains
-  unknown. Other commands and workspace modes refuse
+  unknown. Status uses the held-directory mount checks for both project data
+  and ignored paths. It reports an already visible nested volume as skipped
+  and marks a race or failed probe in the ignored walk as cannot-tell.
+  The separate Git probes report repository-wide facts under Git's own rules.
+  Configured Git clean or process filters may run and write when Git rechecks
+  tracked files.
+  Other commands and workspace modes refuse
   `cli/unsupported-on-macos` from the command line alone
   (`checkpoint-cli/src/platform_scope.rs`). Live restore uses the APFS
   Unicode-normalization and case policy and requires `fstatfs` on the held
@@ -674,7 +685,9 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   image mounted inside the project, before or during the save, is not
   saved), `cli/tests/macos_restore_scope.rs` (late mount and non-APFS
   restore refusals, previews and recovery) and `cli/tests/macos_ws_registry.rs`
-  (workspace admission, record and marker health, and registry-only release).
+  (workspace admission, record and marker health, and registry-only release),
+  and `cli/tests/macos_ws_status.rs` (workspace observation, nested images and
+  timed mount and symlink swaps).
   `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
   on macOS too (HAZARDS M5).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
@@ -691,8 +704,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `checkpoint-conformance`, and so are the binary roots (`src/main.rs`,
   `src/bin/*.rs`) of every crate. A change that needs unsafe in one of them
   does not compile.
-- U2. `checkpoint-fs` is `#![deny(unsafe_code)]` with two scoped exceptions.
-  Both are compiled out on Linux.
+- U2. `checkpoint-fs` is `#![deny(unsafe_code)]` with three scoped exceptions.
+  All three are compiled out on Linux.
   - **Windows backend.** `checkpoint-fs/src/windows_impl.rs` allows unsafe
     within the module for direct Win32 integration.
   - **macOS APFS case query.** In `checkpoint-fs/src/std_impl/apfs_case.rs`,
@@ -700,13 +713,19 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
     `libc::fpathconf(fd, _PC_CASE_SENSITIVE)` after `fstatfs` identifies APFS.
     The call borrows a live directory descriptor and passes integer arguments.
     Only an answer of `1` establishes case sensitivity.
+  - **Darwin mount census.** In `checkpoint-fs/src/mounts/darwin.rs`,
+    `DarwinMounts::snapshot` calls `getfsstat(MNT_NOWAIT)` with a bounded,
+    owned, aligned buffer. It exposes only complete rows the kernel returned
+    and refuses a full buffer because the census may be truncated. Status uses
+    the snapshots for reporting. The descriptor backend still guards each
+    descent. [Apple getfsstat manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getfsstat.2.html)
 - U3. Each exception is named, isolated and exercised by the corresponding
   platform tests. Unsafe in third-party dependencies is recorded per dependency
   in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).
 
 The compiler enforces U1 and U2. The `unsafe-code policy` CI job runs
 `scripts/check-unsafe-policy.sh` to check the library and binary root attributes and the placement
-of both exceptions across Rust tokens, including multiline attributes. It also
+of these exceptions across Rust tokens, including multiline attributes. It also
 checks the approved unsafe count in each workspace file, including the existing
 test and example sites, with comments and string literals skipped.
 
@@ -797,8 +816,10 @@ Rules:
 
 These are not asserted as guarantees.
 
-- K1. **Concurrent mount changes off Linux.** The mount defences in §1 are
-  Linux-only. Windows and macOS have no equivalent.
+- K1. **Concurrent mount changes off Linux.** Darwin checks device and mount
+  path on held descriptors as described in §5. Linux's atomic no-cross-mount
+  open constraint is specific to `openat2`. An autofs trigger can mount during
+  a Darwin open before the descriptor checks run.
 - K2. **Windows long-path policy.** Paths are handled component by component
   relative to a handle, and the root is opened through `std`, which prefixes
   long paths (HAZARDS.md W6, tested). No `longPathAware` manifest is asserted,
