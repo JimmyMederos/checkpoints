@@ -75,10 +75,17 @@ fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() 
     let account = String::from_utf8(account.stdout).unwrap();
     let account = account.trim_end_matches('\n');
     let emitted = extract_sudoers_rule(&stdout, uid);
-    let expected = format!(
-        "# Account UID: {uid}\n{account} ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan\n"
+    // An account name outside the literal-safe subset (a domain account,
+    // non-ASCII, too long) is written as `#<uid>` instead.
+    let expected = |who: &str| {
+        format!(
+            "# Account UID: {uid}\n{who} ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan\n"
+        )
+    };
+    assert!(
+        emitted == expected(account) || emitted == expected(&format!("#{uid}")),
+        "{stdout}"
     );
-    assert_eq!(emitted, expected, "{stdout}");
     match out.status.code() {
         Some(0) => assert!(stdout.contains("without a password")),
         Some(3) => assert!(stdout.contains("Setup check failed")),
@@ -109,8 +116,9 @@ fn holder_scan_setup_emitted_sudoers_rule_passes_visudo() {
     let sb = Sandbox::bare("holder-setup-visudo");
     let rule_path = sb.0.join("ckpt-holder-scan.sudoers");
     std::fs::write(&rule_path, &rule).unwrap();
+    // `-s` (strict) makes classic visudo reject an undefined alias.
     let check = Command::new(&visudo)
-        .arg("-cf")
+        .args(["-c", "-s", "-f"])
         .arg(&rule_path)
         .output()
         .unwrap();
@@ -586,4 +594,59 @@ fn an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_fin
         .unwrap()
         .iter()
         .any(|r| text(r, &["code"]) == "stale/process-unreadable"));
+}
+
+#[test]
+fn holder_scan_setup_names_the_overridden_helper_in_the_rule_and_install_steps() {
+    let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
+        return;
+    };
+    let helper = "/nonexistent-ckpt-test/libexec/ckpt-holder-scan";
+    let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(std::env::temp_dir())
+        .env("CKPT_HOLDER_SCAN", helper)
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
+    assert!(
+        stdout.contains("sudo install -d -o root -g root -m 0755 /nonexistent-ckpt-test/libexec\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("target/release/ckpt-holder-scan {helper}\n")),
+        "{stdout}"
+    );
+    let rule = extract_sudoers_rule(&stdout, uid);
+    assert!(
+        rule.ends_with(&format!(" ALL=(root) NOPASSWD: {helper}\n")),
+        "{rule}"
+    );
+    assert!(!stdout.contains("/usr/local/libexec"), "{stdout}");
+}
+
+#[test]
+fn holder_scan_setup_refuses_a_helper_path_sudoers_cannot_hold_plainly() {
+    if checkpoint_fs::account::effective_uid()
+        .filter(|uid| *uid != 0)
+        .is_none()
+    {
+        return;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(std::env::temp_dir())
+        .env("CKPT_HOLDER_SCAN", "/opt/my tools/ckpt-holder-scan")
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    // cli/usage
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("CKPT_HOLDER_SCAN"), "{stderr}");
 }

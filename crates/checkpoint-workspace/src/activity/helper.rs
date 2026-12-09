@@ -5,7 +5,8 @@
 //! the fully resolved path to `sudo`.
 
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Where `ckpt-holder-scan` (crates/checkpoint-holder-scan) is installed
 /// unless `CKPT_HOLDER_SCAN` names another path.
@@ -24,10 +25,26 @@ pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
 /// path so `sudo` does not re-resolve symlinks after the check.
 #[cfg(target_os = "linux")]
 pub(super) fn trusted_helper() -> Result<PathBuf, String> {
-    let path = std::env::var_os("CKPT_HOLDER_SCAN")
+    trusted_helper_at(configured_helper())
+}
+
+/// `CKPT_HOLDER_SCAN` when set, otherwise [`HOLDER_SCAN_PATH`].
+fn configured_helper() -> PathBuf {
+    std::env::var_os("CKPT_HOLDER_SCAN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(HOLDER_SCAN_PATH));
-    trusted_helper_at(path)
+        .unwrap_or_else(|| PathBuf::from(HOLDER_SCAN_PATH))
+}
+
+/// The helper path that setup instructions and the sudoers rule should name:
+/// the path `sudo` will be handed. Once the configured helper passes the
+/// trust check that is its fully resolved path; before it is installed, the
+/// configured path as written.
+pub fn holder_scan_rule_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Ok(resolved) = trusted_helper() {
+        return resolved;
+    }
+    configured_helper()
 }
 
 /// Linux `MAXSYMLINKS` / `SYMLOOP_MAX` hop budget during helper resolution.

@@ -286,7 +286,7 @@ mod helper;
 
 #[cfg(target_os = "linux")]
 use helper::trusted_helper;
-pub use helper::HOLDER_SCAN_PATH;
+pub use helper::{holder_scan_rule_path, HOLDER_SCAN_PATH};
 
 /// Check the configured helper and its sudo authorization without prompting.
 #[cfg(target_os = "linux")]

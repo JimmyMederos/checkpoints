@@ -64,7 +64,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
 }
 
 fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    use checkpoint_workspace::activity::{check_holder_scan_setup, HOLDER_SCAN_PATH};
+    use checkpoint_workspace::activity::{check_holder_scan_setup, holder_scan_rule_path};
 
     if parsed.positional.len() != 1 || !parsed.rest.is_empty() {
         return Err(refusal(
@@ -92,17 +92,34 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         .as_deref()
         .map(|out| out.strip_suffix('\n').unwrap_or(out))
         .unwrap_or("");
-    let rule = sudoers_rule(name, uid);
-    let dir = std::path::Path::new(HOLDER_SCAN_PATH)
+    // The rule must name the path sudo is handed, which honours
+    // CKPT_HOLDER_SCAN. Only plain paths go into a sudoers command field
+    // unescaped and are read the same way by classic sudo and sudo-rs.
+    let helper_path = holder_scan_rule_path();
+    let Some(helper) = helper_path
+        .to_str()
+        .filter(|path| is_plain_sudoers_path(path))
+    else {
+        return Err(refusal(
+            "cli/usage",
+            "the holder-scan helper path must be absolute and use only letters, digits, `/`, `.`, `_` and `-`; set CKPT_HOLDER_SCAN to such a path or unset it",
+            JsonObject::from([(
+                "path",
+                JsonValue::from(helper_path.to_string_lossy().into_owned()),
+            )]),
+        )
+        .into());
+    };
+    let rule = sudoers_rule(name, uid, helper);
+    let dir = std::path::Path::new(helper)
         .parent()
-        .unwrap()
-        .display();
+        .map_or_else(|| "/".into(), |dir| dir.display().to_string());
     writeln!(
         stdout,
         "From the checkpoints source checkout, build and install the helper.\n\n\
          cargo build --release -p checkpoint-holder-scan --target-dir target\n\
          sudo install -d -o root -g root -m 0755 {dir}\n\
-         sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan {HOLDER_SCAN_PATH}\n\n\
+         sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan {helper}\n\n\
          Open the sudoers drop-in and paste the two lines below.\n\n\
          sudo visudo -f /etc/sudoers.d/ckpt-holder-scan-{uid}\n\n\
          {rule}"
@@ -189,9 +206,17 @@ fn is_safe_sudoers_account(name: &str) -> bool {
     true
 }
 
-fn sudoers_rule(name: &str, uid: u32) -> String {
+/// An absolute path made only of characters that need no escaping in a
+/// sudoers command field, for classic sudo and sudo-rs alike.
+fn is_plain_sudoers_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+}
+
+fn sudoers_rule(name: &str, uid: u32, helper: &str) -> String {
     let account = sudoers_account(name, uid);
-    let helper = checkpoint_workspace::activity::HOLDER_SCAN_PATH;
     format!("# Account UID: {uid}\n{account} ALL=(root) NOPASSWD: {helper}\n")
 }
 
@@ -416,6 +441,34 @@ mod sudoers_tests {
     use super::*;
 
     #[test]
+    fn only_plain_absolute_helper_paths_go_into_the_rule() {
+        for plain in [
+            "/usr/local/libexec/ckpt-holder-scan",
+            "/opt/ckpt_1.0/bin/ckpt-holder-scan",
+        ] {
+            assert!(is_plain_sudoers_path(plain), "{plain}");
+        }
+        for unsafe_path in [
+            "ckpt-holder-scan",
+            "relative/ckpt-holder-scan",
+            "/opt/my tools/ckpt-holder-scan",
+            "/opt/a,b/ckpt-holder-scan",
+            "/opt/a:b/ckpt-holder-scan",
+            "/opt/a=b/ckpt-holder-scan",
+            r"/opt/a\b/ckpt-holder-scan",
+            "/opt/a*/ckpt-holder-scan",
+            "/opt/caf\u{e9}/ckpt-holder-scan",
+            "",
+        ] {
+            assert!(!is_plain_sudoers_path(unsafe_path), "{unsafe_path}");
+        }
+        assert_eq!(
+            sudoers_rule("alice", 1000, "/opt/x/ckpt-holder-scan"),
+            "# Account UID: 1000\nalice ALL=(root) NOPASSWD: /opt/x/ckpt-holder-scan\n"
+        );
+    }
+
+    #[test]
     fn sudoers_account_accepts_strict_subset_and_falls_back_to_numeric_uid() {
         let uid = 1000;
         let max_plain = "a".repeat(MAX_SUDOERS_ACCOUNT_LEN);
@@ -437,7 +490,7 @@ mod sudoers_tests {
         ] {
             assert_eq!(sudoers_account(safe, uid), safe, "{safe:?}");
             assert_eq!(
-                sudoers_rule(safe, uid),
+                sudoers_rule(safe, uid, checkpoint_workspace::activity::HOLDER_SCAN_PATH),
                 format!(
                     "# Account UID: {uid}\n{safe} ALL=(root) NOPASSWD: {}\n",
                     checkpoint_workspace::activity::HOLDER_SCAN_PATH
@@ -507,7 +560,7 @@ mod sudoers_tests {
         for bad in rejected {
             assert_eq!(sudoers_account(bad, uid), "#1000", "{bad:?}");
             assert_eq!(
-                sudoers_rule(bad, uid),
+                sudoers_rule(bad, uid, checkpoint_workspace::activity::HOLDER_SCAN_PATH),
                 format!(
                     "# Account UID: {uid}\n#1000 ALL=(root) NOPASSWD: {}\n",
                     checkpoint_workspace::activity::HOLDER_SCAN_PATH
@@ -588,10 +641,12 @@ mod sudoers_tests {
                 .as_nanos()
         ));
         for case in cases {
-            let rule = sudoers_rule(case, 1000);
+            let rule = sudoers_rule(case, 1000, checkpoint_workspace::activity::HOLDER_SCAN_PATH);
             std::fs::write(&tmp, &rule).unwrap();
             let output = std::process::Command::new(&visudo)
-                .arg("-cf")
+                // `-s` (strict) makes classic visudo reject an undefined
+                // alias, so an alias-shaped account name cannot pass.
+                .args(["-c", "-s", "-f"])
                 .arg(&tmp)
                 .output()
                 .unwrap();

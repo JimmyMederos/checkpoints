@@ -1690,9 +1690,13 @@ Run this as the Linux account that will use `--sudo-scan`:
 ckpt ws setup-holder-scan
 ```
 
-The command prints the build and install commands for
-`/usr/local/libexec/ckpt-holder-scan` and a sudoers drop-in that allows your
-account to run that binary. It emits the unquoted account name when it is in
+The command prints the build and install commands for the helper and a
+sudoers drop-in that allows your account to run that binary. Both name the
+path `sudo` will be handed: `CKPT_HOLDER_SCAN` when set, otherwise
+`/usr/local/libexec/ckpt-holder-scan`, fully resolved once an installed helper
+passes the checks below. The path must be absolute and use only letters,
+digits, `/`, `.`, `_` and `-`, which every sudo reads the same way unescaped;
+otherwise setup refuses `cli/usage` (exit 2). It emits the unquoted account name when it is in
 the literal subset accepted identically by classic sudo and sudo-rs (ASCII
 `[A-Za-z_][A-Za-z0-9._-]*` with an optional single trailing `$`, at most 32
 bytes, and not a sudoers alias or keyword) and falls back to `#<uid>`
