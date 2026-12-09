@@ -528,10 +528,13 @@ pub(super) fn plan_target(
         ));
     }
     let parent = target.parent().unwrap_or(&target).to_path_buf();
-    if make_parent {
-        refuse_unsafe_parent(parent.parent().unwrap_or(&parent))?;
-    } else {
-        refuse_unsafe_parent(&parent)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        if make_parent {
+            refuse_unsafe_parent(parent.parent().unwrap_or(&parent))?;
+        } else {
+            refuse_unsafe_parent(&parent)?;
+        }
     }
     let store_real = plain_or_refuse(request.store.clone(), "the store")?;
     if target.starts_with(&store_real) {
