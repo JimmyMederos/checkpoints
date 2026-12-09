@@ -440,7 +440,7 @@ and is MIT OR Apache-2.0. `checkpoint-fs` uses the existing locked 0.2.189 as
 a direct dependency on macOS only. This adds no package or version to the
 lockfile. Its sole direct use is the `fpathconf` declaration and
 `_PC_CASE_SENSITIVE` constant in `checkpoint-fs/src/std_impl/apfs_case.rs`, in
-`StdDir::apfs_name_policy`. The single unsafe statement is the macOS exception
+`StdDir::pathconf_case_sensitive`. The single unsafe statement is the macOS exception
 in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md). The descriptor query
 uses the opened directory's filesystem. Removal requires replacing that query
 with an equivalent safe binding or returning to conservative case folding.

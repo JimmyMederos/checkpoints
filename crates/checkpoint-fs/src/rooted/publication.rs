@@ -191,7 +191,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         } else {
             validate_rel_path(dest_parent_rel)?
         };
-        validate_child_name(final_name, final_name, 0)?;
+        validate_child_name(final_name, final_name, components.len())?;
 
         // R2: revalidate the ROOT BINDING before the effect. Everything
         // below resolves through handles pinned at/below this root, so a
@@ -707,9 +707,9 @@ impl<D: DirHandle> RootedDir<D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        validate_child_name(staging_name, staging_name, 0)?;
-        validate_child_name(final_name, final_name, 0)?;
         let components = validate_rel_path(parent_rel)?;
+        validate_child_name(staging_name, staging_name, components.len())?;
+        validate_child_name(final_name, final_name, components.len())?;
         let dir = match self.walk(&components, parent_rel)? {
             Some(dir) => dir,
             None => {

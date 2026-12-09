@@ -695,11 +695,13 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   Both are compiled out on Linux.
   - **Windows backend.** `checkpoint-fs/src/windows_impl.rs` allows unsafe
     within the module for direct Win32 integration.
-  - **macOS APFS case query.** In `checkpoint-fs/src/std_impl/apfs_case.rs`,
-    `StdDir::apfs_name_policy` allows unsafe on the single statement calling
-    `libc::fpathconf(fd, _PC_CASE_SENSITIVE)` after `fstatfs` identifies APFS.
-    The call borrows a live directory descriptor and passes integer arguments.
-    Only an answer of `1` establishes case sensitivity.
+  - **macOS APFS/HFS+ case query.** In `checkpoint-fs/src/std_impl/apfs_case.rs`,
+    `StdDir::pathconf_case_sensitive` (used by `apfs_name_policy` and
+    `name_semantics`) allows unsafe on the single statement calling
+    `libc::fpathconf(fd, _PC_CASE_SENSITIVE)` after `fstatfs` identifies APFS
+    or HFS+. The call borrows a live directory descriptor and passes integer
+    arguments. Only an answer of `1` establishes case sensitivity (`0`
+    establishes case folding; any other answer falls back).
 - U3. Each exception is named, isolated and exercised by the corresponding
   platform tests. Unsafe in third-party dependencies is recorded per dependency
   in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).

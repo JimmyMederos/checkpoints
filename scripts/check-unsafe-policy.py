@@ -96,7 +96,7 @@ def tokens(source):
 
 MACOS_STATEMENT = """
     let case_sensitive =
-        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
+        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
 """
 ALLOWED = {
     MACOS: list(tokens("#[allow(unsafe_code)]" + MACOS_STATEMENT)),

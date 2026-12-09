@@ -2,7 +2,7 @@
 
 mod support;
 
-use checkpoint_fs::{PlatformRootedDir, PublishOptions};
+use checkpoint_fs::{PlatformRootedDir, PublishOptions, MAX_PATH_COMPONENTS};
 use support::TempDir;
 
 #[test]
@@ -114,7 +114,6 @@ fn child_roots_keep_the_parents_forbidden_identities() {
         root.open_child_root("child"),
         root.open_child_root_read("child"),
         root.open_child_root_across_mounts("child", child_id),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         root.open_child_root_no_xdev("child"),
     ];
     for child in children {
@@ -129,7 +128,6 @@ fn child_roots_keep_the_parents_forbidden_identities() {
         root.open_child_root("child"),
         root.open_child_root_read("child"),
         root.open_child_root_across_mounts("child", child_id),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         root.open_child_root_no_xdev("child"),
     ];
     for child in children {
@@ -138,4 +136,92 @@ fn child_roots_keep_the_parents_forbidden_identities() {
             "fs/forbidden-identity"
         );
     }
+}
+
+#[test]
+fn publication_enforces_the_max_component_depth_boundary() {
+    let base = TempDir::new("depth-boundary");
+    // A regular file at the first segment turns any path that passes C5
+    // validation into `fs/type-mismatch` without creating 511 nested dirs.
+    std::fs::write(base.path().join("d"), b"blocker").unwrap();
+    let root = PlatformRootedDir::open(base.path()).unwrap();
+    let options = PublishOptions::ATOMIC_ONLY;
+    let parent_512 = vec!["d"; MAX_PATH_COMPONENTS].join("/");
+    let parent_511 = vec!["d"; MAX_PATH_COMPONENTS - 1].join("/");
+
+    // Staging: 512-component parent + child (513 total) refuses at C5;
+    // 511-component parent + child (512 total) passes C5 and reaches the walk.
+    assert_eq!(
+        root.stage_named_publication(&parent_512, "stage", b"bytes", options)
+            .err()
+            .expect("513-component staging path accepted")
+            .code,
+        "fs/path-invalid"
+    );
+    assert_eq!(
+        root.stage_named_publication(&parent_511, "stage", b"bytes", options)
+            .err()
+            .expect("expected blocker type mismatch")
+            .code,
+        "fs/type-mismatch"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            root.open_publication_staging(&parent_512)
+                .err()
+                .expect("512-component staging parent accepted")
+                .code,
+            "fs/path-invalid"
+        );
+        assert_eq!(
+            root.open_publication_staging(&parent_511)
+                .err()
+                .expect("expected blocker type mismatch")
+                .code,
+            "fs/type-mismatch"
+        );
+    }
+
+    // Staged promotion (both replace and no-replace).
+    for no_replace in [false, true] {
+        let staged = root
+            .stage_named_publication("tmp", "stage", b"bytes", options)
+            .unwrap();
+        let err = if no_replace {
+            staged.promote_noreplace(&parent_512, "final", options)
+        } else {
+            staged.promote(&parent_512, "final", options)
+        }
+        .unwrap_err();
+        assert_eq!(err.code, "fs/path-invalid");
+        assert!(!base.path().join("tmp/stage").exists());
+
+        let staged = root
+            .stage_named_publication("tmp", "stage", b"bytes", options)
+            .unwrap();
+        let err = if no_replace {
+            staged.promote_noreplace(&parent_511, "final", options)
+        } else {
+            staged.promote(&parent_511, "final", options)
+        }
+        .unwrap_err();
+        assert_eq!(err.code, "fs/type-mismatch");
+        assert!(!base.path().join("tmp/stage").exists());
+    }
+
+    // Same-directory durable_promote.
+    assert_eq!(
+        root.durable_promote(&parent_512, "stage", "final", options)
+            .unwrap_err()
+            .code,
+        "fs/path-invalid"
+    );
+    assert_eq!(
+        root.durable_promote(&parent_511, "stage", "final", options)
+            .unwrap_err()
+            .code,
+        "fs/type-mismatch"
+    );
 }
