@@ -252,7 +252,7 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
     let sample_len = {
         let skipped = plan.skipped_writes();
         let (announcement, _apfs, _blocking) =
-            super::build_announcement(&auth, &plan, &skipped, false).unwrap();
+            super::build_announcement(&auth, &plan, &skipped, false, true).unwrap();
         let assessment =
             crate::announce::assess_delete_set(&announcement, None, DEFAULT_DELETE_THRESHOLDS);
         let verified = super::admission::verify_consent(

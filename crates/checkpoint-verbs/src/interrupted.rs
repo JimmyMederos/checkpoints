@@ -42,8 +42,7 @@ pub struct RestoreRun {
     /// Resolve the source checkpoint by this exact record id, never by a name
     /// that could have moved (or by a head that happens to be named like an id).
     pub source_id: Option<String>,
-    /// `take` only: the selectors recorded with the restore, already
-    /// normalized, used as they are.
+    /// The normalized selectors recorded with the restore.
     pub selectors: Option<Vec<String>>,
     /// `--abort` of a `take`: a selector that names nothing in the rescue copy
     /// (a file the take created) is reported, not refused.

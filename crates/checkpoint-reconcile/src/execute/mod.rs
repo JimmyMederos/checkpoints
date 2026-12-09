@@ -253,6 +253,7 @@ pub fn confirm_plan(
         thresholds,
         accept_unusual,
         false,
+        true,
     )
 }
 
@@ -275,6 +276,7 @@ pub fn confirm_plan_abort(
         thresholds,
         accept_unusual,
         is_whole_tree_abort(true, ctx),
+        prune_empty_dirs(ctx),
     )
 }
 
@@ -284,6 +286,7 @@ pub fn confirm_plan_abort(
 /// verb defaults to `false` so H73 keeps refusing.
 pub(super) fn is_whole_tree_abort(aborting: bool, ctx: &RestoreContext) -> bool {
     aborting
+        && prune_empty_dirs(ctx)
         && ctx.supersede.as_ref().is_some_and(|prior| {
             prior.lineage.as_ref().is_some_and(|lineage| {
                 lineage.target.scope.is_none()
@@ -295,6 +298,13 @@ pub(super) fn is_whole_tree_abort(aborting: bool, ctx: &RestoreContext) -> bool 
         })
 }
 
+fn prune_empty_dirs(ctx: &RestoreContext) -> bool {
+    ctx.target
+        .as_ref()
+        .or_else(|| ctx.supersede.as_ref()?.lineage.as_ref().map(|l| &l.target))
+        .is_none_or(|target| target.scope.is_none())
+}
+
 fn confirm_plan_impl(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
@@ -302,11 +312,17 @@ fn confirm_plan_impl(
     thresholds: DeleteThresholds,
     accept_unusual: bool,
     clear_blocking_dirs: bool,
+    prune_dirs: bool,
 ) -> Result<ConsentToken, CheckpointError> {
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
-    let (announcement, _, _) =
-        build_announcement(authority, plan, &plan.skipped_writes(), clear_blocking_dirs)?;
+    let (announcement, _, _) = build_announcement(
+        authority,
+        plan,
+        &plan.skipped_writes(),
+        clear_blocking_dirs,
+        prune_dirs,
+    )?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     // THE CEREMONY'S DOOR: an unusual or unanswerable set refuses right
     // here unless the explicit second confirmation was given.
@@ -431,8 +447,8 @@ impl Site<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct RestoreContext {
     /// Recorded in the durable intent of a first run, so that `--continue` and
-    /// `--abort` can later say where to. Ignored when `supersede` is set (the
-    /// superseded record's own target carries on).
+    /// `--abort` can later say where to. A superseding run's target supplies
+    /// its effective scope while the lineage keeps the original target.
     pub target: Option<RestoreTarget>,
     /// THE EXACT RECORD this run replaces (`--continue` / `--abort`): the one
     /// the caller read, showed the person and checked. The run is otherwise
@@ -460,6 +476,7 @@ fn execute_restore_impl<S: RescueSink>(
     // file or link, only when positively identified as a whole-tree abort and
     // every leaf beneath the directory is rescued and deleted.
     let clear_blocking_dirs = is_whole_tree_abort(aborting, ctx);
+    let prune_dirs = prune_empty_dirs(ctx);
     #[cfg(target_os = "macos")]
     authority.require_apfs_restore_destination()?;
 
@@ -493,6 +510,7 @@ fn execute_restore_impl<S: RescueSink>(
             captured_paths,
             thresholds,
             clear_blocking_dirs,
+            prune_dirs,
         );
     }
 
@@ -524,8 +542,13 @@ fn execute_restore_impl<S: RescueSink>(
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
     let skipped_writes = plan.skipped_writes();
-    let (announcement, apfs, blocking_dirs) =
-        build_announcement(authority, plan, &skipped_writes, clear_blocking_dirs)?;
+    let (announcement, apfs, blocking_dirs) = build_announcement(
+        authority,
+        plan,
+        &skipped_writes,
+        clear_blocking_dirs,
+        prune_dirs,
+    )?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
 
     // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
@@ -743,7 +766,13 @@ fn execute_restore_impl<S: RescueSink>(
         // re-derive the remaining husks — an interrupted husk pass would leak
         // empty directories forever. The derivation's own guards (surviving
         // manifest entries, unreadable directories, boundaries) are unchanged.
-        let doomed = listed_deletes(site.apfs, &plan.delete_paths);
+        // A scoped undo may delete a file without owning its containing directory.
+        let husk_targets = if prune_dirs {
+            plan.delete_paths.as_slice()
+        } else {
+            &[]
+        };
+        let doomed = listed_deletes(site.apfs, husk_targets);
         let (emptied_for_husks, _kept_derive) =
             crate::describe::derive_emptied_directories(authority, &doomed, &plan.entries)
                 .map_err(|e| {
@@ -811,13 +840,19 @@ fn phase_dry_run(
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
     clear_blocking_dirs: bool,
+    prune_dirs: bool,
 ) -> Result<ExecuteOutcome, CheckpointError> {
     // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
     // Returns before any requirement only a destructive run has — no
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
-    let (announcement, _, _) =
-        build_announcement(authority, plan, &plan.skipped_writes(), clear_blocking_dirs)?;
+    let (announcement, _, _) = build_announcement(
+        authority,
+        plan,
+        &plan.skipped_writes(),
+        clear_blocking_dirs,
+        prune_dirs,
+    )?;
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
     preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
@@ -893,6 +928,7 @@ fn build_announcement(
     plan: &RestorePlan,
     skipped_writes: &HashSet<&str>,
     clear_blocking_dirs: bool,
+    prune_dirs: bool,
 ) -> Result<
     (
         Announcement,
@@ -926,16 +962,19 @@ fn build_announcement(
         )
     })?;
     wd.apply_to(&mut announcement);
-    let planned_deletes = announcement.delete_paths();
-    let doomed = listed_deletes(apfs.as_ref(), &planned_deletes);
-    let report = derive_emptied_directories(authority, &doomed, &plan.entries).map_err(|e| {
-        refusal(
-            "restore/emptied-derive-failed",
-            e.to_string(),
-            JsonObject::new(),
-        )
-    })?;
-    apply_emptied_report(&report, &mut announcement);
+    if prune_dirs {
+        let planned_deletes = announcement.delete_paths();
+        let doomed = listed_deletes(apfs.as_ref(), &planned_deletes);
+        let report =
+            derive_emptied_directories(authority, &doomed, &plan.entries).map_err(|e| {
+                refusal(
+                    "restore/emptied-derive-failed",
+                    e.to_string(),
+                    JsonObject::new(),
+                )
+            })?;
+        apply_emptied_report(&report, &mut announcement);
+    }
     let blocking_dirs = if clear_blocking_dirs {
         abort_dirs::plan_clearable_blocking_dirs(
             authority,

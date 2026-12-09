@@ -123,23 +123,32 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
 fn release_record(prior: &RestoreIntent, control_dir: &Path, legacy_steps: bool) -> String {
     let intent_file = control_dir.join(RESTORE_INTENT_FILE);
     let kept = control_dir.join(format!("{RESTORE_INTENT_FILE}.kept"));
+    let scope = prior
+        .lineage
+        .as_ref()
+        .and_then(|lineage| lineage.target.scope.as_ref());
+    let tree = if scope.is_some() {
+        "the selected paths as they were"
+    } else {
+        "the tree as it was"
+    };
     let mut heads: Vec<String> = Vec::new();
     if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
-        heads.push(
-            "the directory held nothing when the restore began, so no head holds its \
-             starting state"
-                .to_string(),
-        );
+        heads.push(if scope.is_some() {
+            "the selected paths held nothing when the restore began, so there is no rescue checkpoint".to_string()
+        } else {
+            "the directory held nothing when the restore began, so no head holds its starting state".to_string()
+        });
     } else {
         heads.push(format!(
-            "{} holds the tree as it was before the restore began",
+            "{} holds {tree} before the restore began",
             head_words(prior.rescue_head.as_deref(), &prior.rescue_ref)
         ));
     }
     if let Some(lineage) = &prior.lineage {
         for (index, note) in lineage.later_rescues.iter().enumerate() {
             heads.push(format!(
-                "{} holds the tree as it was when pass {} of `--continue`/`--abort` began \
+                "{} holds {tree} when pass {} of `--continue`/`--abort` began \
                  (edits made since the stop included)",
                 head_words(note.rescue_head.as_deref(), &note.rescue_ref),
                 index + 2
@@ -176,11 +185,16 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path, legacy_steps: bool)
     // `--accept-different-root` as well as `--confirm-unusual`.
     let began_in = recorded_root_for_advice(&prior.root);
     let manual = |reference| {
+        let flags: &[&str] = if scope.is_some() {
+            &["--dry-run"]
+        } else {
+            &["--yes", "--confirm-unusual"]
+        };
         render(
             "restore-files",
             Some(reference),
             None,
-            &["--yes", "--confirm-unusual"],
+            flags,
             Destination {
                 root: Some(Root::Template("<where the directory is now>")),
                 accept_different_root: true,
@@ -195,11 +209,19 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path, legacy_steps: bool)
             Some(lineage) => {
                 let command = manual(&lineage.target.target_id);
                 let instruction = command.describe(str::to_owned);
-                format!(
+                if scope.is_some() {
+                    format!(
+                        "the selected paths held nothing before the restore began. To finish, \
+                         preview the checkpoint at the directory's current absolute path. Confirm \
+                         the selection before replacing --dry-run with --yes:\n      {instruction}"
+                    )
+                } else {
+                    format!(
                     "the directory held nothing before the restore began, so there is no earlier \
                          tree to go back to. To finish the restore, supply the current absolute \
                          path with --root:\n      {instruction}"
-                )
+                    )
+                }
             }
             None => "the directory held nothing before the restore began, so there is no earlier \
                      tree to go back to; empty it, or run the restore again"
@@ -207,8 +229,11 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path, legacy_steps: bool)
         }
     } else {
         let back = prior
-            .rescue_head
-            .as_deref()
+            .lineage
+            .as_ref()
+            .filter(|_| scope.is_some())
+            .and_then(|lineage| lineage.rescue_id.as_deref())
+            .or(prior.rescue_head.as_deref())
             .filter(|h| !h.is_empty())
             .unwrap_or(&prior.rescue_ref);
         let command = manual(back);
@@ -217,7 +242,11 @@ fn release_record(prior: &RestoreIntent, control_dir: &Path, legacy_steps: bool)
             || "Verify the original destination independently before using the rescue.".to_owned(),
             |path| format!("It began in {path}."),
         );
-        format!("This puts the tree back as it was before the restore began.\n    {started}\n    Use the directory's current absolute path for --root:\n      {instruction}")
+        if scope.is_some() {
+            format!("The rescue covers only the selected paths.\n    {started}\n    Preview using the directory's current absolute path. Confirm the selection before replacing --dry-run with --yes:\n      {instruction}")
+        } else {
+            format!("This puts the tree back as it was before the restore began.\n    {started}\n    Use the directory's current absolute path for --root:\n      {instruction}")
+        }
     };
     format!(
         "{move_aside}\n\
@@ -281,21 +310,29 @@ fn interrupted_in_store(
     let root = recorded_root_for_advice(&prior.root);
     let destination = root.unwrap_or("the original destination whose spelling must be verified");
     let nothing_saved = prior.rescue_ref == crate::NOTHING_TO_RESCUE;
+    let scoped = prior
+        .lineage
+        .as_ref()
+        .is_some_and(|lineage| lineage.target.scope.is_some());
     let rescue_sentence = if nothing_saved {
-        "That directory held nothing to rescue when the restore began, so there is no rescue \
-         head to go back to"
-            .to_string()
+        let area = if scoped {
+            "The selected paths"
+        } else {
+            "That directory"
+        };
+        format!("{area} held nothing to rescue when the restore began, so there is no rescue head to go back to")
     } else {
+        let saved = if scoped {
+            "The selected paths as they were before that restore began are saved"
+        } else {
+            "The tree as it was before that restore began is saved"
+        };
         match &prior.rescue_head {
             Some(head) if !head.is_empty() => format!(
-                "The tree as it was before that restore began is saved on head \"{head}\" \
-                 (checkpoint {})",
+                "{saved} on head \"{head}\" (checkpoint {})",
                 prior.rescue_ref
             ),
-            _ => format!(
-                "The tree as it was before that restore began is saved as checkpoint {}",
-                prior.rescue_ref
-            ),
+            _ => format!("{saved} as checkpoint {}", prior.rescue_ref),
         }
     };
     let progress = match prior.phase {
@@ -342,7 +379,8 @@ fn interrupted_in_store(
                 );
                 command.describe(|code| format!(
                     "Rerun the restore to save the tree as it is now on a new rescue head.\n\
-                     \x20   Or put the tree back with this command. Add --confirm-unusual if it asks.\n\
+                     \x20   Or preview the rescue with --dry-run and check its selection before applying it.\n\
+                     \x20   Add --confirm-unusual if it asks.\n\
                      \x20   {code}"
                 ))
             }
@@ -376,10 +414,15 @@ fn interrupted_in_store(
             let finish_confirmed = Resolution::Continue.render_for(verb, prior, &["--yes"], false);
             let undo_confirmed = Resolution::Abort.render_for(verb, prior, &["--yes"], false);
             let scope_words = match &lineage.target.scope {
-                Some(paths) => format!("the {} path(s) it was taking", paths.len()),
+                Some(paths) => format!("the {} selected path(s)", paths.len()),
                 None => "the tree".to_string(),
             };
-            let back = if nothing_saved {
+            let back = if nothing_saved && verb == super::VERB_TAKE {
+                "ends the interrupted take and leaves the files it created".to_string()
+            } else if nothing_saved && scoped {
+                "rescues and removes the files the restore planned to write within the selection"
+                    .to_string()
+            } else if nothing_saved {
                 format!(
                     "takes {scope_words} back to empty (the directory held nothing when the \
                      restore began; what the restore wrote is saved on a new rescue head, then \
@@ -473,7 +516,8 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
              \x20   If you cannot identify the rescue and do not know the destination was empty, keep the record.\n\
              \x20   A rescue head missing from the listing may have been moved or deleted.\n\
              \x20 (3) If you identified a rescue head, move the record aside after checking the destination.\n\
-             \x20   Run the load verb with --yes, using that exact head name as the checkpoint argument.\n\
+             \x20   Preview with the load verb and --dry-run, using that exact head name as the checkpoint argument.\n\
+             \x20   Check the paths in the plan before replacing --dry-run with --yes. A partial rescue covers only its recorded selection.\n\
              \x20   Supply the destination's absolute path with --root.\n\
              \x20   Supply the absolute path of the store used in step 1 with --store.",
             intent_file.display(),

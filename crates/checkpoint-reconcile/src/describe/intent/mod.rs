@@ -103,9 +103,8 @@ pub struct RestoreTarget {
     pub target_head: Option<String>,
     /// What the person typed, for messages only; never resolved again.
     pub target_ref: String,
-    /// `take` only: the normalized, root-relative selectors the take was
-    /// scoped to. `None` for a whole-tree restore. `--abort` of a scoped
-    /// restore touches only these paths.
+    /// Normalized, root-relative selectors. A missing scope denotes a
+    /// whole-tree restore. Recovery keeps the saved selection.
     pub scope: Option<Vec<String>>,
 }
 
@@ -233,20 +232,24 @@ impl Lineage {
             ));
         }
         let scope = match obj.get("scope") {
-            Some(JsonValue::Null) => None,
-            Some(JsonValue::Array(rows)) => Some(
-                rows.iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_string)
-                            .ok_or_else(|| "intent.lineage.scope holds a non-string".to_string())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            _ => return Err("intent.lineage.scope missing or not an array".to_string()),
+            None | Some(JsonValue::Null) => None,
+            Some(value @ JsonValue::Array(paths)) => {
+                let normalized = checkpoint_history::normalize_scope_selectors(Some(value.clone()))
+                    .map_err(|error| format!("intent.lineage.scope is invalid: {error}"))?;
+                if normalized.as_ref().is_some_and(|scope| {
+                    scope
+                        .iter()
+                        .map(String::as_str)
+                        .ne(paths.iter().filter_map(JsonValue::as_str))
+                }) {
+                    return Err("intent.lineage.scope is not normalized".to_string());
+                }
+                normalized
+            }
+            _ => return Err("intent.lineage.scope is not an array".to_string()),
         };
-        if (verb == VERB_TAKE) != scope.is_some() {
-            return Err("intent.lineage.scope disagrees with the verb".to_string());
+        if verb == VERB_TAKE && scope.is_none() {
+            return Err("intent.lineage.scope missing for take".to_string());
         }
         let later = obj
             .get("later_rescues")

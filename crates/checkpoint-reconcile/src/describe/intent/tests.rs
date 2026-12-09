@@ -61,6 +61,20 @@ fn sample_lineage(durability_unconfirmed: bool, durability_dirs: Option<Vec<Stri
     }
 }
 
+#[test]
+fn a_load_scope_round_trips_and_legacy_missing_scope_means_whole_tree() {
+    let mut lineage = sample_lineage(false, None);
+    lineage.target.scope = Some(vec!["dir/file.txt".into()]);
+    let encoded = lineage.to_json().unwrap();
+    assert_eq!(Lineage::try_from(&encoded).unwrap(), lineage);
+
+    let mut legacy = encoded.into_object().unwrap();
+    legacy.remove("scope");
+    let decoded = Lineage::try_from(&JsonValue::Object(legacy)).unwrap();
+    assert_eq!(decoded.target.scope, None);
+    assert_eq!(decoded.rescue_id, lineage.rescue_id);
+}
+
 fn sample_rescued(lineage: Option<Lineage>) -> RestoreIntent {
     RestoreIntent {
         phase: RestorePhase::Rescued,

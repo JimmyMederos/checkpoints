@@ -13,6 +13,10 @@
 
 use std::path::Path;
 
+mod ceremony;
+
+use ceremony::ceremony_detail;
+
 use crate::rescue_core::{witness_source, ScopedStoreRescue, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::layout::StorePaths;
@@ -39,7 +43,7 @@ use crate::interrupted::{
 };
 use crate::plan::{
     captured_store_paths, floors_inside_root_for, open_authority, plan_restore, state_floor_rows,
-    PlannedRestore,
+    PlannedRestore, RestoreSelection,
 };
 use crate::restore_guard::RestoreGuard;
 use crate::source_check::preflight_blobs;
@@ -436,6 +440,7 @@ where
         &record_id,
         target_root_for_open.as_deref().zip(authority.as_ref()),
         accept_different_root,
+        run,
     )?;
 
     if !matches!(files, FilesHalf::Restored(_)) {
@@ -575,7 +580,7 @@ where
             target_id: pinned_tip.clone(),
             target_head: Some(name.to_string()),
             target_ref: name.to_string(),
-            scope: None,
+            scope: restored_files.planned.scope_selectors.clone(),
         }),
         supersede: run.supersede.clone(),
     };
@@ -603,7 +608,11 @@ where
     let announcement = preview.announcement;
     let assessment = assess_delete_set(&announcement, Some(captured), thresholds);
 
-    let sentence = load_sentence(name, previous.as_deref(), target_root, &announcement);
+    let mut sentence = load_sentence(name, previous.as_deref(), target_root, &announcement);
+    let scoped = restored_files.planned.scope_selectors.is_some();
+    if scoped {
+        sentence.push_str(" This checkpoint applies only to its recorded selection.");
+    }
 
     checkpoint_format::seam::pause_point("load:planned-before-confirm");
 
@@ -613,6 +622,9 @@ where
             leaving_clause(previous.as_deref(), name),
             target_root.display()
         )];
+        if scoped {
+            lines.push("This checkpoint applies only to its recorded selection.".to_string());
+        }
         lines.extend(render_announcement(&announcement, &assessment));
         return Ok(LoadOutcome {
             dry_run: true,
@@ -803,6 +815,7 @@ fn prepare_files(
     record_id: &RecordId,
     destination: Option<(&Path, &LiveTreeAuthority)>,
     accept_different_root: bool,
+    run: &RestoreRun,
 ) -> Result<FilesHalf, checkpoint_format::CheckpointError> {
     let records = records_reader(store);
     let tip = records.read_if_present(record_id).map_err(flatten)?;
@@ -890,7 +903,7 @@ fn prepare_files(
         authority,
         Some(store_root_real),
         floor_paths,
-        None,
+        RestoreSelection::Recorded(run),
         accept_different_root,
     )?;
     planned.plan.source_tip = Some(witness_source(store_root_real, head_name)?);
@@ -950,49 +963,4 @@ fn leaving_clause(previous: Option<&str>, name: &str) -> String {
         }
         _ => String::new(),
     }
-}
-
-/// The FULL machine contract: the refusal detail
-/// carries the sentence, both identity fields, and the complete measured
-/// announcement + assessment — never a reduced summary of itself.
-#[allow(clippy::too_many_arguments)]
-fn ceremony_detail(
-    verb: &str,
-    sentence: &str,
-    head_name: &str,
-    previous: Option<&str>,
-    root: &Path,
-    announcement: &Announcement,
-    assessment: &Assessment,
-    preview_hint: &str,
-) -> Result<JsonObject, checkpoint_format::CheckpointError> {
-    let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
-    let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
-    let str = |v: &str| JsonValue::Str(v.to_string());
-    Ok(JsonObject::from([
-        ("verb", str(verb)),
-        (
-            "consequence",
-            JsonValue::Object(JsonObject::from([
-                ("verb", str(verb)),
-                ("sentence", str(sentence)),
-                ("head", str(head_name)),
-                (
-                    "from",
-                    match previous {
-                        Some(p) => str(p),
-                        None => JsonValue::Null,
-                    },
-                ),
-                ("destructive", JsonValue::Bool(true)),
-                ("root", str(&root.display().to_string())),
-                ("announcement", announcement_obj),
-                ("assessment", assessment_obj),
-                // Capture provenance is unwired this wave (declared pin).
-                ("capture_notices", JsonValue::Array(vec![])),
-            ])),
-        ),
-        ("confirm_with", str("confirm: true (CLI: --yes)")),
-        ("recover", str(preview_hint)),
-    ]))
 }

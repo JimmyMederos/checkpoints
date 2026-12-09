@@ -152,6 +152,8 @@ pub(crate) fn present(
             ("recover", JsonValue::from(recover)),
         ]);
         let message = match resolving {
+            _ if outcome.scoped => "restore-files applies only to the recorded selection; +                 re-run with --yes once you have read the plan"
+                .to_string(),
             Some(r) => format!(
                 "{} changes the tree the way a new restore-files would: files not in the \
                  checkpoint are DELETED and files that differ are OVERWRITTEN; re-run with \

@@ -285,7 +285,9 @@ impl StoreRescue {
                 // Captured before the lock: the lock-time recheck republishes
                 // anything a collection swept meanwhile.
                 source_tree: None,
-                message: None,
+                message: selectors
+                    .filter(|scope| !scope.iter().any(String::is_empty))
+                    .map(|_| "Partial restore rescue. Covers the selected paths."),
             },
             &|path, budget| authority.read_rescue_file(path, budget),
         )?;

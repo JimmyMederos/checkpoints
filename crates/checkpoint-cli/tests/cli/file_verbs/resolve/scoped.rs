@@ -107,16 +107,87 @@ fn resolve_printed(temp: &TempDir, verb: &str, flag: &str) {
 fn scoped_abort_with_an_empty_rescue_keeps_unselected_files() {
     for verb in ["load", "restore-files"] {
         let temp = project(&format!("{verb}-empty-scoped-rescue"));
-        scoped_checkpoint(&temp, "a.txt");
+        let selected = "dir/d.txt";
+        scoped_checkpoint(&temp, selected);
         edit_all(&temp);
-        std::fs::remove_file(temp.0.join("work/a.txt")).unwrap();
-        interrupt(&temp, verb, "a.txt");
+        std::fs::remove_file(temp.0.join("work").join(selected)).unwrap();
+        interrupt(&temp, verb, selected);
+        let intent = record(&temp);
+        assert_eq!(
+            field(&intent, &["rescue_ref"]).as_str(),
+            Some("nothing-to-rescue")
+        );
+        assert_eq!(
+            field(&intent, &["lineage", "scope"]).as_array().unwrap(),
+            &[JsonValue::from(selected)]
+        );
         write(&temp, "b.txt", "changed after the interruption\n");
         let mut before = files(&temp);
-        before.remove("a.txt");
+        before.remove(selected);
         resolve_printed(&temp, verb, "--abort");
-        let mut after = files(&temp);
-        after.remove("a.txt");
-        assert_eq!(after, before, "{verb}");
+        assert_eq!(files(&temp), before, "{verb}");
+        assert!(
+            temp.0.join("work/dir").is_dir(),
+            "{verb} pruned an unselected directory"
+        );
+    }
+}
+
+#[test]
+fn abort_and_continue_of_a_directory_selection_preserve_unselected_bytes() {
+    for verb in ["load", "restore-files"] {
+        for flag in ["--abort", "--continue"] {
+            let temp = project(&format!("{verb}-{flag}-directory-selection"));
+            scoped_checkpoint(&temp, "dir");
+            edit_all(&temp);
+            interrupt(&temp, verb, "dir/d.txt");
+            let intent = record(&temp);
+            assert!(field(&intent, &["lineage", "rescue_id"]).as_str().is_some());
+            assert_eq!(
+                field(&intent, &["lineage", "scope"]).as_array().unwrap(),
+                &[JsonValue::from("dir")]
+            );
+            write(&temp, "b.txt", "changed after the interruption\n");
+            write(&temp, "new.txt", "created after the interruption\n");
+            let mut expected = files(&temp);
+            write(&temp, "dir/d.txt", "edited during the interruption\n");
+            if flag == "--abort" {
+                expected.insert("dir/d.txt".into(), "edited dir/d.txt\n".into());
+            }
+            resolve_printed(&temp, verb, flag);
+            assert_eq!(files(&temp), expected, "{verb} {flag}");
+        }
+    }
+}
+
+#[test]
+fn a_partial_rescue_remains_scoped_when_named_directly() {
+    let temp = project("load-partial-rescue-directly");
+    scoped_checkpoint(&temp, "dir/d.txt");
+    edit_all(&temp);
+    interrupt(&temp, "load", "dir/d.txt");
+    let intent = record(&temp);
+    let id = field(&intent, &["lineage", "rescue_id"]).as_str().unwrap();
+    let head = field(&intent, &["rescue_head"]).as_str().unwrap();
+    resolve_printed(&temp, "load", "--abort");
+    let expected = files(&temp);
+    let by_id = run(&temp.0, &["load", id, "--root", "./work", "--yes"]);
+    assert_eq!(by_id.code, 1, "{}", by_id.stdout);
+    assert_eq!(files(&temp), expected);
+
+    for (verb, reference) in [("restore-files", id), ("load", head)] {
+        write(&temp, "dir/d.txt", "later edit\n");
+        let before = files(&temp);
+        let consent = run(&temp.0, &[verb, reference, "--root", "./work"]);
+        assert_eq!(consent.code, 1, "{}", consent.stderr);
+        assert!(
+            consent.stderr.contains("recorded selection"),
+            "{}",
+            consent.stderr
+        );
+        assert_eq!(files(&temp), before);
+        let restored = run(&temp.0, &[verb, reference, "--root", "./work", "--yes"]);
+        assert_eq!(restored.code, 0, "{}", restored.stderr);
+        assert_eq!(files(&temp), expected);
     }
 }

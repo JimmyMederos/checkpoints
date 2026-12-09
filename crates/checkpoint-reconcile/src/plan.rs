@@ -488,6 +488,18 @@ pub fn plan_reconcile(
     dest: &TreeObservation,
     policy: &ReconcilePolicy,
 ) -> Result<ReconcilePlan, CheckpointError> {
+    plan_reconcile_with_scoped_undo(source, dest, policy, &Default::default())
+}
+
+/// During an abort, the recorded writes may be removed if the rescue
+/// does not hold them. Their paths still have to pass the scope, ignore,
+/// and boundary checks. Ordinary scoped restores have no delete authority.
+pub fn plan_reconcile_with_scoped_undo(
+    source: &TreeManifest,
+    dest: &TreeObservation,
+    policy: &ReconcilePolicy,
+    undo_paths: &std::collections::HashSet<&str>,
+) -> Result<ReconcilePlan, CheckpointError> {
     // --- effective scope: caller policy first, then the scope captured with
     // the manifest.
     let scope: Option<&[String]> = policy.scope.as_deref().or(source.scope());
@@ -870,7 +882,7 @@ pub fn plan_reconcile(
         {
             continue;
         }
-        if scoped {
+        if scoped && !undo_paths.contains(rel) {
             summary.left_alone += 1;
             conflicts.push(Conflict::LeftAlone {
                 path: rel.to_string(),

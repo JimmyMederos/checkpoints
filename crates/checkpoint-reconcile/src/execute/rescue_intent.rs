@@ -350,6 +350,16 @@ pub(crate) fn mint_intent(
                     }),
                 ),
             };
+            // A scoped abort may use the recorded write paths as delete
+            // candidates. Do not include manifest rows blocked by a floor
+            // or another boundary.
+            let skipped_writes = if ctx.target.as_ref().is_some_and(|target| {
+                target.scope.is_some() && target.verb != crate::describe::VERB_TAKE
+            }) {
+                plan.skipped_writes()
+            } else {
+                Default::default()
+            };
             RestoreIntent {
                 phase: RestorePhase::Rescued,
                 root: authority.root_real().to_string_lossy().to_string(),
@@ -365,7 +375,13 @@ pub(crate) fn mint_intent(
                 confirmed_unusual: token.confirmed_unusual,
                 unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
                 planned_deletes: plan.delete_paths.clone(),
-                planned_writes: plan.entries.iter().map(|e| e.path().to_string()).collect(),
+                planned_writes: plan
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path())
+                    .filter(|path| !skipped_writes.contains(path))
+                    .map(str::to_string)
+                    .collect(),
                 plan_digest: Some(token.plan_digest.clone()),
                 started_at: now_iso(),
                 finished_at: None,

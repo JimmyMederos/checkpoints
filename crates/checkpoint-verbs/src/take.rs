@@ -31,7 +31,7 @@ use checkpoint_reconcile::execute::{
 use checkpoint_store::Publisher;
 
 use crate::interrupted::{bind_root, RestoreRun};
-use crate::plan::{captured_store_paths, open_authority, plan_restore};
+use crate::plan::{captured_store_paths, open_authority, plan_restore, RestoreSelection};
 use crate::restore_guard::RestoreGuard;
 use crate::source_check::preflight_blobs;
 
@@ -336,7 +336,7 @@ pub fn take_from_store(
         &authority,
         Some(&store_root),
         floor_paths.clone(),
-        Some(selectors.clone()),
+        RestoreSelection::Explicit(Some(selectors.clone())),
         accept_different_root,
     )?;
 

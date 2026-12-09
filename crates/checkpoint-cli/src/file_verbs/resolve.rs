@@ -151,7 +151,7 @@ fn abort_headline(open: &OpenRestore, command: &str) -> String {
     let mut lines = Vec::new();
     match (&lineage.rescue_id, &lineage.target.scope) {
         // A take into a directory that held nothing: nothing to put back from.
-        (None, Some(paths)) => lines.push(format!(
+        (None, Some(paths)) if verb == "take" => lines.push(format!(
             "{command}: aborting the interrupted take into {}. The directory held nothing before \
              the take began, so there is no rescue copy to put anything back from, and a take \
              never deletes: the file(s) it already wrote ({} path(s) were being taken) are LEFT \
@@ -161,13 +161,22 @@ fn abort_headline(open: &OpenRestore, command: &str) -> String {
             root.display(),
             paths.len(),
         )),
-        (Some(id), Some(paths)) => lines.push(format!(
+        (Some(id), Some(paths)) if verb == "take" => lines.push(format!(
             "{command}: aborting the interrupted take into {}. It puts the {} path(s) the take \
              was taking back as they were before it began, from the rescue copy (checkpoint {}); \
              a file the take created that the rescue copy does not hold is LEFT where it is and \
              named below (a take never deletes); every other file in the directory is not touched",
             root.display(),
             paths.len(),
+            short(id),
+        )),
+        (None, Some(_)) => lines.push(format!(
+            "{command}: aborting the interrupted {verb} into {}. There was nothing to +             rescue in the selection. The undo removes files the restore planned to +             write within that selection, after rescuing their current state.",
+            root.display(),
+        )),
+        (Some(id), Some(_)) => lines.push(format!(
+            "{command}: aborting the interrupted {verb} into {}. The undo uses rescue +             checkpoint {} within the recorded selection.",
+            root.display(),
             short(id),
         )),
         (None, None) => lines.push(format!(

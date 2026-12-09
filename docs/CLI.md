@@ -417,10 +417,13 @@ person decides. These are the two answers. ckpt never runs either by itself.
   (for `load`, also moving the head, which must still name that checkpoint:
   `restore/target-moved`). `--abort` puts the tree back as it was before the
   restore began, from the rescue copy taken then (`pre-load-*`, `pre-take-*`,
-  `pre-restore-*`); for a `take`, only the paths it was taking. A restore into a
-  directory that held nothing has no rescue copy: `--abort` removes what the
-  restore wrote. A file a scoped take created is named and left (a take never
-  deletes). If an interrupted whole-tree `load` or `restore-files` replaced an
+  `pre-restore-*`). When the checkpoint has a selection, the intent records it
+  and both recovery commands work within that selection. A partial rescue keeps
+  its scope when applied directly by `load` or `restore-files`. Preview the
+  plan before confirming either command. If the selected paths held nothing
+  before a `load` or `restore-files`, abort can remove the files the restore
+  planned to write there. A file a take created is named and left because a
+  take never deletes. If an interrupted whole-tree `load` or `restore-files` replaced an
   original file or link with a directory before stopping, a whole-tree
   `--abort` rescues and deletes every file or link inside that directory and
   removes any empty directories beneath it — including empty subdirectories

@@ -33,12 +33,14 @@ use checkpoint_history::Error as HistoryError;
 use checkpoint_reconcile::manifest::{
     ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
 };
-use checkpoint_reconcile::plan::{plan_reconcile, Boundary, Conflict, Effect};
+use checkpoint_reconcile::plan::{plan_reconcile_with_scoped_undo, Boundary, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use checkpoint_reconcile::announce::{CapturedPaths, ManifestEntry};
 use checkpoint_reconcile::execute::{RestorePlan, RootOverrideEvidence};
 use checkpoint_store::Publisher;
+
+use crate::interrupted::RestoreRun;
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -317,9 +319,69 @@ pub fn build_restore_plan(
         authority,
         store_root_real,
         floor_paths,
-        scope,
+        RestoreSelection::Explicit(scope),
         accept_different_root,
     )
+}
+
+pub(crate) enum RestoreSelection<'a> {
+    Explicit(Option<Vec<String>>),
+    Recorded(&'a RestoreRun),
+}
+
+fn restrict_restore_scope(
+    recorded: Option<&[String]>,
+    captured: Option<&[String]>,
+    policy: &ReconcilePolicy,
+) -> Result<Option<Vec<String>>, CheckpointError> {
+    use checkpoint_capture::in_selection_for;
+    use checkpoint_fs::ntfs::fold_for_ntfs;
+
+    let Some(recorded) = recorded else {
+        return Ok(None); // The planner uses the manifest's scope.
+    };
+    let Some(captured) = captured else {
+        return Ok(Some(recorded.to_vec()));
+    };
+    let fold = policy.apfs_names.is_none() && policy.fold_destination_dirs;
+    let left = fold.then(|| {
+        recorded
+            .iter()
+            .map(|path| fold_for_ntfs(path))
+            .collect::<Vec<_>>()
+    });
+    let right = fold.then(|| {
+        captured
+            .iter()
+            .map(|path| fold_for_ntfs(path))
+            .collect::<Vec<_>>()
+    });
+    let contains = |paths: &[String], path: &str| {
+        let folded = fold.then(|| fold_for_ntfs(path));
+        in_selection_for(paths, folded.as_deref().unwrap_or(path), policy.apfs_names)
+    };
+    let mut scope = Vec::new();
+    for path in recorded
+        .iter()
+        .filter(|path| contains(right.as_deref().unwrap_or(captured), path))
+        .chain(
+            captured
+                .iter()
+                .filter(|path| contains(left.as_deref().unwrap_or(recorded), path)),
+        )
+    {
+        if !scope.contains(path) {
+            scope.push(path.clone());
+        }
+    }
+    if scope.is_empty() {
+        return Err(error::refusal(
+            "restore/record-scope-invalid",
+            "the restore's recorded selection and the checkpoint's scope do not overlap",
+            JsonObject::new(),
+        ));
+    }
+    Ok(Some(scope))
 }
 
 pub(crate) fn plan_restore(
@@ -328,7 +390,7 @@ pub(crate) fn plan_restore(
     authority: &checkpoint_reconcile::LiveTreeAuthority,
     store_root_real: Option<&Path>,
     floor_paths: Vec<PathBuf>,
-    scope: Option<Vec<String>>,
+    selection: RestoreSelection<'_>,
     accept_different_root: bool,
 ) -> Result<PlannedRestore, CheckpointError> {
     // AUTHORITY-BOUND PLANNING: the caller acquires its
@@ -356,10 +418,29 @@ pub(crate) fn plan_restore(
         realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths)?;
     let store_root_real = store_root_real.as_deref();
     // Absolute boundary inputs become ROOT-RELATIVE prefixes.
-    let mut policy = ReconcilePolicy {
-        scope,
-        accept_different_root,
-        ..restore_boundary_policy(authority, store_root_real, &floor_paths)
+    let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
+    policy.accept_different_root = accept_different_root;
+    let undo_record = match selection {
+        RestoreSelection::Explicit(scope) => {
+            policy.scope = scope;
+            None
+        }
+        RestoreSelection::Recorded(run) => {
+            policy.scope =
+                restrict_restore_scope(run.selectors.as_deref(), manifest.scope(), &policy)?;
+            run.supersede.as_ref().filter(|prior| {
+                // Older intents collected unfiltered manifest rows. The
+                // original target's floors are still available for an
+                // empty rescue, but a partial rescue on its own does not
+                // make a legacy write list safe to use for deletions.
+                run.is_abort()
+                    && (run.empty_source
+                        || prior
+                            .lineage
+                            .as_ref()
+                            .is_some_and(|lineage| lineage.target.scope.is_some()))
+            })
+        }
     };
     let effective_scope = policy.scope.as_deref().or(manifest.scope());
     let observation = observe_tree_through(
@@ -393,7 +474,12 @@ pub(crate) fn plan_restore(
         folding.dedup();
         policy.folding_dirs = folding;
     }
-    let rp = plan_reconcile(&manifest, &observation, &policy)?;
+    let undo_paths = undo_record
+        .into_iter()
+        .flat_map(|intent| intent.planned_writes.iter().chain(&intent.planned_deletes))
+        .map(String::as_str)
+        .collect();
+    let rp = plan_reconcile_with_scoped_undo(&manifest, &observation, &policy, &undo_paths)?;
 
     // ENTRIES LAW: strict parse of every row of the EFFECTIVE selection of
     // the raw payload — never derived from effects, so chmod repair keeps
@@ -426,9 +512,8 @@ pub(crate) fn plan_restore(
         }
     }
 
-    // delete_paths := Effect::Delete paths. Under ANY effective scope the
-    // delete branch is unreachable by construction (the take test proves
-    // it); this projection adds no opinion of its own.
+    // The planner assigns delete authority. Ordinary scoped restores
+    // leave strays, and scoped aborts can undo the recorded writes.
     let delete_paths: Vec<String> = rp
         .effects
         .iter()
