@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use crate::rescue_core::{witness_source, StoreRescue};
+use crate::rescue_core::{witness_source, ScopedStoreRescue, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{error, JsonObject, JsonValue, RecordId};
@@ -585,16 +585,16 @@ where
         dry_run: true,
     };
     let execute = if run.is_abort() {
-        execute_restore_abort::<StoreRescue>
+        execute_restore_abort::<ScopedStoreRescue>
     } else {
-        execute_restore_with::<StoreRescue>
+        execute_restore_with::<ScopedStoreRescue>
     };
     let preview = execute(
         authority,
         plan,
         &args,
         None,
-        None::<&StoreRescue>,
+        None,
         Some(&blobs),
         Some(captured),
         thresholds,
