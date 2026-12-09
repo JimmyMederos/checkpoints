@@ -41,7 +41,7 @@ record here.
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
 | `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
 | `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
-| `libc` 0.2.189 (macOS only as a direct dependency) | The held APFS directory's `_PC_CASE_SENSITIVE` value comes from `fpathconf`. The existing safe bindings do not expose this selector. | `checkpoint-fs/tests/name_semantics.rs` and `checkpoint-reconcile/tests/macos_restore_names.rs` on both APFS images |
+| `libc` 0.2.189 (macOS only as a direct dependency, `extra_traits`) | `fpathconf` supplies the held APFS directory's `_PC_CASE_SENSITIVE` value. `getfsstat` supplies the mount census for workspace status. The feature allows comparison of opaque filesystem identifiers. | `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-reconcile/tests/macos_restore_names.rs` and `checkpoint-cli/tests/macos_ws_status.rs` on both APFS images |
 | `unicode-normalization` 0.1 (no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
 | `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
@@ -440,12 +440,12 @@ its CLI caller, and the macOS dependency declaration.
 **`libc`** is maintained by [rust-lang](https://github.com/rust-lang/libc)
 and is MIT OR Apache-2.0. `checkpoint-fs` uses the existing locked 0.2.189 as
 a direct dependency on macOS only. This adds no package or version to the
-lockfile. Its sole direct use is the `fpathconf` declaration and
+lockfile. The held-directory case query uses the `fpathconf` declaration and
 `_PC_CASE_SENSITIVE` constant in `checkpoint-fs/src/std_impl/apfs_case.rs`, in
-`StdDir::apfs_name_policy`. The single unsafe statement is the macOS exception
-in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md). The descriptor query
-uses the opened directory's filesystem. Removal requires replacing that query
-with an equivalent safe binding or returning to conservative case folding.
+`StdDir::apfs_name_policy`. The bounded mount census uses `getfsstat` in
+`checkpoint-fs/src/mounts/darwin.rs` and enables `extra_traits` for equality of
+the returned filesystem identifiers. Both statements are scoped macOS
+exceptions in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md).
 
 **`unicode-normalization`** 0.1.26 is maintained by
 [unicode-rs](https://github.com/unicode-rs/unicode-normalization). The license

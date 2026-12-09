@@ -282,74 +282,16 @@ fn command_of(dir: &Path) -> String {
 #[cfg(target_os = "linux")]
 const SUDO_PATH: &str = "/usr/bin/sudo";
 
-/// Where `ckpt-holder-scan` (crates/checkpoint-holder-scan) is installed
-/// unless `CKPT_HOLDER_SCAN` names another path.
-pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
-
-/// The installed holder-scan helper, if it is safe to hand to sudo: an
-/// absolute path whose file name is `ckpt-holder-scan`, a regular file owned
-/// by root that neither group nor others can write, every directory above it
-/// owned by root and writable by neither group nor others. A helper the user
-/// could replace would be a way to run anything as root, and any other
-/// root-owned program (a shell, an interpreter) handed pids as arguments
-/// would do something else entirely, so one that fails these checks is not
-/// used and the scan stays cannot tell.
-#[cfg(target_os = "linux")]
-fn trusted_helper() -> Option<std::path::PathBuf> {
-    let path = std::env::var_os("CKPT_HOLDER_SCAN")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(HOLDER_SCAN_PATH));
-    trusted_helper_at(path)
-}
+mod helper;
 
 #[cfg(target_os = "linux")]
-fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    if !path.is_absolute() || path.file_name()? != "ckpt-holder-scan" {
-        return None;
-    }
-    let root_only = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
-    // The path as given: the file itself is a regular file (not a link), and
-    // every directory above it is root's and unwritable by others. A
-    // symbolic link above it (`/usr/local -> var/usrlocal`) is accepted only
-    // when root owns it; its own directory is checked as the next ancestor,
-    // and where it leads is checked below.
-    let file = std::fs::symlink_metadata(&path).ok()?;
-    if !(file.file_type().is_file() && root_only(&file)) {
-        return None;
-    }
-    for dir in path.ancestors().skip(1) {
-        let meta = std::fs::symlink_metadata(dir).ok()?;
-        let ok = if meta.file_type().is_symlink() {
-            meta.uid() == 0
-        } else {
-            meta.is_dir() && root_only(&meta)
-        };
-        if !ok {
-            return None;
-        }
-    }
-    // Where it really is: the same rules on the resolved path, so a root-owned
-    // link cannot lead into a directory someone else can write.
-    let real = std::fs::canonicalize(&path).ok()?;
-    let real_file = std::fs::symlink_metadata(&real).ok()?;
-    if !(real_file.file_type().is_file() && root_only(&real_file)) {
-        return None;
-    }
-    for dir in real.ancestors().skip(1) {
-        let meta = std::fs::symlink_metadata(dir).ok()?;
-        if !(meta.is_dir() && root_only(&meta)) {
-            return None;
-        }
-    }
-    Some(path)
-}
+use helper::trusted_helper;
+pub use helper::{holder_scan_rule_path, HOLDER_SCAN_PATH};
 
-/// Check the default helper and its sudo authorization without prompting.
+/// Check the configured helper and its sudo authorization without prompting.
 #[cfg(target_os = "linux")]
 pub fn check_holder_scan_setup() -> Result<(), String> {
-    let path = trusted_helper_at(PathBuf::from(HOLDER_SCAN_PATH))
-        .ok_or_else(|| format!("no trusted helper at {HOLDER_SCAN_PATH}"))?;
+    let path = trusted_helper()?;
     // Listing depends on sudoers' list policy. Also verify the helper runs
     // without a password, ignoring any cached sudo credentials.
     for (flags, check) in [
@@ -392,11 +334,7 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
         return Ok(());
     }
     let setup = |why| format!("{why}. See `ckpt ws setup-holder-scan`.");
-    let helper = trusted_helper().ok_or_else(|| {
-        setup(format!(
-            "a trusted ckpt-holder-scan helper is required at {HOLDER_SCAN_PATH}"
-        ))
-    })?;
+    let helper = trusted_helper().map_err(setup)?;
     let mut command = std::process::Command::new(SUDO_PATH);
     command
         .args(["-n", "--"])
@@ -461,7 +399,12 @@ fn apply_scan_output(stdout: &[u8], activity: &mut Activity) {
             b"hold-map" => Some("map"),
             _ => continue,
         };
-        verdicts.insert(pid, how);
+        // A duplicate clear must never erase evidence that the pid holds
+        // the tree. Keep the first hold regardless of record order.
+        verdicts
+            .entry(pid)
+            .and_modify(|previous: &mut Option<_>| *previous = previous.or(how))
+            .or_insert(how);
     }
     let mut still = Vec::new();
     for (pid, command) in std::mem::take(&mut activity.unreadable_processes) {
@@ -569,6 +512,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_hold_wins_over_a_duplicate_clear_in_either_order() {
+        let pid = std::process::id();
+        for (first, second) in [("hold-fd", "clear"), ("clear", "hold-fd")] {
+            let mut activity = Activity {
+                unreadable_processes: vec![(pid, "agent".to_string())],
+                ..Activity::default()
+            };
+            let output = format!("{pid}\0{first}\0\0{pid}\0{second}\0\0");
+            apply_scan_output(output.as_bytes(), &mut activity);
+            assert_eq!(activity.holders.len(), 1, "{first} then {second}");
+            assert_eq!(activity.holders[0].pid, pid);
+            assert_eq!(activity.holders[0].how, "fd");
+            assert!(activity.unreadable_processes.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn scan_records_make_holders_clear_pids_or_leave_them_unknown() {
         // Pids that are certainly running: this test process and its parent.
         let me = std::process::id();
@@ -634,32 +595,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_root_owned_ckpt_holder_scan_under_root_owned_directories_is_used() {
-        // Root-owned and unwritable all the way up, but not the helper's name:
-        // a shell or an interpreter given pids would do something else.
-        assert_eq!(trusted_helper_at(PathBuf::from("/etc/passwd")), None);
-        // The right name in a directory the user owns: replaceable, never used.
-        let dir = scratch("helper");
-        let own = dir.join("ckpt-holder-scan");
-        std::fs::write(&own, b"#!/bin/sh\n").unwrap();
-        assert_eq!(trusted_helper_at(own), None);
-        // A relative path, a missing file and a symlink are never used.
-        assert_eq!(trusted_helper_at(PathBuf::from("ckpt-holder-scan")), None);
-        assert_eq!(trusted_helper_at(dir.join("missing")), None);
-        let link_dir = dir.join("bin");
-        std::fs::create_dir_all(&link_dir).unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", link_dir.join("ckpt-holder-scan")).unwrap();
-        assert_eq!(trusted_helper_at(link_dir.join("ckpt-holder-scan")), None);
-        // Installed for real (root-owned, under root-owned directories): used.
-        let installed = PathBuf::from(HOLDER_SCAN_PATH);
-        if std::fs::symlink_metadata(&installed).is_ok() {
-            assert_eq!(trusted_helper_at(installed.clone()), Some(installed));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn scratch(tag: &str) -> PathBuf {
+    pub(super) fn scratch(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
