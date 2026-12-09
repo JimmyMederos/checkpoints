@@ -45,15 +45,13 @@ fn run_corpus(name: &str, path: &Path, expect: E) {
     }
 }
 
-fn corpus(rel: &str) -> Option<PathBuf> {
+fn corpus(rel: &str, test: &str) -> Option<PathBuf> {
     let p = home().join(rel);
-    if p.join(".git").exists() {
+    if p.join(".git").try_exists().expect("check optional corpus") {
         Some(p)
     } else {
-        println!(
-            "SKIP-LOUD: corpus {} is absent; its differential comparison did not run",
-            p.display()
-        );
+        println!("optional corpus is absent at {}", p.display());
+        println!("SKIP-LOUD: optional corpus absent for {test}");
         None
     }
 }
@@ -64,7 +62,7 @@ fn gitea_matches_git() {
         println!("SKIPPED (git is not installed)");
         return;
     }
-    if let Some(p) = corpus("seideas/repos/gitea") {
+    if let Some(p) = corpus("seideas/repos/gitea", "gitea_matches_git") {
         // The gitea corpus is a partial clone: the reader refuses it, and says so.
         let partial = git_text(&p, &["config", "--get", "remote.origin.promisor"]).is_some();
         let expect = if partial {
@@ -82,7 +80,10 @@ fn linux_shallow_matches_git_and_refuses_history() {
         println!("SKIPPED (git is not installed)");
         return;
     }
-    if let Some(p) = corpus("seideas/repos/linux") {
+    if let Some(p) = corpus(
+        "seideas/repos/linux",
+        "linux_shallow_matches_git_and_refuses_history",
+    ) {
         run_corpus("linux", &p, E::HistoryRefused(Reason::Shallow));
     }
 }
@@ -93,7 +94,7 @@ fn checkpoints_snapshot_matches_git() {
         println!("SKIPPED (git is not installed)");
         return;
     }
-    let Some(src) = corpus("checkpoints") else {
+    let Some(src) = corpus("checkpoints", "checkpoints_snapshot_matches_git") else {
         return;
     };
     let scratch = Scratch::new("ckpt-snap");

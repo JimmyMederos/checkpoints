@@ -17,6 +17,35 @@ pub(crate) fn private_path(common: &Path, op: &str) -> PathBuf {
     common.join("ckpt-staging").join(op)
 }
 
+/// Recompute the private directory from the operation's own identifiers.
+pub(crate) fn check_private_path(
+    common: &Path,
+    prefix: &str,
+    workspace: &str,
+    op: &str,
+    recorded: &str,
+) -> Result<(), String> {
+    if !workspace.strip_prefix("ws-").is_some_and(is_hex_id) || !is_hex_id(op) {
+        return Err("the recorded workspace or operation id is invalid".to_string());
+    }
+    let expected = private_path(common, &format!("{prefix}{workspace}-{op}"));
+    if !common.is_absolute() || Path::new(recorded).as_os_str() != expected.as_os_str() {
+        return Err(format!(
+            "the recorded private registration path does not match {}",
+            expected.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_attempt_id(id: &str) -> bool {
+    id.len() == 8 && is_hex_id(id)
+}
+
+pub(crate) fn is_hex_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// What HEAD of the new registration names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HeadSpec {
@@ -83,16 +112,40 @@ fn sync_dir(path: &Path) {
 
 /// Remove P whole. P is private: git never reads it, and nothing in it was
 /// written by anyone but this operation (section 2).
-pub(crate) fn remove_private(private: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(private) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(fail("looking at", private, e)),
-        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => Err(format!(
-            "{} is not a directory ckpt made; it is left alone",
-            private.display()
-        )),
-        Ok(_) => std::fs::remove_dir_all(private).map_err(|e| fail("removing", private, e)),
+pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String> {
+    use checkpoint_fs::PlatformRootedDir;
+
+    let rel = rel_under(common, private)?;
+    let name = rel
+        .strip_prefix("ckpt-staging/")
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .ok_or_else(|| {
+            format!(
+                "{} is outside the private staging directory",
+                private.display()
+            )
+        })?;
+    let root = PlatformRootedDir::open(common).map_err(|e| e.message)?;
+    if root
+        .metadata("ckpt-staging")
+        .map_err(|e| e.message)?
+        .is_none()
+    {
+        return Ok(());
     }
+    let staging = root
+        .open_child_root_no_xdev("ckpt-staging")
+        .map_err(|e| e.message)?;
+    if staging.metadata(name).map_err(|e| e.message)?.is_none() {
+        return Ok(());
+    }
+    let dir = staging
+        .open_child_root_no_xdev(name)
+        .map_err(|e| e.message)?;
+    crate::reclaim::delete::remove_contents(&dir, &mut |_| {}).map_err(|e| e.message)?;
+    staging
+        .remove_empty_dir_no_xdev(name)
+        .map_err(|e| e.message)
 }
 
 /// Step 1: P from nothing, created exclusively: anything already at P is
@@ -430,14 +483,14 @@ pub(crate) fn unpublish(
     }
     let root = checkpoint_fs::PlatformRootedDir::open(common).map_err(|e| e.message)?;
     let rel = |p: &Path| rel_under(common, p);
-    remove_private(private)?;
+    remove_private(common, private)?;
     if let Some(staging) = private.parent() {
         std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
     }
     root.rename_noreplace(&rel(admin)?, &rel(private)?)
         .map_err(|e| e.message)?;
     sync_dir(&common.join("worktrees"));
-    remove_private(private)?;
+    remove_private(common, private)?;
     Ok(true)
 }
 
@@ -856,7 +909,7 @@ mod tests {
             std::fs::read(private.join("index.ckpt-new")).unwrap(),
             b"torn"
         );
-        remove_private(&private).unwrap();
+        remove_private(&r.common, &private).unwrap();
         build().unwrap();
         assert_eq!(std::fs::read(private.join("index")).unwrap(), prepared);
         let names: Vec<String> = manifest(&private)

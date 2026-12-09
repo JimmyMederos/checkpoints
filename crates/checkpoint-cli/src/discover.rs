@@ -142,8 +142,15 @@ pub(crate) fn home_dirs() -> Vec<Home> {
         #[cfg(target_os = "macos")]
         raw.extend(checkpoint_fs::account::home_from_directory_service(uid));
     }
+    resolve_homes(raw)
+}
+
+fn resolve_homes(raw: Vec<PathBuf>) -> Vec<Home> {
     let mut homes: Vec<Home> = Vec::new();
     for candidate in raw {
+        if cfg!(windows) && !candidate.is_absolute() {
+            continue;
+        }
         match std::fs::canonicalize(&candidate) {
             Ok(real) => {
                 if real.is_dir() && !homes.iter().any(|home| home.path == real) {
@@ -153,8 +160,7 @@ pub(crate) fn home_dirs() -> Vec<Home> {
             // A Windows home that exists but whose final path cannot be read
             // (an SMB share that refuses the normalization query) still bounds
             // discovery: keep its own absolute spelling, marked as not
-            // canonical so `windows_path_matches` compares it by the folded
-            // fallback (H182).
+            // canonical so discovery can compare its retained spelling (H182).
             #[cfg(windows)]
             Err(_) => {
                 if let Some(kept) = windows_fallback_home(&candidate) {
@@ -176,7 +182,7 @@ pub(crate) fn home_dirs() -> Vec<Home> {
 /// normalizing it, so stripping its prefix could name a different directory
 /// (`\\?\...\alice.` is a directory `alice.`, but `...\alice.` opens `alice`).
 /// The reversible drive and UNC prefixes are only set aside while comparing,
-/// in `windows_plain_key`. A plain spelling is normalized with Windows' own
+/// in `windows_plain_spelling`. A plain spelling is normalized with Windows' own
 /// lexical rules (`..`, `.`, separators, trailing dots), as Windows opens it,
 /// so its parent is the directory the walk will reach. Nothing is ever
 /// resolved against the working directory: a spelling that is not fully
@@ -192,9 +198,9 @@ fn windows_fallback_home(candidate: &Path) -> Option<PathBuf> {
     std::path::absolute(candidate).ok()
 }
 
-/// The identity of a directory: device and inode (volume serial and file
-/// index on Windows). Two paths with the same identity are the same
-/// directory, however they were reached (a bind mount, a link).
+/// The identity of a directory. Used for Unix bind mount aliases and by
+/// the Windows fixture that verifies two spellings open different directories.
+#[cfg(any(not(windows), test))]
 fn identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -211,6 +217,7 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(not(windows))]
 fn same_directory(a: &Path, b: &Path) -> bool {
     a == b
         || match (identity(a), identity(b)) {
@@ -243,28 +250,23 @@ fn strip_windows_verbatim(path: &str) -> std::borrow::Cow<'_, str> {
 }
 
 #[cfg(any(windows, test))]
-fn windows_plain_key(path: &str) -> String {
+fn windows_plain_spelling(path: &str) -> String {
     let stripped = strip_windows_verbatim(path);
     let normalized = stripped.replace('/', "\\");
     let trimmed = normalized.trim_end_matches('\\');
-    let key = if trimmed.len() == 2
+    if trimmed.len() == 2
         && trimmed.as_bytes()[0].is_ascii_alphabetic()
         && trimmed.as_bytes()[1] == b':'
     {
         format!("{trimmed}\\")
     } else {
         trimmed.to_string()
-    };
-    checkpoint_fs::ntfs::fold_for_ntfs(&key)
+    }
 }
 
-/// Compare a walked Windows directory against a home or home-parent path
-/// without relying on `(volume_serial, file_index)` (which can collide across
-/// SMB shares; docs/HAZARDS.md H182). `target_canonical` says whether the
-/// target came from `canonicalize` (it is never inferred from its prefix).
-/// When both sides are canonical, compare them exactly; otherwise compare
-/// them case-insensitively with any reversible drive or UNC `\\?\` prefix
-/// stripped.
+/// Compare the walked directory and the home by path. File identities can
+/// collide across SMB shares (H182). Resolving aliases between UNC shares
+/// and drive paths is outside the supported filesystem model.
 #[cfg(any(windows, test))]
 fn windows_path_matches(
     candidate: &Path,
@@ -272,27 +274,34 @@ fn windows_path_matches(
     target: &Path,
     target_canonical: bool,
 ) -> bool {
-    // Both sides canonical: compare exactly. Canonical names carry the
-    // directory's real spelling, and a case-sensitive NTFS directory can hold
-    // two names that differ only by case, so folding here could stop the walk
-    // at a sibling of the home parent.
     if let (Some(canon), true) = (candidate_canon, target_canonical) {
         return canon == target;
     }
-    let folded_equal = |spelling: &Path| {
-        spelling == target
-            || match (spelling.to_str(), target.to_str()) {
-                (Some(a), Some(b)) => windows_plain_key(a) == windows_plain_key(b),
-                _ => false,
-            }
+    let key = |spelling: &str| {
+        let plain = windows_plain_spelling(spelling);
+        if candidate_canon.is_none() {
+            checkpoint_fs::ntfs::fold_for_ntfs(&plain)
+        } else {
+            plain
+        }
     };
-    if !target_canonical {
-        // A target kept by its own spelling (a volume GUID path, say) may
-        // match the walked spelling where the canonical one names the volume
-        // by drive letter: either is enough to stop the walk.
-        return candidate_canon.is_some_and(folded_equal) || folded_equal(candidate);
-    }
-    folded_equal(candidate_canon.unwrap_or(candidate))
+    // A retained home can match the walked or canonical spelling. Keep
+    // case when the walk resolved it, since NTFS can have distinct siblings.
+    let matches = |spelling: &Path| {
+        spelling == target
+            || spelling
+                .to_str()
+                .zip(target.to_str())
+                .is_some_and(|(left, right)| key(left) == key(right))
+    };
+    candidate_canon.is_some_and(matches) || matches(candidate)
+}
+
+#[cfg(any(windows, test))]
+fn windows_holder_is_home(holder: &Path, canonical: Option<&Path>, homes: &[Home]) -> bool {
+    homes
+        .iter()
+        .any(|home| windows_path_matches(holder, canonical, &home.path, home.canonical))
 }
 
 #[cfg(windows)]
@@ -461,8 +470,14 @@ pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[Home]) -> O
     if found.holder == cwd {
         return None;
     }
-    // Home is compared by identity, not path: a bind mount of the home
-    // directory somewhere else is the same store for the same catch-all.
+    #[cfg(windows)]
+    let is_home = windows_holder_is_home(
+        &found.holder,
+        std::fs::canonicalize(&found.holder).ok().as_deref(),
+        homes,
+    );
+    // A Unix bind mount of home is still the same catch-all store.
+    #[cfg(not(windows))]
     let is_home = homes
         .iter()
         .any(|home| same_directory(&home.path, &found.holder));
@@ -736,20 +751,19 @@ mod tests {
             Path::new(r"\\?\C:\work\Profiles"),
             canonical,
         ));
-        // A home kept by its plain spelling (its canonical path could not be
-        // read) is matched by the folded comparison.
-        assert!(windows_path_matches(
-            Path::new(r"\\server\share\users"),
-            Some(Path::new(r"\\?\UNC\server\share\users")),
-            Path::new(r"\\SERVER\Share\Users"),
+        // A canonicalized sibling can't match a fallback home by case alone.
+        assert!(!windows_path_matches(
+            Path::new(r"\\server\Profiles\alice"),
+            Some(Path::new(r"\\?\UNC\server\Profiles\alice")),
+            Path::new(r"\\server\Profiles\Alice"),
             fallback,
         ));
-        // Distinct SMB servers never collide even if file ids could.
+        // Mapping a drive to a network alias is outside discovery's scope.
         assert!(!windows_path_matches(
-            Path::new(r"\\server1\share\Users"),
-            Some(Path::new(r"\\?\UNC\server1\share\Users")),
-            Path::new(r"\\?\UNC\server2\share\Users"),
-            canonical,
+            Path::new(r"D:\Profiles\Alice"),
+            Some(Path::new(r"\\?\D:\Profiles\Alice")),
+            Path::new(r"\\server\profiles\Alice"),
+            fallback,
         ));
         // Fallback when `canonicalize` fails strips `\\?\` (and `\\?\UNC\`)
         // and compares case-insensitively.
@@ -794,7 +808,7 @@ mod tests {
         // its prefix is never stripped into a relative `Volume{...}` path.
         assert!(windows_path_matches(
             Path::new(r"\\?\Volume{0e1d}\profiles"),
-            Some(Path::new(r"\\?\Volume{0e1d}\profiles")),
+            None,
             Path::new(r"\\?\Volume{0E1D}\Profiles"),
             fallback,
         ));
@@ -901,6 +915,32 @@ mod tests {
         let at_home = found(search(&plain_home, &homes).unwrap());
         assert_eq!(at_home.holder, plain_home);
         assert!(home_store_refusal(&at_home, &plain_home, &homes).is_none());
+    }
+
+    #[test]
+    fn windows_home_store_matches_fallback_spellings_without_identity() {
+        let home = Home {
+            path: PathBuf::from(r"C:\Users\alice"),
+            canonical: false,
+        };
+        assert!(windows_holder_is_home(
+            Path::new(r"\\?\C:\Users\Alice"),
+            None,
+            &[home],
+        ));
+        let home = Home::canonical(PathBuf::from(r"\\?\UNC\server\one\alice"));
+        assert!(!windows_holder_is_home(
+            Path::new(r"\\server\two\alice"),
+            Some(Path::new(r"\\?\UNC\server\two\alice")),
+            &[home],
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn home_candidates_must_be_absolute_before_canonicalization() {
+        let candidates = [".", "..", "C:", r"\Users\alice"].map(PathBuf::from);
+        assert!(resolve_homes(candidates.to_vec()).is_empty());
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         Some("restore") => crate::ws_restore_verbs::cmd_ws_restore(parsed, stdout),
         Some("release") => crate::ws_registry_verbs::cmd_ws_release(parsed, stdout),
+        Some("setup-holder-scan") => cmd_ws_setup_holder_scan(parsed, stdout),
         Some("verify") => crate::ws_registry_verbs::cmd_ws_verify(parsed, stdout),
         // The command's own stdout is passed through untouched, so no single
         // JSON document could be all that stdout holds: refused, not ignored.
@@ -55,10 +56,61 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed, stdout),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `path`, `save`, `run`, `release`, `verify`, `reclaim` or `restore` (see `ckpt help`)",
+            "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `path`, `save`, `run`, `release`, `verify`, `reclaim`, `restore` or `setup-holder-scan` (see `ckpt help ws`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),
+    }
+}
+
+fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    use checkpoint_workspace::activity::{check_holder_scan_setup, HOLDER_SCAN_PATH};
+
+    if parsed.positional.len() != 1 || !parsed.rest.is_empty() {
+        return Err(refusal(
+            "cli/usage",
+            "usage: ckpt ws setup-holder-scan",
+            JsonObject::new(),
+        )
+        .into());
+    }
+    let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
+        return Err(refusal(
+            "cli/usage",
+            "run `ckpt ws setup-holder-scan` as the Linux account that will use --sudo-scan",
+            JsonObject::new(),
+        )
+        .into());
+    };
+    let dir = std::path::Path::new(HOLDER_SCAN_PATH)
+        .parent()
+        .unwrap()
+        .display();
+    writeln!(
+        stdout,
+        "From the checkpoints source checkout, build and install the helper.\n\n\
+         cargo build --release -p checkpoint-holder-scan --target-dir target\n\
+         sudo install -d -o root -g root -m 0755 {dir}\n\
+         sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan {HOLDER_SCAN_PATH}\n\n\
+         Open the sudoers drop-in and paste the line below.\n\n\
+         sudo visudo -f /etc/sudoers.d/ckpt-holder-scan-{uid}\n\n\
+         #{uid} ALL=(root) NOPASSWD: {HOLDER_SCAN_PATH}\n"
+    )?;
+    match check_holder_scan_setup() {
+        Ok(()) => {
+            writeln!(
+                stdout,
+                "The installed helper can run through sudo without a password."
+            )?;
+            Ok(0)
+        }
+        Err(why) => {
+            writeln!(
+                stdout,
+                "Setup check failed ({why}). Run this command again after setup."
+            )?;
+            Ok(3)
+        }
     }
 }
 

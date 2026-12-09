@@ -926,7 +926,7 @@ fn activity_reasons(
         reasons.push(Reason::unknown(
             "stale/process-unreadable",
             format!(
-                "{} of your processes do not allow inspection, so whether they use this tree cannot be told ({}); --sudo-scan reads them through sudo -n",
+                "{} of your processes do not allow inspection, so whether they use this tree cannot be told ({}). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
                 seen.unreadable_processes.len(),
                 shown.join(", ")
             ),
