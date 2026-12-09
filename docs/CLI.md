@@ -649,7 +649,8 @@ else is printed on stdout for a refusal.
 Text `ckpt diff` doubles literal backslashes and shows control characters as
 `\xNN`, including a trailing carriage return as `\x0d`. Hidden Unicode
 characters such as U+202E and U+200B use `\u{HEX}`. The same escaping applies
-to paths, selectors, and hunk contents.
+to paths, selectors, and hunk contents, except that a tab inside a hunk line is
+printed as a tab so indented files stay readable.
 
 ## `--json`
 

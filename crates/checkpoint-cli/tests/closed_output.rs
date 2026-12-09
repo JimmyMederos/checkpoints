@@ -99,7 +99,8 @@ fn piped_diff_escapes_controls_and_json_keeps_the_data() {
 
     let text = project.ok(&["diff"]).stdout;
     let text = std::str::from_utf8(&text).unwrap();
-    let expected = r"  +\x1b[31mafter\x1b[0m\x07\x08\x09\x0d\x9b\u{202E}\u{200B}end\x0d";
+    // A tab inside file content stays a tab; every other control is escaped.
+    let expected = "  +\\x1b[31mafter\\x1b[0m\\x07\\x08\t\\x0d\\x9b\\u{202E}\\u{200B}end\\x0d";
     assert!(text.lines().any(|line| line == "  -before"), "{text}");
     assert!(text.lines().any(|line| line == expected), "{text}");
 

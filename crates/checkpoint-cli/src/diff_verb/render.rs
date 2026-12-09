@@ -8,13 +8,28 @@ use crate::render::is_hidden_or_control;
 
 /// Escape a text field so literal escape spellings stay distinguishable.
 pub(super) fn escape_text(text: &str) -> Cow<'_, str> {
-    let Some(first) = text.find(|ch| matches!(ch, '\\' | '\n') || is_hidden_or_control(ch)) else {
+    escape_with(text, false)
+}
+
+/// Escape one line of file content: as [`escape_text`], except that a tab
+/// is shown as itself, so tab-indented source still reads as it does in the
+/// file. A tab cannot move the cursor off the line or hide what follows it.
+fn escape_content(text: &str) -> Cow<'_, str> {
+    escape_with(text, true)
+}
+
+fn escape_with(text: &str, keep_tabs: bool) -> Cow<'_, str> {
+    let needs_escape = |ch: char| {
+        !(keep_tabs && ch == '\t') && (matches!(ch, '\\' | '\n') || is_hidden_or_control(ch))
+    };
+    let Some(first) = text.find(needs_escape) else {
         return Cow::Borrowed(text);
     };
     let mut escaped = String::with_capacity(text.len());
     escaped.push_str(&text[..first]);
     for ch in text[first..].chars() {
         match ch {
+            '\t' if keep_tabs => escaped.push(ch),
             '\\' => escaped.push_str(r"\\"),
             ch if ch.is_control() => {
                 write!(escaped, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
@@ -241,7 +256,7 @@ fn push_hunks(row: &JsonValue, indent: &str, lines: &mut Vec<String>) {
                 Some("del") => "-",
                 _ => " ",
             };
-            let text = escape_text(field_str(line, "text").unwrap_or(""));
+            let text = escape_content(field_str(line, "text").unwrap_or(""));
             lines.push(format!("{indent}{sign}{text}"));
         }
     }
