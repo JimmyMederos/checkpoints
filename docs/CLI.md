@@ -294,8 +294,8 @@ and `ckpt show`.
   restore does not delete (`fs/type-mismatch`). Every path is named, 20 at most
   in the text and all of them in `--json` (HAZARDS.md H73).
 - **Scoped restores.** The live-tree plan and the rescue cover the selected
-  paths. For example, `ckpt take main -- path/a` can restore `path/a` even
-  when another entry under `path` is unreadable.
+  paths. For example, `ckpt take main -- path/a` can restore the selected file
+  even when a sibling is unreadable.
 - **macOS restore destinations.** `load` and `restore-files` require an
   APFS destination, including for `--dry-run`, `--continue` and `--abort`.
   `restore/unsupported-filesystem` (exit 1) names the type reported by the
