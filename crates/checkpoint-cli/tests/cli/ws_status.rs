@@ -626,12 +626,16 @@ fn both_status_modes_disclose_and_preserve_git_clean_filter_behavior() {
         let help = registered.project.ckpt(&["ws", sub, "--help"]);
         assert_eq!(help.code, 0, "{}", help.stderr);
         assert!(
-            help.stdout.contains("Git clean filters can write"),
+            help.stdout.contains("Git clean or process"),
             "{}",
             help.stdout
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "ws_status/git_traces.rs"]
+mod git_traces;
 
 fn listed_status(out: &Out) -> JsonValue {
     assert_eq!(out.code, 0, "{}", out.stderr);

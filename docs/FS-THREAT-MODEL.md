@@ -671,7 +671,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   and ignored paths. It reports an already visible nested volume as skipped
   and marks a race or failed probe in the ignored walk as cannot-tell.
   The separate Git probes report repository-wide facts under Git's own rules.
-  Configured clean filters can run and write when Git rechecks tracked files.
+  Configured Git clean or process filters may run and write when Git rechecks
+  tracked files.
   Other commands and workspace modes refuse
   `cli/unsupported-on-macos` from the command line alone
   (`checkpoint-cli/src/platform_scope.rs`). Live restore uses the APFS

@@ -8,8 +8,8 @@
 //! turned into a guess. A path is called vcs-tracked only on git's word.
 //!
 //! `GIT_OPTIONAL_LOCKS=0` stops `git status` from refreshing the index on
-//! disk. Git may run configured clean filters when rechecking tracked
-//! files, and those external programs can write.
+//! disk. Configured Git clean or process filters may run and write when
+//! Git rechecks tracked files.
 //! Every ambient variable that redirects git (`GIT_DIR`, `GIT_WORK_TREE`,
 //! `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`,
 //! `GIT_CONFIG*`...) is removed so the answer is about the directory asked
@@ -134,8 +134,8 @@ fn git_timeout_secs() -> u64 {
 /// shell: every variable that redirects the repository, its index, its object
 /// store, its namespaces or its configuration is removed, `core.fsmonitor` is
 /// switched off (a repository's fsmonitor hook is a program of the
-/// repository's choosing, and it can hang), and optional locks are off. A git
-/// that does not answer within the deadline is killed.
+/// repository's choosing, and it can hang), and optional locks and tracing
+/// are off. A git that does not answer within the deadline is killed.
 pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     run_configured(root, &[], args)
 }
@@ -316,6 +316,15 @@ pub(crate) fn run_raw(
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
     for (name, _) in std::env::vars_os() {
+        let trace_prefix = b"GIT_TRACE";
+        if name
+            .as_encoded_bytes()
+            .get(..trace_prefix.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(trace_prefix))
+        {
+            command.env_remove(&name);
+            continue;
+        }
         let Some(name) = name.to_str() else { continue };
         if matches!(
             name,
@@ -335,6 +344,13 @@ pub(crate) fn run_raw(
     for (name, value) in env {
         command.env(name, value);
     }
+    // Trace2 reads system and global configuration before Git handles -c.
+    // These explicit environment values disable all three targets.
+    command.envs([
+        ("GIT_TRACE2", "0"),
+        ("GIT_TRACE2_EVENT", "0"),
+        ("GIT_TRACE2_PERF", "0"),
+    ]);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }

@@ -717,8 +717,8 @@ derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
 
 Both status modes ask Git for repository-wide facts. Checkpoints disables
-Git's optional index refresh. Git can still run configured clean filters
-when it rechecks tracked files, and those programs can write.
+Git's optional index refresh. Configured Git clean or process filters may
+run and write when Git rechecks tracked files.
 
 ## `.ckptignore`: what a save leaves out
 

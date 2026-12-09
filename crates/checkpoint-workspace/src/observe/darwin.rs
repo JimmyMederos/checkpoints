@@ -1,4 +1,12 @@
 //! Measure ignored paths through the same authority as the capture walk.
+//!
+//! Each entry reflects when the walk visited it. A held directory moved away
+//! and returned between binding checks still contributes its own children.
+//! A mount attached over an already visited local directory leaves that earlier
+//! observation valid. A move that persists at a binding check discards
+//! observations below that directory and yields `cannot_tell`. A foreign
+//! device seen during the walk that was absent from the starting mount census
+//! also yields `cannot_tell`.
 
 use std::path::{Path, PathBuf};
 

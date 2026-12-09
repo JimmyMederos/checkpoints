@@ -1,4 +1,4 @@
-//! `ws status`: one read-only look at a working tree.
+//! `ws status`: observe a working tree and compare it with a checkpoint.
 //!
 //! [`workspace_status`] walks the tree once under the project's
 //! `.ckptignore`, asks git (side by side with the walk) what it tracks,
@@ -6,8 +6,8 @@
 //! the store's current project head for an unmanaged tree), and returns the
 //! facts. File comparisons read current bytes even when stat metadata matches.
 //! Ordinary status leaves the store's historical stat cache alone. The Git
-//! probe disables optional index refreshes. Configured Git clean filters can
-//! run and write when Git rechecks files. Named-head and fixed-policy entry
+//! probe disables optional index refreshes. Configured Git clean or process
+//! filters may run and write when Git rechecks files. Named-head and fixed-policy entry
 //! points retain the shared comparison API's cache bookkeeping.
 //!
 //! # `--json` document (schema 1, stable)
