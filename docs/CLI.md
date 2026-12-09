@@ -3,6 +3,11 @@
 This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 --help` lists the verbs; this page says what comes back.
 
+`ckpt --version` (or `ckpt version`) prints `ckpt <version> (<commit>, <os>
+<arch>)` and exits 0, with no store needed. With `--json` it prints
+`{"version", "os", "arch", "commit"}`, where `commit` is `null` for a build
+that did not record one. Release builds record it.
+
 ## Exit codes
 
 | Code | Meaning | Examples |

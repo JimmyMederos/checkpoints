@@ -1,0 +1,192 @@
+# Release binaries: build `ckpt`, `checkpoint-recover` (and, on Linux,
+# `ckpt-holder-scan`) for each platform, smoke-test each one on the runner
+# that built it, and publish them with the installers and a SHA256SUMS file.
+#
+# A `v*` tag publishes a GitHub release (docs/RELEASING.md). A pull request
+# that touches this workflow or the installers, and a manual run, build and
+# smoke-test everything but publish nothing.
+#
+# Hosted runners only. Actions are pinned by commit, like ci.yml.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/install.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        name: Version from the workspace manifest
+        shell: bash
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ -z "$version" ]; then echo "no workspace version in Cargo.toml" >&2; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match the workspace version $version" >&2
+            exit 1
+          fi
+          echo "version $version (publish: $PUBLISH)"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on the oldest hosted Ubuntu, so the binaries need glibc 2.35
+          # or later (Ubuntu 22.04, Debian 12, RHEL 9, Fedora 36 and newer).
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04, archive: tar.gz }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm, archive: tar.gz }
+          - { target: aarch64-apple-darwin, runner: macos-15, archive: tar.gz }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel, archive: tar.gz }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022, archive: zip }
+    env:
+      TARGET: ${{ matrix.target }}
+      # The support floor (README, Status).
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Build
+        shell: bash
+        run: |
+          # The C runtime is linked in on Windows, so no Visual C++
+          # redistributable is needed.
+          if [ "$RUNNER_OS" = Windows ]; then export RUSTFLAGS="-C target-feature=+crt-static"; fi
+          export CKPT_BUILD_COMMIT="${GITHUB_SHA:0:12}"
+          packages="-p checkpoint-cli -p checkpoint-recover"
+          if [ "$RUNNER_OS" = Linux ]; then packages="$packages -p checkpoint-holder-scan"; fi
+          cargo build --locked --profile dist --target "$TARGET" $packages
+      # Windows runners have no `strings`. The same sources and profile are
+      # checked on the other four.
+      - name: No test seams in the shipped binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: scripts/check-dist-no-test-seams.sh "target/$TARGET/dist/ckpt"
+      - name: Smoke test
+        shell: bash
+        run: |
+          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          bin="$PWD/target/$TARGET/dist"
+          "$bin/ckpt$exe" --version
+          "$bin/ckpt$exe" --version --json
+          work="$RUNNER_TEMP/ckpt-smoke"
+          mkdir -p "$work" && cd "$work"
+          echo hello > a.txt
+          "$bin/ckpt$exe" init --project smoke
+          "$bin/ckpt$exe" save -m "first"
+          echo changed >> a.txt
+          "$bin/ckpt$exe" diff
+          "$bin/ckpt$exe" log
+          "$bin/ckpt$exe" verify
+          "$bin/checkpoint-recover$exe" --list
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          name="ckpt-$TARGET"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage"
+          cp "target/$TARGET/dist/ckpt$exe" "target/$TARGET/dist/checkpoint-recover$exe" "$stage/"
+          if [ "$RUNNER_OS" = Linux ]; then cp "target/$TARGET/dist/ckpt-holder-scan" "$stage/"; fi
+          cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"
+          cd "$RUNNER_TEMP"
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            echo "file=$RUNNER_TEMP/$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            echo "file=$RUNNER_TEMP/$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Installer test (unpublished archive)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/install-test"
+          CKPT_ARCHIVE="${{ steps.package.outputs.file }}" CKPT_INSTALL_DIR="$dir" sh scripts/install.sh
+          "$dir/ckpt" --version
+      - name: Installer test (unpublished archive)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'install-test'
+          $env:CKPT_ARCHIVE = '${{ steps.package.outputs.file }}'
+          $env:CKPT_INSTALL_DIR = $dir
+          $env:CKPT_NO_PATH = '1'
+          ./scripts/install.ps1
+          & (Join-Path $dir 'ckpt.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Keep the archive for the release
+        shell: bash
+        run: |
+          mkdir -p dist-out
+          cp "${{ steps.package.outputs.file }}" dist-out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ckpt-${{ matrix.target }}
+          path: dist-out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: [plan, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release
+          pattern: ckpt-*
+          merge-multiple: true
+      - name: Checksums and release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cp scripts/install.sh scripts/install.ps1 release/
+          cd release
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "ckpt $VERSION" --generate-notes --verify-tag -- *

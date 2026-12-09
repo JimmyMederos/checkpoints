@@ -1174,7 +1174,7 @@ print their plan first: add --dry-run to see it and change nothing, and
 
 Options for every command: --store <dir>  --json  --lock-timeout <secs>
 (`ckpt help options`). Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell,
-4 store busy. Details: docs/CLI.md in the repository.",
+4 store busy. `ckpt --version` names the build. Details: docs/CLI.md.",
     );
     out
 }
