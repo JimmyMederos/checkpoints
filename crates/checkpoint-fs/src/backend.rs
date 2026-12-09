@@ -1,10 +1,8 @@
 //! The containment backend seam.
 //!
-//! The crate implements the containment core twice behind [`DirHandle`] —
-//! once on plain `std::fs` via `/proc/self/fd` handle-relative paths
-//! ([`std_impl`]), once on `cap-std` ([`cap_impl`]) — so the torture suite
-//! can run every hostile case against both and the backends can be compared
-//! on evidence. This module is `pub` only so integration tests
+//! On Linux the torture suite tests the production [`DirHandle`] implementation
+//! ([`std_impl`]) against the cap-std backend enabled by `cap-comparison`.
+//! This module is `pub` only so integration tests
 //! can parameterize over backends; it is not the public API (see
 //! `docs/FS-THREAT-MODEL.md` §5 P1).
 //!
@@ -881,7 +879,7 @@ pub mod std_impl;
 /// Linux-only: it exists as the comparison backend against the std
 /// `/proc/self/fd` implementation, and its raw-flag escapes below assume the
 /// Linux ABI. The Windows containment backend is `windows_impl`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "cap-comparison"))]
 #[path = "cap_impl.rs"]
 pub mod cap_impl;
 
