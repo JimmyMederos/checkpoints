@@ -370,6 +370,10 @@ fn run_is_disjoint(run: &[&ManifestEntry]) -> bool {
     })
 }
 
+pub(super) fn file_matches_in_place(site: &Site<'_>, path: &str, digest: &str) -> bool {
+    !site.rewrite_files && matches!(measure_content(site.rooted, path, digest), Ok(true))
+}
+
 /// One file entry, start to finish: guard, verify-first, then (only if the
 /// bytes disagree) publish through THE ENGINE. Self-contained so the pass
 /// can run disjoint entries on several threads; the crash seam fires right
@@ -397,7 +401,7 @@ fn write_one_file(
     // failed durability barrier: the bytes may read correctly from the page
     // cache while the disk holds something else (H132), so every file is
     // written again.
-    if !site.rewrite_files && matches!(measure_content(site.rooted, rel, digest), Ok(true)) {
+    if file_matches_in_place(site, rel, digest) {
         // THE BYTES AGREE AND THE FILE MAY STILL BE WRONG (mode).
         let meta = site.rooted.metadata(rel).map_err(|e| {
             refusal(

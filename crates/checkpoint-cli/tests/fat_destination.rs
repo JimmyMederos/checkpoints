@@ -524,10 +524,13 @@ fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
 }
 
 /// The kernel resolves K to k, but the rescue's coarser lookup also buckets
-/// the distinct Kelvin-sign entry under K. Refuse before any planned delete.
+/// the distinct Kelvin-sign entry under K. A replacement must refuse before
+/// planned deletes, but a matching file can be verified in place.
 #[test]
-fn a_fat_rescue_fold_collision_refuses_before_deletes() {
-    let test = "a_fat_rescue_fold_collision_refuses_before_deletes";
+fn a_fat_rescue_fold_collision_only_blocks_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let test = "a_fat_rescue_fold_collision_only_blocks_replacement";
     if !mounts_available(test) {
         return;
     }
@@ -540,6 +543,7 @@ fn a_fat_rescue_fold_collision_refuses_before_deletes() {
     let project = sb.project();
     write(&project, ".ckptignore", "k\n");
     write(&project, "K", "checkpoint");
+    std::fs::set_permissions(project.join("K"), std::fs::Permissions::from_mode(0o644)).unwrap();
     let saved = sb.ckpt(&["save", "--files", "--root", project.to_str().unwrap()]);
     assert_eq!(saved.code, 0, "{}", saved.stderr);
 
@@ -559,28 +563,72 @@ fn a_fat_rescue_fold_collision_refuses_before_deletes() {
             "--yes",
         ],
     );
+    let take = sb.ckpt_as_user_sh(
+        &[],
+        &[
+            "take",
+            "main",
+            "--root",
+            fat_path,
+            "--accept-different-root",
+            "--yes",
+            "--",
+            "K",
+        ],
+    );
     let script = format!(
         "PATH=$PATH:/usr/sbin:/sbin\n\
          truncate -s 32M {image} && mkfs.vfat {image} >/dev/null && \
-         mount -o loop,utf8,uid={uid},gid={gid} {image} {fat} || exit 99\n\
+         mount -o loop,utf8,uid={uid},gid={gid},fmask=0133,dmask=0022 {image} {fat} || exit 99\n\
          printf 'k\\n' > {fat}/.ckptignore && printf local > {fat}/k && \
          printf sibling > {fat}/K && printf stray > {fat}/stray.txt || exit 98\n\
          test {fat}/K -ef {fat}/k && ! test {fat}/K -ef {fat}/K || exit 97\n\
-         {restore}\n\
+         echo REPLACE-BEGIN; {restore}; echo REPLACE-END\n\
          test \"$(cat {fat}/stray.txt)\" = stray && test \"$(cat {fat}/K)\" = sibling && \
-         test \"$(cat {fat}/k)\" = local || exit 96\n",
+         test \"$(cat {fat}/k)\" = local || exit 96\n\
+         test ! -e {intent} && printf checkpoint > {fat}/k || exit 95\n\
+         echo VERIFY-BEGIN; {take}; echo VERIFY-END\n\
+         test \"$(cat {fat}/stray.txt)\" = stray && test \"$(cat {fat}/K)\" = sibling && \
+         test \"$(cat {fat}/k)\" = checkpoint && test {fat}/K -ef {fat}/k || exit 94\n",
         image = sh_quote(image.to_str().unwrap()),
         fat = sh_quote(fat_path),
+        intent = sh_quote(
+            sb.store()
+                .join("restore/restore-intent.json")
+                .to_str()
+                .unwrap()
+        ),
         uid = id("-u"),
         gid = id("-g"),
     );
     let out = in_private_mounts(&script);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    let (rc, output) = script_result(&out);
-    assert_ne!(rc, 0, "{output}");
+    let output = format!("{}{}", out.stdout, out.stderr);
+    let replace = output
+        .split("REPLACE-BEGIN")
+        .nth(1)
+        .unwrap()
+        .split("REPLACE-END")
+        .next()
+        .unwrap();
     assert!(
-        output.contains("restore/changed-after-rescue") && output.contains("Nothing was changed"),
+        replace.contains("RC=1")
+            && replace.contains("restore/changed-after-rescue")
+            && replace.contains("Nothing was changed"),
         "{output}"
     );
-    assert!(!sb.store().join("restore/restore-intent.json").exists());
+    let verify = output
+        .split("VERIFY-BEGIN")
+        .nth(1)
+        .unwrap()
+        .split("VERIFY-END")
+        .next()
+        .unwrap();
+    assert!(
+        verify.contains("RC=0")
+            && verify.contains("took 0 file(s)")
+            && verify.contains("1 already matched")
+            && verify.contains("deleted 0 file(s)"),
+        "{output}"
+    );
 }

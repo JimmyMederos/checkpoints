@@ -690,35 +690,13 @@ fn execute_restore_impl<S: RescueSink>(
                 }
             }
         } else if authority.name_semantics().case_insensitive {
-            let reprobed = rescue_intent::non_apfs_rescue_bindings(
-                site.rooted,
-                &plan.entries,
-                &skipped_writes,
+            rescue_intent::recheck_non_apfs_rescue_bindings(
+                &site,
+                &witnessed,
+                &announcement,
+                blocking_dirs.dirs_to_remove.is_empty(),
+                missing,
             )?;
-            if reprobed != witnessed.non_apfs_rescue_bindings {
-                return Err(refuse(
-                    "restore/changed-after-rescue",
-                    "the on-disk spellings of restore targets changed during the rescue. Nothing was changed",
-                    JsonObject::new(),
-                ));
-            }
-            let planned_deletes: HashSet<_> = announcement
-                .deletes
-                .iter()
-                .map(|row| row.path.as_str())
-                .collect();
-            for (requested, listed) in &reprobed {
-                if witnessed.digests.selected_spelling(listed) != Some(listed) {
-                    return Err(missing(listed));
-                }
-                // An exact planned delete vacates this entry before the write.
-                // Otherwise the write guard must select the very same rescue row.
-                if !planned_deletes.contains(listed.as_str())
-                    && witnessed.digests.selected_spelling(requested) != Some(listed)
-                {
-                    return Err(missing(requested));
-                }
-            }
         }
 
         // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.

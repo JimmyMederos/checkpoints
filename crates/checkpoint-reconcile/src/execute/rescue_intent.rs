@@ -102,6 +102,55 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     })
 }
 
+/// Recheck the captured spellings before recording intent or removing anything.
+pub(super) fn recheck_non_apfs_rescue_bindings(
+    site: &Site<'_>,
+    witnessed: &WitnessedRescue,
+    announcement: &Announcement,
+    no_blocking_removals: bool,
+    missing: impl Fn(&str) -> CheckpointError,
+) -> Result<(), CheckpointError> {
+    let reprobed = non_apfs_rescue_bindings(site.rooted, &site.plan.entries, site.skipped_writes)?;
+    if reprobed != witnessed.non_apfs_rescue_bindings {
+        return Err(refuse(
+            "restore/changed-after-rescue",
+            "the on-disk spellings of restore targets changed during the rescue. Nothing was changed",
+            JsonObject::new(),
+        ));
+    }
+    let planned_deletes: HashSet<_> = announcement
+        .deletes
+        .iter()
+        .map(|row| row.path.as_str())
+        .collect();
+    let may_verify = planned_deletes.is_empty() && no_blocking_removals;
+    let bindings: HashMap<_, _> = reprobed.into_iter().collect();
+    for entry in &site.plan.entries {
+        let requested = entry.path();
+        let Some(listed) = bindings.get(requested).map(String::as_str) else {
+            continue;
+        };
+        if witnessed.digests.selected_spelling(listed) != Some(listed) {
+            return Err(missing(listed));
+        }
+        let selected = witnessed.digests.selected_spelling(requested);
+        if selected == Some(listed) || planned_deletes.contains(listed) {
+            continue;
+        }
+        // With no planned removals, a matching file can be verified
+        // in place. Require no selected row so the effect-time guard
+        // still refuses replacement if the bytes drift.
+        if selected.is_some()
+            || !may_verify
+            || !matches!(entry, ManifestEntry::File { digest, .. }
+                if super::write_pass::file_matches_in_place(site, requested, digest))
+        {
+            return Err(missing(requested));
+        }
+    }
+    Ok(())
+}
+
 /// On-disk files and symlinks exposed to writable manifest entries on a
 /// case-insensitive destination off APFS (Windows NTFS, Linux vfat/exFAT/SMB/
 /// ntfs3/casefold ext4; docs/HAZARDS.md H179). Passing their on-disk spellings
