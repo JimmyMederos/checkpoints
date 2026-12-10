@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use checkpoint_store::{garbage_collect, GcRequest, GC_CRASH_POINTS};
 
+#[path = "crash_seams_gc/hardlink.rs"]
+mod hardlink;
+
 const CLOCK: &str = "4102444800000";
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -698,8 +701,9 @@ fn double_crash_case(seam: &str, scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` truncates the old
-/// pack before any `swept.jsonl` rows are written. After cold recovery closes
+/// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` finishes the old
+/// pack's staged removal (swapping a 0-byte marker over it) before any
+/// `swept.jsonl` rows are written. After cold recovery closes
 /// the interrupted run, a withheld record naming one of the dropped packed
 /// blobs must verify as `retired` (store `intact`), never `damaged` — both
 /// while the run directory stays and after receipt retention prunes it into
@@ -803,7 +807,7 @@ fn pack_provenance_case() {
         "store starts intact: {before:?}"
     );
 
-    // Crash after truncating the old pack and before writing swept.jsonl rows.
+    // Crash after finishing the old pack's staged removal and before writing swept.jsonl rows.
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--probe", root.to_str().unwrap()])
         .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
@@ -949,6 +953,10 @@ fn main() {
                 "gc:pack-replacements-durable-old-present"
                 | "gc:pack-old-staged-unfinished"
                 | "gc:pack-old-removed-rows-unwritten" => pack_case(seam, scale),
+                "gc:removal-marker-created-before-swap"
+                | "gc:removal-marker-swapped-dir-unsynced" => {
+                    hardlink::marker_swap_crash_case(seam, scale)
+                }
                 _ => one_case(seam, scale),
             }
         }
@@ -971,5 +979,6 @@ fn main() {
         }
     }
     pack_provenance_case();
+    hardlink::hard_linked_crash_provenance_case();
     println!("ok - all GC crash prefixes and cold resumes are truthful");
 }

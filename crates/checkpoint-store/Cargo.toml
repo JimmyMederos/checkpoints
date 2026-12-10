@@ -1,5 +1,6 @@
 [package]
 name = "checkpoint-store"
+description = "Publish checkpoints, manage store locks, and collect unreachable objects"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
