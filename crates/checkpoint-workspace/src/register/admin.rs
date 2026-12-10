@@ -13,7 +13,9 @@ use super::gitio::{self, Answer, Head};
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "macos")]
-pub(crate) use darwin::{build_private_on_apfs, publish_on_apfs, write_gitfile_on_apfs};
+pub(crate) use darwin::{
+    build_private_on_apfs, manifest_on_apfs, publish_on_apfs, write_gitfile_on_apfs,
+};
 
 /// Where P lives: `<common>/ckpt-staging/<name>`, named with the
 /// operation's staging grammar (`.ckpt-wsnew-<ws>-<op>`,

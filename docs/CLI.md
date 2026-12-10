@@ -1143,8 +1143,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   workspace and Git worktree with links resolved (`/tmp` is `/private/tmp`)
   and under the destination's case and Unicode rules, nesting included
   (`ws/new-path-claimed`, `ws/new-target-registered`). The `.ws` directory,
-  `ckpt-staging` and `worktrees` in the Git directory are made without the
-  group and other write bits your umask may allow; one another run made
+  and `ckpt-staging`, `worktrees` and `info` in the Git directory, are made
+  with mode 0755 (a stricter umask still applies); one another run made
   meanwhile must pass the parent rule (`ws/new-parent-unsafe`). The
   checkout is staged privately and published with an exclusive rename.
   Every directory the run holds (the parent, its staging, the staged tree,

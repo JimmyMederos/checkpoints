@@ -598,7 +598,8 @@ pub const WS_STATUS_PAUSE_POINTS: &[&str] = &[
     "ws-status:ignored-child-before-open",
 ];
 
-/// The private checkout races, proven in `checkpoint-cli/tests/macos_ws_new.rs`.
+/// The private checkout races, proven in `checkpoint-cli/tests/macos_ws_new.rs`
+/// and `checkpoint-cli/tests/macos_ws_new_races.rs`.
 pub const DARWIN_WS_NEW_PAUSE_POINTS: &[&str] = &[
     "ws-new:darwin-private-made",
     "ws-new:darwin-before-checkout",

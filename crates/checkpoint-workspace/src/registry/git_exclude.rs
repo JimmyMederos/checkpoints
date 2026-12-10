@@ -6,6 +6,8 @@ use checkpoint_fs::PlatformRootedDir;
 use super::MARKER_FILE;
 
 const EXCLUDE: &str = "info/exclude";
+/// The most of `info/exclude` read to look for the marker line.
+const EXCLUDE_LIMIT: u64 = 1 << 20;
 
 #[cfg(all(test, unix))]
 thread_local! {
@@ -52,11 +54,12 @@ fn append_marker(tree: &Path) -> Option<()> {
 /// sync the line once it is written.
 pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Result<(), String> {
     let why = |err: checkpoint_format::CheckpointError| err.to_string();
+    let mut created = false;
     let mut file = match root.open_append_lock_file(EXCLUDE).map_err(why)? {
         Some(file) => file,
         None => {
             root.ensure_dir_all("info").map_err(why)?;
-            root.create_lock_file(EXCLUDE).map_err(why)?;
+            created = root.create_lock_file(EXCLUDE).map_err(why)?;
             root.open_append_lock_file(EXCLUDE)
                 .map_err(why)?
                 .ok_or_else(|| format!("{EXCLUDE} disappeared"))?
@@ -71,8 +74,13 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
     }
     .map_err(|err| format!("locking {EXCLUDE}: {err}"))?;
     let mut current = Vec::new();
-    file.read_to_end(&mut current)
+    (&mut file)
+        .take(EXCLUDE_LIMIT + 1)
+        .read_to_end(&mut current)
         .map_err(|err| format!("reading {EXCLUDE}: {err}"))?;
+    if current.len() as u64 > EXCLUDE_LIMIT {
+        return Err(format!("{EXCLUDE} is larger than {EXCLUDE_LIMIT} bytes"));
+    }
     if current.split(|&b| b == b'\n').any(|line| {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         line.strip_prefix(MARKER_FILE.as_bytes())
@@ -109,8 +117,12 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
         Err(err) => return Err(format!("appending to {EXCLUDE}: {err}")),
     }
     if durable {
-        file.sync_data()
+        // `F_FULLFSYNC` on macOS; a new file's name too.
+        checkpoint_fs::sync_regular_file(&file)
             .map_err(|err| format!("syncing {EXCLUDE}: {err}"))?;
+        if created {
+            root.sync_directory("info").map_err(why)?;
+        }
     }
     Ok(())
 }

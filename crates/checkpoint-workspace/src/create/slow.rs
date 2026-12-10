@@ -71,6 +71,9 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
     #[cfg(target_os = "macos")]
     let settings = {
         checkpoint_format::seam::pause_point("ws-new:darwin-before-checkout");
+        // P (git's GIT_DIR) and every directory above the tree, each at its
+        // name, then the tree's own path.
+        run.check_authorities(false)?;
         [run.darwin().checkout_case_rule(&tree_path)?]
     };
     crate::register::admin::checkout(

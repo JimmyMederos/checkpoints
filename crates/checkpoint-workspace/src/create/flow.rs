@@ -383,8 +383,8 @@ fn build_private(run: &mut Run<'_>, index: Option<&[u8]>) -> Result<(), Checkpoi
             .private
             .as_ref()
             .expect("the registration was made");
-        // Every write ckpt makes in P goes through the held P. git's own
-        // (the index) is by path, between checks that P is still there.
+        // Every write in P goes through the held P; no git command runs
+        // in P until the checkout, which checks P again first.
         run.check_authorities(false)?;
         let built = admin::build_private_on_apfs(&build, private);
         run.check_authorities(false)?;
@@ -422,7 +422,7 @@ fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
     #[cfg(not(target_os = "macos"))]
     admin::exclude_marker(&run.plan.common_dir).map_err(failed)?;
     #[cfg(target_os = "macos")]
-    run.darwin().exclude_marker()?;
+    run.darwin().exclude_marker(&run.plan.common_dir)?;
     let marker = run
         .registry
         .marker_bytes(&run.record.workspace_id, &run.create().marker_nonce)?;

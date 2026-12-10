@@ -30,6 +30,17 @@ impl<D: DirHandle> RootedDir<D> {
         self.create_child_root_exclusive_with_mode(name, 0o700)
     }
 
+    /// Claim a directory others may read but only its owner may change,
+    /// mode 0755 from its first instant on Unix (a stricter umask still
+    /// applies). The same exclusive-open rules apply.
+    #[cfg(target_os = "macos")]
+    pub fn create_owner_writable_child_root(
+        &self,
+        name: &str,
+    ) -> Result<RootedDir<D>, CheckpointError> {
+        self.create_child_root_exclusive_with_mode(name, 0o755)
+    }
+
     /// [`Self::create_child_root_exclusive`] with the permission bits given
     /// to the creating call (minus the umask; Windows ignores them).
     pub(in crate::rooted) fn create_child_root_exclusive_with_mode(

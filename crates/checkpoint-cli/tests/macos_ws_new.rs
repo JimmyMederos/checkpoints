@@ -496,8 +496,15 @@ fn unsafe_destinations_refuse_before_intent() {
 #[test]
 fn directories_ckpt_makes_keep_out_group_and_other_writers() {
     let repo = Repo::new("ws-new-umask");
+    // The fixture's own directories as ckpt requires them, whatever umask
+    // the test runs under; `info` is left for ckpt to make.
+    for dir in [&repo.scratch.0, &repo.project, &repo.project.join(".git")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::remove_dir_all(repo.project.join(".git/info")).unwrap();
     // Under a umask that lets the group write, the `.ws` directory and the
-    // Git directory's `ckpt-staging` and `worktrees` are made without it.
+    // Git directory's `ckpt-staging`, `worktrees` and `info` are made
+    // without it.
     let out = Command::new("/bin/sh")
         .arg("-c")
         .arg("umask 002; exec \"$0\" ws new agent --detach --json")
@@ -516,6 +523,7 @@ fn directories_ckpt_makes_keep_out_group_and_other_writers() {
         repo.scratch.0.join("project.ws"),
         repo.project.join(".git/ckpt-staging"),
         repo.project.join(".git/worktrees"),
+        repo.project.join(".git/info"),
     ] {
         let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o022, 0, "{} is {mode:o}", dir.display());
@@ -554,37 +562,30 @@ fn a_worktree_named_through_a_link_or_another_spelling_overlaps() {
         "ws/new-target-registered",
     );
 
-    // A workspace's folder, named in the other Unicode form, nesting included.
-    let first = repo.scratch.0.join("Café");
-    ok(
-        &repo.project,
+    // A registration of a tree that is gone, named in the decomposed form:
+    // nothing on disk spells either name, so only the APFS comparison of
+    // the two spellings finds the overlap.
+    let gone = repo.project.join(".git/worktrees/gone");
+    fs::create_dir(&gone).unwrap();
+    fs::write(
+        gone.join("gitdir"),
+        format!("{}\n", repo.scratch.0.join("Cafe\u{301}/.git").display()),
+    )
+    .unwrap();
+    let composed = repo.scratch.0.join("Café");
+    refuse_untouched(
+        &repo,
         &[
             "ws",
             "new",
-            "first",
+            "agent",
             "--path",
-            first.to_str().unwrap(),
-            "--detach",
-        ],
-    );
-    let decomposed = repo.scratch.0.join("Cafe\u{301}").join("inner");
-    let out = ckpt(
-        &repo.project,
-        &[
-            "ws",
-            "new",
-            "second",
-            "--path",
-            decomposed.to_str().unwrap(),
+            composed.to_str().unwrap(),
             "--detach",
             "--json",
         ],
+        "ws/new-target-registered",
     );
-    assert_eq!(
-        field(&json(&out, 1), "code").as_str(),
-        Some("ws/new-path-claimed")
-    );
-    assert!(!first.join("inner").exists());
 }
 
 #[test]

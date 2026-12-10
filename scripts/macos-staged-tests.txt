@@ -73,7 +73,7 @@ checkpoint-cli macos_gc 10
 checkpoint-cli macos_ws_registry 8
 checkpoint-cli macos_ws_status 8
 checkpoint-cli macos_ws_new 15
-checkpoint-cli macos_ws_new_races 4
+checkpoint-cli macos_ws_new_races 5
 checkpoint-cli macos_ws_verify 9
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
