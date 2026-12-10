@@ -46,6 +46,7 @@ use checkpoint_format::heads::{assert_head_name, head_filename};
 use checkpoint_format::{
     js_truthy, parse_iso_ms_utc, parse_json, CheckpointError, JsonObject, JsonValue,
 };
+use checkpoint_fs::apfs::widest_case_key;
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::reachability::validate_restore_intent_roots;
@@ -237,27 +238,35 @@ pub(super) fn heads_may_alias(authority: &PlatformRootedDir) -> bool {
 
 /// A head stored under a filename that another spelling of its name
 /// reaches. On macOS any difference counts, since APFS can also match
-/// normalized and default-ignorable spellings. Elsewhere only a case
-/// difference can alias: head filenames are ASCII. Other filename drift
-/// is STORE-FORMAT V10 and stays accepted.
+/// normalized and default-ignorable spellings. Elsewhere a filename counts
+/// when it shares the name's widest case key: a non-ASCII filename can
+/// still fold onto an ASCII head filename (Kelvin sign, long s, `ß`).
+/// Other filename drift is STORE-FORMAT V10 and stays accepted.
 fn filename_aliases(name: &str, filename: &str) -> bool {
     head_filename(name).is_ok_and(|expected| {
         expected != filename
-            && (cfg!(target_os = "macos") || expected.eq_ignore_ascii_case(filename))
+            && (cfg!(target_os = "macos")
+                || widest_case_key(&expected) == widest_case_key(filename))
     })
 }
 
 fn protected_heads(
     authority: &PlatformRootedDir,
     store: &StoreReader,
+    may_alias: bool,
 ) -> Result<(Option<String>, Vec<String>), CheckpointError> {
     let current = current_name(store)?;
     let in_flight = intent_rescue_heads(authority)?;
     // An alias must be detected before closing heads. Otherwise removal
     // could turn an aliased current or restore reference into an absent
     // head before the mark has a chance to refuse it.
-    if heads_may_alias(authority) {
-        for name in current.iter().chain(&in_flight) {
+    // An empty current name means no current head, as reachability reads it.
+    if may_alias {
+        for name in current
+            .iter()
+            .chain(&in_flight)
+            .filter(|name| !name.is_empty())
+        {
             store.heads.exists(name).map_err(|error| {
                 error.into_checkpoint("check a protected head for rescue retention")
             })?;
@@ -314,8 +323,8 @@ pub(crate) fn plan_with_pins(
         .heads
         .list_with_filenames()
         .map_err(|error| error.into_checkpoint("list heads for rescue retention"))?;
-    let (current, in_flight) = protected_heads(authority, store)?;
     let may_alias = heads_may_alias(authority);
+    let (current, in_flight) = protected_heads(authority, store, may_alias)?;
     let mut stamped = 0_usize;
     let mut workspace_stamped = 0_usize;
     let mut workspace_retained = 0_usize;
