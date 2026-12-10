@@ -164,3 +164,46 @@ fn a_corrupt_packed_entry_is_not_reconstructed() {
         .join(format!("objects/{}/{}", &second.0[..2], second.0))
         .exists());
 }
+
+#[test]
+fn a_pack_with_a_noncanonical_filename_is_salvaged_and_reported() {
+    let (store, pack, objects) = packed_store("pack-bad-name");
+    std::fs::rename(&pack, pack.with_file_name("renamed.pack")).unwrap();
+    let root = PlatformRootedDir::open(store.path()).unwrap();
+    let report = assess(&root, store.path());
+    assert_eq!(exit_code(&report), 1);
+    assert!(report
+        .scan
+        .blobs
+        .iter()
+        .any(|blob| blob.rel_path.ends_with("renamed.pack") && blob.state.is_damaged()));
+    for (hash, _) in objects {
+        assert!(report.scan.blobs.iter().any(|blob| {
+            blob.filed_hash.as_deref() == Some(hash.as_str())
+                && blob.state == checkpoint_salvage::verdict::State::Authentic
+        }));
+    }
+}
+
+#[test]
+fn a_reconstruction_read_checks_the_current_pack_length() {
+    let (store, pack, _) = packed_store("pack-range");
+    let root = PlatformRootedDir::open(store.path()).unwrap();
+    let rel = format!(
+        "objects/pack/{}",
+        pack.file_name().unwrap().to_str().unwrap()
+    );
+    let observed_len = std::fs::metadata(&pack).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_len(1)
+        .unwrap();
+    let error = checkpoint_salvage::pack::read_packed(&root, &rel, 0, observed_len, observed_len)
+        .unwrap_err();
+    assert!(
+        error.contains("pack range lies outside the file"),
+        "{error}"
+    );
+}

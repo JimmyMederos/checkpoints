@@ -31,7 +31,7 @@ pub(crate) struct PendingRun {
     pub packs: Vec<PendingPack>,
 }
 
-fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
+pub(super) fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
     let mut bytes = stringify_plain_json(&value)?.into_bytes();
     bytes.push(b'\n');
     Ok(bytes)
@@ -86,6 +86,7 @@ pub(super) struct SweptLog<'a> {
     dir_synced: bool,
     unsynced_rows: usize,
     unsynced_bytes: usize,
+    written_bytes: u64,
 }
 
 impl<'a> SweptLog<'a> {
@@ -98,12 +99,21 @@ impl<'a> SweptLog<'a> {
             dir_synced: false,
             unsynced_rows: 0,
             unsynced_bytes: 0,
+            written_bytes: 0,
         }
     }
 
     pub(super) fn append(&mut self, row: JsonValue) -> Result<(), CheckpointError> {
         use std::io::Write;
         let bytes = line(row)?;
+        let written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+        if written_bytes > RECEIPT_BUDGET.bytes {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "the swept receipt would exceed its read budget",
+                JsonObject::from([("reason", JsonValue::from("receipt-budget"))]),
+            ));
+        }
         if self.file.is_none() {
             self.file = Some(self.authority.create_append_file(&self.rel)?);
         }
@@ -112,6 +122,7 @@ impl<'a> SweptLog<'a> {
             .expect("opened above")
             .write_all(&bytes)
             .map_err(|e| checkpoint_fs::error::io(e, "append swept receipt", &self.rel))?;
+        self.written_bytes = written_bytes;
         self.unsynced_rows += 1;
         self.unsynced_bytes += bytes.len();
         if self.unsynced_rows >= SWEPT_SYNC_BATCH_ROWS
@@ -242,7 +253,17 @@ pub(crate) fn append_row(
     let mut bytes = authority
         .read_file_bounded(rel, RECEIPT_BUDGET)?
         .unwrap_or_default();
-    bytes.extend(line(row)?);
+    let row = line(row)?;
+    let next = (bytes.len() as u64).saturating_add(row.len() as u64);
+    if next > RECEIPT_BUDGET.bytes {
+        return Err(checkpoint_fs::error::budget_exceeded(
+            rel,
+            RECEIPT_BUDGET.role,
+            next,
+            RECEIPT_BUDGET.bytes,
+        ));
+    }
+    bytes.extend(row);
     authority.durable_write(rel, &bytes, PublishOptions::DURABLE)?;
     Ok(())
 }
@@ -495,6 +516,40 @@ pub(crate) fn close_pending(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swept_append_accepts_the_exact_cap_and_rejects_the_next_row() {
+        use super::{line, SweptLog, RECEIPT_BUDGET};
+        use checkpoint_format::JsonValue;
+        use checkpoint_fs::PlatformRootedDir;
+
+        let root = std::env::temp_dir().join(format!("ckpt-swept-cap-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        let authority = PlatformRootedDir::open(&root).unwrap();
+        let mut log = SweptLog::new(&authority, "run");
+        let row = JsonValue::Object(checkpoint_format::JsonObject::from([
+            ("kind", JsonValue::from("blob")),
+            ("id", JsonValue::from("address")),
+            ("present", JsonValue::Bool(true)),
+        ]));
+        let encoded = line(row.clone()).unwrap();
+        // Account for earlier rows without writing 64 MiB in a unit test.
+        log.written_bytes = RECEIPT_BUDGET.bytes - encoded.len() as u64;
+        log.append(row.clone()).unwrap();
+        assert_eq!(log.written_bytes, RECEIPT_BUDGET.bytes);
+        let error = log.append(row).unwrap_err();
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert_eq!(
+            error.detail.get("reason"),
+            Some(&JsonValue::from("receipt-budget"))
+        );
+        log.finish().unwrap();
+        assert_eq!(
+            std::fs::read(root.join("run").join("swept.jsonl")).unwrap(),
+            encoded
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_run_id_is_never_reused() {
         let root = std::env::temp_dir().join(format!(

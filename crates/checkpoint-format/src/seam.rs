@@ -860,6 +860,22 @@ pub fn seams_armed() -> bool {
     }
 }
 
+/// Test-only GC receipt cap (`CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT`, bytes,
+/// gated behind `CHECKPOINT_ALLOW_CRASH_POINTS=1`), so crash tests can force a
+/// bounded sweep on a small store. Compiled only under `test-seams`; callers
+/// may only lower the real cap with it.
+pub fn test_gc_receipt_limit() -> Option<usize> {
+    #[cfg(feature = "test-seams")]
+    {
+        if crash_points_armed() {
+            return std::env::var("CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT")
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+        }
+    }
+    None
+}
+
 /// Test-only boot-id override (`CHECKPOINT_TEST_BOOT_ID`, gated behind
 /// `CHECKPOINT_ALLOW_CRASH_POINTS=1`). Compiled only under `test-seams`.
 pub fn test_boot_id() -> Option<String> {
