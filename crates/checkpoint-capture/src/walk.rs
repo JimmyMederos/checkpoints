@@ -67,7 +67,7 @@ pub use boundary::{
     is_inside_dir, lexical_resolve, protected_boundary, Boundary, VCS_METADATA_NAMES,
     WORKSPACE_MARKER,
 };
-use traversal::walk_with;
+use traversal::{walk_with, WalkRules};
 
 /// The remedy every walk refusal names: the user's own ignore file.
 pub const REMEDY: &str = IGNORE_FILE;
@@ -192,7 +192,7 @@ pub fn walk_tree<D: DirHandle + Sync>(
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
 ) -> Result<WalkOutput, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, None, false, None).map(|observed| observed.walk)
+    walk_with(root, boundary, ignore, budgets, WalkRules::default()).map(|observed| observed.walk)
 }
 
 /// [`walk_tree`] for a reader that ACTS on what it sees (a restore deletes
@@ -217,7 +217,20 @@ pub fn walk_tree_strict_for<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
 ) -> Result<WalkOutput, CheckpointError> {
-    restore_walk(root, boundary, ignore, budgets, true, apfs)
+    restore_walk(root, boundary, ignore, budgets, true, apfs, None)
+}
+
+/// Observe a selection for restore. Include each selected path and its
+/// ancestors so the walk can reach it without opening unrelated siblings.
+pub fn walk_tree_strict_matching<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    ignore: &IgnoreSet,
+    budgets: WalkBudgets,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+    includes: &dyn Fn(&str) -> bool,
+) -> Result<WalkOutput, CheckpointError> {
+    restore_walk(root, boundary, ignore, budgets, true, apfs, Some(includes))
 }
 
 pub(crate) fn restore_walk<D: DirHandle + Sync>(
@@ -227,6 +240,7 @@ pub(crate) fn restore_walk<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     strict: bool,
     apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+    includes: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<WalkOutput, CheckpointError> {
     let folded;
     let ignore = if let Some(policy) = apfs {
@@ -235,7 +249,19 @@ pub(crate) fn restore_walk<D: DirHandle + Sync>(
     } else {
         ignore
     };
-    walk_with(root, boundary, ignore, budgets, None, strict, apfs).map(|observed| observed.walk)
+    walk_with(
+        root,
+        boundary,
+        ignore,
+        budgets,
+        WalkRules {
+            strict,
+            apfs,
+            includes,
+            ..WalkRules::default()
+        },
+    )
+    .map(|observed| observed.walk)
 }
 
 /// The same walk, for a reader that only LOOKS (`ws status`, never a
@@ -253,5 +279,15 @@ pub fn observe_tree<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     options: ObserveOptions<'_>,
 ) -> Result<ObservedWalk, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, Some(options), true, None)
+    walk_with(
+        root,
+        boundary,
+        ignore,
+        budgets,
+        WalkRules {
+            observe: Some(options),
+            strict: true,
+            ..WalkRules::default()
+        },
+    )
 }

@@ -55,6 +55,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "pack:merged-inputs-removed-dir-unsynced",
     // Verbs (VERB_CRASH_POINTS registration) and the journal heal.
     "rewound-save:rescue-created-head-unmoved",
+    "save:head-moved-current-unwritten",
     "save:head-moved-journal-unwritten",
     "fork:head-created-current-unmoved",
     "fork:head-created-journal-unwritten",
@@ -101,6 +102,10 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:pack-replacements-durable-old-present",
     "gc:pack-old-staged-unfinished",
     "gc:pack-old-removed-rows-unwritten",
+    // Witnessed removal finish: 0-byte marker staged before atomic swap, and
+    // swapped over the staged name before syncing the removals directory.
+    "gc:removal-marker-created-before-swap",
+    "gc:removal-marker-swapped-dir-unsynced",
     // `ckpt upgrade`: schema bump, pack durable, read-back, loose removal.
     // Proven in checkpoint-cli's `upgrade_crash.rs` (see UPGRADE_CRASH_POINTS).
     "upgrade:config-written-nothing-repacked",
@@ -373,7 +378,8 @@ pub fn set_crash_death(death: fn() -> !) {
 /// Release is the CHECKPOINT_PAUSE_RELEASE file; engagement is announced by
 /// writing CHECKPOINT_PAUSE_SIGNAL so a harness knows the subject has
 /// ARRIVED rather than guessing from a sleep. A forgotten release fails
-/// loudly on a deadline instead of hanging a suite forever.
+/// after 30000 ms by default. An armed test may set CHECKPOINT_PAUSE_TIMEOUT_MS
+/// to a positive integer, capped at 600000 ms. Invalid values use the default.
 pub const PAUSE_POINTS: &[&str] = &[
     // fork holds the store lock and has NOT yet created the head. This is
     // the window in which every OTHER racer must observe `lock/held`, which
@@ -440,9 +446,17 @@ pub const PAUSE_POINTS: &[&str] = &[
     // checkpoint-store/tests/lock_takeover.rs.
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
+    // Witnessed removal finish: staged identity was verified and the 0-byte
+    // marker is synced, right before the atomic exchange/handle-pinned swap.
+    "fs:removal-before-marker-swap",
     // Staged restore bytes are ready and the guarded replacement has not
     // displaced the old entry. See APFS_RESTORE_PAUSE_POINTS.
     "fs:staged-before-replace",
+    // The APFS sibling list is in memory and still needs its closing stamp.
+    "restore:apfs-siblings-listed",
+    // Darwin status pauses after listing and after inspecting an ignored child.
+    "ws-status:ignored-listed-before-stat",
+    "ws-status:ignored-child-before-open",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last
@@ -568,9 +582,16 @@ pub const RESTORE_PAUSE_POINTS: &[&str] = &[
     "restore:written-before-verify",
 ];
 
-/// The native APFS restore slice, engaged by the staged rename test in
-/// `crates/checkpoint-reconcile/tests/macos_restore_names.rs`.
-pub const APFS_RESTORE_PAUSE_POINTS: &[&str] = &["fs:staged-before-replace"];
+/// Native APFS restore races covered by the staged macOS tests.
+pub const APFS_RESTORE_PAUSE_POINTS: &[&str] =
+    &["fs:staged-before-replace", "restore:apfs-siblings-listed"];
+
+/// Darwin status's ignored-walk seams, proven by the mount, symlink and
+/// directory-move tests in `checkpoint-cli/tests/macos_ws_status.rs`.
+pub const WS_STATUS_PAUSE_POINTS: &[&str] = &[
+    "ws-status:ignored-listed-before-stat",
+    "ws-status:ignored-child-before-open",
+];
 
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two
 /// real processes in `crates/checkpoint-fs/tests/windows_leg.rs`.
@@ -620,6 +641,12 @@ pub const LOCK_TAKEOVER_PAUSE_POINTS: &[&str] = &[
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
 ];
+
+/// The witnessed-removal finish slice of [`PAUSE_POINTS`]: the staged entry
+/// was verified and its 0-byte marker synced, right before the swap. A
+/// substitute placed there must survive; proven by a paused GC in
+/// `crates/checkpoint-store/tests/gc/core.rs`.
+pub const GC_REMOVAL_PAUSE_POINTS: &[&str] = &["fs:removal-before-marker-swap"];
 
 /// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
 /// between capture and the store lock, proven through the compiled CLI.
@@ -676,6 +703,15 @@ pub fn pause_point(name: &str) {
     }
     #[cfg(feature = "test-seams")]
     pause_at_registered_point(name);
+}
+
+#[cfg(feature = "test-seams")]
+fn pause_timeout_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(30_000)
+        .min(600_000)
 }
 
 #[cfg(feature = "test-seams")]
@@ -739,10 +775,11 @@ fn pause_at_registered_point(name: &str) {
             panic!("pause point {name}: cannot write engagement signal {signal}: {err}")
         });
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let timeout_ms = pause_timeout_ms(std::env::var("CHECKPOINT_PAUSE_TIMEOUT_MS").ok().as_deref());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     while !std::path::Path::new(&release).exists() {
         if std::time::Instant::now() >= deadline {
-            panic!("pause point {name} waited 30000ms for {release} and was never released");
+            panic!("pause point {name} waited {timeout_ms}ms for {release} and was never released");
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -823,6 +860,22 @@ pub fn seams_armed() -> bool {
     {
         false
     }
+}
+
+/// Test-only GC receipt cap (`CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT`, bytes,
+/// gated behind `CHECKPOINT_ALLOW_CRASH_POINTS=1`), so crash tests can force a
+/// bounded sweep on a small store. Compiled only under `test-seams`; callers
+/// may only lower the real cap with it.
+pub fn test_gc_receipt_limit() -> Option<usize> {
+    #[cfg(feature = "test-seams")]
+    {
+        if crash_points_armed() {
+            return std::env::var("CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT")
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+        }
+    }
+    None
 }
 
 /// Test-only boot-id override (`CHECKPOINT_TEST_BOOT_ID`, gated behind

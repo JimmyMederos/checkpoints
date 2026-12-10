@@ -104,17 +104,7 @@ fn provenance_failure_happens_after_apply_and_before_journal_append() {
     let journal_before = store.journal_bytes();
     assert!(store.read_head_json("main").is_none());
     let err = undo(&store.publisher(), || FIXED_MS, false).unwrap_err();
-    assert!(
-        matches!(
-            err.code,
-            "record/id-mismatch"
-                | "record/integrity-mismatch"
-                | "record/bad-shape"
-                | "record/unknown-schema-major"
-        ),
-        "{}",
-        err.code
-    );
+    assert_eq!(err.code, "record/invalid-schema-version");
     assert!(
         store.read_head_json("main").is_some(),
         "apply must precede provenance"

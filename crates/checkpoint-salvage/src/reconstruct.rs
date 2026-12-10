@@ -450,7 +450,7 @@ pub fn execute_reconstruction_with<S: DirHandle, T: DirHandle>(
                     checkpoint_format::records::assert_supported_schema(&value)?;
                     let object = value.as_object().cloned().ok_or_else(|| {
                         refusal(
-                            "record/unknown-schema-major",
+                            "record/invalid-schema-version",
                             "checkpoint record is not a JSON object",
                             JsonObject::new(),
                         )

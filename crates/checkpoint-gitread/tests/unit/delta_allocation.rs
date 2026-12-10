@@ -81,3 +81,23 @@ fn zero_output_and_many_small_instructions_are_exact() {
     }
     assert_eq!(apply_delta(b"", &delta, &budget).unwrap(), vec![b'x'; 4096]);
 }
+
+#[test]
+fn impossible_delta_result_size_refuses_before_allocating() {
+    let zero = Budget::new(&Limits {
+        memory: 0,
+        ..Limits::default()
+    });
+    // Empty base, no instruction bytes, declared result = 1 MiB.
+    let mut empty_base_delta = vec![0, 0x80, 0x80, 0x40];
+    let err = apply_delta(b"", &empty_base_delta, &zero).unwrap_err();
+    assert_eq!(err.reason, Reason::CorruptPack);
+    assert_eq!(zero.live(), 0);
+
+    // 10-byte base, 1-byte instruction tail, declared result = 1 MiB (max possible is 10).
+    empty_base_delta[0] = 10;
+    empty_base_delta.push(0x80);
+    let err = apply_delta(b"0123456789", &empty_base_delta, &zero).unwrap_err();
+    assert_eq!(err.reason, Reason::CorruptPack);
+    assert_eq!(zero.live(), 0);
+}

@@ -84,9 +84,6 @@ const REFUSED: &[&[&str]] = &[
     &["restore", "main"],
     &["materialize", "main", "out"],
     &["prove"],
-    &["gc"],
-    &["gc", "--dry-run", "--yes"],
-    &["gc", "--yes=false"],
     &["upgrade"],
     &["ws"],
     &["ws", "new", "agent"],
@@ -153,6 +150,21 @@ fn a_refused_verb_needs_no_store() {
     assert!(
         listing(&scratch.0).is_empty(),
         "a refused verb made something"
+    );
+}
+
+#[test]
+fn holder_scan_setup_refuses_before_printing_install_commands() {
+    let scratch = Scratch::new("holder-scan-setup");
+    let outcome = ckpt(&scratch.0, &["ws", "setup-holder-scan"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert!(outcome.stdout.is_empty(), "{}", outcome.stdout);
+    assert!(
+        outcome
+            .stderr
+            .contains("REFUSED [cli/unsupported-on-macos]"),
+        "{}",
+        outcome.stderr
     );
 }
 
@@ -285,6 +297,10 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
         .env("CHECKPOINT_PAUSE_AT", "save:walked-before-read")
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env(
+            "CHECKPOINT_PAUSE_TIMEOUT_MS",
+            macos_support::IMAGE_PAUSE_TIMEOUT_MS,
+        )
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

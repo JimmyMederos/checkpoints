@@ -2,6 +2,8 @@
 mod authority;
 #[path = "gc/core.rs"]
 mod core;
+#[path = "gc/marker_recovery.rs"]
+mod marker_recovery;
 #[path = "gc/receipts.rs"]
 mod receipts;
 #[path = "gc/rescue.rs"]

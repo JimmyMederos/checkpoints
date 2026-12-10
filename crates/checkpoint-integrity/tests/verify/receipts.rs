@@ -378,33 +378,39 @@ fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
 
 #[test]
 fn unreadable_receipts_are_cannot_tell_not_damage() {
-    // regression, the I/O-error road in (the torn-interior road is
-    // covered above): the gc/ directory itself cannot be READ, so no receipt
-    // can account for the missing blob. Owner-ruled: receipts-unreadable is
-    // CANNOT-TELL (exit-3 class) — an I/O condition is not a corruption
-    // verdict.
+    // A receipt I/O failure is a cannot-tell verdict. Deny traversal of gc/
+    // on Unix and deny reading a swept receipt through Windows sharing rules.
     let store_copy = fixture_copy("single-files", "gc-eacces");
     let (_hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let gc = store_copy.join("gc");
-    std::fs::create_dir_all(&gc).expect("gc dir");
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&gc).expect("meta").permissions();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let run = gc.join("r1");
+        std::fs::create_dir_all(&run).expect("run dir");
+        let swept = run.join("swept.jsonl");
+        std::fs::write(&swept, []).expect("swept receipt");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&swept)
+            .expect("hold the swept receipt open exclusively");
+        assert!(std::fs::read(&swept).is_err());
+        held
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o000);
-    }
-    std::fs::set_permissions(&gc, perms).expect("chmod");
-    // chmod-based denial is a no-op for euid 0 — a genuine environment
-    // limit (not a missing fixture): prove the sabotage did not bite, say
-    // so, and stop rather than passing vacuously.
-    if std::fs::read_dir(&gc).is_ok() {
-        eprintln!(
-            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell row not exercised"
-        );
-        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
-        return;
+        std::fs::create_dir_all(&gc).expect("gc dir");
+        std::fs::set_permissions(&gc, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read_dir(&gc).is_ok() {
+            eprintln!(
+                "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell row not exercised"
+            );
+            let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+            return;
+        }
     }
 
     let store = StoreReader::new(&store_copy);
@@ -430,15 +436,13 @@ fn unreadable_receipts_are_cannot_tell_not_damage() {
         detail.contains("WHY IT IS GONE CANNOT BE DETERMINED"),
         "the honest sentence: {detail}"
     );
-    // Restore permissions so the tempdir can be cleaned.
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&gc).expect("meta").permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o755);
+        std::fs::set_permissions(&gc, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
     }
-    std::fs::set_permissions(&gc, perms).expect("chmod back");
+    #[cfg(windows)]
+    drop(held);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 

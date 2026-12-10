@@ -13,7 +13,11 @@
 
 use std::path::Path;
 
-use crate::rescue_core::{witness_source, StoreRescue};
+mod ceremony;
+
+use ceremony::ceremony_detail;
+
+use crate::rescue_core::{witness_source, ScopedStoreRescue, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::layout::StorePaths;
 use checkpoint_format::{error, JsonObject, JsonValue, RecordId};
@@ -39,7 +43,7 @@ use crate::interrupted::{
 };
 use crate::plan::{
     captured_store_paths, floors_inside_root_for, open_authority, plan_restore, state_floor_rows,
-    PlannedRestore,
+    PlannedRestore, RestoreSelection,
 };
 use crate::restore_guard::RestoreGuard;
 use crate::source_check::preflight_blobs;
@@ -122,6 +126,9 @@ pub struct LoadOutcome {
     pub lines: Vec<String>,
     pub announcement: Option<Announcement>,
     pub assessment: Option<Assessment>,
+    /// Directories the run kept although the announcement said it would
+    /// remove them, each with why (`ExecuteOutcome::kept_dirs`).
+    pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
     pub rescue_head: Option<String>,
     /// Exact executor summary for the restored success path.
@@ -436,6 +443,7 @@ where
         &record_id,
         target_root_for_open.as_deref().zip(authority.as_ref()),
         accept_different_root,
+        run,
     )?;
 
     if !matches!(files, FilesHalf::Restored(_)) {
@@ -486,6 +494,7 @@ where
                 ],
                 announcement: None,
                 assessment: None,
+                kept_dirs: Vec::new(),
                 rescue_ref: None,
                 rescue_head: None,
                 summary: None,
@@ -539,6 +548,7 @@ where
             lines: vec![],
             announcement: None,
             assessment: None,
+            kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
             summary: None,
@@ -575,7 +585,8 @@ where
             target_id: pinned_tip.clone(),
             target_head: Some(name.to_string()),
             target_ref: name.to_string(),
-            scope: None,
+            scope: restored_files.planned.scope_selectors.clone(),
+            resolved_scope: restored_files.planned.widened_scope(),
         }),
         supersede: run.supersede.clone(),
     };
@@ -585,16 +596,16 @@ where
         dry_run: true,
     };
     let execute = if run.is_abort() {
-        execute_restore_abort::<StoreRescue>
+        execute_restore_abort::<ScopedStoreRescue>
     } else {
-        execute_restore_with::<StoreRescue>
+        execute_restore_with::<ScopedStoreRescue>
     };
     let preview = execute(
         authority,
         plan,
         &args,
         None,
-        None::<&StoreRescue>,
+        None,
         Some(&blobs),
         Some(captured),
         thresholds,
@@ -603,7 +614,11 @@ where
     let announcement = preview.announcement;
     let assessment = assess_delete_set(&announcement, Some(captured), thresholds);
 
-    let sentence = load_sentence(name, previous.as_deref(), target_root, &announcement);
+    let mut sentence = load_sentence(name, previous.as_deref(), target_root, &announcement);
+    let scoped = restored_files.planned.scope_selectors.is_some();
+    if scoped {
+        sentence.push_str(" This checkpoint applies only to its recorded selection.");
+    }
 
     checkpoint_format::seam::pause_point("load:planned-before-confirm");
 
@@ -613,6 +628,9 @@ where
             leaving_clause(previous.as_deref(), name),
             target_root.display()
         )];
+        if scoped {
+            lines.push("This checkpoint applies only to its recorded selection.".to_string());
+        }
         lines.extend(render_announcement(&announcement, &assessment));
         return Ok(LoadOutcome {
             dry_run: true,
@@ -628,6 +646,7 @@ where
             lines,
             announcement: Some(announcement),
             assessment: Some(assessment),
+            kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
             summary: None,
@@ -699,7 +718,11 @@ where
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
         floor_paths: plan.floor_paths.clone(),
         ignore: Some(restored_files.ignore.clone()),
-    };
+    }
+    .with_scopes(
+        restored_files.planned.scope_selectors.clone(),
+        restored_files.planned.effective_scope.clone(),
+    );
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let executed = execute(
         authority,
@@ -784,6 +807,7 @@ where
         )],
         announcement: Some(announcement),
         assessment: Some(assessment),
+        kept_dirs: executed.kept_dirs.clone(),
         rescue_ref,
         rescue_head: executed.rescue_head,
         summary: Some(summary),
@@ -802,6 +826,7 @@ fn prepare_files(
     record_id: &RecordId,
     destination: Option<(&Path, &LiveTreeAuthority)>,
     accept_different_root: bool,
+    run: &RestoreRun,
 ) -> Result<FilesHalf, checkpoint_format::CheckpointError> {
     let records = records_reader(store);
     let tip = records.read_if_present(record_id).map_err(flatten)?;
@@ -889,7 +914,7 @@ fn prepare_files(
         authority,
         Some(store_root_real),
         floor_paths,
-        None,
+        RestoreSelection::Recorded(run),
         accept_different_root,
     )?;
     planned.plan.source_tip = Some(witness_source(store_root_real, head_name)?);
@@ -949,49 +974,4 @@ fn leaving_clause(previous: Option<&str>, name: &str) -> String {
         }
         _ => String::new(),
     }
-}
-
-/// The FULL machine contract: the refusal detail
-/// carries the sentence, both identity fields, and the complete measured
-/// announcement + assessment — never a reduced summary of itself.
-#[allow(clippy::too_many_arguments)]
-fn ceremony_detail(
-    verb: &str,
-    sentence: &str,
-    head_name: &str,
-    previous: Option<&str>,
-    root: &Path,
-    announcement: &Announcement,
-    assessment: &Assessment,
-    preview_hint: &str,
-) -> Result<JsonObject, checkpoint_format::CheckpointError> {
-    let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
-    let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
-    let str = |v: &str| JsonValue::Str(v.to_string());
-    Ok(JsonObject::from([
-        ("verb", str(verb)),
-        (
-            "consequence",
-            JsonValue::Object(JsonObject::from([
-                ("verb", str(verb)),
-                ("sentence", str(sentence)),
-                ("head", str(head_name)),
-                (
-                    "from",
-                    match previous {
-                        Some(p) => str(p),
-                        None => JsonValue::Null,
-                    },
-                ),
-                ("destructive", JsonValue::Bool(true)),
-                ("root", str(&root.display().to_string())),
-                ("announcement", announcement_obj),
-                ("assessment", assessment_obj),
-                // Capture provenance is unwired this wave (declared pin).
-                ("capture_notices", JsonValue::Array(vec![])),
-            ])),
-        ),
-        ("confirm_with", str("confirm: true (CLI: --yes)")),
-        ("recover", str(preview_hint)),
-    ]))
 }

@@ -39,10 +39,11 @@ pub struct OpenedStore {
     pub config: StoreConfig,
 }
 
-/// Advisory init probe. Parse/decode failures are intentionally retained for
-/// the authoritative initializer, which owns the established layout-prefix
-/// consequence before config refusal. Only an integrity-validated config may
-/// supply a legacy stored root identity.
+/// Advisory init probe. Parse/decode failures are intentionally left to the
+/// authoritative initializer, which validates an existing store.json (and
+/// refuses an unsupported or damaged one) before it creates any layout
+/// directory. Only an integrity-validated config may supply a legacy stored
+/// root identity.
 pub(crate) struct InitHint {
     pub(crate) project_id: Option<String>,
     pub(crate) config: Option<StoreConfig>,
@@ -106,12 +107,8 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
     let text = match checkpoint_history::StoreFs::open(&root)
         .read_file(STORE_FILE, checkpoint_history::ByteBudget::STORE_CONFIG)
     {
-        Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "store.json is not valid UTF-8",
-            )
-        })?,
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|_| config_unreadable(&root, "it is not valid UTF-8"))?,
         // NEVER MINT. An absent store.json is the no-store refusal, and an
         // UNREADABLE one is an error in its own right — it must not read as
         // "no store here yet" (the same absent-vs-unreadable law the head
@@ -136,26 +133,14 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         Err(err) => return Err(err.into()),
     };
 
-    // A config that is not JSON is `store/config-unreadable` (decode_config
-    // says so); one that is JSON but not an object, or names no project, is
-    // the same damage and gets the same refusal, whatever `--project` says.
-    let hinted = match checkpoint_format::parse_json(&text) {
-        Ok(value) => value,
-        Err(_) => {
-            decode_config(&text, &root_display)?;
-            return Err(config_unreadable(&root, "it is not valid JSON"));
-        }
-    };
-    let Some(object) = hinted.as_object() else {
-        return Err(config_unreadable(&root, "it is not a JSON object"));
-    };
-    let Some(stored_project) = object.get("project_id").and_then(JsonValue::as_str) else {
+    // Decode the version before asking for fields from a supported schema.
+    let config = decode_config(&text, &root_display)?;
+    let Some(stored_project) = config.project_id() else {
         return Err(config_unreadable(&root, "it names no project_id"));
     };
     let project_id = flags
         .flag("project")
         .map_or_else(|| stored_project.to_string(), str::to_string);
-    let config = decode_config(&text, &root_display)?;
 
     // OWNERSHIP ON THE READ SIDE. A store minted with a distinct root id
     // (like the conformance corpus, whose generator passed

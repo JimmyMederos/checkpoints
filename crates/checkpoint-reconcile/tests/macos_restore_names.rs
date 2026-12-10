@@ -898,7 +898,7 @@ fn a_rename_during_staging_preserves_the_new_spelling() {
     assert!(!nodes.contains_key("Widget"));
     let top_level: Vec<_> = nodes.keys().filter(|name| !name.contains('/')).collect();
     assert_eq!(top_level, [".checkpoints", "delete-me", "widget"]);
-    assert_eq!(checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS, &[SEAM]);
+    assert!(checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS.contains(&SEAM));
 }
 
 #[test]
@@ -924,3 +924,6 @@ fn an_aliased_delete_removes_the_husk_under_its_listed_spelling() {
     assert_eq!(outcome.removed_dirs, [listed]);
     assert!(!fixture.tree.join(listed).exists());
 }
+
+#[path = "macos_restore_names/siblings_race.rs"]
+mod siblings_race;
