@@ -249,10 +249,14 @@ pub fn check_per_directory(
                 return Err(CaseRuleRefusal::FoldingDirectory(dir.clone()));
             }
             DirSemanticsProbe::Dir(_) => {}
-            DirSemanticsProbe::NotDir if !dir.is_empty() => {
+            // Not entered, so nothing beyond it is asked: a change there
+            // meets the same boundary and is refused as a mount.
+            DirSemanticsProbe::NotDir | DirSemanticsProbe::MountBoundary if !dir.is_empty() => {
                 missing.insert(dir);
             }
-            DirSemanticsProbe::NotDir | DirSemanticsProbe::Unreadable => {
+            DirSemanticsProbe::NotDir
+            | DirSemanticsProbe::Unreadable
+            | DirSemanticsProbe::MountBoundary => {
                 return Err(CaseRuleRefusal::UnreadableDirectory(dir.clone()));
             }
         }
@@ -368,8 +372,14 @@ fn check_live(
     let mut listed: Vec<String> = Vec::new();
     if rule == DestinationCaseRule::Unproven {
         for dir in touched_dirs(effect_paths.iter().copied(), scope_roots.iter().copied()) {
-            let names = list_dir(authority, &dir)
-                .map_err(|_| refuse(CaseRuleRefusal::UnreadableDirectory(dir.clone())))?;
+            let names = list_dir(authority, &dir).map_err(|error| {
+                if error.code == "fs/mount-boundary" {
+                    // A mount is reported as one, never as a case rule.
+                    error
+                } else {
+                    refuse(CaseRuleRefusal::UnreadableDirectory(dir.clone()))
+                }
+            })?;
             listed.extend(names.into_iter().map(|name| {
                 if dir.is_empty() {
                     name

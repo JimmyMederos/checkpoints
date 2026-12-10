@@ -84,10 +84,21 @@ pub(crate) fn phase_delete_pass(
                 // planning finishes). One flipped to `+F` since then would let
                 // this unlink reach a different spelling than the one the
                 // plan measured, so the run stops before it (W24).
+                // A mount found on the way is not a case rule: the unlink
+                // below meets the same boundary and refuses it as a mount.
                 if site.authority.supports_per_dir_casefold() {
-                    if let Some(dir) = site.authority.folding_dir_on_chain(destination) {
-                        return Err(crate::casefold_guard::CaseRuleRefusal::FoldingDirectory(dir)
-                            .to_error(site.authority.root_real()));
+                    use crate::casefold_guard::CaseRuleRefusal;
+                    let refused = match site.authority.chain_case_rule(destination) {
+                        crate::ChainCaseRule::Folds(dir) => {
+                            Some(CaseRuleRefusal::FoldingDirectory(dir))
+                        }
+                        crate::ChainCaseRule::Unreadable(dir) => {
+                            Some(CaseRuleRefusal::UnreadableDirectory(dir))
+                        }
+                        crate::ChainCaseRule::Exact | crate::ChainCaseRule::MountBoundary(_) => None,
+                    };
+                    if let Some(refused) = refused {
+                        return Err(refused.to_error(site.authority.root_real()));
                     }
                 }
                 // THE LAST LOOK, on the open file the unlink acts on: a path

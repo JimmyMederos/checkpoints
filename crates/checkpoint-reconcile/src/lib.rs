@@ -261,6 +261,19 @@ pub struct LiveTreeAuthority {
     >,
 }
 
+/// What [`LiveTreeAuthority::chain_case_rule`] found on the way to a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainCaseRule {
+    /// Every existing directory compares names exactly.
+    Exact,
+    /// This directory (root-relative, `""` for the root) folds names now.
+    Folds(String),
+    /// This directory could not be asked.
+    Unreadable(String),
+    /// This directory is a mount point; it was not entered.
+    MountBoundary(String),
+}
+
 impl LiveTreeAuthority {
     /// Mint the token FROM an already-witnessed rooted handle. The claimed
     /// path must canonicalize to a directory whose witnessed identity
@@ -457,16 +470,29 @@ impl LiveTreeAuthority {
     #[cfg(any(test, feature = "test-seams"))]
     #[doc(hidden)]
     pub fn set_dir_folds_after_probes_for_test(&self, rel_dir: &str, folds: bool, probes: usize) {
-        let from = self.dir_probe_count() + probes;
         let sem = checkpoint_fs::NameSemantics {
             case_insensitive: folds,
             ..checkpoint_fs::NameSemantics::default()
         };
+        self.set_dir_probe_after_probes_for_test(
+            rel_dir,
+            checkpoint_fs::DirSemanticsProbe::Dir(sem),
+            probes,
+        );
+    }
+
+    /// The probe of `rel_dir` answers `answer` after `probes` more probes.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_dir_probe_after_probes_for_test(
+        &self,
+        rel_dir: &str,
+        answer: checkpoint_fs::DirSemanticsProbe,
+        probes: usize,
+    ) {
+        let from = self.dir_probe_count() + probes;
         if let Ok(mut overrides) = self.dir_probe_overrides.lock() {
-            overrides.insert(
-                rel_dir.to_string(),
-                (checkpoint_fs::DirSemanticsProbe::Dir(sem), from),
-            );
+            overrides.insert(rel_dir.to_string(), (answer, from));
         }
     }
 
@@ -524,13 +550,18 @@ impl LiveTreeAuthority {
     /// cannot be asked counts as folding; a missing one ends the chain (what
     /// follows is created under the last existing directory's rule).
     pub(crate) fn chain_folds(&self, rel: &str) -> bool {
-        self.folding_dir_on_chain(rel).is_some()
+        matches!(
+            self.chain_case_rule(rel),
+            ChainCaseRule::Folds(_) | ChainCaseRule::Unreadable(_)
+        )
     }
 
-    /// The first directory (root-relative, `""` for the root) on the way to
-    /// `rel`'s parent that folds names now or cannot be asked; see
-    /// [`Self::chain_folds`].
-    pub(crate) fn folding_dir_on_chain(&self, rel: &str) -> Option<String> {
+    /// The case rule on the way from the root to `rel`'s parent, asked live
+    /// directory by directory (the root first): the first directory that
+    /// folds names now or cannot be asked. The walk never crosses a mount:
+    /// at one it stops ([`ChainCaseRule::MountBoundary`]), and whatever goes
+    /// through it meets the same boundary and is refused as a mount.
+    pub(crate) fn chain_case_rule(&self, rel: &str) -> ChainCaseRule {
         use checkpoint_fs::DirSemanticsProbe;
         let rel = rel.trim_matches('/');
         let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
@@ -544,13 +575,18 @@ impl LiveTreeAuthority {
                 dir.push_str(part);
             }
             match self.probe_dir(&dir) {
-                DirSemanticsProbe::Dir(sem) if sem.folds_boundaries() => return Some(dir),
+                DirSemanticsProbe::Dir(sem) if sem.folds_boundaries() => {
+                    return ChainCaseRule::Folds(dir)
+                }
                 DirSemanticsProbe::Dir(_) => {}
-                DirSemanticsProbe::NotDir if !dir.is_empty() => return None,
-                DirSemanticsProbe::NotDir | DirSemanticsProbe::Unreadable => return Some(dir),
+                DirSemanticsProbe::NotDir if !dir.is_empty() => return ChainCaseRule::Exact,
+                DirSemanticsProbe::MountBoundary => return ChainCaseRule::MountBoundary(dir),
+                DirSemanticsProbe::NotDir | DirSemanticsProbe::Unreadable => {
+                    return ChainCaseRule::Unreadable(dir)
+                }
             }
         }
-        None
+        ChainCaseRule::Exact
     }
 
     /// The REAL root this authority resolves to.

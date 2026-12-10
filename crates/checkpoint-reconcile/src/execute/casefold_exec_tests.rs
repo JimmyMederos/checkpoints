@@ -190,3 +190,58 @@ fn the_delete_pass_refuses_when_a_directory_starts_folding_during_the_run() {
         RestoreInspection::Incomplete(_)
     ));
 }
+
+/// A mount that appears on the way to a delete target is not a case rule:
+/// the delete pass's re-check stops at it and leaves the refusal to the
+/// unlink, which never crosses a mount (`ws_reclaim_mounts.rs` runs this
+/// with a real bind mount). Here the mount is simulated, so the unlink goes
+/// ahead; what matters is that no casefold refusal is made up.
+#[test]
+fn a_mount_on_the_way_to_a_delete_is_not_reported_as_case_folding() {
+    let (_scratch, tree, control) = scratch("delete-mount");
+    std::fs::write(tree.join("box/old.txt"), b"old\n").unwrap();
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["box/old.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let authority = per_directory_authority(&tree);
+    struct MountAfterRescue<'a>(&'a LiveTreeAuthority);
+    impl RescueSink for MountAfterRescue<'_> {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            let digests = RescueDigests::scan(root)?;
+            self.0.set_dir_probe_after_probes_for_test(
+                "box",
+                checkpoint_fs::DirSemanticsProbe::MountBoundary,
+                2,
+            );
+            Ok(RescueRef {
+                ref_: "pre-restore@1".to_string(),
+                head: Some("pre-restore".to_string()),
+                id: None,
+                digests: Some(digests),
+            })
+        }
+    }
+    let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let outcome = execute_restore_with(
+        &authority,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&MountAfterRescue(&authority)),
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    );
+    if let Err(error) = &outcome {
+        assert_ne!(error.code, CODE, "{}", error.message);
+    }
+    assert!(authority.dir_probe_count() > 2);
+}

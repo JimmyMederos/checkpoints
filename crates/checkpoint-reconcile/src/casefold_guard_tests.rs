@@ -38,6 +38,7 @@ struct FakeTree {
     folding: &'static [&'static str],
     missing: &'static [&'static str],
     unreadable: &'static [&'static str],
+    mounts: &'static [&'static str],
     asked: Vec<String>,
 }
 
@@ -47,13 +48,16 @@ impl FakeTree {
             folding,
             missing: &[],
             unreadable: &[],
+            mounts: &[],
             asked: Vec::new(),
         }
     }
 
     fn probe(&mut self, dir: &str) -> DirSemanticsProbe {
         self.asked.push(dir.to_string());
-        if self.missing.contains(&dir) {
+        if self.mounts.contains(&dir) {
+            DirSemanticsProbe::MountBoundary
+        } else if self.missing.contains(&dir) {
             DirSemanticsProbe::NotDir
         } else if self.unreadable.contains(&dir) {
             DirSemanticsProbe::Unreadable
@@ -647,4 +651,26 @@ fn the_execute_time_check_counts_rewrites_and_announced_changes() {
         CODE
     );
     std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_mount_point_is_never_entered_or_called_a_case_rule() {
+    // `sub` is a mount point (the walk stopped at it): nothing beyond it is
+    // asked, and the change there is left to the operation, which meets the
+    // same boundary and refuses it as a mount.
+    let mut tree = FakeTree {
+        mounts: &["sub"],
+        ..FakeTree::new(&["sub/inner"])
+    };
+    assert_eq!(
+        run(
+            DestinationCaseRule::PerDirectory,
+            &["sub/inner/extra.txt", "top.txt"],
+            &[],
+            &[],
+            &mut tree,
+        ),
+        Ok(())
+    );
+    assert_eq!(tree.asked, ["", "sub"]);
 }

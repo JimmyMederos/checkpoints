@@ -370,6 +370,11 @@ pub enum DirSemanticsProbe {
     NotDir,
     /// The directory could not be opened or inspected.
     Unreadable,
+    /// The walk reached a mount point (`fs/mount-boundary`) on the way to
+    /// the directory and did not enter it: nothing beyond it was opened or
+    /// asked. Not a case rule; the operation that goes there meets the same
+    /// boundary and reports it as a mount.
+    MountBoundary,
 }
 
 #[cfg(all(test, target_os = "linux"))]

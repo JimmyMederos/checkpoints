@@ -560,6 +560,7 @@ impl<D: DirHandle> RootedDir<D> {
             Ok(Some(dir)) => DirSemanticsProbe::Dir(dir.name_semantics()),
             Ok(None) => DirSemanticsProbe::NotDir,
             Err(error) if error.code == "fs/type-mismatch" => DirSemanticsProbe::NotDir,
+            Err(error) if error.code == "fs/mount-boundary" => DirSemanticsProbe::MountBoundary,
             Err(_) => DirSemanticsProbe::Unreadable,
         }
     }
