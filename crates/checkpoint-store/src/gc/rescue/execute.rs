@@ -47,7 +47,7 @@ pub(super) fn decision_row(
     ]))
 }
 
-fn progress_row(
+pub(super) fn progress_row(
     run: &str,
     name: &str,
     checkpoint_id: &str,
@@ -96,8 +96,13 @@ pub(super) fn close_with_budget(
     let run_dir = format!("gc/{run}");
     let heads_rel = format!("{run_dir}/{HEADS_FILE}");
     let substitute_at = i64::MIN as f64;
+    // Admit the longest prefix of the plan whose decisions and worst-case
+    // progress rows fit the receipt budget. The rest stay in place and are
+    // planned again by a later run, so an oversized backlog shrinks run by
+    // run instead of refusing every run.
     let mut decisions = Vec::new();
     let mut reserved = 0u64;
+    let mut admitted = 0usize;
     for (rank, row) in plan.close.iter().enumerate() {
         let decision = line(decision_row(run, plan, rank, row))?;
         // One atomic progress row settles each decision. The longest outcome,
@@ -110,24 +115,34 @@ pub(super) fn close_with_budget(
             Some("interrupted-before-removal"),
             substitute_at,
         ))?;
-        reserved = reserved.saturating_add((decision.len() + progress.len()) as u64);
-        if reserved > budget.bytes {
-            return Err(checkpoint_fs::error::budget_exceeded(
-                &heads_rel,
-                budget.role,
-                reserved,
-                budget.bytes,
-            ));
+        let next = reserved.saturating_add((decision.len() + progress.len()) as u64);
+        if next > budget.bytes {
+            if admitted == 0 {
+                return Err(checkpoint_fs::error::budget_exceeded(
+                    &heads_rel,
+                    budget.role,
+                    next,
+                    budget.bytes,
+                ));
+            }
+            break;
         }
+        reserved = next;
+        admitted += 1;
         decisions.extend(decision);
     }
+    let (admit, defer) = plan.close.split_at(admitted);
+    outcome.deferred = defer
+        .iter()
+        .map(|row| (row.name.clone(), row.checkpoint_id.clone()))
+        .collect();
     ensure_run_dir(authority, &run_dir)?;
     authority.ensure_dir_all(&format!("{run_dir}/{HEAD_REMOVALS_DIR}"))?;
     // THE DECISIONS ARE DURABLE BEFORE ANY HEAD IS TOUCHED.
     authority.durable_write(&heads_rel, &decisions, PublishOptions::DURABLE)?;
     crate::seam::crash_point("gc:head-decisions-written-none-closed");
 
-    for row in &plan.close {
+    for row in admit {
         authority.revalidate_binding()?;
         let verdict = close_one(authority, store, run, row)?;
         let (label, reason) = match &verdict {

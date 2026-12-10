@@ -2,7 +2,7 @@
 //! changed between plan and removal are SKIPPED with a reason, recorded
 //! in the run's receipts, and never removed.
 
-use super::execute::{close_with_budget, decision_row};
+use super::execute::{close_with_budget, decision_row, progress_row};
 use super::*;
 use crate::gc::receipts::{write_rows, PendingRun};
 use std::path::{Path, PathBuf};
@@ -118,7 +118,7 @@ fn skipped(outcome: &RescueOutcome) -> Vec<(&str, &str)> {
 }
 
 #[test]
-fn head_close_refuses_before_unlink_if_progress_would_exceed_the_budget() {
+fn head_close_admits_what_fits_and_later_runs_make_progress() {
     use crate::gc::receipts::line;
     use checkpoint_fs::ByteBudget;
 
@@ -126,34 +126,84 @@ fn head_close_refuses_before_unlink_if_progress_would_exceed_the_budget() {
     let authority = PlatformRootedDir::open(&root).unwrap();
     let reader = StoreReader::from_authority(&root, &authority).unwrap();
     let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
-    let run = "head-budget";
     assert_eq!(planned.close.len(), 2);
-    let decisions_len: usize = planned
-        .close
-        .iter()
-        .enumerate()
-        .map(|(rank, row)| line(decision_row(run, &planned, rank, row)).unwrap().len())
-        .sum();
+    // What one head costs: its decision plus its worst-case progress row.
+    let cost = |run: &str, planned: &RescuePlan, rank: usize| {
+        let row = &planned.close[rank];
+        let decision = line(decision_row(run, planned, rank, row)).unwrap().len();
+        let progress = line(progress_row(
+            run,
+            &row.name,
+            &row.checkpoint_id,
+            "left-in-place",
+            Some("interrupted-before-removal"),
+            i64::MIN as f64,
+        ))
+        .unwrap()
+        .len();
+        (decision, (decision + progress) as u64)
+    };
 
+    // Not even the first head fits: refuse before creating the run or
+    // touching any head.
+    let (first_decision, first_cost) = cost("budget-1", &planned, 0);
     let error = close_with_budget(
         &authority,
         &reader,
-        run,
+        "budget-1",
         &planned,
         now,
-        ByteBudget::custom("gc-receipt", decisions_len as u64),
+        ByteBudget::custom("gc-receipt", first_decision as u64),
     )
     .err()
-    .expect("decisions fit but leave no room for progress");
+    .expect("the first decision fits but leaves no room for its progress");
     assert_eq!(error.code, "fs/budget-exceeded");
     assert!(!root.join("gc").exists());
     for row in &planned.close {
         assert!(root.join(head_rel(&row.name).unwrap()).is_file());
     }
 
-    let outcome = close(&authority, &reader, run, &planned, now).unwrap();
-    assert_eq!(outcome.closed.len(), 2);
-    assert_eq!(progress(&root).len(), 2);
+    // Room for exactly one head: close it and defer the other.
+    let outcome = close_with_budget(
+        &authority,
+        &reader,
+        "budget-1",
+        &planned,
+        now,
+        ByteBudget::custom("gc-receipt", first_cost),
+    )
+    .unwrap();
+    assert_eq!(outcome.closed.len(), 1);
+    assert_eq!(outcome.deferred.len(), 1);
+    assert_eq!(outcome.closed[0].0, planned.close[0].name);
+    assert_eq!(outcome.deferred[0].0, planned.close[1].name);
+    assert!(!root
+        .join(head_rel(&planned.close[0].name).unwrap())
+        .exists());
+    assert!(root
+        .join(head_rel(&planned.close[1].name).unwrap())
+        .is_file());
+
+    // The next run, under the same small budget, closes the deferred head.
+    let reader = StoreReader::from_authority(&root, &authority).unwrap();
+    let replanned = plan(&authority, &reader, 8, 30, now()).unwrap();
+    assert_eq!(replanned.close.len(), 1);
+    assert_eq!(replanned.close[0].name, planned.close[1].name);
+    let (_, second_cost) = cost("budget-2", &replanned, 0);
+    let outcome = close_with_budget(
+        &authority,
+        &reader,
+        "budget-2",
+        &replanned,
+        now,
+        ByteBudget::custom("gc-receipt", first_cost.max(second_cost)),
+    )
+    .unwrap();
+    assert_eq!(outcome.closed.len(), 1);
+    assert!(outcome.deferred.is_empty());
+    assert!(!root
+        .join(head_rel(&planned.close[1].name).unwrap())
+        .exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

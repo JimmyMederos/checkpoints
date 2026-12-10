@@ -312,10 +312,7 @@ pub(crate) fn sweep(
     now: fn() -> f64,
 ) -> Result<JsonObject, CheckpointError> {
     let limit = RECEIPT_BUDGET.bytes as usize;
-    #[cfg(feature = "test-seams")]
-    let limit = std::env::var("CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT")
-        .ok()
-        .and_then(|text| text.parse::<usize>().ok())
+    let limit = checkpoint_format::seam::test_gc_receipt_limit()
         .map_or(limit, |test_limit| limit.min(test_limit));
     sweep_with_limit(authority, root, run, plan, resurrected, now, limit)
 }

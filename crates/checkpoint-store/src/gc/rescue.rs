@@ -126,6 +126,9 @@ pub(crate) struct Skipped {
 pub(crate) struct RescueOutcome {
     pub closed: Vec<(String, String)>,
     pub skipped: Vec<Skipped>,
+    /// Planned heads left for a later run because this run's receipt budget
+    /// was full.
+    pub deferred: Vec<(String, String)>,
 }
 
 fn head_rel(name: &str) -> Result<String, CheckpointError> {
