@@ -31,7 +31,8 @@ fn pack_promotion_reports_post_rename_verification_failure() {
     let err = publisher
         .promote_pack(
             first.staged,
-            &name,
+            &first.name,
+            &first.required,
             PublishOptions {
                 on_boundary: Some(&interfere),
                 ..PublishOptions::ATOMIC_ONLY
@@ -60,7 +61,8 @@ fn pack_promotion_reports_post_rename_verification_failure() {
     publisher
         .promote_pack(
             second.staged,
-            &name,
+            &second.name,
+            &second.required,
             PublishOptions {
                 on_pre_promote: Some(&race),
                 ..PublishOptions::ATOMIC_ONLY
