@@ -134,8 +134,10 @@ fn a_restore_onto_fat_never_writes_into_git_through_an_alias() {
 /// W24 review: the casefold flag was read on the root only, so a `chattr +F`
 /// directory below a case-sensitive ext4 root (a Steam / Proton / Wine
 /// prefix) was judged by exact names: `steam/.GIT/hooks/pre-commit` was
-/// written into `steam/.git/hooks`. The directories above such a path are now
-/// asked. Real ext4 image with the casefold feature, private mount namespace.
+/// written into `steam/.git/hooks`. A restore that changes paths in such a
+/// directory is now refused before anything is written (#136), and nothing
+/// reaches `.git/hooks`. Real ext4 image with the casefold feature, private
+/// mount namespace.
 #[test]
 fn a_casefold_directory_below_a_posix_root_protects_its_git() {
     let test = "a_casefold_directory_below_a_posix_root_protects_its_git";
@@ -212,9 +214,10 @@ fn a_casefold_directory_below_a_posix_root_protects_its_git() {
         "something was written into the casefold directory's .git/hooks:\n{all}"
     );
     assert!(
-        all.contains("protected boundary"),
-        "reported as skipped:\n{all}"
+        all.contains("restore/per-dir-casefold-unsupported"),
+        "refused before anything was written:\n{all}"
     );
+    assert!(all.contains("Nothing was changed"), "{all}");
 }
 
 /// Issue #65 item 1 (docs/HAZARDS.md H179): on a real vfat loop mount,
@@ -520,5 +523,243 @@ fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
         slice("SIB2-BEGIN\n", "SIB2-END"),
         "ignored-sibling\n",
         "{all2}"
+    );
+}
+
+/// The shell lines that make a casefold ext4 image, mount it at `ext` and
+/// hand it to the test user (inside [`in_private_mounts`]).
+fn casefold_ext4_setup(sb: &Sandbox, ext: &std::path::Path) -> String {
+    format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 64M {img} && mkfs.ext4 -q -O casefold {img} && \
+         mount -o loop {img} {ext} && rmdir {ext}/lost+found && chown {user} {ext} || exit 99\n",
+        img = sh_quote(sb.0.join("ext.img").to_str().unwrap()),
+        ext = sh_quote(ext.to_str().unwrap()),
+        user = sh_quote(&ws_sandbox::user_name()),
+    )
+}
+
+fn between<'a>(all: &'a str, begin: &str, end: &str) -> &'a str {
+    all.split(begin)
+        .nth(1)
+        .and_then(|rest| rest.split(end).next())
+        .unwrap_or("")
+}
+
+/// W24 round 10 (P2-b): an interrupted restore whose `--continue` and
+/// `--abort` are refused for the case rule (a directory switched to `+F`
+/// after the stop) names the way out by hand, in the text and as
+/// `details.recover`, for the run, its `--json` form and its `--dry-run`
+/// preview. Each used to refuse with no way out but editing the store.
+#[test]
+fn a_case_rule_refusal_of_continue_and_abort_names_the_way_out_by_hand() {
+    let test = "a_case_rule_refusal_of_continue_and_abort_names_the_way_out_by_hand";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.ext4") || !tool_exists("chattr") {
+        println!("SKIPPED (needs mkfs.ext4 and chattr): {test}");
+        eprintln!("SKIPPED (needs mkfs.ext4 and chattr): {test}");
+        return;
+    }
+    let sb = Sandbox::new("casefold-by-hand");
+    let project = sb.project();
+    write(&project, "box/a.txt", "v1\n");
+    let saved = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let ext = sb.0.join("ext");
+    std::fs::create_dir_all(&ext).unwrap();
+    let ext_s = ext.to_str().unwrap();
+    let user = ws_sandbox::user_name();
+    let run = |env: &[(&str, &str)], args: &[&str]| sb.ckpt_as_user_sh(env, args);
+    let script = format!(
+        "{setup}\
+         sudo -n -u {user} sh -c 'mkdir {ext}/box && echo edited > {ext}/box/a.txt' || exit 98\n\
+         echo CRASH-BEGIN; {crash}; echo CRASH-END\n\
+         sudo -n -u {user} sh -c 'mv {ext}/box {ext}/old && mkdir {ext}/box && chattr +F {ext}/box && \
+         mv {ext}/old/a.txt {ext}/box/ && rmdir {ext}/old && echo stray > {ext}/box/b.txt' || exit 98\n\
+         echo CONTINUE-BEGIN; {cont}; echo CONTINUE-END\n\
+         echo PREVIEW-BEGIN; {preview}; echo PREVIEW-END\n\
+         echo ABORT-BEGIN; {abort}; echo ABORT-END\n\
+         echo RC=0\n",
+        setup = casefold_ext4_setup(&sb, &ext),
+        user = sh_quote(&user),
+        ext = sh_quote(ext_s),
+        crash = run(
+            &[
+                ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+                ("CHECKPOINT_CRASH_AT", "restore:writes-done-husks-pending"),
+            ],
+            &[
+                "restore-files",
+                "main",
+                "--root",
+                ext_s,
+                "--accept-different-root",
+                "--confirm-unusual",
+                "--yes",
+            ],
+        ),
+        cont = run(
+            &[],
+            &[
+                "restore-files",
+                "--continue",
+                "--accept-different-root",
+                "--yes",
+            ],
+        ),
+        preview = run(
+            &[],
+            &[
+                "restore-files",
+                "--continue",
+                "--accept-different-root",
+                "--dry-run",
+            ],
+        ),
+        abort = run(&[], &["restore-files", "--abort", "--yes", "--json"]),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    if rc == 98 || rc == 99 {
+        println!("SKIPPED (casefold ext4 could not be made here, rc {rc}): {test}\n{all}");
+        eprintln!("SKIPPED (casefold ext4 could not be made here, rc {rc}): {test}");
+        return;
+    }
+    assert_eq!(rc, 0, "{all}");
+    assert!(
+        between(&all, "CRASH-BEGIN", "CRASH-END").contains("CRASH-POINT"),
+        "{all}"
+    );
+    for (label, begin, end) in [
+        ("continue", "CONTINUE-BEGIN", "CONTINUE-END"),
+        ("preview", "PREVIEW-BEGIN", "PREVIEW-END"),
+        ("abort --json", "ABORT-BEGIN", "ABORT-END"),
+    ] {
+        let block = between(&all, begin, end);
+        assert!(
+            block.contains("restore/per-dir-casefold-unsupported"),
+            "{label}: {all}"
+        );
+        assert!(!block.contains("RC=0"), "{label}: {all}");
+        assert!(block.contains("By hand"), "{label}: {all}");
+    }
+    assert!(
+        between(&all, "ABORT-BEGIN", "ABORT-END").contains("\"recover\""),
+        "{all}"
+    );
+}
+
+/// W24 round 10 (P2-e): an emptied directory the husk pass keeps because
+/// the directory above it started folding during the restore is reported,
+/// on the result screen and in `--json` (moved from `emptied` to `kept`,
+/// with its reason), instead of a silent exit 0 that still listed it as
+/// removed.
+#[test]
+fn a_kept_husk_is_reported_in_text_and_json() {
+    let test = "a_kept_husk_is_reported_in_text_and_json";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.ext4") || !tool_exists("chattr") {
+        println!("SKIPPED (needs mkfs.ext4 and chattr): {test}");
+        eprintln!("SKIPPED (needs mkfs.ext4 and chattr): {test}");
+        return;
+    }
+    let sb = Sandbox::new("casefold-kept-husk");
+    let project = sb.project();
+    write(&project, "top.txt", "v1\n");
+    let saved = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let ext = sb.0.join("ext");
+    std::fs::create_dir_all(&ext).unwrap();
+    let user = ws_sandbox::user_name();
+    let mut script = casefold_ext4_setup(&sb, &ext);
+    for (tag, json) in [("text", false), ("json", true)] {
+        let root = ext.join(tag);
+        let root_s = root.to_str().unwrap();
+        let signal = sb.0.join(format!("signal-{tag}"));
+        let release = sb.0.join(format!("release-{tag}"));
+        let mut args = vec![
+            "restore-files",
+            "main",
+            "--root",
+            root_s,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let restore = sb.ckpt_as_user_sh(
+            &[
+                ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+                ("CHECKPOINT_PAUSE_AT", "materialize:before-file-publish"),
+                ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+                ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+            ],
+            &args,
+        );
+        script.push_str(&format!(
+            "sudo -n -u {user} sh -c 'mkdir -p {root}/box/Sub && echo edited > {root}/top.txt && \
+             echo x > {root}/box/Sub/stray.txt' || exit 98\n\
+             ( {restore} ) > {out} 2>&1 &\n\
+             pid=$!; i=0; while [ ! -f {signal} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n\
+             sudo -n -u {user} sh -c 'rmdir {root}/box/Sub && chattr +F {root}/box && mkdir {root}/box/Sub' || exit 98\n\
+             touch {release}; wait $pid\n\
+             echo {tag}-BEGIN; cat {out}; echo {tag}-END\n\
+             echo {tag}-SUB; test -d {root}/box/Sub && echo KEPT || echo REMOVED\n",
+            user = sh_quote(&user),
+            root = sh_quote(root_s),
+            out = sh_quote(sb.0.join(format!("out-{tag}")).to_str().unwrap()),
+            signal = sh_quote(signal.to_str().unwrap()),
+            release = sh_quote(release.to_str().unwrap()),
+        ));
+    }
+    script.push_str("echo RC=0\n");
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    if rc == 98 || rc == 99 {
+        println!("SKIPPED (casefold ext4 could not be made here, rc {rc}): {test}\n{all}");
+        eprintln!("SKIPPED (casefold ext4 could not be made here, rc {rc}): {test}");
+        return;
+    }
+    assert_eq!(rc, 0, "{all}");
+    assert!(all.contains("text-SUB\nKEPT"), "{all}");
+    assert!(all.contains("json-SUB\nKEPT"), "{all}");
+    let text = between(&all, "text-BEGIN", "text-END");
+    assert!(text.contains("RC=0"), "{all}");
+    assert!(text.contains("kept box/Sub/ — not removed"), "{all}");
+    let json_out = between(&all, "json-BEGIN", "json-END");
+    assert!(json_out.contains("RC=0"), "{all}");
+    let document = match (json_out.find('{'), json_out.rfind('}')) {
+        (Some(start), Some(end)) => &json_out[start..=end],
+        _ => panic!("no JSON document: {all}"),
+    };
+    let value = checkpoint_format::parse_json(document).unwrap_or_else(|e| panic!("{e}: {all}"));
+    let directories = value
+        .as_object()
+        .and_then(|o| o.get("announcement"))
+        .and_then(|a| a.as_object())
+        .and_then(|a| a.get("directories"))
+        .and_then(|d| d.as_object())
+        .unwrap_or_else(|| panic!("no announcement.directories: {all}"));
+    let emptied = directories
+        .get("emptied")
+        .and_then(|e| e.as_array())
+        .unwrap();
+    assert!(
+        !emptied.iter().any(|p| p.as_str() == Some("box/Sub")),
+        "{all}"
+    );
+    let kept = directories.get("kept").and_then(|k| k.as_array()).unwrap();
+    assert!(
+        kept.iter().any(|row| {
+            let row = row.as_object().unwrap();
+            row.get("path").and_then(|p| p.as_str()) == Some("box/Sub")
+                && row.get("reason").and_then(|r| r.as_str())
+                    == Some("restore/per-dir-casefold-unsupported")
+        }),
+        "{all}"
     );
 }

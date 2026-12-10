@@ -7,7 +7,8 @@ use std::os::fd::AsRawFd;
 impl StdDir {
     /// The filesystem name reported for this held directory.
     pub(crate) fn filesystem_type(&self) -> std::io::Result<String> {
-        let stat = rustix::fs::fstatfs(&self.file).map_err(std::io::Error::from)?;
+        let stat = rustix::io::retry_on_intr(|| rustix::fs::fstatfs(&self.file))
+            .map_err(std::io::Error::from)?;
         let bytes: Vec<u8> = stat
             .f_fstypename
             .iter()
@@ -15,6 +16,22 @@ impl StdDir {
             .map(|&byte| byte as u8)
             .collect();
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Ask Darwin whether this held directory's filesystem is case-sensitive
+    /// (`_PC_CASE_SENSITIVE`). `1` proves sensitivity (`Some(true)`), `0`
+    /// proves folding (`Some(false)`), and `-1` or any unexpected value is
+    /// `None`.
+    pub(crate) fn pathconf_case_sensitive(&self) -> Option<bool> {
+        // U2: the macOS APFS/HFS+ case query (FS-THREAT-MODEL §6).
+        // SAFETY: The fd is borrowed from the held File and live for the call.
+        // Both arguments are integers and nothing is dereferenced.
+        #[allow(unsafe_code)]
+        let case_sensitive =
+            unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+        #[allow(clippy::unnecessary_cast)]
+        let raw = case_sensitive as i64;
+        super::case_probe::parse_pathconf_case_sensitive(raw)
     }
 
     /// The APFS comparison policy for this held directory. `fstatfs` must
@@ -26,12 +43,8 @@ impl StdDir {
         if self.filesystem_type().ok()?.as_str() != "apfs" {
             return None;
         }
-        // U2: the macOS APFS case query (FS-THREAT-MODEL §6).
-        // SAFETY: The fd is borrowed from the held File and live for the call.
-        // Both arguments are integers and nothing is dereferenced.
-        #[allow(unsafe_code)]
-        let case_sensitive =
-            unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
-        Some(ApfsNamePolicy::new(case_sensitive))
+        Some(ApfsNamePolicy::new(
+            self.pathconf_case_sensitive() == Some(true),
+        ))
     }
 }

@@ -115,3 +115,42 @@ pub(crate) fn before_subdir_open(parent: HandleIdentity, name: &OsStr) {
         probe(parent, name);
     }
 }
+
+/// A publication operation that can be faulted by destination name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WritePhase {
+    Write,
+    FileSync,
+    ParentSync,
+}
+
+thread_local! {
+    static WRITE_FAULT: std::cell::Cell<Option<(&'static str, WritePhase)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Inject one EIO in this thread. A write fault writes a prefix first.
+pub fn with_write_fault<T>(rel: &'static str, phase: WritePhase, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<(&'static str, WritePhase)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WRITE_FAULT.set(self.0);
+        }
+    }
+    let _reset = Reset(WRITE_FAULT.replace(Some((rel, phase))));
+    let result = run();
+    assert!(
+        WRITE_FAULT.get().is_none(),
+        "publication fault did not fire"
+    );
+    result
+}
+
+pub(crate) fn take_write_fault(rel: &str, phase: WritePhase) -> bool {
+    if WRITE_FAULT.get() == Some((rel, phase)) {
+        WRITE_FAULT.set(None);
+        true
+    } else {
+        false
+    }
+}

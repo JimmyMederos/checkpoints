@@ -227,6 +227,7 @@ fn target(target_ref: String) -> RestoreTarget {
         target_head: None,
         target_ref,
         scope: None,
+        resolved_scope: None,
     }
 }
 

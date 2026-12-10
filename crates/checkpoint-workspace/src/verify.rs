@@ -519,7 +519,18 @@ fn hash_files(
         if read != meta.len() || after != before {
             return Ok(None);
         }
-        let raw = hasher.finish().ok().map(|oid| oid.to_hex());
+        // sha1dc refuses input that carries a known SHA-1 collision attack.
+        // That is an answer about the file, not a reason to ask git
+        // instead: the workspace stays flagged.
+        let raw = match hasher.finish() {
+            Ok(oid) => Some(oid.to_hex()),
+            Err(err) => {
+                return Err(unreadable(
+                    rel,
+                    format!("its contents trip SHA-1 collision detection: {err}"),
+                ))
+            }
+        };
         // git's clean conversions leave these bytes as they are: no filter,
         // ident or working-tree-encoding, and either no CR for an
         // end-of-line rule to remove or a rule that keeps the CRs a blob

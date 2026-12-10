@@ -84,7 +84,7 @@ impl<'a> DeleteLookup<'a> {
             let observed = ObservedPaths::new(policy, listed.iter().map(String::as_str));
             return Self::Apfs { observed, listed };
         }
-        if authority.name_semantics().case_insensitive {
+        if authority.proven_case_insensitive() {
             let folded = deletes.iter().map(|row| fold_for_ntfs(&row.path)).collect();
             return Self::Folded(folded);
         }
@@ -125,7 +125,7 @@ impl<'a> SurvivingWrites<'a> {
         if let Some(policy) = authority.apfs_names() {
             return Self::Apfs(ObservedPaths::new(policy, writable));
         }
-        if authority.name_semantics().case_insensitive {
+        if authority.proven_case_insensitive() {
             let mut dirs = HashSet::new();
             for path in writable {
                 for (at, _) in path.match_indices('/') {
@@ -380,6 +380,7 @@ pub(crate) fn reverify_clearable_blocking_dirs(
 /// refuses immediately so nothing unrescued is ever touched.
 pub(crate) fn phase_remove_blocking_dirs(
     site: &Site<'_>,
+    intent: Option<&crate::describe::RestoreIntent>,
     dirs_to_remove: &[String],
 ) -> Result<Vec<String>, CheckpointError> {
     if dirs_to_remove.is_empty() {
@@ -413,6 +414,22 @@ pub(crate) fn phase_remove_blocking_dirs(
             }
             return Err(error);
         }
+        // THE CASE RULE, ASKED AT THE RMDIR (W24), as at every unlink.
+        crate::casefold_exec::refuse_live(
+            &crate::casefold_exec::LiveSite {
+                authority: site.authority,
+                resolve_with: &site.resolve_with,
+                recover: intent.map(|intent| (intent, site.control_dir)),
+            },
+            dir,
+            crate::casefold_exec::LivePoint::Path,
+            &|| {
+                format!(
+                    "the paths this abort deletes are deleted; {dir:?} and the entry it replaced \
+                     are as they were"
+                )
+            },
+        )?;
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
                 paths.record_husk_removal(dir);
@@ -474,12 +491,14 @@ mod tests {
                     target_head: None,
                     target_ref: "main".to_string(),
                     scope,
+                    resolved_scope: None,
                 },
                 rescue_id: None,
                 later_rescues: vec![],
                 attempt: 1,
                 durability_unconfirmed: false,
                 durability_dirs: None,
+                resolved_planned_paths: false,
             }),
         }
     }
@@ -578,7 +597,8 @@ mod tests {
         };
         // `a/already-gone` does not exist; Phase 4b skips ENOENT and still removes `a`.
         let removed =
-            phase_remove_blocking_dirs(&site, &["a/already-gone".into(), "a".into()]).unwrap();
+            phase_remove_blocking_dirs(&site, None, &["a/already-gone".into(), "a".into()])
+                .unwrap();
         assert_eq!(removed, vec!["a".to_string()]);
         assert!(!dir.join("a").exists());
         let _ = std::fs::remove_dir_all(&dir);

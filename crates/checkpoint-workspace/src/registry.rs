@@ -73,7 +73,9 @@ use checkpoint_format::{
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, GetrandomSource};
 
+mod git_exclude;
 mod ops;
+pub(crate) use git_exclude::exclude_marker_from_git;
 mod own;
 mod reclaim_lock;
 mod records;
@@ -753,7 +755,7 @@ pub struct AdoptOutcome {
     pub record: Record,
     pub kind: AdoptKind,
     /// `Some(true)`: the marker is excluded from git via the repository's
-    /// local exclude file. `Some(false)`: this is a git tree and that failed.
+    /// local exclude file. `Some(false)`: the exclusion could not be confirmed.
     /// `None`: not a git tree.
     pub git_excluded: Option<bool>,
 }
@@ -922,48 +924,6 @@ pub fn liveness(record: &Record) -> Liveness {
         path: path_state,
         marker,
     }
-}
-
-/// Keep the marker out of `git add -A`: append it to the repository's local
-/// `info/exclude` (never to a tracked `.gitignore`). Best effort.
-pub(crate) fn exclude_marker_from_git(tree: &Path) -> Option<bool> {
-    std::fs::symlink_metadata(tree.join(".git")).ok()?;
-    let attempt = || -> Option<()> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(tree)
-            .args(["rev-parse", "--git-path", "info/exclude"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(out.stdout).ok()?;
-        let path = tree.join(text.trim());
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
-        if current.lines().any(|l| l.trim() == MARKER_FILE) {
-            return Some(());
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok()?;
-        }
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()?;
-        let lead = if current.is_empty() || current.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        file.write_all(format!("{lead}{MARKER_FILE}\n").as_bytes())
-            .ok()
-    };
-    Some(attempt().is_some())
 }
 
 #[cfg(test)]

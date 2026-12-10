@@ -953,3 +953,30 @@ fn create_append_file_opens_exclusively_in_append_mode_and_refuses_links() {
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"keep");
     }
 }
+
+#[test]
+fn the_dir_chain_probe_visits_each_directory_once_in_one_walk() {
+    use crate::backend::DirSemanticsProbe;
+    let base = TempDir::new("chain");
+    std::fs::create_dir_all(base.path().join("a/b/c")).unwrap();
+    std::fs::write(base.path().join("a/file"), b"x").unwrap();
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let chain = |rel: &str| {
+        let mut seen: Vec<(String, bool)> = Vec::new();
+        root.probe_dir_chain(rel, &mut |dir, probe| {
+            seen.push((dir.to_string(), matches!(probe, DirSemanticsProbe::Dir(_))));
+            false
+        });
+        seen
+    };
+    let dirs = |seen: &[(String, bool)]| seen.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>();
+    let full = chain("a/b/c");
+    assert_eq!(dirs(&full), ["", "a", "a/b", "a/b/c"]);
+    assert!(full.iter().all(|(_, is_dir)| *is_dir));
+    // A missing or non-directory component ends the chain there.
+    let missing = chain("a/x/y");
+    assert_eq!(dirs(&missing), ["", "a", "a/x"]);
+    assert!(!missing[2].1);
+    assert_eq!(dirs(&chain("a/file/z")), ["", "a", "a/file"]);
+    assert_eq!(dirs(&chain("")), [""]);
+}

@@ -66,6 +66,7 @@ wherever `--store` points).
 | `objects/` | Created by writers. `objects/<hh>/<64-hex>` are loose objects; `objects/pack/<64-hex>.pack` are pack files (schema 2.x, §11). An absent object is `cas/missing-object` at read time, a verdict about that object and not a layout violation. |
 | `tmp/` | Created by writers. Orphan staging files are legal and swept by GC; never damage. |
 | `journal.jsonl` | LAZY. Absent = empty journal. An unreadable journal propagates; it never reads as empty. |
+| `journal-pending/<encoded-head>.json` | OPTIONAL. A save records its before and after head snapshots and a digest of the preceding journal row here before publishing the head. An unchanged retry uses it to repair the journal when the live snapshots and journal agree. |
 | `quarantine/` | LAZY. Created only after an actual quarantine. A reader MUST NOT require it. |
 | `lock.guard` | Long-lived, empty. Never renamed or removed. Its OS advisory lock (`flock` / `LockFileEx`) serialises changes to `lock.json`. Presence is never damage; absence is recreated on first use. |
 | `lock.json` | TRANSIENT. Absent or present (possibly stale or unreadable); presence is never damage. Reclaim rules are in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2. |
@@ -89,7 +90,14 @@ Rules:
 - L3. Object path `objects/<hh>/<64-hex>`, record path
   `records/<hh>/<64-hex>.json` (`<hh>` is the first two hex characters), head
   path `heads/<encodeURIComponent(name)>.json`.
-- L4. Staging names in `tmp/`: `<label>-<pid hex>-<8 random bytes hex>.tmp`.
+- L4. Staging names in `tmp/`: `<label>-<pid hex>-<8 random bytes hex>.tmp`,
+  plus temporary removal markers `marker.<target>.<pid hex>-<8 random bytes hex>.tmp`
+  (falling back to `marker-<pid hex>-<8 random bytes hex>.tmp` only if `<target>`
+  exceeds 200 bytes) written in `gc/<run>/removals/`, in `gc/<run>/head-removals/`
+  (GC rescue-head removals) and in `tmp/` (with
+  `<target>` = `swept-<pid hex>-<16 hex>.tmp`) while finishing a staged removal.
+  Test for the removal-marker name contract:
+  `fs/tests/public_contract.rs :: removal_marker_name_contract_is_exact`.
 - L5. A name at the store root that is not in the list above is an **unknown
   member**: reported by salvage as evidence, never damage and never an error.
   Tests: `salvage/tests/unknown_members.rs :: strays_in_the_store_root_are_reported_and_are_not_damage`,
@@ -106,22 +114,19 @@ The `tmp/` name shape (L4) is **[no test]**.
 
 ## 3. Schema-version rules
 
-Version gate: the **major** of a `schema_version` string is the integer before
-the first dot; a non-integer is an unknown major. Only the major is checked, so
-any `1.x` or `2.x` minor is accepted. **Format-locked.** Tests:
-`format/src/records.rs :: schema_major_matches_js_parse_int`,
-`unknown_schema_major_refuses_with_detail`;
-`format/src/config.rs :: unknown_schema_major_refuses`,
-`both_supported_majors_load_and_only_two_allows_packs`. Minor tolerance itself
-has no dedicated test **[no test]** beyond the two-majors test above.
+A schema version is a `major.minor` string with decimal digits in both
+components and a positive major. Any numeric minor of a supported major is
+accepted. A well-formed higher major is an unknown schema. A missing or
+malformed version in a record or store config is damage.
 
 ### 3.1 Records
 
 - `schema_version` is written as `"1.0"`; the supported major is 1.
-- An unknown major on read is refused `record/unknown-schema-major`. A record
-  with a missing or unparseable `schema_version` refuses the same way, not as a
-  structural error. Tests: `format/src/records.rs :: decode_refuses_malformed_and_unknown_schema`;
-  `salvage/tests/hostile.rs :: unknown_schema_major_is_refused_even_with_valid_hashes`.
+- A higher major is refused as `record/unknown-schema-major`. For a parsed
+  document with a malformed or missing version, the decoder refuses
+  `record/invalid-schema-version`. Tests in `format/src/records.rs` cover
+  schema refusal details. `integrity/tests/verify/evidence.rs` checks that
+  damage takes precedence when a store also has a future record.
 - An optional `message` key (a string, written by `ckpt save -m`; at most 1000
   characters, newlines allowed, control and invisible characters refused at the
   CLI). It is part of the record body, so it is covered by `id` and `integrity`
@@ -139,15 +144,13 @@ has no dedicated test **[no test]** beyond the two-majors test above.
 - `schema_version` is `"2.0"` for new stores; `"1.x"` and `"2.x"` both open.
   `record_schema_version` stays `"1.0"`. A store may hold packs if and only if
   its major is at least 2 (`StoreConfig::allows_packs`).
-- A major outside {1, 2} is refused `store/unknown-schema-major`, which is also
-  what an older binary says when it meets a 2.x store. Test:
-  `format/src/config.rs :: unknown_schema_major_refuses`.
-- A parseable but non-object `store.json` (array or scalar) degrades to
-  `store/unknown-schema-major` in the library's `decode_config`. The CLI and `init`
-  check first and report `store/config-unreadable` (§7.3 N4), so an operator never
-  sees the schema message for it. **[no test]** of the library behaviour alone.
-- An unparseable `store.json` is `store/config-unreadable`. Test:
-  `format/src/config.rs :: unreadable_config_refuses_with_cause`.
+- A well-formed major above 2 is refused as `store/unknown-schema-major`.
+  Verify reports `verify/unknown-store-schema` and exits 3. The decoder checks
+  for a future version before applying current integrity rules. Otherwise a
+  mismatched integrity hash is `store/config-tampered`, even if the version has
+  become invalid or disappeared.
+- Invalid JSON, a non-object value or an invalid version is refused as
+  `store/config-unreadable` if there is no integrity mismatch.
 - A config naming a different project or root than the one asked for refuses
   `store/foreign-store`. Test: `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
 - Optional, validated settings: `retention` and the workspace-rescue age
@@ -261,15 +264,30 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
 
 Fixed sizes: key 32 bytes, salt 16, nonce 12, tag 16, all base64. Cipher
 AES-256-GCM; key derivation HKDF-SHA256 with info
-`"checkpoint-engine/env/v1|<captureId>|<scope>|<name>"`; additional data is the
+`"checkpoint-engine/env/v<version>|<label>"`. Additional data is the
 canonical bytes of `{key_id, key_version, label, salt}`. A truncated tag is
-`env/envelope-malformed`, never a reduced-strength accept. **Format-locked.**
+`env/envelope-malformed`, never a reduced-strength accept.
+
+- An envelope with no `label_version` field uses version 1 and the original
+  `<captureId>|<scope>|<name>` label, including in existing stores whose
+  labels already contain a pipe in one of the components.
+- New envelopes with a pipe in any of the three components carry
+  `label_version: 2`. Their label is the canonical JSON array
+  `[captureId, scope, name]` of component strings. Each string keeps its own
+  boundary. Pipe-free components still use version 1.
+  When the key is available, older versions of ckpt report
+  `env/authentication-failed` when they read a version 2 envelope, which
+  their verifier classifies as damage, an accepted compatibility limitation
+  before 0.1.0. Without the key, an older `ckpt verify` reports `cannot-tell`.
+
 Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the_wire_spec`,
 `seal_then_open_roundtrips`, `every_seal_gets_a_fresh_salt_and_nonce`,
 `malformed_field_sizes_are_key_errors`;
 `integrity/tests/crypto_seal.rs :: js_corpus_envelopes_open_in_rust`,
 `truncated_tag_is_malformed_never_reduced_strength_accept`,
-`short_kdf_salt_and_wrong_length_keys_refuse_exactly`.
+`short_kdf_salt_and_wrong_length_keys_refuse_exactly`,
+`delimiter_in_a_label_component_cannot_change_its_boundary`;
+`store/tests/save_journey.rs :: opens_a_v1_env_store_written_before_label_versioning`.
 
 The passphrase stretch's cost parameters (`settings.env_key_kdf.{N, r, p}`)
 are read from `store.json` and range-checked before any derivation, with the
@@ -297,8 +315,8 @@ came by, as further candidate master keys through the same HKDF and pinned-tag
 AES-256-GCM check, per envelope, derived lazily and once per command, and the
 reader warns. A candidate that needs scrypt is skipped when the stored cost
 parameters exceed the defaults. `CHECKPOINT_NO_LEGACY_KEYS=1` turns the trial
-off. No envelope field changes, and a key no candidate authenticates is still
-damage (§7.1).
+off. The fallback works with both label versions. A key no candidate
+authenticates is still damage (§7.1).
 Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base64_then_scrypt`,
 `each_input_has_at_most_one_retired_reading_that_differs`,
 `a_fallback_key_is_asked_for_only_after_the_first_fails`,
@@ -971,10 +989,16 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
   with a witnessed no-replace rename. Receipts stay per object; `gc/<run>/packs.jsonl`
   also records each replaced pack's `dropped` blob hashes so recovery after a
-  crash between truncating an old pack and writing `swept.jsonl`
+  crash between finishing an old pack's staged removal (atomically swapping an
+  attributable 0-byte marker `marker.<target>.<pid hex>-<16 hex>.tmp` over it,
+  never modifying the removed inode's bytes) and writing `swept.jsonl`
   (`gc:pack-old-removed-rows-unwritten`) reconciles the missing `swept.jsonl`
   rows for dropped objects no longer on disk before the run is closed or pruned
-  into `gc/receipt-overflow.jsonl`. A survivor that
+  into `gc/receipt-overflow.jsonl`. A leftover non-empty attributable marker in
+  `gc/<run>/removals/` is accepted only when its `<target>` belongs to that
+  run's expected transitions and its bytes match `<target>`'s content address;
+  when `<target>` itself is absent, recovery restores (or, for a body-damaged
+  pack, salvages) it. A survivor that
   fails its re-hash refuses the sweep with nothing removed. Recovery puts a
   stranded old pack back after validating that its name equals its index hash
   and that its body keeps the index's commitments (every entry header, every

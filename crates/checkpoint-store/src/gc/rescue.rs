@@ -48,6 +48,7 @@ use checkpoint_format::{
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::heads::CurrentHead;
+use checkpoint_history::reachability::validate_restore_intent_roots;
 use checkpoint_history::StoreReader;
 
 mod execute;
@@ -126,6 +127,9 @@ pub(crate) struct Skipped {
 pub(crate) struct RescueOutcome {
     pub closed: Vec<(String, String)>,
     pub skipped: Vec<Skipped>,
+    /// Planned heads left for a later run because this run's receipt budget
+    /// was full.
+    pub deferred: Vec<(String, String)>,
 }
 
 fn head_rel(name: &str) -> Result<String, CheckpointError> {
@@ -140,6 +144,19 @@ fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// that exists and cannot be read propagates: `roots` would refuse the same
 /// store, and a plan made blind to it could close the restore's way back.
 fn intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, CheckpointError> {
+    read_intent_rescue_heads(authority).map_err(|error| {
+        super::cannot_assess(
+            "refusing to plan a collection with an unreadable restore intent",
+            "restore-intent-unreadable".to_string(),
+            JsonObject::from([
+                ("code", JsonValue::from(error.code)),
+                ("detail", JsonValue::Object(error.detail)),
+            ]),
+        )
+    })
+}
+
+fn read_intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, CheckpointError> {
     // The same read limit `roots` and the restore verbs apply, so a raised
     // `CHECKPOINT_RS_BUDGET_OVERRIDES` reaches this read too.
     let budget = checkpoint_fs::budget::BudgetPolicy::from_env()?.apply(ByteBudget::RESTORE_INTENT);
@@ -154,6 +171,13 @@ fn intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, Che
         )
     })?;
     let intent = parse_json(text)?;
+    validate_restore_intent_roots(&intent).map_err(|field| {
+        refusal(
+            "gc/cannot-assess",
+            format!("cannot read restore intent root evidence from {field}"),
+            JsonObject::from([("field", JsonValue::from(field))]),
+        )
+    })?;
     let mut heads: Vec<String> = intent
         .as_object()
         .and_then(|object| object.get("rescue_head"))
@@ -348,7 +372,8 @@ pub(crate) fn plan_with_pins(
                 });
                 continue;
             };
-            if now_ms - since > workspace_days as f64 * DAY_MS {
+            let age = now_ms - since;
+            if age.is_finite() && age > workspace_days as f64 * DAY_MS {
                 aged.push(CloseCandidate {
                     name: name.to_string(),
                     checkpoint_id: checkpoint_id.to_string(),

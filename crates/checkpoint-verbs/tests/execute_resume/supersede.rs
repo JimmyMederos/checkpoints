@@ -52,12 +52,14 @@ fn lineage() -> Lineage {
             target_head: Some("main".into()),
             target_ref: "main".into(),
             scope: None,
+            resolved_scope: None,
         },
         rescue_id: Some("0".repeat(64)),
         later_rescues: vec![],
         attempt: 1,
         durability_unconfirmed: false,
         durability_dirs: None,
+        resolved_planned_paths: false,
     }
 }
 
@@ -127,7 +129,7 @@ fn the_lineage_round_trips_and_a_damaged_one_makes_the_record_unreadable() {
     for (from, to) in [
         ("\"verb\": \"load\"", "\"verb\": \"bogus\""),
         ("\"attempt\": 1", "\"attempt\": 0"),
-        ("\"scope\": null", "\"scope\": [\"a.txt\"]"),
+        ("\"scope\": null", "\"scope\": [\"../a.txt\"]"),
         ("\"target_id\"", "\"target_idx\""),
     ] {
         assert!(good.contains(from), "{from}");

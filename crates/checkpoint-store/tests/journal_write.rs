@@ -93,6 +93,34 @@ fn field<'a>(row: &'a checkpoint_format::JsonValue, key: &str) -> &'a checkpoint
     row.as_object().unwrap().get(key).unwrap()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retry_after_append_parent_sync_failure_writes_only_once() {
+    use checkpoint_fs::{directory_sync_test, PlatformRootedDir};
+
+    let root = TempRoot::new("append-sync");
+    let parent = root.path().join("nested");
+    std::fs::create_dir(&parent).unwrap();
+    let parent_id = PlatformRootedDir::open(&parent).unwrap().identity();
+    let authority = PlatformRootedDir::open(root.path()).unwrap();
+    let rel = "nested/journal.jsonl";
+    for (sync, bytes, expected) in [
+        (false, b"first\n".as_slice(), b"first\n".as_slice()),
+        (true, b"second\n", b"first\nsecond\n"),
+    ] {
+        let hook = directory_sync_test::observe(move |id| {
+            if id == parent_id {
+                return Err(std::io::Error::other("append parent sync failed"));
+            }
+            Ok(())
+        });
+        authority.append_regular_file(rel, bytes, sync).unwrap_err();
+        drop(hook);
+        authority.append_regular_file(rel, bytes, sync).unwrap();
+        assert_eq!(std::fs::read(root.path().join(rel)).unwrap(), expected);
+    }
+}
+
 // -- append basics -----------------------------------------------------------
 
 #[test]

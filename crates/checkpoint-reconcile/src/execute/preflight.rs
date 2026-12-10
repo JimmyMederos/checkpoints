@@ -294,11 +294,12 @@ pub(super) fn refuse_if_blocked_for(
     announcement: &Announcement,
     aborting: bool,
 ) -> Result<(), CheckpointError> {
-    // Case-insensitive where the destination filesystem says so (NTFS on
-    // Windows; FAT, exFAT, SMB, NTFS or a casefold root on Linux: W24).
+    // Case-insensitive where the whole destination volume is proven to fold
+    // (NTFS on Windows; FAT, exFAT, SMB or NTFS on Linux: W24). A folding
+    // directory on a per-directory casefold filesystem refused the plan.
     let known = known_refusals_for(
         announcement,
-        authority.name_semantics().case_insensitive,
+        authority.proven_case_insensitive(),
         authority.apfs_names(),
         aborting,
     );
