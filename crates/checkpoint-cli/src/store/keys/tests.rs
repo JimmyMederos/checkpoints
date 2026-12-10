@@ -122,7 +122,7 @@ fn scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback() {
     let stretched = |text: &str| stretch(text, &config).unwrap();
     let key_b64 = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
     let file = |text: &str| {
-        KeyInput::File(text.as_bytes().to_vec())
+        KeyInput::File(Zeroizing::new(text.as_bytes().to_vec()))
             .derive(&config)
             .unwrap()
             .unwrap()
@@ -201,7 +201,7 @@ fn a_wrong_binary_key_file_runs_no_scrypt() {
     let config = cheap_kdf_config();
     let mut raw = vec![0xA5u8; 32];
     raw[0] = 0xFF;
-    let provider = KeyInput::File(raw)
+    let provider = KeyInput::File(Zeroizing::new(raw))
         .derive_with(&config, true)
         .unwrap()
         .unwrap();
@@ -210,7 +210,7 @@ fn a_wrong_binary_key_file_runs_no_scrypt() {
 
     // A text 32-byte key file still gets the old environment reading
     // (the same text may have been sealed through the variable).
-    let provider = KeyInput::File(b"0123456789abcdef0123456789abcdef".to_vec())
+    let provider = KeyInput::File(Zeroizing::new(b"0123456789abcdef0123456789abcdef".to_vec()))
         .derive_with(&config, true)
         .unwrap()
         .unwrap();

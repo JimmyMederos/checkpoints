@@ -3,6 +3,7 @@ name = "checkpoint-fs"
 description = "Rooted, capability-scoped filesystem authority: containment, no-follow, bounded streaming, atomic publication"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
@@ -55,6 +56,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Kernel",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

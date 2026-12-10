@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use super::owner::stamp_payload;
 use super::*;
 
 struct TempRoot(PathBuf);
@@ -81,6 +82,26 @@ fn acquire_release_round_trip_and_double_acquire_is_held() {
 }
 
 #[test]
+fn dropping_a_held_lock_releases_it_during_unwind() {
+    let root = TempRoot::new("drop-release");
+    let unwind = std::panic::catch_unwind(|| {
+        let mut lock = StoreLock::new(root.path()).unwrap();
+        lock.acquire("holder").unwrap();
+        assert!(lock.file().exists());
+        std::panic::panic_any("simulated panic while holding the lock");
+    });
+    assert_eq!(
+        unwind.unwrap_err().downcast_ref::<&str>(),
+        Some(&"simulated panic while holding the lock")
+    );
+    assert!(!root.path().join(LOCK_FILE).exists());
+    let mut next = StoreLock::new(root.path()).unwrap();
+    next.acquire("next").unwrap();
+    drop(next);
+    assert!(!root.path().join(LOCK_FILE).exists());
+}
+
+#[test]
 fn foreign_host_is_refused_regardless_of_pid_liveness() {
     let root = TempRoot::new("foreign");
     for pid in [i64::from(std::process::id()), 0x7FFF_FFF0] {
@@ -143,11 +164,7 @@ fn dead_local_pid_reclaims_loudly_but_live_pid_never() {
         command: "dead".into(),
         started_at: "2020-01-01T00:00:00.000Z".into(),
     };
-    std::fs::write(
-        root.path().join(LOCK_FILE),
-        stamp.canonical_bytes().unwrap(),
-    )
-    .unwrap();
+    std::fs::write(root.path().join(LOCK_FILE), stamp_payload(&stamp).unwrap()).unwrap();
     let mut reclaimer = StoreLock::new(root.path()).unwrap();
     reclaimer.acquire("after-death").unwrap();
     let notice = reclaimer
@@ -237,6 +254,24 @@ fn a_local_stamp_without_a_pid_is_unreadable_and_waits_out_the_grace() {
         .iter()
         .any(|notice| notice.kind == "unreadable-lock-reclaimed"));
     assert!(late.release().unwrap());
+}
+
+#[test]
+fn a_foreign_machine_with_no_pid_is_held_after_the_grace() {
+    let root = TempRoot::new("no-pid-foreign-machine");
+    let mut lock = StoreLock::new(root.path())
+        .unwrap()
+        .with_host("this-host")
+        .with_unreadable_grace_ms(0);
+    let bytes = br#"{"host":"this-host","machine_id":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#;
+    std::fs::write(lock.file(), bytes).unwrap();
+    let error = lock.acquire("contender").unwrap_err();
+    assert_eq!(error.code, "lock/held");
+    assert_eq!(
+        error.detail.get("reason"),
+        Some(&JsonValue::from("foreign-host"))
+    );
+    assert_eq!(std::fs::read(lock.file()).unwrap(), bytes);
 }
 
 #[test]
@@ -499,13 +534,12 @@ fn reclaiming_a_hard_linked_lock_preserves_project_bytes() {
         if mode == "history" {
             lock.authority = Some(authority);
         }
-        let stamp = LockStamp {
+        let stamp = stamp_payload(&LockStamp {
             pid: 0x7fff_fff0,
             host: lock.host().to_owned(),
             command: "dead".into(),
             started_at: "2020-01-01T00:00:00.000Z".into(),
-        }
-        .canonical_bytes()
+        })
         .unwrap();
         let project_file = root.path().join("project-file");
         std::fs::write(&project_file, &stamp).unwrap();
@@ -547,6 +581,8 @@ mod procfs {
     use super::*;
 
     const NS: &str = "pid:[4026531836]";
+    const BOOT: &str = "a1234567-1234-4000-8000-000000000001";
+    const OTHER_BOOT: &str = "b1234567-1234-4000-8000-000000000001";
 
     struct Built {
         proc: Procfs,
@@ -558,7 +594,6 @@ mod procfs {
         sees_itself: bool,
         hidepid: Option<&'static str>, // None: no mountinfo line at all
         namespace: Option<&'static str>,
-        nspid: Option<&'static str>, // the NSpid line's values
         boot_id: Option<&'static str>,
         /// (pid, start time) of live processes.
         live: Vec<(i64, &'static str)>,
@@ -572,8 +607,7 @@ mod procfs {
                 sees_itself: true,
                 hidepid: Some("0"),
                 namespace: Some(NS),
-                nspid: Some("100"),
-                boot_id: Some("boot-A"),
+                boot_id: Some(BOOT),
                 live: vec![(500, "7000")],
             }
         }
@@ -593,13 +627,6 @@ mod procfs {
                         &root,
                         "self/mountinfo",
                         &format!("36 35 0:31 / /proc rw,nosuid shared:5 - proc proc rw,hidepid={hidepid}\n"),
-                    );
-                }
-                if let Some(nspid) = self.nspid {
-                    write(
-                        &root,
-                        "self/status",
-                        &format!("Name:\tckpt\nNSpid:\t{nspid}\n"),
                     );
                 }
                 if let Some(ns) = self.namespace {
@@ -639,20 +666,25 @@ mod procfs {
             pid_start: start.map(str::to_string),
             pid_ns: ns.map(str::to_string),
             boot_id: boot.map(str::to_string),
+            machine_id: super::super::owner::MachineStamp::Legacy,
             unreadable: false,
         }
     }
 
     #[test]
     fn a_missing_pid_is_dead_only_when_proc_is_visible_unhidden_and_the_namespace_is_ours() {
-        let dead = owner(999, Some(NS), None, None);
+        let dead = owner(999, Some(NS), None, Some(BOOT));
         // The baseline: everything lines up, so the missing entry proves it.
-        assert!(owner_provably_dead_in(&Fake::host().build("a").proc, &dead));
+        assert!(owner_provably_dead_in(
+            &Fake::host().build("a").proc,
+            &dead,
+            None
+        ));
 
         // No /proc of our own (a chroot or sandbox): every pid looks absent.
         let mut f = Fake::host();
         f.sees_itself = false;
-        assert!(!owner_provably_dead_in(&f.build("b").proc, &dead));
+        assert!(!owner_provably_dead_in(&f.build("b").proc, &dead, None));
 
         // hidepid hides other users' live processes; it, or an unreadable
         // mount table, leaves "absent" unproven.
@@ -660,80 +692,101 @@ mod procfs {
             let mut f = Fake::host();
             f.hidepid = Some(hidepid);
             assert!(
-                !owner_provably_dead_in(&f.build("c").proc, &dead),
+                !owner_provably_dead_in(&f.build("c").proc, &dead, None),
                 "hidepid={hidepid}"
             );
         }
         let mut f = Fake::host();
         f.hidepid = None;
         assert!(
-            !owner_provably_dead_in(&f.build("d").proc, &dead),
+            !owner_provably_dead_in(&f.build("d").proc, &dead, None),
             "no mount line"
         );
 
         // Our own namespace unknown, or the stamp's different.
         let mut f = Fake::host();
         f.namespace = None;
-        assert!(!owner_provably_dead_in(&f.build("e").proc, &dead));
-        let elsewhere = owner(999, Some("pid:[4026539999]"), None, None);
+        assert!(!owner_provably_dead_in(&f.build("e").proc, &dead, None));
+        let elsewhere = owner(999, Some("pid:[4026539999]"), None, Some(BOOT));
         assert!(!owner_provably_dead_in(
             &Fake::host().build("f").proc,
-            &elsewhere
+            &elsewhere,
+            None
         ));
     }
 
     #[test]
-    fn a_stamp_without_a_namespace_is_dead_only_in_the_hosts_initial_namespace() {
-        let legacy = owner(999, None, None, None);
-        // One NSpid entry: no outer namespace, so /proc is the host's.
-        assert!(owner_provably_dead_in(
-            &Fake::host().build("g").proc,
-            &legacy
+    fn a_stamp_without_a_namespace_cannot_be_probed() {
+        let owner = owner(999, None, None, Some(BOOT));
+        assert!(!owner_provably_dead_in(
+            &Fake::host().build("no-namespace").proc,
+            &owner,
+            None
         ));
-        // Two: we are inside a container; the stamp may come from outside it.
-        let mut f = Fake::host();
-        f.nspid = Some("100\t1");
-        assert!(!owner_provably_dead_in(&f.build("h").proc, &legacy));
-        // NSpid not stated (old kernel): unknown, alive.
-        let mut f = Fake::host();
-        f.nspid = None;
-        assert!(!owner_provably_dead_in(&f.build("i").proc, &legacy));
     }
 
     #[test]
     fn a_live_pid_is_the_holder_unless_its_start_time_differs() {
-        let same = owner(500, Some(NS), Some("7000"), None);
-        let reused = owner(500, Some(NS), Some("1"), None);
-        let unrecorded = owner(500, Some(NS), None, None);
+        let same = owner(500, Some(NS), Some("7000"), Some(BOOT));
+        let reused = owner(500, Some(NS), Some("1"), Some(BOOT));
+        let unrecorded = owner(500, Some(NS), None, Some(BOOT));
         let built = Fake::host().build("j");
         let proc = &built.proc;
-        assert!(!owner_provably_dead_in(proc, &same));
-        assert!(owner_provably_dead_in(proc, &reused));
-        assert!(!owner_provably_dead_in(proc, &unrecorded));
+        assert!(!owner_provably_dead_in(proc, &same, None));
+        assert!(owner_provably_dead_in(proc, &reused, None));
+        assert!(!owner_provably_dead_in(proc, &unrecorded, None));
     }
 
     #[test]
-    fn another_boot_proves_death_and_the_same_boot_proves_nothing() {
-        // A live pid, right start time, right namespace: only the boot differs.
-        let old_boot = owner(500, Some(NS), Some("7000"), Some("boot-OLD"));
-        assert!(owner_provably_dead_in(
-            &Fake::host().build("k").proc,
-            &old_boot
-        ));
-        // It proves death even where /proc could not say anything else.
-        let mut f = Fake::host();
-        f.sees_itself = false;
-        f.boot_id = Some("boot-A");
-        assert!(owner_provably_dead_in(&f.build("l").proc, &old_boot));
-        // The same boot: judged like any other stamp.
-        let same_boot = owner(500, Some(NS), Some("7000"), Some("boot-A"));
-        assert!(!owner_provably_dead_in(
-            &Fake::host().build("m").proc,
-            &same_boot
-        ));
-        // Our boot unknown: no claim.
+    fn procfs_boot_id_matches_a_normalized_stamp() {
+        let mut fake = Fake::host();
+        fake.boot_id = Some("A1234567-1234-4000-8000-000000000001");
+        let built = fake.build("uppercase-boot");
+        let dead = owner(999, Some(NS), None, Some(BOOT));
+        assert!(owner_provably_dead_in(&built.proc, &dead, None));
+    }
+
+    #[test]
+    fn machine_id_must_match_when_the_stamp_contains_one() {
+        let built = Fake::host().build("machine");
+        let digest = "a".repeat(64);
+        let payload = |machine_field: &str| {
+            format!(
+                r#"{{"pid":999,"host":"h","pid_ns":"{NS}","boot_id":"{BOOT}",{machine_field}}}"#
+            )
+        };
+        let owner = parse_stamp(payload(&format!(r#""machine_id":"{digest}""#)).as_bytes());
+        assert!(owner_provably_dead_in(&built.proc, &owner, Some(&digest)));
+        assert!(!owner_provably_dead_in(&built.proc, &owner, None));
+        for value in ["null", "7", r#""""#] {
+            let malformed = parse_stamp(payload(&format!(r#""machine_id":{value}"#)).as_bytes());
+            assert!(matches!(
+                malformed.machine_id,
+                super::super::owner::MachineStamp::Invalid
+            ));
+            assert!(!owner_provably_dead_in(
+                &built.proc,
+                &malformed,
+                Some(&digest)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_pid_can_only_be_judged_in_the_boot_that_stamped_it() {
+        let built = Fake::host().build("boot");
+        for boot in [None, Some(OTHER_BOOT)] {
+            let other = owner(999, Some(NS), None, boot);
+            assert!(!owner_provably_dead_in(&built.proc, &other, None));
+        }
+        let same = owner(999, Some(NS), None, Some(BOOT));
+        assert!(owner_provably_dead_in(&built.proc, &same, None));
         let mut f = Fake::host();
         f.boot_id = None;
-        assert!(!owner_provably_dead_in(&f.build("n").proc, &same_boot));
+        assert!(!owner_provably_dead_in(
+            &f.build("no-boot").proc,
+            &same,
+            None
+        ));
     }
 }
