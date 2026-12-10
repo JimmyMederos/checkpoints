@@ -554,3 +554,27 @@ fn an_exclusive_claim_can_describe_the_file_it_just_created() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn append_refuses_a_regular_file_with_an_outside_hard_link() {
+    let tmp = TempDir::new("append-hardlink");
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::write(&outside, b"original").unwrap();
+    std::fs::hard_link(&outside, root.join("log")).unwrap();
+    let authority = WinRootedDir::open(&root).unwrap();
+
+    assert_eq!(
+        authority.check_append_target("log").unwrap_err().code,
+        "fs/type-mismatch"
+    );
+    assert_eq!(
+        authority
+            .append_regular_file("log", b"extra", true)
+            .unwrap_err()
+            .code,
+        "fs/type-mismatch"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+}
