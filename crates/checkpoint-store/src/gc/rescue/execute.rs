@@ -75,7 +75,7 @@ pub(crate) fn close(
     store: &StoreReader,
     run: &str,
     plan: &RescuePlan,
-    now: fn() -> f64,
+    now: f64,
 ) -> Result<RescueOutcome, CheckpointError> {
     let mut outcome = RescueOutcome::default();
     if plan.close.is_empty() {
@@ -109,7 +109,7 @@ pub(crate) fn close(
         append_row(
             authority,
             &heads_rel,
-            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now()),
+            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now),
         )?;
         match verdict {
             Ok(()) => outcome

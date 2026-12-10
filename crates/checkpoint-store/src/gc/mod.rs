@@ -103,6 +103,9 @@ fn check_clock(now: f64) -> Result<(), CheckpointError> {
 /// rather than leaking the reader's own refusal; the original is kept in the
 /// detail.
 fn rescue_cannot_assess(error: CheckpointError) -> CheckpointError {
+    if error.code == "gc/cannot-assess" {
+        return error;
+    }
     cannot_assess(
         "refusing to plan a collection: the rescue heads could not be assessed",
         error.message.clone(),
@@ -171,13 +174,14 @@ fn mark_and_plan(
     project_id: Option<&str>,
     closing_heads: &[String],
     pins: &crate::broker_pins::PinSnapshot,
+    now: f64,
 ) -> Result<MarkPlan, CheckpointError> {
     authority.revalidate_binding()?;
     crate::seam::pause_point("gc:authority-opened-before-mark");
     validate_store_config(root, &authority, project_id)?;
     let store = StoreReader::from_authority(root, &authority)?;
     let found = store
-        .roots_closing(now_ms(), closing_heads)
+        .roots_closing(now, closing_heads)
         .map_err(|error| error.into_checkpoint("enumerate collection roots"))?;
     let mut collected = match found {
         WalkOutcome::Complete(found) => found,
@@ -206,14 +210,7 @@ fn mark_and_plan(
     };
     authority.revalidate_binding()?;
     crate::seam::pause_point("gc:marked-before-plan");
-    let plan = plan::build(
-        &authority,
-        root,
-        &marked,
-        collected.journal,
-        now_ms,
-        DEFAULT_GRACE_MS,
-    )?;
+    let plan = plan::build(&authority, root, &marked, collected.journal, now)?;
     authority.revalidate_binding()?;
     Ok(MarkPlan {
         marked,
@@ -225,6 +222,7 @@ fn mark_and_plan(
 fn preview(
     request: &GcRequest,
     authority: PlatformRootedDir,
+    now: f64,
 ) -> Result<GcOutcome, CheckpointError> {
     let (rescue_plan, pins) = {
         let config =
@@ -234,15 +232,9 @@ fn preview(
         let limit = config.max_rescue_heads(&root_text)?;
         let days = config.workspace_rescue_days(&root_text)?;
         let store = StoreReader::from_authority(&request.root, &authority)?;
-        let plan = rescue::plan_with_pins(
-            &authority,
-            &store,
-            limit,
-            days,
-            now_ms(),
-            &pins.checkpoint_ids,
-        )
-        .map_err(rescue_cannot_assess)?;
+        let plan =
+            rescue::plan_with_pins(&authority, &store, limit, days, now, &pins.checkpoint_ids)
+                .map_err(rescue_cannot_assess)?;
         (plan, pins)
     };
     // The preview marks AS IF the planned heads were closed, so what it
@@ -252,7 +244,7 @@ fn preview(
         .iter()
         .map(|row| row.name.clone())
         .collect();
-    let stale_tmp = tmp_sweep::find(&authority, now_ms());
+    let stale_tmp = tmp_sweep::find(&authority, now);
     let post_authority = authority.try_clone()?;
     let plan = mark_and_plan(
         &request.root,
@@ -260,6 +252,7 @@ fn preview(
         request.project_id.as_deref(),
         &closing,
         &pins,
+        now,
     )?
     .plan;
     // Preview remains read-only, including lock bookkeeping. Refuse rather
@@ -315,9 +308,10 @@ fn preview(
 
 /// Plan or execute one collection through the canonical store owner.
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
-    check_clock(now_ms())?;
     if !request.consented {
-        return preview(&request, PlatformRootedDir::open(&request.root)?);
+        let now = now_ms();
+        check_clock(now)?;
+        return preview(&request, PlatformRootedDir::open(&request.root)?, now);
     }
 
     let authority = PlatformRootedDir::open(&request.root)?;
@@ -339,7 +333,8 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
     with_lock_on_authority(&request.root, &authority, "gc", |_lock| {
         authority.revalidate_binding()?;
         crate::seam::pause_point("gc:lock-bound-before-mark");
-        check_clock(now_ms())?;
+        let now = now_ms();
+        check_clock(now)?;
         // Validate compatibility, ownership and GC policy under the lock,
         // before even interpreting pending receipts. Recovery can publish
         // stranded content; an eventual refusal must not come after that.
@@ -350,31 +345,22 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let limit = config.max_rescue_heads(&root_text)?;
         let days = config.workspace_rescue_days(&root_text)?;
         let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
+        let store = StoreReader::from_authority(&request.root, &authority)?;
+        let rescue_plan =
+            rescue::plan_with_pins(&authority, &store, limit, days, now, &pins.checkpoint_ids)
+                .map_err(rescue_cannot_assess)?;
         let pending = receipts::pending_runs(&authority)?;
         #[cfg(unix)]
         if !pending.is_empty() {
             receipts::sync_receipt_parents(&authority)?;
         }
-        let salvaged_packs = receipts::recover_pending_transitions(&authority, &pending, now_ms())?;
-        let run = receipts::new_run_id(now_ms())?;
+        let salvaged_packs = receipts::recover_pending_transitions(&authority, &pending, now)?;
+        let run = receipts::new_run_id(now)?;
         receipts::assert_run_free(&authority, &run)?;
         // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads
         // that actually exist (see the `rescue` module doc for why).
-        let (rescue_plan, rescue_outcome) = {
-            let store = StoreReader::from_authority(&request.root, &authority)?;
-            rescue::reconcile_pending(&authority, &pending, now_ms())?;
-            let rescue_plan = rescue::plan_with_pins(
-                &authority,
-                &store,
-                limit,
-                days,
-                now_ms(),
-                &pins.checkpoint_ids,
-            )
-            .map_err(rescue_cannot_assess)?;
-            let closed = rescue::close(&authority, &store, &run, &rescue_plan, now_ms)?;
-            (rescue_plan, closed)
-        };
+        rescue::reconcile_pending(&authority, &pending, now)?;
+        let rescue_outcome = rescue::close(&authority, &store, &run, &rescue_plan, now)?;
         let MarkPlan {
             marked,
             mut plan,
@@ -385,6 +371,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             request.project_id.as_deref(),
             &[],
             &pins,
+            now,
         )?;
         crate::seam::pause_point("gc:planned-before-receipts");
         let resurrected = receipts::resurrected(&pending, &marked);
@@ -394,16 +381,16 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             &run,
             &mut plan,
             &resurrected,
-            now_ms,
+            || now,
         )?;
         for old in &pending {
-            receipts::close_pending(&authority, old, &run, now_ms())?;
+            receipts::close_pending(&authority, old, &run, now)?;
         }
         // Receipt retention runs only after the sweep and every pending run
         // are closed, so the newest finished runs it keeps include this one.
-        let pruned = prune::prune(&authority, now_ms)?;
+        let pruned = prune::prune(&authority, now)?;
         // Leftovers of crashed saves; housekeeping, never a failure.
-        let cleaned = tmp_sweep::sweep(&authority, tmp_sweep::find(&authority, now_ms()))?;
+        let cleaned = tmp_sweep::sweep(&authority, tmp_sweep::find(&authority, now))?;
         let mut sweep = sweep;
         sweep.set("receipt_retention", prune::payload(&pruned));
         let mut payload = plan.payload();

@@ -151,40 +151,18 @@ mod imp {
         None
     }
 
-    fn dead_pid() -> u32 {
-        let mut child = Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
-    }
-
-    /// The hostname the lock code stamps: the kernel's on Linux, `uname`'s
-    /// node name elsewhere.
-    #[cfg(target_os = "linux")]
-    fn hostname() -> String {
-        std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .unwrap()
-            .trim()
-            .to_string()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn hostname() -> String {
-        checkpoint_fs::process::host_node_name().expect("uname gives a node name")
-    }
-
     fn takeover_never_makes_two_holders() -> Result<(), String> {
         let run = Run::new();
-        // A lock whose owner is dead: every waiter will judge it stale.
-        std::fs::write(
-            run.root.join("lock.json"),
-            format!(
-                "{{\"command\":\"gone\",\"host\":\"{}\",\"pid\":{},\"started_at\":\"2026-10-21T00:00:00.000Z\"}}",
-                hostname(),
-                dead_pid()
-            ),
-        )
-        .unwrap();
+        let mut original = run.spawn("original", false);
+        let held = run.wait_for("original holder", Duration::from_secs(10), |r| {
+            r.held("original")
+        });
+        original.kill().unwrap();
+        original.wait().unwrap();
+        if !held {
+            return Err("original holder never acquired the lock".into());
+        }
+        std::fs::write(&run.log, "").unwrap();
 
         // B judges it stale, passes the identity check, and stops before the rename.
         let mut b = run.spawn("b", true);
