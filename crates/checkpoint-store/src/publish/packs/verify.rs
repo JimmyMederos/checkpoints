@@ -33,6 +33,7 @@ pub(crate) struct FlushFailure {
 }
 
 impl FlushFailure {
+    #[cfg(unix)]
     fn from_io(error: &std::io::Error) -> Self {
         FlushFailure {
             code: checkpoint_format::os_code::os_code(error),
