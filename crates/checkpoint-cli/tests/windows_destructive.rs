@@ -578,9 +578,10 @@ fn gc_leaves_an_object_held_open_without_sharing_whole() {
 }
 
 /// Hazard W3. The same object held open the way every ordinary reader holds
-/// one (share-delete included): the name is freed at once and gc finishes. (gc
-/// truncates a removed object before it unlinks it, on every platform, so the
-/// holder reads an empty file, not a half-deleted one.)
+/// one (share-delete included): the name is freed at once and gc finishes,
+/// while the open handle keeps reading the original intact bytes (H185: gc
+/// swaps a fresh 0-byte marker over the staged name and unlinks the displaced
+/// handle with POSIX semantics without truncating its inode).
 #[test]
 fn gc_unlinks_an_object_that_a_reader_has_open() {
     let scratch = Scratch::new("gc-reader");
@@ -590,7 +591,7 @@ fn gc_unlinks_an_object_that_a_reader_has_open() {
     assert!(!blob.exists());
     let mut text = String::new();
     std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
-    assert_eq!(text, "");
+    assert_eq!(text, "orphan blob\n");
 }
 
 // ---------------------------------------------------------------------------

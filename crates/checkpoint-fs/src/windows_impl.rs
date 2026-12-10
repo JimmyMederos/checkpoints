@@ -101,11 +101,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
-    SYNCHRONIZE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -435,6 +435,8 @@ fn nt_open_unchecked(
 
 #[path = "windows_impl/handle_path.rs"]
 mod handle_path;
+#[path = "windows_impl/replace.rs"]
+mod replace;
 use handle_path::{handle_path, handle_path_as, VOLUME_NAME_GUID};
 
 /// One validated component appended to the handle-derived parent path (I1).
@@ -739,11 +741,30 @@ impl DirHandle for WinDir {
     }
 
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        rename_impl(self, from, dest_dir, to, true)
+        replace::rename_impl(self, from, dest_dir, to, true)
     }
 
     fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        rename_impl(self, from, dest_dir, to, false)
+        replace::rename_impl(self, from, dest_dir, to, false)
+    }
+
+    fn replace_verified(
+        &self,
+        from: &OsStr,
+        dest_dir: &Self,
+        to: &OsStr,
+        expected_id: crate::backend::FileId,
+        source_id: crate::backend::FileId,
+    ) -> io::Result<crate::backend::ReplaceVerified> {
+        replace::replace_verified(self, from, dest_dir, to, expected_id, source_id)
+    }
+
+    fn sync_file_verified(
+        &self,
+        name: &OsStr,
+        expected_id: crate::backend::FileId,
+    ) -> io::Result<crate::backend::SyncVerified> {
+        replace::sync_file_verified(self, name, expected_id)
     }
 
     fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
@@ -759,7 +780,7 @@ impl DirHandle for WinDir {
             FILE_DIRECTORY_FILE,
             Reparse::NoFollow,
         )?;
-        mark_deleted(&file)
+        mark_deleted(&file, false)
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
@@ -774,7 +795,7 @@ impl DirHandle for WinDir {
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             Reparse::OpenTheLink,
         )?;
-        mark_deleted(&file)
+        mark_deleted(&file, false)
     }
 
     fn open_file_for_removal(&self, name: &OsStr) -> io::Result<File> {
@@ -800,7 +821,7 @@ impl DirHandle for WinDir {
     }
 
     fn remove_opened_file(&self, _name: &OsStr, opened: &File) -> io::Result<()> {
-        mark_deleted(opened)
+        mark_deleted(opened, false)
     }
 
     fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
@@ -822,41 +843,7 @@ impl DirHandle for WinDir {
     }
 
     fn sharing_conflict(&self, name: &OsStr) -> io::Result<SharingConflict> {
-        // Two narrower opens, one at a time (a handle still open would be the
-        // very conflict being looked for). The first asks for read access
-        // while refusing writers, as the look does: it fails if a program has
-        // the file open for writing. The second asks only for DELETE while
-        // allowing everything: it fails if a program has the file open
-        // without allowing deletion or replacement.
-        let sharing_violation = |opened: io::Result<File>| match opened {
-            Ok(_) => Ok(false),
-            Err(e) if e.raw_os_error() == Some(32) => Ok(true),
-            Err(e) => Err(e),
-        };
-        let writer = sharing_violation(nt_open_shared(
-            self.raw(),
-            name,
-            FILE_READ_DATA | SYNCHRONIZE,
-            FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            Reparse::NoFollow,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-        ))?;
-        let no_delete = sharing_violation(nt_open_shared(
-            self.raw(),
-            name,
-            DELETE | SYNCHRONIZE,
-            FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            Reparse::NoFollow,
-            SHARE_ALL,
-        ))?;
-        Ok(match (writer, no_delete) {
-            (true, true) => SharingConflict::Both,
-            (true, false) => SharingConflict::Writer,
-            (false, true) => SharingConflict::NoDelete,
-            (false, false) => SharingConflict::Unknown,
-        })
+        replace::sharing_conflict(self, name)
     }
 
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
@@ -905,47 +892,7 @@ impl DirHandle for WinDir {
             FILE_OPEN,
             0,
         )?;
-        let attributes = file.metadata()?.file_attributes();
-        let readonly = mode & 0o200 == 0;
-        if (attributes & FILE_ATTRIBUTE_READONLY != 0) == readonly {
-            return Ok(());
-        }
-        let mut attributes = attributes & !(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL);
-        if readonly {
-            attributes |= FILE_ATTRIBUTE_READONLY;
-        }
-        let basic = FILE_BASIC_INFO {
-            // Zero leaves the timestamps to the filesystem.
-            CreationTime: 0,
-            LastAccessTime: 0,
-            LastWriteTime: 0,
-            ChangeTime: 0,
-            // Zero here would leave the read-only bit set.
-            FileAttributes: if attributes == 0 {
-                FILE_ATTRIBUTE_NORMAL
-            } else {
-                attributes
-            },
-        };
-        // Safety: `basic` is a live struct of the declared size.
-        if unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle() as HANDLE,
-                FileBasicInfo,
-                &basic as *const FILE_BASIC_INFO as *const core::ffi::c_void,
-                size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if file.metadata()?.permissions().readonly() != readonly {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "filesystem did not apply the requested read-only attribute",
-            ));
-        }
-        Ok(())
+        set_readonly_on_handle(&file, mode & 0o200 == 0)
     }
 
     fn sync_dir(&self) -> io::Result<bool> {
@@ -993,31 +940,68 @@ fn forced_win32_error(op: &str) -> Option<i32> {
 /// ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87). Only these fall back
 /// to the legacy call; a sharing violation, an access error or a non-empty
 /// directory is the answer and is returned.
+fn set_readonly_on_handle(file: &File, readonly: bool) -> io::Result<()> {
+    let attributes = file.metadata()?.file_attributes();
+    if (attributes & FILE_ATTRIBUTE_READONLY != 0) == readonly {
+        return Ok(());
+    }
+    let mut attributes = attributes & !(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL);
+    if readonly {
+        attributes |= FILE_ATTRIBUTE_READONLY;
+    }
+    let basic = FILE_BASIC_INFO {
+        // Zero leaves the timestamps to the filesystem.
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        // Zero here would leave the read-only bit set.
+        FileAttributes: if attributes == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            attributes
+        },
+    };
+    // Safety: `basic` is a live struct of the declared size.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            &basic as *const FILE_BASIC_INFO as *const core::ffi::c_void,
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if file.metadata()?.permissions().readonly() != readonly {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem did not apply the requested read-only attribute",
+        ));
+    }
+    Ok(())
+}
+
 fn extended_unsupported(code: Option<i32>) -> bool {
     matches!(code, Some(1 | 50 | 87))
 }
 
-/// Unlink the file or empty directory `file` is a handle to (it must have been
-/// opened with DELETE access).
-///
-/// POSIX semantics are asked for first (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`,
-/// Windows 10 1709 on NTFS): the name leaves the directory at once even while
-/// other handles are open, those handles keep reading the unlinked file, and
-/// the name can be recreated immediately. The legacy disposition
-/// (`FileDispositionInfo`) leaves the name "delete pending" until the last
-/// handle closes: it stays listed but cannot be opened (ERROR_ACCESS_DENIED),
-/// which made a pack that GC or a merge had just removed unreadable, and
-/// unrecreatable, for as long as any reader held it.
-///
-/// Another process's handle opened WITHOUT FILE_SHARE_DELETE still makes the
-/// DELETE open fail (a sharing violation) before this runs: nothing is
-/// removed. Only "this filesystem does not know the extended disposition"
-/// falls back to the legacy one (the same effect, the old delay); every other
-/// error, a non-empty directory and a read-only file included, is returned.
-fn mark_deleted(file: &File) -> io::Result<()> {
-    let extended = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
+/// Unlink the file or empty directory `file` is a handle to (DELETE access).
+/// Asks for POSIX semantics first (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`)
+/// plus `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` when `ignore_readonly`
+/// is set; falls back to legacy `FileDispositionInfo` only on `extended_unsupported`
+/// (clearing `FILE_ATTRIBUTE_READONLY` on the handle first when `ignore_readonly`
+/// is requested).
+fn mark_deleted(file: &File, ignore_readonly: bool) -> io::Result<()> {
+    let flags = FILE_DISPOSITION_FLAG_DELETE
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        | if ignore_readonly {
+            FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        } else {
+            0
+        };
+    let extended = FILE_DISPOSITION_INFO_EX { Flags: flags };
     let first: io::Result<()> = match forced_win32_error("posix-unlink") {
         Some(code) => Err(io::Error::from_raw_os_error(code)),
         // Safety: `extended` is a live struct of the declared size and `file`
@@ -1044,6 +1028,9 @@ fn mark_deleted(file: &File) -> io::Result<()> {
         // the volume or the OS predates the extended disposition.
         Err(error) if !extended_unsupported(error.raw_os_error()) => return Err(error),
         Err(_) => {}
+    }
+    if ignore_readonly {
+        let _ = set_readonly_on_handle(file, false);
     }
     let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // Safety: `legacy` is a live struct of the declared size.
@@ -1083,23 +1070,10 @@ const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
 /// Only "this volume or OS does not know the extended rename" (the codes of
 /// [`extended_unsupported`]) falls back to the legacy rename, with the legacy
 /// semantics; every other error is returned.
-fn rename_impl(
-    source: &WinDir,
-    from: &OsStr,
-    dest_dir: &WinDir,
-    to: &OsStr,
-    replace: bool,
-) -> io::Result<()> {
+fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> io::Result<()> {
     // The destination is a single plain name; the kernel treats a relative
     // `FileName` with separators as a path below `RootDirectory`.
     check_component(to)?;
-    let file = nt_open(
-        source.raw(),
-        from,
-        DELETE | SYNCHRONIZE,
-        FILE_OPEN,
-        FILE_SYNCHRONOUS_IO_NONALERT,
-    )?;
     let name_wide: Vec<u16> = to.encode_wide().collect();
     let name_bytes = name_wide.len() * 2;
     // The kernel keeps the name in a counted string whose length is a u16:
@@ -1155,7 +1129,7 @@ fn rename_impl(
             if status >= 0 {
                 Ok(())
             } else {
-                Err(rename_err(status))
+                Err(replace::rename_err(status))
             }
         }
     };
@@ -1167,22 +1141,9 @@ fn rename_impl(
     // The legacy rename: the first byte of the union is `ReplaceIfExists`.
     let status = set(FileRenameInformation, u32::from(replace));
     if status < 0 {
-        return Err(rename_err(status));
+        return Err(replace::rename_err(status));
     }
     Ok(())
-}
-
-/// A failed rename's error. A file renamed over a directory is
-/// STATUS_FILE_IS_A_DIRECTORY from the POSIX-semantics call, which [`nt_err`]
-/// spells ERROR_DIRECTORY (a wrong-type answer, right for an open). The same
-/// refusal has always read ERROR_ACCESS_DENIED (`EACCES`) from a Windows
-/// rename, and the restore's directory-in-the-way handling and its tests know
-/// it by that spelling, so it keeps it.
-fn rename_err(status: NTSTATUS) -> io::Error {
-    if status as u32 == STATUS_FILE_IS_A_DIRECTORY {
-        return io::Error::from_raw_os_error(5);
-    }
-    nt_err(status)
 }
 
 #[cfg(test)]

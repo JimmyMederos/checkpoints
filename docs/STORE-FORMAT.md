@@ -89,7 +89,14 @@ Rules:
 - L3. Object path `objects/<hh>/<64-hex>`, record path
   `records/<hh>/<64-hex>.json` (`<hh>` is the first two hex characters), head
   path `heads/<encodeURIComponent(name)>.json`.
-- L4. Staging names in `tmp/`: `<label>-<pid hex>-<8 random bytes hex>.tmp`.
+- L4. Staging names in `tmp/`: `<label>-<pid hex>-<8 random bytes hex>.tmp`,
+  plus temporary removal markers `marker.<target>.<pid hex>-<8 random bytes hex>.tmp`
+  (falling back to `marker-<pid hex>-<8 random bytes hex>.tmp` only if `<target>`
+  exceeds 200 bytes) written in `gc/<run>/removals/`, in `gc/<run>/head-removals/`
+  (GC rescue-head removals) and in `tmp/` (with
+  `<target>` = `swept-<pid hex>-<16 hex>.tmp`) while finishing a staged removal.
+  Test for the removal-marker name contract:
+  `fs/tests/public_contract.rs :: removal_marker_name_contract_is_exact`.
 - L5. A name at the store root that is not in the list above is an **unknown
   member**: reported by salvage as evidence, never damage and never an error.
   Tests: `salvage/tests/unknown_members.rs :: strays_in_the_store_root_are_reported_and_are_not_damage`,
@@ -971,10 +978,16 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
   with a witnessed no-replace rename. Receipts stay per object; `gc/<run>/packs.jsonl`
   also records each replaced pack's `dropped` blob hashes so recovery after a
-  crash between truncating an old pack and writing `swept.jsonl`
+  crash between finishing an old pack's staged removal (atomically swapping an
+  attributable 0-byte marker `marker.<target>.<pid hex>-<16 hex>.tmp` over it,
+  never modifying the removed inode's bytes) and writing `swept.jsonl`
   (`gc:pack-old-removed-rows-unwritten`) reconciles the missing `swept.jsonl`
   rows for dropped objects no longer on disk before the run is closed or pruned
-  into `gc/receipt-overflow.jsonl`. A survivor that
+  into `gc/receipt-overflow.jsonl`. A leftover non-empty attributable marker in
+  `gc/<run>/removals/` is accepted only when its `<target>` belongs to that
+  run's expected transitions and its bytes match `<target>`'s content address;
+  when `<target>` itself is absent, recovery restores (or, for a body-damaged
+  pack, salvages) it. A survivor that
   fails its re-hash refuses the sweep with nothing removed. Recovery puts a
   stranded old pack back after validating that its name equals its index hash
   and that its body keeps the index's commitments (every entry header, every
