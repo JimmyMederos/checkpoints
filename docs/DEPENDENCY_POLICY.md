@@ -39,7 +39,7 @@ record here.
 | `sha2` 0.10 (no default features) | Portable content-hash fallback and ENV crypto; also the independent cross-check for the accelerated backend. Hand-rolled SHA-256 would be a larger risk. | `checkpoint-format/src/canonical.rs :: sha256_hex_matches_known_vector`; `checkpoint-format/src/sha256.rs` compatibility and portable-vector tests |
 | `ring` 0.17.14 (no default features; x86-64 Linux/Windows only) | Native SHA-256 acceleration without maintaining custom assembly. The larger native dependency surface is recorded below. | `checkpoint-format/src/sha256.rs` streaming/one-shot and clone tests; `checkpoint-store/tests/idempotency_above_cap.rs`; real save/diff and store read-back tests |
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
-| `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
+| `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` close the check-then-rename overwrite race and the mount-crossing race. The CLI also uses a nonblocking open for `--key-file` so it can reject FIFOs without waiting for a writer. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
 | `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
 | `libc` 0.2.189 (macOS only as a direct dependency, `extra_traits`) | `fpathconf` supplies the held APFS directory's `_PC_CASE_SENSITIVE` value. `getfsstat` supplies the mount census for workspace status. The feature allows comparison of opaque filesystem identifiers. | `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-reconcile/tests/macos_restore_names.rs` and `checkpoint-cli/tests/macos_ws_status.rs` on both APFS images |
 | `unicode-normalization` 0.1 (no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
@@ -408,7 +408,9 @@ cross-check against the crate (the "legacy" implementations in the test names).
 `checkpoint-fs/src/windows_impl.rs`, the Windows unsafe exception
 ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
 `Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
-`Win32_System_Kernel`, `Win32_System_Threading`, `Wdk_Foundation`,
+`Win32_System_Kernel`, `Win32_System_Registry` (read the local installation
+GUID for lock-owner locality), `Win32_System_SystemInformation` (uptime, to
+date this boot for lock-owner liveness), `Win32_System_Threading`, `Wdk_Foundation`,
 `Wdk_Storage_FileSystem`. Transitives: `windows-targets` and the per-architecture
 target crates. Microsoft-owned and continuously published. Removal boundary:
 delete `windows_impl.rs` and the `cfg(windows)` dependency block; the

@@ -1,6 +1,5 @@
 //! Run a command in a workspace's systemd user scope.
 
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,8 +17,7 @@ use super::usage;
 /// its own (docs/HAZARDS.md, Agent sessions). The command owns stdin,
 /// stdout and stderr; ckpt's own lines go to stderr. Exits with the
 /// command's exit code (1 when it was killed by a signal).
-pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let _ = stdout;
+pub(crate) fn cmd_ws_run(parsed: &ParsedArgs) -> Result<i32, CliError> {
     let selector = match parsed.positional.len() {
         2 => parsed.positional[1].as_str(),
         n if n < 2 => {
@@ -181,10 +179,10 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         };
         return match status.code() {
             Some(code @ (126 | 127)) => {
-                eprintln!(
+                crate::emit::diagnostic(format_args!(
                     "ckpt: {}: the command did not start; {outcome}",
                     record.name
-                );
+                ));
                 Ok(code)
             }
             _ => Err(run_failed(format!(
@@ -195,17 +193,17 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     match scope_after {
         ScopeState::Ended => {
             if registry.end_session(&record.workspace_id, &unit)? {
-                eprintln!("ckpt: {} released: its session ended", record.name);
+                crate::emit::diagnostic(format_args!("ckpt: {} released: its session ended", record.name));
             }
         }
-        ScopeState::Running { processes } => eprintln!(
+        ScopeState::Running { processes } => crate::emit::diagnostic(format_args!(
             "ckpt: {}'s session goes on: {processes} process(es) still in {unit}; it is released when they end",
             record.name
-        ),
-        ScopeState::CannotTell(why) => eprintln!(
+        )),
+        ScopeState::CannotTell(why) => crate::emit::diagnostic(format_args!(
             "ckpt: whether {}'s session ended cannot be told ({why}); a later stale reclaim looks again",
             record.name
-        ),
+        )),
     }
     Ok(status.code().unwrap_or(1))
 }

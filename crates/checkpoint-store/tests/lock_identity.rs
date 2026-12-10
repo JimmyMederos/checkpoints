@@ -64,9 +64,16 @@ fn plant(root: &Path, pid: u32, extra: &str) {
 #[test]
 fn a_live_pid_with_a_different_start_time_is_a_dead_holder() {
     let root = temp_root("reused");
-    // Our own pid is alive, but the stamp says the holder started at a time
-    // this process did not: the holder died and the pid was handed on.
-    plant(&root, std::process::id(), ",\"pid_start\":\"1\"");
+    // This process has the same pid as the former holder but a different start time.
+    plant(
+        &root,
+        std::process::id(),
+        &format!(
+            ",\"pid_start\":\"1\",\"pid_ns\":\"{}\",\"boot_id\":\"{}\"",
+            pid_ns(),
+            boot_id()
+        ),
+    );
     let mut lock = StoreLock::new(&root).unwrap();
     lock.acquire("me").expect("a reused pid is a dead holder");
     assert!(lock
@@ -82,7 +89,12 @@ fn a_live_pid_with_the_recorded_start_time_is_the_holder() {
     plant(
         &root,
         std::process::id(),
-        &format!(",\"pid_start\":\"{}\"", start_time(std::process::id())),
+        &format!(
+            ",\"pid_start\":\"{}\",\"pid_ns\":\"{}\",\"boot_id\":\"{}\"",
+            start_time(std::process::id()),
+            pid_ns(),
+            boot_id()
+        ),
     );
     let mut lock = StoreLock::new(&root).unwrap();
     let error = lock.acquire("me").expect_err("the holder is alive");
@@ -94,7 +106,14 @@ fn a_pid_from_another_pid_namespace_is_never_judged_dead() {
     let root = temp_root("other-ns");
     // No such pid HERE, but the stamp comes from a pid space we cannot see:
     // "no such process" says nothing about it.
-    plant(&root, dead_pid(), ",\"pid_ns\":\"pid:[4026539999]\"");
+    plant(
+        &root,
+        dead_pid(),
+        &format!(
+            ",\"pid_ns\":\"pid:[4026539999]\",\"boot_id\":\"{}\"",
+            boot_id()
+        ),
+    );
     let mut lock = StoreLock::new(&root).unwrap();
     let error = lock.acquire("me").expect_err("not provably dead");
     assert_eq!(error.code, "lock/held");
@@ -104,22 +123,24 @@ fn a_pid_from_another_pid_namespace_is_never_judged_dead() {
 #[test]
 fn a_dead_pid_in_our_own_namespace_is_reclaimed() {
     let root = temp_root("same-ns");
-    plant(&root, dead_pid(), &format!(",\"pid_ns\":\"{}\"", pid_ns()));
+    plant(
+        &root,
+        dead_pid(),
+        &format!(",\"pid_ns\":\"{}\",\"boot_id\":\"{}\"", pid_ns(), boot_id()),
+    );
     let mut lock = StoreLock::new(&root).unwrap();
     lock.acquire("me").expect("provably dead");
     lock.release().unwrap();
 }
 
 #[test]
-fn an_older_stamp_without_identity_keeps_the_old_rule() {
+fn an_older_stamp_without_boot_identity_is_never_reclaimed() {
     let root = temp_root("older");
     plant(&root, std::process::id(), "");
     let mut lock = StoreLock::new(&root).unwrap();
     assert_eq!(lock.acquire("me").unwrap_err().code, "lock/held");
     plant(&root, dead_pid(), "");
-    lock.acquire("me")
-        .expect("dead pid, no identity: reclaimed");
-    lock.release().unwrap();
+    assert_eq!(lock.acquire("me").unwrap_err().code, "lock/held");
 }
 
 #[test]
@@ -155,26 +176,21 @@ fn boot_id() -> String {
 }
 
 #[test]
-fn a_stamp_from_another_boot_is_a_dead_holder() {
+fn a_different_boot_with_the_same_hostname_is_never_reclaimed() {
     let root = temp_root("other-boot");
-    // A live pid with its right start time, but written in a previous boot:
-    // every process of that boot is gone, so this pid is somebody else.
+    // The other machine may be live even when its PID is absent here.
     plant(
         &root,
-        std::process::id(),
+        dead_pid(),
         &format!(
-            ",\"pid_start\":\"{}\",\"pid_ns\":\"{}\",\"boot_id\":\"00000000-dead-beef-0000-000000000000\"",
-            start_time(std::process::id()),
+            ",\"pid_ns\":\"{}\",\"boot_id\":\"00000000-dead-beef-0000-000000000000\"",
             pid_ns()
         ),
     );
+    let stamp = std::fs::read(root.join("lock.json")).unwrap();
     let mut lock = StoreLock::new(&root).unwrap();
-    lock.acquire("me").expect("another boot proves death");
-    assert!(lock
-        .notices()
-        .iter()
-        .any(|n| n.kind == "stale-lock-reclaimed"));
-    lock.release().unwrap();
+    assert_eq!(lock.acquire("me").unwrap_err().code, "lock/held");
+    assert_eq!(std::fs::read(root.join("lock.json")).unwrap(), stamp);
 }
 
 #[test]
