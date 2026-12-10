@@ -122,7 +122,7 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
         Err(err) => return Err(format!("appending to {EXCLUDE}: {err}")),
     }
     if durable {
-        // `F_FULLFSYNC` on macOS; a new file's name too.
+        // `F_FULLFSYNC` on macOS.
         checkpoint_fs::sync_regular_file(&file)
             .map_err(|err| format!("syncing {EXCLUDE}: {err}"))?;
     }
