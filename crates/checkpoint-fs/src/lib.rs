@@ -68,6 +68,45 @@ pub(crate) fn sync_regular_file(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
+pub(crate) fn write_file_at(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    _rel: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "test-directory-sync"
+    ))]
+    if directory_sync_test::take_write_fault(_rel, directory_sync_test::WritePhase::Write) {
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    file.write_all(bytes)
+}
+
+pub(crate) fn sync_file_at(file: &std::fs::File, _rel: &str) -> std::io::Result<()> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "test-directory-sync"
+    ))]
+    if directory_sync_test::take_write_fault(_rel, directory_sync_test::WritePhase::FileSync) {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    sync_regular_file(file)
+}
+
+pub(crate) fn sync_parent_at(dir: &impl backend::DirHandle, _rel: &str) -> std::io::Result<bool> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "test-directory-sync"
+    ))]
+    if directory_sync_test::take_write_fault(_rel, directory_sync_test::WritePhase::ParentSync) {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    dir.sync_dir()
+}
+
 /// Whether a failed flush of a file through a READ handle means only that this
 /// filesystem will not flush through a read handle, so retrying through a
 /// write handle on the same file is sound.
