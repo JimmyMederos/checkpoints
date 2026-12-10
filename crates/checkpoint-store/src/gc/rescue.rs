@@ -228,6 +228,25 @@ fn current_name(store: &StoreReader) -> Result<Option<String>, CheckpointError> 
     }
 }
 
+/// Whether one head file can be reached by another spelling: every macOS
+/// volume (normalized names), and a `heads/` directory that folds case
+/// (NTFS, Linux casefold). The same rule as `HeadStore::refuse_alias`.
+pub(super) fn heads_may_alias(authority: &PlatformRootedDir) -> bool {
+    cfg!(target_os = "macos") || authority.dir_name_semantics("heads").folds_boundaries()
+}
+
+/// A head stored under a filename that another spelling of its name
+/// reaches. On macOS any difference counts, since APFS can also match
+/// normalized and default-ignorable spellings. Elsewhere only a case
+/// difference can alias: head filenames are ASCII. Other filename drift
+/// is STORE-FORMAT V10 and stays accepted.
+fn filename_aliases(name: &str, filename: &str) -> bool {
+    head_filename(name).is_ok_and(|expected| {
+        expected != filename
+            && (cfg!(target_os = "macos") || expected.eq_ignore_ascii_case(filename))
+    })
+}
+
 fn protected_heads(
     authority: &PlatformRootedDir,
     store: &StoreReader,
@@ -237,7 +256,7 @@ fn protected_heads(
     // An alias must be detected before closing heads. Otherwise removal
     // could turn an aliased current or restore reference into an absent
     // head before the mark has a chance to refuse it.
-    if cfg!(target_os = "macos") {
+    if heads_may_alias(authority) {
         for name in current.iter().chain(&in_flight) {
             store.heads.exists(name).map_err(|error| {
                 error.into_checkpoint("check a protected head for rescue retention")
@@ -296,6 +315,7 @@ pub(crate) fn plan_with_pins(
         .list_with_filenames()
         .map_err(|error| error.into_checkpoint("list heads for rescue retention"))?;
     let (current, in_flight) = protected_heads(authority, store)?;
+    let may_alias = heads_may_alias(authority);
     let mut stamped = 0_usize;
     let mut workspace_stamped = 0_usize;
     let mut workspace_retained = 0_usize;
@@ -310,9 +330,7 @@ pub(crate) fn plan_with_pins(
         let Some(name) = object.get("name").and_then(JsonValue::as_str) else {
             continue;
         };
-        if cfg!(target_os = "macos")
-            && head_filename(name).is_ok_and(|expected| expected != *filename)
-        {
+        if may_alias && filename_aliases(name, filename) {
             return Err(refusal(
                 "head/name-alias",
                 format!("head {name:?} is stored under a different filename, {filename:?}"),

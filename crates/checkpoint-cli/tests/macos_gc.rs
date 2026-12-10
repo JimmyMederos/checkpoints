@@ -1,5 +1,8 @@
-//! Exercise the compiled collector on both staged APFS volumes.
-#![cfg(any(target_os = "macos", target_os = "linux"))]
+//! Exercise the compiled collector on both staged APFS volumes. The head
+//! alias cases also run on Windows, whose NTFS `heads/` folds case.
+#![cfg(any(target_os = "macos", target_os = "linux", windows))]
+// Windows builds only the head alias cases.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 #[allow(dead_code)]
 mod macos_support;
@@ -144,6 +147,7 @@ fn read_json(path: &Path) -> JsonValue {
     parse_json(&fs::read_to_string(path).unwrap()).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn gc_frees_loose_objects_and_rewrites_a_mixed_pack() {
     let project = Project::new("gc-sweep");
@@ -177,6 +181,7 @@ fn gc_frees_loose_objects_and_rewrites_a_mixed_pack() {
     project.ok(&["verify"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn dry_run_reports_garbage_without_changing_the_store() {
     let project = Project::new("gc-dry-run");
@@ -204,6 +209,7 @@ fn dry_run_reports_garbage_without_changing_the_store() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn interrupted_pack_and_loose_removals_resume_with_a_fresh_mark() {
     for (tag, seam) in [
@@ -255,6 +261,7 @@ fn interrupted_pack_and_loose_removals_resume_with_a_fresh_mark() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn promoted_and_in_flight_rescues_survive_collection() {
     let project = Project::new("gc-retention-roots");
@@ -297,6 +304,7 @@ fn promoted_and_in_flight_rescues_survive_collection() {
     assert_eq!(fs::read(file).unwrap(), b"unsaved work");
 }
 
+#[cfg(unix)]
 #[test]
 fn broker_pins_refuse_before_any_collection() {
     let project = Project::new("gc-broker-pins");
@@ -319,6 +327,7 @@ fn broker_pins_refuse_before_any_collection() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn invalid_clock_refuses_before_taking_the_lock() {
     let project = Project::new("gc-invalid-clock");
@@ -344,7 +353,7 @@ fn invalid_clock_refuses_before_taking_the_lock() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn mismatched_rescue_filename_refuses_before_closing_heads() {
     let project = Project::new("gc-alias-head");
@@ -378,7 +387,7 @@ fn mismatched_rescue_filename_refuses_before_closing_heads() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn current_head_alias_cannot_be_erased_by_closing_its_rescue() {
     let project = Project::new("gc-alias-current");
