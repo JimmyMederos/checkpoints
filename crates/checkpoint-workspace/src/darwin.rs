@@ -21,14 +21,42 @@ pub(crate) fn apfs(
         Ok(name) => format!("the filesystem is {name:?}"),
         Err(err) => format!("the filesystem could not be determined ({err})"),
     };
-    Err(refusal(
+    Err(unsupported(path, role, &why))
+}
+
+/// Hold the directory at `path` and require APFS there. When it cannot be
+/// held (the root of an exFAT volume this user may not read, say), its
+/// filesystem read by path still decides: a volume that is not APFS refuses
+/// as one, before anything is written. Otherwise the open's own error stands.
+pub(crate) fn open_apfs(
+    path: &Path,
+    role: &str,
+) -> Result<(PlatformRootedDir, ApfsNamePolicy), CheckpointError> {
+    match PlatformRootedDir::open(path) {
+        Ok(root) => {
+            let policy = apfs(&root, path, role)?;
+            Ok((root, policy))
+        }
+        Err(err) => match checkpoint_fs::apfs::filesystem_type_at(path) {
+            Ok(name) if name != "apfs" => Err(unsupported(
+                path,
+                role,
+                &format!("the filesystem is {name:?}"),
+            )),
+            _ => Err(err),
+        },
+    }
+}
+
+fn unsupported(path: &Path, role: &str, why: &str) -> CheckpointError {
+    refusal(
         "ws/unsupported-filesystem",
         format!(
             "{role} at {} requires APFS on macOS ({why})",
             path.display()
         ),
         JsonObject::new(),
-    ))
+    )
 }
 
 /// Check every spelling in the tree, including implicit directories.

@@ -15,8 +15,7 @@ impl<'a> Tree<'a> {
     pub(super) fn open(path: &'a Path) -> Result<Self, CheckpointError> {
         #[cfg(target_os = "macos")]
         {
-            let root = PlatformRootedDir::open(path)?;
-            let policy = crate::darwin::apfs(&root, path, "the workspace")?;
+            let (root, policy) = crate::darwin::open_apfs(path, "the workspace")?;
             Ok(Self { path, root, policy })
         }
         #[cfg(not(target_os = "macos"))]
@@ -31,7 +30,9 @@ impl<'a> Tree<'a> {
         #[cfg(target_os = "macos")]
         {
             debug_assert!(!write);
-            self.root.open_regular_file(rel).map_err(|err| err.message)
+            self.root
+                .open_regular_file(rel)
+                .map_err(|err| err.to_string())
         }
         #[cfg(not(target_os = "macos"))]
         checkpoint_fs::open_regular_nofollow(&self.path.join(rel), write)
@@ -44,7 +45,7 @@ impl<'a> Tree<'a> {
             self.root
                 .metadata(rel)
                 .map(|entry| entry.is_some_and(|meta| meta.kind == checkpoint_fs::EntryKind::File))
-                .map_err(|err| err.message)
+                .map_err(|err| err.to_string())
         }
         #[cfg(not(target_os = "macos"))]
         match std::fs::symlink_metadata(self.path.join(rel)) {
@@ -136,6 +137,20 @@ fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
         ),
         record,
     )
+}
+
+/// Why the directory barrier failed. It runs on a handle already at the
+/// directory, so the error's own path is empty and [`not_durable`] names the
+/// directory instead. The errno code and any cause the error carries stay.
+#[cfg(target_os = "macos")]
+fn barrier_failure(err: &CheckpointError) -> String {
+    if err.kind != checkpoint_format::ErrorKind::Io {
+        return err.to_string();
+    }
+    match err.detail.get("cause").and_then(|cause| cause.as_str()) {
+        Some(cause) => format!("{}: the directory sync failed: {cause}", err.code),
+        None => format!("{}: the directory sync failed", err.code),
+    }
 }
 
 /// Make the bytes of every checked file durable, a few at a time, with
@@ -236,13 +251,13 @@ pub(super) fn sync_directories(
         {
             let handle = tree
                 .dir(dir)
-                .map_err(|err| not_durable(record, shown, err.message))?;
+                .map_err(|err| not_durable(record, shown, err.to_string()))?;
             if &dir_identity(&handle) != expected {
                 return Ok(false);
             }
             if !handle
                 .sync_directory("")
-                .map_err(|err| not_durable(record, shown, err.message))?
+                .map_err(|err| not_durable(record, shown, barrier_failure(&err)))?
             {
                 return Err(not_durable(
                     record,

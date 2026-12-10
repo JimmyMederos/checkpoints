@@ -2,7 +2,7 @@
 //! directory may each be on a separate APFS volume.
 
 use super::*;
-use crate::darwin::{apfs, check_tree};
+use crate::darwin::{check_tree, open_apfs};
 use crate::git;
 use checkpoint_fs::{apfs::ApfsNamePolicy, EntryKind};
 
@@ -52,16 +52,14 @@ impl Creation {
         } else {
             parent_path
         };
-        let anchor = PlatformRootedDir::open(anchor_path)?;
-        let policy = apfs(&anchor, anchor_path, "the workspace destination")?;
+        let (anchor, policy) = open_apfs(anchor_path, "the workspace destination")?;
         policy.validate_component(basename(&plan.target)?)?;
         if plan.make_parent {
             policy.validate_component(basename(parent_path)?)?;
         }
         let store = PlatformRootedDir::open(registry.store())?;
         checkpoint_store::init::require_apfs_store(&store)?;
-        let common = PlatformRootedDir::open(&plan.common_dir)?;
-        let admin_policy = apfs(&common, &plan.common_dir, "the Git common directory")?;
+        let (common, admin_policy) = open_apfs(&plan.common_dir, "the Git common directory")?;
         let authority = Self {
             anchor_path: anchor_path.to_path_buf(),
             parent_path: parent_path.to_path_buf(),

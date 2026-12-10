@@ -149,15 +149,19 @@ pub(super) fn image(scratch: &Path, fs_type: &str) -> PathBuf {
 
 pub(super) fn attach(image: &Path, mount: &Path) -> Attached {
     let device = fs::metadata(mount).unwrap().dev();
-    hdiutil(&[
-        "attach",
-        "-owners",
-        "on",
-        "-nobrowse",
-        "-mountpoint",
-        mount.to_str().unwrap(),
-        image.to_str().unwrap(),
-    ]);
+    // APFS images honour ownership like the volumes they stand in for. exFAT
+    // has no owners to honour: attached with `-owners on` its root is not
+    // the runner's to read, and every exFAT fixture on main attaches plainly.
+    let owners: &[&str] = if image.extension().is_some_and(|ext| ext == "dmg") {
+        &[]
+    } else {
+        &["-owners", "on"]
+    };
+    let mut args = vec!["attach"];
+    args.extend_from_slice(owners);
+    args.extend(["-nobrowse", "-mountpoint", mount.to_str().unwrap()]);
+    args.push(image.to_str().unwrap());
+    hdiutil(&args);
     let attached = Attached(mount.to_path_buf());
     assert_ne!(fs::metadata(mount).unwrap().dev(), device);
     attached
