@@ -3,9 +3,10 @@
 //! Built against `docs/FS-THREAT-MODEL.md`. Ordinary code
 //! in this workspace is unsafe-free (§6 U1). This crate is
 //! `#![deny(unsafe_code)]` with platform-scoped exceptions (§6 U2/U3):
-//! the Windows backend (`backend::windows_impl`), the macOS APFS case query
-//! (`std_impl/apfs_case.rs`), and the Darwin mount census (`mounts/darwin.rs`).
-//! On Linux all three exceptions are compiled out.
+//! the Windows backend (`backend::windows_impl`), the single macOS `fpathconf`
+//! call in `std_impl/apfs_case.rs::StdDir::pathconf_case_sensitive`, and the
+//! Darwin mount census (`mounts/darwin.rs`). On Linux all three exceptions are
+//! compiled out.
 //!
 //! What this crate guarantees (the tests under `tests/` are the evidence;
 //! see `docs/FS-THREAT-MODEL.md`):
@@ -127,7 +128,9 @@ pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 /// The Windows process probe (`OpenProcess` / `GetProcessTimes`), for the
 /// store lock's liveness check. It lives in the Windows backend.
 #[cfg(windows)]
-pub use backend::windows_impl::{process_probe as windows_process_probe, ProcessProbe};
+pub use backend::windows_impl::{
+    process_probe as windows_process_probe, windows_machine_guid, windows_uptime_ms, ProcessProbe,
+};
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).
 #[cfg(windows)]

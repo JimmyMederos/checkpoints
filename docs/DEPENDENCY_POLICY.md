@@ -408,7 +408,9 @@ cross-check against the crate (the "legacy" implementations in the test names).
 `checkpoint-fs/src/windows_impl.rs`, the Windows unsafe exception
 ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
 `Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
-`Win32_System_Kernel`, `Win32_System_Threading`, `Wdk_Foundation`,
+`Win32_System_Kernel`, `Win32_System_Registry` (read the local installation
+GUID for lock-owner locality), `Win32_System_SystemInformation` (uptime, to
+date this boot for lock-owner liveness), `Win32_System_Threading`, `Wdk_Foundation`,
 `Wdk_Storage_FileSystem`. Transitives: `windows-targets` and the per-architecture
 target crates. Microsoft-owned and continuously published. Removal boundary:
 delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
@@ -440,9 +442,11 @@ and is MIT OR Apache-2.0. `checkpoint-fs` uses the existing locked 0.2.189 as
 a direct dependency on macOS only. This adds no package or version to the
 lockfile. The held-directory case query uses the `fpathconf` declaration and
 `_PC_CASE_SENSITIVE` constant in `checkpoint-fs/src/std_impl/apfs_case.rs`, in
-`StdDir::apfs_name_policy`. The bounded mount census uses `getfsstat` in
-`checkpoint-fs/src/mounts/darwin.rs` and enables `extra_traits` for equality of
-the returned filesystem identifiers. Both statements are scoped macOS
+`StdDir::pathconf_case_sensitive`. The descriptor query uses the opened
+directory's filesystem; removing it requires an equivalent safe binding or a
+return to conservative case folding. The bounded mount census uses `getfsstat`
+in `checkpoint-fs/src/mounts/darwin.rs` and enables `extra_traits` for equality
+of the returned filesystem identifiers. Both statements are scoped macOS
 exceptions in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md).
 
 **`unicode-normalization`** 0.1.26 is maintained by

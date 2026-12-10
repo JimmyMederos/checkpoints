@@ -34,7 +34,7 @@
 //!   notice RETURNED TO THE CALLER (data, never stderr);
 //! - two consecutive failed attempts → `lock/contended`.
 //!
-//! Release ([`StoreLock::release`]) re-reads `lock.json` and compares
+//! Release ([`StoreLock::release`], also attempted on drop) re-reads `lock.json` and compares
 //! pid+host+started_at against OWN stamp before removing — never delete a
 //! lock you no longer own (the `lock-release-steals` mutant law). The
 //! removal itself is WITNESSED, on release and on stale-reclaim alike: the
@@ -88,10 +88,10 @@
 //!   `/etc/hostname`); Windows reads `COMPUTERNAME` (documented honesty
 //!   gap: an environment variable, not a syscall — std offers no stable
 //!   gethostname); other unix (macOS) asks the kernel, `uname(2)` through
-//!   `checkpoint_fs::process::host_node_name` (a macOS node name can change
-//!   with the network: the old stamp then reads as another host's, which is
-//!   refused, never stolen); any failure is the typed refusal
-//!   `lock/host-unavailable` rather than a guessed identity.
+//!   `checkpoint_fs::process::host_node_name`. Reclaim always requires a
+//!   matching hostname, even after a rename, and a matching machine digest
+//!   when one was stamped. Failure to read the local hostname produces
+//!   `lock/host-unavailable`.
 //! - **pid liveness** (`process_alive`, the unix `kill(pid,0)`-class):
 //!   - *linux*: `/proc/<pid>` existence via std — Linux-honest. Divergence
 //!     from `kill(pid,0)`: EPERM cannot be distinguished (a hidepid=2
@@ -145,7 +145,9 @@ use custody::take_guard;
 #[cfg(test)]
 use owner::parse_stamp;
 pub use owner::LockStamp;
-use owner::{host_name, owner_provably_dead, stamp_payload, stamp_value, OwnerStamp};
+use owner::{
+    host_name, owner_is_foreign, owner_provably_dead, stamp_payload, stamp_value, OwnerStamp,
+};
 #[cfg(all(test, target_os = "linux"))]
 use owner::{owner_provably_dead_in, Procfs};
 pub use wait::{lock_wait, set_lock_wait, LockWaitGuard};
@@ -223,6 +225,22 @@ pub struct StoreLock {
     /// While a waiting acquire is running: when its budget ends. A guard
     /// wait is capped at what is left of it.
     deadline: Option<Instant>,
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.release()))
+            {
+                // A payload supplied by the panicking code can have a Drop
+                // that panics too. Keep the original unwind in progress.
+                std::mem::forget(payload);
+            }
+        } else {
+            let _ = self.release();
+        }
+    }
 }
 
 impl StoreLock {
@@ -352,14 +370,10 @@ impl StoreLock {
             let Some(mut owner) = owner else {
                 continue; // vanished between the two calls; retry once
             };
-            // A stamp from THIS host with no pid names no process to probe:
-            // judge it unreadable, so the grace window applies, rather than
-            // an owner taken to be dead (#77). Another host's stamp (or one
-            // naming no host) stays a foreign holder, never reclaimed.
-            if !owner.unreadable
-                && owner.pid.is_none()
-                && owner.host.as_deref() == Some(self.host.as_str())
-            {
+            let foreign = owner_is_foreign(&owner, &self.host);
+            // A local stamp with no pid has no process to probe. The grace
+            // window applies only when the available identity is local.
+            if !owner.unreadable && owner.pid.is_none() && !foreign {
                 owner.unreadable = true;
             }
 
@@ -407,9 +421,7 @@ impl StoreLock {
                 ));
             }
 
-            let foreign = owner.host.as_deref() != Some(self.host.as_str());
-            let alive = !foreign && !owner_provably_dead(&owner);
-            if foreign || alive {
+            if foreign || !owner_provably_dead(&owner) {
                 return Err(lock_held(
                     format!(
                         "store is locked by pid {} on {}",
@@ -515,7 +527,9 @@ impl StoreLock {
             self.push_not_ours_notice(&owner);
             return Ok(false);
         };
-        pause_point("lock:release-verified-before-remove");
+        if !std::thread::panicking() {
+            pause_point("lock:release-verified-before-remove");
+        }
         authority.ensure_dir_all("tmp")?;
         let transition = format!(
             "tmp/{}",
@@ -639,9 +653,10 @@ pub(crate) fn with_bootstrap_lock<T>(
 ) -> Result<T, CheckpointError> {
     let lock = StoreLock::new(root)?;
     #[cfg(target_os = "macos")]
-    let lock = StoreLock {
-        bootstrap_admitted: true,
-        ..lock
+    let lock = {
+        let mut lock = lock;
+        lock.bootstrap_admitted = true;
+        lock
     };
     with_prepared_lock(lock, "open-store", None, f)
 }

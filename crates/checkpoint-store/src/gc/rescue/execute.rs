@@ -75,7 +75,7 @@ pub(crate) fn close(
     store: &StoreReader,
     run: &str,
     plan: &RescuePlan,
-    now: fn() -> f64,
+    now: f64,
 ) -> Result<RescueOutcome, CheckpointError> {
     close_with_budget(authority, store, run, plan, now, RECEIPT_BUDGET)
 }
@@ -155,7 +155,7 @@ pub(super) fn close_with_budget(
         append_row(
             authority,
             &heads_rel,
-            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now()),
+            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now),
         )?;
         match verdict {
             Ok(()) => outcome

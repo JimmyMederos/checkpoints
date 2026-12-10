@@ -309,7 +309,7 @@ pub(crate) fn sweep(
     run: &str,
     plan: &mut CollectionPlan,
     resurrected: &[JsonValue],
-    now: fn() -> f64,
+    now: impl Fn() -> f64,
 ) -> Result<JsonObject, CheckpointError> {
     let limit = RECEIPT_BUDGET.bytes as usize;
     let limit = checkpoint_format::seam::test_gc_receipt_limit()

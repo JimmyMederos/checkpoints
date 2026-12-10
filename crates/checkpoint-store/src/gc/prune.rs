@@ -362,7 +362,7 @@ fn remove_run(
 /// completed sweep is never reported as failed over housekeeping.
 pub(crate) fn prune(
     authority: &PlatformRootedDir,
-    now: fn() -> f64,
+    now: f64,
 ) -> Result<PruneOutcome, CheckpointError> {
     authority.revalidate_binding()?;
     let mut outcome = PruneOutcome::default();
@@ -417,7 +417,7 @@ pub(crate) fn prune(
         // the ledger is append-only and one row per run.
         if !ledgered.contains(run) {
             if let Err(error) =
-                append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now()))
+                append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now))
             {
                 if error.code == "fs/budget-exceeded" {
                     outcome.skipped.push(PruneSkip {
