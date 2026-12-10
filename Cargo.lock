@@ -155,6 +155,7 @@ dependencies = [
  "checkpoint-store",
  "checkpoint-verbs",
  "checkpoint-workspace",
+ "rustix",
 ]
 
 [[package]]

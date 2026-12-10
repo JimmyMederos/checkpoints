@@ -155,7 +155,7 @@ fn a_leftover_swept_husk_is_reclaimed_not_skipped() {
     let empty_husk = "swept-1a2b-0123456789abcdef.tmp";
     let nonempty_husk = "swept-1a2b-fedcba9876543210.tmp";
     std::fs::write(tmp.join(empty_husk), b"").unwrap();
-    std::fs::write(tmp.join(nonempty_husk), b"interrupted before truncate").unwrap();
+    std::fs::write(tmp.join(nonempty_husk), b"interrupted before marker swap").unwrap();
 
     let preview = gc(&root, false, FAR_FUTURE);
     let preview_report = cleanup(&preview.payload).expect("preview finds swept husks");
@@ -187,5 +187,58 @@ fn a_leftover_swept_husk_is_reclaimed_not_skipped() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(remaining.is_empty(), "leftover tmp entries: {remaining:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hard_linked_stale_staging_file_keeps_outside_copy_intact() {
+    let root = support::fixture();
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let stale_name = "pack-1a2b-0123456789abcdef.tmp";
+    let stale_path = tmp.join(stale_name);
+    let payload = b"stale staging payload bytes";
+    std::fs::write(&stale_path, payload).unwrap();
+
+    let outside = root.with_extension("tmp-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let backup = outside.join(stale_name);
+    std::fs::hard_link(&stale_path, &backup).unwrap();
+
+    let outcome = gc(&root, true, FAR_FUTURE);
+    let report = cleanup(&outcome.payload).expect("sweep removes stale staging file");
+    assert_eq!(names(report), vec![stale_name.to_string()]);
+    assert!(!stale_path.exists(), "stale staging file removed from tmp/");
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        payload,
+        "hard-linked outside copy of stale temp file must keep its bytes intact"
+    );
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn leftover_tmp_sweep_removal_marker_is_reclaimed_and_foreign_marker_is_kept() {
+    let root = support::fixture();
+    let tmp = root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let swept_marker = "marker.swept-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp";
+    let foreign_marker = "marker.other-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp";
+    std::fs::write(tmp.join(swept_marker), b"").unwrap();
+    std::fs::write(tmp.join(foreign_marker), b"foreign").unwrap();
+
+    let outcome = gc(&root, true, FAR_FUTURE);
+    let report = cleanup(&outcome.payload).expect("sweep reclaims its own stale removal marker");
+    assert_eq!(names(report), vec![swept_marker.to_string()]);
+    assert!(
+        !tmp.join(swept_marker).exists(),
+        "stale marker.swept-*.tmp leftover must be reclaimed"
+    );
+    assert_eq!(
+        std::fs::read(tmp.join(foreign_marker)).unwrap(),
+        b"foreign",
+        "markers not owned by tmp_sweep must not be deleted"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

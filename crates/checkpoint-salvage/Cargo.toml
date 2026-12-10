@@ -1,8 +1,10 @@
 # checkpoint-salvage — store salvage/reconstruction executable.
 [package]
 name = "checkpoint-salvage"
+description = "Inspect and recover data from damaged checkpoint stores"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

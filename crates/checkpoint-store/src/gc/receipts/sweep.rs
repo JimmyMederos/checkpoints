@@ -138,7 +138,8 @@ fn rewrite_affected_packs(
 }
 
 /// Phase B: move each old pack to its durable transition name and finish it
-/// (truncate). Returns the packs actually removed by this run.
+/// (atomically swap a fresh 0-byte marker over the staged name). Returns the
+/// packs actually removed by this run.
 fn remove_old_packs(
     authority: &PlatformRootedDir,
     run: &str,

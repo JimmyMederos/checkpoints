@@ -81,7 +81,7 @@ use checkpoint_integrity::verify::{
 use checkpoint_integrity::KeyProvider;
 
 use crate::args::ParsedArgs;
-use crate::emit::{emit, pretty};
+use crate::emit::{emit, pretty, Output};
 use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
 
 /// How long this command waits for a busy store lock: `--lock-timeout`, else
@@ -504,12 +504,14 @@ fn into_io(err: std::io::Error) -> CliError {
 
 /// Run the CLI against explicit streams (the testable entry).
 ///
-/// Under `--json` the verb's stdout is held until the outcome is known, so
-/// stdout is always exactly one document: the verb's own on success, or the
+/// Under `--json` the verb's stdout is held until the outcome is known, so an
+/// open stdout receives exactly one document: the verb's own on success, or the
 /// refusal envelope (see [`refusal`]) on a refusal. Without `--json` output
 /// streams as it is produced and a refusal is a plain line on stderr.
 pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
-    let code = run_verb(argv, stdout, stderr);
+    let mut stdout = Output::new(stdout);
+    let mut stderr = Output::new(stderr);
+    let code = run_verb(argv, &mut stdout, &mut stderr);
     // Warnings raised after a verb's work was done (a lock release that could
     // not take its guard) never change the result, but they are not silent.
     for warning in checkpoint_store::take_late_warnings() {
@@ -575,9 +577,10 @@ pub fn run_os(args: Vec<std::ffi::OsString>) -> i32 {
         ]),
     )
     .into();
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
-    if refusal::json_requested(&argv) {
+    let json = refusal::json_requested(&argv);
+    let mut stdout = Output::new(std::io::stdout().lock());
+    let mut stderr = Output::new(std::io::stderr().lock());
+    if json {
         refusal::report_json(&err, &[], &mut stdout, &mut stderr)
     } else {
         refusal::report_text(&err, &mut stdout, &mut stderr)
