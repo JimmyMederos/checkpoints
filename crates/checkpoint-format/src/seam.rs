@@ -55,6 +55,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "pack:merged-inputs-removed-dir-unsynced",
     // Verbs (VERB_CRASH_POINTS registration) and the journal heal.
     "rewound-save:rescue-created-head-unmoved",
+    "save:head-moved-current-unwritten",
     "save:head-moved-journal-unwritten",
     "fork:head-created-current-unmoved",
     "fork:head-created-journal-unwritten",
