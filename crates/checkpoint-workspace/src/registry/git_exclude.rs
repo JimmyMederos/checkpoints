@@ -65,6 +65,11 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
                 .ok_or_else(|| format!("{EXCLUDE} disappeared"))?
         }
     };
+    // A file made here is durable by name whatever comes next (another
+    // writer may add the marker first).
+    if durable && created {
+        root.sync_directory("info").map_err(why)?;
+    }
     // Linked worktrees and separate stores can update this same file.
     // Check and append while holding its lock, through the same handle.
     if durable {
@@ -120,9 +125,6 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
         // `F_FULLFSYNC` on macOS; a new file's name too.
         checkpoint_fs::sync_regular_file(&file)
             .map_err(|err| format!("syncing {EXCLUDE}: {err}"))?;
-        if created {
-            root.sync_directory("info").map_err(why)?;
-        }
     }
     Ok(())
 }

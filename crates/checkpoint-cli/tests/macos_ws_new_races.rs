@@ -135,11 +135,18 @@ fn a_registration_or_staging_linked_away_before_checkout_receives_nothing() {
     // GIT_DIR, would read that repository's settings and rewrite its index.
     let repo = Repo::new("ws-new-checkout-private-link");
     let target = repo.scratch.0.join("target");
+    // A clone holds the commit being checked out, so git, given its Git
+    // directory, would get as far as rewriting its index.
     let victim = repo.scratch.0.join("victim");
-    fs::create_dir(&victim).unwrap();
-    git(&victim, &["init", "-q", "-b", "main"]);
-    fs::write(victim.join("kept.txt"), b"kept\n").unwrap();
-    git(&victim, &["add", "kept.txt"]);
+    git(
+        &repo.scratch.0,
+        &[
+            "clone",
+            "-q",
+            repo.project.to_str().unwrap(),
+            victim.to_str().unwrap(),
+        ],
+    );
     let index = fs::read(victim.join(".git/index")).unwrap();
     run_paused(&repo, &new_at(&target), BEFORE_CHECKOUT, || {
         let at = only_entry(&repo.project.join(".git/ckpt-staging"));

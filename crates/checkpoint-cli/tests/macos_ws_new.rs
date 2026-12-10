@@ -633,3 +633,51 @@ fn an_unborn_branch_in_another_worktree_counts_for_aliases() {
         "ws/apfs-name-conflict",
     );
 }
+
+#[test]
+fn a_worktree_config_is_copied_without_bare_and_worktree() {
+    let repo = Repo::new("ws-new-worktree-config");
+    git(
+        &repo.project,
+        &["config", "core.repositoryformatversion", "1"],
+    );
+    git(
+        &repo.project,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    let project = repo.project.canonicalize().unwrap();
+    // `core.worktree` names the project itself, so the project still works.
+    let config = format!(
+        "[core]\n\tbare = false\n\tworktree = {}\n\teditor = vi\n[ckpt \"test\"]\n\tkept = yes\n",
+        project.display()
+    );
+    fs::write(repo.project.join(".git/config.worktree"), &config).unwrap();
+    // A temporary directory under which `.git` is not a repository: no
+    // git process looks for a repository around a copy of the file.
+    let hostile = repo.scratch.0.join("tmp");
+    fs::create_dir(&hostile).unwrap();
+    fs::write(hostile.join(".git"), b"not a repository\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(&repo.project)
+        .args(["ws", "new", "agent", "--detach", "--json"])
+        .env("TMPDIR", &hostile)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = PathBuf::from(repo.record("agent").path);
+    let admin = git(&tree, &["rev-parse", "--absolute-git-dir"]);
+    assert_eq!(
+        fs::read_to_string(Path::new(admin.trim()).join("config.worktree")).unwrap(),
+        "[core]\n\teditor = vi\n[ckpt \"test\"]\n\tkept = yes\n"
+    );
+    assert_eq!(git(&tree, &["config", "ckpt.test.kept"]).trim(), "yes");
+    assert_eq!(
+        git(&tree, &["rev-parse", "--show-toplevel"]).trim(),
+        tree.to_str().unwrap()
+    );
+}
