@@ -125,6 +125,21 @@ mod process;
 mod root;
 pub use process::{process_probe, windows_machine_guid, windows_uptime_ms, ProcessProbe};
 
+fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    // Safety: all fields allow zero, even for partial results, and the caller holds the handle.
+    unsafe {
+        let mut info = zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+}
+
+pub(crate) fn file_link_count(file: &File) -> io::Result<u32> {
+    Ok(file_information(file.as_raw_handle() as HANDLE)?.nNumberOfLinks)
+}
+
 /// Strong identity of one live Windows handle for publication verification.
 pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
     let mut info: FILE_ID_INFO = unsafe { zeroed() };
@@ -573,11 +588,7 @@ impl DirHandle for WinDir {
             0,
             Reparse::OpenTheLink,
         )?;
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-        // Safety: `info` is a live out-param of the right size.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let info = file_information(file.as_raw_handle() as HANDLE)?;
         Ok(EntryMeta {
             kind: kind_of_attributes(info.dwFileAttributes),
             len: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
@@ -607,11 +618,7 @@ impl DirHandle for WinDir {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-        // Safety: `info` is a live out-param of the right size.
-        if unsafe { GetFileInformationByHandle(probe.as_raw_handle() as HANDLE, &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let info = file_information(probe.as_raw_handle() as HANDLE)?;
         drop(probe);
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             // A directory is never replaced by a restore (and an empty one is
@@ -910,11 +917,7 @@ impl DirHandle for WinDir {
 
     fn identity(&self) -> io::Result<HandleIdentity> {
         // Volume serial + file index: the win32 witness shape (R2).
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-        // Safety: `info` is a live out-param of the right size.
-        if unsafe { GetFileInformationByHandle(self.raw(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let info = file_information(self.raw())?;
         Ok(HandleIdentity {
             device: info.dwVolumeSerialNumber as u64,
             inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,

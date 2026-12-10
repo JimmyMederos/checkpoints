@@ -21,6 +21,7 @@ pub const REWIND_CONFIRM_LIMIT: usize = 1000;
 /// [`crate::seam::CRASH_POINTS`] authority.
 pub const VERB_CRASH_POINTS: &[&str] = &[
     "rewound-save:rescue-created-head-unmoved",
+    "save:head-moved-current-unwritten",
     "save:head-moved-journal-unwritten",
     "fork:head-created-current-unmoved",
     "fork:head-created-journal-unwritten",
