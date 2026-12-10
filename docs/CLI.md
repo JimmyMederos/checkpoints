@@ -265,7 +265,15 @@ and `ckpt show`.
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
-  `--dry-run` explicitly requests that preview.
+  `--dry-run` explicitly requests that preview. When GC (or a save that
+  publishes a pack) meets an existing `objects/pack/<name>.pack` it would
+  reuse, it verifies and flushes that file in place first and otherwise
+  refuses with `pack/existing-unverified`: `details.reason` says why. For
+  `unsynced` the pack verified intact but could not be flushed to disk;
+  `details.os_code` and `details.os_error` give the cause. Do not remove that
+  pack (it may hold the only copy of older checkpoints' objects): fix the cause
+  and run again. Every other reason means the entry is not the pack it claims
+  to be; run `verify` and inspect or remove it.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
   directory held nothing to rescue. The refusal for an unfinished earlier restore
   (`restore/incomplete-restore-present`, from `load`, `take`, `restore-files`,
