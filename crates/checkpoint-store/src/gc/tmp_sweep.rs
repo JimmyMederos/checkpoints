@@ -211,8 +211,10 @@ pub(crate) fn find(authority: &PlatformRootedDir, now: f64) -> TmpReport {
     for name in names {
         match authority.witness_regular_file(&format!("tmp/{name}")) {
             Ok(Some(witness)) => {
-                let age_ms = super::plan::age_ms(now, witness.modified_ms());
-                // A clock that cannot be read gives age 0: never stale.
+                let Some(age_ms) = super::plan::age_ms(now, witness.modified_ms()) else {
+                    report.skipped.push((name, "non-finite age".to_string()));
+                    continue;
+                };
                 if age_ms >= STALE_AFTER_MS {
                     report.stale.push(Stale {
                         bytes: witness.len(),

@@ -62,3 +62,49 @@ pub fn process_probe(pid: u32) -> ProcessProbe {
         ProcessProbe::Present(Some(ticks.to_string()))
     }
 }
+
+/// The Windows installation GUID, used to establish lock-owner locality.
+pub fn windows_machine_guid() -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    };
+
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Cryptography"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let value: Vec<u16> = "MachineGuid".encode_utf16().chain([0]).collect();
+    let mut data = [0u16; 64];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    // SAFETY: key and value are NUL-terminated UTF-16. The output buffer
+    // holds size bytes, and the registry type output is optional.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let end = data.iter().position(|unit| *unit == 0)?;
+    let guid = String::from_utf16(&data[..end]).ok()?.to_ascii_lowercase();
+    (guid.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && guid
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+        && guid.bytes().any(|byte| byte != b'0' && byte != b'-'))
+    .then_some(guid)
+}
+
+/// Milliseconds elapsed since Windows started, including time spent asleep.
+pub fn windows_uptime_ms() -> u64 {
+    // SAFETY: GetTickCount64 takes no arguments and reads the system timer.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
