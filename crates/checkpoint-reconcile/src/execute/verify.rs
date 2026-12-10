@@ -439,6 +439,8 @@ mod tests {
             // A link alias is compared as the link itself, never followed.
             assert!(recreated.is_replaced_case_variant(&mut names, "SYM", EntryKind::Symlink));
             assert!(!recreated.is_replaced_case_variant(&mut names, "SYM", EntryKind::File));
+            // `--abort` that put a link back where a directory stood.
+            assert!(recreated.replaced_by_ancestor_leaf(authority.rooted(), &mut names, "SYM/b"));
         }
         drop(names);
         drop(authority);

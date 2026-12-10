@@ -526,8 +526,6 @@ fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
     );
 }
 
-/// The shell lines that make a casefold ext4 image, mount it at `ext` and
-/// hand it to the test user (inside [`in_private_mounts`]).
 /// A file put at an ignored folded target (`build/x` for the checkpoint's
 /// `Build/x`) while the rescue runs is in no rescue. The bindings are asked
 /// again before the intent: the run refuses there, before anything is
@@ -618,6 +616,8 @@ fn a_fat_restore_refuses_a_folded_target_that_appears_during_the_rescue() {
     );
 }
 
+/// The shell lines that make a casefold ext4 image, mount it at `ext` and
+/// hand it to the test user (inside [`in_private_mounts`]).
 fn casefold_ext4_setup(sb: &Sandbox, ext: &std::path::Path) -> String {
     format!(
         "PATH=$PATH:/usr/sbin:/sbin\n\
