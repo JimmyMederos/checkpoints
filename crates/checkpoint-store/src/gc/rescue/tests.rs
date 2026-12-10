@@ -509,3 +509,19 @@ fn gc_refuses_to_update_pending_head_receipts_until_gc_syncs() {
     assert!(after.contains("removed-by-interrupted-run"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_filename_aliases_its_head_only_where_a_fold_reaches_it() {
+    assert!(filename_aliases("pre-rescue", "PRE-RESCUE.json"));
+    assert!(filename_aliases("feature/x", "feature%2fx.json"));
+    // Non-ASCII filenames that casefold onto an ASCII head filename.
+    assert!(filename_aliases("pre-k", "pre-\u{212A}.json"));
+    assert!(filename_aliases("pre-rescue", "pre-re\u{17F}cue.json"));
+    assert!(!filename_aliases("pre-rescue", "pre-rescue.json"));
+    // STORE-FORMAT V10 drift is accepted except on macOS, where any
+    // difference refuses.
+    assert_eq!(
+        filename_aliases("main", "backup.json"),
+        cfg!(target_os = "macos")
+    );
+}

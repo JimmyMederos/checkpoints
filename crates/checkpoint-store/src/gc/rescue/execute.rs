@@ -200,7 +200,8 @@ fn close_one(
     else {
         return Ok(Err("unreadable"));
     };
-    if heads_may_alias(authority) {
+    let may_alias = heads_may_alias(authority);
+    if may_alias {
         match store.heads.exists(&row.name) {
             Ok(true) => {}
             Ok(false) => return Ok(Err("already-absent")),
@@ -222,7 +223,7 @@ fn close_one(
     if head.get("rescue") != Some(&JsonValue::Bool(true)) {
         return Ok(Err("not-a-rescue-head"));
     }
-    let (current, in_flight) = protected_heads(authority, store)?;
+    let (current, in_flight) = protected_heads(authority, store, may_alias)?;
     if current.as_deref() == Some(row.name.as_str()) {
         return Ok(Err("current"));
     }
