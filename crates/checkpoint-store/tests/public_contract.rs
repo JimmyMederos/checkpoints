@@ -177,6 +177,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "head/delete-promoted",
         "head/exists",
         "head/missing",
+        "head/moved",
         "head/name-alias",
         "head/name-exhausted",
         "head/rewound-save-overwrites",
@@ -193,6 +194,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "lock/timeout",
         "lock/host-unavailable",
         "pack/consolidation-not-durable",
+        "pack/existing-unverified",
         "random/entropy-unavailable",
         "record/bad-id",
         "record/multi-parent-unsupported",
@@ -202,8 +204,11 @@ fn store_owned_refusal_snapshot_is_exact() {
         "redo/nothing-to-redo",
         "redo/stale",
         "rewind/retired-checkpoint",
+        "save/bad-journal-intent",
         "save/head-required",
         "save/head-vanished",
+        "save/journal-repair-uncertain",
+        "save/journal-repaired",
         "save/objects-republished",
         "save/parent-not-allowed",
         "save/tree-changed",
@@ -305,6 +310,8 @@ fn gc_surface_and_crash_vocabulary_are_exact() {
             "gc:pack-replacements-durable-old-present",
             "gc:pack-old-staged-unfinished",
             "gc:pack-old-removed-rows-unwritten",
+            "gc:removal-marker-created-before-swap",
+            "gc:removal-marker-swapped-dir-unsynced",
         ]
     );
     for seam in checkpoint_store::GC_CRASH_POINTS {

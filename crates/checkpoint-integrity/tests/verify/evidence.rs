@@ -254,23 +254,28 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
     // I/O condition into a damage verdict.
     let store_copy = fixture_copy("single-files", "manifest-eacces");
     let (_hash, manifest) = manifest_blob(&store_copy);
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&manifest)
+            .expect("hold the manifest open exclusively");
+        assert!(std::fs::read(&manifest).is_err());
+        held
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o000);
-    }
-    std::fs::set_permissions(&manifest, perms).expect("chmod");
-    // chmod-based denial is a no-op for euid 0 — a genuine environment
-    // limit (not a missing fixture): prove the sabotage did not bite, say
-    // so, and stop rather than passing vacuously.
-    if std::fs::read(&manifest).is_ok() {
-        eprintln!(
-            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
-        );
-        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
-        return;
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read(&manifest).is_ok() {
+            eprintln!(
+                "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
+            );
+            let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+            return;
+        }
     }
 
     let store = StoreReader::new(&store_copy);
@@ -297,15 +302,14 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
         }),
         "the re-hash leg names the manifest blob itself: {rows:?}"
     );
-    // Restore permissions so the tempdir can be cleaned.
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o644);
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod back");
     }
-    std::fs::set_permissions(&manifest, perms).expect("chmod back");
+    #[cfg(windows)]
+    drop(held);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
@@ -558,4 +562,246 @@ fn unreadable_current_head_is_cannot_tell_not_damaged() {
     #[cfg(unix)]
     drop(_restore);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+/// When `objects/pack/` itself cannot be listed, every pack is unread, so a
+/// blob that is not found loose may still be in one: cannot tell, never
+/// damaged.
+#[cfg(unix)]
+#[test]
+fn an_unlistable_pack_folder_makes_a_missing_loose_blob_cannot_tell() {
+    use std::os::unix::fs::PermissionsExt;
+    let store_copy = fixture_copy("single-files", "pack-dir-eacces");
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .is_some_and(|uid| uid.trim() == "0")
+    {
+        eprintln!("SKIP-LOUD: running as root, chmod-based denial is ineffective");
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+        return;
+    }
+    let (_hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove the loose blob");
+    let pack_dir = store_copy.join("objects").join("pack");
+    std::fs::create_dir_all(&pack_dir).expect("pack dir");
+    std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod back");
+
+    assert_eq!(
+        state_of(&verdict),
+        VERIFY_CANNOT_TELL,
+        "{:?}",
+        findings(&verdict)
+    );
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("packs-enumerable")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+        }),
+        "a cannot-tell row for the pack folder: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)),
+        "nothing is called damaged: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn a_future_head_schema_is_reported_separately_from_damage() {
+    let root = fixture_copy("single-files", "head-schema");
+    let path = root.join("heads/main.json");
+    let mut head = checkpoint_format::parse_json_bytes(&std::fs::read(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    head.set("schema_version", JsonValue::from("99.0"));
+    std::fs::write(
+        &path,
+        checkpoint_format::canonicalize(&JsonValue::Object(head)).unwrap(),
+    )
+    .unwrap();
+    let verdict = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&verdict), "unknown-schema");
+    let row = &findings(&verdict)[0];
+    assert_eq!(
+        field(row, "code").and_then(JsonValue::as_str),
+        Some("head/unknown-schema-major")
+    );
+    assert_eq!(field(row, "id").and_then(JsonValue::as_str), Some("main"));
+
+    std::fs::write(path, b"{").unwrap();
+    let verdict = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn malformed_head_versions_are_damaged_and_the_tip_is_still_checked() {
+    let root = fixture_copy("single-files", "bad-head-versions");
+    let path = root.join("heads/main.json");
+    for version in [
+        "null",
+        r#""corrupt""#,
+        r#""""#,
+        "false",
+        "0",
+        r#""0.0""#,
+        r#""02.0""#,
+        r#""01.0""#,
+        r#""1.00""#,
+        r#""99999999999999999999.0""#,
+    ] {
+        std::fs::write(&path, format!(r#"{{"schema_version":{version}}}"#)).unwrap();
+        let report = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+        assert_eq!(state_of(&report), VERIFY_DAMAGED, "{version}: {report:?}");
+        let rows = findings(&report);
+        for question in ["head-schema-supported", "head-names-a-checkpoint"] {
+            assert!(
+                rows.iter().any(|row| {
+                    field(row, "q").and_then(JsonValue::as_str) == Some(question)
+                        && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)
+                }),
+                "{version}: {rows:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn damaged_records_outrank_well_formed_future_records() {
+    let root = fixture_copy("single-files", "record-versions");
+    let record_path = |id: &str| {
+        root.join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"))
+    };
+    let future = record_path(&"f".repeat(64));
+    std::fs::create_dir_all(future.parent().unwrap()).unwrap();
+    std::fs::write(future, r#"{"schema_version":"2.1"}"#).unwrap();
+    let store = StoreReader::new(&root);
+    let report = verify_store(&store, None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&report), "unknown-schema", "{report:?}");
+
+    let damaged = record_path(&"e".repeat(64));
+    std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+    for content in [
+        "[1,2]",
+        "null",
+        "42",
+        "{}",
+        r#"{"schema_version":null}"#,
+        r#"{"schema_version":"corrupt"}"#,
+        r#"{"schema_version":"0.0"}"#,
+        r#"{"schema_version":"-1"}"#,
+        r#"{"schema_version":0}"#,
+        r#"{"schema_version":[2]}"#,
+        r#"{"schema_version":"2garbage.0"}"#,
+        r#"{"schema_version":"02.0"}"#,
+        r#"{"schema_version":"2.00"}"#,
+        r#"{"schema_version":"99999999999999999999.0"}"#,
+        r#"{"schema_version":"2.99999999999999999999"}"#,
+    ] {
+        std::fs::write(&damaged, content).unwrap();
+        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        assert_eq!(state_of(&report), VERIFY_DAMAGED, "{content}: {report:?}");
+        for (id, state) in [
+            ("e".repeat(64), VERIFY_DAMAGED),
+            ("f".repeat(64), "unknown-schema"),
+        ] {
+            assert!(
+                findings(&report).iter().any(|row| {
+                    field(row, "id").and_then(JsonValue::as_str) == Some(id.as_str())
+                        && field(row, "state").and_then(JsonValue::as_str) == Some(state)
+                }),
+                "{content}: {report:?}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn direct_verify_differentiates_unsupported_and_damaged_store_configs() {
+    let root = fixture_copy("single-files", "store-schema");
+    let path = root.join("store.json");
+    let mut config = checkpoint_format::parse_json_bytes(&std::fs::read(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    config.set("schema_version", JsonValue::from("99.0"));
+    std::fs::write(
+        &path,
+        checkpoint_format::canonicalize(&JsonValue::Object(config)).unwrap(),
+    )
+    .unwrap();
+    let error = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap_err();
+    assert_eq!(error.code_string(), "store/unknown-schema-major");
+
+    std::fs::write(path, b"{").unwrap();
+    let error = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap_err();
+    assert_eq!(error.code_string(), "store/config-unreadable");
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+#[test]
+fn sealed_values_are_verified_with_their_manifest_in_one_of_several_packs() {
+    let root = fixture_copy("full-lanes", "packed-sealed");
+    let pack_dir = root.join("objects/pack");
+    // The fixture is a 1.x store. Upgrade the config as a real pack writer does.
+    let config_path = root.join("store.json");
+    let mut config = checkpoint_format::parse_json_bytes(&std::fs::read(&config_path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    config.remove("integrity");
+    config.set("schema_version", JsonValue::from("2.0"));
+    let integrity = checkpoint_format::hash_canonical(&JsonValue::Object(config.clone())).unwrap();
+    config.set("integrity", JsonValue::from(integrity));
+    std::fs::write(
+        config_path,
+        checkpoint_format::canonicalize(&JsonValue::Object(config)).unwrap(),
+    )
+    .unwrap();
+    let blobs: Vec<_> = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(blobs.len() > 1);
+    std::fs::create_dir(&pack_dir).unwrap();
+    for blob in &blobs {
+        let bytes = std::fs::read(blob).unwrap();
+        let (pack, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 0)]);
+        std::fs::write(pack_dir.join(format!("{name}.pack")), pack).unwrap();
+        std::fs::remove_file(blob).unwrap();
+    }
+    let store = StoreReader::new(&root);
+    let keyless = verify_store(&store, None, true, || 0.0).unwrap();
+    assert_eq!(state_of(&keyless), VERIFY_CANNOT_TELL);
+    assert_eq!(findings(&keyless).len(), 1);
+    assert_eq!(
+        field(&findings(&keyless)[0], "q").and_then(JsonValue::as_str),
+        Some("sealed-entries-open")
+    );
+
+    let key = StaticKeyProvider::new().insert("conformance-key", "1", &[0x03; 32]);
+    let keyed = verify_store(&store, Some(&key), true, || 0.0).unwrap();
+    assert_eq!(state_of(&keyed), VERIFY_INTACT, "{keyed:?}");
+    assert_eq!(
+        field(field(&keyed, "packs").unwrap(), "count").and_then(JsonValue::as_int),
+        Some(blobs.len() as i64)
+    );
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }

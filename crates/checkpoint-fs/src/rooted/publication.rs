@@ -1,12 +1,12 @@
 use super::read::stream_hash_under_budget;
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io;
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use crate::backend::DirHandle;
 use crate::error::io as io_err;
-use crate::path::validate_rel_path;
+use crate::path::{validate_child_name, validate_rel_path};
 
 use super::displace::{displace, settle, sibling_rel, Placement, Waiting, REPLACED_HALF_DONE};
 use super::{
@@ -30,7 +30,7 @@ impl<D: DirHandle> Drop for StagedPublication<'_, D> {
             // if `<root>/tmp` itself was renamed or re-linked mid-flight.
             // Best-effort: a sweep error must
             // not mask the operation's own outcome.
-            let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
+            staging::remove_if_owned(self.tmp_dir(), OsStr::new(&self.staging), &self.staged_file);
         }
     }
 }
@@ -144,7 +144,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             dest_parent_rel,
             final_name,
             options,
-            false,
+            staging::PromoteMode::Replace,
             defer_source_sync,
         );
         if result.is_ok() {
@@ -167,7 +167,13 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options, true, false);
+        let result = self.promote_inner(
+            dest_parent_rel,
+            final_name,
+            options,
+            staging::PromoteMode::NoReplace,
+            false,
+        );
         if result.is_ok() {
             self.live = false;
         }
@@ -179,7 +185,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         dest_parent_rel: &str,
         final_name: &str,
         options: PublishOptions,
-        no_replace: bool,
+        mode: staging::PromoteMode,
         defer_source_sync: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         // C5: both names validated before any syscall. An empty parent
@@ -191,11 +197,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         } else {
             validate_rel_path(dest_parent_rel)?
         };
-        validate_rel_path(final_name)?;
-        #[cfg(target_os = "macos")]
-        if final_name.contains('/') {
-            return Err(crate::error::path_invalid(final_name, "expected one name"));
-        }
+        validate_child_name(final_name, final_name, components.len())?;
 
         // R2: revalidate the ROOT BINDING before the effect. Everything
         // below resolves through handles pinned at/below this root, so a
@@ -252,17 +254,14 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // rename still lands IN THE WITNESSED DIRECTORY INODE (rename(2)
         // never follows the resolved target of a dirfd-relative path) —
         // nothing escapes, and the verification below catches the swap.
-        let renamed = if no_replace {
-            self.tmp_dir().rename_noreplace(
-                OsStr::new(&self.staging),
-                &dest_dir,
-                OsStr::new(final_name),
-            )
-        } else {
-            self.tmp_dir()
-                .rename(OsStr::new(&self.staging), &dest_dir, OsStr::new(final_name))
-        };
-        renamed.map_err(|e| io_err(e, "promote", dest_parent_rel))?;
+        staging::execute_promote_rename(
+            self.tmp_dir(),
+            OsStr::new(&self.staging),
+            &dest_dir,
+            dest_parent_rel,
+            final_name,
+            mode,
+        )?;
         // The rename is ATOMIC (POSIX): from here on the destination name
         // holds either nothing or the whole file — a death at this boundary
         // leaves whole, byte-verifiable bytes at their address.
@@ -495,7 +494,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// discarding a vanished staging file is success.
     pub fn discard(mut self) {
         self.live = false;
-        let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
+        staging::remove_if_owned(self.tmp_dir(), OsStr::new(&self.staging), &self.staged_file);
     }
 }
 
@@ -516,7 +515,6 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Sync a file before renaming it into the held root. The caller must
     /// sync the held directory separately to make the rename durable.
-    #[cfg(target_os = "macos")]
     pub fn publish_synced_file_at_root(
         &self,
         name: &str,
@@ -712,6 +710,8 @@ impl<D: DirHandle> RootedDir<D> {
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(parent_rel)?;
+        validate_child_name(staging_name, staging_name, components.len())?;
+        validate_child_name(final_name, final_name, components.len())?;
         let dir = match self.walk(&components, parent_rel)? {
             Some(dir) => dir,
             None => {
@@ -722,14 +722,6 @@ impl<D: DirHandle> RootedDir<D> {
                 ))
             }
         };
-        validate_rel_path(staging_name)?;
-        validate_rel_path(final_name)?;
-        #[cfg(target_os = "macos")]
-        for name in [staging_name, final_name] {
-            if name.contains('/') {
-                return Err(crate::error::path_invalid(name, "expected one name"));
-            }
-        }
         dir.rename(OsStr::new(staging_name), &dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename", parent_rel))?;
         let dir_synced = if options.fsync {
@@ -779,30 +771,6 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "sync dir", rel))
     }
 
-    /// How the filesystem holding this root compares and accepts names
-    /// ([`DirHandle::name_semantics`], asked of the held root handle).
-    pub fn name_semantics(&self) -> crate::backend::NameSemantics {
-        self.root.name_semantics()
-    }
-
-    /// [`Self::name_semantics`] of the directory at `rel` (the root itself
-    /// when empty), reached through the authority's no-follow walk: on ext4,
-    /// f2fs or tmpfs a directory below the root may fold case (`chattr +F`)
-    /// where the root does not. A directory that cannot be reached is judged
-    /// by the strictest rules.
-    pub fn dir_name_semantics(&self, rel: &str) -> crate::backend::NameSemantics {
-        if rel.is_empty() {
-            return self.root.name_semantics();
-        }
-        let Ok(components) = validate_rel_path(rel) else {
-            return crate::backend::NameSemantics::STRICTEST;
-        };
-        match self.walk(&components, rel) {
-            Ok(Some(dir)) => dir.name_semantics(),
-            _ => crate::backend::NameSemantics::STRICTEST,
-        }
-    }
-
     /// Make everything written to the filesystem that holds this root
     /// durable in one barrier ([`DirHandle::sync_filesystem`]: `syncfs` on
     /// the root's own handle, never a path). Returns `false` where the
@@ -829,8 +797,8 @@ mod staging;
 /// Write-fsync-rename-dirsync a staged file into place.
 /// A carried `mode` is fchmod'd onto the staging INODE through its own fd
 /// after the bytes land (a write strips setuid/setgid bits) and BEFORE the
-/// publish rename, so the mode travels with the inode and no post-rename
-/// chmod window exists.
+/// file sync and publish rename, so the mode travels with the inode and
+/// no post-rename chmod window exists.
 #[allow(clippy::too_many_arguments)]
 fn finish_write<D: DirHandle>(
     dir: &D,
@@ -847,19 +815,12 @@ fn finish_write<D: DirHandle>(
     if let WritePlacement::Guarded(_, Some(check)) = &mut placement {
         check(dir, staging, WriteStagingPhase::Created)?;
     }
-    staged
-        .write_all(bytes)
-        .map_err(|e| io_err(e, "write staging", rel))?;
-    #[cfg(target_os = "macos")]
+    crate::write_file_at(&mut staged, bytes, rel).map_err(|e| io_err(e, "write staging", rel))?;
     if let Some(mode) = mode {
         chmod_staged_file(&staged, mode, rel)?;
     }
     if options.fsync {
-        crate::sync_regular_file(&staged).map_err(|e| io_err(e, "fsync file", rel))?;
-    }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(mode) = mode {
-        chmod_staged_file(&staged, mode, rel)?;
+        crate::sync_file_at(&staged, rel).map_err(|e| io_err(e, "fsync file", rel))?;
     }
     drop(staged);
     match placement {
@@ -878,7 +839,7 @@ fn finish_write<D: DirHandle>(
         }
     }
     let dir_synced = if options.fsync && sync_parent {
-        dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))?
+        crate::sync_parent_at(dir, rel).map_err(|e| io_err(e, "sync dir", rel))?
     } else {
         false
     };
@@ -888,12 +849,10 @@ fn finish_write<D: DirHandle>(
 /// Put the staged file at `final_name`, replacing what is there only if
 /// `guard` accepts it.
 ///
-/// THE OLD ENTRY IS MOVED ASIDE FIRST (`displace.rs`) and looked at there; the
-/// staged file is then renamed into the vacant name WITHOUT replacing, and only
-/// after that is the old entry removed. A name that was taken again in the gap
-/// is never overwritten: it is looked at (the guard says whether it is what
-/// was rescued) and the replacement stops. Any failure after the entry was
-/// moved renames it back.
+/// Refuse a directory at either name before moving anything. The old entry
+/// is otherwise moved aside and checked. Publish without replacing, then
+/// remove the old entry. On failure, restore it unless the name was taken
+/// meanwhile. The guard reports whether a newcomer matches the rescue.
 ///
 /// A filesystem that cannot rename without replacing keeps the older protocol:
 /// look through an open handle, then the replacing rename.
@@ -906,6 +865,19 @@ fn replace_checked<D: DirHandle>(
 ) -> Result<(), CheckpointError> {
     let name = OsStr::new(final_name);
     let staging_name = OsStr::new(staging);
+    for entry in [staging_name, name] {
+        match dir.symlink_metadata(entry) {
+            Ok(meta) if meta.kind == crate::backend::EntryKind::Dir => {
+                return Err(crate::error::type_mismatch(
+                    rel,
+                    "file or symlink",
+                    "directory",
+                ));
+            }
+            Err(err) if !is_absent(&err) => return Err(io_err(err, "inspect", rel)),
+            _ => {}
+        }
+    }
     let vacated = match displace(dir, name, rel, guard)?.vacated() {
         Some(vacated) => vacated,
         None => {
@@ -966,7 +938,7 @@ fn chmod_staged_file(
 /// deterministic fallback anywhere in the write path (the old time-xor-
 /// counter fallback was removed). Exclusivity itself still
 /// rests on O_EXCL at create; randomness only keeps collisions rare.
-pub(super) fn staging_name(label: &str) -> Result<String, CheckpointError> {
+pub(crate) fn staging_name(label: &str) -> Result<String, CheckpointError> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).map_err(|e| {
         checkpoint_format::error::refusal(

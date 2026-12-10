@@ -59,6 +59,7 @@ pub struct RescueDigests {
     rows: Vec<Row>,
     ignore: Option<checkpoint_capture::IgnoreSet>,
     case_insensitive: bool,
+    resolved_names: std::collections::HashMap<String, String>,
 }
 
 /// Key a path under the table's comparison rule: exact on case-sensitive
@@ -234,7 +235,17 @@ impl RescueDigests {
             rows,
             ignore,
             case_insensitive,
+            resolved_names: Default::default(),
         }
+    }
+
+    /// The executor witnessed these actual spellings before the capture.
+    pub(crate) fn with_resolved_names(mut self, names: Vec<(String, String)>) -> Self {
+        self.resolved_names = names
+            .into_iter()
+            .filter(|(requested, actual)| requested != actual)
+            .collect();
+        self
     }
 
     /// Re-key this table for the destination's case rule when a custom
@@ -294,10 +305,11 @@ impl RescueDigests {
         }
         let rooted = checkpoint_fs::PlatformRootedDir::open(root)?;
         let case_insensitive = !cfg!(target_os = "macos")
+            && !rooted.supports_per_dir_casefold()
             && rooted
                 .name_semantics()
                 .or(checkpoint_fs::NameSemantics::PLATFORM)
-                .case_insensitive;
+                .is_proven_case_insensitive();
         let outcome = checkpoint_capture::payload::capture_files(
             root,
             &rooted,
@@ -310,6 +322,16 @@ impl RescueDigests {
 
     /// What the rescue holds at `path`, if anything.
     pub fn get(&self, path: &str) -> Option<RescuedEntry<'_>> {
+        let resolved = self.resolved_names.get(path);
+        self.lookup(resolved.map_or(path, String::as_str), resolved.is_some())
+    }
+
+    /// Verify coverage of an on-disk name already witnessed by the executor.
+    pub(crate) fn get_exact(&self, path: &str) -> Option<RescuedEntry<'_>> {
+        self.lookup(path, true)
+    }
+
+    fn lookup(&self, path: &str, exact: bool) -> Option<RescuedEntry<'_>> {
         let wanted = key(path, self.case_insensitive);
         let start = self
             .rows
@@ -318,10 +340,11 @@ impl RescueDigests {
         if self.row_key(first) != wanted.as_ref() {
             return None;
         }
-        let row = if self
-            .rows
-            .get(start + 1)
-            .is_some_and(|next| self.row_key(next) == wanted.as_ref())
+        let row = if exact
+            || self
+                .rows
+                .get(start + 1)
+                .is_some_and(|next| self.row_key(next) == wanted.as_ref())
         {
             // Multiple rescued entries share this coarse folded key (e.g. `k`
             // and `\u{212A}` on a volume finer than NTFS folding): match only
@@ -632,5 +655,8 @@ mod tests {
         );
         // Neither exact spelling matches `K`, so lookup refuses to guess.
         assert!(table.get("K").is_none());
+        let witnessed = table.with_resolved_names(vec![("K".into(), "k".into())]);
+        assert_eq!(witnessed.get("K"), witnessed.get_exact("k"));
+        assert_ne!(witnessed.get("K"), witnessed.get_exact("\u{212A}"));
     }
 }

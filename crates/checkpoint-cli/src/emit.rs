@@ -2,7 +2,8 @@
 //! `summarizeDetail`, `emit`, and the CLI's `bytes()` — every terminal line
 //! and every machine byte derives here so text and `--json` cannot drift.
 
-use std::io::Write;
+use std::borrow::Cow;
+use std::io::{self, Write};
 
 use checkpoint_format::canonical::stringify_json;
 use checkpoint_format::error::CheckpointError;
@@ -10,6 +11,54 @@ use checkpoint_format::parse::js_number_to_string;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::args::ParsedArgs;
+
+/// Once a reader goes away, discard further writes to that stream. Preserve
+/// the command's own exit status and all other output errors.
+pub(crate) struct Output<W> {
+    writer: W,
+    closed: bool,
+}
+
+impl<W: Write> Output<W> {
+    pub(crate) fn new(writer: W) -> Self {
+        Self {
+            writer,
+            closed: false,
+        }
+    }
+
+    fn write_or_discard<T>(
+        &mut self,
+        discarded: T,
+        write: impl FnOnce(&mut W) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.closed {
+            return Ok(discarded);
+        }
+        match write(&mut self.writer) {
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(discarded)
+            }
+            other => other,
+        }
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_or_discard(bytes.len(), |writer| writer.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.write_or_discard((), Write::flush)
+    }
+}
+
+/// Best-effort diagnostic from a provider callback or a subprocess route.
+pub(crate) fn diagnostic(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "{args}");
+}
 
 /// `JSON.stringify(value, null, 2)` exactly: empty `{}`/`[]` inline, a
 /// `": "` key separator, two-space indent, string leaves through the one
@@ -124,6 +173,18 @@ pub fn emit(
     lines: &[String],
     stdout: &mut impl Write,
 ) -> Result<(), CheckpointError> {
+    emit_with_notice_text(flags, payload, lines, stdout, |message| {
+        Cow::Borrowed(message)
+    })
+}
+
+pub(crate) fn emit_with_notice_text(
+    flags: &ParsedArgs,
+    payload: &JsonValue,
+    lines: &[String],
+    stdout: &mut impl Write,
+    notice_text: fn(&str) -> Cow<'_, str>,
+) -> Result<(), CheckpointError> {
     // A verb that changes a store the person did not name says which one.
     let store = crate::store::announced_store(flags);
     let named_payload = match (&store, payload) {
@@ -157,7 +218,8 @@ pub fn emit(
                 .and_then(|n| n.get("message"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            if lines.iter().any(|line| line.contains(message)) {
+            let message = notice_text(message);
+            if lines.iter().any(|line| line.contains(message.as_ref())) {
                 continue;
             }
             let loud = notice

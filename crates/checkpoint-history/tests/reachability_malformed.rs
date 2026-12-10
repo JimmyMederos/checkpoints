@@ -151,6 +151,38 @@ fn journal_deletion_and_null_restore_rescue_remain_valid_absences() {
 }
 
 #[test]
+fn collect_roots_reports_the_invalid_restore_intent_field() {
+    use checkpoint_history::{collect_roots, WalkStores};
+
+    let root = temp_store("invalid-restore-intent-field");
+    let store = StoreReader::new(&root);
+    let stores = WalkStores {
+        records: &store.records,
+        heads: &store.heads,
+        journal: &store.journal,
+        blobs: &store.blobs,
+        registry: &store.registry,
+        records_dir: store.paths.records_dir.clone(),
+    };
+    let read_intent = || {
+        Ok(Some(JsonValue::Object(JsonObject::from([
+            ("rescue_head", JsonValue::Null),
+            ("lineage", JsonValue::Object(JsonObject::new())),
+        ]))))
+    };
+    let outcome = collect_roots(&stores, Some(&read_intent), None, &[]).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("invalid lineage must prevent root collection");
+    };
+    assert_eq!(reason, "restore-intent-unreadable");
+    assert_eq!(
+        detail.get("field"),
+        Some(&JsonValue::from("lineage.target_id"))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn malformed_journal_target_has_exact_root_reason_and_detail() {
     let root = temp_store("malformed-journal-root");
     write_journal(
@@ -283,4 +315,38 @@ fn public_empty_root_cannot_bypass_conservative_marking() {
     assert_eq!(detail.get("kind"), Some(&JsonValue::from("journal")));
     assert_eq!(detail.get("name"), Some(&JsonValue::from("late-empty")));
     assert_eq!(detail.get("checkpoint_id"), Some(&JsonValue::from("")));
+}
+
+#[test]
+fn a_file_entry_without_a_hash_invalidates_the_mark() {
+    let root = temp_store("missing-file-hash");
+    let paths = paths_of(&root);
+    let payload = checkpoint_format::parse_json(
+        r#"{"entries":[{"path":"file.txt","kind":"file"}],"ignore":{"patterns":[]}}"#,
+    )
+    .unwrap();
+    let manifest = common::write_manifest(&paths, "files", 1, payload);
+    let record = mint_record(
+        &paths,
+        T0,
+        &[],
+        JsonObject::from([("files", manifest)]),
+        "missing-file-hash",
+    );
+    let store = StoreReader::new(&root);
+    let result = store
+        .reachable(&[Root {
+            kind: RootKind::Head,
+            name: "main".to_string(),
+            checkpoint_id: record.id,
+        }])
+        .unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = result else {
+        panic!("missing file hash must invalidate the mark");
+    };
+    assert_eq!(reason, "lane-cannot-enumerate");
+    assert_eq!(
+        detail.get("lane").and_then(JsonValue::as_str),
+        Some("files")
+    );
 }

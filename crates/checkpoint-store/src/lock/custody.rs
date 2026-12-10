@@ -94,15 +94,6 @@ impl StoreLock {
     pub(super) fn observe_owner(
         &self,
     ) -> Result<(Option<OwnerStamp>, Option<checkpoint_fs::RemovalWitness>), CheckpointError> {
-        let unreadable = || OwnerStamp {
-            pid: None,
-            host: None,
-            started_at: None,
-            pid_start: None,
-            pid_ns: None,
-            boot_id: None,
-            unreadable: true,
-        };
         let authority = self.open_root()?;
         if self.authority.is_some() {
             authority.revalidate_binding()?;
@@ -112,11 +103,11 @@ impl StoreLock {
             Ok(Some(witness)) => match witness.read_bounded(STAMP_BUDGET.bytes) {
                 // Verdict and witness come from the SAME open handle.
                 Ok(bytes) => Ok((Some(parse_stamp(&bytes)), Some(witness))),
-                Err(_) => Ok((Some(unreadable()), Some(witness))),
+                Err(_) => Ok((Some(OwnerStamp::unreadable()), Some(witness))),
             },
             // Unwitnessable (symlink, directory, I/O): a lock we cannot pin
             // is a lock we cannot reclaim — it routes to the refusal paths.
-            Err(_) => Ok((Some(unreadable()), None)),
+            Err(_) => Ok((Some(OwnerStamp::unreadable()), None)),
         }
     }
 
@@ -269,15 +260,7 @@ impl StoreLock {
             Ok(Some(bytes)) => Ok(Some(parse_stamp(&bytes))),
             // An unstattable/unreadable lock routes to the held/grace paths,
             // never to a reclaim-by-default.
-            Err(_) => Ok(Some(OwnerStamp {
-                pid: None,
-                host: None,
-                started_at: None,
-                pid_start: None,
-                pid_ns: None,
-                boot_id: None,
-                unreadable: true,
-            })),
+            Err(_) => Ok(Some(OwnerStamp::unreadable())),
         }
     }
 

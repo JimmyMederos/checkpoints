@@ -3,6 +3,7 @@ name = "checkpoint-cli"
 description = "The ckpt command-line interface over the checkpoint nucleus; stable machine JSON output"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
@@ -48,9 +49,13 @@ checkpoint-verbs = { path = "../checkpoint-verbs" }
 # starter `.ckptignore` that `init` offers
 checkpoint-workspace = { path = "../checkpoint-workspace" }
 
+[target.'cfg(unix)'.dependencies]
+# Nonblocking open so a FIFO passed as --key-file cannot wait for a writer.
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
-checkpoint-fs = { path = "../checkpoint-fs", features = ["test-seams"] }
+checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync", "test-seams"] }
 checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }
 checkpoint-salvage = { path = "../checkpoint-salvage" }
 checkpoint-store = { path = "../checkpoint-store", features = ["test-seams"] }

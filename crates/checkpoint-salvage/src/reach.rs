@@ -494,11 +494,11 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
     manifest_hash: &str,
     policy: &BudgetPolicy,
 ) -> Result<Vec<String>, JsonObject> {
-    let rel = format!(
-        "objects/{}/{}",
-        &manifest_hash[..2.min(manifest_hash.len())],
-        manifest_hash
-    );
+    // The hash comes from a manifest record: slice it by characters, never
+    // by bytes, so a hash starting with a multi-byte character names a path
+    // that is simply absent instead of panicking.
+    let shard = manifest_hash.get(..2).unwrap_or(manifest_hash);
+    let rel = format!("objects/{shard}/{manifest_hash}");
     let detail_with = |code: &str| {
         JsonObject::from([
             ("lane", JsonValue::from("files")),

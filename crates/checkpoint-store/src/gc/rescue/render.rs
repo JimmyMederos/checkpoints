@@ -74,6 +74,17 @@ pub(crate) fn payload(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Jso
             ),
         ),
         (
+            "deferred",
+            JsonValue::Array(
+                outcome
+                    .map(|o| o.deferred.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(name, id)| head(name, id, None))
+                    .collect(),
+            ),
+        ),
+        (
             "outside_bound",
             JsonValue::Array(
                 plan.outside_bound
@@ -158,6 +169,12 @@ pub(crate) fn lines(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Vec<S
                     "-- SKIPPED closing head {}: {} since the plan was made.",
                     row.name,
                     skip_phrase(row.reason)
+                ));
+            }
+            if !done.deferred.is_empty() {
+                lines.push(format!(
+                    "-- DEFERRED closing {} rescue head(s) to a later run: this run's receipt budget is full.",
+                    done.deferred.len()
                 ));
             }
         }

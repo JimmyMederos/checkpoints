@@ -88,8 +88,8 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
 }
 
 /// `fs/link-unsupported` — the path is a symbolic link, junction or other
-/// reparse point and this platform's backend cannot record or compare it yet.
-/// Nothing is followed and nothing is changed; the person is told how to go on.
+/// reparse point encountered in the tree being observed, and this platform's
+/// backend cannot record or compare it yet. The link is never followed.
 pub fn link_unsupported(path: &str) -> CheckpointError {
     refusal(
         "fs/link-unsupported",
@@ -100,9 +100,12 @@ pub fn link_unsupported(path: &str) -> CheckpointError {
             ("path", JsonValue::from(path)),
             (
                 "hint",
-                JsonValue::from(
-                    "move the link out of the project and run the command again. A line in .ckptignore lets `save` skip it, but `diff`, `load`, `take` and `restore-files` look at the whole tree and still refuse while the link is anywhere in it, ignored or not",
-                ),
+                JsonValue::from(concat!(
+                    "move the link out of the project and run the command again. ",
+                    "A line in .ckptignore lets `save` skip it. ",
+                    "Whole-tree `diff`, `load` and `restore-files` still refuse while the link is in the tree, ignored or not. ",
+                    "`take` refuses when the selection includes the link or a path beneath it",
+                )),
             ),
         ]),
     )

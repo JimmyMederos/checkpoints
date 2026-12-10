@@ -23,8 +23,8 @@ pub const DERIVED_KEYS: [&str; 3] = ["id", "short_serial", "integrity"];
 /// `Number.parseInt(String(version ?? "").split(".")[0], 10)`,
 /// null when that is not an integer. Mirrors ECMAScript `String()` conversion for
 /// every JSON shape (so `1`, `["1"]`, `"1.x"`, and `" 1 "` all behave the
-/// same as in the engine), because this function is the gate on
-/// `record/unknown-schema-major` and must not develop its own opinion.
+/// same as in the engine). Use [`schema_version_major`] to validate a version
+/// on disk.
 pub fn schema_major(version: Option<&JsonValue>) -> Option<i64> {
     let text = js_string_for_schema(version?);
     let first_segment = text.split('.').next().unwrap_or("");
@@ -57,14 +57,48 @@ fn js_parse_int(s: &str) -> Option<i64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-/// Unknown schema MAJOR = refuse to operate.
-/// Takes the raw decoded value: a non-object carries no
-/// `schema_version`, so it refuses here with null detail fields.
+/// Parse an on-disk `major.minor` version string. Both components must be
+/// canonical decimal integers (digits only, no leading zero unless the
+/// component is exactly `0`) that fit in an i64, and the major must be
+/// positive. Anything else, including `"02.0"`, `"2.00"`, or a major past
+/// i64, is malformed rather than a future version.
+pub fn schema_version_major(version: &JsonValue) -> Option<i64> {
+    let (major, minor) = version.as_str()?.split_once('.')?;
+    let canonical = |s: &str| {
+        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let no_leading_zero = s == "0" || !s.starts_with('0');
+        if digits && no_leading_zero {
+            s.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let major = canonical(major)?;
+    canonical(minor)?;
+    (major > 0).then_some(major)
+}
+
+/// Refuse malformed versions as damage and well-formed newer versions as
+/// unsupported, before interpreting the record body.
 pub fn assert_supported_schema(record: &JsonValue) -> Result<(), CheckpointError> {
     let object = record.as_object();
     let version = object.and_then(|o| o.get("schema_version"));
-    let major = schema_major(version);
-    if major != Some(SUPPORTED_SCHEMA_MAJOR) {
+    let major = version.and_then(schema_version_major);
+    let Some(major) = major else {
+        return Err(refusal(
+            "record/invalid-schema-version",
+            if object.is_some() {
+                "checkpoint record has a missing or invalid schema_version"
+            } else {
+                "checkpoint record is not a JSON object"
+            },
+            JsonObject::from([(
+                "schema_version",
+                version.cloned().unwrap_or(JsonValue::Null),
+            )]),
+        ));
+    };
+    if major > SUPPORTED_SCHEMA_MAJOR {
         let id = object
             .and_then(|o| o.get("id"))
             .and_then(JsonValue::as_str)
@@ -233,16 +267,10 @@ pub fn decode_record(text: &str) -> Result<CheckpointRecord, CheckpointError> {
     let value = parse_json(text)?;
     assert_supported_schema(&value)?;
     let JsonValue::Object(object) = value else {
-        // Unreachable through JSON (only an object can carry a passing
-        // schema_version), but refuse rather than panic if that ever changes.
         return Err(refusal(
-            "record/unknown-schema-major",
+            "record/invalid-schema-version",
             "checkpoint record is not a JSON object",
-            JsonObject::from([
-                ("id", JsonValue::Null),
-                ("schema_version", JsonValue::Null),
-                ("supported_major", JsonValue::Int(SUPPORTED_SCHEMA_MAJOR)),
-            ]),
+            JsonObject::new(),
         ));
     };
     verify_record(&object)?;
@@ -322,10 +350,6 @@ mod tests {
             err.detail.get("schema_version"),
             Some(&JsonValue::from("2.0"))
         );
-        // A non-object (array) refuses the same way.
-        let err = assert_supported_schema(&JsonValue::Array(vec![])).unwrap_err();
-        assert_eq!(err.code, "record/unknown-schema-major");
-        assert_eq!(err.detail.get("id"), Some(&JsonValue::Null));
     }
 
     #[test]
@@ -384,7 +408,7 @@ mod tests {
         );
         assert_eq!(
             decode_record("[1,2]").unwrap_err().code,
-            "record/unknown-schema-major"
+            "record/invalid-schema-version"
         );
     }
 

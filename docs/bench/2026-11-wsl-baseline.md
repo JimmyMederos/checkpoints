@@ -192,14 +192,10 @@ percent in the write-heavy arms. Cargo, at 21 rounds, resolves about 5–10%.
 
 ## Raw samples and re-running
 
-Raw samples are kept outside the repository, in a runs directory
-inside WSL:
-
-- kernel: `ckpt-bench-wsnew.PpIMnE` (batch 1, with strace) and
-  `ckpt-bench-wsnew.ixok3U` (batch 2);
-- cargo: `ckpt-bench-wsnew.WGAAZp`;
-- provisional runs from before the cap: `ckpt-bench-wsnew.sd4iha` (cargo)
-  and `ckpt-bench-wsnew.OGGFLa` (kernel, stopped after 30 samples).
+Raw samples are kept outside the repository, one `mktemp` run directory per
+batch: two kernel batches (the first with strace), one cargo batch, and two
+provisional runs from before the memory cap (cargo, and a kernel run stopped
+after 30 samples).
 
 Each holds `metadata.txt`, `samples.tsv`, `stages.tsv`, `summary.txt`, the
 logs and the `strace-*.txt` files. The cargo run and the first kernel batch
@@ -210,10 +206,11 @@ To measure another branch against this baseline, build it to a fixed path
 and run under the same lock:
 
 ```sh
-BENCH_DIR=~/bench/runs BENCH_BIN=/path/to/branch/ckpt BENCH_LABEL='<branch> <sha> release' \
-  flock -x ~/bench/.quiet.lock scripts/bench-ws-new.sh ~/bench/corpora/linux 7 f93eb7cfc4bfa5d46340f360873726e3e77f2365
-BENCH_DIR=~/bench/runs BENCH_BIN=/path/to/branch/ckpt BENCH_LABEL='<branch> <sha> release' \
-  flock -x ~/bench/.quiet.lock scripts/bench-ws-new.sh ~/bench/corpora/cargo 21 dbaabd2d3c045323c87087dcb31f05bdef67aaad
+# BENCH_ROOT: any directory holding runs/, corpora/ and the quiet lock.
+BENCH_DIR=$BENCH_ROOT/runs BENCH_BIN=/path/to/branch/ckpt BENCH_LABEL='<branch> <sha> release' \
+  flock -x "$BENCH_ROOT/.quiet.lock" scripts/bench-ws-new.sh "$BENCH_ROOT/corpora/linux" 7 f93eb7cfc4bfa5d46340f360873726e3e77f2365
+BENCH_DIR=$BENCH_ROOT/runs BENCH_BIN=/path/to/branch/ckpt BENCH_LABEL='<branch> <sha> release' \
+  flock -x "$BENCH_ROOT/.quiet.lock" scripts/bench-ws-new.sh "$BENCH_ROOT/corpora/cargo" 21 dbaabd2d3c045323c87087dcb31f05bdef67aaad
 ```
 
 Add `BENCH_STRACE=1` for the syscall counts. Run the kernel at least twice.

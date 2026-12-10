@@ -37,12 +37,35 @@ repository. It does not back up `.git`.
 |---|---|
 | Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Workspace creation, recycling, reclaim and restore are experimental. |
 | Windows | NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). Workspace creation (a plain `ws new`: no recycling, resume or `--sync`), `ws list`, `ws status`, `ws path`, `ws release` and `ws verify` are experimental; the other `ckpt ws` commands refuse. |
-| macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, plain `ws list`, `ws path <name\|id>` and `ws release` with optional `--undo`. Store writes and restore destinations require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
+| macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc`, `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status`, `ws path <name\|id>` and `ws release` with optional `--undo`. Store writes and restore destinations require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
 
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) has the details for each
 capability.
 
 ## Install
+
+Linux (x86-64 or Arm, glibc 2.34 or later) and macOS (15 or later):
+
+```sh
+curl -fsSL https://github.com/JimmyMederos/checkpoints/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/JimmyMederos/checkpoints/releases/latest/download/install.ps1 | iex"
+```
+
+Both installers check the download against the release's `SHA256SUMS`, and
+run the new `ckpt` once before replacing an installed one. They
+put `ckpt` and `checkpoint-recover` in `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\ckpt\bin`, added to your user PATH), and need no
+root or administrator rights. Set `CKPT_VERSION=0.1.0` to pin a release, or
+`CKPT_INSTALL_DIR` to choose the folder. The binaries are not code-signed yet.
+`ckpt --version` names the build you have. Each release also has the archives
+for a manual install.
+
+### From source
 
 You need a stable Rust toolchain. On x86-64 Linux and Windows you also need a
 C compiler (GCC or Clang on Linux; the Visual Studio C++ build tools on
@@ -56,6 +79,8 @@ cargo build --release -p checkpoint-cli -p checkpoint-recover
 
 `cargo build --profile dist ...` produces smaller, stripped binaries for
 distribution. Run the test suite with `cargo test --workspace`.
+Linux tests that use `--sudo-scan` require the installed helper. See
+[Installing the holder-scan helper](docs/CLI.md#installing-the-holder-scan-helper).
 
 ## Quick start
 
@@ -141,6 +166,7 @@ limitations, such as the instant before an unlink (H76, H101).
 |---|---|
 | [CLI.md](docs/CLI.md) | Commands, exit codes, `--json` output and refusals |
 | [CAPABILITIES.md](docs/CAPABILITIES.md) | What is supported, experimental or refused, per platform |
+| [RELEASING.md](docs/RELEASING.md) | How releases are built and published, and what each archive holds |
 | [SUPPORTED-WORKFLOW.md](docs/SUPPORTED-WORKFLOW.md) | The supported Linux save-and-recover workflow |
 | [LINUX-RECYCLE-WORKFLOW.md](docs/LINUX-RECYCLE-WORKFLOW.md) | Creating, releasing and recycling agent workspaces |
 | [HAZARDS.md](docs/HAZARDS.md) | The safety case: hazards, defences and tests |

@@ -3,9 +3,11 @@ name = "checkpoint-fs"
 description = "Rooted, capability-scoped filesystem authority: containment, no-follow, bounded streaming, atomic publication"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
+cap-comparison = ["dep:cap-primitives", "dep:cap-std"]
 test-apfs-key-count = []
 test-directory-sync = []
 test-dt-unknown = []
@@ -18,20 +20,27 @@ checkpoint-format = { path = "../checkpoint-format" }
 # typed and fails closed). Per-dep record in
 # docs/DEPENDENCY_POLICY.md.
 getrandom = { workspace = true }
-# Comparison backend (docs/DEPENDENCY_POLICY.md): the production backend is
-# std plus rustix; cap-std is kept as an independent implementation the
-# containment tests compare against (docs/DEPENDENCY_POLICY.md, cap-std).
-# Linux-only comparison backend; the module is cfg(target_os = "linux").
-cap-std = "3"
 # APFS comparison is available to the pure planner on any host.
 unicode-normalization = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "system"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Same cap-primitives version as cap-std. Its typed no-follow option also
+# applies to cap-std's fallback on kernels without openat2.
+cap-primitives = { version = "3", optional = true }
+cap-std = { version = "3", optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Integration tests build the library as a dependency. Enable the independent
+# comparison backend for them without including it in default release builds.
+checkpoint-fs = { path = ".", features = ["cap-comparison"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-# The held APFS case query (FS-THREAT-MODEL §6 U2). Already locked transitively.
-libc = "0.2.189"
+# Held APFS case query and the mount census (FS-THREAT-MODEL §6 U2).
+# extra_traits compares Darwin's opaque filesystem identifiers.
+libc = { version = "0.2.189", features = ["extra_traits"] }
 # Directory Services account lookup (docs/DEPENDENCY_POLICY.md).
 nix = { version = "0.32", default-features = false, features = ["user"] }
 
@@ -47,6 +56,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Kernel",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

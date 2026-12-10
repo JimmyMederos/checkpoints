@@ -365,6 +365,58 @@ fn pairs(items: &[(String, String)]) -> JsonValue {
     )
 }
 
+/// A run that kept directories its announcement said it would remove (the
+/// husk pass's `ExecuteOutcome::kept_dirs`, each with why) says so in the
+/// announcement it reports: each moves from the emptied list to the kept
+/// one, as `{path, reason}` (`reason` is a refusal code, or `protected
+/// boundary`). Works on both shapes, [`announcement_json`]'s
+/// `directories.emptied`/`kept` and [`frozen_announcement_json`]'s
+/// `emptied_dirs`/`emptied_dirs_kept`.
+pub fn record_kept_by_run(announcement: &mut JsonValue, kept: &[(String, String)]) {
+    let JsonValue::Object(object) = announcement else {
+        return;
+    };
+    if kept.is_empty() {
+        return;
+    }
+    let move_rows = |object: &mut JsonObject, emptied_key: &str, kept_key: &str| {
+        let emptied: Vec<JsonValue> = object
+            .get(emptied_key)
+            .and_then(JsonValue::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter(|path| {
+                !kept
+                    .iter()
+                    .any(|(dir, _)| path.as_str() == Some(dir.as_str()))
+            })
+            .cloned()
+            .collect();
+        let mut rows: Vec<JsonValue> = object
+            .get(kept_key)
+            .and_then(JsonValue::as_array)
+            .unwrap_or_default()
+            .to_vec();
+        rows.extend(kept.iter().map(|(dir, reason)| {
+            JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(dir.as_str())),
+                ("reason", JsonValue::from(reason.as_str())),
+            ]))
+        }));
+        object.set(emptied_key, JsonValue::Array(emptied));
+        object.set(kept_key, JsonValue::Array(rows));
+    };
+    if let Some(JsonValue::Object(mut directories)) = object.get("directories").cloned() {
+        if directories.contains_key("emptied") {
+            move_rows(&mut directories, "emptied", "kept");
+            object.set("directories", JsonValue::Object(directories));
+        }
+    }
+    if object.contains_key("emptied_dirs") {
+        move_rows(object, "emptied_dirs", "emptied_dirs_kept");
+    }
+}
+
 /// The typed unusual/cannot-tell verdict, serialized with the ASSESSMENT'S
 /// OWN semantics (the assessment): never_captured lists delete
 /// targets ABSENT from the captured set; it is NULL only when the set

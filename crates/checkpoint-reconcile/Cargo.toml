@@ -5,8 +5,10 @@
 # only structural seal. Callers use this crate directly.
 [package]
 name = "checkpoint-reconcile"
+description = "Plan and execute checkpoint restores with scoped filesystem safeguards"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]

@@ -353,8 +353,15 @@ fn remove_run(
         }
     }
     authority.revalidate_binding()?;
+    // Keep the completion marker until the removal of its recovery inputs
+    // is durable. A retry must never recover a sweep from partially pruned receipts.
+    #[cfg(unix)]
+    authority.sync_directory(&base)?;
     authority.remove_entry(&done)?;
-    authority.remove_empty_dir(&base)
+    authority.remove_empty_dir(&base)?;
+    #[cfg(unix)]
+    authority.sync_directory("gc")?;
+    Ok(())
 }
 
 /// Keep the newest [`RECEIPT_RUN_LIMIT`] finished runs, ledger-then-remove
@@ -362,7 +369,7 @@ fn remove_run(
 /// completed sweep is never reported as failed over housekeeping.
 pub(crate) fn prune(
     authority: &PlatformRootedDir,
-    now: fn() -> f64,
+    now: f64,
 ) -> Result<PruneOutcome, CheckpointError> {
     authority.revalidate_binding()?;
     let mut outcome = PruneOutcome::default();
@@ -416,7 +423,18 @@ pub(crate) fn prune(
         // there (a crash after it, before removal finished) is not repeated:
         // the ledger is append-only and one row per run.
         if !ledgered.contains(run) {
-            append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now()))?;
+            if let Err(error) =
+                append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now))
+            {
+                if error.code == "fs/budget-exceeded" {
+                    outcome.skipped.push(PruneSkip {
+                        run: run.to_string(),
+                        reason: "overflow-budget",
+                    });
+                    continue;
+                }
+                return Err(error);
+            }
         }
         crate::seam::crash_point("gc:overflow-row-written-run-unremoved");
         remove_run(authority, run, files)?;
@@ -482,4 +500,57 @@ pub(crate) fn lines(outcome: &PruneOutcome) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use checkpoint_fs::directory_sync_test::observe;
+
+    #[test]
+    fn pruning_syncs_child_removals_before_unsealing_a_run() {
+        let root = std::env::temp_dir().join(format!("gc-prune-sync-{}", std::process::id()));
+        let run = root.join("gc").join("finished");
+        let removals = run.join("removals");
+        std::fs::create_dir_all(&removals).unwrap();
+        std::fs::write(removals.join("blob"), b"").unwrap();
+        std::fs::write(run.join("done.json"), b"{}").unwrap();
+        let authority = PlatformRootedDir::open(&root).unwrap();
+        let run_id = PlatformRootedDir::open(&run).unwrap().identity();
+        let hook = observe(move |dir| {
+            if dir == run_id {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            Ok(())
+        });
+
+        let result = remove_run(
+            &authority,
+            "finished",
+            vec!["gc/finished/removals/blob".to_string()],
+        );
+        assert_eq!(result.unwrap_err().code, "EIO");
+        assert!(!removals.exists());
+        assert!(run.join("done.json").is_file());
+
+        drop(hook);
+        let gc_id = PlatformRootedDir::open(&root.join("gc"))
+            .unwrap()
+            .identity();
+        let synced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = synced.clone();
+        let removed_run = run.clone();
+        let hook = observe(move |dir| {
+            if dir == gc_id {
+                assert!(!removed_run.exists());
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        remove_run(&authority, "finished", Vec::new()).unwrap();
+        assert!(!run.exists());
+        drop(hook);
+        assert!(synced.load(std::sync::atomic::Ordering::Relaxed));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
