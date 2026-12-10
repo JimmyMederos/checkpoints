@@ -362,7 +362,7 @@ fn remove_run(
 /// completed sweep is never reported as failed over housekeeping.
 pub(crate) fn prune(
     authority: &PlatformRootedDir,
-    now: fn() -> f64,
+    now: f64,
 ) -> Result<PruneOutcome, CheckpointError> {
     authority.revalidate_binding()?;
     let mut outcome = PruneOutcome::default();
@@ -416,7 +416,7 @@ pub(crate) fn prune(
         // there (a crash after it, before removal finished) is not repeated:
         // the ledger is append-only and one row per run.
         if !ledgered.contains(run) {
-            append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now()))?;
+            append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now))?;
         }
         crate::seam::crash_point("gc:overflow-row-written-run-unremoved");
         remove_run(authority, run, files)?;

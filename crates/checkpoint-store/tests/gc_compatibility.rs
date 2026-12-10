@@ -78,6 +78,31 @@ fn unsupported_schema_refuses_before_decoding_pending_receipts() {
     fixture.assert_unchanged(&before);
 }
 #[test]
+fn malformed_restore_intent_refuses_before_recovering_pending_removals() {
+    let fixture = Fixture::new();
+    let restore = fixture.root.join("restore");
+    std::fs::create_dir_all(&restore).unwrap();
+    std::fs::write(
+        restore.join("restore-intent.json"),
+        br#"{"rescue_head":null,"phase":"complete"}"#,
+    )
+    .unwrap();
+    let before = fixture.inventory();
+    for consented in [false, true] {
+        let error = invoke(&fixture, consented, PROJECT).unwrap_err();
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert_eq!(
+            error
+                .detail
+                .get("reason")
+                .and_then(checkpoint_format::JsonValue::as_str),
+            Some("restore-intent-unreadable")
+        );
+        fixture.assert_unchanged(&before);
+    }
+}
+
+#[test]
 fn supported_store_recovers_record_blob_and_pack_before_marking() {
     let fixture = Fixture::new();
     invoke(&fixture, true, PROJECT).unwrap();

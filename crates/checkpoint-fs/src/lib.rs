@@ -167,7 +167,9 @@ pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 /// The Windows process probe (`OpenProcess` / `GetProcessTimes`), for the
 /// store lock's liveness check. It lives in the Windows backend.
 #[cfg(windows)]
-pub use backend::windows_impl::{process_probe as windows_process_probe, ProcessProbe};
+pub use backend::windows_impl::{
+    process_probe as windows_process_probe, windows_machine_guid, windows_uptime_ms, ProcessProbe,
+};
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).
 #[cfg(windows)]
