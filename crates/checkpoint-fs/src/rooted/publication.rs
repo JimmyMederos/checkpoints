@@ -6,7 +6,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use crate::backend::DirHandle;
 use crate::error::io as io_err;
-use crate::path::validate_rel_path;
+use crate::path::{validate_child_name, validate_rel_path};
 
 use super::displace::{displace, settle, sibling_rel, Placement, Waiting, REPLACED_HALF_DONE};
 use super::{
@@ -197,11 +197,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         } else {
             validate_rel_path(dest_parent_rel)?
         };
-        validate_rel_path(final_name)?;
-        #[cfg(target_os = "macos")]
-        if final_name.contains('/') {
-            return Err(crate::error::path_invalid(final_name, "expected one name"));
-        }
+        validate_child_name(final_name, final_name, components.len())?;
 
         // R2: revalidate the ROOT BINDING before the effect. Everything
         // below resolves through handles pinned at/below this root, so a
@@ -715,6 +711,8 @@ impl<D: DirHandle> RootedDir<D> {
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(parent_rel)?;
+        validate_child_name(staging_name, staging_name, components.len())?;
+        validate_child_name(final_name, final_name, components.len())?;
         let dir = match self.walk(&components, parent_rel)? {
             Some(dir) => dir,
             None => {
@@ -725,14 +723,6 @@ impl<D: DirHandle> RootedDir<D> {
                 ))
             }
         };
-        validate_rel_path(staging_name)?;
-        validate_rel_path(final_name)?;
-        #[cfg(target_os = "macos")]
-        for name in [staging_name, final_name] {
-            if name.contains('/') {
-                return Err(crate::error::path_invalid(name, "expected one name"));
-            }
-        }
         dir.rename(OsStr::new(staging_name), &dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename", parent_rel))?;
         let dir_synced = if options.fsync {
@@ -832,8 +822,8 @@ mod staging;
 /// Write-fsync-rename-dirsync a staged file into place.
 /// A carried `mode` is fchmod'd onto the staging INODE through its own fd
 /// after the bytes land (a write strips setuid/setgid bits) and BEFORE the
-/// publish rename, so the mode travels with the inode and no post-rename
-/// chmod window exists.
+/// file sync and publish rename, so the mode travels with the inode and
+/// no post-rename chmod window exists.
 #[allow(clippy::too_many_arguments)]
 fn finish_write<D: DirHandle>(
     dir: &D,
@@ -853,16 +843,11 @@ fn finish_write<D: DirHandle>(
     staged
         .write_all(bytes)
         .map_err(|e| io_err(e, "write staging", rel))?;
-    #[cfg(target_os = "macos")]
     if let Some(mode) = mode {
         chmod_staged_file(&staged, mode, rel)?;
     }
     if options.fsync {
         crate::sync_regular_file(&staged).map_err(|e| io_err(e, "fsync file", rel))?;
-    }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(mode) = mode {
-        chmod_staged_file(&staged, mode, rel)?;
     }
     drop(staged);
     match placement {

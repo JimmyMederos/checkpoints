@@ -609,13 +609,7 @@ A command the journal marks (not reversible) cannot be undone.",
         group: Group::Workspaces,
         summary: "what is valuable in a working tree, and is it saved",
         usage: &["ckpt ws status [<path>] [--store <dir>] [--json]"],
-        about: "\
-Classifies a working tree: project data (saved), git-tracked, ignored
-(.ckptignore) and cannot-tell, reports the git facts, and says whether the
-workspace's own save head already holds the tree. An unmanaged tree compares
-the current project head. <path> defaults to here. The store defaults to the
-root's valid workspace marker, then <path>/.checkpoints. Marker and registry
-identity must agree for a registered tree. Writes nothing to the tree.",
+        about: workspace::STATUS_ABOUT,
         flags: &[(
             "--store <dir>",
             "the store (default: workspace marker or <path>/.checkpoints)",
@@ -1168,7 +1162,7 @@ print their plan first: add --dry-run to see it and change nothing, and
 
 Common options: --store <dir>  --json  --lock-timeout <secs>
 (`ckpt help options`). Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell,
-4 store busy. Details: docs/CLI.md in the repository.",
+4 store busy. `ckpt --version` names the build. Details: docs/CLI.md.",
     );
     out
 }

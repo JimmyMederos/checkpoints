@@ -2,17 +2,23 @@
 
 use super::{Group, Verb};
 
-pub(super) const LIST_ABOUT: &str = if cfg!(target_os = "macos") {
-    "\
-Lists registered workspaces and checks their path and marker. A vanished
-tree stays listed as MISSING. --status walks each present tree and is
-unavailable on macOS."
-} else {
-    "\
+pub(super) const STATUS_ABOUT: &str = "\
+Classifies a working tree: project data, git-tracked, ignored (.ckptignore)
+and cannot-tell. Reports git facts and whether the workspace's save head
+already holds the tree. An unmanaged tree compares the current project head.
+<path> defaults to here. The store defaults to the root's valid workspace
+marker, then <path>/.checkpoints. Marker and registry identity must agree
+for a registered tree. Checkpoints skips stat cache updates and disables Git's
+optional index refresh. Configured Git clean or process filters may run and
+write when Git rechecks files.
+On macOS, Checkpoints skips and reports mounted volumes inside the tree,
+including under ignored paths.";
+
+pub(super) const LIST_ABOUT: &str = "\
 Lists registered workspaces with a cheap health check (path present, marker
 agrees). A vanished tree stays listed as MISSING. --status adds the full
-`ckpt ws status` of each present tree, which walks every tree."
-};
+`ckpt ws status` of each present tree. Configured Git clean or process
+filters may run and write when Git rechecks files.";
 
 /// macOS selects a workspace to release only by exact name or id (#79).
 pub(super) const RELEASE_USAGE: &str = if cfg!(target_os = "macos") {
@@ -55,9 +61,10 @@ pub(super) const SETUP_HOLDER_SCAN: Verb = Verb {
     usage: &["ckpt ws setup-holder-scan"],
     about: "\
 Prints the commands and sudoers entry for installing the holder-scan helper
-used by --sudo-scan. Checks the default installation through sudo -n -l and
-verifies the helper can run without prompting. Run the printed installation
-commands yourself.",
+used by --sudo-scan. Checks the helper selected for scanning
+(CKPT_HOLDER_SCAN when set, otherwise the default path) through sudo -n -l
+and verifies passwordless invocation without using cached credentials. Run
+the printed installation commands yourself.",
     flags: &[],
     exit: "3 when the helper setup could not be confirmed.",
     examples: &["ckpt ws setup-holder-scan"],
