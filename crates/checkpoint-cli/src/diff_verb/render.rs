@@ -1,5 +1,47 @@
+use std::borrow::Cow;
+use std::fmt::Write;
+
 use checkpoint_format::parse::js_number_to_string;
 use checkpoint_format::{JsonObject, JsonValue};
+
+use crate::render::is_hidden_or_control;
+
+/// Escape a text field so literal escape spellings stay distinguishable.
+pub(super) fn escape_text(text: &str) -> Cow<'_, str> {
+    escape_with(text, false)
+}
+
+/// Escape one line of file content: as [`escape_text`], except that a tab
+/// is shown as itself, so tab-indented source still reads as it does in the
+/// file. A tab cannot move the cursor off the line or hide what follows it.
+fn escape_content(text: &str) -> Cow<'_, str> {
+    escape_with(text, true)
+}
+
+fn escape_with(text: &str, keep_tabs: bool) -> Cow<'_, str> {
+    let needs_escape = |ch: char| {
+        !(keep_tabs && ch == '\t') && (matches!(ch, '\\' | '\n') || is_hidden_or_control(ch))
+    };
+    let Some(first) = text.find(needs_escape) else {
+        return Cow::Borrowed(text);
+    };
+    let mut escaped = String::with_capacity(text.len());
+    escaped.push_str(&text[..first]);
+    for ch in text[first..].chars() {
+        match ch {
+            '\t' if keep_tabs => escaped.push(ch),
+            '\\' => escaped.push_str(r"\\"),
+            ch if ch.is_control() => {
+                write!(escaped, "\\x{:02x}", u32::from(ch)).expect("writing to a String");
+            }
+            ch if is_hidden_or_control(ch) => {
+                write!(escaped, "\\u{{{:X}}}", u32::from(ch)).expect("writing to a String");
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    Cow::Owned(escaped)
+}
 
 pub(super) fn render_diff(result: &JsonValue) -> Vec<String> {
     if field_str(result, "form") == Some("fork") {
@@ -8,14 +50,14 @@ pub(super) fn render_diff(result: &JsonValue) -> Vec<String> {
     let mut lines = Vec::new();
     let from = object_field(result, "from");
     let to = object_field(result, "to");
-    let from_ref = str_field(from, "ref").unwrap_or("");
+    let from_ref = escape_text(str_field(from, "ref").unwrap_or(""));
     let target = if str_field(to, "kind") == Some("tree") {
         format!(
             "your working tree at {}",
-            str_field(to, "root").unwrap_or("")
+            escape_text(str_field(to, "root").unwrap_or(""))
         )
     } else {
-        format!("\"{}\"", str_field(to, "ref").unwrap_or(""))
+        format!("\"{}\"", escape_text(str_field(to, "ref").unwrap_or("")))
     };
     lines.push(format!("\"{from_ref}\" -> {target}"));
     let summary = object_field(result, "summary");
@@ -44,12 +86,12 @@ pub(super) fn render_diff(result: &JsonValue) -> Vec<String> {
         lines.push(format!(
             "{} {}{}",
             status_mark(status),
-            field_str(row, "path").unwrap_or(""),
+            escape_text(field_str(row, "path").unwrap_or("")),
             size_suffix(row)
         ));
         push_hunks(row, "  ", &mut lines);
         if let Some(note) = hunk_note(row) {
-            lines.push(format!("  -- {note}"));
+            lines.push(format!("  -- {}", escape_text(&note)));
         }
     }
     if array_field(result, "files").is_empty() {
@@ -62,8 +104,8 @@ pub(super) fn render_diff(result: &JsonValue) -> Vec<String> {
 fn render_fork(result: &JsonValue) -> Vec<String> {
     let from = object_field(result, "from");
     let to = object_field(result, "to");
-    let a = format!("\"{}\"", str_field(from, "ref").unwrap_or(""));
-    let b = format!("\"{}\"", str_field(to, "ref").unwrap_or(""));
+    let a = format!("\"{}\"", escape_text(str_field(from, "ref").unwrap_or("")));
+    let b = format!("\"{}\"", escape_text(str_field(to, "ref").unwrap_or("")));
     let fork = object_field(result, "fork");
     let relationship = str_field(fork, "relationship").unwrap_or("");
     let serial = str_field(fork, "base")
@@ -132,7 +174,7 @@ fn render_fork(result: &JsonValue) -> Vec<String> {
         };
         lines.push(format!(
             "{mark} {}{note}",
-            field_str(row, "path").unwrap_or("")
+            escape_text(field_str(row, "path").unwrap_or(""))
         ));
         let identical = bool_field(row, "identical_change");
         for (key, label) in [("a", &a), ("b", &b)] {
@@ -166,7 +208,7 @@ fn render_fork(result: &JsonValue) -> Vec<String> {
                     .unwrap_or(JsonValue::Null),
             );
             if let Some(note) = hunk_note(&JsonValue::Object(side_with_from)) {
-                lines.push(format!("     -- {note}"));
+                lines.push(format!("     -- {}", escape_text(&note)));
             }
         }
     }
@@ -192,9 +234,9 @@ fn push_selectors(result: &JsonValue, lines: &mut Vec<String>) {
             selectors
                 .iter()
                 .map(|v| match v.as_str() {
-                    Some("") => ".",
-                    Some(s) => s,
-                    None => "",
+                    Some("") => Cow::Borrowed("."),
+                    Some(s) => escape_text(s),
+                    None => Cow::Borrowed(""),
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -214,12 +256,8 @@ fn push_hunks(row: &JsonValue, indent: &str, lines: &mut Vec<String>) {
                 Some("del") => "-",
                 _ => " ",
             };
-            let text = field_str(line, "text").unwrap_or("");
-            lines.push(format!(
-                "{indent}{sign}{}",
-                text.strip_suffix('\r')
-                    .map_or_else(|| text.to_string(), |s| format!("{s}<CR>"))
-            ));
+            let text = escape_content(field_str(line, "text").unwrap_or(""));
+            lines.push(format!("{indent}{sign}{text}"));
         }
     }
 }
