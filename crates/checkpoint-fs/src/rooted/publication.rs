@@ -30,7 +30,7 @@ impl<D: DirHandle> Drop for StagedPublication<'_, D> {
             // if `<root>/tmp` itself was renamed or re-linked mid-flight.
             // Best-effort: a sweep error must
             // not mask the operation's own outcome.
-            let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
+            staging::remove_if_owned(self.tmp_dir(), OsStr::new(&self.staging), &self.staged_file);
         }
     }
 }
@@ -144,7 +144,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
             dest_parent_rel,
             final_name,
             options,
-            false,
+            staging::PromoteMode::Replace,
             defer_source_sync,
         );
         if result.is_ok() {
@@ -167,7 +167,13 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options, true, false);
+        let result = self.promote_inner(
+            dest_parent_rel,
+            final_name,
+            options,
+            staging::PromoteMode::NoReplace,
+            false,
+        );
         if result.is_ok() {
             self.live = false;
         }
@@ -179,7 +185,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         dest_parent_rel: &str,
         final_name: &str,
         options: PublishOptions,
-        no_replace: bool,
+        mode: staging::PromoteMode,
         defer_source_sync: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         // C5: both names validated before any syscall. An empty parent
@@ -248,17 +254,14 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // rename still lands IN THE WITNESSED DIRECTORY INODE (rename(2)
         // never follows the resolved target of a dirfd-relative path) —
         // nothing escapes, and the verification below catches the swap.
-        let renamed = if no_replace {
-            self.tmp_dir().rename_noreplace(
-                OsStr::new(&self.staging),
-                &dest_dir,
-                OsStr::new(final_name),
-            )
-        } else {
-            self.tmp_dir()
-                .rename(OsStr::new(&self.staging), &dest_dir, OsStr::new(final_name))
-        };
-        renamed.map_err(|e| io_err(e, "promote", dest_parent_rel))?;
+        staging::execute_promote_rename(
+            self.tmp_dir(),
+            OsStr::new(&self.staging),
+            &dest_dir,
+            dest_parent_rel,
+            final_name,
+            mode,
+        )?;
         // The rename is ATOMIC (POSIX): from here on the destination name
         // holds either nothing or the whole file — a death at this boundary
         // leaves whole, byte-verifiable bytes at their address.
@@ -491,7 +494,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// discarding a vanished staging file is success.
     pub fn discard(mut self) {
         self.live = false;
-        let _ = self.tmp_dir().remove_file(OsStr::new(&self.staging));
+        staging::remove_if_owned(self.tmp_dir(), OsStr::new(&self.staging), &self.staged_file);
     }
 }
 
@@ -962,7 +965,7 @@ fn chmod_staged_file(
 /// deterministic fallback anywhere in the write path (the old time-xor-
 /// counter fallback was removed). Exclusivity itself still
 /// rests on O_EXCL at create; randomness only keeps collisions rare.
-pub(super) fn staging_name(label: &str) -> Result<String, CheckpointError> {
+pub(crate) fn staging_name(label: &str) -> Result<String, CheckpointError> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).map_err(|e| {
         checkpoint_format::error::refusal(
