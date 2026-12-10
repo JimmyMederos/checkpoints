@@ -413,7 +413,7 @@ pub(crate) fn publish_on_apfs(
         .ok_or("invalid private registration name")?;
     let from = format!("ckpt-staging/{name}");
     let to = format!("worktrees/{wid}");
-    let why = |err: checkpoint_format::CheckpointError| err.message;
+    let why = |err: checkpoint_format::CheckpointError| err.to_string();
     common.ensure_dir_all("worktrees").map_err(why)?;
     match common.rename_noreplace(&from, &to) {
         Ok(()) => {

@@ -9,13 +9,7 @@ impl StdDir {
     pub(crate) fn filesystem_type(&self) -> std::io::Result<String> {
         let stat = rustix::io::retry_on_intr(|| rustix::fs::fstatfs(&self.file))
             .map_err(std::io::Error::from)?;
-        let bytes: Vec<u8> = stat
-            .f_fstypename
-            .iter()
-            .take_while(|&&byte| byte != 0)
-            .map(|&byte| byte as u8)
-            .collect();
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(crate::apfs::fstypename(&stat))
     }
 
     /// Ask Darwin whether this held directory's filesystem is case-sensitive
