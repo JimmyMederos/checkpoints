@@ -426,14 +426,19 @@ pub fn lane_blob_refs(lane_name: &str, payload: &JsonValue) -> Result<Option<Vec
             };
             let mut hashes = Vec::new();
             for entry in entries {
-                // A LINK ENTRY has no content object — its target is a string
-                // in the manifest — so it contributes nothing.
-                if js_field(entry, "kind") == Some(&JsonValue::from("file")) {
-                    if let Some(hash) = js_field(entry, "hash").and_then(JsonValue::as_str) {
-                        if !hash.is_empty() {
-                            hashes.push(hash.to_string());
-                        }
+                match js_field(entry, "kind").and_then(JsonValue::as_str) {
+                    Some("file") => {
+                        let Some(hash) = js_field(entry, "hash")
+                            .and_then(JsonValue::as_str)
+                            .filter(|hash| !hash.is_empty())
+                        else {
+                            return Ok(None);
+                        };
+                        hashes.push(hash.to_string());
                     }
+                    // Links carry their target directly in the manifest.
+                    Some("link") => {}
+                    _ => return Ok(None),
                 }
             }
             Ok(Some(hashes))
@@ -882,5 +887,29 @@ mod tests {
             lane_blob_refs(STATE_LANE, &state_payload).unwrap(),
             Some(Vec::new())
         );
+    }
+
+    #[test]
+    fn one_malformed_file_entry_makes_the_reference_list_unknown() {
+        for entry in [
+            r#"{"kind":"file"}"#,
+            r#"{"kind":"file","hash":null}"#,
+            r#"{"kind":"file","hash":""}"#,
+            r#"{"kind":"unknown"}"#,
+            r#"{"hash":"maybe-a-file"}"#,
+            "null",
+        ] {
+            let payload = checkpoint_format::parse_json(&format!(
+                r#"{{"entries":[{{"kind":"file","hash":"{}"}},{}]}}"#,
+                "ab".repeat(32),
+                entry
+            ))
+            .unwrap();
+            assert_eq!(
+                lane_blob_refs(FILES_LANE, &payload).unwrap(),
+                None,
+                "{entry}"
+            );
+        }
     }
 }

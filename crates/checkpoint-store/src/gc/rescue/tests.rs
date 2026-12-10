@@ -105,7 +105,7 @@ fn closing_after(label: &str, change: impl FnOnce(&Path)) -> (PathBuf, RescueOut
     let names: Vec<_> = planned.close.iter().map(|row| row.name.as_str()).collect();
     assert_eq!(names, ["pre-main-00", "pre-main-01"]);
     change(&root);
-    let outcome = close(&authority, &reader, "run_x", &planned, now).unwrap();
+    let outcome = close(&authority, &reader, "run_x", &planned, now()).unwrap();
     (root, outcome)
 }
 

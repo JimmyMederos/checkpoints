@@ -453,6 +453,12 @@ pub fn collect_roots(
         // MUTANT:roots-drop-the-restore-intent
         match read_intent() {
             Ok(Some(intent)) => {
+                if let Err(field) = validate_restore_intent_roots(&intent) {
+                    return Ok(cannot_tell(
+                        "restore-intent-unreadable",
+                        JsonObject::from([("field", JsonValue::from(field))]),
+                    ));
+                }
                 if let Some(rescue_head) = js_field(&intent, "rescue_head") {
                     if js_truthy(rescue_head) {
                         let rescue = js_string(rescue_head);
@@ -532,6 +538,61 @@ pub fn collect_roots(
     ]);
 
     Ok(WalkOutcome::Complete(CollectedRoots { roots, journal }))
+}
+
+/// Validate the fields collection uses as evidence of an in-flight restore's
+/// roots. Older intents can omit phase and lineage.
+pub fn validate_restore_intent_roots(intent: &JsonValue) -> Result<(), &'static str> {
+    let intent = intent.as_object().ok_or("intent")?;
+    let is_name = |value: &JsonValue| value.as_str().is_some_and(|name| !name.is_empty());
+    let is_optional_name = |value: &JsonValue| value.is_null() || is_name(value);
+    let is_id = |value: &JsonValue| {
+        value
+            .as_str()
+            .is_some_and(|id| checkpoint_format::RecordId::new(id).is_ok())
+    };
+    let is_optional_id = |value: &JsonValue| value.is_null() || is_id(value);
+    if !intent.get("rescue_head").is_some_and(is_optional_name) {
+        return Err("rescue_head");
+    }
+    match intent.get("phase") {
+        Some(phase) if phase.as_str() == Some("complete") => {
+            if intent
+                .get("finished_at")
+                .and_then(JsonValue::as_str)
+                .and_then(checkpoint_format::parse_iso_ms_utc)
+                .is_none()
+            {
+                return Err("finished_at");
+            }
+        }
+        Some(phase) if matches!(phase.as_str(), Some("rescued" | "deleting" | "writing")) => {}
+        Some(_) => return Err("phase"),
+        None => {}
+    }
+    if let Some(lineage) = intent.get("lineage") {
+        let lineage = lineage.as_object().ok_or("lineage")?;
+        if !lineage.get("target_id").is_some_and(is_id) {
+            return Err("lineage.target_id");
+        }
+        if !lineage.get("rescue_id").is_some_and(is_optional_id) {
+            return Err("lineage.rescue_id");
+        }
+        let later = lineage
+            .get("later_rescues")
+            .and_then(JsonValue::as_array)
+            .ok_or("lineage.later_rescues")?;
+        for note in later {
+            let note = note.as_object().ok_or("lineage.later_rescues")?;
+            if !note.get("rescue_head").is_some_and(is_optional_name) {
+                return Err("lineage.later_rescues.rescue_head");
+            }
+            if !note.get("rescue_id").is_some_and(is_optional_id) {
+                return Err("lineage.later_rescues.rescue_id");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every object reachable from every root, or an honest refusal to say

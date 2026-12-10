@@ -6,6 +6,7 @@ use checkpoint_format::{canonical_bytes, parse_json, CheckpointError, JsonObject
 use std::io;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// What one acquire wrote: the ownership identity compared at release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,11 +41,52 @@ pub(super) struct OwnerStamp {
     /// The holder's pid namespace, when it recorded one (Linux): a pid from
     /// another namespace cannot be looked up here.
     pub(super) pid_ns: Option<String>,
-    /// The boot the holder ran in (Linux `boot_id`): a stamp from another
-    /// boot on this host is a dead holder, every process of that boot being
-    /// gone.
+    /// This holder's boot UUID on Linux and macOS.
     pub(super) boot_id: Option<String>,
+    /// Application-specific digest of the stable OS machine identity.
+    pub(super) machine_id: MachineStamp,
+    #[cfg(windows)]
+    boot_time_ms: Option<i64>,
     pub(super) unreadable: bool,
+}
+
+impl OwnerStamp {
+    pub(super) fn unreadable() -> Self {
+        Self {
+            pid: None,
+            host: None,
+            started_at: None,
+            pid_start: None,
+            pid_ns: None,
+            boot_id: None,
+            machine_id: MachineStamp::Legacy,
+            #[cfg(windows)]
+            boot_time_ms: None,
+            unreadable: true,
+        }
+    }
+}
+
+/// An invalid field is evidence of a bad identity, never a legacy stamp.
+#[derive(Debug, Clone)]
+pub(super) enum MachineStamp {
+    Legacy,
+    Digest(String),
+    Invalid,
+}
+
+impl MachineStamp {
+    fn mismatches(&self, local: Option<&str>) -> bool {
+        match self {
+            Self::Legacy => false,
+            Self::Digest(id) => Some(id.as_str()) != local,
+            Self::Invalid => true,
+        }
+    }
+}
+
+pub(super) fn owner_is_foreign(owner: &OwnerStamp, host: &str) -> bool {
+    owner.host.as_deref() != Some(host) || owner.machine_id.mismatches(machine_id())
 }
 
 /// This host's identity (module doc §platform divergences).
@@ -150,16 +192,256 @@ fn pid_namespace() -> Option<String> {
     }
 }
 
-/// This boot's id (Linux), or `None`.
+/// This boot's ID on platforms that report one.
 fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         Procfs::real().boot_id()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        None
+        // Cache the kernel's boot-session UUID so lock contention cannot
+        // turn into repeated sysctl subprocesses.
+        static BOOT: OnceLock<String> = OnceLock::new();
+        cache_success(&BOOT, || {
+            normalize_uuid(read_sysctl("kern.bootsessionuuid")?.trim())
+        })
+        .cloned()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_sysctl(name: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", name])
+        .env_clear()
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn boot_time_ms() -> Option<i64> {
+    static BOOT_TIME: OnceLock<i64> = OnceLock::new();
+    cache_success(&BOOT_TIME, || {
+        let text = read_sysctl("kern.boottime")?;
+        let (seconds, _) = text.split_once("sec = ")?.1.split_once(',')?;
+        seconds_to_boot_ms(seconds)
+    })
+    .copied()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn seconds_to_boot_ms(seconds: &str) -> Option<i64> {
+    let seconds: i64 = seconds.trim().parse().ok()?;
+    (seconds > 0).then_some(seconds)?.checked_mul(1000)
+}
+
+#[cfg(windows)]
+fn boot_time_ms() -> Option<i64> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let uptime = Duration::from_millis(checkpoint_fs::windows_uptime_ms());
+    let boot = SystemTime::now().checked_sub(uptime)?;
+    i64::try_from(boot.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
+fn normalize_uuid(id: &str) -> Option<String> {
+    (id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+        && id.bytes().any(|byte| byte != b'0' && byte != b'-'))
+    .then(|| id.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "linux")]
+fn read_machine_id() -> Option<String> {
+    use std::io::Read;
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|path| {
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(128)
+                .read_to_string(&mut text)
+                .ok()?;
+            let id = text.trim();
+            (text.len() < 128
+                && id.len() == 32
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && id.bytes().any(|byte| byte != b'0'))
+            .then(|| id.to_ascii_lowercase())
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn read_machine_id() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .env_clear()
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    text.lines().find_map(|line| {
+        let (_, value) = line.split_once("\"IOPlatformUUID\" = ")?;
+        normalize_uuid(value.trim().strip_prefix('"')?.strip_suffix('"')?)
+    })
+}
+
+#[cfg(windows)]
+fn read_machine_id() -> Option<String> {
+    checkpoint_fs::windows_machine_guid()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn read_machine_id() -> Option<String> {
+    None
+}
+
+fn cache_success<T>(cell: &OnceLock<T>, read: impl FnOnce() -> Option<T>) -> Option<&T> {
+    if let Some(value) = cell.get() {
+        return Some(value);
+    }
+    if let Some(value) = read() {
+        let _ = cell.set(value);
+    }
+    cell.get()
+}
+
+fn machine_id() -> Option<&'static str> {
+    static MACHINE: OnceLock<String> = OnceLock::new();
+    cache_success(&MACHINE, || {
+        let mut hash = checkpoint_format::Sha256::new();
+        hash.update(b"ckpt-store-lock:");
+        hash.update(std::env::consts::OS);
+        hash.update(b":");
+        hash.update(read_machine_id()?);
+        Some(checkpoint_cas::pack::hex_from_raw(&hash.finalize()))
+    })
+    .map(String::as_str)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[test]
+fn the_stamp_carries_the_application_digest_of_the_machine_id() {
+    let bytes = stamp_payload(&LockStamp {
+        pid: i64::from(std::process::id()),
+        host: "test-host".into(),
+        command: "test".into(),
+        started_at: "2026-01-01T00:00:00.000Z".into(),
+    })
+    .unwrap();
+    let stamp = parse_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let value = stamp.as_object().unwrap().get("machine_id");
+    if let Some(raw) = read_machine_id() {
+        let input = format!("ckpt-store-lock:{}:{raw}", std::env::consts::OS);
+        let digest = value.and_then(JsonValue::as_str).unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(digest != raw, "the raw machine identity must stay private");
+        assert_eq!(digest, checkpoint_format::sha256_hex(input.as_bytes()));
+    } else {
+        assert!(value.is_none());
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum OwnerBoot {
+    Current,
+    Previous,
+    Unverified,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn owner_boot(owner: &OwnerStamp, machine: Option<&str>, boot: Option<&str>) -> OwnerBoot {
+    let (Some(theirs), Some(ours)) = (owner.boot_id.as_deref(), boot) else {
+        return OwnerBoot::Unverified;
+    };
+    if owner.machine_id.mismatches(machine) {
+        return OwnerBoot::Unverified;
+    }
+    if theirs == ours {
+        return OwnerBoot::Current;
+    }
+    match owner.machine_id {
+        MachineStamp::Digest(_) => OwnerBoot::Previous,
+        // A legacy stamp's different boot may belong to a live machine
+        // with the same hostname. Only a matching boot proves locality.
+        _ => OwnerBoot::Unverified,
+    }
+}
+
+/// Unix boot time is second-granularity. Require five seconds of separation
+/// so a timestamp that falls near the boot boundary cannot prove an old boot.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+fn predates_boot(started_at: Option<&str>, boot_time: Option<i64>) -> bool {
+    const SKEW_MARGIN_MS: i64 = 5_000;
+    let Some(started_at) = started_at.and_then(checkpoint_format::parse_iso_ms_utc) else {
+        return false;
+    };
+    boot_time
+        .and_then(|boot| boot.checked_sub(SKEW_MARGIN_MS))
+        .is_some_and(|cutoff| started_at < cutoff)
+}
+
+#[cfg(any(windows, test))]
+fn windows_owner_boot(
+    started_at: Option<&str>,
+    recorded_boot: Option<i64>,
+    current_boot: Option<i64>,
+) -> OwnerBoot {
+    // Uptime-derived estimates include the system timer's granularity and
+    // the time between reading the clock and uptime. Small differences can
+    // occur within one boot. Missing evidence or a clock shift fails closed.
+    const SAME_BOOT_TOLERANCE_MS: u64 = 250;
+    let (Some(theirs), Some(ours)) = (recorded_boot, current_boot) else {
+        return OwnerBoot::Unverified;
+    };
+    if ours <= 0 || theirs <= 0 {
+        return OwnerBoot::Unverified;
+    }
+    if theirs.abs_diff(ours) <= SAME_BOOT_TOLERANCE_MS {
+        OwnerBoot::Current
+    } else if theirs < ours && predates_boot(started_at, current_boot) {
+        OwnerBoot::Previous
+    } else {
+        OwnerBoot::Unverified
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_only_judges_a_separate_boot_when_the_start_predates_ours() {
+    let ours = Some(20_000);
+    let prior = Some(10_000);
+    assert_eq!(
+        windows_owner_boot(Some("1970-01-01T00:00:21.000Z"), prior, ours),
+        OwnerBoot::Unverified
+    );
+    assert_eq!(
+        windows_owner_boot(Some("1970-01-01T00:00:15.000Z"), prior, ours),
+        OwnerBoot::Unverified
+    );
+    assert_eq!(
+        windows_owner_boot(Some("1970-01-01T00:00:14.999Z"), prior, ours),
+        OwnerBoot::Previous
+    );
+    assert_eq!(windows_owner_boot(None, None, ours), OwnerBoot::Unverified);
+    assert_eq!(
+        windows_owner_boot(None, Some(20_050), ours),
+        OwnerBoot::Current
+    );
 }
 
 /// The Linux `/proc` as a value, so that every judgement made from it can be
@@ -225,19 +507,14 @@ impl Procfs {
             .map(|link| link.to_string_lossy().into_owned())
     }
 
-    /// Is this process in the host's initial PID namespace? `NSpid` in
-    /// `/proc/self/status` lists one pid per namespace level; one entry means
-    /// there is no outer namespace. `None`: not stated (old kernel).
-    fn in_initial_namespace(&self) -> Option<bool> {
-        let status = self.read(&["self", "status"])?;
-        let line = status.lines().find(|l| l.starts_with("NSpid:"))?;
-        Some(line.split_whitespace().skip(1).count() == 1)
-    }
-
     fn boot_id(&self) -> Option<String> {
         self.read(&["sys", "kernel", "random", "boot_id"])
-            .map(|text| text.trim().to_string())
-            .filter(|text| !text.is_empty())
+            .and_then(|text| normalize_uuid(text.trim()))
+    }
+
+    fn boot_time_ms(&self) -> Option<i64> {
+        let stat = self.read(&["stat"])?;
+        seconds_to_boot_ms(stat.lines().find_map(|line| line.strip_prefix("btime "))?)
     }
 
     /// `Absent` needs positive proof: our own entry is readable, `/proc` is
@@ -284,51 +561,41 @@ pub(super) fn stamp_payload(stamp: &LockStamp) -> Result<Vec<u8>, CheckpointErro
     if let Some(boot) = boot_id() {
         object.set("boot_id", JsonValue::from(boot));
     }
+    #[cfg(windows)]
+    if let Some(boot) = boot_time_ms() {
+        object.set("boot_time_ms", JsonValue::Int(boot));
+    }
+    if let Some(machine) = machine_id() {
+        object.set("machine_id", JsonValue::from(machine));
+    }
     canonical_bytes(&JsonValue::Object(object))
 }
 
-/// Is the same-host `owner` PROVABLY dead? Only then may its lock be taken
-/// over; "dead" needs positive proof and every doubt answers `false` (never
-/// steal a maybe-live lock). On Linux it is proven by either of:
-/// - a different BOOT: the stamp's `boot_id` differs from this boot's, so
-///   every process of the stamp's boot is gone (the one case where "different"
-///   proves death; the caller has already matched the host);
-/// - the pid's `/proc` entry missing, where that means something: our own
-///   entry is readable, `/proc` hides nothing (`hidepid`), this process's PID
-///   namespace is known and the stamp's is the same (or the stamp predates
-///   namespaces and we are in the host's initial namespace), so the stamp's
-///   pid is a pid of THIS `/proc`; or a live pid whose start time differs from
-///   the recorded one (a reused pid).
-///
-/// A pid from another namespace, a missing or hidden `/proc`, an unknown
-/// namespace, or a failed probe is alive. With no start time recorded (older
-/// stamps) a live pid is taken to be the owner.
+/// Probe only a holder whose boot and namespace are local. A previous
+/// boot needs matching machine identity and a stamp that predates our boot.
 #[cfg(target_os = "linux")]
 pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
-    owner_provably_dead_in(&Procfs::real(), owner)
+    owner_provably_dead_in(&Procfs::real(), owner, machine_id())
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn owner_provably_dead_in(proc: &Procfs, owner: &OwnerStamp) -> bool {
-    let Some(pid) = owner.pid else {
-        return true;
+pub(super) fn owner_provably_dead_in(
+    proc: &Procfs,
+    owner: &OwnerStamp,
+    machine: Option<&str>,
+) -> bool {
+    let Some(pid) = owner.pid.filter(|pid| *pid > 0) else {
+        return false;
     };
-    if let (Some(theirs), Some(ours)) = (&owner.boot_id, proc.boot_id()) {
-        if *theirs != ours {
-            return true;
+    match owner_boot(owner, machine, proc.boot_id().as_deref()) {
+        OwnerBoot::Previous => {
+            return predates_boot(owner.started_at.as_deref(), proc.boot_time_ms());
         }
+        OwnerBoot::Unverified => return false,
+        OwnerBoot::Current => {}
     }
-    match (&owner.pid_ns, proc.namespace()) {
-        (Some(theirs), Some(ours)) if *theirs == ours => {}
-        // Another namespace, or ours unknown: this /proc cannot speak for it.
-        (Some(_), _) => return false,
-        // A stamp from before namespaces were recorded: only the host's own
-        // (initial) namespace can be assumed to be where it was written.
-        (None, _) => {
-            if proc.in_initial_namespace() != Some(true) {
-                return false;
-            }
-        }
+    if !matches!((&owner.pid_ns, proc.namespace()), (Some(theirs), Some(ours)) if *theirs == ours) {
+        return false;
     }
     match proc.probe(pid) {
         Probe::Absent => true,
@@ -340,11 +607,34 @@ pub(super) fn owner_provably_dead_in(proc: &Procfs, owner: &OwnerStamp) -> bool 
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
-    let Some(pid) = owner.pid else {
-        return true;
+    let Some(pid) = owner.pid.filter(|pid| *pid > 0) else {
+        return false;
     };
+    #[cfg(target_os = "macos")]
+    match owner_boot(owner, machine_id(), boot_id().as_deref()) {
+        OwnerBoot::Previous => {
+            return predates_boot(owner.started_at.as_deref(), boot_time_ms());
+        }
+        OwnerBoot::Unverified => return false,
+        OwnerBoot::Current => {}
+    }
+    #[cfg(windows)]
+    {
+        if !matches!(owner.machine_id, MachineStamp::Digest(_))
+            || owner.machine_id.mismatches(machine_id())
+            || windows_owner_boot(
+                owner.started_at.as_deref(),
+                owner.boot_time_ms,
+                boot_time_ms(),
+            ) == OwnerBoot::Unverified
+        {
+            return false;
+        }
+        // Even with prior-boot evidence, keep the process check. The
+        // uptime-derived estimate can shift if the wall clock changes.
+    }
     match probe_process(pid) {
         Probe::Absent => true,
         Probe::Unknown => false,
@@ -355,17 +645,14 @@ pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(super) fn owner_provably_dead(_: &OwnerStamp) -> bool {
+    false
+}
+
 /// Parse a stored stamp leniently; ANY failure is the unreadable owner
 pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
-    let mut owner = OwnerStamp {
-        pid: None,
-        host: None,
-        started_at: None,
-        pid_start: None,
-        pid_ns: None,
-        boot_id: None,
-        unreadable: true,
-    };
+    let mut owner = OwnerStamp::unreadable();
     let Ok(text) = std::str::from_utf8(bytes) else {
         return owner;
     };
@@ -395,7 +682,20 @@ pub(super) fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
     owner.boot_id = object
         .get("boot_id")
         .and_then(JsonValue::as_str)
-        .map(str::to_string);
+        .and_then(normalize_uuid);
+    owner.machine_id = match object.get("machine_id") {
+        None => MachineStamp::Legacy,
+        Some(JsonValue::Str(id))
+            if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            MachineStamp::Digest(id.to_ascii_lowercase())
+        }
+        Some(_) => MachineStamp::Invalid,
+    };
+    #[cfg(windows)]
+    {
+        owner.boot_time_ms = object.get("boot_time_ms").and_then(JsonValue::as_int);
+    }
     owner.unreadable = false;
     owner
 }
