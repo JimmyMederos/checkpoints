@@ -101,6 +101,10 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:pack-replacements-durable-old-present",
     "gc:pack-old-staged-unfinished",
     "gc:pack-old-removed-rows-unwritten",
+    // Witnessed removal finish: 0-byte marker staged before atomic swap, and
+    // swapped over the staged name before syncing the removals directory.
+    "gc:removal-marker-created-before-swap",
+    "gc:removal-marker-swapped-dir-unsynced",
     // `ckpt upgrade`: schema bump, pack durable, read-back, loose removal.
     // Proven in checkpoint-cli's `upgrade_crash.rs` (see UPGRADE_CRASH_POINTS).
     "upgrade:config-written-nothing-repacked",
@@ -441,6 +445,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     // checkpoint-store/tests/lock_takeover.rs.
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
+    // Witnessed removal finish: staged identity was verified and the 0-byte
+    // marker is synced, right before the atomic exchange/handle-pinned swap.
+    "fs:removal-before-marker-swap",
     // Staged restore bytes are ready and the guarded replacement has not
     // displaced the old entry. See APFS_RESTORE_PAUSE_POINTS.
     "fs:staged-before-replace",
@@ -631,6 +638,12 @@ pub const LOCK_TAKEOVER_PAUSE_POINTS: &[&str] = &[
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
 ];
+
+/// The witnessed-removal finish slice of [`PAUSE_POINTS`]: the staged entry
+/// was verified and its 0-byte marker synced, right before the swap. A
+/// substitute placed there must survive; proven by a paused GC in
+/// `crates/checkpoint-store/tests/gc/core.rs`.
+pub const GC_REMOVAL_PAUSE_POINTS: &[&str] = &["fs:removal-before-marker-swap"];
 
 /// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
 /// between capture and the store lock, proven through the compiled CLI.
