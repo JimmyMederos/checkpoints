@@ -79,8 +79,6 @@ pub struct WriteDescription {
     pub creates: Vec<String>,
     pub relinks: Vec<String>,
     pub verified_count: usize,
-    /// Byte-identical files whose mode the write pass repairs.
-    pub mode_repairs: Vec<String>,
     pub blocked_writes: Vec<BlockedWrite>,
     pub write_refused: Vec<RefusedWrite>,
     /// Plan-known boundary facts carried through verbatim.
@@ -96,7 +94,6 @@ impl WriteDescription {
         announcement.creates = self.creates.clone();
         announcement.relinks = self.relinks.clone();
         announcement.verified_count = self.verified_count;
-        announcement.mode_repairs = self.mode_repairs.clone();
         announcement
             .overwrites
             .extend(self.overwrites.iter().cloned());
@@ -137,6 +134,30 @@ pub fn describe_write_set(
     plan_protected_by_boundary: &[(String, String)],
     plan_inert_by_boundary: &[(String, String)],
 ) -> std::io::Result<WriteDescription> {
+    describe_write_set_measured(
+        authority,
+        entries,
+        store_root_real,
+        floor_paths,
+        plan_protected_by_boundary,
+        plan_inert_by_boundary,
+    )
+    .map(|(description, _)| description)
+}
+
+/// [`describe_write_set`], also naming the byte-identical files whose
+/// recorded mode differs from the one on disk: the write pass chmods them
+/// (counted in `verified_count` too). Crate-private: the executor's case
+/// rule check and the consent digest use it.
+pub(crate) fn describe_write_set_measured(
+    authority: &crate::LiveTreeAuthority,
+    entries: &[ManifestEntry],
+    store_root_real: Option<&std::path::Path>,
+    floor_paths: &[PathBuf],
+    plan_protected_by_boundary: &[(String, String)],
+    plan_inert_by_boundary: &[(String, String)],
+) -> std::io::Result<(WriteDescription, Vec<String>)> {
+    let mut mode_repairs = Vec::new();
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
     let root_real = authority.root_real();
@@ -353,7 +374,7 @@ pub fn describe_write_set(
                         if crate::engine::MODE_OBSERVABLE {
                             if let Some(claimed) = claimed_mode {
                                 if meta.mode.unwrap_or(0) & 0o7777 != claimed & 0o7777 {
-                                    out.mode_repairs.push(path.clone());
+                                    mode_repairs.push(path.clone());
                                 }
                             }
                         }
@@ -438,5 +459,5 @@ pub fn describe_write_set(
             }
         }
     }
-    Ok(out)
+    Ok((out, mode_repairs))
 }

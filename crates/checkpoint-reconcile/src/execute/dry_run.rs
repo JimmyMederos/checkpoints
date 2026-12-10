@@ -3,9 +3,7 @@
 
 use checkpoint_format::CheckpointError;
 
-use super::{
-    build_announcement, preflight, refuse_unsupported_case_rule_for, ExecuteOutcome, RestorePlan,
-};
+use super::{build_announcement, preflight, ExecuteOutcome, RestorePlan};
 use crate::announce::{assess_delete_set, render_announcement, CapturedPaths, DeleteThresholds};
 
 /// Phase 0 — the rehearsal. Touches nothing; returns before any
@@ -24,7 +22,7 @@ pub(super) fn phase_dry_run(
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
     let skipped_writes = plan.skipped_writes();
-    let (announcement, _, _) = build_announcement(
+    let (announcement, _, blocking_dirs, mode_repairs) = build_announcement(
         authority,
         plan,
         &skipped_writes,
@@ -34,12 +32,14 @@ pub(super) fn phase_dry_run(
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
     preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
-    refuse_unsupported_case_rule_for(
+    crate::casefold_exec::refuse_for_execution(
         authority,
-        plan,
-        &announcement,
-        &skipped_writes,
-        rewrite_files,
+        &crate::casefold_exec::PlannedChanges::of(plan, &announcement, &skipped_writes).with(
+            &mode_repairs,
+            &blocking_dirs.dirs_to_remove,
+            rewrite_files,
+        ),
+        None,
     )?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     Ok(ExecuteOutcome {

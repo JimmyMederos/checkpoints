@@ -326,13 +326,18 @@ and `ckpt show`.
   (`chattr +F`). A `load`, `restore-files` or `take`, and their `--continue`
   and `--abort`, that would change anything inside a case-insensitive
   directory there (the root included), or inside a directory that cannot be
-  checked, is refused `restore/per-dir-casefold-unsupported` (exit 1) before
+  checked (one that opens but whose casefold flag cannot be read; one that
+  cannot be opened at all fails with its own error), is refused
+  `restore/per-dir-casefold-unsupported` (exit 1) before
   anything is rescued, deleted or written. The check runs while the restore
   is planned (`--dry-run` included) and again just before it runs, against
   what it will actually change: a file edited after planning, or a pass that
   rewrites every file after an unconfirmed durability barrier, counts. A
   directory switched to `+F` while the restore runs stops it before the next
-  delete there; the rescue is kept. The message names the directory. Where
+  delete, write, chmod or directory removal there (an emptied directory is
+  kept instead); the rescue is kept. The message names the directory, says
+  what was already changed, and how to release an interrupted record by hand
+  when its `--continue` and `--abort` are refused for the same reason. Where
   the root's case rule cannot be confirmed (NFS, 9p, an xfs `ascii-ci` or
   overlay volume whose probe had nothing to answer with) the same code
   refuses a change whose name, or one of whose directories, could be one name
@@ -340,8 +345,11 @@ and `ckpt show`.
   files included) or in the selection. Names count as one under the widest
   folding any filesystem applies: case, Unicode normalization (`café` in
   either form), `ß`/`SS`, ligatures (`ﬁ`/`fi`) and dotted `İ`. Its hint
-  suggests renaming one spelling or using `take` on fewer paths. A plan with
-  no changes is not refused. Whole volumes that are case-insensitive (NTFS,
+  suggests renaming one spelling or using `take` on fewer paths. Only paths
+  the restore changes are judged, so a plan with no changes, or with changes
+  elsewhere, is not refused. On such a root each change also lists its
+  directory just before it lands and stops if another spelling of the name
+  appeared since planning. Whole volumes that are case-insensitive (NTFS,
   FAT, exFAT, SMB) or case-sensitive (btrfs, ext4 without `+F` directories)
   and APFS are not affected.
 - **macOS restore destinations.** `load` and `restore-files` require an

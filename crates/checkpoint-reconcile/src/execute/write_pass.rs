@@ -120,14 +120,14 @@ pub(crate) fn phase_write_pass(
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
             let destination = paths.path(rel, true)?;
-            guard_write(site, &paths, destination)?;
+            guard_write(site, intent, &paths, destination)?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
             let effect = MaterializeEffect::PublishLink {
                 path: destination.to_string(),
                 target: target.clone(),
             };
-            let mut live = live_case_check(site, destination);
+            let mut live = live_case_check(site, intent, destination, false);
             paths.apply_write(rel, &effect, |before_effect| {
                 let before_effect = match before_effect {
                     Some(check) => Some(shorten(check)),
@@ -244,7 +244,12 @@ enum FileOutcome {
 /// The FILESYSTEM'S OWN ANSWER, one write away from the syscall: judge where
 /// this write may land, creating missing parents through the owned handle
 /// after the ancestor checks. Every refusal keeps its pinned code.
-fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<(), CheckpointError> {
+fn guard_write(
+    site: &Site<'_>,
+    intent: &RestoreIntent,
+    paths: &EffectPaths<'_>,
+    rel: &str,
+) -> Result<(), CheckpointError> {
     match crate::write::resolve_for_write(
         site.authority,
         rel,
@@ -253,10 +258,12 @@ fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<()
         // THE CASE RULE, ASKED BEFORE A PARENT IS MADE (W24): a `+F`
         // directory would turn a new `Sub` into an existing `sub`.
         &|parent| {
-            crate::casefold_guard::refuse_folding_write_path(
+            crate::casefold_exec::refuse_live_effect(
                 site.authority,
                 rel,
+                &|| crate::casefold_exec::effect_done(rel, false),
                 &site.resolve_with,
+                Some((intent, site.control_dir)),
             )?;
             paths.ensure_parents(parent)
         },
@@ -295,27 +302,33 @@ fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<()
 /// never reaches an effect. `None` where no directory has its own rule.
 fn live_case_check<'c>(
     site: &'c Site<'_>,
+    intent: &'c RestoreIntent,
     rel: &'c str,
+    mode: bool,
 ) -> Option<
     impl FnMut(DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>) -> Result<(), CheckpointError>
         + 'c,
 > {
     use checkpoint_fs::backend::DirHandle;
-    site.authority.supports_per_dir_casefold().then_some({
+    let recover = Some((intent, site.control_dir));
+    let done = move || crate::casefold_exec::effect_done(rel, mode);
+    crate::casefold_exec::checked_live(site.authority).then_some({
         move |point: DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>| match point {
-            DestinationCheckPoint::BeforeEffect => {
-                crate::casefold_guard::refuse_folding_write_path(
-                    site.authority,
-                    rel,
-                    &site.resolve_with,
-                )
-            }
+            DestinationCheckPoint::BeforeEffect => crate::casefold_exec::refuse_live_effect(
+                site.authority,
+                rel,
+                &done,
+                &site.resolve_with,
+                recover,
+            ),
             DestinationCheckPoint::Staging(parent, _, _) => {
-                crate::casefold_guard::refuse_folding_held_parent(
+                crate::casefold_exec::refuse_live_held_parent(
                     site.authority,
                     parent.name_semantics(),
                     rel,
+                    &done,
                     &site.resolve_with,
+                    recover,
                 )
             }
         }
@@ -433,7 +446,7 @@ fn write_one_file(
     entry: &ManifestEntry,
 ) -> Result<FileOutcome, CheckpointError> {
     let rel = paths.path(entry.path(), true)?;
-    guard_write(site, paths, rel)?;
+    guard_write(site, intent, paths, rel)?;
     let ManifestEntry::File {
         digest, size, mode, ..
     } = entry
@@ -468,7 +481,7 @@ fn write_one_file(
                     path: rel.to_string(),
                     mode: mode.unwrap_or(0o644),
                 };
-                let mut live = live_case_check(site, rel);
+                let mut live = live_case_check(site, intent, rel, true);
                 paths.apply_write(entry.path(), &effect, |before_effect| {
                     let before_effect = match before_effect {
                         Some(check) => Some(shorten(check)),
@@ -513,7 +526,7 @@ fn write_one_file(
         claimed_size: Some(*size),
         claimed_mode: *mode,
     };
-    let mut live = live_case_check(site, rel);
+    let mut live = live_case_check(site, intent, rel, false);
     paths.apply_write(entry.path(), &effect, |before_effect| {
         let before_effect = match before_effect {
             Some(check) => Some(shorten(check)),

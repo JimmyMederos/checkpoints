@@ -42,6 +42,7 @@
 
 pub mod announce;
 mod apfs;
+mod casefold_exec;
 pub mod casefold_guard;
 pub mod consequence_json;
 pub mod describe;
@@ -268,10 +269,13 @@ pub(crate) enum ChainCaseRule {
     Exact,
     /// This directory (root-relative, `""` for the root) folds names now.
     Folds(String),
-    /// This directory could not be asked.
-    Unreadable(String),
-    /// This directory is a mount point; it was not entered.
-    MountBoundary(String),
+    /// This directory opened, but its casefold flag could not be read.
+    Unknown(String),
+    /// The walk stopped at this directory without an answer: a mount point
+    /// (not entered) or a directory that cannot be opened (permissions, a
+    /// forbidden identity). Not a case rule: the operation that goes there
+    /// meets the same error and reports it as what it is.
+    Blocked(String),
 }
 
 impl LiveTreeAuthority {
@@ -578,15 +582,16 @@ impl LiveTreeAuthority {
     pub(crate) fn chain_folds(&self, rel: &str) -> bool {
         matches!(
             self.chain_case_rule(rel),
-            ChainCaseRule::Folds(_) | ChainCaseRule::Unreadable(_)
+            ChainCaseRule::Folds(_) | ChainCaseRule::Unknown(_)
         )
     }
 
     /// The case rule on the way from the root to `rel`'s parent, asked live
     /// directory by directory (the root first): the first directory that
-    /// folds names now or cannot be asked. The walk never crosses a mount:
-    /// at one it stops ([`ChainCaseRule::MountBoundary`]), and whatever goes
-    /// through it meets the same boundary and is refused as a mount.
+    /// folds names now or whose flag cannot be read. The walk never crosses
+    /// a mount and never answers for a directory it cannot open: there it
+    /// stops ([`ChainCaseRule::Blocked`]), and whatever goes through it meets
+    /// the same boundary or error and reports it as what it is.
     pub(crate) fn chain_case_rule(&self, rel: &str) -> ChainCaseRule {
         use checkpoint_fs::DirSemanticsProbe;
         let rel = rel.trim_matches('/');
@@ -598,15 +603,18 @@ impl LiveTreeAuthority {
                 DirSemanticsProbe::Dir(sem) => match casefold_guard::case_rule_of(sem) {
                     casefold_guard::DirCaseRule::Exact => return false,
                     casefold_guard::DirCaseRule::Folds => ChainCaseRule::Folds(dir.to_string()),
-                    casefold_guard::DirCaseRule::Unknown => {
-                        ChainCaseRule::Unreadable(dir.to_string())
-                    }
+                    casefold_guard::DirCaseRule::Unknown => ChainCaseRule::Unknown(dir.to_string()),
                 },
                 DirSemanticsProbe::NotDir if !dir.is_empty() => ChainCaseRule::Exact,
-                DirSemanticsProbe::MountBoundary => ChainCaseRule::MountBoundary(dir.to_string()),
-                DirSemanticsProbe::NotDir | DirSemanticsProbe::Unreadable => {
-                    ChainCaseRule::Unreadable(dir.to_string())
+                DirSemanticsProbe::MountBoundary | DirSemanticsProbe::Unreadable
+                    if !dir.is_empty() =>
+                {
+                    ChainCaseRule::Blocked(dir.to_string())
                 }
+                // The held root cannot be asked: nothing below it can be.
+                DirSemanticsProbe::NotDir
+                | DirSemanticsProbe::Unreadable
+                | DirSemanticsProbe::MountBoundary => ChainCaseRule::Unknown(dir.to_string()),
             };
             true
         });

@@ -380,6 +380,7 @@ pub(crate) fn reverify_clearable_blocking_dirs(
 /// refuses immediately so nothing unrescued is ever touched.
 pub(crate) fn phase_remove_blocking_dirs(
     site: &Site<'_>,
+    intent: Option<&crate::describe::RestoreIntent>,
     dirs_to_remove: &[String],
 ) -> Result<Vec<String>, CheckpointError> {
     if dirs_to_remove.is_empty() {
@@ -413,6 +414,19 @@ pub(crate) fn phase_remove_blocking_dirs(
             }
             return Err(error);
         }
+        // THE CASE RULE, ASKED AT THE RMDIR (W24), as at every unlink.
+        crate::casefold_exec::refuse_live_effect(
+            site.authority,
+            dir,
+            &|| {
+                format!(
+                    "the paths this abort deletes are deleted; {dir:?} and the entry it replaced \
+                     are as they were"
+                )
+            },
+            &site.resolve_with,
+            intent.map(|intent| (intent, site.control_dir)),
+        )?;
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
                 paths.record_husk_removal(dir);
@@ -580,7 +594,8 @@ mod tests {
         };
         // `a/already-gone` does not exist; Phase 4b skips ENOENT and still removes `a`.
         let removed =
-            phase_remove_blocking_dirs(&site, &["a/already-gone".into(), "a".into()]).unwrap();
+            phase_remove_blocking_dirs(&site, None, &["a/already-gone".into(), "a".into()])
+                .unwrap();
         assert_eq!(removed, vec!["a".to_string()]);
         assert!(!dir.join("a").exists());
         let _ = std::fs::remove_dir_all(&dir);

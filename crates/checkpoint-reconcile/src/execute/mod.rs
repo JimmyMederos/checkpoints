@@ -51,8 +51,8 @@ use crate::announce::{
     ManifestEntry,
 };
 use crate::describe::{
-    apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent_at, record_intent_at, RestoreIntent, RestoreTarget,
+    apply_emptied_report, derive_emptied_directories, describe_delete_set, inspect_intent_at,
+    record_intent_at, RestoreIntent, RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -317,25 +317,6 @@ fn rewrites_all_files(ctx: &RestoreContext) -> bool {
         .is_some_and(|lineage| lineage.durability_unconfirmed)
 }
 
-/// The case-rule check against what this run will change
-/// ([`crate::casefold_guard`]): before consent, rescue or any change.
-fn refuse_unsupported_case_rule_for(
-    authority: &crate::LiveTreeAuthority,
-    plan: &RestorePlan,
-    announcement: &Announcement,
-    skipped_writes: &HashSet<&str>,
-    rewrite_files: bool,
-) -> Result<(), CheckpointError> {
-    crate::casefold_guard::refuse_for_execution(
-        authority,
-        &plan.entries,
-        &plan.delete_paths,
-        announcement,
-        rewrite_files,
-        skipped_writes,
-    )
-}
-
 fn confirm_plan_impl(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
@@ -347,7 +328,7 @@ fn confirm_plan_impl(
 ) -> Result<ConsentToken, CheckpointError> {
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
-    let (announcement, _, _) = build_announcement(
+    let (announcement, _, _, mode_repairs) = build_announcement(
         authority,
         plan,
         &plan.skipped_writes(),
@@ -377,7 +358,11 @@ fn confirm_plan_impl(
     Ok(ConsentToken {
         plan_digest,
         root_identity: root_id,
-        consequence_digest: RestorePlan::consequence_digest(&announcement, &assessment)?,
+        consequence_digest: RestorePlan::consequence_digest_measured(
+            &announcement,
+            &assessment,
+            &mode_repairs,
+        )?,
         confirmed_unusual: accept_unusual,
     })
 }
@@ -574,7 +559,7 @@ fn execute_restore_impl<S: RescueSink>(
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
     let skipped_writes = plan.skipped_writes();
-    let (announcement, apfs, blocking_dirs) = build_announcement(
+    let (announcement, apfs, blocking_dirs, mode_repairs) = build_announcement(
         authority,
         plan,
         &skipped_writes,
@@ -591,18 +576,30 @@ fn execute_restore_impl<S: RescueSink>(
     // library caller, or a file edited after planning, reaches this point
     // without the planner's check having seen it).
     let rewrite_files = rewrites_all_files(ctx);
-    refuse_unsupported_case_rule_for(
+    let by_hand = ctx
+        .supersede
+        .as_ref()
+        .map(|prior| crate::describe::release_record_by_hand(prior, &args.control_dir));
+    crate::casefold_exec::refuse_for_execution(
         authority,
-        plan,
-        &announcement,
-        &skipped_writes,
-        rewrite_files,
+        &crate::casefold_exec::PlannedChanges::of(plan, &announcement, &skipped_writes).with(
+            &mode_repairs,
+            &blocking_dirs.dirs_to_remove,
+            rewrite_files,
+        ),
+        by_hand.as_deref(),
     )?;
 
     // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
     // phase below ever re-checks for a missing token.
-    let verified =
-        admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
+    let verified = admission::verify_consent(
+        authority,
+        plan,
+        confirmation,
+        &announcement,
+        &assessment,
+        &mode_repairs,
+    )?;
 
     #[cfg(target_os = "macos")]
     let durability_dirs = husk_finalize::durability_dirs(
@@ -727,13 +724,10 @@ fn execute_restore_impl<S: RescueSink>(
             ));
         }
         preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
-        refuse_unsupported_case_rule_for(
-            authority,
-            plan,
-            &announcement,
-            &skipped_writes,
-            rewrite_files,
-        )?;
+        // The announcement above was measured before the rescue: files in a
+        // directory that folds are measured again, so one changed since
+        // refuses while no intent exists.
+        crate::casefold_exec::refuse_changed_since_measurement(authority, plan, &skipped_writes)?;
         abort_dirs::reverify_clearable_blocking_dirs(
             authority,
             plan,
@@ -778,8 +772,11 @@ fn execute_restore_impl<S: RescueSink>(
         // ---- 4b. BLOCKING DIRECTORIES (whole-tree `--abort` only): every leaf
         // beneath them was rescued and deleted above; remove the empty husks
         // before writing the original file or symlink back.
-        let blocking_removed =
-            abort_dirs::phase_remove_blocking_dirs(&site, &blocking_dirs.dirs_to_remove)?;
+        let blocking_removed = abort_dirs::phase_remove_blocking_dirs(
+            &site,
+            Some(&intent),
+            &blocking_dirs.dirs_to_remove,
+        )?;
 
         // ---- 5. WRITE PASS (every effect through site.authority.publish_effect
         // — the crate-private door; round-8 co-location makes that unforgeable)
@@ -919,6 +916,7 @@ fn build_announcement(
         Announcement,
         Option<apfs::Bindings>,
         abort_dirs::ClearableBlockingDirs,
+        Vec<String>,
     ),
     CheckpointError,
 > {
@@ -931,7 +929,7 @@ fn build_announcement(
         plan.store_root_real.as_deref(),
         &plan.floor_paths,
     );
-    let wd = describe_write_set(
+    let (wd, mode_repairs) = crate::describe::describe_write_set_measured(
         authority,
         &plan.entries,
         plan.store_root_real.as_deref(),
@@ -980,5 +978,5 @@ fn build_announcement(
                 expected_root_id: ro.expected_root_id.clone(),
                 actual_root_id: ro.actual_root_id.clone(),
             });
-    Ok((announcement, apfs, blocking_dirs))
+    Ok((announcement, apfs, blocking_dirs, mode_repairs))
 }

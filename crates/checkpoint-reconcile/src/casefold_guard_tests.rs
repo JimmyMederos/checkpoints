@@ -203,21 +203,25 @@ fn a_folding_child_under_a_case_sensitive_root_refuses_naming_it() {
 }
 
 #[test]
-fn an_unreadable_touched_directory_refuses_and_missing_ones_are_not_probed() {
+fn an_unopenable_directory_is_left_to_the_operation_and_missing_ones_are_not_probed() {
+    // `locked` cannot be opened (permissions): not a case rule. Nothing below
+    // it is asked, and the restore's own walk there reports the permission
+    // error as what it is.
     let mut tree = FakeTree {
         unreadable: &["locked"],
-        ..FakeTree::new(&[])
+        ..FakeTree::new(&["locked/inner"])
     };
     assert_eq!(
         run(
             DestinationCaseRule::PerDirectory,
-            &["locked/a.txt"],
+            &["locked/inner/a.txt"],
             &[],
             &[],
             &mut tree,
         ),
-        Err(CaseRuleRefusal::UnreadableDirectory("locked".into()))
+        Ok(())
     );
+    assert_eq!(tree.asked, ["", "locked"]);
 
     // `new` does not exist yet: nothing below it is asked, and a write
     // there is judged by `new`'s parent (the root, exact).
@@ -591,68 +595,6 @@ fn a_live_unproven_root_lists_touched_directories_and_counts_specials() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
-/// The executor's check sees what the plan's effects do not: a pass after
-/// an unconfirmed durability barrier rewrites every entry, so every entry's
-/// directories are judged, and an overwrite of a file edited after
-/// planning is a change.
-#[cfg(target_os = "linux")]
-#[test]
-fn the_execute_time_check_counts_rewrites_and_announced_changes() {
-    let base = std::env::temp_dir().join(format!(
-        "ckpt-casefold-exec-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(base.join("box")).unwrap();
-    let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
-    let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
-    if !authority.supports_per_dir_casefold() {
-        authority.set_per_dir_casefold_root_for_test(false);
-    }
-    authority.set_dir_folds_for_test("box", true);
-    let entries = vec![ManifestEntry::File {
-        path: "box/a.txt".into(),
-        digest: "0".repeat(64),
-        size: 1,
-        mode: None,
-    }];
-    let none = std::collections::HashSet::new();
-    let quiet = Announcement::default();
-    // Byte-identical and not rewritten: nothing changes, nothing refuses.
-    assert!(refuse_for_execution(&authority, &entries, &[], &quiet, false, &none).is_ok());
-    // Rewritten after an unconfirmed barrier: a write into `box`.
-    let refused = refuse_for_execution(&authority, &entries, &[], &quiet, true, &none).unwrap_err();
-    assert_eq!(refused.code, CODE);
-    assert_eq!(
-        refused.detail.get("directory").and_then(JsonValue::as_str),
-        Some("box")
-    );
-    // A protected (skipped) entry is never written, so never judged.
-    let skipped: std::collections::HashSet<&str> = ["box/a.txt"].into();
-    assert!(refuse_for_execution(&authority, &entries, &[], &quiet, true, &skipped).is_ok());
-    // An overwrite the announcement measured (the file was edited after
-    // the plan was made from an identical copy).
-    let edited = Announcement {
-        overwrites: vec![crate::announce::OverwriteRow {
-            path: "box/a.txt".into(),
-            bytes_at_risk: 1,
-            new_size: Some(1),
-            is_link: false,
-        }],
-        ..Announcement::default()
-    };
-    assert_eq!(
-        refuse_for_execution(&authority, &entries, &[], &edited, false, &none)
-            .unwrap_err()
-            .code,
-        CODE
-    );
-    std::fs::remove_dir_all(base).unwrap();
-}
-
 #[test]
 fn a_mount_point_is_never_entered_or_called_a_case_rule() {
     // `sub` is a mount point (the walk stopped at it): nothing beyond it is
@@ -673,90 +615,6 @@ fn a_mount_point_is_never_entered_or_called_a_case_rule() {
         Ok(())
     );
     assert_eq!(tree.asked, ["", "sub"]);
-}
-
-/// Paths the announcement could not place (a file in the way that the plan
-/// deletes, so preflight clears them) are written too: they count.
-#[cfg(target_os = "linux")]
-#[test]
-fn the_execute_time_check_counts_writes_the_announcement_could_not_place() {
-    let base = std::env::temp_dir().join(format!(
-        "ckpt-casefold-refused-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(base.join("box")).unwrap();
-    let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
-    let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
-    if !authority.supports_per_dir_casefold() {
-        authority.set_per_dir_casefold_root_for_test(false);
-    }
-    authority.set_dir_folds_for_test("box", true);
-    let entries = vec![ManifestEntry::File {
-        path: "box/sub/a.txt".into(),
-        digest: "0".repeat(64),
-        size: 1,
-        mode: None,
-    }];
-    let none = std::collections::HashSet::new();
-    let refused_write = Announcement {
-        write_refused: vec![crate::announce::RefusedWrite {
-            path: "box/sub/a.txt".into(),
-            kind: crate::announce::RefusalKind::OutsideRoot(std::path::PathBuf::from("/x")),
-        }],
-        ..Announcement::default()
-    };
-    assert_eq!(
-        refuse_for_execution(&authority, &entries, &[], &refused_write, false, &none)
-            .unwrap_err()
-            .code,
-        CODE
-    );
-    std::fs::remove_dir_all(base).unwrap();
-}
-
-/// On an unproven root every writable entry counts, measured or not: two
-/// spellings of one name in the checkpoint refuse even when this run's
-/// measurement saw nothing to write (a file edited after it would be).
-#[cfg(unix)]
-#[test]
-fn an_unproven_root_counts_every_entry_at_execution() {
-    let base = std::env::temp_dir().join(format!(
-        "ckpt-casefold-unproven-exec-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(base.join("2026/sub")).unwrap();
-    let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
-    let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
-    authority.per_dir_casefold = false;
-    authority.names = MAY_FOLD;
-    if authority.apfs_names().is_some() {
-        std::fs::remove_dir_all(base).unwrap();
-        return;
-    }
-    let file = |path: &str| ManifestEntry::File {
-        path: path.into(),
-        digest: "0".repeat(64),
-        size: 1,
-        mode: None,
-    };
-    let none = std::collections::HashSet::new();
-    let quiet = Announcement::default();
-    let entries = vec![file("2026/sub/A.txt"), file("2026/sub/a.txt")];
-    let refused =
-        refuse_for_execution(&authority, &entries, &[], &quiet, false, &none).unwrap_err();
-    assert_eq!(refused.code, CODE);
-    // No variants: nothing refused.
-    let entries = vec![file("2026/sub/A.txt"), file("2026/sub/b.txt")];
-    assert!(refuse_for_execution(&authority, &entries, &[], &quiet, false, &none).is_ok());
-    std::fs::remove_dir_all(base).unwrap();
 }
 
 /// A flags ioctl that failed for another reason leaves semantics that fold
@@ -783,8 +641,20 @@ fn an_unread_flag_is_refused_as_unreadable_not_casefold() {
         std::path::Path::new("/w"),
         "2 path(s) were already deleted",
         "Run `ckpt restore-files --continue` (or `--abort`).",
+        Some("By hand, nothing is deleted: move the record aside"),
     );
     assert!(!part_way.message.contains("Nothing was changed"));
     assert!(part_way.message.contains("2 path(s) were already deleted"));
     assert!(part_way.message.contains("--abort"));
+    assert!(part_way.message.contains("By hand, nothing is deleted"));
+    assert!(part_way.detail.get("recover").is_some());
+    // An unread flag is not a casefold directory: no `chattr -F` advice.
+    let unknown =
+        CaseRuleRefusal::UnreadableDirectory("box".into()).to_error(std::path::Path::new("/w"));
+    let hint = unknown
+        .detail
+        .get("hint")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(!hint.contains("chattr"), "{hint}");
 }

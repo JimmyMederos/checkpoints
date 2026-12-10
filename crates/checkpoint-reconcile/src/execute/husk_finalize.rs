@@ -52,6 +52,21 @@ pub(crate) fn phase_husk_pass(
             kept_dirs.push((dir.clone(), error.code.to_string()));
             continue;
         }
+        // THE CASE RULE, ASKED AT THE RMDIR (W24): a directory that folds
+        // now, or another spelling of this one beside it on an unproven root,
+        // would let `rmdir` remove a different directory than the one the
+        // plan emptied. An empty husk left behind costs nothing, so it is
+        // kept (and reported), not refused.
+        if let Err(error) = crate::casefold_exec::refuse_live_effect(
+            site.authority,
+            dir,
+            &String::new,
+            &site.resolve_with,
+            None,
+        ) {
+            kept_dirs.push((dir.clone(), error.code.to_string()));
+            continue;
+        }
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
                 paths.record_husk_removal(dir);
