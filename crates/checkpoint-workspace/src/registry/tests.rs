@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
+#[cfg(unix)]
+#[path = "tests/git_exclude_concurrency.rs"]
+mod git_exclude_concurrency;
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -45,6 +49,110 @@ fn adopt(registry: &Registry, tree: &Path) -> AdoptOutcome {
             project_id: Some("demo"),
         })
         .unwrap()
+}
+
+#[test]
+fn git_exclude_keeps_existing_bytes_and_line_endings() {
+    let sb = Sandbox::new("git-exclude-bytes");
+    let tree = sb.tree("tree");
+    crate::git::run(&tree, &["init", "--quiet"]).unwrap_or_else(|err| panic!("{}", err.reason()));
+    let path = tree.join(".git/info/exclude");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"# bytes: \xff\r\n .checkpoint-workspace\r\nkeep").unwrap();
+    for _ in 0..2 {
+        assert_eq!(adopt(&sb.registry(), &tree).git_excluded, Some(true));
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"# bytes: \xff\r\n .checkpoint-workspace\r\nkeep\r\n.checkpoint-workspace\r\n"
+        );
+    }
+    assert!(crate::git::run(&tree, &["check-ignore", MARKER_FILE]).is_ok());
+}
+
+#[test]
+fn git_exclude_uses_the_shared_directory_for_worktrees_and_the_submodules_own_directory() {
+    fn git(tree: &Path, args: &[&str]) {
+        crate::git::run(tree, args).unwrap_or_else(|err| panic!("{args:?}: {}", err.reason()));
+    }
+    fn init(tree: &Path) {
+        git(tree, &["init", "--quiet", "--template="]);
+        git(
+            tree,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+    }
+    let sb = Sandbox::new("git-exclude-admin");
+    let main = sb.tree("main");
+    let sub_source = sb.tree("sub-source");
+    init(&main);
+    init(&sub_source);
+    git(&main, &["worktree", "add", "--detach", "../linked"]);
+    let linked = sb.0.join("linked");
+    assert!(!main.join(".git/info").exists());
+    assert_eq!(adopt(&sb.registry(), &linked).git_excluded, Some(true));
+    git(&linked, &["check-ignore", MARKER_FILE]);
+    let main_exclude = main.join(".git/info/exclude");
+    let before = fs::read(&main_exclude).unwrap();
+    assert_eq!(before, b"\n.checkpoint-workspace\n");
+    assert!(!main.join(".git/worktrees/linked/info").exists());
+
+    git(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../sub-source",
+            "sub",
+        ],
+    );
+    let sub = main.join("sub");
+    assert_eq!(adopt(&sb.registry(), &sub).git_excluded, Some(true));
+    git(&sub, &["check-ignore", MARKER_FILE]);
+    assert!(fs::read(main.join(".git/modules/sub/info/exclude"))
+        .unwrap()
+        .ends_with(b".checkpoint-workspace\n"));
+    assert_eq!(fs::read(main_exclude).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_exclude_refuses_links_in_the_administration_directory() {
+    use std::os::unix::fs::symlink;
+
+    let sb = Sandbox::new("git-exclude-link");
+    let tree = sb.tree("tree");
+    crate::git::run(&tree, &["init", "--quiet"]).unwrap_or_else(|err| panic!("{}", err.reason()));
+    let info = tree.join(".git/info");
+    fs::create_dir_all(&info).unwrap();
+    let outside = sb.tree("outside");
+    let target = outside.join("exclude");
+    fs::write(&target, b"untouched").unwrap();
+    let exclude = info.join("exclude");
+    if exclude.exists() {
+        fs::remove_file(&exclude).unwrap();
+    }
+    symlink(&target, &exclude).unwrap();
+    assert_eq!(adopt(&sb.registry(), &tree).git_excluded, Some(false));
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    assert!(exclude.is_symlink());
+
+    fs::remove_dir_all(&info).unwrap();
+    symlink(&outside, &info).unwrap();
+    assert_eq!(adopt(&sb.registry(), &tree).git_excluded, Some(false));
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    assert!(info.is_symlink());
 }
 
 #[test]
