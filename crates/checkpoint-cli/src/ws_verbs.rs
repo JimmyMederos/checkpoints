@@ -55,7 +55,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
             JsonObject::from([("flag", JsonValue::from("json"))]),
         )
         .into()),
-        Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed, stdout),
+        Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed),
         other => Err(refusal(
             "cli/usage",
             "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `path`, `save`, `run`, `release`, `verify`, `reclaim`, `restore` or `setup-holder-scan` (see `ckpt help ws`)",

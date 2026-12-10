@@ -99,6 +99,44 @@ impl<D: DirHandle> RootedDir<D> {
         self.open_regular_file_with(rel, false)
     }
 
+    /// Like [`Self::open_regular_file`], opened with write access so platforms
+    /// whose file flush requires `GENERIC_WRITE` (Windows `FlushFileBuffers`)
+    /// can flush an existing regular file through the held authority.
+    pub fn open_regular_file_write(
+        &self,
+        rel: &str,
+    ) -> Result<Option<std::fs::File>, CheckpointError> {
+        self.open_regular_file_with(rel, true)
+    }
+
+    /// Flush the regular file at `rel` durably to storage ONLY while it still
+    /// denotes `expected_id`.
+    ///
+    /// On Windows, if the verified file carries `FILE_ATTRIBUTE_READONLY`,
+    /// clears read-only through the verified handle, flushes via a verified
+    /// write handle, and restores `FILE_ATTRIBUTE_READONLY` on that handle
+    /// before returning — keeping the file in place at its canonical name.
+    pub fn sync_regular_file_verified(
+        &self,
+        rel: &str,
+        expected_id: crate::backend::FileId,
+    ) -> Result<crate::backend::SyncVerified, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        self.revalidate_binding()?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(crate::backend::SyncVerified::IdentityChanged);
+        };
+        dir.sync_file_verified(OsStr::new(last), expected_id)
+            .map_err(|e| {
+                // Keep the OS's own words: a caller that refuses on this
+                // (an unflushable verified pack) passes them on as the cause.
+                let text = e.to_string();
+                let mut error = io_err(e, "sync verified file", rel);
+                error.message = format!("{}: {text}", error.message);
+                error
+            })
+    }
+
     fn open_regular_file_with(
         &self,
         rel: &str,
