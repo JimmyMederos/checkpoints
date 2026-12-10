@@ -94,6 +94,19 @@ impl DirHandle for CapDir {
             .into_std())
     }
 
+    fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
+        Ok(self
+            .dir
+            .open_with(
+                Path::new(name),
+                nofollow_options()
+                    .read(true)
+                    .append(true)
+                    .custom_flags(OFlags::NONBLOCK.bits() as i32),
+            )?
+            .into_std())
+    }
+
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         let md = self.dir.symlink_metadata(Path::new(name))?;
         // The comparison backend leaves the capture additions (`mode`,
