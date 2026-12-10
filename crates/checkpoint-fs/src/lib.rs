@@ -99,62 +99,6 @@ pub fn fsync_needs_write_handle(error: &std::io::Error) -> bool {
     }
 }
 
-#[cfg(test)]
-mod fsync_classification_tests {
-    use super::fsync_needs_write_handle;
-    use std::io;
-
-    #[test]
-    fn only_read_handle_refusals_retry_through_a_write_handle() {
-        #[cfg(unix)]
-        {
-            use rustix::io::Errno;
-            for retry in [Errno::BADF, Errno::INVAL].map(Errno::raw_os_error) {
-                assert!(
-                    fsync_needs_write_handle(&io::Error::from_raw_os_error(retry)),
-                    "errno {retry}"
-                );
-            }
-            for fail_closed in [
-                Errno::IO,
-                Errno::NOSPC,
-                Errno::DQUOT,
-                Errno::ROFS,
-                Errno::PERM,
-                Errno::ACCESS,
-                Errno::INTR,
-                Errno::NOTSUP,
-            ]
-            .map(Errno::raw_os_error)
-            {
-                assert!(
-                    !fsync_needs_write_handle(&io::Error::from_raw_os_error(fail_closed)),
-                    "errno {fail_closed} must fail closed"
-                );
-            }
-        }
-        #[cfg(windows)]
-        {
-            assert!(fsync_needs_write_handle(&io::Error::from_raw_os_error(5)));
-            // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_WRITE_PROTECT,
-            // ERROR_CRC.
-            for fail_closed in [39, 112, 19, 23] {
-                assert!(!fsync_needs_write_handle(&io::Error::from_raw_os_error(
-                    fail_closed
-                )));
-            }
-        }
-        // A synthesized error with no OS code never retries.
-        assert!(!fsync_needs_write_handle(&io::Error::new(
-            io::ErrorKind::Other,
-            "synthetic"
-        )));
-        assert!(!fsync_needs_write_handle(&io::Error::from(
-            io::ErrorKind::PermissionDenied
-        )));
-    }
-}
-
 #[cfg(unix)]
 pub use backend::open_directory_nofollow;
 pub use backend::{
@@ -258,4 +202,57 @@ pub fn start_writeback(file: &std::fs::File) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = file;
+}
+
+#[cfg(test)]
+mod fsync_classification_tests {
+    use super::fsync_needs_write_handle;
+    use std::io;
+
+    #[test]
+    fn only_read_handle_refusals_retry_through_a_write_handle() {
+        #[cfg(unix)]
+        {
+            use rustix::io::Errno;
+            for retry in [Errno::BADF, Errno::INVAL].map(Errno::raw_os_error) {
+                assert!(
+                    fsync_needs_write_handle(&io::Error::from_raw_os_error(retry)),
+                    "errno {retry}"
+                );
+            }
+            for fail_closed in [
+                Errno::IO,
+                Errno::NOSPC,
+                Errno::DQUOT,
+                Errno::ROFS,
+                Errno::PERM,
+                Errno::ACCESS,
+                Errno::INTR,
+                Errno::NOTSUP,
+            ]
+            .map(Errno::raw_os_error)
+            {
+                assert!(
+                    !fsync_needs_write_handle(&io::Error::from_raw_os_error(fail_closed)),
+                    "errno {fail_closed} must fail closed"
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            assert!(fsync_needs_write_handle(&io::Error::from_raw_os_error(5)));
+            // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_WRITE_PROTECT,
+            // ERROR_CRC.
+            for fail_closed in [39, 112, 19, 23] {
+                assert!(!fsync_needs_write_handle(&io::Error::from_raw_os_error(
+                    fail_closed
+                )));
+            }
+        }
+        // A synthesized error with no OS code never retries.
+        assert!(!fsync_needs_write_handle(&io::Error::other("synthetic")));
+        assert!(!fsync_needs_write_handle(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
 }
