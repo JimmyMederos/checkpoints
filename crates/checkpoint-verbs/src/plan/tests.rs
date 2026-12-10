@@ -472,4 +472,50 @@ mod cases {
             ]))]
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_selected_directory_gives_the_same_observe_error_for_dir_and_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = fixture("plan-unreadable-child", seed_small);
+        let payload = files_payload(&fx);
+        let publisher = publisher_of(&fx);
+        let sub = fx.project.path.join("sub");
+        let original = std::fs::metadata(&sub).unwrap().permissions();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let authority = test_authority(&fx.project.path);
+        let dir_err = build_restore_plan(
+            &publisher,
+            &payload,
+            &fx.project.path,
+            &authority,
+            None,
+            Vec::new(),
+            Some(vec!["sub".into()]),
+            false,
+        )
+        .unwrap_err();
+        let child_err = build_restore_plan(
+            &publisher,
+            &payload,
+            &fx.project.path,
+            &authority,
+            None,
+            Vec::new(),
+            Some(vec!["sub/b.txt".into()]),
+            false,
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&sub, original).unwrap();
+
+        assert_eq!(dir_err.code, "verbs/observe-failed", "{dir_err}");
+        assert!(
+            dir_err.message.contains("files/unreadable-directory"),
+            "{dir_err}"
+        );
+        assert_eq!(child_err.code, dir_err.code, "{child_err}");
+        assert_eq!(child_err.message, dir_err.message);
+    }
 }

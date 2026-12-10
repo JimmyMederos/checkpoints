@@ -79,6 +79,30 @@ pub(crate) fn phase_delete_pass(
             UnlinkResolution::Ok { .. } => {
                 checkpoint_format::seam::pause_point("restore:resolved-before-unlink");
                 let destination = paths.path(path, false)?;
+                // THE CASE RULE, ASKED AGAIN (W24): the plan proved no change
+                // lands where names fold. A directory flipped to `+F` since,
+                // or (on an unproven root) another spelling put beside the
+                // target, would let this unlink reach a name the plan did not
+                // measure, so the run stops before it. A mount or a directory
+                // that cannot be opened is not a case rule: the unlink below
+                // meets the same boundary or error and reports it.
+                let already = deleted.len();
+                crate::casefold_exec::refuse_live(
+                    &crate::casefold_exec::LiveSite {
+                        authority: site.authority,
+                        resolve_with: &site.resolve_with,
+                        recover: Some((intent, site.control_dir)),
+                    },
+                    destination,
+                    crate::casefold_exec::LivePoint::Path,
+                    &|| match already {
+                        0 => format!("nothing was deleted yet; {path:?} is kept"),
+                        n => format!(
+                            "{n} path(s) this restore deletes were already deleted; \
+                             {path:?} and the rest are kept, and nothing was written"
+                        ),
+                    },
+                )?;
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created
                 // after the rescue) is left exactly as it is.
@@ -88,7 +112,7 @@ pub(crate) fn phase_delete_pass(
                 let advice = rescue_check::AdviceContext {
                     resolve_with: &site.resolve_with,
                     intent: Some((intent, site.control_dir)),
-                    case_insensitive: site.authority.name_semantics().case_insensitive,
+                    case_insensitive: site.authority.proven_case_insensitive(),
                     apfs: site.authority.apfs_names(),
                 };
                 let removed = site.rooted.remove_entry_no_xdev_guarded(destination, &|existing| {

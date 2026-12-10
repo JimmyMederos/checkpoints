@@ -312,6 +312,10 @@ impl StdDir {
 mod case_probe;
 
 #[cfg(target_os = "linux")]
+#[path = "std_impl/linux_semantics.rs"]
+mod linux_semantics;
+
+#[cfg(target_os = "linux")]
 #[path = "std_impl/whole_listing.rs"]
 mod whole_listing;
 
@@ -838,6 +842,11 @@ impl DirHandle for StdDir {
             NameSemantics::linux_type_may_fold(stat.f_type as u32),
             || self.case_probe(),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn supports_per_dir_casefold(&self) -> bool {
+        linux_semantics::linux_supports_per_dir_casefold(self)
     }
 
     fn identity(&self) -> io::Result<HandleIdentity> {

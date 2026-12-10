@@ -23,20 +23,6 @@ impl Spellings {
         }
     }
 
-    /// Returns whether the key has no spellings left.
-    fn remove(&mut self, name: &str) -> bool {
-        match self {
-            Self::One(existing) => existing == name,
-            Self::Many(names) => {
-                names.remove(name);
-                if names.len() == 1 {
-                    *self = Self::One(names.iter().next().unwrap().clone());
-                }
-                false
-            }
-        }
-    }
-
     fn unique(&self) -> Result<&str, ()> {
         match self {
             Self::One(name) => Ok(name),
@@ -63,22 +49,6 @@ impl Names {
         add(&mut self.primary, key.primary(), name);
         if let Some(upper) = key.uppercase() {
             add(&mut self.uppercase, upper, name);
-        }
-    }
-
-    pub(crate) fn remove(&mut self, policy: ApfsNamePolicy, name: &str) {
-        fn remove(index: &mut HashMap<String, Spellings>, key: &str, name: &str) {
-            if index
-                .get_mut(key)
-                .is_some_and(|spellings| spellings.remove(name))
-            {
-                index.remove(key);
-            }
-        }
-        let key = policy.comparison_key(name);
-        remove(&mut self.primary, key.primary(), name);
-        if let Some(upper) = key.uppercase() {
-            remove(&mut self.uppercase, upper, name);
         }
     }
 

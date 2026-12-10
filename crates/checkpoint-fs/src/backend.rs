@@ -198,7 +198,9 @@ pub enum SharingConflict {
     Unknown,
 }
 
+mod dir_probe;
 mod name_semantics;
+pub use dir_probe::DirSemanticsProbe;
 pub use name_semantics::NameSemantics;
 
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.
@@ -774,6 +776,14 @@ pub trait DirHandle: Sized {
     /// the filesystem itself, since Linux mounts FAT, exFAT, SMB and NTFS too.
     fn name_semantics(&self) -> NameSemantics {
         NameSemantics::PLATFORM
+    }
+
+    /// Can subdirectories on this filesystem carry independent per-directory
+    /// case-folding flags (`FS_CASEFOLD_FL` on Linux ext4/f2fs/tmpfs/bcachefs)?
+    /// False on filesystems whose case rule is uniform across the mount
+    /// (Windows, FAT/exFAT/SMB/NTFS, btrfs, ramfs, APFS).
+    fn supports_per_dir_casefold(&self) -> bool {
+        false
     }
 
     /// The APFS name policy identified from this held directory, if available.
