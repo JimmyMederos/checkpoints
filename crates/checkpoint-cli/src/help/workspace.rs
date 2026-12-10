@@ -27,6 +27,12 @@ pub(super) const RELEASE_USAGE: &str = if cfg!(target_os = "macos") {
     "ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"
 };
 
+pub(super) const VERIFY_USAGE: &str = if cfg!(target_os = "macos") {
+    "ckpt ws verify <name|id> [--store <dir>] [--json]"
+} else {
+    "ckpt ws verify <name|id|path> [--store <dir>] [--json]"
+};
+
 pub(super) const RELEASE_ABOUT: &str = if cfg!(target_os = "macos") {
     "\
 Records that a ready workspace is no longer in use. Stale reclaim treats

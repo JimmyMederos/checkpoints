@@ -263,13 +263,11 @@ impl Creation {
             return self.anchor.try_clone();
         }
         // Another `ws new` may have made it since this one's plan.
-        let parent = make_dir(
+        make_dir(
             &self.anchor,
             basename(&self.parent_path)?,
             &self.parent_path,
-        )?;
-        self.anchor.sync_directory("")?;
-        Ok(parent)
+        )
     }
 
     pub(super) fn create_lock(&self, id: &str) -> Result<std::fs::File, CheckpointError> {
@@ -303,13 +301,13 @@ impl Creation {
             &common_dir.join("ckpt-staging"),
         )?;
         make_dir(&self.common, "worktrees", &common_dir.join("worktrees"))?;
-        self.common.sync_directory("")?;
         staging.create_private_child_root(basename(path)?)
     }
 
     /// The marker line in `info/exclude`, under the file's lock, as every
-    /// other ckpt writer of that file adds it.
-    pub(super) fn exclude_marker(&self) -> Result<(), CheckpointError> {
+    /// other ckpt writer of that file adds it. `info` is made safe first.
+    pub(super) fn exclude_marker(&self, common_dir: &Path) -> Result<(), CheckpointError> {
+        make_dir(&self.common, "info", &common_dir.join("info"))?;
         crate::registry::append_marker_at(&self.common, true).map_err(|why| {
             fail(
                 "ws/new-register-failed",
@@ -486,22 +484,19 @@ fn check_parent(root: &PlatformRootedDir, path: &Path) -> Result<(), CheckpointE
     Ok(())
 }
 
-/// A directory ckpt needs below `root`: made here, without the group and
-/// other write bits a permissive umask lets through (never widening what the
-/// umask allows), or the one another process made meanwhile, opened without
-/// following a link. Either way it must then pass [`check_parent`].
+/// A directory ckpt needs below `root`: made here with mode 0755 from its
+/// first instant (a stricter umask still applies; a permissive one never
+/// lets the group or others write), or the one another process made
+/// meanwhile, opened without following a link. Either way it must then pass
+/// [`check_parent`].
 fn make_dir(
     root: &PlatformRootedDir,
     name: &str,
     path: &Path,
 ) -> Result<PlatformRootedDir, CheckpointError> {
-    let dir = match root.create_child_root_exclusive(name) {
+    let dir = match root.create_owner_writable_child_root(name) {
         Ok(dir) => {
-            if let Some(mode) = root.metadata(name)?.and_then(|meta| meta.mode) {
-                if mode & 0o022 != 0 {
-                    root.chmod_dir(name, mode & 0o7755)?;
-                }
-            }
+            root.sync_directory("")?;
             dir
         }
         Err(err) if err.code == "EEXIST" => root.open_child_root_no_xdev(name).map_err(|err| {

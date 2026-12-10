@@ -216,8 +216,14 @@ pub(crate) fn publish(
     }
     let mut info = journal.register();
     let private = PathBuf::from(&info.private);
-    info.manifest =
-        admin::manifest(&private).map_err(|why| fail(spec.verb.code("register-failed"), why))?;
+    #[cfg(not(target_os = "macos"))]
+    let manifest = admin::manifest(&private);
+    #[cfg(target_os = "macos")]
+    let manifest = match journal.fresh_authorities() {
+        Some(auth) => admin::manifest_on_apfs(auth.private),
+        None => admin::manifest(&private),
+    };
+    info.manifest = manifest.map_err(|why| fail(spec.verb.code("register-failed"), why))?;
     let tree = spec.staging.join("tree");
     loop {
         journal.record(PHASE_REGISTERING, Some(info.clone()))?;

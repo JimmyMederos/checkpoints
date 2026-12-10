@@ -348,14 +348,14 @@ fn attributes_match_under_the_workspace_volume_case_rule() {
     fs::create_dir(&parent).unwrap();
     git(
         &repo.project,
-        &["config", "filter.upper.clean", "tr a-z A-Z"],
+        &["config", "filter.upper.clean", "LC_ALL=C tr a-z A-Z"],
     );
     // The blob is what the workspace's own rule makes of the file `ws new`
     // checked out there; the Git directory's rule would make another.
     let blob: &[u8] = if folds_on_workspace {
         git(
             &repo.project,
-            &["config", "filter.upper.smudge", "tr A-Z a-z"],
+            &["config", "filter.upper.smudge", "LC_ALL=C tr A-Z a-z"],
         );
         b"FIRST\n"
     } else {
@@ -385,5 +385,10 @@ fn attributes_match_under_the_workspace_volume_case_rule() {
     assert_eq!(fs::read(target.join("src/file.txt")).unwrap(), b"first\n");
     let out = json(&ok(&repo.project, &["ws", "verify", "agent", "--json"]), 0);
     assert_eq!(field(&out, "action").as_str(), Some("verified"));
+    // Both files hashed and synced: neither was set aside as modified, as
+    // a racily clean file compared under the other rule would be.
+    assert_eq!(field(&out, "checked").as_int(), Some(2));
+    assert_eq!(field(&out, "synced").as_int(), Some(2));
+    assert_eq!(field(&out, "modified").as_int(), Some(0));
     assert_eq!(repo.record("agent").torn_risk(), None);
 }

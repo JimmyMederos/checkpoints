@@ -10,7 +10,7 @@ use std::path::PathBuf;
 mod macos_support;
 mod macos_ws_support;
 use macos_support::{listing, one_image_test_at_a_time};
-use macos_ws_support::{attach, entries, field, image, json, only_entry, paused, Repo};
+use macos_ws_support::{attach, entries, field, git, image, json, only_entry, paused, Repo};
 
 const PRIVATE_MADE: &str = "ws-new:darwin-private-made";
 const BEFORE_CHECKOUT: &str = "ws-new:darwin-before-checkout";
@@ -126,6 +126,40 @@ fn a_tree_replaced_before_checkout_receives_no_files() {
     let (attached, at) = mounted.unwrap();
     assert!(!at.join("src").exists());
     drop(attached);
+    assert_unpublished(&repo, &target);
+}
+
+#[test]
+fn a_registration_or_staging_linked_away_before_checkout_receives_nothing() {
+    // P linked to another repository's Git directory: git, given P as its
+    // GIT_DIR, would read that repository's settings and rewrite its index.
+    let repo = Repo::new("ws-new-checkout-private-link");
+    let target = repo.scratch.0.join("target");
+    let victim = repo.scratch.0.join("victim");
+    fs::create_dir(&victim).unwrap();
+    git(&victim, &["init", "-q", "-b", "main"]);
+    fs::write(victim.join("kept.txt"), b"kept\n").unwrap();
+    git(&victim, &["add", "kept.txt"]);
+    let index = fs::read(victim.join(".git/index")).unwrap();
+    run_paused(&repo, &new_at(&target), BEFORE_CHECKOUT, || {
+        let at = only_entry(&repo.project.join(".git/ckpt-staging"));
+        fs::rename(&at, repo.scratch.0.join("moved")).unwrap();
+        symlink(victim.join(".git"), &at).unwrap();
+    });
+    assert_eq!(fs::read(victim.join(".git/index")).unwrap(), index);
+    assert_unpublished(&repo, &target);
+
+    // S linked to where it was moved: the tree below it is still the held
+    // one, but the path git is given now passes through a link.
+    let repo = Repo::new("ws-new-checkout-staging-link");
+    let target = repo.scratch.0.join("target");
+    let moved = repo.scratch.0.join("moved");
+    run_paused(&repo, &new_at(&target), BEFORE_CHECKOUT, || {
+        let at = PathBuf::from(repo.record("agent").create.unwrap().staging.unwrap());
+        fs::rename(&at, &moved).unwrap();
+        symlink(&moved, &at).unwrap();
+    });
+    assert_eq!(listing(&moved.join("tree")), Vec::new());
     assert_unpublished(&repo, &target);
 }
 
