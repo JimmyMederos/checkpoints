@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::{sha256_hex, stringify_plain_json, JsonObject, JsonValue};
+use checkpoint_format::sha256_hex;
 
 use super::authority::{clear_pause_env, paused_gc, wait_for};
 use super::support::{fixture, with_clock};
@@ -21,12 +21,9 @@ fn pending_run(root: &Path, run: &str, others: &[&str]) -> PathBuf {
     let staged_id = sha256_hex(staged_bytes.as_bytes());
     let mut rows = String::new();
     for id in std::iter::once(staged_id.as_str()).chain(others.iter().copied()) {
-        let row = JsonValue::Object(JsonObject::from([
-            ("verdict", JsonValue::from("collectable")),
-            ("kind", JsonValue::from("blob")),
-            ("id", JsonValue::from(id)),
-        ]));
-        rows.push_str(&stringify_plain_json(&row).unwrap());
+        rows.push_str(&format!(
+            r#"{{"record_type":"checkpoint-gc-decision","run":"{run}","kind":"blob","id":"{id}","verdict":"collectable"}}"#
+        ));
         rows.push('\n');
     }
     std::fs::write(run_dir.join("decisions.jsonl"), rows).unwrap();
