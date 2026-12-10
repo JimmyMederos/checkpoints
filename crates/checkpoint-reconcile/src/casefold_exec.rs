@@ -25,14 +25,18 @@
 //!   [`checkpoint_fs::apfs::widest_case_key`] (the child is opened before
 //!   its parent is listed and opened again after, and the two must be one
 //!   directory), and a missing component is looked for in the nearest
-//!   existing directory, where it is about to be made. A file's leaf is
-//!   listed in the directory the publish renames into, at the last staging
-//!   point, once. A refusal there says what was already changed and how to
-//!   finish or undo it, by hand too.
+//!   existing directory, where it is about to be made. A file is walked
+//!   before the engine makes its missing parents or stages it, and again
+//!   at the last staging point, where its leaf is listed in the very
+//!   directory the publish renames into: that walk must reach that
+//!   directory at its path, or the publish refuses (`restore/write-failed`),
+//!   since the rename goes by the held handle. A refusal there says what was
+//!   already changed and how to finish or undo it, by hand too.
 //! - Errors ([`crate::casefold_guard::case_refusal_of`]): a directory that
 //!   cannot be opened or listed (permissions, a mount, a non-directory on
-//!   the way) is not a case rule; the effect that goes there meets the same
-//!   error and reports it under its own code. A listing past its budget is
+//!   the way) is not a case rule; an effect that goes by path meets the
+//!   same error and reports it under its own code (a publish into a held
+//!   parent does not, and refuses instead). A listing past its budget is
 //!   refused as too large to check. Only a casefold flag query that failed
 //!   is called one.
 //!
@@ -40,7 +44,8 @@
 //! measured once more after the rescue. Per effect, on a per-directory
 //! filesystem, one walk of the chain (`fstatfs` and `FS_IOC_GETFLAGS` per
 //! level), plus the held parent at each staging point; on an unproven root,
-//! one bounded listing of each directory on the path (two opens per level).
+//! one bounded listing of each directory on the path (two opens per level),
+//! twice for a file.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -194,10 +199,10 @@ pub(crate) enum LivePoint<'a> {
     /// directory removal, a chmod, a link, or a missing parent made for a
     /// write.
     Path,
-    /// A file publish, before it stages. Per-directory: the chain is asked
-    /// as for [`LivePoint::Path`]. Unproven: nothing yet, the path is walked
-    /// at the last staging point, where the directory the publish renames
-    /// into is held.
+    /// A file publish, before the engine makes any missing directory or
+    /// staging file: asked as for [`LivePoint::Path`], and asked again at
+    /// the last staging point, where the directory the publish renames into
+    /// is held.
     BeforeStaging,
     /// The file is staged in `parent`, the directory the publish renames
     /// into; `last` right before that rename.
@@ -235,11 +240,24 @@ pub(crate) fn refuse_live(
         (DestinationCaseRule::PerDirectory, LivePoint::Staged { parent, .. }) => {
             held_parent_rule(parent.name_semantics(), parent_of(rel))
         }
-        (DestinationCaseRule::Unproven, LivePoint::Path) => unproven_chain(authority, rel, None)?,
-        (DestinationCaseRule::Unproven, LivePoint::Staged { parent, last: true }) => {
-            unproven_chain(authority, rel, Some(parent))?
+        (DestinationCaseRule::Unproven, LivePoint::Path | LivePoint::BeforeStaging) => {
+            unproven_chain(authority, rel, None)?
         }
-        (DestinationCaseRule::Unproven, _) => None,
+        (DestinationCaseRule::Unproven, LivePoint::Staged { parent, last: true }) => {
+            // The engine made the file's missing parents and staged it
+            // since the check before staging: say so if it stops here.
+            return match unproven_chain(authority, rel, Some(parent))? {
+                None => Ok(()),
+                Some(refused) => Err(part_way(site, refused, &|| {
+                    format!(
+                        "{}; the staged copy is removed, and a parent directory made for it \
+                         just before, if any, is left in place",
+                        done()
+                    )
+                })),
+            };
+        }
+        (DestinationCaseRule::Unproven, LivePoint::Staged { last: false, .. }) => None,
     };
     match refused {
         None => Ok(()),
@@ -287,9 +305,12 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 /// On an unproven root: walk `rel` from the root through held handles (see
-/// the module docs). `held_parent` is the directory a publish renames into:
-/// the walk must reach it, and its listing is the leaf's. `Err` only when
-/// the held parent is no longer the directory at `rel`'s parent.
+/// the module docs). Without `held_parent` (an effect that goes by path), a
+/// directory that cannot be opened or listed is left to the effect, which
+/// meets the same error. With it (a staged file about to be renamed into
+/// that held directory, which no walk will look at again), the walk must
+/// reach it and list it: anything less refuses (`restore/write-failed`),
+/// since the rename would land wherever that directory now is.
 fn unproven_chain(
     authority: &LiveTreeAuthority,
     rel: &str,
@@ -298,10 +319,20 @@ fn unproven_chain(
     let rooted = authority.rooted();
     let rel = rel.trim_matches('/');
     let components: Vec<&str> = rel.split('/').collect();
-    // A directory that cannot be opened is left to the effect, which meets
-    // the same error.
-    let Ok(mut dir) = rooted.walk_root() else {
-        return Ok(None);
+    // The walk stopped short of the leaf: the effect's own error, or for a
+    // held parent a refusal.
+    let short = |why: String| match held_parent {
+        None => Ok(None),
+        Some(_) => Err(staged_parent_refusal(
+            rel,
+            parent_of(rel),
+            "staged-parent-unconfirmed",
+            &format!("it could not be reached again by its path ({why})"),
+        )),
+    };
+    let mut dir = match rooted.walk_root() {
+        Ok(dir) => dir,
+        Err(error) => return short(error.to_string()),
     };
     let mut at = String::new();
     for (index, name) in components.iter().copied().enumerate() {
@@ -310,7 +341,12 @@ fn unproven_chain(
         let listed: &PlatformDir = match held_parent {
             Some(held) if last => {
                 if !same_dir(held, &dir) {
-                    return Err(parent_moved(rel, &at));
+                    return Err(staged_parent_refusal(
+                        rel,
+                        &at,
+                        "staged-parent-moved",
+                        "it was moved or replaced while the file was written",
+                    ));
                 }
                 held
             }
@@ -325,12 +361,15 @@ fn unproven_chain(
             match rooted.walk_open_dir(&dir, name, &path) {
                 Ok(child) => child,
                 // Not a directory, a mount, permissions: the effect's own.
-                Err(_) => return Ok(None),
+                Err(error) => return short(error.to_string()),
             }
         };
         let names = match rooted.walk_list(listed, &at, LIST_BUDGET) {
             Ok(names) => names,
-            Err(error) => return Ok(case_refusal_of(&error, &at)),
+            Err(error) => match case_refusal_of(&error, &at) {
+                Some(refused) => return Ok(Some(refused)),
+                None => return short(error.to_string()),
+            },
         };
         let key = widest_case_key(name);
         let mut exact = false;
@@ -348,9 +387,10 @@ fn unproven_chain(
         if last {
             return Ok(None);
         }
-        // Missing: made under `dir`, where no other spelling is.
+        // Missing: made under `dir`, where no other spelling is (a held
+        // parent below it cannot be there).
         let Some(child) = opened else {
-            return Ok(None);
+            return short(format!("{path:?} is not there"));
         };
         let again = rooted.walk_open_dir(&dir, name, &path).ok().flatten();
         if !exact || !again.is_some_and(|again| same_dir(&again, &child)) {
@@ -373,20 +413,39 @@ fn same_dir(a: &PlatformDir, b: &PlatformDir) -> bool {
     matches!((a.identity(), b.identity()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The held parent a file was staged in is not the directory at its path
-/// any more: the publish would land somewhere else.
-fn parent_moved(rel: &str, parent: &str) -> CheckpointError {
+/// The held parent a file was staged in is not confirmed to be the
+/// directory at its path any more (`reason`: `staged-parent-moved` or
+/// `staged-parent-unconfirmed`): the publish would land somewhere else.
+/// The write pass passes it through as its own refusal.
+pub(crate) fn staged_parent_refusal(
+    rel: &str,
+    parent: &str,
+    reason: &str,
+    why: &str,
+) -> CheckpointError {
     checkpoint_format::error::refusal(
         "restore/write-failed",
         format!(
-            "refusing to write {rel:?}: the directory {parent:?} it was staged in was moved or \
-             replaced while it was written; nothing was written to {rel:?}"
+            "refusing to write {rel:?}: the directory {parent:?} it was staged in is not \
+             confirmed to be at that path any more: {why}; nothing was written to {rel:?} (the \
+             staged copy is removed)"
         ),
         JsonObject::from([
             ("path", JsonValue::from(rel)),
             ("directory", JsonValue::from(parent)),
+            ("reason", JsonValue::from(reason)),
         ]),
     )
+}
+
+/// Whether `error` is a refusal [`staged_parent_refusal`] made.
+pub(crate) fn is_staged_parent_refusal(error: &CheckpointError) -> bool {
+    error.code == "restore/write-failed"
+        && error
+            .detail
+            .get("reason")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|reason| reason.starts_with("staged-parent-"))
 }
 
 #[cfg(all(test, unix))]

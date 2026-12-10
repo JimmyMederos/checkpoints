@@ -312,8 +312,9 @@ fn a_staged_file_is_checked_once_in_the_held_parent() {
         parent: &held,
         last,
     };
-    // Only the last point asks.
-    assert!(live(&authority, "2026/sub/a.txt", LivePoint::BeforeStaging).is_ok());
+    // Before staging (nothing made yet) and at the last point; not between.
+    let error = live(&authority, "2026/sub/a.txt", LivePoint::BeforeStaging).unwrap_err();
+    assert_eq!(error.code, CODE);
     assert!(live(&authority, "2026/sub/a.txt", staged(false)).is_ok());
     let error = live(&authority, "2026/sub/a.txt", staged(true)).unwrap_err();
     assert_eq!(error.code, CODE);
@@ -324,6 +325,105 @@ fn a_staged_file_is_checked_once_in_the_held_parent() {
     std::fs::rename(base.join("2026/elsewhere"), base.join("2026/sub")).unwrap();
     let error = live(&authority, "2026/sub/a.txt", staged(true)).unwrap_err();
     assert_eq!(error.code, "restore/write-failed", "{}", error.message);
+}
+
+/// Before a file is staged on an unproven root, the whole path is walked:
+/// the engine makes missing parents and stages by path, so an ancestor that
+/// is another spelling now (`2026/sub` removed, `2026/Sub` made) refuses
+/// before any directory or staging file is made in it.
+#[test]
+fn an_unproven_publish_is_walked_before_it_makes_or_stages_anything() {
+    let (_scratch, base) = scratch("live-before-staging", &["2026/Sub", "2026/NewDir"]);
+    let Some(authority) = unproven(&base) else {
+        return;
+    };
+    for rel in ["2026/sub/inner/a.txt", "2026/newdir/a.txt"] {
+        let error = live(&authority, rel, LivePoint::BeforeStaging).unwrap_err();
+        assert_eq!(error.code, CODE, "{rel}: {}", error.message);
+        assert!(
+            error.message.contains("nothing was written"),
+            "{}",
+            error.message
+        );
+    }
+    assert!(live(&authority, "2026/Sub/inner/a.txt", LivePoint::BeforeStaging).is_ok());
+}
+
+/// The rename into a held parent goes by that handle, not by path, so on an
+/// unproven root the walk at the last staging point must reach the held
+/// directory at its path and list it. Anything short of that refuses: the
+/// directory moved away with nothing (or a file, or a link) at its path,
+/// or a directory on the way that cannot be opened.
+#[test]
+fn a_held_parent_the_walk_cannot_reach_again_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_scratch, base) = scratch("live-held-unreached", &["2026/sub"]);
+    let Some(authority) = unproven(&base) else {
+        return;
+    };
+    let rooted = authority.rooted();
+    let held = || {
+        let top = rooted.walk_root().unwrap();
+        let year = rooted.walk_open_dir(&top, "2026", "2026").unwrap().unwrap();
+        rooted
+            .walk_open_dir(&year, "sub", "2026/sub")
+            .unwrap()
+            .unwrap()
+    };
+    let staged = |held: &PlatformDir| {
+        live(
+            &authority,
+            "2026/sub/a.txt",
+            LivePoint::Staged {
+                parent: held,
+                last: true,
+            },
+        )
+    };
+    let refused = |result: Result<(), CheckpointError>, case: &str| {
+        let error = result.expect_err(case);
+        assert_eq!(
+            error.code, "restore/write-failed",
+            "{case}: {}",
+            error.message
+        );
+        assert_eq!(
+            error.detail.get("directory").and_then(JsonValue::as_str),
+            Some("2026/sub"),
+            "{case}"
+        );
+        assert!(
+            crate::casefold_exec::is_staged_parent_refusal(&error),
+            "{case}"
+        );
+    };
+    let sub = base.join("2026/sub");
+    let moved = base.join("2026/moved");
+    // Moved away, nothing at its path.
+    let parent = held();
+    std::fs::rename(&sub, &moved).unwrap();
+    refused(staged(&parent), "moved");
+    // A file, then a link, at its path.
+    std::fs::write(&sub, b"x").unwrap();
+    refused(staged(&parent), "a file at its path");
+    std::fs::remove_file(&sub).unwrap();
+    std::os::unix::fs::symlink("moved", &sub).unwrap();
+    refused(staged(&parent), "a link at its path");
+    std::fs::remove_file(&sub).unwrap();
+    std::fs::rename(&moved, &sub).unwrap();
+    assert!(staged(&parent).is_ok());
+    // A directory on the way that cannot be opened.
+    let year = base.join("2026");
+    std::fs::set_permissions(&year, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = std::fs::read_dir(&year).is_err();
+    let result = staged(&parent);
+    std::fs::set_permissions(&year, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if locked {
+        refused(result, "an ancestor that cannot be opened");
+    }
+    // By path (no held parent) the same states are the effect's own.
+    std::fs::rename(&sub, &moved).unwrap();
+    assert!(live(&authority, "2026/sub/a.txt", LivePoint::Path).is_ok());
 }
 
 /// A directory that cannot be listed or opened on an unproven root is not a
