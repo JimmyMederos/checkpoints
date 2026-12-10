@@ -16,7 +16,7 @@ that did not record one. Release builds record it.
 | 0 | ok | the verb did what it was asked; `verify` INTACT; `prove` PROVED |
 | 1 | refused | a typed refusal (`head/missing`, `cli/no-project`, `ws/reclaim-needs-yes`, ...); `verify` DAMAGED; `prove` NOT PROVED |
 | 2 | usage error | unknown command, unknown flag, a flag with no value, wrong arguments (`cli/usage`) |
-| 3 | cannot tell | `verify`/`prove`/`ws status`/`ws list` could not read something; `ws/cannot-tell` |
+| 3 | cannot tell | A check could not determine integrity, or the store, head, or record uses an unsupported schema |
 | 4 | store busy | `lock/timeout`: another writer held the store lock for the whole `--lock-timeout` (default 30 s; `0` = do not wait; `CKPT_LOCK_TIMEOUT`). Nothing was changed; run the command again. Retryable, unlike 1. |
 
 A usage error (2) touches nothing. A refusal (1) is decided before the first
@@ -38,8 +38,8 @@ Exit 2, a usage error: `cli/usage`, `cli/flag-missing-value`,
 <!-- /exit-codes -->
 
 <!-- exit-codes: 3 -->
-Exit 3, cannot tell: `files/mount-table-unreadable`, `store/config-unreadable`,
-`prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
+Exit 3 covers `files/mount-table-unreadable`, `store/config-unreadable`,
+`verify/unknown-store-schema`, `prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
 `ws/marker-unreadable`, `ws/path-unreadable`, `ws/policy-unreadable`.
 <!-- /exit-codes -->
 
@@ -255,7 +255,9 @@ and `ckpt show`.
   goes ahead if the head passes the usual guards.
 - **`verify`** checks records, heads, `current-head.json`, the journal, every
   referenced object, and pack files, answering INTACT (exit 0), DAMAGED (exit 1),
-  or CANNOT TELL (exit 3) without modifying the store. For `current-head.json`,
+  CANNOT TELL (exit 3), or UNKNOWN SCHEMA (exit 3) without modifying the store.
+  An unsupported head or record schema is listed as `unknown-schema`. Confirmed
+  damage still sets the overall verdict to DAMAGED. For `current-head.json`,
   absence is fine; invalid UTF-8, malformed JSON, or a non-object / missing string
   `name` reports DAMAGED (`current-head-readable`, naming `current-head.json`);
   an I/O or read-budget error reports CANNOT TELL. For packs under `objects/pack/`,
@@ -603,10 +605,10 @@ nothing it writes can end up under an old reading.
 
 ## Corrupt or missing `store.json`
 
-Inside an existing `.checkpoints`, a `store.json` that is missing, not valid JSON,
-or not a JSON object makes **every verb** refuse `store/config-unreadable`, exit 3
-(cannot tell), naming the file and saying to restore it from a backup or from a
-copy of the store. This includes `init`: it writes a new config only over a store
+Inside an existing `.checkpoints`, a missing or malformed `store.json` makes
+`verify` refuse `verify/damaged-store-config` (exit 1). Other verbs refuse
+`store/config-unreadable` (exit 3). The refusal identifies the file. Restore
+it from a backup or another copy of the store. `init` writes a new config over a store
 directory that holds nothing but what a half-finished `init` of its own leaves
 (the working directories empty, scratch files in `tmp/`, its own lock files).
 Anything else, such as records, heads, objects, a journal, workspaces or an

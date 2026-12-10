@@ -916,10 +916,9 @@ restored: --move-back returns it. Rerun to finish a restore that stopped.",
         usage: &["ckpt verify [--quick] [--key-file <path>]"],
         about: "\
 Reads every record, every head and every object either references, hashes
-the bytes again, and reports what it found. Three answers, never two:
-INTACT, DAMAGED, CANNOT TELL. --quick checks presence only and can never
-print INTACT; an object it did not read is reported as cannot-tell. Writes
-nothing.",
+the bytes again, and reports INTACT, DAMAGED, CANNOT TELL, or UNKNOWN SCHEMA.
+--quick checks presence only. Objects it did not read count as cannot-tell.
+Writes nothing.",
         flags: &[
             ("--quick", "check presence only (cannot say INTACT)"),
             (
@@ -927,7 +926,7 @@ nothing.",
                 "key for opening sealed environment values (or CHECKPOINT_ENV_KEY)",
             ),
         ],
-        exit: "0 INTACT, 1 DAMAGED, 3 CANNOT TELL.",
+        exit: "0 INTACT, 1 DAMAGED, 3 CANNOT TELL or UNKNOWN SCHEMA.",
         examples: &["ckpt verify", "ckpt verify --quick"],
     },
     Verb {

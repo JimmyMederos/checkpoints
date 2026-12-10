@@ -416,7 +416,18 @@ pub(crate) fn prune(
         // there (a crash after it, before removal finished) is not repeated:
         // the ledger is append-only and one row per run.
         if !ledgered.contains(run) {
-            append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now))?;
+            if let Err(error) =
+                append_row(authority, OVERFLOW_LEDGER, ledger_row(run, &summary, now))
+            {
+                if error.code == "fs/budget-exceeded" {
+                    outcome.skipped.push(PruneSkip {
+                        run: run.to_string(),
+                        reason: "overflow-budget",
+                    });
+                    continue;
+                }
+                return Err(error);
+            }
         }
         crate::seam::crash_point("gc:overflow-row-written-run-unremoved");
         remove_run(authority, run, files)?;

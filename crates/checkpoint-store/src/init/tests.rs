@@ -63,6 +63,42 @@ fn double_init_returns_the_same_config_bytes() {
     assert_eq!(second.store.root_id(), Some("root"));
 }
 
+/// A store written by a future schema is refused before init creates any
+/// layout entry inside it, even when that future layout has a regular file
+/// where this schema expects a directory.
+#[test]
+fn init_refuses_a_future_store_without_touching_it() {
+    let root = TempRoot::new("future");
+    std::fs::create_dir_all(root.path()).unwrap();
+    std::fs::write(
+        root.path().join(STORE_FILE),
+        r#"{"schema_version":"3.0","project":{"id":"proj"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.path().join("objects"), b"v3 single-file layout").unwrap();
+    let before = {
+        let mut names: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let Err(err) = init_store(root.path(), "proj", "root", || FIXED_MS) else {
+        panic!("init must refuse a future store");
+    };
+    assert_eq!(err.code, "store/unknown-schema-major", "{err:?}");
+
+    let mut after: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    after.sort();
+    assert_eq!(after, before);
+    assert!(root.path().join("objects").is_file());
+}
+
 /// Persisted-bytes claim: the config on disk is the canonical form of the
 /// pinned field set, stamped with integrity over config − ["integrity"],
 /// independently recomputed here.

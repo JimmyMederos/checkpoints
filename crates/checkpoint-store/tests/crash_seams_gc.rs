@@ -2,6 +2,9 @@
 //! killed by the production crash protocol; the parent inspects the durable
 //! prefix through a cold reopen and then proves a fresh re-mark can resume.
 
+#[path = "gc/bounded_pack_crash.rs"]
+mod bounded_pack_crash;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -979,6 +982,7 @@ fn main() {
         }
     }
     pack_provenance_case();
+    bounded_pack_crash::run();
     hardlink::hard_linked_crash_provenance_case();
     println!("ok - all GC crash prefixes and cold resumes are truthful");
 }
