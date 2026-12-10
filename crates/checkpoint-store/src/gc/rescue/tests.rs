@@ -152,7 +152,7 @@ fn head_close_admits_what_fits_and_later_runs_make_progress() {
         &reader,
         "budget-1",
         &planned,
-        now,
+        now(),
         ByteBudget::custom("gc-receipt", first_decision as u64),
     )
     .err()
@@ -169,7 +169,7 @@ fn head_close_admits_what_fits_and_later_runs_make_progress() {
         &reader,
         "budget-1",
         &planned,
-        now,
+        now(),
         ByteBudget::custom("gc-receipt", first_cost),
     )
     .unwrap();
@@ -195,7 +195,7 @@ fn head_close_admits_what_fits_and_later_runs_make_progress() {
         &reader,
         "budget-2",
         &replanned,
-        now,
+        now(),
         ByteBudget::custom("gc-receipt", first_cost.max(second_cost)),
     )
     .unwrap();
