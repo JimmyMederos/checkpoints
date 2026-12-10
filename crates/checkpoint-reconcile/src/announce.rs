@@ -454,6 +454,27 @@ fn first_twelve(s: &str) -> String {
     s.chars().take(12).collect()
 }
 
+/// The directories a run kept although its announcement said it would remove
+/// them (`ExecuteOutcome::kept_dirs`: each with a refusal code, or
+/// `protected boundary`), one line each, for the result screen.
+pub fn render_kept_by_run(kept: &[(String, String)]) -> Vec<String> {
+    kept.iter()
+        .map(|(dir, reason)| {
+            let why = match reason.as_str() {
+                crate::casefold_guard::CODE => format!(
+                    "the case rule above it changed during this restore (a directory started \
+                     folding names, or another spelling appeared; see {}); remove it by hand \
+                     if you want it gone",
+                    crate::casefold_guard::TRACKING_ISSUE
+                ),
+                "protected boundary" => "it is inside a protected boundary".to_string(),
+                code => format!("it could not be removed ({code})"),
+            };
+            format!("kept {dir}/ — not removed: {why}")
+        })
+        .collect()
+}
+
 /// One human sentence per line — §1a heavy-verb style: consequence before
 /// consent. Faithful port of renderAnnouncement:
 /// EVERY safety-relevant field renders or the model is lying.

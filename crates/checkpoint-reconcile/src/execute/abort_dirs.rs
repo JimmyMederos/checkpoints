@@ -415,17 +415,20 @@ pub(crate) fn phase_remove_blocking_dirs(
             return Err(error);
         }
         // THE CASE RULE, ASKED AT THE RMDIR (W24), as at every unlink.
-        crate::casefold_exec::refuse_live_effect(
-            site.authority,
+        crate::casefold_exec::refuse_live(
+            &crate::casefold_exec::LiveSite {
+                authority: site.authority,
+                resolve_with: &site.resolve_with,
+                recover: intent.map(|intent| (intent, site.control_dir)),
+            },
             dir,
+            crate::casefold_exec::LivePoint::Path,
             &|| {
                 format!(
                     "the paths this abort deletes are deleted; {dir:?} and the entry it replaced \
                      are as they were"
                 )
             },
-            &site.resolve_with,
-            intent.map(|intent| (intent, site.control_dir)),
         )?;
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {

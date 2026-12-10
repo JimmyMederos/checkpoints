@@ -127,7 +127,7 @@ pub(crate) fn phase_write_pass(
                 path: destination.to_string(),
                 target: target.clone(),
             };
-            let mut live = live_case_check(site, intent, destination, false);
+            let mut live = live_case_check(site, intent, destination, Guarded::Link);
             paths.apply_write(rel, &effect, |before_effect| {
                 let before_effect = match before_effect {
                     Some(check) => Some(shorten(check)),
@@ -258,12 +258,11 @@ fn guard_write(
         // THE CASE RULE, ASKED BEFORE A PARENT IS MADE (W24): a `+F`
         // directory would turn a new `Sub` into an existing `sub`.
         &|parent| {
-            crate::casefold_exec::refuse_live_effect(
-                site.authority,
+            crate::casefold_exec::refuse_live(
+                &live_site(site, intent),
                 rel,
+                crate::casefold_exec::LivePoint::Path,
                 &|| crate::casefold_exec::effect_done(rel, false),
-                &site.resolve_with,
-                Some((intent, site.control_dir)),
             )?;
             paths.ensure_parents(parent)
         },
@@ -293,44 +292,57 @@ fn guard_write(
     }
 }
 
-/// THE CASE RULE, ASKED AT THE EFFECT (W24), on a per-directory
-/// filesystem: the engine calls this right before it chmods, links or
-/// publishes `rel` (after its pause window), and the chain from the root is
-/// walked again through held handles; for a file, the held parent itself is
-/// asked once more at each staging point, just before the rename. Only
-/// paths that are actually changed are asked: a file that already matches
-/// never reaches an effect. `None` where no directory has its own rule.
+/// What a live case-rule refusal in the write pass can say about the run.
+fn live_site<'a>(
+    site: &'a Site<'_>,
+    intent: &'a RestoreIntent,
+) -> crate::casefold_exec::LiveSite<'a> {
+    crate::casefold_exec::LiveSite {
+        authority: site.authority,
+        resolve_with: &site.resolve_with,
+        recover: Some((intent, site.control_dir)),
+    }
+}
+
+/// The effect a live check guards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guarded {
+    File,
+    Chmod,
+    Link,
+}
+
+/// THE CASE RULE, ASKED AT THE EFFECT (W24): the engine calls this right
+/// before it chmods, links or publishes `rel` (after its pause window), and
+/// for a file at each staging point before the rename; each point is
+/// [`crate::casefold_exec::refuse_live`]'s. Only paths that are actually
+/// changed are asked: a file that already matches never reaches an effect.
+/// `None` where no directory has its own rule.
 fn live_case_check<'c>(
     site: &'c Site<'_>,
     intent: &'c RestoreIntent,
     rel: &'c str,
-    mode: bool,
+    guarded: Guarded,
 ) -> Option<
     impl FnMut(DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>) -> Result<(), CheckpointError>
         + 'c,
 > {
-    use checkpoint_fs::backend::DirHandle;
-    let recover = Some((intent, site.control_dir));
-    let done = move || crate::casefold_exec::effect_done(rel, mode);
+    use crate::casefold_exec::LivePoint;
+    let live = live_site(site, intent);
+    let done = move || crate::casefold_exec::effect_done(rel, guarded == Guarded::Chmod);
     crate::casefold_exec::checked_live(site.authority).then_some({
-        move |point: DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>| match point {
-            DestinationCheckPoint::BeforeEffect => crate::casefold_exec::refuse_live_effect(
-                site.authority,
-                rel,
-                &done,
-                &site.resolve_with,
-                recover,
-            ),
-            DestinationCheckPoint::Staging(parent, _, _) => {
-                crate::casefold_exec::refuse_live_held_parent(
-                    site.authority,
-                    parent.name_semantics(),
-                    rel,
-                    &done,
-                    &site.resolve_with,
-                    recover,
-                )
-            }
+        move |point: DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>| {
+            let point = match point {
+                DestinationCheckPoint::BeforeEffect if guarded == Guarded::File => {
+                    LivePoint::BeforeStaging
+                }
+                DestinationCheckPoint::BeforeEffect => LivePoint::Path,
+                DestinationCheckPoint::Staging(parent, _, phase) => LivePoint::Staged {
+                    parent,
+                    last: matches!(phase, checkpoint_fs::WriteStagingPhase::BeforeReplace),
+                },
+            };
+            crate::casefold_exec::refuse_live(&live, rel, point, &done)
         }
     })
 }
@@ -481,7 +493,7 @@ fn write_one_file(
                     path: rel.to_string(),
                     mode: mode.unwrap_or(0o644),
                 };
-                let mut live = live_case_check(site, intent, rel, true);
+                let mut live = live_case_check(site, intent, rel, Guarded::Chmod);
                 paths.apply_write(entry.path(), &effect, |before_effect| {
                     let before_effect = match before_effect {
                         Some(check) => Some(shorten(check)),
@@ -526,7 +538,7 @@ fn write_one_file(
         claimed_size: Some(*size),
         claimed_mode: *mode,
     };
-    let mut live = live_case_check(site, intent, rel, false);
+    let mut live = live_case_check(site, intent, rel, Guarded::File);
     paths.apply_write(entry.path(), &effect, |before_effect| {
         let before_effect = match before_effect {
             Some(check) => Some(shorten(check)),

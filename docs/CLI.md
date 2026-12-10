@@ -339,7 +339,9 @@ and `ckpt show`.
   rewrites every file after an unconfirmed durability barrier, counts. A
   directory switched to `+F` while the restore runs stops it before the next
   delete, write, chmod or directory removal there (an emptied directory is
-  kept instead); the rescue is kept. The message names the directory, says
+  kept instead and reported: a `kept <dir>/ — not removed: …` line, and in
+  `--json` the directory moves from the announcement's emptied list to its
+  kept list as `{path, reason}`); the rescue is kept. The message names the directory, says
   what was already changed, and how to release an interrupted record by hand
   when its `--continue` and `--abort` are refused for the same reason. Where
   the root's case rule cannot be confirmed (NFS, 9p, an xfs `ascii-ci` or
@@ -351,9 +353,12 @@ and `ckpt show`.
   either form), `ß`/`SS`, ligatures (`ﬁ`/`fi`) and dotted `İ`. Its hint
   suggests renaming one spelling or using `take` on fewer paths. Only paths
   the restore changes are judged, so a plan with no changes, or with changes
-  elsewhere, is not refused. On such a root each change also lists its
-  directory just before it lands and stops if another spelling of the name
-  appeared since planning. Whole volumes that are case-insensitive (NTFS,
+  elsewhere, is not refused. On such a root each change also lists every
+  directory on its path just before it lands and stops if another spelling
+  of the name, or of a directory above it, appeared since planning (a
+  directory too large to list, more than 1 Mi names, refuses with reason
+  `directory-too-large`). A directory on the way that cannot be opened is
+  not a case rule: the restore fails with that error under its own code. Whole volumes that are case-insensitive (NTFS,
   FAT, exFAT, SMB) or case-sensitive (btrfs, ext4 without `+F` directories)
   and APFS are not affected.
 - **macOS restore destinations.** `load` and `restore-files` require an

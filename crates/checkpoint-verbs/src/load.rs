@@ -126,6 +126,9 @@ pub struct LoadOutcome {
     pub lines: Vec<String>,
     pub announcement: Option<Announcement>,
     pub assessment: Option<Assessment>,
+    /// Directories the run kept although the announcement said it would
+    /// remove them, each with why (`ExecuteOutcome::kept_dirs`).
+    pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
     pub rescue_head: Option<String>,
     /// Exact executor summary for the restored success path.
@@ -491,6 +494,7 @@ where
                 ],
                 announcement: None,
                 assessment: None,
+                kept_dirs: Vec::new(),
                 rescue_ref: None,
                 rescue_head: None,
                 summary: None,
@@ -544,6 +548,7 @@ where
             lines: vec![],
             announcement: None,
             assessment: None,
+            kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
             summary: None,
@@ -641,6 +646,7 @@ where
             lines,
             announcement: Some(announcement),
             assessment: Some(assessment),
+            kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
             summary: None,
@@ -801,6 +807,7 @@ where
         )],
         announcement: Some(announcement),
         assessment: Some(assessment),
+        kept_dirs: executed.kept_dirs.clone(),
         rescue_ref,
         rescue_head: executed.rescue_head,
         summary: Some(summary),

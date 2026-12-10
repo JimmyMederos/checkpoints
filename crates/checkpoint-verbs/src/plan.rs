@@ -386,6 +386,14 @@ pub(crate) fn plan_restore(
     // Absolute boundary inputs become ROOT-RELATIVE prefixes.
     let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
     policy.accept_different_root = accept_different_root;
+    // The way out by hand of the interrupted restore this run continues or
+    // aborts, for a case-rule refusal below.
+    let by_hand = match &selection {
+        RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
+            run.by_hand.clone()
+        }
+        RestoreSelection::Explicit(_) => None,
+    };
     let (logical_scope, effective_scope, undo_record, abort_run) = match selection {
         RestoreSelection::Explicit(scope) => {
             let logical = scope.or_else(|| manifest.scope().map(<[String]>::to_vec));
@@ -482,6 +490,7 @@ pub(crate) fn plan_restore(
     let rp = plan_reconcile_with_scoped_undo(&manifest, &observation, &policy, &undo_paths)?;
     // Before consent, rescue or any change: a restore whose outcome would
     // depend on per-directory or unconfirmed case folding is refused (#136).
+    // A `--continue` or `--abort` refused here names the way out by hand.
     checkpoint_reconcile::casefold_guard::refuse_unsupported_case_rule(
         authority,
         &rp.effects,
@@ -489,7 +498,10 @@ pub(crate) fn plan_restore(
         policy.scope.as_deref(),
         &manifest,
         &observation,
-    )?;
+    )
+    .map_err(|error| {
+        checkpoint_reconcile::casefold_guard::attach_by_hand(error, by_hand.as_deref())
+    })?;
 
     // ENTRIES LAW: strict parse of every row of the EFFECTIVE selection of
     // the raw payload — never derived from effects, so chmod repair keeps

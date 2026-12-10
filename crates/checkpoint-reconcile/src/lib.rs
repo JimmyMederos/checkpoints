@@ -611,10 +611,11 @@ impl LiveTreeAuthority {
                 {
                     ChainCaseRule::Blocked(dir.to_string())
                 }
-                // The held root cannot be asked: nothing below it can be.
+                // The held root cannot be asked: nothing below it can be,
+                // and the effect meets the same error.
                 DirSemanticsProbe::NotDir
                 | DirSemanticsProbe::Unreadable
-                | DirSemanticsProbe::MountBoundary => ChainCaseRule::Unknown(dir.to_string()),
+                | DirSemanticsProbe::MountBoundary => ChainCaseRule::Blocked(dir.to_string()),
             };
             true
         });

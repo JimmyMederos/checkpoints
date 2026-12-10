@@ -76,6 +76,9 @@ pub struct TakeOutcome {
     pub lines: Vec<String>,
     pub announcement: Option<Announcement>,
     pub assessment: Option<Assessment>,
+    /// Directories the run kept although the announcement said it would
+    /// remove them, each with why (`ExecuteOutcome::kept_dirs`).
+    pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
     pub rescue_head: Option<String>,
     pub written: usize,
@@ -392,7 +395,10 @@ pub fn take_from_store(
             floor_paths.clone(),
             RestoreSelection::Explicit(Some(selectors.clone())),
             accept_different_root,
-        )?;
+        )
+        .map_err(|error| {
+            checkpoint_reconcile::casefold_guard::attach_by_hand(error, run.by_hand.as_deref())
+        })?;
         (authority, selection, planned)
     };
 
@@ -487,6 +493,7 @@ pub fn take_from_store(
             lines,
             announcement: Some(announcement),
             assessment: Some(assessment),
+            kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
             written: 0,
@@ -610,6 +617,9 @@ pub fn take_from_store(
             "-- {row} is here and NOT in that checkpoint — left alone (`restore-files` is the verb that makes a whole tree match)"
         ));
     }
+    lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
+        &taken.kept_dirs,
+    ));
     let summary = JsonObject::from([
         ("deleted", JsonValue::Int(taken.deleted.len() as i64)),
         ("skipped", JsonValue::Int(taken.skipped.len() as i64)),
@@ -661,6 +671,7 @@ pub fn take_from_store(
         lines,
         announcement: Some(announcement),
         assessment: Some(assessment),
+        kept_dirs: taken.kept_dirs.clone(),
         rescue_ref,
         rescue_head: taken.rescue_head,
         written: taken.written.len(),

@@ -13,9 +13,9 @@ pub(super) fn phase_dry_run(
     plan: &RestorePlan,
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
-    clear_blocking_dirs: bool,
-    prune_dirs: bool,
+    (clear_blocking_dirs, prune_dirs): (bool, bool),
     rewrite_files: bool,
+    by_hand: Option<&str>,
 ) -> Result<ExecuteOutcome, CheckpointError> {
     // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
     // Returns before any requirement only a destructive run has — no
@@ -32,14 +32,13 @@ pub(super) fn phase_dry_run(
     // The rehearsal refuses what the real run would: a plan nobody can run is
     // not printed as if it could be.
     preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
-    crate::casefold_exec::refuse_for_execution(
+    super::case_rule::refuse_measured(
         authority,
-        &crate::casefold_exec::PlannedChanges::of(plan, &announcement, &skipped_writes).with(
-            &mode_repairs,
-            &blocking_dirs.dirs_to_remove,
-            rewrite_files,
-        ),
-        None,
+        plan,
+        &skipped_writes,
+        (&announcement, &blocking_dirs.dirs_to_remove, &mode_repairs),
+        rewrite_files,
+        by_hand,
     )?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     Ok(ExecuteOutcome {

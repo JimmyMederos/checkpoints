@@ -205,6 +205,27 @@ fn the_execute_time_check_counts_everything_the_executor_changes() {
     ));
 }
 
+fn live(
+    authority: &LiveTreeAuthority,
+    rel: &str,
+    point: LivePoint<'_>,
+) -> Result<(), CheckpointError> {
+    refuse_live(
+        &LiveSite {
+            authority,
+            resolve_with: "Run it again.",
+            recover: None,
+        },
+        rel,
+        point,
+        &|| "nothing was written".to_string(),
+    )
+}
+
+fn reason(error: &CheckpointError) -> Option<&str> {
+    error.detail.get("reason").and_then(JsonValue::as_str)
+}
+
 /// The live check at each effect on an unproven root lists the parent for
 /// another spelling of the name, as it is now.
 #[test]
@@ -214,27 +235,140 @@ fn the_live_check_finds_another_spelling_beside_the_target_on_an_unproven_root()
         return;
     };
     std::fs::write(base.join("2026/b.txt"), b"x").unwrap();
-    let done = || "nothing was written".to_string();
-    assert!(refuse_live_effect(&authority, "2026/a.txt", &done, "Run it again.", None).is_ok());
-    assert!(refuse_live_effect(&authority, "new/a.txt", &done, "Run it again.", None).is_ok());
+    assert!(live(&authority, "2026/a.txt", LivePoint::Path).is_ok());
+    assert!(live(&authority, "new/a.txt", LivePoint::Path).is_ok());
     // A two-step rename (`a.txt` -> tmp -> `A.txt`) after planning.
     std::fs::write(base.join("2026/A.txt"), b"x").unwrap();
-    let error =
-        refuse_live_effect(&authority, "2026/a.txt", &done, "Run it again.", None).unwrap_err();
+    let error = live(&authority, "2026/a.txt", LivePoint::Path).unwrap_err();
     assert_eq!(error.code, CODE);
-    assert_eq!(
-        error.detail.get("reason").and_then(JsonValue::as_str),
-        Some("case-folding-unproven")
-    );
+    assert_eq!(reason(&error), Some("case-folding-unproven"));
     assert!(
         error.message.contains("stopped part way"),
         "{}",
         error.message
     );
     // The exact name itself is no variant; a Unicode variant is.
-    assert!(refuse_live_effect(&authority, "2026/A.txt", &done, "x", None).is_ok());
+    assert!(live(&authority, "2026/A.txt", LivePoint::Path).is_ok());
     std::fs::write(base.join("2026/Stra\u{df}e"), b"x").unwrap();
-    assert!(refuse_live_effect(&authority, "2026/STRASSE", &done, "x", None).is_err());
+    assert!(live(&authority, "2026/STRASSE", LivePoint::Path).is_err());
+}
+
+/// Every directory on the way is asked, not only the leaf's: an ancestor
+/// renamed in two steps after planning (`2026/sub` -> tmp -> `2026/Sub`),
+/// which a folding lookup would silently open, refuses each effect under it;
+/// and a parent about to be made (`2026/newdir`) refuses when another
+/// spelling of it (`2026/NewDir`) exists, the nearest existing directory
+/// being listed for it.
+#[test]
+fn the_unproven_live_check_walks_every_ancestor_and_the_parents_it_makes() {
+    let (_scratch, base) = scratch("live-ancestors", &["2026/sub/deep"]);
+    let Some(authority) = unproven(&base) else {
+        return;
+    };
+    std::fs::write(base.join("2026/sub/deep/a.txt"), b"x").unwrap();
+    assert!(live(&authority, "2026/sub/deep/a.txt", LivePoint::Path).is_ok());
+    assert!(live(&authority, "2026/sub/deep", LivePoint::Path).is_ok());
+    std::fs::rename(base.join("2026/sub"), base.join("2026/tmp")).unwrap();
+    std::fs::rename(base.join("2026/tmp"), base.join("2026/Sub")).unwrap();
+    for rel in [
+        "2026/sub/deep/a.txt",
+        "2026/sub/deep",
+        "2026/sub/deep/new.txt",
+    ] {
+        let error = live(&authority, rel, LivePoint::Path).unwrap_err();
+        assert_eq!(error.code, CODE, "{rel}: {}", error.message);
+        assert_eq!(
+            error.detail.get("directory").and_then(JsonValue::as_str),
+            Some("2026"),
+            "{rel}"
+        );
+    }
+    // A missing parent: the nearest existing directory is listed for it.
+    std::fs::create_dir(base.join("2026/NewDir")).unwrap();
+    let error = live(&authority, "2026/newdir/inner/a.txt", LivePoint::Path).unwrap_err();
+    assert_eq!(error.code, CODE, "{}", error.message);
+    assert!(live(&authority, "2026/other/inner/a.txt", LivePoint::Path).is_ok());
+}
+
+/// A file's leaf is listed once, at the last staging point, in the very
+/// directory the publish renames into; earlier points list nothing. If that
+/// directory is no longer the one at the path, the publish is refused as a
+/// write failure, not a case rule.
+#[test]
+fn a_staged_file_is_checked_once_in_the_held_parent() {
+    let (_scratch, base) = scratch("live-staged", &["2026/sub", "2026/elsewhere"]);
+    let Some(authority) = unproven(&base) else {
+        return;
+    };
+    let rooted = authority.rooted();
+    let top = rooted.walk_root().unwrap();
+    let year = rooted.walk_open_dir(&top, "2026", "2026").unwrap().unwrap();
+    let held = rooted
+        .walk_open_dir(&year, "sub", "2026/sub")
+        .unwrap()
+        .unwrap();
+    std::fs::write(base.join("2026/sub/A.txt"), b"x").unwrap();
+    let staged = |last| LivePoint::Staged {
+        parent: &held,
+        last,
+    };
+    // Only the last point asks.
+    assert!(live(&authority, "2026/sub/a.txt", LivePoint::BeforeStaging).is_ok());
+    assert!(live(&authority, "2026/sub/a.txt", staged(false)).is_ok());
+    let error = live(&authority, "2026/sub/a.txt", staged(true)).unwrap_err();
+    assert_eq!(error.code, CODE);
+    std::fs::remove_file(base.join("2026/sub/A.txt")).unwrap();
+    assert!(live(&authority, "2026/sub/a.txt", staged(true)).is_ok());
+    // The held parent moved aside, another directory put at its path.
+    std::fs::rename(base.join("2026/sub"), base.join("2026/moved")).unwrap();
+    std::fs::rename(base.join("2026/elsewhere"), base.join("2026/sub")).unwrap();
+    let error = live(&authority, "2026/sub/a.txt", staged(true)).unwrap_err();
+    assert_eq!(error.code, "restore/write-failed", "{}", error.message);
+}
+
+/// A directory that cannot be listed or opened on an unproven root is not a
+/// case rule either, at the effect or before consent: the effect meets the
+/// same error. Only a listing past its budget is refused, as too large to
+/// check, and never as a flag query that failed.
+#[test]
+fn an_unproven_root_maps_listing_errors_like_every_other_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_scratch, base) = scratch("unproven-locked", &["2026/locked/inner"]);
+    let Some(authority) = unproven(&base) else {
+        return;
+    };
+    std::fs::set_permissions(
+        base.join("2026/locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    if std::fs::read_dir(base.join("2026/locked")).is_ok() {
+        return; // root reads through any mode
+    }
+    let at_effect = live(&authority, "2026/locked/inner/a.txt", LivePoint::Path);
+    let before_consent = check_live(&authority, &["2026/locked/inner/a.txt"], &[], vec![]);
+    std::fs::set_permissions(
+        base.join("2026/locked"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(at_effect.is_ok(), "{at_effect:?}");
+    assert!(before_consent.is_ok(), "{before_consent:?}");
+    let budget = checkpoint_format::error::refusal(
+        "fs/budget-exceeded",
+        "too many entries",
+        checkpoint_format::JsonObject::new(),
+    );
+    let refused = case_refusal_of(&budget, "2026/big").expect("a budget refuses");
+    let error = refused.to_error(std::path::Path::new("/root"));
+    assert_eq!(reason(&error), Some("directory-too-large"));
+    assert!(!error.message.contains("flag"), "{}", error.message);
+    let denied = checkpoint_format::error::refusal(
+        "EACCES",
+        "permission denied",
+        checkpoint_format::JsonObject::new(),
+    );
+    assert!(case_refusal_of(&denied, "2026/locked").is_none());
 }
 
 /// A directory that cannot be opened (permissions) on the way to an effect
@@ -249,8 +383,32 @@ fn a_permission_error_on_the_way_is_not_a_case_rule() {
     if std::fs::read_dir(base.join("locked")).is_ok() {
         return; // root reads through any mode
     }
-    let done = || "nothing was written".to_string();
-    let outcome = refuse_live_effect(&authority, "locked/inner/a.txt", &done, "x", None);
+    let outcome = live(&authority, "locked/inner/a.txt", LivePoint::Path);
     std::fs::set_permissions(base.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+/// A superseding run's refusal names the way out by hand, once, and only a
+/// case-rule refusal does.
+#[test]
+fn the_by_hand_way_out_is_attached_once_and_only_to_case_refusals() {
+    let refused =
+        CaseRuleRefusal::FoldingDirectory("box".into()).to_error(std::path::Path::new("/r"));
+    let attached = attach_by_hand(refused, Some("By hand: rename the record."));
+    assert_eq!(
+        attached.detail.get("recover").and_then(JsonValue::as_str),
+        Some("By hand: rename the record.")
+    );
+    assert!(attached.message.contains("By hand"), "{}", attached.message);
+    let twice = attach_by_hand(attached.clone(), Some("By hand: rename the record."));
+    assert_eq!(twice.message, attached.message);
+    let other = checkpoint_format::error::refusal(
+        "restore/unlink-failed",
+        "nope",
+        checkpoint_format::JsonObject::new(),
+    );
+    assert!(attach_by_hand(other, Some("By hand"))
+        .detail
+        .get("recover")
+        .is_none());
 }

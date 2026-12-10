@@ -119,7 +119,8 @@ fn a_folding_root_refuses_on_a_per_directory_filesystem() {
     );
     assert_eq!(tree.asked, [""], "the root is asked live, first");
 
-    // A top-level change, and a root that cannot be asked.
+    // A top-level change, and a root that cannot be asked (left to the
+    // effect, which meets the same error: never called a case rule).
     let mut tree = FakeTree::new(&[""]);
     assert_eq!(
         run(
@@ -145,7 +146,7 @@ fn a_folding_root_refuses_on_a_per_directory_filesystem() {
                 &[],
                 &mut tree,
             ),
-            Err(CaseRuleRefusal::UnreadableDirectory(String::new()))
+            Ok(())
         );
     }
 

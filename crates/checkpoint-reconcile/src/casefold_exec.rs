@@ -1,44 +1,59 @@
 //! The case-rule guard inside the executor (W24, issue #136): the checks
 //! [`crate::casefold_guard`] makes while a restore is planned, made again
 //! against what the executor is about to do, and made live at each effect.
+//! One builder and one check for the whole execution set, one live check for
+//! every effect, one error mapping for both.
 //!
-//! - Before consent, rescue or any change ([`refuse_for_execution`]): every
-//!   path the execute-time announcement creates, overwrites, relinks, chmods
-//!   or deletes, every directory it empties or clears, every write it could
-//!   not place, every planned delete (gone ones included: the husk pass
-//!   still removes their emptied parents), and every entry when the pass
-//!   rewrites them all. Only paths that change count, on every rule: a plan
-//!   that changes nothing is never refused.
-//! - After the rescue, before the intent is recorded
-//!   ([`refuse_changed_since_measurement`]), on a per-directory filesystem:
-//!   files in a directory that folds now are measured again, so one edited
-//!   or removed since the first measurement refuses while nothing is
-//!   recorded (instead of part way, with an intent `--continue` and
-//!   `--abort` would meet the same refusal on).
-//! - At each effect ([`refuse_live_effect`]): right before a publish, link,
-//!   chmod, unlink or directory removal, the path's directories are asked
-//!   again (per-directory: the chain through held handles; unproven: the
-//!   parent is listed for another spelling under
-//!   [`checkpoint_fs::apfs::widest_case_key`]). A refusal there says what
-//!   was already changed and how to finish or undo it, by hand too.
+//! - The execution set ([`refuse_for_execution`]): every path the
+//!   execute-time announcement creates, overwrites, relinks, chmods or
+//!   deletes, every directory it empties or clears, every write it could not
+//!   place, every planned delete (gone ones included: the husk pass still
+//!   removes their emptied parents), and every entry when the pass rewrites
+//!   them all. Only paths that change count, on every rule: a plan that
+//!   changes nothing is never refused. The executor runs it before consent
+//!   (the dry run too) and again, measured anew, after the rescue and before
+//!   the intent is recorded, so a change made while the rescue ran refuses
+//!   with nothing recorded. Each time a superseding run's refusal names the
+//!   way out by hand ([`crate::casefold_guard::attach_by_hand`]).
+//! - At each effect ([`refuse_live`]): right before a publish, link, chmod,
+//!   unlink or directory removal, or before a missing parent is made, the
+//!   path is asked again. Per-directory: the chain from the root through
+//!   held handles, and for a file the held parent at each staging point.
+//!   Unproven: the path is walked from the root through held handles, and
+//!   each directory on the way is listed: a component must be the only
+//!   spelling of its name there under
+//!   [`checkpoint_fs::apfs::widest_case_key`] (the child is opened before
+//!   its parent is listed and opened again after, and the two must be one
+//!   directory), and a missing component is looked for in the nearest
+//!   existing directory, where it is about to be made. A file's leaf is
+//!   listed in the directory the publish renames into, at the last staging
+//!   point, once. A refusal there says what was already changed and how to
+//!   finish or undo it, by hand too.
+//! - Errors ([`crate::casefold_guard::case_refusal_of`]): a directory that
+//!   cannot be opened or listed (permissions, a mount, a non-directory on
+//!   the way) is not a case rule; the effect that goes there meets the same
+//!   error and reports it under its own code. A listing past its budget is
+//!   refused as too large to check. Only a casefold flag query that failed
+//!   is called one.
 //!
-//! Cost: nothing on APFS or a uniform volume. On a per-directory filesystem
-//! the after-rescue step probes each distinct directory of the plan's
-//! entries once (no file is read unless its directory folds), and each
-//! effect walks its chain once (`fstatfs` and `FS_IOC_GETFLAGS` per level).
-//! On an unproven root each effect lists its parent once.
+//! Cost: nothing on APFS or a uniform volume. Elsewhere the execution set is
+//! measured once more after the rescue. Per effect, on a per-directory
+//! filesystem, one walk of the chain (`fstatfs` and `FS_IOC_GETFLAGS` per
+//! level), plus the held parent at each staging point; on an unproven root,
+//! one bounded listing of each directory on the path (two opens per level).
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use checkpoint_format::CheckpointError;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::apfs::widest_case_key;
-use checkpoint_fs::{DirSemanticsProbe, NameSemantics};
+use checkpoint_fs::backend::DirHandle;
+use checkpoint_fs::{NameSemantics, PlatformDir};
 
 use crate::announce::{Announcement, ManifestEntry};
 use crate::casefold_guard::{
-    case_rule_of, check_live, list_dir, rule_for, touched_dirs, CaseRuleRefusal,
-    DestinationCaseRule, DirCaseRule,
+    attach_by_hand, case_refusal_of, case_rule_of, check_live, rule_for, CaseRuleRefusal,
+    DestinationCaseRule, DirCaseRule, LIST_BUDGET,
 };
 use crate::describe::RestoreIntent;
 use crate::LiveTreeAuthority;
@@ -59,7 +74,7 @@ pub(crate) fn effect_done(rel: &str, mode: bool) -> String {
     )
 }
 
-/// What the executor will change, measured before consent.
+/// What the executor will change, as measured.
 pub(crate) struct PlannedChanges<'a> {
     pub(crate) entries: &'a [ManifestEntry],
     pub(crate) delete_paths: &'a [String],
@@ -107,249 +122,152 @@ impl<'a> PlannedChanges<'a> {
             ..self
         }
     }
+
+    /// Every path the executor changes (see the module docs), sorted.
+    fn changes(&self) -> Vec<&'a str> {
+        let announcement = self.announcement;
+        let mut changes: Vec<&str> = announcement
+            .creates
+            .iter()
+            .map(String::as_str)
+            .chain(announcement.overwrites.iter().map(|row| row.path.as_str()))
+            .chain(announcement.relinks.iter().map(String::as_str))
+            .chain(self.mode_repairs.iter().map(String::as_str))
+            .chain(announcement.deletes.iter().map(|row| row.path.as_str()))
+            .chain(announcement.emptied_dirs.iter().map(String::as_str))
+            .chain(
+                announcement
+                    .write_refused
+                    .iter()
+                    .map(|row| row.path.as_str()),
+            )
+            .chain(
+                announcement
+                    .blocked_writes
+                    .iter()
+                    .map(|row| row.path.as_str()),
+            )
+            .chain(self.blocking_dirs.iter().map(String::as_str))
+            // Planned deletes, gone ones included: their emptied parents are
+            // removed by the husk pass whatever this run measured.
+            .chain(self.delete_paths.iter().map(String::as_str))
+            .collect();
+        if self.rewrite_files {
+            changes.extend(
+                self.entries
+                    .iter()
+                    .map(ManifestEntry::path)
+                    .filter(|path| !self.skipped_writes.contains(path)),
+            );
+        }
+        changes.sort_unstable();
+        changes.dedup();
+        changes
+    }
 }
 
-/// The executor's check before consent, rescue or any change (see the
-/// module docs). `by_hand` is the way out of the interrupted restore this
-/// run supersedes, if any: its `--continue` and `--abort` are refused here
-/// too.
+/// THE execution-set check (see the module docs), before consent and again
+/// after the rescue. `by_hand` is the way out of the interrupted restore
+/// this run supersedes, if any: its `--continue` and `--abort` are refused
+/// here too.
 pub(crate) fn refuse_for_execution(
     authority: &LiveTreeAuthority,
     planned: &PlannedChanges<'_>,
     by_hand: Option<&str>,
 ) -> Result<(), CheckpointError> {
-    if rule_for(authority) == DestinationCaseRule::Uniform {
+    if !checked_live(authority) {
         return Ok(());
     }
-    let announcement = planned.announcement;
-    let mut changes: Vec<&str> = announcement
-        .creates
-        .iter()
-        .map(String::as_str)
-        .chain(announcement.overwrites.iter().map(|row| row.path.as_str()))
-        .chain(announcement.relinks.iter().map(String::as_str))
-        .chain(planned.mode_repairs.iter().map(String::as_str))
-        .chain(announcement.deletes.iter().map(|row| row.path.as_str()))
-        .chain(announcement.emptied_dirs.iter().map(String::as_str))
-        .chain(
-            announcement
-                .write_refused
-                .iter()
-                .map(|row| row.path.as_str()),
-        )
-        .chain(
-            announcement
-                .blocked_writes
-                .iter()
-                .map(|row| row.path.as_str()),
-        )
-        .chain(planned.blocking_dirs.iter().map(String::as_str))
-        // Planned deletes, gone ones included: their emptied parents are
-        // removed by the husk pass whatever this run measured.
-        .chain(planned.delete_paths.iter().map(String::as_str))
-        .collect();
-    if planned.rewrite_files {
-        changes.extend(
-            planned
-                .entries
-                .iter()
-                .map(ManifestEntry::path)
-                .filter(|path| !planned.skipped_writes.contains(path)),
-        );
-    }
-    changes.sort_unstable();
-    changes.dedup();
     let context: Vec<&str> = planned
         .entries
         .iter()
         .map(ManifestEntry::path)
         .chain(planned.delete_paths.iter().map(String::as_str))
         .collect();
-    check_live(authority, &changes, &[], context).map_err(|mut error| {
-        if let Some(by_hand) = by_hand {
-            error.message = format!(
-                "{}. The interrupted restore's `--continue` and `--abort` are refused for the \
-                 same reason; {}",
-                error.message.trim_end_matches('.'),
-                by_hand.trim_end_matches('.')
-            );
-            error
-                .detail
-                .set("recover", checkpoint_format::JsonValue::from(by_hand));
-        }
-        error
-    })
+    check_live(authority, &planned.changes(), &[], context)
+        .map_err(|error| attach_by_hand(error, by_hand))
 }
 
-/// After the rescue, before the intent is recorded, on a per-directory
-/// filesystem: measure again every file the plan writes in a directory that
-/// folds (or whose flag cannot be read) now. The check before consent proved
-/// no change lands there; a file edited, removed or chmodded since would be
-/// written part way through the run instead, so it refuses here, with the
-/// tree unchanged (the rescue just taken stays as a spare head).
-pub(crate) fn refuse_changed_since_measurement(
-    authority: &LiveTreeAuthority,
-    plan: &crate::execute::RestorePlan,
-    skipped_writes: &HashSet<&str>,
+/// Where a live question about a path is asked (see [`refuse_live`]).
+pub(crate) enum LivePoint<'a> {
+    /// Right before an effect that reaches the path by name: an unlink, a
+    /// directory removal, a chmod, a link, or a missing parent made for a
+    /// write.
+    Path,
+    /// A file publish, before it stages. Per-directory: the chain is asked
+    /// as for [`LivePoint::Path`]. Unproven: nothing yet, the path is walked
+    /// at the last staging point, where the directory the publish renames
+    /// into is held.
+    BeforeStaging,
+    /// The file is staged in `parent`, the directory the publish renames
+    /// into; `last` right before that rename.
+    Staged { parent: &'a PlatformDir, last: bool },
+}
+
+/// What a live refusal can say about the run it stops.
+pub(crate) struct LiveSite<'a> {
+    pub(crate) authority: &'a LiveTreeAuthority,
+    pub(crate) resolve_with: &'a str,
+    /// The run's intent and control directory, for the way out by hand.
+    pub(crate) recover: Option<(&'a RestoreIntent, &'a Path)>,
+}
+
+/// THE live check, right before an effect on `rel` (see the module docs).
+/// `done` says what this run already changed.
+pub(crate) fn refuse_live(
+    site: &LiveSite<'_>,
+    rel: &str,
+    point: LivePoint<'_>,
+    done: &dyn Fn() -> String,
 ) -> Result<(), CheckpointError> {
-    if rule_for(authority) != DestinationCaseRule::PerDirectory {
-        return Ok(());
-    }
-    let writable: Vec<&ManifestEntry> = plan
-        .entries
-        .iter()
-        .filter(|entry| !skipped_writes.contains(entry.path()))
-        .collect();
-    let folding = folding_dirs(
-        authority,
-        &touched_dirs(writable.iter().map(|entry| entry.path()), []),
-    );
-    if folding.is_empty() {
-        return Ok(());
-    }
-    let under_folding = |path: &str| {
-        let mut parent = path;
-        while let Some((dir, _)) = parent.rsplit_once('/') {
-            if folding.contains(dir) {
-                return true;
+    let authority = site.authority;
+    let refused = match (rule_for(authority), point) {
+        (DestinationCaseRule::Uniform, _) => None,
+        (DestinationCaseRule::PerDirectory, LivePoint::Path | LivePoint::BeforeStaging) => {
+            match authority.chain_case_rule(rel) {
+                crate::ChainCaseRule::Folds(dir) => Some(CaseRuleRefusal::FoldingDirectory(dir)),
+                crate::ChainCaseRule::Unknown(dir) => {
+                    Some(CaseRuleRefusal::UnreadableDirectory(dir))
+                }
+                crate::ChainCaseRule::Exact | crate::ChainCaseRule::Blocked(_) => None,
             }
-            parent = dir;
         }
-        folding.contains("")
+        (DestinationCaseRule::PerDirectory, LivePoint::Staged { parent, .. }) => {
+            held_parent_rule(parent.name_semantics(), parent_of(rel))
+        }
+        (DestinationCaseRule::Unproven, LivePoint::Path) => unproven_chain(authority, rel, None)?,
+        (DestinationCaseRule::Unproven, LivePoint::Staged { parent, last: true }) => {
+            unproven_chain(authority, rel, Some(parent))?
+        }
+        (DestinationCaseRule::Unproven, _) => None,
     };
-    let subset: Vec<ManifestEntry> = writable
-        .into_iter()
-        .filter(|entry| under_folding(entry.path()))
-        .cloned()
-        .collect();
-    if subset.is_empty() {
-        return Ok(());
-    }
-    let (now, mode_repairs) = crate::describe::describe_write_set_measured(
-        authority,
-        &subset,
-        plan.store_root_real.as_deref(),
-        &plan.floor_paths,
-        &plan.protected_by_boundary,
-        &plan.inert_by_boundary,
-    )
-    .map_err(|e| checkpoint_fs::error::io(e, "measure", "restore targets"))?;
-    let changed = now
-        .creates
-        .iter()
-        .chain(now.overwrites.iter().map(|row| &row.path))
-        .chain(now.relinks.iter())
-        .chain(now.write_refused.iter().map(|row| &row.path))
-        .chain(now.blocked_writes.iter().map(|row| &row.path))
-        .chain(mode_repairs.iter())
-        .next();
-    match changed {
+    match refused {
         None => Ok(()),
-        Some(path) => {
-            let mut dir = path.as_str();
-            let folded = loop {
-                match dir.rsplit_once('/') {
-                    Some((parent, _)) if folding.contains(parent) => break parent.to_string(),
-                    Some((parent, _)) => dir = parent,
-                    None => break String::new(),
-                }
-            };
-            Err(CaseRuleRefusal::FoldingDirectory(folded).to_error(authority.root_real()))
-        }
+        Some(refused) => Err(part_way(site, refused, done)),
     }
 }
 
-/// The touched directories that fold (or whose flag cannot be read) now,
-/// shallowest first; below one of them nothing more is asked.
-fn folding_dirs(authority: &LiveTreeAuthority, dirs: &[String]) -> HashSet<String> {
-    let mut folding: HashSet<String> = HashSet::new();
-    let mut skip: HashSet<String> = HashSet::new();
-    for dir in dirs {
-        let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if !dir.is_empty() && (skip.contains(parent) || folding.contains(parent)) {
-            skip.insert(dir.clone());
-            continue;
-        }
-        match authority.probe_dir(dir) {
-            DirSemanticsProbe::Dir(sem) => {
-                if case_rule_of(sem) != DirCaseRule::Exact {
-                    folding.insert(dir.clone());
-                }
-            }
-            _ if dir.is_empty() => {
-                folding.insert(String::new());
-            }
-            _ => {
-                skip.insert(dir.clone());
-            }
-        }
+/// A held parent's own answer on a per-directory filesystem.
+fn held_parent_rule(sem: NameSemantics, parent: &str) -> Option<CaseRuleRefusal> {
+    match case_rule_of(sem) {
+        DirCaseRule::Exact => None,
+        DirCaseRule::Folds => Some(CaseRuleRefusal::FoldingDirectory(parent.to_string())),
+        DirCaseRule::Unknown => Some(CaseRuleRefusal::UnreadableDirectory(parent.to_string())),
     }
-    folding
-}
-
-/// The live check right before an effect on `rel` (a publish, link, chmod,
-/// unlink or directory removal): the per-directory chain through held
-/// handles, or on an unproven root a listing of the parent for another
-/// spelling of the name. `done` says what this run already changed;
-/// `recover` is the run's intent and control directory, for the way out by
-/// hand.
-pub(crate) fn refuse_live_effect(
-    authority: &LiveTreeAuthority,
-    rel: &str,
-    done: &dyn Fn() -> String,
-    resolve_with: &str,
-    recover: Option<(&RestoreIntent, &Path)>,
-) -> Result<(), CheckpointError> {
-    let refused = match rule_for(authority) {
-        DestinationCaseRule::Uniform => return Ok(()),
-        DestinationCaseRule::PerDirectory => match authority.chain_case_rule(rel) {
-            crate::ChainCaseRule::Folds(dir) => CaseRuleRefusal::FoldingDirectory(dir),
-            crate::ChainCaseRule::Unknown(dir) => CaseRuleRefusal::UnreadableDirectory(dir),
-            crate::ChainCaseRule::Exact | crate::ChainCaseRule::Blocked(_) => return Ok(()),
-        },
-        DestinationCaseRule::Unproven => match variant_beside(authority, rel)? {
-            None => return Ok(()),
-            Some(refused) => refused,
-        },
-    };
-    Err(part_way(authority, refused, done, resolve_with, recover))
-}
-
-/// [`refuse_live_effect`] for a file about to be renamed into the held
-/// parent directory whose semantics are `sem` (asked through its handle).
-pub(crate) fn refuse_live_held_parent(
-    authority: &LiveTreeAuthority,
-    sem: NameSemantics,
-    rel: &str,
-    done: &dyn Fn() -> String,
-    resolve_with: &str,
-    recover: Option<(&RestoreIntent, &Path)>,
-) -> Result<(), CheckpointError> {
-    if rule_for(authority) != DestinationCaseRule::PerDirectory {
-        return refuse_live_effect(authority, rel, done, resolve_with, recover);
-    }
-    let parent = parent_of(rel);
-    let refused = match case_rule_of(sem) {
-        DirCaseRule::Exact => return Ok(()),
-        DirCaseRule::Folds => CaseRuleRefusal::FoldingDirectory(parent.to_string()),
-        DirCaseRule::Unknown => CaseRuleRefusal::UnreadableDirectory(parent.to_string()),
-    };
-    Err(part_way(authority, refused, done, resolve_with, recover))
 }
 
 fn part_way(
-    authority: &LiveTreeAuthority,
+    site: &LiveSite<'_>,
     refused: CaseRuleRefusal,
     done: &dyn Fn() -> String,
-    resolve_with: &str,
-    recover: Option<(&RestoreIntent, &Path)>,
 ) -> CheckpointError {
-    let by_hand =
-        recover.map(|(intent, control)| crate::describe::release_record_by_hand(intent, control));
+    let by_hand = site
+        .recover
+        .map(|(intent, control)| crate::describe::release_record_by_hand(intent, control));
     refused.to_error_part_way(
-        authority.root_real(),
+        site.authority.root_real(),
         &done(),
-        resolve_with,
+        site.resolve_with,
         by_hand.as_deref(),
     )
 }
@@ -360,30 +278,115 @@ fn parent_of(rel: &str) -> &str {
         .map_or("", |(parent, _)| parent)
 }
 
-/// On an unproven root: another entry beside `rel` in its parent, now, that
-/// any folding filesystem may take for the same name. A parent that cannot
-/// be listed refuses with its own error (permissions, a mount, a budget).
-fn variant_beside(
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// On an unproven root: walk `rel` from the root through held handles (see
+/// the module docs). `held_parent` is the directory a publish renames into:
+/// the walk must reach it, and its listing is the leaf's. `Err` only when
+/// the held parent is no longer the directory at `rel`'s parent.
+fn unproven_chain(
     authority: &LiveTreeAuthority,
     rel: &str,
+    held_parent: Option<&PlatformDir>,
 ) -> Result<Option<CaseRuleRefusal>, CheckpointError> {
+    let rooted = authority.rooted();
     let rel = rel.trim_matches('/');
-    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    let key = widest_case_key(name);
-    let other = list_dir(authority, parent)?
-        .into_iter()
-        .find(|other| other != name && widest_case_key(other) == key);
-    Ok(other.map(|other| CaseRuleRefusal::UnprovenVariants {
-        dir: parent.to_string(),
-        spellings: [
-            rel.to_string(),
-            if parent.is_empty() {
-                other
-            } else {
-                format!("{parent}/{other}")
-            },
-        ],
-    }))
+    let components: Vec<&str> = rel.split('/').collect();
+    // A directory that cannot be opened is left to the effect, which meets
+    // the same error.
+    let Ok(mut dir) = rooted.walk_root() else {
+        return Ok(None);
+    };
+    let mut at = String::new();
+    for (index, name) in components.iter().copied().enumerate() {
+        let last = index + 1 == components.len();
+        let path = join(&at, name);
+        let listed: &PlatformDir = match held_parent {
+            Some(held) if last => {
+                if !same_dir(held, &dir) {
+                    return Err(parent_moved(rel, &at));
+                }
+                held
+            }
+            _ => &dir,
+        };
+        // The child first, then its parent's listing: a listing that still
+        // holds this exact spelling, and no other, names the directory just
+        // opened (checked again by identity below).
+        let opened = if last {
+            None
+        } else {
+            match rooted.walk_open_dir(&dir, name, &path) {
+                Ok(child) => child,
+                // Not a directory, a mount, permissions: the effect's own.
+                Err(_) => return Ok(None),
+            }
+        };
+        let names = match rooted.walk_list(listed, &at, LIST_BUDGET) {
+            Ok(names) => names,
+            Err(error) => return Ok(case_refusal_of(&error, &at)),
+        };
+        let key = widest_case_key(name);
+        let mut exact = false;
+        for entry in names {
+            let other = entry.name.to_string_lossy();
+            if other == name {
+                exact = true;
+            } else if widest_case_key(&other) == key {
+                return Ok(Some(CaseRuleRefusal::UnprovenVariants {
+                    dir: at.clone(),
+                    spellings: [path, join(&at, &other)],
+                }));
+            }
+        }
+        if last {
+            return Ok(None);
+        }
+        // Missing: made under `dir`, where no other spelling is.
+        let Some(child) = opened else {
+            return Ok(None);
+        };
+        let again = rooted.walk_open_dir(&dir, name, &path).ok().flatten();
+        if !exact || !again.is_some_and(|again| same_dir(&again, &child)) {
+            // The name the walk opened changed while it was listed.
+            return Ok(Some(CaseRuleRefusal::UnprovenVariants {
+                dir: at.clone(),
+                spellings: [
+                    path.clone(),
+                    format!("{path} (renamed while it was checked)"),
+                ],
+            }));
+        }
+        dir = child;
+        at = path;
+    }
+    Ok(None)
+}
+
+fn same_dir(a: &PlatformDir, b: &PlatformDir) -> bool {
+    matches!((a.identity(), b.identity()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The held parent a file was staged in is not the directory at its path
+/// any more: the publish would land somewhere else.
+fn parent_moved(rel: &str, parent: &str) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "restore/write-failed",
+        format!(
+            "refusing to write {rel:?}: the directory {parent:?} it was staged in was moved or \
+             replaced while it was written; nothing was written to {rel:?}"
+        ),
+        JsonObject::from([
+            ("path", JsonValue::from(rel)),
+            ("directory", JsonValue::from(parent)),
+        ]),
+    )
 }
 
 #[cfg(all(test, unix))]
