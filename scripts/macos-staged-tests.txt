@@ -44,14 +44,14 @@ checkpoint-capture state_lane 10
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10
 checkpoint-cas packs 19
-checkpoint-store lib 123
+checkpoint-store lib 131
 checkpoint-store history_barrier 1
 checkpoint-store lock 15
 checkpoint-store lock_guard 4
 checkpoint-store read_back 6
 checkpoint-store save_journey 8
 checkpoint-store heads_write 17
-checkpoint-store journal_write 18
+checkpoint-store journal_write 19
 checkpoint-store batched_publish 6
 checkpoint-store packed_publish 12
 checkpoint-store dedup_receipt_guards 11
