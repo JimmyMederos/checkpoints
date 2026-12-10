@@ -733,6 +733,36 @@ impl DirHandle for StdDir {
         .map_err(io::Error::from)
     }
 
+    fn replace_verified(
+        &self,
+        from: &OsStr,
+        dest_dir: &Self,
+        to: &OsStr,
+        expected_id: crate::backend::FileId,
+        source_id: crate::backend::FileId,
+    ) -> io::Result<crate::backend::ReplaceVerified> {
+        crate::backend::unix_replace_verified(
+            self,
+            from,
+            dest_dir,
+            to,
+            expected_id,
+            source_id,
+            |a, f, b, t| {
+                retry_on_intr(|| {
+                    rustix::fs::renameat_with(
+                        &a.file,
+                        f,
+                        &b.file,
+                        t,
+                        rustix::fs::RenameFlags::EXCHANGE,
+                    )
+                })
+                .map_err(io::Error::from)
+            },
+        )
+    }
+
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         retry_on_intr(|| rustix::fs::unlinkat(&self.file, name, AtFlags::empty()))
             .map_err(io::Error::from)
