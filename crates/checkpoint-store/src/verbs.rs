@@ -36,6 +36,7 @@
 //! in the shared [`crate::seam::CRASH_POINTS`] authority, and fired through
 //! that one protocol:
 //! - `rewound-save:rescue-created-head-unmoved` (checkpoint's rescue window)
+//! - `save:head-moved-current-unwritten`
 //! - `save:head-moved-journal-unwritten`
 //! - `fork:head-created-current-unmoved`
 //! - `fork:head-created-journal-unwritten`
@@ -58,6 +59,4 @@ pub use load::{load_head, LoadArgs, LoadReceipt};
 pub use mutation::{rescue_head_name, VerbClock, REWIND_CONFIRM_LIMIT, VERB_CRASH_POINTS};
 pub use overwrite::{overwrite_head, OverwriteArgs, OverwriteReceipt};
 
-pub(crate) use mutation::{
-    append_command, crash_point, displaced_tip, head_state, lock_notice_rows,
-};
+pub(crate) use mutation::{crash_point, displaced_tip, head_state, lock_notice_rows};

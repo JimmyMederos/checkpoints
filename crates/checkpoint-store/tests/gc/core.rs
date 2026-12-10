@@ -631,3 +631,210 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn gc_preserves_bytes_of_hard_linked_outside_copies() {
+    use checkpoint_integrity::receipts::{explain_missing_object, StoreFs, GONE_RETIRED};
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let record_bytes = std::fs::read(&record).unwrap();
+    let blob_bytes = std::fs::read(&blob).unwrap();
+    let blob_id = blob.file_name().unwrap().to_string_lossy().into_owned();
+    let record_id = record.file_stem().unwrap().to_string_lossy().into_owned();
+
+    let outside = root.with_extension("hardlink-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_blob = outside.join("backup-blob");
+    let outside_record = outside.join("backup-record.json");
+    std::fs::hard_link(&blob, &outside_blob).unwrap();
+    std::fs::hard_link(&record, &outside_record).unwrap();
+
+    let outcome = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap()
+    });
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(2)));
+
+    assert!(!blob.exists(), "collected loose blob removed from store");
+    assert!(!record.exists(), "collected record removed from store");
+    assert_eq!(
+        std::fs::read(&outside_blob).unwrap(),
+        blob_bytes,
+        "hard-linked outside copy of collected blob must keep its bytes"
+    );
+    assert_eq!(
+        std::fs::read(&outside_record).unwrap(),
+        record_bytes,
+        "hard-linked outside copy of collected record must keep its bytes"
+    );
+
+    let fs = StoreFs::open(&root);
+    assert_eq!(
+        explain_missing_object(&fs, &root, "blob", &blob_id).state,
+        GONE_RETIRED
+    );
+    assert_eq!(
+        explain_missing_object(&fs, &root, "record", &record_id).state,
+        GONE_RETIRED
+    );
+
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hard_link_created_at_staged_path_just_before_swap_keeps_its_bytes() {
+    use checkpoint_integrity::receipts::{explain_missing_object, StoreFs, GONE_RETIRED};
+
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let record_bytes = std::fs::read(&record).unwrap();
+    let blob_bytes = std::fs::read(&blob).unwrap();
+    let record_id = record.file_stem().unwrap().to_string_lossy().into_owned();
+    let blob_id = blob.file_name().unwrap().to_string_lossy().into_owned();
+    let outside = root.with_extension("staged-hardlink-backup");
+    std::fs::create_dir_all(&outside).unwrap();
+    let backup_staged = outside.join("captured-mid-gc");
+    let signal = root.with_extension("swap-signal");
+    let release = root.with_extension("swap-release");
+
+    let (expected_bytes, outcome) = with_clock("4102444800000", || {
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = super::authority::paused_gc(root.clone(), "gc:transition-staged-before-unlink");
+        super::authority::wait_for(&signal);
+        // Locate the staged file inside gc/<run>/removals/ and hard-link it
+        // right before finish_staged_removal swaps the 0-byte marker over it.
+        let run_dir = std::fs::read_dir(root.join("gc"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir())
+            .expect("gc run dir");
+        let staged_entry = std::fs::read_dir(run_dir.join("removals"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .next()
+            .expect("staged transition file");
+        let expected_bytes = if staged_entry
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("record-")
+        {
+            record_bytes.clone()
+        } else {
+            blob_bytes.clone()
+        };
+        std::fs::hard_link(&staged_entry, &backup_staged).unwrap();
+        std::fs::write(&release, b"release\n").unwrap();
+        let outcome = child.join().unwrap().unwrap();
+        super::authority::clear_pause_env();
+        (expected_bytes, outcome)
+    });
+
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(2)));
+    assert!(!record.exists());
+    assert!(!blob.exists());
+    assert_eq!(
+        std::fs::read(&backup_staged).unwrap(),
+        expected_bytes,
+        "a hard link created at the staged path just before the marker swap must keep its bytes"
+    );
+    let fs = StoreFs::open(&root);
+    assert_eq!(
+        explain_missing_object(&fs, &root, "record", &record_id).state,
+        GONE_RETIRED
+    );
+    assert_eq!(
+        explain_missing_object(&fs, &root, "blob", &blob_id).state,
+        GONE_RETIRED
+    );
+    let _ = std::fs::remove_file(signal);
+    let _ = std::fs::remove_file(release);
+    std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn substitute_at_staged_path_between_check_and_swap_survives_and_gc_refuses() {
+    let root = fixture();
+    let (_record, _blob) = add_orphans(&root);
+    let signal = root.with_extension("sub-signal");
+    let release = root.with_extension("sub-release");
+    let aside = root.with_extension("sub-aside");
+    let substitute_bytes = b"only copy of substitute file - must survive";
+
+    let (staged_path, substitute_id, err) = with_clock("4102444800000", || {
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = super::authority::paused_gc(root.clone(), "fs:removal-before-marker-swap");
+        super::authority::wait_for(&signal);
+
+        // Locate the staged file inside gc/<run>/removals/ (ignoring the
+        // marker-*.tmp that finish_staged_removal just synced).
+        let run_dir = std::fs::read_dir(root.join("gc"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir())
+            .expect("gc run dir");
+        let staged_entry = std::fs::read_dir(run_dir.join("removals"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                !checkpoint_fs::is_removal_marker_name(&name)
+            })
+            .expect("staged transition file");
+
+        // Move the witnessed inode aside and plant a different file whose only
+        // copy is at the staged path — after finish_staged_removal already
+        // checked same_file and created the 0-byte marker.
+        std::fs::rename(&staged_entry, &aside).unwrap();
+        std::fs::write(&staged_entry, substitute_bytes).unwrap();
+        let substitute_id =
+            checkpoint_fs::file_id(&std::fs::File::open(&staged_entry).unwrap()).unwrap();
+
+        std::fs::write(&release, b"release\n").unwrap();
+        let err = child
+            .join()
+            .unwrap()
+            .expect_err("GC must refuse when the staged name was substituted before swap");
+        super::authority::clear_pause_env();
+        (staged_entry, substitute_id, err)
+    });
+
+    assert_eq!(err.code, "fs/file-identity-changed", "{err}");
+    assert_eq!(
+        std::fs::read(&staged_path).unwrap(),
+        substitute_bytes,
+        "substituted file must keep its bytes intact"
+    );
+    assert_eq!(
+        checkpoint_fs::file_id(&std::fs::File::open(&staged_path).unwrap()).unwrap(),
+        substitute_id,
+        "substituted file must remain the exact same inode"
+    );
+    let leftover_markers: Vec<_> = std::fs::read_dir(staged_path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| checkpoint_fs::is_removal_marker_name(&e.file_name().to_string_lossy()))
+        .collect();
+    assert!(
+        leftover_markers.is_empty(),
+        "marker temp file should be cleaned up on refusal"
+    );
+    let _ = std::fs::remove_file(aside);
+    let _ = std::fs::remove_file(signal);
+    let _ = std::fs::remove_file(release);
+    std::fs::remove_dir_all(root).unwrap();
+}

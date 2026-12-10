@@ -39,20 +39,20 @@ record here.
 | `sha2` 0.10 (no default features) | Portable content-hash fallback and ENV crypto; also the independent cross-check for the accelerated backend. Hand-rolled SHA-256 would be a larger risk. | `checkpoint-format/src/canonical.rs :: sha256_hex_matches_known_vector`; `checkpoint-format/src/sha256.rs` compatibility and portable-vector tests |
 | `ring` 0.17.14 (no default features; x86-64 Linux/Windows only) | Native SHA-256 acceleration without maintaining custom assembly. The larger native dependency surface is recorded below. | `checkpoint-format/src/sha256.rs` streaming/one-shot and clone tests; `checkpoint-store/tests/idempotency_above_cap.rs`; real save/diff and store read-back tests |
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
-| `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
+| `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` close the check-then-rename overwrite race and the mount-crossing race. The CLI also uses a nonblocking open for `--key-file` so it can reject FIFOs without waiting for a writer. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
 | `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
-| `libc` 0.2.189 (macOS only as a direct dependency) | The held APFS directory's `_PC_CASE_SENSITIVE` value comes from `fpathconf`. The existing safe bindings do not expose this selector. | `checkpoint-fs/tests/name_semantics.rs` and `checkpoint-reconcile/tests/macos_restore_names.rs` on both APFS images |
+| `libc` 0.2.189 (macOS only as a direct dependency, `extra_traits`) | `fpathconf` supplies the held APFS directory's `_PC_CASE_SENSITIVE` value. `getfsstat` supplies the mount census for workspace status. The feature allows comparison of opaque filesystem identifiers. | `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-reconcile/tests/macos_restore_names.rs` and `checkpoint-cli/tests/macos_ws_status.rs` on both APFS images |
 | `unicode-normalization` 0.1 (no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
-| `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
+| `aes-gcm` 0.11 (features `aes`, `alloc`, `zeroize`) | RustCrypto provides AES-GCM and wipes the AES key schedule and GHASH state on drop. | `checkpoint-integrity/src/crypto.rs :: gcm_cipher_and_entry_key_zeroize_on_drop`; `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
 | `scrypt` 0.11 | Same reasoning for scrypt (RFC 7914). | `crypto/tests.rs :: scrypt_rfc7914_empty_both_implementations`, `scrypt_rfc7914_password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
 | `base64` 0.22 (feature `std`) | The envelope wire encoding; a thin compatibility shim sits over the crate's engine. | `checkpoint-integrity/src/b64.rs` unit tests; both directions of `crypto_seal.rs` |
 | `getrandom` 0.2 (feature `std`) | OS randomness cannot honestly be self-implemented without FFI. Used for envelope salts and nonces, staging-name suffixes and the KDF salt. Failure fails closed: there is no deterministic fallback. The KDF salt draw refuses with a typed error; the envelope's salt and nonce draw (`checkpoint-integrity/src/crypto.rs`, `random_bytes`) panics instead. The CLI has no sealing path today; a library caller can still reach it through the public `save_journey` path when it captures an ENV leg with a key provider. | `checkpoint-integrity/src/envelope/tests.rs :: every_seal_gets_a_fresh_salt_and_nonce`; `checkpoint-store/tests/entropy_seam.rs :: failing_entropy_refuses_the_kdf_salt_draw_typed` |
 | `zeroize` 1.x (feature `alloc`) | Key material is scrubbed on drop; not reliably achievable in safe std. | Indirect only: see the note below. |
 | `subtle` 2.6 | Reviewed constant-time comparison for the one exported secret-compare seam. | `crypto/tests.rs :: same_secret_constant_time_semantics`; `envelope/tests.rs :: same_secret_compares_in_constant_time_semantics` |
-| `cap-std` 3 (Linux) | **Not used by any production path.** A second, independent containment backend that the containment tests compare the production backend against. It is compiled on Linux because the comparison module lives in `checkpoint-fs`; moving it behind a dev-only feature is a welcome cleanup. | `checkpoint-fs/tests/cap_eval.rs` |
+| `cap-std` 3 (Linux) | **Not used by any production path.** A second, independent containment backend that the containment tests compare the production backend against. On Linux, the `cap-comparison` feature enables it for the comparison tests and adds a direct edge to its existing `cap-primitives` dependency for the typed no-follow flag. Default release builds omit both. | `checkpoint-fs/tests/cap_eval.rs` |
 
-Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
+Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.11.1, hkdf
 0.12.4, scrypt 0.11.0, base64 0.22.1, getrandom 0.2.17, zeroize 1.9.0, subtle
 2.6.1, rustix 1.1.4, nix 0.32.0, libc 0.2.189, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
 (subtle: BSD-3-Clause).
@@ -382,7 +382,7 @@ implementation of each primitive is kept **in tests only**, as an independent
 cross-check against the crate (the "legacy" implementations in the test names).
 
 - `aes-gcm`: carries seal and open with a pinned tag length. Transitives: `aead`,
-  `aes`, `cipher`, `ctr`, `ghash` (and `polyval`), `subtle`. The crate itself
+  `aes`, `cipher`, `ctr`, `ghash` (and `polyval`), `ctutils`, `zeroize`. The crate itself
   forbids unsafe; the SIMD backends of `aes` and `polyval` contain reviewed
   intrinsics-only unsafe, unreachable on targets without those accelerations.
   RustCrypto-owned.
@@ -408,7 +408,9 @@ cross-check against the crate (the "legacy" implementations in the test names).
 `checkpoint-fs/src/windows_impl.rs`, the Windows unsafe exception
 ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
 `Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
-`Win32_System_Kernel`, `Win32_System_Threading`, `Wdk_Foundation`,
+`Win32_System_Kernel`, `Win32_System_Registry` (read the local installation
+GUID for lock-owner locality), `Win32_System_SystemInformation` (uptime, to
+date this boot for lock-owner liveness), `Win32_System_Threading`, `Wdk_Foundation`,
 `Wdk_Storage_FileSystem`. Transitives: `windows-targets` and the per-architecture
 target crates. Microsoft-owned and continuously published. Removal boundary:
 delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
@@ -438,12 +440,14 @@ its CLI caller, and the macOS dependency declaration.
 **`libc`** is maintained by [rust-lang](https://github.com/rust-lang/libc)
 and is MIT OR Apache-2.0. `checkpoint-fs` uses the existing locked 0.2.189 as
 a direct dependency on macOS only. This adds no package or version to the
-lockfile. Its sole direct use is the `fpathconf` declaration and
+lockfile. The held-directory case query uses the `fpathconf` declaration and
 `_PC_CASE_SENSITIVE` constant in `checkpoint-fs/src/std_impl/apfs_case.rs`, in
-`StdDir::apfs_name_policy`. The single unsafe statement is the macOS exception
-in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md). The descriptor query
-uses the opened directory's filesystem. Removal requires replacing that query
-with an equivalent safe binding or returning to conservative case folding.
+`StdDir::pathconf_case_sensitive`. The descriptor query uses the opened
+directory's filesystem; removing it requires an equivalent safe binding or a
+return to conservative case folding. The bounded mount census uses `getfsstat`
+in `checkpoint-fs/src/mounts/darwin.rs` and enables `extra_traits` for equality
+of the returned filesystem identifiers. Both statements are scoped macOS
+exceptions in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md).
 
 **`unicode-normalization`** 0.1.26 is maintained by
 [unicode-rs](https://github.com/unicode-rs/unicode-normalization). The license

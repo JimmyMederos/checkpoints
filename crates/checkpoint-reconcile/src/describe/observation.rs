@@ -134,6 +134,30 @@ pub fn describe_write_set(
     plan_protected_by_boundary: &[(String, String)],
     plan_inert_by_boundary: &[(String, String)],
 ) -> std::io::Result<WriteDescription> {
+    describe_write_set_measured(
+        authority,
+        entries,
+        store_root_real,
+        floor_paths,
+        plan_protected_by_boundary,
+        plan_inert_by_boundary,
+    )
+    .map(|(description, _)| description)
+}
+
+/// [`describe_write_set`], also naming the byte-identical files whose
+/// recorded mode differs from the one on disk: the write pass chmods them
+/// (counted in `verified_count` too). Crate-private: the executor's case
+/// rule check and the consent digest use it.
+pub(crate) fn describe_write_set_measured(
+    authority: &crate::LiveTreeAuthority,
+    entries: &[ManifestEntry],
+    store_root_real: Option<&std::path::Path>,
+    floor_paths: &[PathBuf],
+    plan_protected_by_boundary: &[(String, String)],
+    plan_inert_by_boundary: &[(String, String)],
+) -> std::io::Result<(WriteDescription, Vec<String>)> {
+    let mut mode_repairs = Vec::new();
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
     let root_real = authority.root_real();
@@ -326,8 +350,10 @@ pub fn describe_write_set(
                     }
                     continue;
                 }
-                let digest = match entry {
-                    ManifestEntry::File { digest, size, .. } => (digest, *size),
+                let (digest, claimed_mode) = match entry {
+                    ManifestEntry::File {
+                        digest, size, mode, ..
+                    } => ((digest, *size), *mode),
                     ManifestEntry::Link { .. } => unreachable!(),
                 };
                 let dest_is_link = meta.kind == EntryKind::Symlink;
@@ -343,6 +369,15 @@ pub fn describe_write_set(
                 match measurement {
                     Ok(matches) if matches && meta.len == digest.1 && !dest_is_link => {
                         out.verified_count += 1;
+                        // The write pass repairs a differing mode on this
+                        // file (`write_pass::mode_verdict`): a change too.
+                        if crate::engine::MODE_OBSERVABLE {
+                            if let Some(claimed) = claimed_mode {
+                                if meta.mode.unwrap_or(0) & 0o7777 != claimed & 0o7777 {
+                                    mode_repairs.push(path.clone());
+                                }
+                            }
+                        }
                         out.classified.push(ClassifiedWrite {
                             path: path.clone(),
                             class: WriteClass::Verified,
@@ -424,5 +459,5 @@ pub fn describe_write_set(
             }
         }
     }
-    Ok(out)
+    Ok((out, mode_repairs))
 }

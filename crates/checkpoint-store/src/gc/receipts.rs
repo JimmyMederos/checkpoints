@@ -31,7 +31,7 @@ pub(crate) struct PendingRun {
     pub packs: Vec<PendingPack>,
 }
 
-fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
+pub(super) fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
     let mut bytes = stringify_plain_json(&value)?.into_bytes();
     bytes.push(b'\n');
     Ok(bytes)
@@ -86,6 +86,7 @@ pub(super) struct SweptLog<'a> {
     dir_synced: bool,
     unsynced_rows: usize,
     unsynced_bytes: usize,
+    written_bytes: u64,
 }
 
 impl<'a> SweptLog<'a> {
@@ -98,12 +99,21 @@ impl<'a> SweptLog<'a> {
             dir_synced: false,
             unsynced_rows: 0,
             unsynced_bytes: 0,
+            written_bytes: 0,
         }
     }
 
     pub(super) fn append(&mut self, row: JsonValue) -> Result<(), CheckpointError> {
         use std::io::Write;
         let bytes = line(row)?;
+        let written_bytes = self.written_bytes.saturating_add(bytes.len() as u64);
+        if written_bytes > RECEIPT_BUDGET.bytes {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "the swept receipt would exceed its read budget",
+                JsonObject::from([("reason", JsonValue::from("receipt-budget"))]),
+            ));
+        }
         if self.file.is_none() {
             self.file = Some(self.authority.create_append_file(&self.rel)?);
         }
@@ -112,6 +122,7 @@ impl<'a> SweptLog<'a> {
             .expect("opened above")
             .write_all(&bytes)
             .map_err(|e| checkpoint_fs::error::io(e, "append swept receipt", &self.rel))?;
+        self.written_bytes = written_bytes;
         self.unsynced_rows += 1;
         self.unsynced_bytes += bytes.len();
         if self.unsynced_rows >= SWEPT_SYNC_BATCH_ROWS
@@ -145,16 +156,14 @@ impl<'a> SweptLog<'a> {
     }
 }
 
-/// Decoded rows of an append-only `swept.jsonl` file under the torn-final-line
-/// law (matching `checkpoint-integrity::receipts` and `JournalReader`).
+/// Decoded rows of an append-only `swept.jsonl` file.
 #[derive(Debug)]
 pub(crate) struct SweptRows {
     pub rows: Vec<JsonObject>,
     /// Raw intact lines (without trailing `\n`), in order.
     pub intact_lines: Vec<String>,
-    /// Whether a torn final line (invalid UTF-8, malformed JSON, or non-object)
-    /// was dropped at EOF.
-    pub torn_tail: bool,
+    /// Whether at least one invalid line was dropped.
+    pub dropped_invalid: bool,
 }
 
 /// Parse `swept.jsonl` bytes: tolerates a torn FINAL non-empty line (a crash
@@ -164,12 +173,10 @@ pub(crate) fn parse_swept_rows(bytes: &[u8], rel: &str) -> Result<SweptRows, Che
     parse_swept_rows_from(bytes, rel, false)
 }
 
-/// [`parse_swept_rows`] for a PENDING run (no `done.json`): everything from
-/// the first bad line onward is treated as torn. After a power loss, a
-/// filesystem may leave zero-filled gaps anywhere in unsynced appended data
-/// (XFS, NTFS valid-data-length), not only at the end. Recovery rebuilds
-/// every row it drops from `decisions.jsonl` and the `removals/` markers, so
-/// a pending run is never refused for that. Finished runs stay strict.
+/// [`parse_swept_rows`] for a pending run (no `done.json`). A power loss can
+/// leave zero-filled gaps in unsynced append data. Keep every complete row
+/// across those gaps so recovery only has to reconstruct missing rows from
+/// the decision receipts and removal markers. Finished runs stay strict.
 pub(crate) fn parse_pending_swept_rows(
     bytes: &[u8],
     rel: &str,
@@ -188,14 +195,14 @@ fn parse_swept_rows_from(
         .collect();
     let mut rows = Vec::with_capacity(non_empty.len());
     let mut intact_lines = Vec::with_capacity(non_empty.len());
-    let mut torn_tail = false;
+    let mut dropped_invalid = false;
     for (index, raw) in non_empty.iter().enumerate() {
-        let is_last = pending || index + 1 == non_empty.len();
+        let can_drop = pending || index + 1 == non_empty.len();
         let text = match std::str::from_utf8(raw) {
             Ok(text) => text.trim_end_matches('\r'),
-            Err(_) if is_last => {
-                torn_tail = true;
-                break;
+            Err(_) if can_drop => {
+                dropped_invalid = true;
+                continue;
             }
             Err(_) => {
                 return Err(refusal(
@@ -207,16 +214,16 @@ fn parse_swept_rows_from(
         };
         let parsed = match parse_plain_json(text) {
             Ok(parsed) => parsed,
-            Err(_) if is_last => {
-                torn_tail = true;
-                break;
+            Err(_) if can_drop => {
+                dropped_invalid = true;
+                continue;
             }
             Err(error) => return Err(error),
         };
         let Some(object) = parsed.into_object() else {
-            if is_last {
-                torn_tail = true;
-                break;
+            if can_drop {
+                dropped_invalid = true;
+                continue;
             }
             return Err(refusal(
                 "json/bad-shape",
@@ -230,7 +237,7 @@ fn parse_swept_rows_from(
     Ok(SweptRows {
         rows,
         intact_lines,
-        torn_tail,
+        dropped_invalid,
     })
 }
 
@@ -246,7 +253,17 @@ pub(crate) fn append_row(
     let mut bytes = authority
         .read_file_bounded(rel, RECEIPT_BUDGET)?
         .unwrap_or_default();
-    bytes.extend(line(row)?);
+    let row = line(row)?;
+    let next = (bytes.len() as u64).saturating_add(row.len() as u64);
+    if next > RECEIPT_BUDGET.bytes {
+        return Err(checkpoint_fs::error::budget_exceeded(
+            rel,
+            RECEIPT_BUDGET.role,
+            next,
+            RECEIPT_BUDGET.bytes,
+        ));
+    }
+    bytes.extend(row);
     authority.durable_write(rel, &bytes, PublishOptions::DURABLE)?;
     Ok(())
 }
@@ -500,6 +517,40 @@ pub(crate) fn close_pending(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn swept_append_accepts_the_exact_cap_and_rejects_the_next_row() {
+        use super::{line, SweptLog, RECEIPT_BUDGET};
+        use checkpoint_format::JsonValue;
+        use checkpoint_fs::PlatformRootedDir;
+
+        let root = std::env::temp_dir().join(format!("ckpt-swept-cap-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        let authority = PlatformRootedDir::open(&root).unwrap();
+        let mut log = SweptLog::new(&authority, "run");
+        let row = JsonValue::Object(checkpoint_format::JsonObject::from([
+            ("kind", JsonValue::from("blob")),
+            ("id", JsonValue::from("address")),
+            ("present", JsonValue::Bool(true)),
+        ]));
+        let encoded = line(row.clone()).unwrap();
+        // Account for earlier rows without writing 64 MiB in a unit test.
+        log.written_bytes = RECEIPT_BUDGET.bytes - encoded.len() as u64;
+        log.append(row.clone()).unwrap();
+        assert_eq!(log.written_bytes, RECEIPT_BUDGET.bytes);
+        let error = log.append(row).unwrap_err();
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert_eq!(
+            error.detail.get("reason"),
+            Some(&JsonValue::from("receipt-budget"))
+        );
+        log.finish().unwrap();
+        assert_eq!(
+            std::fs::read(root.join("run").join("swept.jsonl")).unwrap(),
+            encoded
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_run_id_is_never_reused() {
         let root = std::env::temp_dir().join(format!(
             "gc-run-reuse-{}-{}-{}",
@@ -631,7 +682,7 @@ mod tests {
 
         let bytes = std::fs::read(&swept_path).unwrap();
         let parsed = super::parse_swept_rows(&bytes, "gc/gc-append-test/swept.jsonl").unwrap();
-        assert!(!parsed.torn_tail);
+        assert!(!parsed.dropped_invalid);
         assert_eq!(parsed.rows.len(), total);
 
         // Existing reader in checkpoint-integrity reads the appended file cleanly.
@@ -650,28 +701,28 @@ mod tests {
         // Truncated JSON final line.
         let torn_json = b"{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n{\"kind\":\"bl";
         let parsed = super::parse_swept_rows(torn_json, rel).unwrap();
-        assert!(parsed.torn_tail);
+        assert!(parsed.dropped_invalid);
         assert_eq!(parsed.rows.len(), 1);
         assert_eq!(parsed.intact_lines.len(), 1);
 
         // Split UTF-8 final line.
         let torn_utf8 = b"{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n\xe2\x98";
         let parsed = super::parse_swept_rows(torn_utf8, rel).unwrap();
-        assert!(parsed.torn_tail);
+        assert!(parsed.dropped_invalid);
         assert_eq!(parsed.rows.len(), 1);
 
         // Interior malformed JSON must refuse.
         let interior_json = b"{\"bad\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";
         assert!(super::parse_swept_rows(interior_json, rel).is_err());
 
-        // A pending run treats everything from an interior tear onward as
-        // torn (power loss can zero-fill unsynced appends out of order).
+        // A pending run keeps complete rows on both sides of a gap.
         let gap = b"{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n\0\0\0\n{\"kind\":\"blob\",\"id\":\"b\",\"present\":true}\n";
         assert!(super::parse_swept_rows(gap, rel).is_err());
         let pending = super::parse_pending_swept_rows(gap, rel).unwrap();
-        assert!(pending.torn_tail);
-        assert_eq!(pending.intact_lines.len(), 1);
+        assert!(pending.dropped_invalid);
+        assert_eq!(pending.intact_lines.len(), 2);
         assert!(pending.intact_lines[0].contains("\"a\""));
+        assert!(pending.intact_lines[1].contains("\"b\""));
 
         // Interior invalid UTF-8 must refuse.
         let interior_utf8 = b"\xff\n{\"kind\":\"blob\",\"id\":\"a\",\"present\":true}\n";

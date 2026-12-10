@@ -46,8 +46,10 @@ use checkpoint_format::heads::{assert_head_name, head_filename};
 use checkpoint_format::{
     js_truthy, parse_iso_ms_utc, parse_json, CheckpointError, JsonObject, JsonValue,
 };
+use checkpoint_fs::apfs::widest_case_key;
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::heads::CurrentHead;
+use checkpoint_history::reachability::validate_restore_intent_roots;
 use checkpoint_history::StoreReader;
 
 mod execute;
@@ -126,6 +128,9 @@ pub(crate) struct Skipped {
 pub(crate) struct RescueOutcome {
     pub closed: Vec<(String, String)>,
     pub skipped: Vec<Skipped>,
+    /// Planned heads left for a later run because this run's receipt budget
+    /// was full.
+    pub deferred: Vec<(String, String)>,
 }
 
 fn head_rel(name: &str) -> Result<String, CheckpointError> {
@@ -140,6 +145,19 @@ fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// that exists and cannot be read propagates: `roots` would refuse the same
 /// store, and a plan made blind to it could close the restore's way back.
 fn intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, CheckpointError> {
+    read_intent_rescue_heads(authority).map_err(|error| {
+        super::cannot_assess(
+            "refusing to plan a collection with an unreadable restore intent",
+            "restore-intent-unreadable".to_string(),
+            JsonObject::from([
+                ("code", JsonValue::from(error.code)),
+                ("detail", JsonValue::Object(error.detail)),
+            ]),
+        )
+    })
+}
+
+fn read_intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, CheckpointError> {
     // The same read limit `roots` and the restore verbs apply, so a raised
     // `CHECKPOINT_RS_BUDGET_OVERRIDES` reaches this read too.
     let budget = checkpoint_fs::budget::BudgetPolicy::from_env()?.apply(ByteBudget::RESTORE_INTENT);
@@ -154,6 +172,13 @@ fn intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, Che
         )
     })?;
     let intent = parse_json(text)?;
+    validate_restore_intent_roots(&intent).map_err(|field| {
+        refusal(
+            "gc/cannot-assess",
+            format!("cannot read restore intent root evidence from {field}"),
+            JsonObject::from([("field", JsonValue::from(field))]),
+        )
+    })?;
     let mut heads: Vec<String> = intent
         .as_object()
         .and_then(|object| object.get("rescue_head"))
@@ -204,6 +229,52 @@ fn current_name(store: &StoreReader) -> Result<Option<String>, CheckpointError> 
     }
 }
 
+/// Whether one head file can be reached by another spelling: every macOS
+/// volume (normalized names), and a `heads/` directory that folds case
+/// (NTFS, Linux casefold). The same rule as `HeadStore::refuse_alias`.
+pub(super) fn heads_may_alias(authority: &PlatformRootedDir) -> bool {
+    cfg!(target_os = "macos") || authority.dir_name_semantics("heads").folds_boundaries()
+}
+
+/// A head stored under a filename that another spelling of its name
+/// reaches. On macOS any difference counts, since APFS can also match
+/// normalized and default-ignorable spellings. Elsewhere a filename counts
+/// when it shares the name's widest case key: a non-ASCII filename can
+/// still fold onto an ASCII head filename (Kelvin sign, long s, `ß`).
+/// Other filename drift is STORE-FORMAT V10 and stays accepted.
+fn filename_aliases(name: &str, filename: &str) -> bool {
+    head_filename(name).is_ok_and(|expected| {
+        expected != filename
+            && (cfg!(target_os = "macos")
+                || widest_case_key(&expected) == widest_case_key(filename))
+    })
+}
+
+fn protected_heads(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+    may_alias: bool,
+) -> Result<(Option<String>, Vec<String>), CheckpointError> {
+    let current = current_name(store)?;
+    let in_flight = intent_rescue_heads(authority)?;
+    // An alias must be detected before closing heads. Otherwise removal
+    // could turn an aliased current or restore reference into an absent
+    // head before the mark has a chance to refuse it.
+    // An empty current name means no current head, as reachability reads it.
+    if may_alias {
+        for name in current
+            .iter()
+            .chain(&in_flight)
+            .filter(|name| !name.is_empty())
+        {
+            store.heads.exists(name).map_err(|error| {
+                error.into_checkpoint("check a protected head for rescue retention")
+            })?;
+        }
+    }
+    Ok((current, in_flight))
+}
+
 const DAY_MS: f64 = 86_400_000.0;
 
 /// When a workspace rescue began its retention: `reclaimed_at`, else
@@ -250,17 +321,17 @@ pub(crate) fn plan_with_pins(
 ) -> Result<RescuePlan, CheckpointError> {
     let listed = store
         .heads
-        .list()
+        .list_with_filenames()
         .map_err(|error| error.into_checkpoint("list heads for rescue retention"))?;
-    let current = current_name(store)?;
-    let in_flight = intent_rescue_heads(authority)?;
+    let may_alias = heads_may_alias(authority);
+    let (current, in_flight) = protected_heads(authority, store, may_alias)?;
     let mut stamped = 0_usize;
     let mut workspace_stamped = 0_usize;
     let mut workspace_retained = 0_usize;
     let mut outside_bound = Vec::new();
     let mut eligible: Vec<CloseCandidate> = Vec::new();
     let mut aged: Vec<CloseCandidate> = Vec::new();
-    for head in &listed {
+    for (filename, head) in &listed {
         let Some(object) = head.as_object() else {
             continue;
         };
@@ -268,6 +339,16 @@ pub(crate) fn plan_with_pins(
         let Some(name) = object.get("name").and_then(JsonValue::as_str) else {
             continue;
         };
+        if may_alias && filename_aliases(name, filename) {
+            return Err(refusal(
+                "head/name-alias",
+                format!("head {name:?} is stored under a different filename, {filename:?}"),
+                JsonObject::from([
+                    ("name", JsonValue::from(name)),
+                    ("file", JsonValue::from(filename.as_str())),
+                ]),
+            ));
+        }
         if object.get("rescue") != Some(&JsonValue::Bool(true)) {
             if name.starts_with("pre-") {
                 outside_bound.push(OutsideBound {
@@ -318,7 +399,8 @@ pub(crate) fn plan_with_pins(
                 });
                 continue;
             };
-            if now_ms - since > workspace_days as f64 * DAY_MS {
+            let age = now_ms - since;
+            if age.is_finite() && age > workspace_days as f64 * DAY_MS {
                 aged.push(CloseCandidate {
                     name: name.to_string(),
                     checkpoint_id: checkpoint_id.to_string(),

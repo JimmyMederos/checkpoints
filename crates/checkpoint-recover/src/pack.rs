@@ -50,6 +50,22 @@ fn read_exact_at(_file: &File, _buf: &mut [u8], _offset: u64) -> io::Result<()> 
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
+fn read_range(file: &File, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+    let file_len = file.metadata()?.len();
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "pack range lies outside the file",
+        ));
+    }
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
+    read_exact_at(file, &mut bytes, offset)?;
+    Ok(bytes)
+}
+
 fn le64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"))
 }
@@ -107,13 +123,13 @@ impl LoadedPack {
         if count.checked_mul(ROW_LEN as u64)?.checked_add(8)? != index_len {
             return None;
         }
-        let mut index = vec![0u8; index_len as usize];
-        read_exact_at(&file, &mut index, index_offset).ok()?;
+        let index = read_range(&file, index_offset, index_len).ok()?;
         let digest = sha256_hex(&index);
         if unhex(&digest)? != footer[16..48] || digest != stem || le64(&index[0..8]) != count {
             return None;
         }
-        let rows = index[8..].to_vec();
+        let mut rows = index;
+        rows.drain(..8);
         // Strictly sorted, every range inside the entry region.
         let mut previous: Option<&[u8]> = None;
         for at in 0..count as usize {
@@ -213,16 +229,21 @@ pub fn read_packed(packs: &[LoadedPack], hash: &str, cap: u64) -> Packed {
             || header[0] != 0
             || header[1..33] != raw
             || le64(&header[33..41]) != len
-            || offset + ENTRY_HEADER_LEN + len > pack.index_offset
+            || offset
+                .checked_add(ENTRY_HEADER_LEN)
+                .and_then(|start| start.checked_add(len))
+                .is_none_or(|end| end > pack.index_offset)
         {
             outcome = Packed::Corrupt("(entry header disagrees with the index)".to_string());
             continue;
         }
-        let mut bytes = vec![0u8; len as usize];
-        if read_exact_at(&pack.file, &mut bytes, offset + ENTRY_HEADER_LEN).is_err() {
-            outcome = Packed::Corrupt("(unreadable)".to_string());
-            continue;
-        }
+        let bytes = match read_range(&pack.file, offset + ENTRY_HEADER_LEN, len) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                outcome = Packed::Corrupt(format!("(unreadable: {error})"));
+                continue;
+            }
+        };
         let actual = sha256_hex(&bytes);
         if actual == hash {
             return Packed::Found(bytes);

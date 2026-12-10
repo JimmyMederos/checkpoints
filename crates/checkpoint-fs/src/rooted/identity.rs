@@ -216,6 +216,14 @@ impl<D: DirHandle> RootedDir<D> {
         let identity = dir
             .identity()
             .map_err(|e| io_err(e, "witness component identity", rel))?;
+        self.check_identity_not_forbidden(identity, rel)
+    }
+
+    fn check_identity_not_forbidden(
+        &self,
+        identity: HandleIdentity,
+        rel: &str,
+    ) -> Result<(), CheckpointError> {
         if self.forbidden.contains(&identity) {
             return Err(checkpoint_format::error::refusal(
                 "fs/forbidden-identity",
@@ -239,7 +247,8 @@ impl<D: DirHandle> RootedDir<D> {
     /// cannot redirect anything the child authority does. This is the
     /// acquisition primitive for witnessed-empty destination authorities
     /// (FS-THREAT-MODEL §4.3) that must not re-resolve a path string between
-    /// witness and use. `name` must be a single component. Absence surfaces
+    /// witness and use. Forbidden identities still apply to the new root
+    /// and its descendants. `name` must be a single component. Absence surfaces
     /// as an `ENOENT`-coded error (C8), for callers that distinguish
     /// vanished from hostile.
     pub fn open_child_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
@@ -293,10 +302,11 @@ impl<D: DirHandle> RootedDir<D> {
         let identity = root
             .identity()
             .map_err(|e| io_err(e, "witness child root identity", name))?;
+        self.check_identity_not_forbidden(identity, name)?;
         Ok(RootedDir {
             root,
             identity,
-            forbidden: Vec::new(),
+            forbidden: self.forbidden.clone(),
             no_cross_mounts: self.no_cross_mounts,
             acquired_from: None,
         })
@@ -337,10 +347,11 @@ impl<D: DirHandle> RootedDir<D> {
             // (or swapped) there in between. Nothing in it is touched.
             return Err(crate::error::mount_boundary(name));
         }
+        self.check_identity_not_forbidden(identity, name)?;
         Ok(RootedDir {
             root,
             identity,
-            forbidden: Vec::new(),
+            forbidden: self.forbidden.clone(),
             no_cross_mounts: self.no_cross_mounts,
             acquired_from: None,
         })
@@ -368,10 +379,11 @@ impl<D: DirHandle> RootedDir<D> {
         let identity = root
             .identity()
             .map_err(|e| io_err(e, "witness child root identity", name))?;
+        self.check_identity_not_forbidden(identity, name)?;
         Ok(RootedDir {
             root,
             identity,
-            forbidden: Vec::new(),
+            forbidden: self.forbidden.clone(),
             no_cross_mounts: self.no_cross_mounts,
             acquired_from: None,
         })

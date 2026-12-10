@@ -16,17 +16,19 @@ checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 10
 checkpoint-fs name_semantics 7
 checkpoint-fs macos_name_admission 4
-checkpoint-fs lib 66
+checkpoint-fs lib 78
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
-checkpoint-fs removal_witness 7
+checkpoint-fs removal_witness 11
 checkpoint-fs witness_observed 1
 checkpoint-fs publication_identity 1
-checkpoint-fs public_contract 5
+checkpoint-fs sync_verified 2
+checkpoint-fs public_contract 6
 checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5
+checkpoint-fs rooted_names 5
 # Native exFAT checks exercise name planning and the pre-rescue refusal.
-checkpoint-reconcile macos_restore_names 10
+checkpoint-reconcile macos_restore_names 11
 checkpoint-reconcile macos_restore_durability 14
 checkpoint-verbs macos_take_names 5
 checkpoint-verbs restore_floors 14
@@ -41,15 +43,15 @@ checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10
-checkpoint-cas packs 14
-checkpoint-store lib 113
+checkpoint-cas packs 19
+checkpoint-store lib 138
 checkpoint-store history_barrier 1
-checkpoint-store lock 11
+checkpoint-store lock 15
 checkpoint-store lock_guard 4
 checkpoint-store read_back 6
-checkpoint-store save_journey 7
+checkpoint-store save_journey 8
 checkpoint-store heads_write 17
-checkpoint-store journal_write 18
+checkpoint-store journal_write 19
 checkpoint-store batched_publish 6
 checkpoint-store packed_publish 12
 checkpoint-store dedup_receipt_guards 11
@@ -63,11 +65,13 @@ checkpoint-store lock_takeover 1 cases
 checkpoint-store crash_seams 11 cases
 checkpoint-store crash_seams_batch 9 cases
 checkpoint-store crash_seams_packs 9 cases
-checkpoint-cli macos_scope 10
+checkpoint-cli macos_scope 11
 # Also exercises the exFAT store admission, reads, and cross-volume saves.
 checkpoint-cli macos_restore_scope 14
 checkpoint-cli macos_history_scope 4
+checkpoint-cli macos_gc 10
 checkpoint-cli macos_ws_registry 8
+checkpoint-cli macos_ws_status 8
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1

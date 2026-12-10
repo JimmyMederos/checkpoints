@@ -31,10 +31,7 @@
 //! refuses (`ENOTEMPTY`) before `write_pass` runs and nothing unrescued is
 //! deleted.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-
-use super::rescue_intent::OnDiskPaths;
+use std::collections::HashSet;
 
 use checkpoint_capture::walk::WalkBudgets;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -65,16 +62,13 @@ enum DeleteLookup<'a> {
         observed: ObservedPaths,
         listed: HashSet<String>,
     },
-    Folded {
-        candidates: HashMap<String, Vec<&'a str>>,
-        disk: RefCell<OnDiskPaths<'a>>,
-    },
+    Folded(HashSet<String>),
     Exact(HashSet<&'a str>),
 }
 
 impl<'a> DeleteLookup<'a> {
     fn new(
-        authority: &'a LiveTreeAuthority,
+        authority: &LiveTreeAuthority,
         deletes: &'a [crate::announce::DeleteRow],
         bindings: Option<&apfs::Bindings>,
     ) -> Self {
@@ -90,37 +84,22 @@ impl<'a> DeleteLookup<'a> {
             let observed = ObservedPaths::new(policy, listed.iter().map(String::as_str));
             return Self::Apfs { observed, listed };
         }
-        if authority.name_semantics().case_insensitive {
-            let mut candidates = HashMap::<_, Vec<_>>::new();
-            for row in deletes {
-                candidates
-                    .entry(fold_for_ntfs(&row.path))
-                    .or_default()
-                    .push(row.path.as_str());
-            }
-            return Self::Folded {
-                candidates,
-                disk: RefCell::new(OnDiskPaths::new(authority.rooted())),
-            };
+        if authority.proven_case_insensitive() {
+            let folded = deletes.iter().map(|row| fold_for_ntfs(&row.path)).collect();
+            return Self::Folded(folded);
         }
         let exact = deletes.iter().map(|row| row.path.as_str()).collect();
         Self::Exact(exact)
     }
 
-    fn contains(&self, rel: &str, kind: EntryKind) -> bool {
+    fn contains(&self, rel: &str) -> bool {
         match self {
             Self::Apfs { observed, listed } => observed
                 .find(rel)
                 .ok()
                 .flatten()
                 .is_some_and(|matched| listed.contains(&matched)),
-            Self::Folded { candidates, disk } => {
-                candidates.get(&fold_for_ntfs(rel)).is_some_and(|paths| {
-                    paths
-                        .iter()
-                        .any(|path| *path == rel || disk.borrow_mut().same_entry(rel, path, kind))
-                })
-            }
+            Self::Folded(set) => set.contains(&fold_for_ntfs(rel)),
             Self::Exact(set) => set.contains(rel),
         }
     }
@@ -146,7 +125,7 @@ impl<'a> SurvivingWrites<'a> {
         if let Some(policy) = authority.apfs_names() {
             return Self::Apfs(ObservedPaths::new(policy, writable));
         }
-        if authority.name_semantics().case_insensitive {
+        if authority.proven_case_insensitive() {
             let mut dirs = HashSet::new();
             for path in writable {
                 for (at, _) in path.match_indices('/') {
@@ -261,7 +240,7 @@ fn collect_clearable_subtree(
                     }
                 }
                 EntryKind::File | EntryKind::Symlink => {
-                    if !deletes.contains(&rel, kind) {
+                    if !deletes.contains(&rel) {
                         return false;
                     }
                 }
@@ -401,6 +380,7 @@ pub(crate) fn reverify_clearable_blocking_dirs(
 /// refuses immediately so nothing unrescued is ever touched.
 pub(crate) fn phase_remove_blocking_dirs(
     site: &Site<'_>,
+    intent: Option<&crate::describe::RestoreIntent>,
     dirs_to_remove: &[String],
 ) -> Result<Vec<String>, CheckpointError> {
     if dirs_to_remove.is_empty() {
@@ -434,6 +414,22 @@ pub(crate) fn phase_remove_blocking_dirs(
             }
             return Err(error);
         }
+        // THE CASE RULE, ASKED AT THE RMDIR (W24), as at every unlink.
+        crate::casefold_exec::refuse_live(
+            &crate::casefold_exec::LiveSite {
+                authority: site.authority,
+                resolve_with: &site.resolve_with,
+                recover: intent.map(|intent| (intent, site.control_dir)),
+            },
+            dir,
+            crate::casefold_exec::LivePoint::Path,
+            &|| {
+                format!(
+                    "the paths this abort deletes are deleted; {dir:?} and the entry it replaced \
+                     are as they were"
+                )
+            },
+        )?;
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
                 paths.record_husk_removal(dir);
@@ -473,23 +469,6 @@ mod tests {
     };
     use crate::execute::{is_whole_tree_abort, RestoreContext};
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn folded_delete_lookup_does_not_cover_an_unplanned_sibling() {
-        let dir = std::env::temp_dir().join(format!("ckpt-abort-fold-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("dir")).unwrap();
-        std::fs::write(dir.join("dir/k"), b"planned").unwrap();
-        std::fs::hard_link(dir.join("dir/k"), dir.join("dir/\u{212a}")).unwrap();
-        let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
-        let deletes = DeleteLookup::Folded {
-            candidates: HashMap::from([(fold_for_ntfs("dir/k"), vec!["dir/k"])]),
-            disk: RefCell::new(OnDiskPaths::new(&rooted)),
-        };
-        assert!(deletes.contains("dir/k", EntryKind::File));
-        assert!(!deletes.contains("dir/\u{212a}", EntryKind::File));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     fn intent_with(verb: &str, scope: Option<Vec<String>>) -> RestoreIntent {
         RestoreIntent {
             phase: RestorePhase::Writing,
@@ -512,12 +491,14 @@ mod tests {
                     target_head: None,
                     target_ref: "main".to_string(),
                     scope,
+                    resolved_scope: None,
                 },
                 rescue_id: None,
                 later_rescues: vec![],
                 attempt: 1,
                 durability_unconfirmed: false,
                 durability_dirs: None,
+                resolved_planned_paths: false,
             }),
         }
     }
@@ -616,7 +597,8 @@ mod tests {
         };
         // `a/already-gone` does not exist; Phase 4b skips ENOENT and still removes `a`.
         let removed =
-            phase_remove_blocking_dirs(&site, &["a/already-gone".into(), "a".into()]).unwrap();
+            phase_remove_blocking_dirs(&site, None, &["a/already-gone".into(), "a".into()])
+                .unwrap();
         assert_eq!(removed, vec!["a".to_string()]);
         assert!(!dir.join("a").exists());
         let _ = std::fs::remove_dir_all(&dir);

@@ -466,11 +466,14 @@ fn vcs_lines(plan: &ReclaimPlan) -> Vec<String> {
             } else {
                 git.unpushed_head
             };
-            let mut detail = format!(
-                "{unpushed} unpushed commit(s), {} stash entr{}",
-                git.stashes,
-                if git.stashes == 1 { "y" } else { "ies" }
-            );
+            let mut detail = format!("{unpushed} unpushed commit(s)");
+            if git.storage == Storage::InsideTree {
+                detail.push_str(&format!(
+                    ", {} stash entr{}",
+                    git.stashes,
+                    if git.stashes == 1 { "y" } else { "ies" }
+                ));
+            }
             if git.storage == Storage::Outside && git.unpushed_head > 0 && plan.keep_branch {
                 detail.push_str(&format!(
                     "; --keep-branch: they stay on {} in {}",

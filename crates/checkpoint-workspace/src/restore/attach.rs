@@ -60,6 +60,63 @@ fn head_spec(attach: &Attach) -> HeadSpec {
     }
 }
 
+/// Verify the private registration and each attempt container before using
+/// any path from the interrupted operation.
+pub(super) fn check_staging_paths(
+    record: &Record,
+    op: &RestoreInfo,
+) -> Result<(), CheckpointError> {
+    if !admin::is_hex_id(&op.op) {
+        return Err(fail(
+            "ws/restore-staging-unavailable",
+            "the recorded restore operation id is invalid",
+            record,
+        ));
+    }
+    if let Some(info) = &op.register {
+        let common = record
+            .reclaim
+            .as_ref()
+            .and_then(|r| r.git.as_ref())
+            .and_then(|git| git.common_dir.as_deref())
+            .ok_or_else(|| {
+                fail(
+                    "ws/restore-git-unfinished",
+                    "the private registration has no repository",
+                    record,
+                )
+            })?;
+        admin::check_private_path(
+            Path::new(common),
+            STAGING_PREFIX,
+            &record.workspace_id,
+            &op.op,
+            &info.private,
+        )
+        .map_err(|why| fail("ws/restore-git-unfinished", why, record))?;
+    }
+    let prefix = format!("{STAGING_PREFIX}{}-", record.workspace_id);
+    let parent = Path::new(&op.target).parent();
+    for staging in &op.staging {
+        let path = Path::new(staging);
+        let attempt = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(&prefix));
+        if !path.is_absolute()
+            || path.parent() != parent
+            || !attempt.is_some_and(admin::is_attempt_id)
+        {
+            return Err(fail(
+                "ws/restore-staging-unavailable",
+                "the recorded staging path does not match this restore",
+                record,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The current attempt's staging container (the last one the record names).
 fn staging_of(op: &RestoreInfo, parent: &Path) -> PathBuf {
     op.staging
@@ -231,7 +288,7 @@ impl Run<'_> {
             // Steps 1 and 2, all private: a new staging attempt (an earlier
             // one is named, never removed for you), P built again.
             let info = Journal::register(&self);
-            admin::remove_private(Path::new(&info.private))
+            admin::remove_private(&common, Path::new(&info.private))
                 .map_err(|why| refusal("ws/restore-git-unfinished", why, JsonObject::new()))?;
             if let Err(err) = self.stage() {
                 return Err(self.abandon(err));
@@ -435,7 +492,7 @@ pub(super) fn abandon_attached(
             ));
         }
     }
-    admin::remove_private(Path::new(&info.private)).map_err(failed)?;
+    admin::remove_private(&common, Path::new(&info.private)).map_err(failed)?;
     if let Ok(dir) = PlatformRootedDir::open(&parent) {
         if let Some(sname) = staging.file_name().and_then(|n| n.to_str()) {
             if matches!(dir.metadata(&format!("{sname}/tree")), Ok(None)) {

@@ -103,10 +103,12 @@ pub struct RestoreTarget {
     pub target_head: Option<String>,
     /// What the person typed, for messages only; never resolved again.
     pub target_ref: String,
-    /// `take` only: the normalized, root-relative selectors the take was
-    /// scoped to. `None` for a whole-tree restore. `--abort` of a scoped
-    /// restore touches only these paths.
+    /// Normalized, root-relative selectors. A missing scope denotes a
+    /// whole-tree restore. Recovery keeps the saved selection.
     pub scope: Option<Vec<String>>,
+    /// Effective spellings when recovery widened `scope` (for example,
+    /// restoring a folding-volume rescue onto a case-sensitive root).
+    pub resolved_scope: Option<Vec<String>>,
 }
 
 /// A rescue copy taken by a `--continue` or `--abort` pass (the tree as it
@@ -150,6 +152,10 @@ pub struct Lineage {
     /// Their ancestors are derived at the barrier. `None` means no set was
     /// recorded; `Some([])` means the attempt has no directory work.
     pub durability_dirs: Option<Vec<String>>,
+    /// `planned_writes` / `planned_deletes` were recorded with their resolved
+    /// destination spellings (exact written leaf inside resolved parent).
+    /// Written only when true; absent on older intents.
+    pub resolved_planned_paths: bool,
 }
 
 impl Lineage {
@@ -176,6 +182,12 @@ impl Lineage {
                 Some(paths) => JsonValue::Array(paths.iter().map(|p| jstr(p)).collect()),
             },
         );
+        if let Some(paths) = &self.target.resolved_scope {
+            o.set(
+                "resolved_scope",
+                JsonValue::Array(paths.iter().map(|p| jstr(p)).collect()),
+            );
+        }
         o.set("rescue_id", opt(&self.rescue_id));
         o.set(
             "later_rescues",
@@ -201,6 +213,9 @@ impl Lineage {
                 "durability_dirs",
                 JsonValue::Array(dirs.iter().map(|p| jstr(p)).collect()),
             );
+        }
+        if self.resolved_planned_paths {
+            o.set("resolved_planned_paths", JsonValue::Bool(true));
         }
         Ok(JsonValue::Object(o))
     }
@@ -233,21 +248,35 @@ impl Lineage {
             ));
         }
         let scope = match obj.get("scope") {
-            Some(JsonValue::Null) => None,
-            Some(JsonValue::Array(rows)) => Some(
-                rows.iter()
-                    .map(|v| {
-                        v.as_str()
+            None | Some(JsonValue::Null) => None,
+            Some(value @ JsonValue::Array(rows)) => {
+                let paths = rows
+                    .iter()
+                    .map(|row| {
+                        row.as_str()
                             .map(str::to_string)
                             .ok_or_else(|| "intent.lineage.scope holds a non-string".to_string())
                     })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            _ => return Err("intent.lineage.scope missing or not an array".to_string()),
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The take verb validates its saved selectors against the
+                // destination's boundaries and reports an invalid selection
+                // with recovery instructions.
+                if verb != VERB_TAKE {
+                    let normalized =
+                        checkpoint_history::normalize_scope_selectors(Some(value.clone()))
+                            .map_err(|error| format!("intent.lineage.scope is invalid: {error}"))?;
+                    if normalized.as_ref() != Some(&paths) {
+                        return Err("intent.lineage.scope is not normalized".to_string());
+                    }
+                }
+                Some(paths)
+            }
+            _ => return Err("intent.lineage.scope is not an array".to_string()),
         };
-        if (verb == VERB_TAKE) != scope.is_some() {
-            return Err("intent.lineage.scope disagrees with the verb".to_string());
+        if verb == VERB_TAKE && scope.is_none() {
+            return Err("intent.lineage.scope missing for take".to_string());
         }
+        let resolved_scope = scope::parse_resolved_scope(obj, scope.as_deref(), &verb)?;
         let later = obj
             .get("later_rescues")
             .and_then(JsonValue::as_array)
@@ -279,6 +308,7 @@ impl Lineage {
                 target_head: opt(obj, "target_head")?,
                 target_ref: req("target_ref")?,
                 scope,
+                resolved_scope,
             },
             rescue_id: opt(obj, "rescue_id")?,
             later_rescues: later,
@@ -307,6 +337,13 @@ impl Lineage {
                         .collect::<Result<Vec<_>, String>>()?,
                 ),
                 Some(_) => return Err("intent.lineage.durability_dirs is not an array".into()),
+            },
+            resolved_planned_paths: match obj.get("resolved_planned_paths") {
+                None => false,
+                Some(JsonValue::Bool(v)) => *v,
+                Some(_) => {
+                    return Err("intent.lineage.resolved_planned_paths is not a boolean".into())
+                }
             },
         })
     }
@@ -941,6 +978,7 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 }
 
 mod advice;
+mod scope;
 pub use advice::{
     interrupted_restore_advice, interrupted_restore_advice_for_history, release_record_by_hand,
     unreadable_intent_advice, BlockedAdvice, Resolution,

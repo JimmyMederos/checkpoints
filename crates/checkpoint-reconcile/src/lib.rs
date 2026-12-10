@@ -42,6 +42,8 @@
 
 pub mod announce;
 mod apfs;
+mod casefold_exec;
+pub mod casefold_guard;
 pub mod consequence_json;
 pub mod describe;
 pub mod engine;
@@ -57,6 +59,7 @@ pub mod policy;
 pub mod rescued;
 pub mod resolve;
 pub mod restore_command;
+mod restore_names;
 mod text;
 pub mod write;
 
@@ -240,13 +243,39 @@ pub struct LiveTreeAuthority {
     rooted: PlatformRootedDir,
     /// The root's name rules, asked once of the held handle (W24).
     names: checkpoint_fs::NameSemantics,
+    /// Whether subdirectories on this root's filesystem can carry independent
+    /// per-directory case-folding flags (`FS_CASEFOLD_FL` on ext4/f2fs/tmpfs/bcachefs).
+    per_dir_casefold: bool,
     apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
     native_apfs: bool,
     #[cfg(target_os = "macos")]
     filesystem_type: std::io::Result<String>,
-    /// Directories below the root already asked whether they fold names
-    /// (a `chattr +F` directory under a POSIX root; W24).
-    dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    /// Directories (the root included) probed for their case rule, counted
+    /// (W24).
+    /// Never cached: see [`Self::probe_dir`].
+    dir_probes: std::sync::atomic::AtomicUsize,
+    /// Test-only directory semantics overrides, each in force once the probe
+    /// count reaches its threshold.
+    #[cfg(any(test, feature = "test-seams"))]
+    dir_probe_overrides: std::sync::Mutex<
+        std::collections::HashMap<String, (checkpoint_fs::DirSemanticsProbe, usize)>,
+    >,
+}
+
+/// What [`LiveTreeAuthority::chain_case_rule`] found on the way to a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainCaseRule {
+    /// Every existing directory compares names exactly.
+    Exact,
+    /// This directory (root-relative, `""` for the root) folds names now.
+    Folds(String),
+    /// This directory opened, but its casefold flag could not be read.
+    Unknown(String),
+    /// The walk stopped at this directory without an answer: a mount point
+    /// (not entered) or a directory that cannot be opened (permissions, a
+    /// forbidden identity). Not a case rule: the operation that goes there
+    /// meets the same error and reports it as what it is.
+    Blocked(String),
 }
 
 impl LiveTreeAuthority {
@@ -305,15 +334,19 @@ impl LiveTreeAuthority {
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
+        let per_dir_casefold = rooted.supports_per_dir_casefold();
         let authority = LiveTreeAuthority {
             root_real,
             rooted,
             names,
+            per_dir_casefold,
             apfs_names: None,
             native_apfs: false,
             #[cfg(target_os = "macos")]
             filesystem_type,
-            dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
+            dir_probes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-seams"))]
+            dir_probe_overrides: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         #[cfg(target_os = "macos")]
         let authority = authority.with_macos_apfs_probe(apfs_probe);
@@ -406,60 +439,187 @@ impl LiveTreeAuthority {
             })
     }
 
-    /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
-    /// the root when empty) open names in another case? The root's answer
-    /// covers the whole tree where it already folds; below a POSIX root a
-    /// directory may still (`chattr +F` on ext4, f2fs, tmpfs), so it is
-    /// asked of that directory, once. Unreachable: yes (fail closed).
-    pub fn dir_folds(&self, rel_dir: &str) -> bool {
-        if self.names.folds_boundaries() {
-            return true;
-        }
-        if rel_dir.is_empty() {
-            return false;
-        }
-        if let Ok(cache) = self.dir_folds.lock() {
-            if let Some(known) = cache.get(rel_dir) {
-                return *known;
-            }
-        }
-        let folds = self.rooted.dir_name_semantics(rel_dir).folds_boundaries();
-        if let Ok(mut cache) = self.dir_folds.lock() {
-            cache.insert(rel_dir.to_string(), folds);
-        }
-        folds
+    /// Whether subdirectories on this root's filesystem carry independent
+    /// per-directory case-folding flags (`FS_CASEFOLD_FL` on Linux ext4, f2fs,
+    /// tmpfs, bcachefs). A restore there refuses when a directory it touches
+    /// folds ([`crate::casefold_guard`]; #136).
+    pub fn supports_per_dir_casefold(&self) -> bool {
+        self.per_dir_casefold
     }
 
-    /// Does any EXISTING ancestor directory of `rel` fold names? Asked only
-    /// where it changes the answer: for a path that a folded boundary
-    /// protects and an exact one does not.
+    /// The whole destination volume is PROVEN to fold case (NTFS, FAT, exFAT,
+    /// SMB, a case probe that saw it on xfs/zfs): never on a filesystem with
+    /// per-directory flags, never on an `uncertain` or `may_fold_case` root.
+    /// Off APFS, only here do matching, rescue lookups, deletes and outcome
+    /// verification fold names.
+    pub fn proven_case_insensitive(&self) -> bool {
+        !self.per_dir_casefold && self.names.is_proven_case_insensitive()
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_per_dir_casefold_root_for_test(&mut self, root_folds: bool) {
+        self.per_dir_casefold = true;
+        self.names.case_insensitive = root_folds;
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_dir_folds_for_test(&self, rel_dir: &str, folds: bool) {
+        self.set_dir_folds_after_probes_for_test(rel_dir, folds, 0);
+    }
+
+    /// As [`Self::set_dir_folds_for_test`], in force only after `probes`
+    /// more probes (of any directory): a flip between two live questions.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_dir_folds_after_probes_for_test(&self, rel_dir: &str, folds: bool, probes: usize) {
+        let sem = checkpoint_fs::NameSemantics {
+            case_insensitive: folds,
+            ..checkpoint_fs::NameSemantics::default()
+        };
+        self.set_dir_probe_after_probes_for_test(
+            rel_dir,
+            checkpoint_fs::DirSemanticsProbe::Dir(sem),
+            probes,
+        );
+    }
+
+    /// The probe of `rel_dir` answers `answer` after `probes` more probes.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_dir_probe_after_probes_for_test(
+        &self,
+        rel_dir: &str,
+        answer: checkpoint_fs::DirSemanticsProbe,
+        probes: usize,
+    ) {
+        let from = self.dir_probe_count() + probes;
+        if let Ok(mut overrides) = self.dir_probe_overrides.lock() {
+            overrides.insert(rel_dir.to_string(), (answer, from));
+        }
+    }
+
+    /// How many directories (the root included) were probed for their case rule
+    /// since this authority was minted.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn dir_probe_count(&self) -> usize {
+        self.dir_probes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Ask the directory `rel_dir` (root-relative, `""` for the root) for its
+    /// case rule NOW. Never cached: a `chattr +F` between two questions
+    /// is seen by the second one.
+    pub(crate) fn probe_dir(&self, rel_dir: &str) -> checkpoint_fs::DirSemanticsProbe {
+        let _count = self
+            .dir_probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(known) = self.probe_override(rel_dir, _count) {
+            return known;
+        }
+        self.rooted.probe_dir_name_semantics(rel_dir)
+    }
+
+    /// Count one directory answered during a chain walk, and let a test
+    /// override replace the answer.
+    fn counted_probe(
+        &self,
+        _rel_dir: &str,
+        probe: checkpoint_fs::DirSemanticsProbe,
+    ) -> checkpoint_fs::DirSemanticsProbe {
+        let _count = self
+            .dir_probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(known) = self.probe_override(_rel_dir, _count) {
+            return known;
+        }
+        probe
+    }
+
+    /// The test override for `rel_dir`, if it is in force at the `count`th
+    /// probe.
+    #[cfg(any(test, feature = "test-seams"))]
+    fn probe_override(
+        &self,
+        rel_dir: &str,
+        count: usize,
+    ) -> Option<checkpoint_fs::DirSemanticsProbe> {
+        self.dir_probe_overrides
+            .lock()
+            .ok()
+            .and_then(|overrides| overrides.get(rel_dir).copied())
+            .and_then(|(known, from)| (count >= from).then_some(known))
+    }
+
+    /// Does the existing directory `rel_dir` open names in another case? The
+    /// root's whole-volume answer, fail-closed (`uncertain` and
+    /// `may_fold_case` fold). A directory with its own `+F` flag below a
+    /// case-sensitive root is not asked here: a restore that touches one is
+    /// refused before planning finishes ([`crate::casefold_guard`]), and the
+    /// boundary guard ([`Self::folds_under`]) asks such directories live.
+    pub fn dir_folds(&self, _rel_dir: &str) -> bool {
+        self.names.folds_boundaries()
+    }
+
+    /// Does any EXISTING ancestor directory of `rel` fold boundaries? Fail-
+    /// closed for `BoundaryPolicy` and `resolve.rs`; asked only when a path's
+    /// boundary status actually differs by case. On a per-directory
+    /// filesystem every directory is probed LIVE, the root included: a root
+    /// or directory flipped to `+F` after planning still makes `.GIT` the
+    /// `.git` boundary (and `.checkpoint-workspace` the marker) for the write
+    /// or unlink that follows.
     pub fn folds_under(&self, rel: &str) -> bool {
-        if self.names.folds_boundaries() {
-            return true;
-        }
+        self.names.folds_boundaries() || (self.per_dir_casefold && self.chain_folds(rel))
+    }
+
+    /// Does the root, or an existing directory on the way from it to `rel`'s
+    /// parent, fold names now? Probed live, never cached. A directory that
+    /// cannot be asked counts as folding; a missing one ends the chain (what
+    /// follows is created under the last existing directory's rule).
+    pub(crate) fn chain_folds(&self, rel: &str) -> bool {
+        matches!(
+            self.chain_case_rule(rel),
+            ChainCaseRule::Folds(_) | ChainCaseRule::Unknown(_)
+        )
+    }
+
+    /// The case rule on the way from the root to `rel`'s parent, asked live
+    /// directory by directory (the root first): the first directory that
+    /// folds names now or whose flag cannot be read. The walk never crosses
+    /// a mount and never answers for a directory it cannot open: there it
+    /// stops ([`ChainCaseRule::Blocked`]), and whatever goes through it meets
+    /// the same boundary or error and reports it as what it is.
+    pub(crate) fn chain_case_rule(&self, rel: &str) -> ChainCaseRule {
+        use checkpoint_fs::DirSemanticsProbe;
         let rel = rel.trim_matches('/');
-        let mut dir = String::new();
-        for part in rel
-            .split('/')
-            .take(rel.split('/').count().saturating_sub(1))
-        {
-            if !dir.is_empty() {
-                dir.push('/');
-            }
-            dir.push_str(part);
-            match self.rooted.metadata(&dir) {
-                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir => {
-                    if self.dir_folds(&dir) {
-                        return true;
-                    }
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let mut found = ChainCaseRule::Exact;
+        self.rooted.probe_dir_chain(parent, &mut |dir, probe| {
+            let probe = self.counted_probe(dir, probe);
+            found = match probe {
+                DirSemanticsProbe::Dir(sem) => match casefold_guard::case_rule_of(sem) {
+                    casefold_guard::DirCaseRule::Exact => return false,
+                    casefold_guard::DirCaseRule::Folds => ChainCaseRule::Folds(dir.to_string()),
+                    casefold_guard::DirCaseRule::Unknown => ChainCaseRule::Unknown(dir.to_string()),
+                },
+                DirSemanticsProbe::NotDir if !dir.is_empty() => ChainCaseRule::Exact,
+                DirSemanticsProbe::MountBoundary | DirSemanticsProbe::Unreadable
+                    if !dir.is_empty() =>
+                {
+                    ChainCaseRule::Blocked(dir.to_string())
                 }
-                // The chain ends: what follows is created by the restore
-                // and inherits the last existing directory's rule.
-                Ok(_) => return false,
-                Err(_) => return true,
-            }
-        }
-        false
+                // The held root cannot be asked: nothing below it can be,
+                // and the effect meets the same error.
+                DirSemanticsProbe::NotDir
+                | DirSemanticsProbe::Unreadable
+                | DirSemanticsProbe::MountBoundary => ChainCaseRule::Blocked(dir.to_string()),
+            };
+            true
+        });
+        found
     }
 
     /// The REAL root this authority resolves to.
@@ -470,7 +630,21 @@ impl LiveTreeAuthority {
     /// Read the rescue through the held directory and its restore boundaries.
     pub fn capture_rescue_files<S: checkpoint_capture::CaptureSink>(
         &self,
+        request: checkpoint_capture::CaptureRequest,
+        required: &[&str],
+        sink: &mut S,
+    ) -> Result<checkpoint_capture::payload::CaptureOutcome, CheckpointError> {
+        self.capture_rescue_files_with_effective_scope(request, None, required, sink)
+    }
+
+    /// Read the rescue through the held directory, persisting
+    /// `request.scope_selectors` as `scope.selectors` while walking the
+    /// widened `effective_selectors` (and recording them under
+    /// `scope.resolved_selectors` when they differ).
+    pub fn capture_rescue_files_with_effective_scope<S: checkpoint_capture::CaptureSink>(
+        &self,
         mut request: checkpoint_capture::CaptureRequest,
+        effective_selectors: Option<&[String]>,
         required: &[&str],
         sink: &mut S,
     ) -> Result<checkpoint_capture::payload::CaptureOutcome, CheckpointError> {
@@ -485,6 +659,26 @@ impl LiveTreeAuthority {
                 ignore.with_required_paths(required)
             });
         }
+        request.scope_selectors =
+            checkpoint_capture::payload::normalize_scope_selectors(request.scope_selectors)?;
+        let effective = match effective_selectors {
+            Some(selectors) => {
+                checkpoint_capture::payload::normalize_scope_selectors(Some(selectors.to_vec()))?
+            }
+            None => None,
+        };
+        let walk_selectors = effective.as_deref().or(request.scope_selectors.as_deref());
+        let resolved = walk_selectors
+            .map(|selectors| {
+                let mut resolved = Vec::new();
+                for path in self.resolve_restore_scope(selectors)? {
+                    if !resolved.contains(&path) {
+                        resolved.push(path);
+                    }
+                }
+                Ok::<_, CheckpointError>(resolved)
+            })
+            .transpose()?;
         checkpoint_capture::payload::capture_files_for_restore(
             self.root_real(),
             &self.rooted,
@@ -492,6 +686,7 @@ impl LiveTreeAuthority {
             sink,
             &(),
             self.apfs_boundary_names(),
+            resolved.as_deref(),
         )
     }
 
@@ -552,13 +747,25 @@ impl LiveTreeAuthority {
             checkpoint_capture::walk::WalkBudgets::default(),
             self.apfs_boundary_names(),
         )
-        .map_err(|e| {
-            checkpoint_format::error::refusal(
-                "verbs/observe-failed",
-                e.to_string(),
-                checkpoint_format::JsonObject::new(),
-            )
-        })
+        .map_err(observe_error)
+    }
+
+    /// Observe only the paths selected by the caller's traversal predicate.
+    pub fn walk_observed_matching(
+        &self,
+        boundary: &checkpoint_capture::walk::Boundary,
+        ignore: &checkpoint_capture::ignore::IgnoreSet,
+        includes: &dyn Fn(&str) -> bool,
+    ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
+        checkpoint_capture::walk::walk_tree_strict_matching(
+            self.rooted(),
+            boundary,
+            ignore,
+            checkpoint_capture::walk::WalkBudgets::default(),
+            self.apfs_boundary_names(),
+            includes,
+        )
+        .map_err(observe_error)
     }
 
     /// Stream-hash one file through the owned handle.
@@ -569,6 +776,14 @@ impl LiveTreeAuthority {
             .hash_file_streaming(rel, ByteBudget::FILES_CONTENT)?
             .map(|(_, hex)| hex))
     }
+}
+
+fn observe_error(error: CheckpointError) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "verbs/observe-failed",
+        format!("{}: {}", error.code, error.message),
+        checkpoint_format::JsonObject::new(),
+    )
 }
 
 /// `is_inside_root` under `path.resolve`

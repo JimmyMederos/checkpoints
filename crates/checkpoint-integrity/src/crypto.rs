@@ -13,7 +13,7 @@
 //!
 //! - constants: `aes-256-gcm`, KEY=32, SALT=16, NONCE=12, TAG=16 bytes
 //! - per-entry key = HKDF-SHA256(master, salt=<raw 16 B envelope salt>,
-//!   info=`checkpoint-engine/env/v1|<captureId>|<scope>|<name>`, dkLen 32)
+//!   info=`checkpoint-engine/env/v<version>|<label>`, dkLen 32)
 //! - AES-256-GCM with the tag length PINNED at both construction and
 //!   verification — a truncated tag is structural malformation, never a
 //!   reduced-strength accept (the whole reason the
@@ -29,10 +29,11 @@
 //! indistinguishable BY DESIGN.
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 /// AES-256 key length.
 pub const KEY_BYTES: usize = 32;
@@ -54,11 +55,24 @@ pub const DEFAULT_SCRYPT_P: u32 = 1;
 /// 32)`): extract with `salt`, expand with `info`.
 pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
     assert!(out_len <= 255 * 32, "HKDF output length bound");
-    let hkdf = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut okm = vec![0u8; out_len];
-    hkdf.expand(info, &mut okm)
-        .expect("out_len asserted <= 255*32");
+    hkdf_into(ikm, salt, info, &mut okm);
     okm
+}
+
+pub(crate) fn derive_entry_key(
+    master: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    key: &mut Zeroizing<[u8; KEY_BYTES]>,
+) {
+    hkdf_into(master, salt, info, key.as_mut());
+}
+
+fn hkdf_into(ikm: &[u8], salt: &[u8], info: &[u8], okm: &mut [u8]) {
+    let (mut prk, hkdf) = Hkdf::<Sha256>::extract(Some(salt), ikm);
+    prk.as_mut_slice().zeroize();
+    hkdf.expand(info, okm).expect("HKDF output length bound");
 }
 
 /// scrypt passphrase stretch — `scryptSync(passphrase, salt, 32, {N, r, p,
@@ -97,10 +111,10 @@ pub fn gcm256_seal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> (Vec<u8>, [u8; TAG_BYTES]) {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     let sealed = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: plaintext,
                 aad,
@@ -127,14 +141,14 @@ pub fn gcm256_open(
     ciphertext: &[u8],
     tag: &[u8; TAG_BYTES],
 ) -> Option<Vec<u8>> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let cipher = Aes256Gcm::new(key.into());
     let mut sealed = ciphertext.to_vec();
     // Aead::decrypt expects ciphertext||tag with the SAME pinned length we
     // required of `tag` before this call — a truncated tag never reaches
     // the cipher (the callers enforce TAG_BYTES structurally).
     sealed.extend_from_slice(tag);
     cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: &sealed, aad })
+        .decrypt(nonce.into(), Payload { msg: &sealed, aad })
         .ok()
 }
 
@@ -159,3 +173,11 @@ pub fn same_secret(a: &[u8], b: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn gcm_cipher_and_entry_key_zeroize_on_drop() {
+    fn assert_zeroizes<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroizes::<Aes256Gcm>();
+    assert_zeroizes::<Zeroizing<[u8; KEY_BYTES]>>();
+}

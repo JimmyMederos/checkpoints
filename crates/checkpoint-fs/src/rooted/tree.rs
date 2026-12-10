@@ -2,4 +2,4 @@
 
 mod directory;
 mod entries;
-mod removal;
+pub(super) mod removal;

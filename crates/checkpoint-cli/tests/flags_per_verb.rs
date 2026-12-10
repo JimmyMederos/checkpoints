@@ -52,6 +52,20 @@ fn every_command_refuses_every_flag_it_does_not_take() {
             }
             let (code, stdout, stderr) = run(&dir, &args);
             assert_eq!(code, 2, "{args:?}: {stdout}{stderr}");
+            if *flag == "json" {
+                let doc = checkpoint_format::parse_json(&stdout).unwrap();
+                let field = |key| {
+                    doc.as_object()
+                        .and_then(|o| o.get(key))
+                        .and_then(checkpoint_format::JsonValue::as_str)
+                };
+                assert_eq!(field("code"), Some("cli/unknown-flag"));
+                assert!(field("message")
+                    .unwrap()
+                    .contains(&format!("`ckpt {name}`")));
+                tried += 1;
+                continue;
+            }
             assert!(
                 stderr.starts_with("REFUSED [cli/unknown-flag]"),
                 "{args:?}: {stderr}"

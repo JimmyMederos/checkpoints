@@ -14,7 +14,7 @@ use crate::receipts::{
 
 use super::{
     CANNOT_TELL_CODES, OBJECT_BLOB, OBJECT_RECORD, VERIFY_CANNOT_TELL, VERIFY_DAMAGED,
-    VERIFY_INTACT, VERIFY_RETIRED,
+    VERIFY_INTACT, VERIFY_RETIRED, VERIFY_UNKNOWN_SCHEMA,
 };
 pub(super) fn classify_error_code(code: &str) -> &'static str {
     if CANNOT_TELL_CODES.contains(&code) {
@@ -51,6 +51,9 @@ pub(super) fn classify_checkpoint_error(error: &CheckpointError) -> &'static str
 
 pub(super) fn classify_error(error: &Error) -> &'static str {
     match error {
+        Error::Checkpoint(error) if error.code == "record/unknown-schema-major" => {
+            VERIFY_UNKNOWN_SCHEMA
+        }
         Error::Checkpoint(error) => classify_checkpoint_error(error),
         Error::Io(_) => classify_error_code(&error.code_string()),
     }
@@ -240,6 +243,7 @@ pub(super) struct Recorder {
     pub(super) damaged: u64,
     pub(super) cannot_tell: u64,
     pub(super) retired: u64,
+    pub(super) unknown_schema: u64,
 }
 
 impl Recorder {
@@ -251,6 +255,7 @@ impl Recorder {
             damaged: 0,
             cannot_tell: 0,
             retired: 0,
+            unknown_schema: 0,
         }
     }
 
@@ -260,7 +265,8 @@ impl Recorder {
             VERIFY_DAMAGED => self.damaged += 1,
             VERIFY_CANNOT_TELL => self.cannot_tell += 1,
             VERIFY_RETIRED => self.retired += 1,
-            _ => unreachable!("the four verdicts"),
+            VERIFY_UNKNOWN_SCHEMA => self.unknown_schema += 1,
+            _ => unreachable!("verify verdict"),
         }
         self.states.insert(state);
         if state != VERIFY_INTACT && listed {
@@ -272,11 +278,13 @@ impl Recorder {
         }
     }
 
-    /// `worst(states)`: damaged > cannot-tell > intact; RETIRED IS NOT A
-    /// VERDICT ABOUT THE STORE — counted and announced, never degrading.
+    /// Known damage takes precedence over unsupported schemas and other
+    /// uncertainty. Retired objects do not degrade the store verdict.
     pub(super) fn worst(&self) -> &'static str {
         if self.states.contains(VERIFY_DAMAGED) {
             VERIFY_DAMAGED
+        } else if self.unknown_schema != 0 {
+            VERIFY_UNKNOWN_SCHEMA
         } else if self.states.contains(VERIFY_CANNOT_TELL) {
             VERIFY_CANNOT_TELL
         } else {

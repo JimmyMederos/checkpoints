@@ -60,13 +60,6 @@ pub fn relative_posix_prefix(root: &Path, candidate: &Path) -> Option<String> {
     )
 }
 
-/// Windows reserved device base names (A7). Matched case-insensitively,
-/// before any `.` extension, mirroring win32 name resolution.
-const RESERVED_DEVICE_NAMES: [&str; 22] = [
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
 /// Validate `path` as a relative path and return its components.
 ///
 /// Refuses (`fs/path-invalid`): empty paths, absolute paths, `..`/`.`
@@ -122,6 +115,9 @@ fn validate_component(path: &str, component: &str, first: bool) -> Result<(), Ch
     if component == "." {
         return Err(path_invalid(path, "current-directory component"));
     }
+    if component.contains('/') {
+        return Err(path_invalid(path, "slash in component"));
+    }
     if component.contains('\\') {
         return Err(path_invalid(path, "backslash in component"));
     }
@@ -139,14 +135,7 @@ fn validate_component(path: &str, component: &str, first: bool) -> Result<(), Ch
     if component.ends_with('.') || component.ends_with(' ') {
         return Err(path_invalid(path, "trailing dot/space in component"));
     }
-    let base = component.split('.').next().unwrap_or(component);
-    // Every reserved name is at most four bytes: skip the scan (and the
-    // lowercase copy it would need) for the common longer name.
-    if base.len() <= 4
-        && RESERVED_DEVICE_NAMES
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(base))
-    {
+    if crate::ntfs::is_reserved_device_name(component) {
         return Err(path_invalid(path, "reserved device name"));
     }
     Ok(())
@@ -210,6 +199,54 @@ mod tests {
         bad("trailing.");
         bad("trailing ");
         bad("has:colon");
+    }
+
+    #[test]
+    fn refuses_spaced_console_and_superscript_device_names() {
+        for reserved in [
+            "CON .txt",
+            "NUL   .json",
+            "COM1 .txt",
+            "lpt9  .log",
+            "CONIN$",
+            "conin$.txt",
+            "CONIN$ .txt",
+            "CONOUT$",
+            "conout$.json",
+            "conout$  .log",
+            "COM\u{00B9}",
+            "COM\u{00B2}",
+            "COM\u{00B3}",
+            "com\u{00B9}.txt",
+            "com\u{00B2} .txt",
+            "LPT\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
+            "lpt\u{00B3}.json",
+            "lpt\u{00B9} .json",
+        ] {
+            bad(reserved);
+            bad(&format!("dir/{reserved}"));
+            let err = validate_child_name(reserved, reserved, 0)
+                .expect_err(&format!("expected child refusal: {reserved:?}"));
+            assert_eq!(err.code, "fs/path-invalid", "wrong code for {reserved:?}");
+        }
+        for allowed in [
+            "COM0",
+            "COM10",
+            "COM\u{2074}",
+            "CONIN",
+            "CONOUT",
+            "console.txt",
+            "con x.txt",
+            " CON.txt",
+        ] {
+            ok(allowed);
+            assert!(
+                validate_child_name(allowed, allowed, 0).is_ok(),
+                "expected ok: {allowed:?}"
+            );
+        }
     }
 
     #[test]

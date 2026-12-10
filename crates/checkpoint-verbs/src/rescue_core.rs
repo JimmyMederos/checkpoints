@@ -72,6 +72,64 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
+        self.capture_scoped(authority, required, None, None)
+    }
+}
+
+pub(crate) struct ScopedStoreRescue {
+    rescue: StoreRescue,
+    selectors: Option<Vec<String>>,
+    effective_selectors: Option<Vec<String>>,
+}
+
+impl checkpoint_reconcile::RescueSink for ScopedStoreRescue {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+        self.capture_with_required_paths(root, &[])
+    }
+
+    fn capture_with_required_paths(
+        &self,
+        root: &Path,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        let authority = crate::plan::open_authority(root)?;
+        self.capture_from_authority(&authority, required)
+    }
+
+    fn capture_from_authority(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        self.rescue.capture_scoped(
+            authority,
+            required,
+            self.selectors.as_deref(),
+            self.effective_selectors.as_deref(),
+        )
+    }
+}
+
+impl StoreRescue {
+    pub(crate) fn with_scopes(
+        self,
+        selectors: Option<Vec<String>>,
+        effective_selectors: Option<Vec<String>>,
+    ) -> ScopedStoreRescue {
+        ScopedStoreRescue {
+            rescue: self,
+            selectors,
+            effective_selectors,
+        }
+    }
+
+    fn capture_scoped(
+        &self,
+        authority: &LiveTreeAuthority,
+        required: &[&str],
+        selectors: Option<&[String]>,
+        effective_selectors: Option<&[String]>,
+    ) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
         let request = CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
@@ -84,12 +142,18 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             ),
             floor_paths: self.floor_paths.clone(),
             ignore: self.ignore.clone(),
+            scope_selectors: selectors.map(<[String]>::to_vec),
             ..CaptureRequest::default()
         };
         // One durability batch: every captured blob is durable at its address
         // before `with_batch` returns, i.e. before the rescue head names them.
         let outcome = publisher.with_batch(|batch| {
-            authority.capture_rescue_files(request, required, &mut FilesPublishingSink { batch })
+            authority.capture_rescue_files_with_effective_scope(
+                request,
+                effective_selectors,
+                required,
+                &mut FilesPublishingSink { batch },
+            )
         })?;
         authority.revalidate_binding().map_err(|error| {
             fmt_refusal(
@@ -101,11 +165,12 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
 
         // What the capture read, per path: the restore compares each file it
         // deletes or replaces with this (docs/HAZARDS.md S2-1, H179). Off APFS,
-        // case-insensitive destinations (Windows NTFS, Linux vfat/exFAT/SMB/
-        // ntfs3/casefold ext4) fold keys so manifest spellings find the rescue
-        // row recorded under the on-disk spelling.
+        // whole-volume case-insensitive destinations (Windows NTFS, Linux
+        // vfat/exFAT/SMB/ntfs3) fold keys. Per-directory casefold filesystems
+        // (ext4/f2fs/tmpfs/bcachefs) use exact keys: a restore that touches a
+        // folding directory there is refused while it is planned (#136).
         let case_insensitive =
-            authority.apfs_names().is_none() && authority.name_semantics().case_insensitive;
+            authority.apfs_names().is_none() && authority.proven_case_insensitive();
         let digests = Some(RescueDigests::from_payload_for(
             &outcome.payload,
             case_insensitive,
@@ -230,7 +295,9 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 // Captured before the lock: the lock-time recheck republishes
                 // anything a collection swept meanwhile.
                 source_tree: None,
-                message: None,
+                message: selectors
+                    .filter(|scope| !scope.iter().any(String::is_empty))
+                    .map(|_| "Partial restore rescue. Covers the selected paths."),
             },
             &|path, budget| authority.read_rescue_file(path, budget),
         )?;

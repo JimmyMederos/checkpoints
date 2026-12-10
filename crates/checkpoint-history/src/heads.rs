@@ -182,6 +182,16 @@ impl HeadStoreReader {
     /// `name.localeCompare(name)`. An absent heads directory is an empty
     /// store; an unreadable one propagates.
     pub fn list(&self) -> Result<Vec<JsonValue>, Error> {
+        Ok(self
+            .list_with_filenames()?
+            .into_iter()
+            .map(|(_, head)| head)
+            .collect())
+    }
+
+    /// The same listing with each directory entry's spelling, for callers
+    /// that need to bind the head's stored name back to its filename.
+    pub fn list_with_filenames(&self) -> Result<Vec<(String, JsonValue)>, Error> {
         let entries = match self.fs.read_dir(&self.prefix)? {
             Some(entries) => entries,
             None => return Ok(Vec::new()),
@@ -221,12 +231,12 @@ impl HeadStoreReader {
                     JsonObject::new(),
                 )
             })?;
-            heads.push(checkpoint_format::parse_json(&text)?);
+            heads.push((name, checkpoint_format::parse_json(&text)?));
         }
         // The sort key is `a.name`; a head file whose `name` is not a
         // string is spelled as a typed refusal BEFORE sorting, so the
         // comparator stays total.
-        for head in &heads {
+        for (_, head) in &heads {
             if crate::js::js_field(head, "name")
                 .and_then(JsonValue::as_str)
                 .is_none()
@@ -246,7 +256,7 @@ impl HeadStoreReader {
         // ASCII names (primary+tertiary distinguish case variants), and for
         // out-of-alphabet names the residual order is the readdir order — the
         // same platform-dependent input a locale sort falls back to.
-        heads.sort_by(|a, b| {
+        heads.sort_by(|(_, a), (_, b)| {
             let an = crate::js::js_field(a, "name")
                 .and_then(JsonValue::as_str)
                 .expect("names pre-checked");

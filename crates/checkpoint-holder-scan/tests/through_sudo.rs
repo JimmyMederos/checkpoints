@@ -65,6 +65,8 @@ fn a_bad_argument_refuses_the_whole_run() {
         &["--tree", "/tmp", "1", "$(id)"][..],
         &["1", "2"],
         &["--tree", "/", "1"],
+        &["--tree", "/tmp", "1"],
+        &["--tree", "/tmp", "1", "1"],
     ] {
         let out = Command::new("sudo")
             .arg("-n")
@@ -76,6 +78,22 @@ fn a_bad_argument_refuses_the_whole_run() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
     }
+}
+
+#[test]
+fn a_non_utf8_argument_does_not_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(BIN)
+        .args([
+            "--tree".as_ref(),
+            std::ffi::OsStr::from_bytes(b"/tmp/\xff"),
+            "1".as_ref(),
+        ])
+        .env_remove("SUDO_UID")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
 }
 
 /// Start `sh -c script` in `cwd` and wait until it holds `file` open (or,
@@ -111,7 +129,10 @@ fn it_answers_for_the_callers_processes_and_nothing_of_roots() {
         );
         return;
     }
-    let dir = scratch("holder");
+    use std::os::unix::ffi::OsStrExt;
+    let base = scratch("holder");
+    let dir = base.join(std::ffi::OsStr::from_bytes(b"tree-\xff"));
+    std::fs::create_dir(&dir).unwrap();
     let held = dir.join("held.bin");
     std::fs::write(&held, b"x").unwrap();
     let root = std::path::Path::new("/");
@@ -144,11 +165,9 @@ fn it_answers_for_the_callers_processes_and_nothing_of_roots() {
         String::from_utf8_lossy(&out.stderr)
     );
     let recs = records(&out.stdout);
-    let dir_text = dir.to_string_lossy().into_owned();
-    let held_text = held.to_string_lossy().into_owned();
     let expect = [
-        (pids[0].clone(), "hold-cwd".to_string(), dir_text),
-        (pids[1].clone(), "hold-fd".to_string(), held_text),
+        (pids[0].clone(), "hold-cwd".to_string(), String::new()),
+        (pids[1].clone(), "hold-fd".to_string(), String::new()),
         (pids[2].clone(), "clear".to_string(), String::new()),
     ];
     for want in &expect {
@@ -157,5 +176,5 @@ fn it_answers_for_the_callers_processes_and_nothing_of_roots() {
     // pid 1 belongs to root: never answered for a non-root caller.
     assert!(recs.iter().all(|(p, _, _)| p != "1"), "{recs:?}");
     assert_eq!(recs.len(), 3, "{recs:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&base);
 }

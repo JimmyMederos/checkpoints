@@ -21,6 +21,8 @@ pub struct ReconcilePolicy {
     /// `None` = use the manifest's scope (or the whole root if neither).
     /// Validate with [`validate_selectors`] before planning.
     pub scope: Option<Vec<String>>,
+    /// Spelling of that selection as witnessed on the live destination.
+    pub observed_scope: Option<Vec<String>>,
     /// Accept a destination whose root identity does not match the expected
     /// root id. When false, a mismatch refuses
     /// with `files/root-mismatch`.
@@ -91,6 +93,7 @@ impl Default for ReconcilePolicy {
         Self {
             apfs_names: cfg!(target_os = "macos").then_some(ApfsNamePolicy::CONSERVATIVE),
             scope: None,
+            observed_scope: None,
             accept_different_root: false,
             expect_root_id: None,
             root_override_captured_for: None,
@@ -117,21 +120,28 @@ impl ReconcilePolicy {
     pub fn for_destination(mut self, names: checkpoint_fs::NameSemantics) -> Self {
         self.case_insensitive |= names.case_insensitive;
         self.ntfs_names |= names.ntfs_names;
-        self.fold_destination_dirs |= names.case_insensitive;
+        self.fold_destination_dirs |= names.is_proven_case_insensitive();
         self.fold_boundaries |= names.folds_boundaries();
         self.refuse_aliases |= names.refuses_aliases();
         self
     }
 
     /// Set the name rules from a held restore destination. Native APFS uses
-    /// its component policy. The macOS fallback also protects boundaries
-    /// under the destination's own fold when that fold applies.
+    /// its component policy. On filesystems with per-directory casefold flags
+    /// (Linux ext4/f2fs/tmpfs/bcachefs) names compare exactly: a restore that
+    /// touches a folding directory there, the root included, is refused by
+    /// [`crate::casefold_guard`] (#136).
     pub fn for_live_destination(self, authority: &crate::LiveTreeAuthority) -> Self {
-        Self {
+        let mut policy = Self {
             apfs_names: authority.apfs_names(),
             fold_boundaries: authority.folds_restore_boundaries(),
             ..self.for_destination(authority.name_semantics())
+        };
+        if authority.supports_per_dir_casefold() {
+            policy.fold_destination_dirs = false;
+            policy.case_insensitive = false;
         }
+        policy
     }
 
     /// Classify a root-relative restore path against the plan's boundaries.
