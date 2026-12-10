@@ -483,6 +483,17 @@ pub trait DirHandle: Sized {
         ))
     }
 
+    /// Open a direct child for reading and append through a no-follow handle.
+    /// Request append access when opening the handle, including for files that
+    /// only allow appends. Writes land at EOF regardless of the read cursor.
+    fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "read-append open unavailable",
+        ))
+    }
+
     /// lstat a direct child (terminal symlink not followed).
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta>;
 

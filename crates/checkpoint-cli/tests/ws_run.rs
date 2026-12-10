@@ -162,6 +162,222 @@ fn dollar_signs_reach_the_command_as_typed() {
 }
 
 #[test]
+fn shell_positional_parameters_match_a_direct_invocation() {
+    if !user_systemd("run-shell-argv") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-shell-argv");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let script = "printf '%s|' \"$0\" \"$@\"";
+    for args in [&["-c", script, "x", "y", "z"][..], &["-c", script][..]] {
+        let direct = Command::new("sh")
+            .current_dir(&tree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(direct.status.success(), "{:?}", direct.stderr);
+        let mut through_ckpt = vec!["ws", "run", "w1", "--", "sh"];
+        through_ckpt.extend_from_slice(args);
+        let out = sb.ckpt(&through_ckpt);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(out.stdout.as_bytes(), direct.stdout, "{args:?}");
+    }
+}
+
+#[test]
+fn a_command_name_ending_in_a_newline_and_its_arguments_are_verbatim() {
+    if !user_systemd("run-verbatim") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new("ws-run-verbatim");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let name = "-with 'quotes'\n";
+    ws_sandbox::write(&tree, name, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
+    std::fs::set_permissions(tree.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sb.ckpt(&[
+        "ws",
+        "run",
+        "w1",
+        "--",
+        &format!("./{name}"),
+        "two words",
+        "'\"\n",
+        "-x",
+        "",
+    ]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "two words\0'\"\n\0-x\0\0");
+}
+
+#[test]
+fn a_leading_dash_command_runs_once_without_running_other_path_entries() {
+    if !user_systemd("run-leading-dash") {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new("ws-run-leading-dash");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let bin = sb.project().join("bin");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    for (name, script) in [
+        ("-demo", "printf 'demo:%s|' \"$@\""),
+        ("--", "printf '%s\\n' 'unexpected --' >> probe-ran"),
+        ("-a", "printf '%s\\n' 'unexpected -a' >> probe-ran"),
+    ] {
+        ws_sandbox::write(&bin, name, &format!("#!/bin/sh\n{script}\n"));
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let locate = |name: &str| {
+        let out = Command::new("/bin/sh")
+            .args(["-c", "command -v \"$1\"", "sh", name])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap().trim_end().to_owned())
+    };
+    let launcher = locate("systemd-run").unwrap();
+    for shell in [Some("/bin/sh".to_owned()), locate("dash")]
+        .into_iter()
+        .flatten()
+    {
+        if shell != "/bin/sh" {
+            fake_systemd_run(
+                &bin,
+                r#"
+for arg do
+    shift
+    if [ "$arg" = /bin/sh ]; then arg=$CKPT_TEST_SHELL; fi
+    set -- "$@" "$arg"
+done
+exec "$CKPT_TEST_SYSTEMD_RUN" "$@"
+"#,
+            );
+        }
+        let out = Command::new(ws_sandbox::BIN)
+            .current_dir(sb.project())
+            .args(["ws", "run", "w1", "--", "-demo", "two words", "-x"])
+            .env("PATH", &path)
+            .env("CKPT_TEST_SHELL", &shell)
+            .env("CKPT_TEST_SYSTEMD_RUN", &launcher)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{shell}: {:?}", out.stderr);
+        assert!(
+            !tree.join("probe-ran").exists(),
+            "{shell} ran a probe command"
+        );
+        assert_eq!(out.stdout, b"demo:two words|demo:-x|", "{shell}");
+    }
+}
+
+#[test]
+fn a_launcher_that_returns_success_without_running_the_command_is_refused() {
+    if !user_systemd("run-false-success") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-false-success");
+    let id = sb.adopt(&sb.tree("w1"));
+    let bin = sb.project().join("bin");
+    fake_systemd_run(&bin, "exit 0");
+    let out = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "run", "w1", "--", "true"])
+        .env("PATH", format!("bin:{}", std::env::var("PATH").unwrap()))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("ws/run-failed"), "{stderr}");
+    assert!(session_of(&sb, &id).is_none());
+    assert!(!released(&sb, &id));
+}
+
+#[test]
+fn a_scope_created_after_ckpt_was_killed_does_not_run_the_command() {
+    if !user_systemd("run-killed-during-launch") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-killed-during-launch");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let bin = sb.0.join("bin");
+    let quote = |name| ws_sandbox::sh_quote(sb.0.join(name).to_str().unwrap());
+    let path = std::env::var("PATH").unwrap();
+    fake_systemd_run(
+        &bin,
+        &format!(
+            r#"
+PATH={launcher_path}; export PATH
+if [ "$1" = --help ]; then exec systemd-run "$@"; fi
+: > {ready}
+for i in $(seq 300); do
+  if [ -e {go} ]; then
+    systemd-run "$@" 2> {log}
+    printf '%s\n' "$?" > {done}
+    exit
+  fi
+  sleep 0.1
+done
+"#,
+            launcher_path = ws_sandbox::sh_quote(&path),
+            ready = quote("ready"),
+            go = quote("go"),
+            done = quote("done"),
+            log = quote("log"),
+        ),
+    );
+    let mut first = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "run", "w1", "--", "sh", "-c", "touch too-late"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the launcher to pause before creating its scope", || {
+        sb.0.join("ready").is_file()
+    });
+    let old_scope = session_of(&sb, &id).unwrap();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let second = sb.ckpt(&["ws", "run", "w1", "--", "true"]);
+    std::fs::write(sb.0.join("go"), "").unwrap();
+    wait_until("the original launcher to finish", || {
+        sb.0.join("done").is_file()
+    });
+    assert_eq!(second.code, 0, "{}{}", second.stdout, second.stderr);
+    assert!(
+        released(&sb, &id),
+        "{old_scope} was replaced by the second run"
+    );
+    assert!(
+        !tree.join("too-late").exists(),
+        "{old_scope} ran after release"
+    );
+    let log = std::fs::read_to_string(sb.0.join("log")).unwrap();
+    assert!(
+        log.contains("the ckpt runner ended before the command could start"),
+        "{log}"
+    );
+}
+
+fn fake_systemd_run(bin: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(bin).unwrap();
+    let launcher = bin.join("systemd-run");
+    std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
 fn a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did() {
     if !user_systemd("run-child") || !sudo_ok("run-child") {
         return;
@@ -172,11 +388,11 @@ fn a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did()
     let stop = sb.0.join("stop");
     let script = format!(
         // Its own output: an inherited pipe would hold the harness's read open.
-        "(while [ ! -e {} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & exit 0",
+        "(while [ ! -e {} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & kill -KILL $$",
         ws_sandbox::sh_quote(stop.to_str().unwrap())
     );
     let out = sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &script]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("still in"), "{}", out.stderr);
     let unit = session_of(&sb, &id).expect("the session goes on");
     assert!(!released(&sb, &id));
