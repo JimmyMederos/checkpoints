@@ -528,6 +528,96 @@ fn a_restore_onto_fat_rescues_folded_write_inside_ignored_dir() {
 
 /// The shell lines that make a casefold ext4 image, mount it at `ext` and
 /// hand it to the test user (inside [`in_private_mounts`]).
+/// A file put at an ignored folded target (`build/x` for the checkpoint's
+/// `Build/x`) while the rescue runs is in no rescue. The bindings are asked
+/// again before the intent: the run refuses there, before anything is
+/// deleted (`stray.txt` stays) and with no interrupted restore on record.
+#[test]
+fn a_fat_restore_refuses_a_folded_target_that_appears_during_the_rescue() {
+    let test = "a_fat_restore_refuses_a_folded_target_that_appears_during_the_rescue";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.vfat") {
+        println!("SKIPPED (needs mkfs.vfat): {test}");
+        return;
+    }
+    let sb = Sandbox::new("fat-late-binding");
+    let project = sb.project();
+    write(&project, ".ckptignore", "build/\n");
+    write(&project, "Build/x", "from-checkpoint\n");
+    let saved = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let fat = sb.0.join("fat");
+    std::fs::create_dir_all(&fat).unwrap();
+    let fat_s = fat.to_str().unwrap();
+    let (signal, release) = (sb.0.join("signal"), sb.0.join("release"));
+    let restore = sb.ckpt_as_user_sh(
+        &[
+            ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+            ("CHECKPOINT_PAUSE_AT", "restore:rescued-before-intent"),
+            ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+            ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+        ],
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            fat_s,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let fat_q = sh_quote(fat_s);
+    let script = format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 32M {img} && mkfs.vfat {img} >/dev/null && \
+         mount -o loop,uid={uid},gid={gid} {img} {fat_q} || exit 99\n\
+         mkdir {fat_q}/build && printf stray > {fat_q}/stray.txt || exit 98\n\
+         echo RESTORE-BEGIN; ( {restore} ) > {out} 2>&1 &\n\
+         pid=$!; i=0; while [ ! -f {signal} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n\
+         test -f {signal} || echo NO-PAUSE\n\
+         printf late-precious > {fat_q}/build/x\n\
+         touch {release}; wait $pid; cat {out}; echo RESTORE-END\n\
+         echo X-BEGIN; cat {fat_q}/build/x; echo X-END\n\
+         test -e {fat_q}/stray.txt && echo STRAY-KEPT\n\
+         echo RC=0\n",
+        img = sh_quote(sb.0.join("fat.img").to_str().unwrap()),
+        uid = id("-u"),
+        gid = id("-g"),
+        out = sh_quote(sb.0.join("out").to_str().unwrap()),
+        signal = sh_quote(signal.to_str().unwrap()),
+        release = sh_quote(release.to_str().unwrap()),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    if rc == 99 {
+        println!("SKIPPED (vfat could not be mounted here): {test}\n{all}");
+        return;
+    }
+    assert_eq!(rc, 0, "{all}");
+    assert!(!all.contains("NO-PAUSE"), "{all}");
+    let restore = between(&all, "RESTORE-BEGIN", "RESTORE-END");
+    assert!(
+        restore.contains("RC=1")
+            && restore.contains("restore/changed-after-rescue")
+            && restore.contains("Nothing was changed"),
+        "{all}"
+    );
+    assert_eq!(
+        between(&all, "X-BEGIN\n", "X-END"),
+        "late-precious",
+        "{all}"
+    );
+    assert!(all.contains("STRAY-KEPT"), "the delete pass ran: {all}");
+    let save = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(
+        save.code, 0,
+        "no interrupted restore is on record: {}",
+        save.stderr
+    );
+}
+
 fn casefold_ext4_setup(sb: &Sandbox, ext: &std::path::Path) -> String {
     format!(
         "PATH=$PATH:/usr/sbin:/sbin\n\

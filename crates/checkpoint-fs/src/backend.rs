@@ -106,6 +106,15 @@ pub struct EntryMeta {
     pub facts: Option<StatFacts>,
 }
 
+impl EntryMeta {
+    /// The entry's [`FileId`] from this answer's own device and inode, when
+    /// it carries them and they are not all zero. `None` is "not proven
+    /// here"; [`crate::RootedDir::entry_file_id`] asks the platform.
+    pub fn proven_entry_id(&self) -> Option<FileId> {
+        entry_id_of_meta(self).ok()
+    }
+}
+
 /// What one stat call says besides type, length and permission bits: the
 /// inputs of a stat-cache stamp (the same fields git's index compares).
 /// Every field is exactly what the kernel reported, nothing derived, so two
@@ -250,6 +259,31 @@ pub struct FileId(PublicationIdentity);
 /// The [`FileId`] of the file `file` is open on.
 pub fn file_id(file: &File) -> io::Result<FileId> {
     publication_identity(file).map(FileId)
+}
+
+/// `id`, unless it is all zero: a placeholder some filesystems (FUSE,
+/// network, synthetic) answer for every entry, which would make any two
+/// entries look like one. A caller treats the error as "not proven".
+pub(crate) fn proven_entry_id(id: FileId) -> io::Result<FileId> {
+    if id.0.file_id == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "entry identity unavailable",
+        ));
+    }
+    Ok(id)
+}
+
+/// The [`FileId`] an lstat-style answer carries (device and inode), proven
+/// as [`proven_entry_id`] proves one.
+pub(crate) fn entry_id_of_meta(meta: &EntryMeta) -> io::Result<FileId> {
+    let (volume, inode) = meta
+        .facts
+        .and_then(|facts| Some((facts.device?, facts.inode?)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "entry identity unavailable"))?;
+    let mut file_id = [0; 16];
+    file_id[..8].copy_from_slice(&inode.to_ne_bytes());
+    proven_entry_id(FileId(PublicationIdentity { volume, file_id }))
 }
 
 /// Open the regular file at `path` without following a link in its last
@@ -496,6 +530,13 @@ pub trait DirHandle: Sized {
 
     /// lstat a direct child (terminal symlink not followed).
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta>;
+
+    /// Strong identity of a direct child of any kind, a link or reparse point
+    /// itself rather than its target. An all-zero identity is an error, never
+    /// an answer (see [`proven_entry_id`]).
+    fn entry_file_id(&self, name: &OsStr) -> io::Result<FileId> {
+        entry_id_of_meta(&self.symlink_metadata(name)?)
+    }
 
     /// Read the target of a direct child symlink, VERBATIM (a link's target is data,
     /// never a path the engine resolves). The default is an honest
@@ -879,3 +920,47 @@ pub mod windows_impl;
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unavailable_impl.rs"]
 pub mod unavailable_impl;
+
+#[cfg(test)]
+mod entry_id_tests {
+    use super::*;
+
+    fn meta(device: Option<u64>, inode: Option<u64>) -> EntryMeta {
+        EntryMeta {
+            kind: EntryKind::File,
+            len: 0,
+            mode: None,
+            special: None,
+            facts: Some(StatFacts {
+                mtime_ns: 0,
+                ctime_ns: None,
+                birth_ns: None,
+                inode,
+                device,
+                st_mode: None,
+            }),
+        }
+    }
+
+    /// A placeholder identity (inode 0 on a FUSE or network volume, an
+    /// all-zero FILE_ID_INFO) would make every entry look like every other:
+    /// it is "not proven", never an identity.
+    #[test]
+    fn an_all_zero_identity_is_not_proven() {
+        assert_eq!(meta(Some(7), Some(0)).proven_entry_id(), None);
+        assert_eq!(meta(None, Some(9)).proven_entry_id(), None);
+        assert_eq!(meta(Some(7), None).proven_entry_id(), None);
+        let proven = meta(Some(7), Some(9)).proven_entry_id().unwrap();
+        assert_eq!(meta(Some(7), Some(9)).proven_entry_id(), Some(proven));
+        assert_ne!(meta(Some(8), Some(9)).proven_entry_id(), Some(proven));
+        let zero = FileId(PublicationIdentity {
+            volume: 7,
+            file_id: [0; 16],
+        });
+        assert_eq!(
+            proven_entry_id(zero).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(proven_entry_id(proven).unwrap(), proven);
+    }
+}

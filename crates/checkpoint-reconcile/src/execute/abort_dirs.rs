@@ -631,7 +631,7 @@ mod tests {
     /// `a/k` under `fold_for_ntfs` yet is another file the abort never
     /// deletes, so `a/` must stay blocked (refused before the rescue) instead
     /// of failing its `rmdir` after the deletes.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_folded_sibling_of_a_planned_delete_keeps_the_directory_blocked() {
         const KELVIN: &str = "\u{212A}";

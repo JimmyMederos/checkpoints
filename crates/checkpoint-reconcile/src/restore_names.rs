@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use checkpoint_format::{error::refusal, CheckpointError, ErrorKind, JsonObject, JsonValue};
 use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_fs::ntfs::fold_for_ntfs;
-use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, PlatformRootedDir};
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, FileId, PlatformRootedDir};
 
 use crate::LiveTreeAuthority;
 
@@ -35,19 +35,21 @@ impl<'a> NameResolver<'a> {
     }
 
     pub fn resolve(&mut self, rel: &str) -> Result<ResolvedPath, CheckpointError> {
-        self.resolve_inner(rel, None, false)
+        self.resolve_inner(rel, None, false, false)
     }
 
     pub fn resolve_for_scope(&mut self, rel: &str) -> Result<ResolvedPath, CheckpointError> {
-        self.resolve_inner(rel, None, true)
+        self.resolve_inner(rel, None, true, false)
     }
 
     /// Whether `path` and `other` both resolve, as `kind`, to the same listed
     /// entry. A fold match alone is not enough: on vfat `k` and the Kelvin
     /// sign share a coarse fold yet are two files. Any doubt counts as no.
+    /// A folded alias may itself be a link (a case-only file-to-link rename
+    /// on Windows): it is compared as the link, never followed.
     pub fn same_entry(&mut self, path: &str, other: &str, kind: EntryKind) -> bool {
         let mut listed = |rel| {
-            let resolved = self.resolve(rel).ok()?;
+            let resolved = self.resolve_inner(rel, None, false, true).ok()?;
             let found = match resolved.kind {
                 Some(found) => found,
                 None => {
@@ -61,15 +63,15 @@ impl<'a> NameResolver<'a> {
         listed(path).is_some_and(|left| listed(other).as_ref() == Some(&left))
     }
 
-    /// Pretend `parent` lists only `names` (all files), so a hard link left
-    /// out of the listing stands in for a folding volume's alias.
+    /// Pretend `parent` lists only `names`, so a hard link left out of the
+    /// listing stands in for a folding volume's alias.
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn list_only_for_test(&mut self, parent: &str, names: &[&str]) {
+    pub(crate) fn list_only_for_test(&mut self, parent: &str, names: &[(&str, EntryKind)]) {
         let raw = names
             .iter()
-            .map(|name| DirEntryInfo {
-                name: (*name).into(),
-                kind: EntryKind::File,
+            .map(|&(name, kind)| DirEntryInfo {
+                name: name.into(),
+                kind,
             })
             .collect();
         self.listings
@@ -81,7 +83,7 @@ impl<'a> NameResolver<'a> {
         rel: &str,
         doomed: &HashSet<&str>,
     ) -> Result<ResolvedPath, CheckpointError> {
-        self.resolve_inner(rel, Some(doomed), false)
+        self.resolve_inner(rel, Some(doomed), false, false)
     }
 
     fn resolve_inner(
@@ -89,6 +91,7 @@ impl<'a> NameResolver<'a> {
         rel: &str,
         doomed: Option<&HashSet<&str>>,
         defer_io: bool,
+        links: bool,
     ) -> Result<ResolvedPath, CheckpointError> {
         let root = self.authority.rooted();
         let mut parent = String::new();
@@ -127,7 +130,7 @@ impl<'a> NameResolver<'a> {
                     }
                 }
                 match self.listings.get_mut(&parent).and_then(Option::as_mut) {
-                    Some(listing) => match listing.lookup(root, &parent, part) {
+                    Some(listing) => match listing.lookup(root, &parent, part, links) {
                         Ok(found) => found,
                         Err(error) if defer_io && error.kind == ErrorKind::Io => {
                             return Ok(ResolvedPath {
@@ -228,7 +231,7 @@ impl<'a> NameResolver<'a> {
                         self.listings.insert(parent.clone(), listing);
                     }
                     match self.listings.get_mut(&parent).and_then(Option::as_mut) {
-                        Some(listing) => listing.lookup(root, &parent, part)?,
+                        Some(listing) => listing.lookup(root, &parent, part, false)?,
                         None => None,
                     }
                 } else {
@@ -269,7 +272,7 @@ impl<'a> NameResolver<'a> {
         if metadata(root, &candidate)?.is_none() {
             return Ok(None);
         }
-        if let Ok(Some((other, _))) = listing.lookup(root, &parent, leaf) {
+        if let Ok(Some((other, _))) = listing.lookup(root, &parent, leaf, false) {
             if is_rescued(&join_rel(&parent, &other)) {
                 return Ok(None);
             }
@@ -297,11 +300,14 @@ impl DirListing {
         }
     }
 
+    /// `links`: a folded alias that is a link may be matched (by the link's
+    /// own identity). Windows restores otherwise refuse one.
     fn lookup(
         &mut self,
         root: &PlatformRootedDir,
         parent: &str,
         name: &str,
+        links: bool,
     ) -> Result<Option<(String, EntryKind)>, CheckpointError> {
         if let Some(&kind) = self.exact.get(name) {
             return Ok(Some((name.to_string(), kind)));
@@ -311,9 +317,11 @@ impl DirListing {
             return Ok(None);
         };
         #[cfg(windows)]
-        if meta.kind == EntryKind::Symlink {
+        if meta.kind == EntryKind::Symlink && !links {
             return Err(checkpoint_fs::error::link_unsupported(&path));
         }
+        #[cfg(not(windows))]
+        let _ = links;
         let folded = self.folded.get_or_insert_with(|| {
             let mut folded: HashMap<String, Vec<String>> = HashMap::new();
             for name in self.exact.keys() {
@@ -325,7 +333,7 @@ impl DirListing {
             folded
         });
         let candidates = folded.get(&fold_for_ntfs(name));
-        let Some(witness) = identity(root, &path, meta)? else {
+        let Some(witness) = identity(root, &path, meta) else {
             return Err(unproven_name(&path));
         };
         let mut matched = None;
@@ -334,7 +342,7 @@ impl DirListing {
             let Ok(Some(observed)) = metadata(root, &rel) else {
                 continue;
             };
-            if identity(root, &rel, observed).ok().flatten() == Some(witness) {
+            if identity(root, &rel, observed) == Some(witness) {
                 if matched.is_some() {
                     return Err(unproven_name(&path));
                 }
@@ -348,52 +356,13 @@ impl DirListing {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Identity {
-    Stat(u64, u64),
-    #[cfg(windows)]
-    Windows(checkpoint_fs::FileId),
-}
-
-fn identity(
-    root: &PlatformRootedDir,
-    path: &str,
-    meta: EntryMeta,
-) -> Result<Option<Identity>, CheckpointError> {
-    if let Some((device, inode)) = meta
-        .facts
-        .and_then(|facts| Some((facts.device?, facts.inode?)))
-    {
-        return Ok(Some(Identity::Stat(device, inode)));
-    }
-    #[cfg(windows)]
-    {
-        use checkpoint_fs::backend::DirHandle;
-        let id = match meta.kind {
-            EntryKind::File => root
-                .open_regular_file(path)?
-                .and_then(|file| checkpoint_fs::file_id(&file).ok()),
-            EntryKind::Dir => {
-                let mut dir = root.walk_root()?;
-                let mut prefix = String::new();
-                for part in path.split('/') {
-                    prefix = join_rel(&prefix, part);
-                    let Some(child) = root.walk_open_dir(&dir, part, &prefix)? else {
-                        return Ok(None);
-                    };
-                    dir = child;
-                }
-                dir.file_id().ok()
-            }
-            _ => None,
-        };
-        Ok(id.map(Identity::Windows))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (root, path);
-        Ok(None)
-    }
+/// The strong identity of the entry at `path`, any kind, a link itself and
+/// not its target. `None` when the volume cannot prove one: no identity, or
+/// an all-zero placeholder (FUSE, network), which would make every entry
+/// look like every other. A caller counts `None` as "not the same".
+fn identity(root: &PlatformRootedDir, path: &str, meta: EntryMeta) -> Option<FileId> {
+    meta.proven_entry_id()
+        .or_else(|| root.entry_file_id(path).ok().flatten())
 }
 
 fn load_listing(

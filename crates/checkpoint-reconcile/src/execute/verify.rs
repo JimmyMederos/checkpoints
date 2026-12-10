@@ -230,10 +230,9 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                     let paths = recreated.get_or_insert_with(&build_recreated);
                     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                     VERIFICATION_DIRECTORY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
-                    if !paths.contains_directory(&mut names, path)
-                        && !(case_insensitive_non_apfs
-                            && paths.is_replaced_case_variant(&mut names, path, meta.kind))
-                    {
+                    // No writable manifest entry is a directory, so only a
+                    // directory the writes created can stand here.
+                    if !paths.contains_directory(&mut names, path) {
                         return Err(unverified(path, "is still there"));
                     }
                 }
@@ -370,11 +369,12 @@ mod tests {
     }
 
     /// Off APFS a fold only nominates: the deleted spelling must open the
-    /// written entry itself. On vfat `\u{212A}` (Kelvin sign) and `k` share
-    /// `fold_for_ntfs` but are two files, so a Kelvin-sign file still there
-    /// after the restore is not the `k` it wrote. Hard links left out of the
-    /// listing stand in for the aliases a folding volume resolves.
-    #[cfg(target_os = "linux")]
+    /// written entry itself. On vfat and NTFS `\u{212A}` (Kelvin sign) and
+    /// `k` share `fold_for_ntfs` but are two files, so a Kelvin-sign file
+    /// still there after the restore is not the `k` it wrote. On Linux, hard
+    /// links left out of the listing stand in for the aliases a folding
+    /// volume resolves; on Windows the volume resolves them itself.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn folded_recreated_paths_require_the_entry_the_deleted_path_opens() {
         const KELVIN: &str = "\u{212A}";
@@ -385,7 +385,25 @@ mod tests {
         std::fs::create_dir(dir.join("kd")).unwrap();
         std::fs::create_dir(dir.join(format!("{KELVIN}d"))).unwrap();
         std::fs::write(dir.join("readme"), b"written").unwrap();
-        std::fs::hard_link(dir.join("readme"), dir.join("README")).unwrap();
+        // The link a case-only file-to-link rename (`SYM` deleted, link `sym`
+        // written) leaves behind.
+        #[cfg(target_os = "linux")]
+        let linked = {
+            std::os::unix::fs::symlink("target", dir.join("sym")).unwrap();
+            std::fs::hard_link(dir.join("readme"), dir.join("README")).unwrap();
+            std::fs::hard_link(dir.join("sym"), dir.join("SYM")).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let linked = match std::os::windows::fs::symlink_file("target", dir.join("sym")) {
+            Ok(()) => true,
+            // ERROR_PRIVILEGE_NOT_HELD: no developer mode on this machine.
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("SKIP-LOUD: symlink fixtures unavailable; link legs skipped");
+                false
+            }
+            Err(e) => panic!("fixture symlink: {e:?}"),
+        };
         let authority = authority(&dir, true);
         let entries = [file("k"), file("kd/x/y"), file("readme"), link("sym")];
         let refs: Vec<_> = entries.iter().collect();
@@ -405,13 +423,23 @@ mod tests {
         assert!(recreated.contains_directory(&mut names, "kd"));
         assert!(recreated.replaced_by_ancestor_leaf(authority.rooted(), &mut names, "k/b"));
         assert!(!recreated.is_replaced_case_variant(&mut names, "readme", EntryKind::File));
+        assert!(!recreated.is_replaced_case_variant(&mut names, "sym", EntryKind::Symlink));
 
         // An alias the volume resolves to the written entry, of its kind.
         let mut names = NameResolver::new(&authority);
-        names.list_only_for_test("", &["readme"]);
+        #[cfg(target_os = "linux")]
+        names.list_only_for_test(
+            "",
+            &[("readme", EntryKind::File), ("sym", EntryKind::Symlink)],
+        );
         assert!(recreated.is_replaced_case_variant(&mut names, "README", EntryKind::File));
         assert!(!recreated.is_replaced_case_variant(&mut names, "README", EntryKind::Symlink));
         assert!(recreated.replaced_by_ancestor_leaf(authority.rooted(), &mut names, "README/b"));
+        if linked {
+            // A link alias is compared as the link itself, never followed.
+            assert!(recreated.is_replaced_case_variant(&mut names, "SYM", EntryKind::Symlink));
+            assert!(!recreated.is_replaced_case_variant(&mut names, "SYM", EntryKind::File));
+        }
         drop(names);
         drop(authority);
         let _ = std::fs::remove_dir_all(&dir);
