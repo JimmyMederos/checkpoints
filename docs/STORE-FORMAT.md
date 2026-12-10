@@ -269,15 +269,30 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
 
 Fixed sizes: key 32 bytes, salt 16, nonce 12, tag 16, all base64. Cipher
 AES-256-GCM; key derivation HKDF-SHA256 with info
-`"checkpoint-engine/env/v1|<captureId>|<scope>|<name>"`; additional data is the
+`"checkpoint-engine/env/v<version>|<label>"`. Additional data is the
 canonical bytes of `{key_id, key_version, label, salt}`. A truncated tag is
-`env/envelope-malformed`, never a reduced-strength accept. **Format-locked.**
+`env/envelope-malformed`, never a reduced-strength accept.
+
+- An envelope with no `label_version` field uses version 1 and the original
+  `<captureId>|<scope>|<name>` label, including in existing stores whose
+  labels already contain a pipe in one of the components.
+- New envelopes with a pipe in any of the three components carry
+  `label_version: 2`. Their label is the canonical JSON array
+  `[captureId, scope, name]` of component strings. Each string keeps its own
+  boundary. Pipe-free components still use version 1.
+  When the key is available, older versions of ckpt report
+  `env/authentication-failed` when they read a version 2 envelope, which
+  their verifier classifies as damage, an accepted compatibility limitation
+  before 0.1.0. Without the key, an older `ckpt verify` reports `cannot-tell`.
+
 Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the_wire_spec`,
 `seal_then_open_roundtrips`, `every_seal_gets_a_fresh_salt_and_nonce`,
 `malformed_field_sizes_are_key_errors`;
 `integrity/tests/crypto_seal.rs :: js_corpus_envelopes_open_in_rust`,
 `truncated_tag_is_malformed_never_reduced_strength_accept`,
-`short_kdf_salt_and_wrong_length_keys_refuse_exactly`.
+`short_kdf_salt_and_wrong_length_keys_refuse_exactly`,
+`delimiter_in_a_label_component_cannot_change_its_boundary`;
+`store/tests/save_journey.rs :: opens_a_v1_env_store_written_before_label_versioning`.
 
 The passphrase stretch's cost parameters (`settings.env_key_kdf.{N, r, p}`)
 are read from `store.json` and range-checked before any derivation, with the
@@ -305,8 +320,8 @@ came by, as further candidate master keys through the same HKDF and pinned-tag
 AES-256-GCM check, per envelope, derived lazily and once per command, and the
 reader warns. A candidate that needs scrypt is skipped when the stored cost
 parameters exceed the defaults. `CHECKPOINT_NO_LEGACY_KEYS=1` turns the trial
-off. No envelope field changes, and a key no candidate authenticates is still
-damage (§7.1).
+off. The fallback works with both label versions. A key no candidate
+authenticates is still damage (§7.1).
 Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base64_then_scrypt`,
 `each_input_has_at_most_one_retired_reading_that_differs`,
 `a_fallback_key_is_asked_for_only_after_the_first_fails`,

@@ -124,14 +124,6 @@ impl SideEntry {
         }
     }
 
-    /// The size the side's manifest entry (or tree observation) states.
-    pub(crate) fn size(&self) -> Option<i64> {
-        match self {
-            SideEntry::Present { size, .. } => *size,
-            SideEntry::Absent => None,
-        }
-    }
-
     pub(crate) fn target_str(&self) -> Option<&str> {
         match self {
             SideEntry::Present { target, .. } => target.as_deref(),
