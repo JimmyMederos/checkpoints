@@ -17,6 +17,11 @@ pub(crate) fn without_bare_and_worktree(text: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut core = false;
     let mut i = 0;
+    // Git skips a UTF-8 byte order mark at the start of the file.
+    if text.starts_with('\u{feff}') {
+        out.push('\u{feff}');
+        i = '\u{feff}'.len_utf8();
+    }
     while i < b.len() {
         let start = i;
         while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r') {
@@ -87,8 +92,8 @@ fn header(b: &[u8], i: usize) -> Result<(usize, bool), String> {
     }
     match b.get(j) {
         Some(b']') => Ok((j + 1, name.eq_ignore_ascii_case(b"core"))),
-        Some(b' ' | b'\t') => {
-            while j < b.len() && matches!(b[j], b' ' | b'\t') {
+        Some(b' ' | b'\t' | b'\r') => {
+            while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r') {
                 j += 1;
             }
             if b.get(j) != Some(&b'"') {
@@ -115,13 +120,14 @@ fn header(b: &[u8], i: usize) -> Result<(usize, bool), String> {
 /// Just past the end of the variable whose name ends at `j`: its value, if
 /// any, through every continued line, and the newline that ends it.
 fn value_end(b: &[u8], mut j: usize) -> Result<usize, String> {
-    while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r') {
+    while j < b.len() && matches!(b[j], b' ' | b'\t') {
         j += 1;
     }
+    // A name without a value ends the line; git refuses a comment there.
     match b.get(j) {
         None => return Ok(j),
         Some(b'\n') => return Ok(j + 1),
-        Some(b'#' | b';') => return Ok(line_end(b, j)),
+        Some(b'\r') if b.get(j + 1) == Some(&b'\n') => return Ok(j + 2),
         Some(b'=') => j += 1,
         Some(_) => return Err(unreadable(j)),
     }
@@ -140,6 +146,8 @@ fn value_end(b: &[u8], mut j: usize) -> Result<usize, String> {
                 Some(b'\n') => j += 1,
                 Some(b'\r') if b.get(j + 1) == Some(&b'\n') => j += 2,
                 Some(b't' | b'b' | b'n' | b'"' | b'\\') => j += 1,
+                // Git accepts a backslash as the file's last byte.
+                None => {}
                 _ => return Err(unreadable(j - 1)),
             },
             _ => {}
@@ -169,6 +177,9 @@ mod tests {
         "",
         "[core]",
         "[core]\n\tbare",
+        "\u{feff}[core]\n\tbare = false\n\teditor = vi\n",
+        "[core]\n\teditor = vi\\",
+        "[core\r\"sub\"]\n\tbare = true\n",
     ];
 
     #[test]
@@ -192,6 +203,12 @@ mod tests {
         );
         assert_eq!(filter(CASES[8]).unwrap(), CASES[8]);
         assert_eq!(filter(CASES[12]).unwrap(), "[core]\n");
+        assert_eq!(
+            filter(CASES[13]).unwrap(),
+            "\u{feff}[core]\n\teditor = vi\n"
+        );
+        assert_eq!(filter(CASES[14]).unwrap(), CASES[14]);
+        assert_eq!(filter(CASES[15]).unwrap(), CASES[15]);
     }
 
     #[test]
@@ -204,6 +221,10 @@ mod tests {
             "[core]\n\t= value\n",
             "[core]\n\tbare true\n",
             "[core]\n\tworktree = bad \\q escape\n",
+            "[core]\n\tbare # comment\n",
+            "[core]\n\tfilemode ; comment\n",
+            "[core]\n\teditor\r= vi\n",
+            "[core]\n\tbare\r",
         ] {
             assert!(filter(bad).is_err(), "{bad:?}");
         }
