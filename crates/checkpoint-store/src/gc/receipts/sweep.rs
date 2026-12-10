@@ -178,7 +178,7 @@ pub(crate) fn sweep(
     run: &str,
     plan: &mut CollectionPlan,
     resurrected: &[JsonValue],
-    now: fn() -> f64,
+    now: impl Fn() -> f64,
 ) -> Result<JsonObject, CheckpointError> {
     if !valid_run(run) {
         return Err(refusal(

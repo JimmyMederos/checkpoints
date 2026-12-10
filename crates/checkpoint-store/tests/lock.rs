@@ -81,6 +81,42 @@ fn lock_helper_entrypoint() {
                 ),
             },
         },
+        "unwind-clock" => {
+            use std::sync::atomic::AtomicBool;
+            let clock_used = AtomicBool::new(false);
+            let panic = std::panic::catch_unwind(|| {
+                let mut lock = StoreLock::new(&root).unwrap().with_now_epoch_ms(move || {
+                    assert!(
+                        !clock_used.swap(true, Ordering::Relaxed),
+                        "late clock panic"
+                    );
+                    1_700_000_000_000
+                });
+                lock.acquire("unwind").unwrap();
+                // Release follows its not-ours path, which records a timestamp.
+                let installed =
+                    checkpoint_format::parse_json(&std::fs::read_to_string(lock.file()).unwrap())
+                        .unwrap()
+                        .into_object()
+                        .unwrap();
+                let mut replacement = installed;
+                replacement.set("pid", checkpoint_format::JsonValue::Int(1));
+                std::fs::write(
+                    lock.file(),
+                    checkpoint_format::canonicalize(&checkpoint_format::JsonValue::Object(
+                        replacement,
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                std::panic::panic_any("original unwind");
+            });
+            assert_eq!(
+                panic.unwrap_err().downcast_ref::<&str>(),
+                Some(&"original unwind")
+            );
+            assert_eq!(owner_pid_of(&root.join("lock.json")), "1");
+        }
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -372,6 +408,118 @@ fn live_holder_is_never_reclaimed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn dropping_a_lock_with_a_panicking_clock_preserves_the_original_unwind() {
+    let root = temp_root("unwind-clock");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["lock_helper_entrypoint", "--exact", "--nocapture"])
+        .env(ENV_MODE, "unwind-clock")
+        .env(ENV_ROOT, &root)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        output.status.success(),
+        "child {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lock_from_another_boot(root: &Path) -> (PathBuf, checkpoint_format::JsonObject) {
+    use checkpoint_format::{parse_json, JsonValue};
+
+    let mut original = StoreLock::new(root).unwrap();
+    original.acquire("original").unwrap();
+    let path = original.file().to_path_buf();
+    let mut stamp = parse_json(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    let digest = stamp.get("machine_id").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(stamp.get("boot_id").and_then(JsonValue::as_str).is_some());
+    assert!(original.release().unwrap());
+    stamp.set(
+        "boot_id",
+        JsonValue::from("00000000-0000-4000-8000-000000000001"),
+    );
+    stamp.set("started_at", JsonValue::from("1970-01-01T00:00:01.000Z"));
+    (path, stamp)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_prior_stamp_held(
+    root: &Path,
+    path: &Path,
+    stamp: checkpoint_format::JsonObject,
+    reason: &str,
+) {
+    use checkpoint_format::{canonicalize, JsonValue};
+
+    let bytes = canonicalize(&JsonValue::Object(stamp)).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    let error = StoreLock::new(root).unwrap().acquire("next").unwrap_err();
+    assert_eq!(error.code, "lock/held");
+    assert_eq!(detail_field(&error.detail, "reason"), reason);
+    assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cloned_machine_id_cannot_override_a_foreign_hostname() {
+    let root = temp_root("cloned-machine-foreign-host");
+    let (path, mut stamp) = lock_from_another_boot(&root);
+    let host = stamp.get("host").unwrap().as_str().unwrap();
+    stamp.set(
+        "host",
+        checkpoint_format::JsonValue::from(format!("{host}-clone")),
+    );
+    assert_prior_stamp_held(&root, &path, stamp, "foreign-host");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_matching_stamp_that_started_after_this_boot_is_held() {
+    let root = temp_root("cloned-machine-current-start");
+    let (path, mut stamp) = lock_from_another_boot(&root);
+    stamp.set(
+        "started_at",
+        checkpoint_format::JsonValue::from("2099-01-01T00:00:00.000Z"),
+    );
+    assert_prior_stamp_held(&root, &path, stamp, "process-alive");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_a_matching_machine_can_reclaim_a_previous_boot() {
+    use checkpoint_format::{canonicalize, JsonValue};
+
+    let root = temp_root("previous-boot");
+    let (path, prior) = lock_from_another_boot(&root);
+    let mut foreign = prior.clone();
+    foreign.set("machine_id", JsonValue::from("1".repeat(64)));
+    let mut legacy_prior = prior.clone();
+    legacy_prior.remove("machine_id");
+    assert_prior_stamp_held(&root, &path, foreign, "foreign-host");
+    assert_prior_stamp_held(&root, &path, legacy_prior, "process-alive");
+
+    std::fs::write(&path, canonicalize(&JsonValue::Object(prior)).unwrap()).unwrap();
+    let mut next = StoreLock::new(&root).unwrap();
+    next.acquire("next")
+        .expect("the old boot was on this machine");
+    assert!(next
+        .notices()
+        .iter()
+        .any(|notice| notice.kind == "stale-lock-reclaimed"));
+    assert!(next.release().unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// FOREIGN HOSTNAME → lock/held REGARDLESS of pid liveness: we cannot see
 /// another machine's process table, and guessing is how two writers end up
 /// in one store.
@@ -456,19 +604,22 @@ fn release_never_deletes_another_owners_stamp() {
             (ENV_HOLD_MS, "4000".to_string()),
         ],
     );
-    let ready = holder.next_line();
-    let holder_pid: i64 = ready.strip_prefix("READY pid=").unwrap().parse().unwrap();
+    assert!(holder.next_line().starts_with("READY pid="));
 
-    // The "reclaim path wrote a different stamp" scenario: same pid, same
-    // host, DIFFERENT started_at — an in-memory belief is not ownership.
-    let mine_host = hostname_of_stamp(&root);
-    write_stamp(
-        &root,
-        holder_pid,
-        &mine_host,
-        "1999-12-31T23:59:59.999Z",
-        "rewritten",
-    );
+    // Rewrite the stamp while preserving the evidence that lets a future
+    // contender prove this process was local.
+    let path = root.join("lock.json");
+    let mut stamp = checkpoint_format::parse_json(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    stamp.set("started_at", "1999-12-31T23:59:59.999Z".into());
+    stamp.set("command", "rewritten".into());
+    std::fs::write(
+        &path,
+        checkpoint_format::canonicalize(&checkpoint_format::JsonValue::Object(stamp)).unwrap(),
+    )
+    .unwrap();
 
     // While the holder is STILL ALIVE, a fresh opener refuses process-alive
     // against the rewritten stamp.
@@ -627,15 +778,10 @@ fn wait_for_file(path: &Path) {
 #[test]
 fn slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock() {
     let root = temp_root("reclaim-race");
-    let host = StoreLock::new(&root).unwrap().host().to_string();
-    // A dead LOCAL pid: the stamp both contenders will judge stale.
-    write_stamp(
-        &root,
-        2_000_000_000,
-        &host,
-        "2000-01-01T00:00:00.000Z",
-        "dead",
-    );
+    let mut original = Helper::spawn("hold", &root, &[(ENV_HOLD_UNTIL_EOF, "1".to_string())]);
+    assert!(original.next_line().starts_with("READY pid="));
+    original.kill();
+    assert!(!original.wait());
 
     let (mut env, signal, release) = pause_env(&root, "lock:stale-judged-before-reclaim");
     env.push((ENV_COMMAND, "slow-contender".to_string()));
