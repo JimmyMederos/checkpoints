@@ -11,9 +11,9 @@ WINDOWS = "crates/checkpoint-fs/src/windows_impl.rs"
 UNSAFE_COUNTS = {
     MACOS: 1,
     MACOS_MOUNTS: 1,
-    WINDOWS: 22,
+    WINDOWS: 17,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
-    "crates/checkpoint-fs/src/windows_impl/process.rs": 1,
+    "crates/checkpoint-fs/src/windows_impl/process.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/root.rs": 1,
     "crates/checkpoint-fs/tests/windows_leg/sharing.rs": 2,
     "crates/checkpoint-capture/tests/ignore_alloc.rs": 5,
@@ -98,7 +98,7 @@ def tokens(source):
 
 MACOS_STATEMENT = """
     let case_sensitive =
-        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
+        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
 """
 MACOS_MOUNTS_STATEMENT = """
     let rows = unsafe {
@@ -225,16 +225,15 @@ def main():
     root = Path(__file__).resolve().parent.parent
     seen = set()
     failures = []
-    for directory in ("crates", "checkpoint-conformance"):
+    for directory in ("crates", "checkpoint-conformance", "scripts/perf"):
         for source in sorted((root / directory).rglob("*.rs")):
             path = source.relative_to(root).as_posix()
             seen.add(path)
             code = list(tokens(source.read_bytes().decode("utf-8")))
             failures.extend(check_source(path, code))
-            # Library and binary roots (#75): a binary root that skipped
-            # the attribute could hold unsafe the compiler never refuses. The
-            # attribute must sit in the crate preamble, not in a nested module.
-            if re.fullmatch(
+            # Require compiler enforcement at the root of every library and
+            # binary, including the standalone perf tool.
+            if path == "scripts/perf/main.rs" or re.fullmatch(
                 r"(crates/[^/]+|checkpoint-conformance)/src/(lib|main|bin/[^/]+)\.rs", path
             ):
                 lint = "deny" if path == "crates/checkpoint-fs/src/lib.rs" else "forbid"

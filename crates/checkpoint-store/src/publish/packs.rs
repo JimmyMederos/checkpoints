@@ -12,8 +12,11 @@
 //! `objects/pack/<name>.pack`, and (at the end of the batch) fsync
 //! `objects/pack/`. The batch law holds only after that last step.
 //!
-//! A pack whose name already exists holds the same index bytes and therefore
-//! the same content set: ours is discarded.
+//! An existing entry at `objects/pack/<name>.pack` is reused ONLY if it is a
+//! regular file opened no-follow through the held store authority whose header,
+//! index, and every entry header and payload hash validate and contain every
+//! required object; otherwise publication refuses and leaves existing packs
+//! untouched.
 //!
 //! # Consolidation
 //!
@@ -41,13 +44,21 @@ use std::io::{BufWriter, Write};
 
 use checkpoint_cas::pack::{
     encode_entry_header, encode_header, encode_tail, hex_from_raw, HashKeyed, IndexEntry, PackSet,
-    RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MERGE_TRIGGER, PACK_TARGET_BYTES,
+    RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MAX_ENTRIES, PACK_MERGE_TRIGGER,
+    PACK_TARGET_BYTES,
 };
 use checkpoint_cas::BlobReader;
 use checkpoint_format::Sha256;
 use checkpoint_fs::{PlatformDir, StagedPublication};
 
 use super::*;
+
+mod verify;
+pub(crate) use verify::verify_existing_pack_file;
+#[cfg(test)]
+pub(crate) use verify::{
+    assert_unsynced_carries_cause, test_flush_failure, with_test_flush_outcome, FlushOutcome,
+};
 
 const WRITE_BUFFER: usize = 256 * 1024;
 
@@ -98,6 +109,7 @@ struct OpenPack<'p> {
 pub(super) struct FinishedPack<'p> {
     staged: StagedPublication<'p, PlatformDir>,
     pub(super) name: String,
+    pub(super) required: Vec<RawHash>,
 }
 
 impl<'p> OpenPack<'p> {
@@ -151,31 +163,44 @@ impl<'p> OpenPack<'p> {
             .write_all(&tail.bytes)
             .and_then(|()| self.out.flush())
             .map_err(|e| checkpoint_fs::error::io(e, "write pack index", "tmp"))?;
+        let required = self.entries.iter().map(|entry| entry.hash).collect();
         Ok(FinishedPack {
             staged: self.staged,
             name: tail.name,
+            required,
         })
     }
 }
 
-/// Streams objects into one pack at a time, rolling at `target` bytes.
+/// Streams objects into one pack at a time, rolling at `target` bytes or
+/// `max_entries` entries (whichever comes first).
 pub(super) struct PackWriter<'p> {
     publisher: &'p Publisher,
     open: Option<OpenPack<'p>>,
     target: u64,
+    max_entries: usize,
 }
 
 impl<'p> PackWriter<'p> {
     pub(super) fn new(publisher: &'p Publisher, target: u64) -> PackWriter<'p> {
+        Self::with_limits(publisher, target, PACK_MAX_ENTRIES)
+    }
+
+    pub(super) fn with_limits(
+        publisher: &'p Publisher,
+        target: u64,
+        max_entries: usize,
+    ) -> PackWriter<'p> {
         PackWriter {
             publisher,
             open: None,
             target,
+            max_entries: max_entries.max(1),
         }
     }
 
     /// Append one object. Returns the previous pack, finished, when this
-    /// entry would have pushed it past the target size.
+    /// entry would have pushed it past the target size or entry-count limit.
     pub(super) fn append(
         &mut self,
         raw: &RawHash,
@@ -185,7 +210,12 @@ impl<'p> PackWriter<'p> {
         let mut rolled = None;
         if let Some(open) = &self.open {
             if !open.entries.is_empty()
-                && open.len + ENTRY_HEADER_LEN + bytes.len() as u64 > self.target
+                && (open.entries.len() >= self.max_entries
+                    || open
+                        .len
+                        .saturating_add(ENTRY_HEADER_LEN)
+                        .saturating_add(bytes.len() as u64)
+                        > self.target)
             {
                 rolled = self.finish()?;
             }
@@ -318,6 +348,55 @@ pub fn plan_merge_within(sizes: &[(usize, u64)], cap: u64) -> Option<Vec<usize>>
     (group.len() >= 2).then_some(group)
 }
 
+/// Plan one consolidation merge bounded by BOTH total bytes (`byte_cap`, at
+/// most [`PACK_TARGET_BYTES`]) AND total entry count (`entry_cap`, at most
+/// [`PACK_MAX_ENTRIES`]).
+///
+/// Packs already at or above either cap are excluded so a store of entry-full
+/// tiny-blob packs is never repeatedly rewritten for zero reduction.
+pub(crate) fn plan_merge_packs(
+    packs: &[(usize, u64, usize)],
+    byte_cap: u64,
+    entry_cap: usize,
+) -> Option<Vec<usize>> {
+    let byte_cap = byte_cap.min(PACK_TARGET_BYTES);
+    let entry_cap = entry_cap.min(PACK_MAX_ENTRIES);
+    if byte_cap == 0 || entry_cap < 2 {
+        return None;
+    }
+    let effective_cost = |len: u64, entries: usize| -> u64 {
+        let entry_scaled = (entries as u64)
+            .saturating_mul(byte_cap)
+            .checked_div(entry_cap as u64)
+            .unwrap_or(byte_cap);
+        len.max(entry_scaled)
+    };
+    let mut sorted: Vec<(usize, u64, usize, u64)> = packs
+        .iter()
+        .copied()
+        .filter(|&(_, len, entries)| len < byte_cap && entries < entry_cap)
+        .map(|(idx, len, entries)| (idx, len, entries, effective_cost(len, entries)))
+        .collect();
+    sorted.sort_by_key(|&(_, len, entries, cost)| (cost, len, entries));
+    let mut group: Vec<usize> = Vec::new();
+    let mut byte_sum: u64 = 0;
+    let mut entry_sum: usize = 0;
+    let mut cost_sum: u64 = 0;
+    for (i, &(index, len, entries, cost)) in sorted.iter().enumerate() {
+        let fits_bytes = byte_sum.saturating_add(len) <= byte_cap;
+        let fits_entries = entry_sum.saturating_add(entries) <= entry_cap;
+        let geometric = i < 2 || cost <= cost_sum.saturating_mul(2);
+        if !(fits_bytes && fits_entries && geometric) {
+            break;
+        }
+        group.push(index);
+        byte_sum = byte_sum.saturating_add(len);
+        entry_sum = entry_sum.saturating_add(entries);
+        cost_sum = cost_sum.saturating_add(cost);
+    }
+    (group.len() >= 2).then_some(group)
+}
+
 impl Publisher {
     /// Whether this store may hold packs: its `store.json` speaks schema
     /// major >= 2. Read once. Anything unreadable answers `false`: writing
@@ -378,10 +457,10 @@ impl Publisher {
             let _ = absent;
             state.checked = true;
         }
-        let file_name = format!("{}.pack", pack.name);
         self.promote_pack(
             pack.staged,
-            &file_name,
+            &pack.name,
+            &pack.required,
             checkpoint_fs::PublishOptions::ATOMIC_ONLY,
         )?;
         state.dirty = true;
@@ -394,26 +473,25 @@ impl Publisher {
     fn promote_pack(
         &self,
         staged: StagedPublication<'_, PlatformDir>,
-        file_name: &str,
+        pack_name: &str,
+        required: &[RawHash],
         options: checkpoint_fs::PublishOptions<'_>,
     ) -> Result<(), CheckpointError> {
+        let file_name = format!("{pack_name}.pack");
         let rel = format!("{PACK_DIR}/{file_name}");
         if self.root.metadata(&rel)?.is_some() {
-            // Same name = same index bytes = same content set: keep theirs.
+            verify_existing_pack_file(&self.root, &rel, pack_name, required)?;
             staged.discard();
-        } else if let Err(error) = staged.promote_noreplace(PACK_DIR, file_name, options) {
-            // Only a collision reported by the rename itself can be a
-            // lost race. Post-rename verification failures still refuse.
-            #[cfg(target_os = "macos")]
-            if error.kind != checkpoint_format::ErrorKind::Io
-                || error.code != "EEXIST"
-                || error.detail.get("op").and_then(JsonValue::as_str) != Some("promote")
-            {
+            return Ok(());
+        }
+        if let Err(error) = staged.promote_noreplace(PACK_DIR, &file_name, options) {
+            // Only a collision reported by the rename itself can be a lost
+            // race. Post-rename verification failures and other errors still
+            // refuse immediately on every platform.
+            if !is_promote_collision(&error) {
                 return Err(error);
             }
-            if self.root.metadata(&rel)?.is_none() {
-                return Err(error);
-            }
+            verify_existing_pack_file(&self.root, &rel, pack_name, required)?;
         }
         Ok(())
     }
@@ -468,19 +546,19 @@ impl Publisher {
             if set.packs().len() <= PACK_MERGE_TRIGGER {
                 break;
             }
-            let sizes: Vec<(usize, u64)> = set
+            let candidates: Vec<(usize, u64, usize)> = set
                 .packs()
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| !left_alone.contains(&p.name))
-                .map(|(i, p)| (i, p.index.file_len))
+                .map(|(i, p)| (i, p.index.file_len, p.index.entries.len()))
                 .collect();
             let allowed = *budget.get_or_insert(if set.packs().len() > PACK_MERGE_HARD_LIMIT {
                 PACK_TARGET_BYTES
             } else {
                 PACK_MERGE_BYTES_PER_SAVE
             });
-            let Some(group) = plan_merge_within(&sizes, allowed) else {
+            let Some(group) = plan_merge_packs(&candidates, allowed, PACK_MAX_ENTRIES) else {
                 break;
             };
             let total: u64 = group.iter().map(|&i| set.packs()[i].index.file_len).sum();
@@ -528,6 +606,21 @@ impl Publisher {
         order.sort_unstable_by_key(|(pack_index, entry, _)| (*pack_index, entry.offset));
 
         let mut writer = PackWriter::new(self, u64::MAX);
+        let mut state = PackDirState::default();
+        let mut outputs: HashSet<String> = HashSet::new();
+        let mut publish_pack = |finished: FinishedPack<'_>| -> Result<(), CheckpointError> {
+            let output = self.finalize_pack(finished, &mut state, false);
+            #[cfg(target_os = "macos")]
+            let output = output.map_err(|error| {
+                consolidation_not_durable(
+                    error,
+                    "make the replacement pack durable",
+                    "the input packs were preserved",
+                )
+            });
+            outputs.insert(output?);
+            Ok(())
+        };
         for (pack_index, entry, written_at_ms) in order {
             let pack = &set.packs()[pack_index];
             let bytes = pack
@@ -542,32 +635,31 @@ impl Publisher {
                     hash: hex_from_raw(&entry.hash),
                 });
             }
-            writer.append(&entry.hash, &bytes, written_at_ms)?;
+            if let Some(finished) = writer.append(&entry.hash, &bytes, written_at_ms)? {
+                publish_pack(finished)?;
+            }
         }
-        let Some(finished) = writer.finish()? else {
+        if let Some(finished) = writer.finish()? {
+            publish_pack(finished)?;
+        }
+        if outputs.is_empty() {
             return Ok(MergeStep::Merged { removed: 0 });
-        };
-        let mut state = PackDirState::default();
-        let replacement = self
-            .finalize_pack(finished, &mut state, false)
-            .and_then(|output| {
-                self.sync_pack_dirs(&state)?;
-                Ok(output)
-            });
+        }
+        let synced = self.sync_pack_dirs(&state);
         #[cfg(target_os = "macos")]
-        let replacement = replacement.map_err(|error| {
+        let synced = synced.map_err(|error| {
             consolidation_not_durable(
                 error,
                 "make the replacement pack durable",
                 "the input packs were preserved",
             )
         });
-        let output = replacement?;
+        synced?;
         crate::seam::crash_point("pack:merged-inputs-present");
         let mut removed = 0;
         for &pack_index in group {
             let name = &set.packs()[pack_index].name;
-            if *name == output {
+            if outputs.contains(name) {
                 continue;
             }
             // Best effort: a leftover input is a harmless duplicate that the
@@ -627,6 +719,8 @@ impl Publisher {
         }
         survivors.sort_unstable_by_key(|entry| entry.offset);
         let mut writer = PackWriter::new(self, u64::MAX);
+        let mut state = PackDirState::default();
+        let mut replaced = false;
         for entry in survivors {
             let bytes = pack
                 .read_entry(entry)
@@ -635,16 +729,30 @@ impl Publisher {
             if digest != entry.hash {
                 return Ok(Rewrite::Corrupt(hex_from_raw(&entry.hash)));
             }
-            writer.append(&entry.hash, &bytes, entry.written_at_ms)?;
+            if let Some(finished) = writer.append(&entry.hash, &bytes, entry.written_at_ms)? {
+                self.finalize_pack(finished, &mut state, false)?;
+                replaced = true;
+            }
         }
-        let Some(finished) = writer.finish()? else {
+        if let Some(finished) = writer.finish()? {
+            self.finalize_pack(finished, &mut state, false)?;
+            replaced = true;
+        }
+        if !replaced {
             return Ok(Rewrite::Emptied);
-        };
-        let mut state = PackDirState::default();
-        self.finalize_pack(finished, &mut state, false)?;
+        }
         self.sync_pack_dirs(&state)?;
         Ok(Rewrite::Replaced)
     }
+}
+
+fn is_promote_collision(error: &CheckpointError) -> bool {
+    error.kind == checkpoint_format::ErrorKind::Io
+        && matches!(
+            error.code,
+            "EEXIST" | "AlreadyExists" | "ERROR_FILE_EXISTS" | "ERROR_ALREADY_EXISTS"
+        )
+        && error.detail.get("op").and_then(JsonValue::as_str) == Some("promote")
 }
 
 enum MergeStep {
@@ -653,35 +761,4 @@ enum MergeStep {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_os = "macos")]
-    mod macos;
-
-    #[test]
-    fn plan_merges_the_two_smallest_then_geometric_peers() {
-        let m = 1024 * 1024;
-        let sizes: Vec<(usize, u64)> = vec![(0, m), (1, m), (2, 40 * m), (3, m), (4, 2 * m)];
-        let group = plan_merge(&sizes).unwrap();
-        // 1+1+1+2 = 5 MiB; 40 MiB > 2 * 5 MiB so the big one stays out.
-        assert_eq!(group.len(), 4);
-        assert!(!group.contains(&2));
-    }
-
-    #[test]
-    fn plan_never_exceeds_the_target_and_needs_two() {
-        assert_eq!(plan_merge(&[(0, 10)]), None);
-        assert_eq!(plan_merge(&[]), None);
-        let big = PACK_TARGET_BYTES / 2 + 1;
-        assert_eq!(plan_merge(&[(0, big), (1, big)]), None);
-        let ok = PACK_TARGET_BYTES / 2;
-        assert_eq!(plan_merge(&[(0, ok), (1, ok)]).map(|g| g.len()), Some(2));
-    }
-
-    #[test]
-    fn plan_skips_peers_that_are_too_large_to_be_geometric() {
-        let sizes = [(0usize, 1u64), (1, 1), (2, 1000)];
-        assert_eq!(plan_merge(&sizes).unwrap().len(), 2);
-    }
-}
+mod tests;

@@ -402,10 +402,7 @@ fn a_link_that_cannot_be_created_says_the_old_entry_is_gone() {
     assert!(!dir.path().join("f.txt").exists());
 }
 
-/// L13. A directory at the name is refused and left exactly as it is: it is
-/// not moved aside and discarded with a file's tools, and nothing is placed
-/// over it. (`replace_checked` has no earlier look at the kind: the move aside
-/// is the first thing that happens to the name.)
+/// L13. A directory at the name is refused before displacement.
 #[test]
 fn a_directory_at_the_name_is_refused_and_left_exactly_as_it_is() {
     let dir = TempDir::new("directory");
@@ -414,6 +411,7 @@ fn a_directory_at_the_name_is_refused_and_left_exactly_as_it_is() {
     let root = PlatformRootedDir::open(dir.path()).unwrap();
     let error = replace(&root, &accepts_all);
     assert_eq!(error.code, "fs/type-mismatch", "{}", error.message);
+    assert!(!error.message.contains("moved aside"), "{}", error.message);
     assert!(dir.path().join("f.txt").is_dir());
     assert_eq!(
         std::fs::read(dir.path().join("f.txt").join("inner")).unwrap(),
@@ -423,6 +421,41 @@ fn a_directory_at_the_name_is_refused_and_left_exactly_as_it_is() {
         names(dir.path()),
         ["f.txt"],
         "no ckpt-aside-*, no staged file"
+    );
+}
+
+#[test]
+fn a_directory_at_the_staging_name_is_refused_before_displacement() {
+    use super::WriteStagingPhase;
+
+    let dir = TempDir::new("staging-directory");
+    std::fs::write(dir.path().join("f.txt"), b"old").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let mut staged = String::new();
+    let err = root
+        .durable_write_replacing_with_staging_check(
+            "f.txt",
+            b"new",
+            None,
+            PublishOptions::ATOMIC_ONLY,
+            &accepts_all,
+            &mut |_, name, phase| {
+                if matches!(phase, WriteStagingPhase::BeforeReplace) {
+                    staged = name.to_string();
+                    let path = dir.path().join(name);
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                    std::fs::write(path.join("inner"), b"other work").unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "fs/type-mismatch", "{}", err.message);
+    assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"old");
+    assert_eq!(
+        std::fs::read(dir.path().join(staged).join("inner")).unwrap(),
+        b"other work"
     );
 }
 

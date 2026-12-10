@@ -10,9 +10,7 @@ use checkpoint_integrity::receipts::{explain_missing_object, why_it_is_gone};
 
 use crate::config::{DiffOptions, HUNKS_CONTENT_GONE, HUNKS_UNREADABLE, STATUS_MODE_ONLY};
 use crate::model::{Envelope, Row, RowBody, SideEntry};
-use crate::text_diff::{
-    diff_file_content, too_large_diff, FileDiff, DEFAULT_CONTEXT_LINES, MAX_DIFF_FILE_BYTES,
-};
+use crate::text_diff::{diff_file_content, too_large_diff, FileDiff, MAX_DIFF_FILE_BYTES};
 
 fn short_ref(resolved: &Resolution, label: &str) -> String {
     format!(
@@ -106,7 +104,7 @@ fn hunks_for(
     let diff = diff_file_content(
         &from_bytes,
         &to_bytes,
-        usize::try_from(options.context.max(0)).unwrap_or(DEFAULT_CONTEXT_LINES.max(0) as usize),
+        options.context_lines(),
         options.max_rows,
     );
     Ok(Envelope::from(diff))
@@ -142,19 +140,15 @@ pub(crate) enum SideBytes {
     /// The side's bytes: a link's target text, a blob, or nothing for an
     /// absent side.
     Bytes(Vec<u8>),
-    /// A blob over [`MAX_DIFF_FILE_BYTES`], answered `too-large` without
-    /// reading it.
+    /// A file over [`MAX_DIFF_FILE_BYTES`], answered `too-large` without
+    /// buffering the whole body.
     TooLarge,
     /// No bytes, and why: the row's hunk verdict.
     Verdict(&'static str, String),
 }
 
-/// One manifest side's bytes, unless the line diff would refuse them as too
-/// large anyway: a blob whose manifest size is over the ceiling is not
-/// read (two of them could be 512 MiB held only to be refused). Its stored
-/// size is asked for instead, so a missing object still answers
-/// `content-gone` exactly as the read would, and a manifest size that
-/// overstates the object falls back to the read.
+/// One manifest side's bytes, bounded by the line-diff ceiling independent
+/// of the manifest's size claim.
 pub(crate) fn manifest_side_bytes(
     store: &StoreReader,
     side: &SideEntry,
@@ -165,62 +159,29 @@ pub(crate) fn manifest_side_bytes(
     if let Some(bytes) = side.link_bytes() {
         return Ok(SideBytes::Bytes(bytes));
     }
-    let over = |size: u64| usize::try_from(size).map_or(true, |size| size > MAX_DIFF_FILE_BYTES);
-    if side
-        .size()
-        .is_some_and(|size| u64::try_from(size).is_ok_and(over))
-    {
-        match blob_lookup(store, side.hash_str(), |address| store.blobs.size(address))? {
-            Ok(stored) if over(stored) => return Ok(SideBytes::TooLarge),
-            Ok(_) => {}
-            Err((state, detail)) => return Ok(SideBytes::Verdict(state, detail)),
-        }
-    }
-    Ok(match blob_bytes(store, side.hash_str())? {
-        Ok(bytes) => SideBytes::Bytes(bytes),
-        Err((state, detail)) => SideBytes::Verdict(state, detail),
-    })
-}
-
-/// A blob, or the reason its bytes are not here — never an empty buffer
-/// Outer `Err` propagates; inner
-/// `Err(state, detail)` becomes the row's hunk verdict. Read through
-/// [`manifest_side_bytes`] by both forms.
-fn blob_bytes(
-    store: &StoreReader,
-    hash: Option<&str>,
-) -> Result<Result<Vec<u8>, (&'static str, String)>, Error> {
-    blob_lookup(store, hash, |address| store.blobs.read_bytes(address))
-}
-
-/// One question about a side's stored object (its bytes, its size), with
-/// the answers [`blob_bytes`] gives when there is no hash or no object.
-fn blob_lookup<T>(
-    store: &StoreReader,
-    hash: Option<&str>,
-    ask: impl FnOnce(&ContentHash) -> Result<T, checkpoint_format::CheckpointError>,
-) -> Result<Result<T, (&'static str, String)>, Error> {
-    let Some(hash) = hash.filter(|h| !h.is_empty()) else {
-        return Ok(Err((
+    let Some(hash) = side.hash_str().filter(|h| !h.is_empty()) else {
+        return Ok(SideBytes::Verdict(
             HUNKS_UNREADABLE,
             "this manifest entry carries no content hash, so there is nothing to read".to_string(),
-        )));
+        ));
     };
     let address = ContentHash::new(hash.to_string())?;
-    match ask(&address) {
-        Ok(answer) => Ok(Ok(answer)),
-        // HANDLER: rethrows — only a MISSING object is answered here, and it
-        // is answered with the sweep's own explanation.
+    match store
+        .blobs
+        .read_bytes_bounded(&address, MAX_DIFF_FILE_BYTES as u64)
+    {
+        Ok(bytes) => Ok(SideBytes::Bytes(bytes)),
+        Err(error) if error.code == "cas/object-too-large" => Ok(SideBytes::TooLarge),
         Err(error) if error.code == "cas/missing-object" => {
             let fs = StoreFs::open(&store.paths.root);
             let gone = explain_missing_object(&fs, &store.paths.root, "blob", hash);
-            Ok(Err((
+            Ok(SideBytes::Verdict(
                 HUNKS_CONTENT_GONE,
                 format!(
                     "the content for this side is no longer in this store. {}",
                     why_it_is_gone(&gone)
                 ),
-            )))
+            ))
         }
         Err(error) => Err(error.into()),
     }

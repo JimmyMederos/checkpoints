@@ -187,9 +187,14 @@ fn planner_properties_hold_across_500_seeds() {
         assert_sorted_unique_effects(&first);
         assert_conflicts_sorted(&first);
 
-        // Partition: every manifest path appears AT MOST ONCE across effects
-        // and conflicts. Zero rows is legal for exactly one case: an
-        // observed file whose bytes AND mode agree with the claim.
+        // A selected manifest path appears at most once. Matching files
+        // can be omitted, and unselected paths have no rows.
+        let scope = case.policy.scope.as_deref().or(case.source.scope());
+        let selected = |path: &str| {
+            scope.is_none_or(|selectors| {
+                checkpoint_capture::in_selection_for(selectors, path, case.policy.apfs_names)
+            })
+        };
         for entry in case.source.entries() {
             let in_effects = first
                 .effects
@@ -201,6 +206,15 @@ fn planner_properties_hold_across_500_seeds() {
                 .iter()
                 .filter(|c| c.path() == entry.path())
                 .count();
+            if !selected(entry.path()) {
+                assert_eq!(
+                    in_effects + in_conflicts,
+                    0,
+                    "seed {seed}: out-of-scope path {}",
+                    entry.path()
+                );
+                continue;
+            }
             assert!(
                 in_effects + in_conflicts <= 1,
                 "seed {seed}: manifest path {} planned twice",
@@ -237,7 +251,8 @@ fn planner_properties_hold_across_500_seeds() {
         }
 
         // A scoped plan never deletes.
-        if case.policy.scope.is_some() {
+        if scope.is_some() {
+            assert!(first.effects.iter().all(|effect| selected(effect.path())));
             assert!(
                 !first
                     .effects

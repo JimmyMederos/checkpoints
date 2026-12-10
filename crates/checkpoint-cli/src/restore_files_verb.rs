@@ -152,6 +152,9 @@ pub(crate) fn present(
             ("recover", JsonValue::from(recover)),
         ]);
         let message = match resolving {
+            _ if outcome.scoped => "restore-files applies only to the recorded selection. \
+                 Re-run with --yes once you have read the plan"
+                .to_string(),
             Some(r) => format!(
                 "{} changes the tree the way a new restore-files would: files not in the \
                  checkpoint are DELETED and files that differ are OVERWRITTEN; re-run with \
@@ -187,6 +190,10 @@ pub(crate) fn present(
             "BEFORE deleting anything",
         ),
         Some(_) => match rescue_ref.as_deref() {
+            Some(rescue_ref) if outcome.scoped => format!(
+                "rescued the selected paths as they were just now (changes made since the stop \
+                 included) as checkpoint {rescue_ref} BEFORE deleting anything"
+            ),
             Some(rescue_ref) => format!(
                 "rescued the tree exactly as it was just now (changes made since the stop \
                  included) as checkpoint {rescue_ref} BEFORE deleting anything"
@@ -215,6 +222,9 @@ pub(crate) fn present(
     }
     lines.push(rescue_line);
     lines.push(summary_line);
+    lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
+        &executed.kept_dirs,
+    ));
     emit(
         parsed,
         &consequence_payload(outcome, Some(executed), target_root, false, resolution)?,
@@ -244,6 +254,14 @@ fn consequence_payload(
         o.set("resolution", JsonValue::from(resolution));
     }
     if let Some(executed) = executed {
+        if let Some(announcement) = o.get("announcement").cloned() {
+            let mut announcement = announcement;
+            checkpoint_reconcile::consequence_json::record_kept_by_run(
+                &mut announcement,
+                &executed.kept_dirs,
+            );
+            o.set("announcement", announcement);
+        }
         let list = |rows: &[String]| {
             JsonValue::Array(rows.iter().map(|p| JsonValue::from(p.as_str())).collect())
         };

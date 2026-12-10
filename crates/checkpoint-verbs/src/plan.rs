@@ -33,12 +33,14 @@ use checkpoint_history::Error as HistoryError;
 use checkpoint_reconcile::manifest::{
     ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
 };
-use checkpoint_reconcile::plan::{plan_reconcile, Boundary, Conflict, Effect};
+use checkpoint_reconcile::plan::{plan_reconcile_with_scoped_undo, Boundary, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use checkpoint_reconcile::announce::{CapturedPaths, ManifestEntry};
 use checkpoint_reconcile::execute::{RestorePlan, RootOverrideEvidence};
 use checkpoint_store::Publisher;
+
+use crate::interrupted::RestoreRun;
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -267,8 +269,24 @@ pub struct PlannedRestore {
     pub target_root: PathBuf,
     /// The files payload's own captured root id, echoed when present.
     pub files_root_id: Option<String>,
+    /// The caller's selection, or the manifest's scope when restoring it.
+    pub(crate) scope_selectors: Option<Vec<String>>,
+    /// The effective selection used for planning, observation, and rescue
+    /// capture when recovery widened `scope_selectors` with rescued spellings.
+    pub(crate) effective_scope: Option<Vec<String>>,
     /// The plan's wire projection from the same reconciliation pass.
     pub(crate) wire: JsonObject,
+}
+
+impl PlannedRestore {
+    /// Widened recovery spellings when `effective_scope` differs from the
+    /// logical `scope_selectors`; `None` when no widening occurred.
+    pub(crate) fn widened_scope(&self) -> Option<Vec<String>> {
+        match (&self.scope_selectors, &self.effective_scope) {
+            (Some(logical), Some(effective)) if effective != logical => Some(effective.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for PlannedRestore {
@@ -315,9 +333,21 @@ pub fn build_restore_plan(
         authority,
         store_root_real,
         floor_paths,
-        scope,
+        RestoreSelection::Explicit(scope),
         accept_different_root,
     )
+}
+
+pub(crate) mod scope;
+
+pub(crate) enum RestoreSelection<'a> {
+    Explicit(Option<Vec<String>>),
+    Recorded(&'a RestoreRun),
+    TakeAbort {
+        selectors: Vec<String>,
+        effective: Vec<String>,
+        run: &'a RestoreRun,
+    },
 }
 
 pub(crate) fn plan_restore(
@@ -326,7 +356,7 @@ pub(crate) fn plan_restore(
     authority: &checkpoint_reconcile::LiveTreeAuthority,
     store_root_real: Option<&Path>,
     floor_paths: Vec<PathBuf>,
-    scope: Option<Vec<String>>,
+    selection: RestoreSelection<'_>,
     accept_different_root: bool,
 ) -> Result<PlannedRestore, CheckpointError> {
     // AUTHORITY-BOUND PLANNING: the caller acquires its
@@ -353,52 +383,125 @@ pub(crate) fn plan_restore(
     let (store_root_real, floor_paths) =
         realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths)?;
     let store_root_real = store_root_real.as_deref();
+    // Absolute boundary inputs become ROOT-RELATIVE prefixes.
+    let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
+    policy.accept_different_root = accept_different_root;
+    // The way out by hand of the interrupted restore this run continues or
+    // aborts, for a case-rule refusal below.
+    let by_hand = match &selection {
+        RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
+            run.by_hand.clone()
+        }
+        RestoreSelection::Explicit(_) => None,
+    };
+    let (logical_scope, effective_scope, undo_record, abort_run) = match selection {
+        RestoreSelection::Explicit(scope) => {
+            let logical = scope.or_else(|| manifest.scope().map(<[String]>::to_vec));
+            (logical.clone(), logical, None, None)
+        }
+        RestoreSelection::Recorded(run) => {
+            let restricted =
+                scope::restrict_restore_scope(run.selectors.as_deref(), manifest.scope(), &policy)?;
+            let logical = restricted
+                .as_deref()
+                .or(manifest.scope())
+                .map(<[String]>::to_vec);
+            let effective = logical
+                .as_deref()
+                .map(|selectors| {
+                    // Widening is anchored to the content-addressed manifest's
+                    // `resolved_selectors` (and live folding on legacy aborts
+                    // without `resolved_selectors`), never to mutable fields
+                    // edited into `restore-intent.json`.
+                    let mut widened = scope::include_rescued_spellings(&manifest, selectors);
+                    if (!run.is_abort() || run.empty_source) && run.resolved_selectors.is_some() {
+                        if let Some(recorded_resolved) = run.resolved_selectors.as_deref() {
+                            scope::validate_recorded_resolved_scope(
+                                recorded_resolved,
+                                &widened,
+                                run.by_hand.as_deref(),
+                            )?;
+                        }
+                    }
+                    if run.is_abort()
+                        && !run.empty_source
+                        && apfs_names.is_none()
+                        && manifest.resolved_selectors().is_none()
+                    {
+                        widened.extend(authority.resolve_restore_scope(selectors)?);
+                    }
+                    scope::dedup_preserve_order(&mut widened);
+                    Ok::<_, CheckpointError>(widened)
+                })
+                .transpose()?;
+            let undo_record = run.supersede.as_ref().filter(|prior| {
+                // Older intents collected unfiltered manifest rows. The
+                // original target's floors are still available for an
+                // empty rescue, but a partial rescue on its own does not
+                // make a legacy write list safe to use for deletions.
+                run.is_abort()
+                    && (run.empty_source
+                        || prior.lineage.as_ref().is_some_and(|lineage| {
+                            lineage.target.scope.is_some()
+                                && lineage.target.verb != checkpoint_reconcile::VERB_TAKE
+                        }))
+            });
+            (
+                logical,
+                effective,
+                undo_record,
+                run.is_abort().then_some(run),
+            )
+        }
+        RestoreSelection::TakeAbort {
+            selectors,
+            effective,
+            run,
+        } => (Some(selectors), Some(effective), None, Some(run)),
+    };
+    policy.scope = effective_scope.clone();
+    policy.observed_scope = effective_scope
+        .as_deref()
+        .map(|selectors| {
+            let mut resolved = authority.resolve_restore_scope(selectors)?;
+            scope::dedup_preserve_order(&mut resolved);
+            Ok::<_, CheckpointError>(resolved)
+        })
+        .transpose()?;
     let observation = observe_tree_through(
         authority,
         &target_path,
         &real_root,
         store_root_real,
         &floor_paths,
+        policy.observed_scope.as_deref(),
     )?;
 
-    // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
-    // itself never names an absolute path.
-    let policy = ReconcilePolicy {
-        scope,
-        accept_different_root,
-        ..restore_boundary_policy(authority, store_root_real, &floor_paths)
-    };
-    // Below a root that does not fold, a directory still may (`chattr +F`
-    // on ext4, f2fs, tmpfs; W24). Asked only for the paths it decides: one
-    // that a folded boundary protects and an exact one does not.
-    let mut policy = policy;
     if policy.apfs_names.is_none() && !policy.fold_boundaries {
-        let candidates = manifest
-            .entries()
-            .iter()
-            .map(|entry| entry.path())
-            .chain(observation.entries.iter().map(|entry| entry.path()))
-            .filter(|rel| checkpoint_reconcile::boundary_differs_by_case(&policy, rel));
-        let mut folding: Vec<String> = Vec::new();
-        for rel in candidates {
-            if authority.folds_under(rel) {
-                let parent = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-                folding.push(parent.to_string());
-            }
-        }
-        folding.sort();
-        folding.dedup();
-        policy.folding_dirs = folding;
+        policy.folding_dirs =
+            scope::collect_boundary_folding_dirs(authority, &manifest, &observation, &policy);
     }
-    let rp = plan_reconcile(&manifest, &observation, &policy)?;
-
-    // EFFECTIVE SELECTION: caller scope first, then the
-    // scope captured with the manifest — recomputed the same way
-    // plan_reconcile does.
-    let effective_scope: Option<Vec<String>> = policy
-        .scope
-        .clone()
-        .or_else(|| manifest.scope().map(<[String]>::to_vec));
+    let resolved_undo = if let (Some(intent), Some(_)) = (undo_record, effective_scope.as_deref()) {
+        scope::collect_undo_paths(authority, &manifest, &policy, intent)?
+    } else {
+        Vec::new()
+    };
+    let undo_paths = resolved_undo.iter().map(String::as_str).collect();
+    let rp = plan_reconcile_with_scoped_undo(&manifest, &observation, &policy, &undo_paths)?;
+    // Before consent, rescue or any change: a restore whose outcome would
+    // depend on per-directory or unconfirmed case folding is refused (#136).
+    // A `--continue` or `--abort` refused here names the way out by hand.
+    checkpoint_reconcile::casefold_guard::refuse_unsupported_case_rule(
+        authority,
+        &rp.effects,
+        policy.observed_scope.as_deref(),
+        policy.scope.as_deref(),
+        &manifest,
+        &observation,
+    )
+    .map_err(|error| {
+        checkpoint_reconcile::casefold_guard::attach_by_hand(error, by_hand.as_deref())
+    })?;
 
     // ENTRIES LAW: strict parse of every row of the EFFECTIVE selection of
     // the raw payload — never derived from effects, so chmod repair keeps
@@ -416,7 +519,7 @@ pub(crate) fn plan_restore(
         })?;
     let mut entries = Vec::with_capacity(raw_entries.len());
     for row in raw_entries {
-        let selected = match &effective_scope {
+        let selected = match effective_scope.as_deref() {
             Some(selectors) => row
                 .as_object()
                 .and_then(|o| o.get("path"))
@@ -430,10 +533,23 @@ pub(crate) fn plan_restore(
             entries.push(ManifestEntry::parse(row)?);
         }
     }
+    if let Some(run) = abort_run {
+        let all_paths: Vec<String> = manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect();
+        scope::refuse_unselectable_rescue(
+            &manifest,
+            logical_scope.as_deref().unwrap_or(&[]),
+            &all_paths,
+            entries.is_empty(),
+            run,
+        )?;
+    }
 
-    // delete_paths := Effect::Delete paths. Under ANY effective scope the
-    // delete branch is unreachable by construction (the take test proves
-    // it); this projection adds no opinion of its own.
+    // The planner assigns delete authority. Ordinary scoped restores
+    // leave strays, and scoped aborts can undo the recorded writes.
     let delete_paths: Vec<String> = rp
         .effects
         .iter()
@@ -659,6 +775,8 @@ pub(crate) fn plan_restore(
         left_alone,
         target_root: target_path,
         files_root_id,
+        scope_selectors: logical_scope,
+        effective_scope,
         wire,
     })
 }
@@ -677,7 +795,11 @@ fn observe_tree_through(
     real_root: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    scope: Option<&[String]>,
 ) -> Result<TreeObservation, CheckpointError> {
+    use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
+
+    let apfs = authority.apfs_names();
     let walk = || -> Result<TreeObservation, CheckpointError> {
         // An empty ignore set is a real absence: the walk must SEE ignored
         // paths so the planner can classify them against the patterns
@@ -689,7 +811,13 @@ fn observe_tree_through(
         if let Some(store) = store_root_real {
             boundary = boundary.with_store_root(store);
         }
-        let walked = authority.walk_observed(&boundary, &ignore)?;
+        let walked = if let Some(selectors) = scope {
+            authority.walk_observed_matching(&boundary, &ignore, &|path| {
+                intersects_selection_for(selectors, path, apfs)
+            })?
+        } else {
+            authority.walk_observed(&boundary, &ignore)?
+        };
 
         let mut dest = TreeObservation {
             root_id: Some(root_identity(target_path)),
@@ -697,6 +825,9 @@ fn observe_tree_through(
             specials: Vec::with_capacity(walked.skipped.len()),
         };
         for entry in walked.entries {
+            if scope.is_some_and(|selectors| !in_selection_for(selectors, &entry.path, apfs)) {
+                continue;
+            }
             match entry.kind {
                 WalkEntryKind::Link { target } => dest.entries.push(ObservedEntry::Link {
                     path: entry.path,

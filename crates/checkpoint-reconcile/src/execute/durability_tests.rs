@@ -111,6 +111,7 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
             target_head: None,
             target_ref: "main".to_string(),
             scope: None,
+            resolved_scope: None,
         }),
         supersede: None,
     };
@@ -246,13 +247,14 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
             target_head: None,
             target_ref: base_ref.clone(),
             scope: None,
+            resolved_scope: None,
         }),
         supersede: None,
     };
     let sample_len = {
         let skipped = plan.skipped_writes();
-        let (announcement, _apfs, _blocking) =
-            super::build_announcement(&auth, &plan, &skipped, false).unwrap();
+        let (announcement, _apfs, _blocking, _repairs) =
+            super::build_announcement(&auth, &plan, &skipped, false, true).unwrap();
         let assessment =
             crate::announce::assess_delete_set(&announcement, None, DEFAULT_DELETE_THRESHOLDS);
         let verified = super::admission::verify_consent(
@@ -261,17 +263,21 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
             Some(&token),
             &announcement,
             &assessment,
+            &[],
         )
         .unwrap();
         let rescue_called = AtomicBool::new(false);
         let sink = CountingRescue {
             called: &rescue_called,
         };
+        let mut names = crate::restore_names::NameResolver::new(&auth);
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut intent = super::rescue_intent::mint_intent(
             &verified,
             &auth,
             &plan,
+            _apfs.as_ref(),
+            &mut names,
             &sink.intent_identity_budget().largest_note(),
             &announcement,
             &assessment,
@@ -304,6 +310,7 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
                 target_head: None,
                 target_ref: format!("{base_ref}{}", "x".repeat(padding)),
                 scope: None,
+                resolved_scope: None,
             }),
             supersede: None,
         };
@@ -422,5 +429,128 @@ fn a_rescue_sink_exceeding_its_declared_identity_budget_refuses_before_writing_i
         "intent must not be written when rescue identity overflows its bound"
     );
     assert_eq!(std::fs::read(tree.join("live.txt")).unwrap(), b"keep\n");
+    drop(scratch);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn phase_rescue_clears_stale_name_resolver_after_pre_rescue_pause() {
+    let base = std::env::temp_dir().join(format!(
+        "ckpt-phase-rescue-clear-names-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let scratch = Scratch(base.clone());
+    let tree = base.join("tree");
+    let control_dir = base.join("control");
+    std::fs::create_dir_all(tree.join("box/Dir")).unwrap();
+    std::fs::create_dir_all(&control_dir).unwrap();
+    // Before preflight `mint_intent`, only `box/Dir/a.txt` exists.
+    std::fs::write(tree.join("box/Dir/a.txt"), b"local upper\n").unwrap();
+
+    // A whole volume proven to fold case (the resolver's folding branch).
+    let mut auth = authority(&tree);
+    auth.names.case_insensitive = true;
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![],
+        entries: vec![ManifestEntry::File {
+            path: "box/dir/a.txt".into(),
+            digest: checkpoint_format::sha256_hex(b"ckpt lower\n"),
+            size: 11,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let skipped = plan.skipped_writes();
+    let (announcement, apfs, _, _) =
+        super::build_announcement(&auth, &plan, &skipped, false, false).unwrap();
+    let assessment =
+        crate::announce::assess_delete_set(&announcement, None, DEFAULT_DELETE_THRESHOLDS);
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let verified = super::admission::verify_consent(
+        &auth,
+        &plan,
+        Some(&token),
+        &announcement,
+        &assessment,
+        &[],
+    )
+    .unwrap();
+
+    // Preflight mint_intent resolves parent `box/dir` inside `box/` and
+    // caches `names.listings["box"] = ["Dir"]`.
+    let mut names = crate::restore_names::NameResolver::new(&auth);
+    let _ = super::rescue_intent::mint_intent(
+        &verified,
+        &auth,
+        &plan,
+        apfs.as_ref(),
+        &mut names,
+        &crate::describe::RescueNote {
+            rescue_ref: "pre-restore@00000000".into(),
+            rescue_head: Some("pre-restore".into()),
+            rescue_id: None,
+        },
+        &announcement,
+        &assessment,
+        &RestoreContext::default(),
+    )
+    .unwrap();
+
+    // Mutate `box/` before `phase_rescue` (simulating a change at the
+    // `restore:root-checked-before-rescue` pause): `box/dir/a.txt` now exists as
+    // its own exact directory while `box/Dir` is also still present. Without
+    // `names.clear()`, stale `names.listings["box"] = ["Dir"]` misses exact
+    // `dir`, compares inodes against `Dir`, and refuses
+    // `restore/rescue-name-unproven`.
+    std::fs::create_dir_all(tree.join("box/dir")).unwrap();
+    std::fs::write(tree.join("box/dir/a.txt"), b"local lower\n").unwrap();
+
+    struct LiveScanRescue;
+    impl RescueSink for LiveScanRescue {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            Ok(RescueRef {
+                ref_: "pre-restore@12345678".into(),
+                head: Some("pre-restore".into()),
+                id: None,
+                digests: Some(RescueDigests::scan(root)?),
+            })
+        }
+    }
+
+    let control = checkpoint_fs::PlatformRootedDir::open(&control_dir).unwrap();
+    let site = super::Site {
+        authority: &auth,
+        rooted: auth.rooted(),
+        plan: &plan,
+        skipped_writes: &skipped,
+        apfs: apfs.as_ref(),
+        control: &control,
+        control_dir: &control_dir,
+        root_real: auth.root_real().to_path_buf(),
+        rescued: None,
+        resolve_with: String::new(),
+        rewrite_files: false,
+    };
+    let witnessed =
+        super::rescue_intent::phase_rescue(&site, &announcement, &mut names, Some(&LiveScanRescue))
+            .expect("phase_rescue must clear stale NameResolver listings after pre-rescue pause");
+    assert!(
+        witnessed
+            .extra_required_paths
+            .iter()
+            .any(|p| p == "box/dir/a.txt"),
+        "fresh NameResolver must witness exact box/dir/a.txt, got {:?}",
+        witnessed.extra_required_paths
+    );
     drop(scratch);
 }

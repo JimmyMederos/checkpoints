@@ -891,10 +891,9 @@ restored: --move-back returns it. Rerun to finish a restore that stopped.",
         usage: &["ckpt verify [--quick] [--key-file <path>]"],
         about: "\
 Reads every record, every head and every object either references, hashes
-the bytes again, and reports what it found. Three answers, never two:
-INTACT, DAMAGED, CANNOT TELL. --quick checks presence only and can never
-print INTACT; an object it did not read is reported as cannot-tell. Writes
-nothing.",
+the bytes again, and reports INTACT, DAMAGED, CANNOT TELL, or UNKNOWN SCHEMA.
+--quick checks presence only. Objects it did not read count as cannot-tell.
+Writes nothing.",
         flags: &[
             ("--quick", "check presence only (cannot say INTACT)"),
             (
@@ -902,7 +901,7 @@ nothing.",
                 "key for opening sealed environment values (or CHECKPOINT_ENV_KEY)",
             ),
         ],
-        exit: "0 INTACT, 1 DAMAGED, 3 CANNOT TELL.",
+        exit: "0 INTACT, 1 DAMAGED, 3 CANNOT TELL or UNKNOWN SCHEMA.",
         examples: &["ckpt verify", "ckpt verify --quick"],
     },
     Verb {
@@ -939,10 +938,10 @@ be empty or absent; without it a temporary directory is used and removed
         about: "\
 Without --yes this is a PREVIEW: its first line says so, it deletes
 nothing, and its last line says how many objects and bytes `ckpt gc --yes`
-would free. With --yes it deletes objects
-that no head, undo history or recent save reaches. Safety heads older than
-the retention bound are closed (only the name goes; their content is
-collected once nothing else reaches it).",
+would free. With --yes it deletes objects that no head, undo history or
+recent save reaches. It closes safety heads beyond their retention bound
+and collects their content once nothing else reaches it. On macOS, --yes
+requires an APFS store. A preview can read a store on another filesystem.",
         flags: &[
             ("--yes", "actually delete (without it, gc only previews)"),
             ("--dry-run", "the default; accepted for clarity"),
@@ -1137,7 +1136,7 @@ print their plan first: add --dry-run to see it and change nothing, and
 
 Common options: --store <dir>  --json  --lock-timeout <secs>
 (`ckpt help options`). Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell,
-4 store busy. Details: docs/CLI.md in the repository.",
+4 store busy. `ckpt --version` names the build. Details: docs/CLI.md.",
     );
     out
 }

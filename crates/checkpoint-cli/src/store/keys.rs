@@ -1,5 +1,8 @@
 //! CLI key input, derivation, and lazy legacy fallback.
 
+use std::fs::File;
+use std::io::Read;
+
 use super::CliError;
 use crate::args::ParsedArgs;
 use checkpoint_format::config::StoreConfig;
@@ -18,6 +21,7 @@ pub const ENV_KEY_VAR: &str = "CHECKPOINT_ENV_KEY";
 /// `1` turns the H125 legacy-key fallback off: only the documented key rule
 /// is tried. Unset, empty or `0` leaves it on; any other value refuses.
 pub const NO_LEGACY_KEYS_VAR: &str = "CHECKPOINT_NO_LEGACY_KEYS";
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 
 /// Whether the retired key readings may be tried ([`NO_LEGACY_KEYS_VAR`]).
 fn legacy_keys_allowed() -> Result<bool, CliError> {
@@ -41,19 +45,66 @@ fn legacy_keys_allowed() -> Result<bool, CliError> {
 /// race or mutation-before-key-read failure.
 pub(crate) enum KeyInput {
     None,
-    File(Vec<u8>),
+    File(Zeroizing<Vec<u8>>),
     Environment(String),
 }
 
 pub(crate) fn preflight_key_input(flags: &ParsedArgs) -> Result<KeyInput, CliError> {
     if let Some(file) = flags.flag("key-file") {
-        return Ok(KeyInput::File(std::fs::read(file)?));
+        return read_key_file(file).map(KeyInput::File);
     }
     Ok(std::env::var(ENV_KEY_VAR)
         .ok()
         .filter(|value| !value.is_empty())
         .map(KeyInput::Environment)
         .unwrap_or(KeyInput::None))
+}
+
+fn read_key_file(path: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    // Opening a FIFO for reading can block before a byte limit applies.
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        )
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(refusal(
+            "cli/key-file-not-regular",
+            "--key-file requires a regular file",
+            JsonObject::from([("path", JsonValue::from(path))]),
+        )
+        .into());
+    }
+    let too_large = || {
+        refusal(
+            "cli/key-file-too-large",
+            format!("--key-file exceeds the {MAX_KEY_FILE_BYTES}-byte limit"),
+            JsonObject::from([
+                ("path", JsonValue::from(path)),
+                ("limit", JsonValue::Int(MAX_KEY_FILE_BYTES as i64)),
+            ]),
+        )
+    };
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(too_large().into());
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE_BYTES as usize + 1));
+    file.take(MAX_KEY_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(too_large().into());
+    }
+    Ok(bytes)
 }
 
 impl KeyInput {
@@ -231,10 +282,10 @@ impl KeyProvider for EnvKeyProvider {
             return;
         };
         if !self.warned.replace(true) {
-            eprintln!(
+            crate::emit::diagnostic(format_args!(
                 "ckpt: warning: sealed values opened only under {}; to migrate, re-seal them with a key the current rule reads the same way (see `ckpt help options`) or pass the key that rule produced as 32 raw bytes in --key-file, then set {NO_LEGACY_KEYS_VAR}=1 so the old reading is no longer accepted",
                 candidate.rule.describe()
-            );
+            ));
         }
     }
 }

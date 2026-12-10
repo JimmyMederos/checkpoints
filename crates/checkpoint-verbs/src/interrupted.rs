@@ -42,9 +42,11 @@ pub struct RestoreRun {
     /// Resolve the source checkpoint by this exact record id, never by a name
     /// that could have moved (or by a head that happens to be named like an id).
     pub source_id: Option<String>,
-    /// `take` only: the selectors recorded with the restore, already
-    /// normalized, used as they are.
+    /// The normalized selectors recorded with the restore.
     pub selectors: Option<Vec<String>>,
+    /// Widened effective spellings recorded when recovery bridged a folding
+    /// rescue onto a differently cased destination.
+    pub resolved_selectors: Option<Vec<String>>,
     /// `--abort` of a `take`: a selector that names nothing in the rescue copy
     /// (a file the take created) is reported, not refused.
     pub lenient_scope: bool,
@@ -665,13 +667,25 @@ pub fn continue_from_store(
     // The target must READ: a lane that is damaged would fail in the middle of
     // the write pass, after the delete pass.
     let blobs = BlobReader::new(store);
-    if let Err(error) = read_manifest(
+    let target_payload = match read_manifest(
         &blobs,
         &LaneRegistryReader::engine_lanes(),
         &record,
         FILES_LANE,
     ) {
-        return Err(damaged(&flatten(error)));
+        Ok(payload) => payload,
+        Err(error) => return Err(damaged(&flatten(error))),
+    };
+    if let Some(resolved_scope) = target.resolved_scope.as_deref() {
+        let manifest = checkpoint_reconcile::TreeManifest::from_payload(&target_payload)
+            .map_err(|error| damaged(&error))?;
+        let base_scope = target.scope.as_deref().unwrap_or(&[]);
+        let supported = crate::plan::scope::include_rescued_spellings(&manifest, base_scope);
+        crate::plan::scope::validate_recorded_resolved_scope(
+            resolved_scope,
+            &supported,
+            Some(&open.by_hand),
+        )?;
     }
     if verb == checkpoint_reconcile::VERB_LOAD {
         let head = target.target_head.as_deref().unwrap_or_default();
@@ -715,6 +729,7 @@ pub fn continue_from_store(
         supersede: Some(open.intent.clone()),
         source_id: Some(id.clone()),
         selectors: target.scope.clone(),
+        resolved_selectors: target.resolved_scope.clone(),
         by_hand: Some(open.by_hand.clone()),
         ..RestoreRun::default()
     })
@@ -744,25 +759,32 @@ pub fn abort_from_store(
     let instruction =
         finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
     let by_hand = format!("{instruction} {}", open.by_hand);
-    let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
+    let (source_id, empty_source, source_manifest) = if open.intent.rescue_ref == NOTHING_TO_RESCUE
+    {
         let id = target.target_id.clone();
-        let readable = record_present(store, &id)
+        let manifest = record_present(store, &id)
             .ok()
             .flatten()
-            .is_some_and(|record| {
+            .and_then(|record| {
                 read_manifest(
                     &blobs,
                     &LaneRegistryReader::engine_lanes(),
                     &record,
                     FILES_LANE,
                 )
-                .is_ok()
-            });
-        if !readable {
+                .ok()
+            })
+            .and_then(|payload| checkpoint_reconcile::TreeManifest::from_payload(&payload).ok());
+        let Some(manifest) = manifest else {
+            let area = if target.scope.is_some() {
+                "the selected paths"
+            } else {
+                "the directory"
+            };
             return Err(refusal(
                 "restore/abort-needs-target",
                 format!(
-                    "the directory held nothing to rescue when this restore began, so going back \
+                    "{area} held nothing to rescue when this restore began, so going back \
                      means removing what the restore wrote, under the ignore patterns of \
                      checkpoint {}, and that checkpoint is missing or unreadable. {by_hand}. \
                      Nothing was changed",
@@ -770,8 +792,8 @@ pub fn abort_from_store(
                 ),
                 JsonObject::from([("target", JsonValue::from(id.as_str()))]),
             ));
-        }
-        (id, true)
+        };
+        (id, true, manifest)
     } else {
         let Some(id) = open.lineage.rescue_id.clone() else {
             return Err(refusal(
@@ -822,22 +844,73 @@ pub fn abort_from_store(
             }
             Err(error) => return Err(damaged(&error)),
         };
-        if let Err(error) = read_manifest(
+        let payload = match read_manifest(
             &blobs,
             &LaneRegistryReader::engine_lanes(),
             &record,
             FILES_LANE,
         ) {
-            return Err(damaged(&flatten(error)));
-        }
+            Ok(payload) => payload,
+            Err(error) => return Err(damaged(&flatten(error))),
+        };
+        let manifest = checkpoint_reconcile::TreeManifest::from_payload(&payload)
+            .map_err(|error| damaged(&error))?;
         confirm_rescue_is_on_its_head(store, open, &id)?;
-        (id, false)
+        (id, false, manifest)
     };
+    let mut resolved_selectors = target.resolved_scope.clone();
+    if let Some(resolved_scope) = target.resolved_scope.as_deref() {
+        let base_scope = target.scope.as_deref().unwrap_or(&[]);
+        let mut supported =
+            crate::plan::scope::include_rescued_spellings(&source_manifest, base_scope);
+        if empty_source {
+            crate::plan::scope::validate_recorded_resolved_scope(
+                resolved_scope,
+                &supported,
+                Some(&open.by_hand),
+            )?;
+        } else if !resolved_scope.iter().all(|path| supported.contains(path)) {
+            // On a folding destination, the rescue may have resolved the target's
+            // widened spellings back to the on-disk spelling (omitting them from
+            // the rescue's `resolved_selectors`). Check the original target when
+            // it is still present to reject tampered intents; if the target was
+            // pruned or damaged, `--abort` is the recovery path and planning
+            // derives its scope strictly from the content-addressed rescue.
+            if let Some(target_manifest) = record_present(store, &target.target_id)
+                .ok()
+                .flatten()
+                .and_then(|record| {
+                    read_manifest(
+                        &blobs,
+                        &LaneRegistryReader::engine_lanes(),
+                        &record,
+                        FILES_LANE,
+                    )
+                    .ok()
+                })
+                .and_then(|payload| checkpoint_reconcile::TreeManifest::from_payload(&payload).ok())
+            {
+                supported.extend(crate::plan::scope::include_rescued_spellings(
+                    &target_manifest,
+                    base_scope,
+                ));
+                crate::plan::scope::dedup_preserve_order(&mut supported);
+                crate::plan::scope::validate_recorded_resolved_scope(
+                    resolved_scope,
+                    &supported,
+                    Some(&open.by_hand),
+                )?;
+            } else {
+                resolved_selectors = None;
+            }
+        }
+    }
     Ok(RestoreRun {
         supersede: Some(open.intent.clone()),
         basis: Some("abort"),
         source_id: Some(source_id),
         selectors: target.scope.clone(),
+        resolved_selectors,
         lenient_scope: target.scope.is_some(),
         empty_source,
         by_hand: Some(open.by_hand.clone()),

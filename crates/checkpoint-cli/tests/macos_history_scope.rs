@@ -152,20 +152,16 @@ fn history_round_trip_changes_heads_and_journal_without_touching_the_project() {
     assert_eq!(listing(&project.tree), tree);
 
     let deleted = project.ok(&["delete", "main"]);
-    if cfg!(target_os = "macos") {
-        assert!(!deleted.stdout.contains("ckpt gc"), "{}", deleted.stdout);
-    } else {
-        assert!(
-            deleted.stdout.contains("ckpt gc --store="),
-            "{}",
-            deleted.stdout
-        );
-        assert!(
-            deleted.stdout.contains(project.store.to_str().unwrap()),
-            "{}",
-            deleted.stdout
-        );
-    }
+    assert!(
+        deleted.stdout.contains("ckpt gc --store="),
+        "{}",
+        deleted.stdout
+    );
+    assert!(
+        deleted.stdout.contains(project.store.to_str().unwrap()),
+        "{}",
+        deleted.stdout
+    );
     assert!(!project.read().heads.exists("main").unwrap());
     assert_eq!(project.tip("side"), second);
     project.assert_current("side");

@@ -42,7 +42,7 @@ ring = { version = "0.17.14", default-features = false }
 # ENV crypto (per-dep records in
 # docs/DEPENDENCY_POLICY.md). Canonical identity bytes remain
 # hand-controlled by checkpoint-format.
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 hkdf = { version = "0.12", default-features = false }
 scrypt = { version = "0.11", default-features = false }
 base64 = { version = "0.22", default-features = false, features = ["std"] }

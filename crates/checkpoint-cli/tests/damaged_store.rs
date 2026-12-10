@@ -1,6 +1,6 @@
 //! A store whose config is damaged is a damaged store, not "no store here":
-//! every verb says so with its own code and exit 3 (cannot tell), names the
-//! file, and never points at `ckpt init`.
+//! each verb names the file and points away from `ckpt init`. Verify reports
+//! damage (exit 1), and the other verbs refuse to open the store (exit 3).
 #![cfg(unix)]
 
 use std::fs;
@@ -96,9 +96,14 @@ fn a_damaged_config_is_never_reported_as_no_store_by_any_verb() {
                     String::from_utf8_lossy(&damage),
                     cwd.display()
                 );
-                assert_eq!(code, 3, "{what}");
+                let (expected_exit, expected_code) = if args[0] == "verify" {
+                    (1, "verify/damaged-store-config")
+                } else {
+                    (3, "store/config-unreadable")
+                };
+                assert_eq!(code, expected_exit, "{what}");
                 assert!(
-                    stderr.starts_with("REFUSED [store/config-unreadable]"),
+                    stderr.starts_with(&format!("REFUSED [{expected_code}]")),
                     "{what}"
                 );
                 assert!(stderr.contains("store.json"), "{what}");

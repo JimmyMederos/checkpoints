@@ -56,6 +56,7 @@ fn env_hooks_obey_test_seams_feature_gate() {
         ("CHECKPOINT_ALLOW_PAUSE_POINTS", Some("1")),
         ("CHECKPOINT_PAUSE_AT", Some("fork:under-lock-pre-create")),
         ("CHECKPOINT_PAUSE_RELEASE", None),
+        ("CHECKPOINT_PAUSE_TIMEOUT_MS", Some("1")),
         ("CHECKPOINT_TEST_BOOT_ID", Some("boot-test-1")),
         ("CHECKPOINT_ALLOW_TEST_HOOKS", Some("1")),
         ("CHECKPOINT_RS_FORCE_WIN32_ERROR", Some("posix-unlink=50")),
@@ -93,4 +94,47 @@ fn env_hooks_obey_test_seams_feature_gate() {
         crash_point("save:record-written-head-unmoved");
         pause_point("fork:under-lock-pre-create");
     }
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
+fn pause_timeouts_are_bounded() {
+    for invalid in [None, Some(""), Some("0"), Some("-5"), Some("nonsense")] {
+        assert_eq!(pause_timeout_ms(invalid), 30_000);
+    }
+    assert_eq!(pause_timeout_ms(Some("180000")), 180_000);
+    assert_eq!(pause_timeout_ms(Some("999999999")), 600_000);
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
+fn only_an_armed_pause_uses_and_reports_the_configured_deadline() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let point = "fork:under-lock-pre-create";
+    let _guard = EnvGuard::set(&[
+        ("CHECKPOINT_ALLOW_PAUSE_POINTS", None),
+        ("CHECKPOINT_PAUSE_AT", Some(point)),
+        ("CHECKPOINT_PAUSE_RELEASE", None),
+        ("CHECKPOINT_PAUSE_SIGNAL", None),
+        ("CHECKPOINT_PAUSE_TIMEOUT_MS", Some("1")),
+    ]);
+    pause_point(point);
+
+    // A path beneath the executable file cannot exist.
+    let release = std::env::current_exe()
+        .unwrap()
+        .join("release")
+        .to_string_lossy()
+        .into_owned();
+    let _armed = EnvGuard::set(&[
+        ("CHECKPOINT_ALLOW_PAUSE_POINTS", Some("1")),
+        ("CHECKPOINT_PAUSE_RELEASE", Some(&release)),
+    ]);
+    let error =
+        std::panic::catch_unwind(|| pause_point(point)).expect_err("the pause must time out");
+    let message = error.downcast_ref::<String>().unwrap();
+    assert_eq!(
+        message,
+        &format!("pause point {point} waited 1ms for {release} and was never released")
+    );
 }

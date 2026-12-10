@@ -26,6 +26,7 @@ ckpt options accepted by every command that opens a store
   --help                print help for the command instead of running it.
 
 Exit codes: 0 ok, 1 refused (nothing was changed), 2 usage error, 3 cannot
-tell (verify, prove, ws status: something could not be read), 4 store busy
+tell (verify, prove, ws status: something could not be read, or verify met a
+store, head, or record with an unsupported schema), 4 store busy
 (another writer held the lock for the whole --lock-timeout; nothing was
 changed, run it again).";

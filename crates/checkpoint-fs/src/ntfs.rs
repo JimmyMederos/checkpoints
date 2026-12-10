@@ -64,6 +64,39 @@ const MAX_COMPONENT_UTF16: usize = 255;
 /// whatever extension follows (`aux.txt` is the AUX device).
 const DEVICE_BASES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 
+/// Whether `component` names a Windows reserved device (case-insensitively,
+/// ignoring spaces before the first `.` extension): `CON`, `PRN`, `AUX`,
+/// `NUL`, `CONIN$`, `CONOUT$`, `COM1`..=`COM9`, `LPT1`..=`LPT9`, and the
+/// superscript forms `COM¹`..=`COM³`, `LPT¹`..=`LPT³`.
+pub(crate) fn is_reserved_device_name(component: &str) -> bool {
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
+    // Longest reserved base is "CONOUT$" (7 bytes); superscript forms like
+    // "COM¹" are 5 bytes. Skip shorter or longer names without scanning.
+    if base.len() < 3 || base.len() > 7 {
+        return false;
+    }
+    if DEVICE_BASES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(base))
+    {
+        return true;
+    }
+    if base.len() >= 4
+        && (base.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
+            || base.as_bytes()[..3].eq_ignore_ascii_case(b"LPT"))
+    {
+        let mut chars = base[3..].chars();
+        if let (Some(d), None) = (chars.next(), chars.next()) {
+            return matches!(d, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+        }
+    }
+    false
+}
+
 /// Why NTFS (through Win32) cannot create this ONE path component, or `None`
 /// when it can. Never consulted on Linux captures: Linux may hold any of
 /// these names; this is for judging a restore whose destination is Windows.
@@ -90,27 +123,8 @@ pub fn unwritable_reason(component: &str) -> Option<&'static str> {
     }
     // Reserved device names, with or without an extension, any case. Win32
     // also ignores spaces between the base and the extension (`con .txt`).
-    let base = component
-        .split('.')
-        .next()
-        .unwrap_or(component)
-        .trim_end_matches(' ');
-    let upper = base.to_ascii_uppercase();
-    if DEVICE_BASES.contains(&upper.as_str()) {
+    if is_reserved_device_name(component) {
         return Some("a reserved device name (Windows opens the device instead of a file)");
-    }
-    // COM1..COM9 and LPT1..LPT9, and their superscript forms COM¹ COM² COM³.
-    for prefix in ["COM", "LPT"] {
-        if let Some(rest) = upper.strip_prefix(prefix) {
-            let mut chars = rest.chars();
-            if let (Some(d), None) = (chars.next(), chars.next()) {
-                if matches!(d, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}') {
-                    return Some(
-                        "a reserved device name (Windows opens the device instead of a file)",
-                    );
-                }
-            }
-        }
     }
     None
 }
