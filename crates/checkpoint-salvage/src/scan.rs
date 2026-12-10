@@ -141,7 +141,7 @@ pub struct StoreScan {
 
 /// Every name the engine creates directly under a store root. A name not
 /// listed here is reported as an unknown member (evidence, never damage).
-const KNOWN_ROOT_MEMBERS: [&str; 14] = [
+const KNOWN_ROOT_MEMBERS: [&str; 15] = [
     // Derived, non-authoritative stat cache (checkpoint-capture); never
     // evidence about the store's members.
     "cache",
@@ -152,6 +152,7 @@ const KNOWN_ROOT_MEMBERS: [&str; 14] = [
     "objects",
     "tmp",
     "journal.jsonl",
+    "journal-pending",
     "quarantine",
     "lock.json",
     // The never-renamed file whose OS lock serialises changes to lock.json.

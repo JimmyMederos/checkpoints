@@ -33,7 +33,15 @@ fn a_store_the_engine_has_used_has_no_unknown_members_and_a_stray_is_reported() 
     assert_eq!(up.code, 0, "{}{}", up.stdout, up.stderr);
 
     let members = root_members(&sb.store());
-    for expected in ["gc", "workspaces", "heads", "records", "objects", "tmp"] {
+    for expected in [
+        "gc",
+        "workspaces",
+        "heads",
+        "records",
+        "objects",
+        "tmp",
+        "journal-pending",
+    ] {
         assert!(
             members.iter().any(|m| m == expected),
             "the engine did not write {expected}: {members:?}"

@@ -30,8 +30,8 @@ use checkpoint_format::{parse_json, JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::journal::JournalReader;
 use checkpoint_store::{
-    checkpoint, fork, init_store, overwrite_head, CheckpointArgs, CreateOptions, ForkArgs,
-    HeadStore, MoveOptions, OverwriteArgs, Publisher, VERB_CRASH_POINTS,
+    checkpoint, checkpoint_if_changed, fork, init_store, overwrite_head, CheckpointArgs,
+    CreateOptions, ForkArgs, HeadStore, MoveOptions, OverwriteArgs, Publisher, VERB_CRASH_POINTS,
 };
 
 const FIXED_MS: u64 = 1_787_000_000_000;
@@ -114,6 +114,9 @@ fn verbs_probe(scenario: &str, root: &Path) {
 
     match scenario {
         "rewound-rescue" | "save-head-moved" => rewind_setup(root),
+        "save-first" => {
+            init_store(root, "proj", "root", || FIXED_MS).unwrap();
+        }
         "fork-current" | "fork-journal" => {
             init_store(root, "proj", "root", || FIXED_MS).unwrap();
             save(root, "a", "t1");
@@ -146,6 +149,7 @@ fn verbs_probe(scenario: &str, root: &Path) {
 
     match scenario {
         "rewound-rescue" | "save-head-moved" => save(root, "c", "t3"),
+        "save-first" => save(root, "a", "t1"),
         "fork-current" | "fork-journal" => {
             let publisher = Publisher::open(root).unwrap();
             let records = checkpoint_history::records::RecordStoreReader::new(root.join("records"));
@@ -392,6 +396,64 @@ fn seam_rewound_rescue() -> Result<(), String> {
     Ok(())
 }
 
+fn seam_first_save_current_unwritten() -> Result<(), String> {
+    let seam = "save:head-moved-current-unwritten";
+    let root = TempRoot::new("save-first-current");
+    let (status, stdout) = run_probe(
+        &root.0,
+        "save-first",
+        &[
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+            ("CHECKPOINT_CRASH_AT", seam),
+        ],
+    );
+    assert_abort_at(seam, status, &stdout);
+
+    let publisher = Publisher::open(&root.0).unwrap();
+    let heads = HeadStore::new(&publisher);
+    assert!(head_json(&root.0, "main").is_some());
+    assert_eq!(heads.current().unwrap(), None);
+    assert_journal_after_death(&root.0, "checkpoint", &[], seam);
+
+    let save = || {
+        let mut args = CheckpointArgs::new(vec![("files".to_string(), payload("a"))], "t2");
+        args.head = Some("main");
+        checkpoint_if_changed(&publisher, "proj", "root", || FIXED_MS, &args)
+    };
+    let current = root.0.join("current-head.json");
+    let intent = root.0.join("journal-pending/main.json");
+    let pending = std::fs::read(&intent).unwrap();
+    for (value, code) in [
+        (r#"{}"#, "head/bad-shape"),
+        (r#"{"name":"other"}"#, "head/moved"),
+    ] {
+        std::fs::write(&current, value).unwrap();
+        let error = save().expect_err("recovery must refuse an unexpected current head");
+        assert_eq!(error.code, code);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), value);
+        assert_eq!(std::fs::read(&intent).unwrap(), pending);
+        assert_journal_after_death(&root.0, "checkpoint", &[], seam);
+    }
+    std::fs::remove_file(current).unwrap();
+    let retry = save().unwrap();
+    assert!(retry.unchanged);
+    assert_eq!(heads.current().unwrap().as_deref(), Some("main"));
+    let scan = JournalReader::new(&root.0).scan().unwrap();
+    assert_eq!(scan.rows.len(), 1);
+    let forward = scan.rows[0]
+        .as_object()
+        .unwrap()
+        .get("forward")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        forward.get("current").and_then(JsonValue::as_str),
+        Some("main")
+    );
+    Ok(())
+}
+
 /// save:head-moved-journal-unwritten — the whole act landed EXCEPT the
 /// journal: head on the fresh record, rescue intact, undo blind to it.
 fn seam_save_head_moved() -> Result<(), String> {
@@ -617,6 +679,10 @@ fn main() {
         (
             "verb-seam rewound-save:rescue-created-head-unmoved",
             seam_rewound_rescue,
+        ),
+        (
+            "verb-seam save:head-moved-current-unwritten",
+            seam_first_save_current_unwritten,
         ),
         (
             "verb-seam save:head-moved-journal-unwritten",
