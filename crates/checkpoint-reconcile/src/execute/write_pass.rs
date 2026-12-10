@@ -301,7 +301,7 @@ fn live_case_check<'c>(
         + 'c,
 > {
     use checkpoint_fs::backend::DirHandle;
-    site.authority.supports_per_dir_casefold().then(move || {
+    site.authority.supports_per_dir_casefold().then_some({
         move |point: DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>| match point {
             DestinationCheckPoint::BeforeEffect => {
                 crate::casefold_guard::refuse_folding_write_path(
@@ -587,6 +587,32 @@ fn mode_verdict(
     }
 }
 
+/// One live check as the engine's destination check.
+fn as_check<'a>(
+    check: &'a mut (impl FnMut(
+        DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>,
+    ) -> Result<(), CheckpointError>
+                 + 'a),
+) -> DestinationCheck<'a, checkpoint_fs::PlatformDir> {
+    check
+}
+
+/// The APFS check, for as long as this effect runs.
+fn shorten<'s, 'l: 's>(
+    check: DestinationCheck<'l, checkpoint_fs::PlatformDir>,
+) -> DestinationCheck<'s, checkpoint_fs::PlatformDir> {
+    check
+}
+
+/// A refusal made by this restore's own checks before the effect (the
+/// rescue check, the live case rule), passed through as it is.
+fn is_own_refusal(error: &CheckpointError) -> bool {
+    matches!(
+        error.code,
+        "restore/changed-after-rescue" | crate::casefold_guard::CODE
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::run_is_disjoint;
@@ -643,30 +669,4 @@ mod tests {
         // Different names are still disjoint.
         assert!(disjoint(&["\u{391}\u{3a3}", "\u{391}\u{3a4}"]));
     }
-}
-
-/// One live check as the engine's destination check.
-fn as_check<'a>(
-    check: &'a mut (impl FnMut(
-        DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>,
-    ) -> Result<(), CheckpointError>
-                 + 'a),
-) -> DestinationCheck<'a, checkpoint_fs::PlatformDir> {
-    check
-}
-
-/// The APFS check, for as long as this effect runs.
-fn shorten<'s, 'l: 's>(
-    check: DestinationCheck<'l, checkpoint_fs::PlatformDir>,
-) -> DestinationCheck<'s, checkpoint_fs::PlatformDir> {
-    check
-}
-
-/// A refusal made by this restore's own checks before the effect (the
-/// rescue check, the live case rule), passed through as it is.
-fn is_own_refusal(error: &CheckpointError) -> bool {
-    matches!(
-        error.code,
-        "restore/changed-after-rescue" | crate::casefold_guard::CODE
-    )
 }
