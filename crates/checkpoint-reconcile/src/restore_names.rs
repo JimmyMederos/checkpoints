@@ -42,6 +42,40 @@ impl<'a> NameResolver<'a> {
         self.resolve_inner(rel, None, true)
     }
 
+    /// Whether `path` and `other` both resolve, as `kind`, to the same listed
+    /// entry. A fold match alone is not enough: on vfat `k` and the Kelvin
+    /// sign share a coarse fold yet are two files. Any doubt counts as no.
+    pub fn same_entry(&mut self, path: &str, other: &str, kind: EntryKind) -> bool {
+        let mut listed = |rel| {
+            let resolved = self.resolve(rel).ok()?;
+            let found = match resolved.kind {
+                Some(found) => found,
+                None => {
+                    metadata(self.authority.rooted(), &resolved.path)
+                        .ok()??
+                        .kind
+                }
+            };
+            (found == kind).then_some(resolved.path)
+        };
+        listed(path).is_some_and(|left| listed(other).as_ref() == Some(&left))
+    }
+
+    /// Pretend `parent` lists only `names` (all files), so a hard link left
+    /// out of the listing stands in for a folding volume's alias.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn list_only_for_test(&mut self, parent: &str, names: &[&str]) {
+        let raw = names
+            .iter()
+            .map(|name| DirEntryInfo {
+                name: (*name).into(),
+                kind: EntryKind::File,
+            })
+            .collect();
+        self.listings
+            .insert(parent.to_string(), Some(DirListing::from_raw(raw)));
+    }
+
     pub fn resolve_for_write(
         &mut self,
         rel: &str,
