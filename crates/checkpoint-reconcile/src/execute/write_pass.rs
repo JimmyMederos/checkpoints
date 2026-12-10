@@ -13,7 +13,9 @@
 //! classification, refusal-code wrapping by failure origin, and the crash
 //! seam at its pinned position after each publishing effect.
 
-use crate::engine::{BlobSource as EngineBlobSource, MaterializeEffect};
+use crate::engine::{
+    BlobSource as EngineBlobSource, DestinationCheck, DestinationCheckPoint, MaterializeEffect,
+};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
@@ -125,7 +127,12 @@ pub(crate) fn phase_write_pass(
                 path: destination.to_string(),
                 target: target.clone(),
             };
+            let mut live = live_case_check(site, destination);
             paths.apply_write(rel, &effect, |before_effect| {
+                let before_effect = match before_effect {
+                    Some(check) => Some(shorten(check)),
+                    None => live.as_mut().map(as_check),
+                };
                 let replace_guard = replace_guard(site, intent, destination)?;
                 site.authority
                     .publish_effect(
@@ -139,9 +146,7 @@ pub(crate) fn phase_write_pass(
                             return half_done;
                         }
                         match failure.origin {
-                            _ if failure.error.code == "restore/changed-after-rescue" => {
-                                failure.error
-                            }
+                            _ if is_own_refusal(&failure.error) => failure.error,
                             crate::engine::Origin::LinkCreate => refusal(
                                 "restore/link-unwritable",
                                 failure.error.to_string(),
@@ -240,18 +245,21 @@ enum FileOutcome {
 /// this write may land, creating missing parents through the owned handle
 /// after the ancestor checks. Every refusal keeps its pinned code.
 fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<(), CheckpointError> {
-    // THE CASE RULE, ASKED AT THE WRITE: every directory on the way to
-    // `rel` must still compare names exactly, asked through held handles
-    // just before anything is created, published or chmodded there (W24).
-    // Before the parents are made: a `+F` directory would turn a new
-    // `Sub` into an existing `sub`.
-    crate::casefold_guard::refuse_folding_write_path(site.authority, rel, &site.resolve_with)?;
     match crate::write::resolve_for_write(
         site.authority,
         rel,
         site.plan.store_root_real.as_deref(),
         &site.plan.floor_paths,
-        &|parent| paths.ensure_parents(parent),
+        // THE CASE RULE, ASKED BEFORE A PARENT IS MADE (W24): a `+F`
+        // directory would turn a new `Sub` into an existing `sub`.
+        &|parent| {
+            crate::casefold_guard::refuse_folding_write_path(
+                site.authority,
+                rel,
+                &site.resolve_with,
+            )?;
+            paths.ensure_parents(parent)
+        },
     )
     .map_err(|e| {
         refusal(
@@ -276,6 +284,42 @@ fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<()
         // Ok / NeedsCreate (post-consent creation already ran)
         _ => Ok(()),
     }
+}
+
+/// THE CASE RULE, ASKED AT THE EFFECT (W24), on a per-directory
+/// filesystem: the engine calls this right before it chmods, links or
+/// publishes `rel` (after its pause window), and the chain from the root is
+/// walked again through held handles; for a file, the held parent itself is
+/// asked once more at each staging point, just before the rename. Only
+/// paths that are actually changed are asked: a file that already matches
+/// never reaches an effect. `None` where no directory has its own rule.
+fn live_case_check<'c>(
+    site: &'c Site<'_>,
+    rel: &'c str,
+) -> Option<
+    impl FnMut(DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>) -> Result<(), CheckpointError>
+        + 'c,
+> {
+    use checkpoint_fs::backend::DirHandle;
+    site.authority.supports_per_dir_casefold().then(move || {
+        move |point: DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>| match point {
+            DestinationCheckPoint::BeforeEffect => {
+                crate::casefold_guard::refuse_folding_write_path(
+                    site.authority,
+                    rel,
+                    &site.resolve_with,
+                )
+            }
+            DestinationCheckPoint::Staging(parent, _, _) => {
+                crate::casefold_guard::refuse_folding_held_parent(
+                    site.authority,
+                    parent.name_semantics(),
+                    rel,
+                    &site.resolve_with,
+                )
+            }
+        }
+    })
 }
 
 /// The filesystem layer stopped a replacement half way: the old file or link
@@ -424,11 +468,19 @@ fn write_one_file(
                     path: rel.to_string(),
                     mode: mode.unwrap_or(0o644),
                 };
+                let mut live = live_case_check(site, rel);
                 paths.apply_write(entry.path(), &effect, |before_effect| {
+                    let before_effect = match before_effect {
+                        Some(check) => Some(shorten(check)),
+                        None => live.as_mut().map(as_check),
+                    };
                     site.authority
                         .publish_effect(&&NoBlobsAtThisSite, &effect, None, before_effect)
                         .map(|_| ())
                         .map_err(|failure| {
+                            if is_own_refusal(&failure.error) {
+                                return failure.error;
+                            }
                             refuse(
                                 "restore/chmod-failed",
                                 failure.error.to_string(),
@@ -461,7 +513,12 @@ fn write_one_file(
         claimed_size: Some(*size),
         claimed_mode: *mode,
     };
+    let mut live = live_case_check(site, rel);
     paths.apply_write(entry.path(), &effect, |before_effect| {
+        let before_effect = match before_effect {
+            Some(check) => Some(shorten(check)),
+            None => live.as_mut().map(as_check),
+        };
         let replace_guard = replace_guard(site, intent, rel)?;
         site.authority
             .publish_effect(
@@ -479,7 +536,7 @@ fn write_one_file(
                     crate::engine::Origin::BlobRead => failure.error,
                     // The rescue check stopped the replace before it touched the
                     // file: its own refusal, not a write failure.
-                    _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
+                    _ if is_own_refusal(&failure.error) => failure.error,
                     _ => refusal(
                         "restore/write-failed",
                         failure.error.to_string(),
@@ -586,4 +643,30 @@ mod tests {
         // Different names are still disjoint.
         assert!(disjoint(&["\u{391}\u{3a3}", "\u{391}\u{3a4}"]));
     }
+}
+
+/// One live check as the engine's destination check.
+fn as_check<'a>(
+    check: &'a mut (impl FnMut(
+        DestinationCheckPoint<'_, checkpoint_fs::PlatformDir>,
+    ) -> Result<(), CheckpointError>
+                 + 'a),
+) -> DestinationCheck<'a, checkpoint_fs::PlatformDir> {
+    check
+}
+
+/// The APFS check, for as long as this effect runs.
+fn shorten<'s, 'l: 's>(
+    check: DestinationCheck<'l, checkpoint_fs::PlatformDir>,
+) -> DestinationCheck<'s, checkpoint_fs::PlatformDir> {
+    check
+}
+
+/// A refusal made by this restore's own checks before the effect (the
+/// rescue check, the live case rule), passed through as it is.
+fn is_own_refusal(error: &CheckpointError) -> bool {
+    matches!(
+        error.code,
+        "restore/changed-after-rescue" | crate::casefold_guard::CODE
+    )
 }

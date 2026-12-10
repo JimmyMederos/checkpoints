@@ -612,6 +612,33 @@ pub(crate) fn refuse_folding_write_path(
     ))
 }
 
+/// [`refuse_folding_write_path`] for the held parent directory the write
+/// is about to rename into, asked through its handle (`sem`).
+pub(crate) fn refuse_folding_held_parent(
+    authority: &LiveTreeAuthority,
+    sem: NameSemantics,
+    rel: &str,
+    resolve_with: &str,
+) -> Result<(), CheckpointError> {
+    let parent = rel
+        .trim_matches('/')
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let refused = match case_rule_of(sem) {
+        DirCaseRule::Exact => return Ok(()),
+        DirCaseRule::Folds => CaseRuleRefusal::FoldingDirectory(parent.to_string()),
+        DirCaseRule::Unknown => CaseRuleRefusal::UnreadableDirectory(parent.to_string()),
+    };
+    Err(refused.to_error_part_way(
+        authority.root_real(),
+        &format!(
+            "nothing was written to {rel:?}; files this restore deletes may already be gone and \
+             files written before it may already be in place"
+        ),
+        resolve_with,
+    ))
+}
+
 #[cfg(test)]
 #[path = "casefold_guard_tests.rs"]
 mod tests;

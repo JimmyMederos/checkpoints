@@ -382,3 +382,51 @@ fn the_write_pass_refuses_a_directory_that_folds_when_it_writes() {
         RestoreInspection::Incomplete(_)
     ));
 }
+
+/// A file that already matches in a folding directory is never written, so
+/// it is never refused: the restore of a change elsewhere goes ahead.
+#[test]
+fn an_unchanged_file_in_a_folding_directory_does_not_block_a_change_elsewhere() {
+    let (_scratch, tree, control) = scratch("untouched");
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::fs::write(tree.join("box/x.txt"), b"same\n").unwrap();
+    std::fs::write(tree.join("src/a.txt"), b"edited\n").unwrap();
+    let restored = b"v1\n";
+    let mut plan = one_file_plan("src/a.txt", restored, None);
+    plan.entries.insert(
+        0,
+        ManifestEntry::File {
+            path: "box/x.txt".into(),
+            digest: checkpoint_format::sha256_hex(b"same\n"),
+            size: 5,
+            mode: None,
+        },
+    );
+    let blob_store = tree.parent().unwrap().join("store");
+    let digest = checkpoint_format::sha256_hex(restored);
+    let shard = blob_store.join("objects").join(&digest[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&digest), restored).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&blob_store));
+    let authority = per_directory_authority(&tree);
+    authority.set_dir_folds_for_test("box", true);
+    let rescue = Rescue {
+        captured: Cell::new(false),
+        flip: None,
+    };
+    let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let outcome = execute_restore_with(
+        &authority,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&rescue),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome.written, ["src/a.txt"]);
+    assert_eq!(std::fs::read(tree.join("src/a.txt")).unwrap(), restored);
+}
