@@ -276,6 +276,28 @@ fn a_store_sealed_with_base64_text_in_a_key_file_opens_from_either_route_with_a_
     assert_eq!(warnings(&restore), 1, "{}", restore.stderr);
 }
 
+#[test]
+fn a_closed_stderr_does_not_panic_when_verify_reports_a_legacy_key() {
+    let world = world("file-b64-closed-stderr", Master::Scrypt(KEY_B64));
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(BIN)
+        .arg("--store")
+        .arg(&world.store)
+        .args(["verify", "--json"])
+        .env("CHECKPOINT_ENV_KEY", KEY_B64)
+        .env_remove("CHECKPOINT_NO_LEGACY_KEYS")
+        .stderr(std::process::Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let verdict = checkpoint_format::parse_json_bytes(&out.stdout).unwrap();
+    assert_eq!(
+        verdict.as_object().unwrap().get("state").unwrap().as_str(),
+        Some("intact")
+    );
+}
+
 /// A passphrase in `CHECKPOINT_ENV_KEY` that the old lenient decoder turned
 /// into 32 raw bytes: the documented rule now stretches it, and the store
 /// opens through the fallback with a warning naming the retired rule.
