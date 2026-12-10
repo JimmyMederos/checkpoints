@@ -46,6 +46,61 @@ fn windows_backend_roundtrip_and_publication() {
 }
 
 #[test]
+fn root_open_follows_a_directory_symlink_and_refuses_a_file() {
+    let tmp = TempDir::new("win-root-open");
+    let directory = tmp.path().join("real");
+    let link = tmp.path().join("link");
+    let file = tmp.path().join("file");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(&file, b"file").unwrap();
+
+    let err = WinRootedDir::open(&file).err().expect("refuse a file root");
+    assert_eq!(err.code, "ENOTDIR");
+
+    match std::os::windows::fs::symlink_dir(&directory, &link) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            eprintln!("SKIP-LOUD: ERROR_PRIVILEGE_NOT_HELD — directory symlink unavailable");
+            return;
+        }
+        Err(err) => panic!("directory symlink fixture failed: {err:?}"),
+    }
+    let through_link = WinRootedDir::open(&link).unwrap();
+    let target = WinRootedDir::open(&directory).unwrap();
+    assert!(through_link.is_same_directory(&target).unwrap());
+
+    let file_link = tmp.path().join("file-link");
+    assert!(plant_link(&file, &file_link));
+    let err = WinRootedDir::open(&file_link)
+        .err()
+        .expect("refuse a root resolving to a file");
+    assert_eq!(err.code, "ENOTDIR");
+}
+
+#[test]
+fn chmod_clears_readonly_when_it_is_the_only_attribute() {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY};
+
+    let tmp = TempDir::new("win-chmod");
+    let path = tmp.path().join("plain");
+    std::fs::write(&path, b"plain").unwrap();
+    let cleared = std::process::Command::new("attrib")
+        .arg("-A")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(cleared.status.success(), "{cleared:?}");
+    let attributes = || std::fs::metadata(&path).unwrap().file_attributes();
+    assert_eq!(attributes(), FILE_ATTRIBUTE_NORMAL);
+    let root = WinRootedDir::open(tmp.path()).unwrap();
+    root.chmod("plain", 0o466).unwrap().unwrap();
+    assert_eq!(attributes(), FILE_ATTRIBUTE_READONLY);
+    root.chmod("plain", 0o600).unwrap().unwrap();
+    assert_eq!(attributes(), FILE_ATTRIBUTE_NORMAL);
+}
+
+#[test]
 fn windows_backend_containment_and_effects() {
     let tmp = TempDir::new("win-contain");
     let root_path = tmp.path().join("root");
@@ -468,6 +523,9 @@ fn the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory() {
         .open_child_root_no_xdev("jct")
         .err()
         .expect("a junction is refused, never entered");
+    let through_junction = WinRootedDir::open(&root_path.join("jct")).unwrap();
+    let target = WinRootedDir::open(&outside_dir).unwrap();
+    assert!(through_junction.is_same_directory(&target).unwrap());
     assert_eq!(
         std::fs::read(outside_dir.join("inner.txt")).unwrap(),
         b"INNER-SENTINEL"
@@ -495,4 +553,28 @@ fn an_exclusive_claim_can_describe_the_file_it_just_created() {
         .create_file_exclusive_durable("lock.guard", b"abc")
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn append_refuses_a_regular_file_with_an_outside_hard_link() {
+    let tmp = TempDir::new("append-hardlink");
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let outside = tmp.path().join("outside");
+    std::fs::write(&outside, b"original").unwrap();
+    std::fs::hard_link(&outside, root.join("log")).unwrap();
+    let authority = WinRootedDir::open(&root).unwrap();
+
+    assert_eq!(
+        authority.check_append_target("log").unwrap_err().code,
+        "fs/type-mismatch"
+    );
+    assert_eq!(
+        authority
+            .append_regular_file("log", b"extra", true)
+            .unwrap_err()
+            .code,
+        "fs/type-mismatch"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"original");
 }

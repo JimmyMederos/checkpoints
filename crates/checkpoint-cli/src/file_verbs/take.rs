@@ -11,10 +11,14 @@ use crate::emit::emit;
 use crate::store::CliError;
 
 fn payload(outcome: &TakeOutcome) -> Result<JsonValue, checkpoint_format::CheckpointError> {
-    let announcement = checkpoint_verbs::consequence_wrap::frozen_announcement(
+    let mut announcement = checkpoint_verbs::consequence_wrap::frozen_announcement(
         outcome.announcement.as_ref().expect("take announcement"),
         Some(&outcome.root_override),
     )?;
+    checkpoint_reconcile::consequence_json::record_kept_by_run(
+        &mut announcement,
+        &outcome.kept_dirs,
+    );
     let assessment = checkpoint_verbs::consequence_wrap::assessment(
         outcome.assessment.as_ref().expect("take assessment"),
     )?;

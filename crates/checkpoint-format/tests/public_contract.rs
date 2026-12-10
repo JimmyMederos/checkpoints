@@ -274,9 +274,21 @@ fn verb_pause_surfaces_are_exact() {
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"restore:resolved-before-unlink"));
     assert_eq!(
         checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS,
-        &["fs:staged-before-replace"]
+        &["fs:staged-before-replace", "restore:apfs-siblings-listed"]
     );
-    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"fs:staged-before-replace"));
+    for name in checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
+    }
+    assert_eq!(
+        checkpoint_format::seam::WS_STATUS_PAUSE_POINTS,
+        &[
+            "ws-status:ignored-listed-before-stat",
+            "ws-status:ignored-child-before-open"
+        ]
+    );
+    for name in checkpoint_format::seam::WS_STATUS_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
+    }
     assert_eq!(
         checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS,
         &[
@@ -312,6 +324,10 @@ fn verb_pause_surfaces_are_exact() {
             "gc:recovery-preflight-complete-before-publish",
             "gc:recovery-target-published"
         ]
+    );
+    assert_eq!(
+        checkpoint_format::seam::GC_REMOVAL_PAUSE_POINTS,
+        &["fs:removal-before-marker-swap"]
     );
     assert_eq!(
         checkpoint_format::seam::LOCK_PAUSE_POINTS,

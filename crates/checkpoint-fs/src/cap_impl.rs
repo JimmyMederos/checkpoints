@@ -9,38 +9,30 @@
 //!   ENOSYS/EPERM it falls back to a per-component manual open loop with
 //!   `O_NOFOLLOW` (src/fs/manually/open.rs). Containment is kernel-enforced
 //!   on this kernel.
-//! - `RESOLVE_NO_SYMLINKS` is NOT set: contained symlinks ARE followed
-//!   (a symlink whose target stays inside the tree resolves), only escapes
-//!   are refused. Terminal no-follow requires `O_NOFOLLOW`, and the typed
-//!   `follow` knob on `OpenOptions` is `pub(crate)`
-//!   (cap-primitives-3.4.6/src/fs/open_options.rs:123) — the only public
-//!   paths are the hidden `_cap_fs_ext_follow` (which needs the unexported
-//!   `FollowSymlinks` enum, so it is unreachable without a direct
-//!   cap-primitives dep) or raw `OpenOptionsExt::custom_flags`. We use the
-//!   raw flags below; that this is necessary is a headline report finding.
-//! - `Dir` has no fsync; directory sync goes through
-//!   `try_clone().into_std_file().sync_all()` — possible, not first-class.
+//! - cap-std follows contained symlinks by default. Set the typed
+//!   `FollowSymlinks::No` option for terminal opens. This works both with
+//!   openat2 and with the component walk, which can follow a link after an
+//!   `ELOOP` when only the raw flag was set.
+//! - `Dir` has no fsync method. Directory sync reopens the held directory
+//!   through procfs so it works with cap-std's `O_PATH` handles.
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cap_primitives::fs::FollowSymlinks;
 use cap_std::fs::{Dir, MetadataExt as CapMetadataExt, OpenOptions, OpenOptionsExt};
+use rustix::fs::OFlags;
+use rustix::io::{retry_on_intr, Errno};
 
 use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
 
-/// Linux stable-ABI flags, as in `std_impl` (O_NOFOLLOW = 0o400000, NOT
-/// 0o100000 — that is O_LARGEFILE; see the std_impl comment for the incident
-/// the torture suite caught). Passing them through `custom_flags` is the
-/// only public way to get terminal-component no-follow out of cap-std 3.4.6
-/// (see module docs).
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = 0o200000;
+fn nofollow_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options._cap_fs_ext_follow(FollowSymlinks::No);
+    options
+}
 
 /// A directory handle pinned by cap-std.
 pub struct CapDir {
@@ -66,17 +58,17 @@ impl DirHandle for CapDir {
     }
 
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
-        // No `open_dir_nofollow` is public; open no-follow with raw flags and
-        // type-check on the handle (C4), then rewrap as a Dir.
+        // Open with terminal no-follow, then check the type on the handle
+        // before rewrapping it as a Dir (C4).
         let file = self.dir.open_with(
             Path::new(name),
-            OpenOptions::new()
+            nofollow_options()
                 .read(true)
-                .custom_flags(O_NOFOLLOW | O_NONBLOCK),
+                .custom_flags(OFlags::NONBLOCK.bits() as i32),
         )?;
         let md = file.metadata()?;
         if !md.is_dir() {
-            return Err(io::Error::from_raw_os_error(20)); // ENOTDIR
+            return Err(Errno::NOTDIR.into());
         }
         Ok(CapDir {
             dir: Dir::from_std_file(file.into_std()),
@@ -88,9 +80,9 @@ impl DirHandle for CapDir {
             .dir
             .open_with(
                 Path::new(name),
-                OpenOptions::new()
+                nofollow_options()
                     .read(true)
-                    .custom_flags(O_NOFOLLOW | O_NONBLOCK),
+                    .custom_flags(OFlags::NONBLOCK.bits() as i32),
             )?
             .into_std())
     }
@@ -98,12 +90,19 @@ impl DirHandle for CapDir {
     fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
         Ok(self
             .dir
+            .open_with(Path::new(name), nofollow_options().read(true).write(true))?
+            .into_std())
+    }
+
+    fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
+        Ok(self
+            .dir
             .open_with(
                 Path::new(name),
-                OpenOptions::new()
+                nofollow_options()
                     .read(true)
-                    .write(true)
-                    .custom_flags(O_NOFOLLOW),
+                    .append(true)
+                    .custom_flags(OFlags::NONBLOCK.bits() as i32),
             )?
             .into_std())
     }
@@ -152,10 +151,7 @@ impl DirHandle for CapDir {
             .dir
             .open_with(
                 Path::new(name),
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(O_NOFOLLOW),
+                nofollow_options().write(true).create_new(true),
             )?
             .into_std())
     }
@@ -165,11 +161,7 @@ impl DirHandle for CapDir {
             .dir
             .open_with(
                 Path::new(name),
-                OpenOptions::new()
-                    .write(true)
-                    .append(true)
-                    .create_new(true)
-                    .custom_flags(O_NOFOLLOW),
+                nofollow_options().write(true).append(true).create_new(true),
             )?
             .into_std())
     }
@@ -181,14 +173,47 @@ impl DirHandle for CapDir {
 
     fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         use std::os::fd::AsFd;
-        rustix::fs::renameat_with(
-            self.dir.as_fd(),
-            from,
-            dest_dir.dir.as_fd(),
-            to,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )
+        retry_on_intr(|| {
+            rustix::fs::renameat_with(
+                self.dir.as_fd(),
+                from,
+                dest_dir.dir.as_fd(),
+                to,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+        })
         .map_err(io::Error::from)
+    }
+
+    fn replace_verified(
+        &self,
+        from: &OsStr,
+        dest_dir: &Self,
+        to: &OsStr,
+        expected_id: crate::backend::FileId,
+        source_id: crate::backend::FileId,
+    ) -> io::Result<crate::backend::ReplaceVerified> {
+        use std::os::fd::AsFd;
+        crate::backend::unix_replace_verified(
+            self,
+            from,
+            dest_dir,
+            to,
+            expected_id,
+            source_id,
+            |a, f, b, t| {
+                retry_on_intr(|| {
+                    rustix::fs::renameat_with(
+                        a.dir.as_fd(),
+                        f,
+                        b.dir.as_fd(),
+                        t,
+                        rustix::fs::RenameFlags::EXCHANGE,
+                    )
+                })
+                .map_err(io::Error::from)
+            },
+        )
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
@@ -219,9 +244,9 @@ impl DirHandle for CapDir {
         // Same discipline as std_impl: no-follow open, fchmod the handle.
         let file = self.dir.open_with(
             Path::new(name),
-            OpenOptions::new()
+            nofollow_options()
                 .read(true)
-                .custom_flags(O_NOFOLLOW | O_NONBLOCK),
+                .custom_flags(OFlags::NONBLOCK.bits() as i32),
         )?;
         // fchmod the opened handle (into_std keeps the same descriptor).
         file.into_std()
@@ -229,18 +254,15 @@ impl DirHandle for CapDir {
     }
 
     fn sync_dir(&self) -> io::Result<bool> {
-        // cap-std Dir handles are O_PATH (cap-primitives dir_utils.rs:117),
-        // and every public reopen (`open_dir(".")`) stays O_PATH — fsync on
-        // one is EBADF (measured in tests/cap_eval.rs). The only
-        // handle-pinned way to an fsyncable descriptor is reopening the SAME
-        // pinned directory through /proc/self/fd — no path re-resolution,
-        // no escape; this is exactly the std backend's native move.
+        // cap-std Dir handles can be O_PATH, which fsync rejects with EBADF.
+        // Reopen the pinned directory through /proc/self/fd with read access
+        // so the sync always uses an fsyncable descriptor.
         use std::os::fd::{AsFd, AsRawFd};
         use std::os::unix::fs::OpenOptionsExt as _;
         let fd = self.dir.as_fd().as_raw_fd();
         let readable = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_DIRECTORY)
+            .custom_flags(OFlags::DIRECTORY.bits() as i32)
             .open(format!("/proc/self/fd/{fd}"))?;
         readable.sync_all()?;
         Ok(true)

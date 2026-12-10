@@ -348,6 +348,12 @@ impl<'a> HeadStore<'a> {
                 JsonObject::from([("name", JsonValue::from(name))]),
             ));
         }
+        let head = self.new_head(name, checkpoint_id, options);
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    fn new_head(&self, name: &str, checkpoint_id: &str, options: &CreateOptions<'_>) -> JsonObject {
         let at = self.now_iso();
         let mut head = JsonObject::from([
             ("name", JsonValue::from(name)),
@@ -366,8 +372,7 @@ impl<'a> HeadStore<'a> {
         if options.rescue {
             head.set("rescue", JsonValue::Bool(true));
         }
-        self.write_head(&rel, &head)?;
-        Ok(head)
+        head
     }
 
     /// Re-point a head — what "overwrite" means, never a record rewrite
@@ -381,17 +386,57 @@ impl<'a> HeadStore<'a> {
         options: &MoveOptions<'_>,
     ) -> Result<JsonObject, CheckpointError> {
         let rel = self.rel_for(name)?;
-        let mut head = self.read_raw(name)?;
+        let head = self.moved_head(self.read_raw(name)?, checkpoint_id, options.reason);
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    fn moved_head(&self, mut head: JsonObject, checkpoint_id: &str, reason: &str) -> JsonObject {
         let previous = head
             .get("checkpoint_id")
             .cloned()
             .unwrap_or(JsonValue::Null);
         head.set("checkpoint_id", JsonValue::from(checkpoint_id));
         head.set("previous_checkpoint_id", previous);
-        head.set("last_move_reason", JsonValue::from(options.reason));
+        head.set("last_move_reason", JsonValue::from(reason));
         head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
-        self.write_head(&rel, &head)?;
-        Ok(head)
+        head
+    }
+
+    /// Persist the save's journal intent with the exact head we will publish.
+    /// The store lock covers both writes. Keep the receipt's pre-promotion
+    /// snapshot while applying the promotion in the same head publication.
+    pub(crate) fn publish_checkpoint(
+        &self,
+        name: &str,
+        checkpoint_id: &str,
+        before: Option<&JsonObject>,
+        promote: bool,
+        stage: impl FnOnce(&JsonObject) -> Result<(), CheckpointError>,
+    ) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let live = self
+            .exists(name)?
+            .then(|| self.read_raw(name))
+            .transpose()?;
+        if live.as_ref() != before {
+            return Err(refusal(
+                "head/moved",
+                format!("head {name:?} changed before the save could publish"),
+                JsonObject::from([("name", JsonValue::from(name))]),
+            ));
+        }
+        let receipt = match live {
+            Some(head) => self.moved_head(head, checkpoint_id, "checkpoint"),
+            None => self.new_head(name, checkpoint_id, &CreateOptions::default()),
+        };
+        let mut published = receipt.clone();
+        if promote {
+            self.stamp_promotion(&mut published, true);
+        }
+        stage(&published)?;
+        self.write_head(&rel, &published)?;
+        Ok(receipt)
     }
 
     /// Promotion is a durable pin ON THE HEAD RECORD: stamps `promoted` and
@@ -399,10 +444,14 @@ impl<'a> HeadStore<'a> {
     pub fn set_promoted(&self, name: &str, promoted: bool) -> Result<JsonObject, CheckpointError> {
         let rel = self.rel_for(name)?;
         let mut head = self.read_raw(name)?;
-        head.set("promoted", JsonValue::Bool(promoted));
-        head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
+        self.stamp_promotion(&mut head, promoted);
         self.write_head(&rel, &head)?;
         Ok(head)
+    }
+
+    fn stamp_promotion(&self, head: &mut JsonObject, promoted: bool) {
+        head.set("promoted", JsonValue::Bool(promoted));
+        head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
     }
 
     /// Mark a head as a workspace's save line: stamps a string `workspace`

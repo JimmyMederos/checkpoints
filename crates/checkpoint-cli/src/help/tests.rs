@@ -59,7 +59,13 @@ fn every_page_renders_and_names_every_flag_in_its_table() {
             assert!(!description.is_empty());
         }
         for flag in COMMON_FLAGS {
-            assert!(text.contains(&format!("--{flag}")), "{}: {flag}", verb.name);
+            let expected = verb.name != workspace::SETUP_HOLDER_SCAN.name;
+            assert_eq!(
+                text.contains(&format!("--{flag}")),
+                expected,
+                "{}: {flag}",
+                verb.name
+            );
         }
         assert!(!verb.examples.is_empty(), "{} has no example", verb.name);
         assert!(verb.about.len() > 20, "{}", verb.name);
@@ -141,10 +147,8 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
             include_str!("../ws_reclaim_verbs.rs"),
             &["ws save", "ws reclaim"],
         ),
-        (
-            include_str!("../ws_stale_verbs.rs"),
-            &["ws reclaim", "ws run"],
-        ),
+        (include_str!("../ws_stale_verbs.rs"), &["ws reclaim"]),
+        (include_str!("../ws_stale_verbs/run.rs"), &["ws run"]),
         (
             include_str!("../ws_registry_verbs.rs"),
             &["ws adopt", "ws list", "ws path", "ws release", "ws verify"],
@@ -320,4 +324,11 @@ fn no_page_carries_internal_vocabulary() {
             assert!(!text.contains(word), "{} mentions {word}", verb.name);
         }
     }
+}
+
+#[test]
+fn setup_holder_scan_help_names_override_env_var() {
+    let text = help_text(&topic("ws setup-holder-scan")).unwrap();
+    assert!(text.contains("CKPT_HOLDER_SCAN"), "{text}");
+    assert!(!text.contains("Checks the default installation"), "{text}");
 }

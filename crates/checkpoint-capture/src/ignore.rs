@@ -242,3 +242,18 @@ pub fn in_selection_for(
                 .is_some_and(|rest| rest.starts_with('/'))
     })
 }
+
+/// Can a path belong to the selection or lead to a selected descendant?
+pub fn intersects_selection_for(
+    selectors: &[String],
+    path: &str,
+    apfs: Option<ApfsNamePolicy>,
+) -> bool {
+    in_selection_for(selectors, path, apfs)
+        || selectors.iter().any(|selector| match apfs {
+            Some(names) => names.contains(path, selector),
+            None => selector
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with('/')),
+        })
+}

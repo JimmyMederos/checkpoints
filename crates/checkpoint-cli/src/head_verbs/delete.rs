@@ -58,14 +58,10 @@ pub(crate) fn cmd_delete(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         .map(|value| bytes(value as f64))
         .unwrap_or_else(|| "unknown".to_string());
     let retention_gate = "once no other head or recent undo history reaches it";
-    let retention = if cfg!(target_os = "macos") {
-        format!("{collectible} may become collectible {retention_gate}")
-    } else {
-        with_recovery_store(&opened.root, || {
-            render("gc", None, None, &["--yes"], Destination::default())
-                .describe(|code| format!("{collectible} can be freed by {code} {retention_gate}"))
-        })
-    };
+    let retention = with_recovery_store(&opened.root, || {
+        render("gc", None, None, &["--yes"], Destination::default())
+            .describe(|code| format!("{collectible} can be freed by {code} {retention_gate}"))
+    });
     let lines = vec![
         format!(
             "deleted head {deleted_name} (was at {})",

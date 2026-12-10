@@ -1,16 +1,16 @@
 //! Receipt-first rescue-head closing and interrupted-run reconciliation.
 
 use super::{
-    current_name, head_rel, intent_rescue_heads, CloseCandidate, CloseKind, RescueOutcome,
+    head_rel, heads_may_alias, protected_heads, CloseCandidate, CloseKind, RescueOutcome,
     RescuePlan, Skipped, HEADS_FILE, HEAD_REMOVALS_DIR,
 };
-use crate::gc::receipts::{append_row, ensure_run_dir, write_rows, PendingRun, RECEIPT_BUDGET};
+use crate::gc::receipts::{append_row, ensure_run_dir, line, PendingRun, RECEIPT_BUDGET};
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{
     iso_ms_utc, js_truthy, parse_plain_json, CheckpointError, JsonObject, JsonValue,
 };
-use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::StoreReader;
 
 pub(super) fn decision_row(
@@ -47,7 +47,7 @@ pub(super) fn decision_row(
     ]))
 }
 
-fn progress_row(
+pub(super) fn progress_row(
     run: &str,
     name: &str,
     checkpoint_id: &str,
@@ -75,7 +75,18 @@ pub(crate) fn close(
     store: &StoreReader,
     run: &str,
     plan: &RescuePlan,
-    now: fn() -> f64,
+    now: f64,
+) -> Result<RescueOutcome, CheckpointError> {
+    close_with_budget(authority, store, run, plan, now, RECEIPT_BUDGET)
+}
+
+pub(super) fn close_with_budget(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+    run: &str,
+    plan: &RescuePlan,
+    now: f64,
+    budget: ByteBudget,
 ) -> Result<RescueOutcome, CheckpointError> {
     let mut outcome = RescueOutcome::default();
     if plan.close.is_empty() {
@@ -83,20 +94,55 @@ pub(crate) fn close(
     }
     authority.revalidate_binding()?;
     let run_dir = format!("gc/{run}");
+    let heads_rel = format!("{run_dir}/{HEADS_FILE}");
+    let substitute_at = i64::MIN as f64;
+    // Admit the longest prefix of the plan whose decisions and worst-case
+    // progress rows fit the receipt budget. The rest stay in place and are
+    // planned again by a later run, so an oversized backlog shrinks run by
+    // run instead of refusing every run.
+    let mut decisions = Vec::new();
+    let mut reserved = 0u64;
+    let mut admitted = 0usize;
+    for (rank, row) in plan.close.iter().enumerate() {
+        let decision = line(decision_row(run, plan, rank, row))?;
+        // One atomic progress row settles each decision. The longest outcome,
+        // reason and timestamp also cover reconciliation after interruption.
+        let progress = line(progress_row(
+            run,
+            &row.name,
+            &row.checkpoint_id,
+            "left-in-place",
+            Some("interrupted-before-removal"),
+            substitute_at,
+        ))?;
+        let next = reserved.saturating_add((decision.len() + progress.len()) as u64);
+        if next > budget.bytes {
+            if admitted == 0 {
+                return Err(checkpoint_fs::error::budget_exceeded(
+                    &heads_rel,
+                    budget.role,
+                    next,
+                    budget.bytes,
+                ));
+            }
+            break;
+        }
+        reserved = next;
+        admitted += 1;
+        decisions.extend(decision);
+    }
+    let (admit, defer) = plan.close.split_at(admitted);
+    outcome.deferred = defer
+        .iter()
+        .map(|row| (row.name.clone(), row.checkpoint_id.clone()))
+        .collect();
     ensure_run_dir(authority, &run_dir)?;
     authority.ensure_dir_all(&format!("{run_dir}/{HEAD_REMOVALS_DIR}"))?;
-    let heads_rel = format!("{run_dir}/{HEADS_FILE}");
     // THE DECISIONS ARE DURABLE BEFORE ANY HEAD IS TOUCHED.
-    let rows: Vec<JsonValue> = plan
-        .close
-        .iter()
-        .enumerate()
-        .map(|(rank, row)| decision_row(run, plan, rank, row))
-        .collect();
-    write_rows(authority, &heads_rel, &rows)?;
+    authority.durable_write(&heads_rel, &decisions, PublishOptions::DURABLE)?;
     crate::seam::crash_point("gc:head-decisions-written-none-closed");
 
-    for row in &plan.close {
+    for row in admit {
         authority.revalidate_binding()?;
         let verdict = close_one(authority, store, run, row)?;
         let (label, reason) = match &verdict {
@@ -109,7 +155,7 @@ pub(crate) fn close(
         append_row(
             authority,
             &heads_rel,
-            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now()),
+            progress_row(run, &row.name, &row.checkpoint_id, label, reason, now),
         )?;
         match verdict {
             Ok(()) => outcome
@@ -154,6 +200,20 @@ fn close_one(
     else {
         return Ok(Err("unreadable"));
     };
+    let may_alias = heads_may_alias(authority);
+    if may_alias {
+        match store.heads.exists(&row.name) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Err("already-absent")),
+            Err(error) if error.code_string() == "head/name-alias" => {
+                return Ok(Err("name-mismatch"));
+            }
+            Err(error) => return Err(error.into_checkpoint("recheck the rescue head filename")),
+        }
+    }
+    if head.get("name").and_then(JsonValue::as_str) != Some(row.name.as_str()) {
+        return Ok(Err("name-mismatch"));
+    }
     if head.get("checkpoint_id").and_then(JsonValue::as_str) != Some(row.checkpoint_id.as_str()) {
         return Ok(Err("tip-moved"));
     }
@@ -163,13 +223,11 @@ fn close_one(
     if head.get("rescue") != Some(&JsonValue::Bool(true)) {
         return Ok(Err("not-a-rescue-head"));
     }
-    if current_name(store)?.as_deref() == Some(row.name.as_str()) {
+    let (current, in_flight) = protected_heads(authority, store, may_alias)?;
+    if current.as_deref() == Some(row.name.as_str()) {
         return Ok(Err("current"));
     }
-    if intent_rescue_heads(authority)?
-        .iter()
-        .any(|head| head == &row.name)
-    {
+    if in_flight.iter().any(|head| head == &row.name) {
         return Ok(Err("in-flight-restore"));
     }
     let staged_rel = format!("gc/{run}/{HEAD_REMOVALS_DIR}/{}", head_filename(&row.name)?);

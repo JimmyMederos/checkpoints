@@ -433,6 +433,10 @@ fn a_late_mount_refuses_without_touching_the_mounted_tree() {
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env(
+            "CHECKPOINT_PAUSE_TIMEOUT_MS",
+            macos_support::IMAGE_PAUSE_TIMEOUT_MS,
+        )
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

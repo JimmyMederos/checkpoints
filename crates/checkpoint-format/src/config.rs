@@ -1,8 +1,8 @@
 //! `store.json` schema: integrity stamping, and a strict decode that
 //! tolerates (but never consults) the retired `settings.chunking` block.
 //!
-//! Check ORDER: integrity first (when the `integrity`
-//! field is a string), then schema major. Store ownership
+//! Recognize well-formed future versions before applying the supported
+//! versions' integrity and schema checks. Store ownership
 //! (`store/foreign-store`) is a separate call because the expected
 //! project/root ids come from the caller, not the file.
 
@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::canonical::{hash_canonical, omit};
 use crate::error::{refusal, CheckpointError};
 use crate::parse::parse_json;
-use crate::records::schema_major;
+use crate::records::schema_version_major;
 use crate::value::{JsonObject, JsonValue};
 
 pub const STORE_FILE: &str = "store.json";
@@ -84,7 +84,10 @@ impl StoreConfig {
 
     /// Whether this store's schema allows pack files to be written.
     pub fn allows_packs(&self) -> bool {
-        schema_major(self.value.get("schema_version")).is_some_and(|m| m >= STORE_PACKS_MAJOR)
+        self.value
+            .get("schema_version")
+            .and_then(schema_version_major)
+            .is_some_and(|m| m >= STORE_PACKS_MAJOR)
     }
 
     pub fn project_id(&self) -> Option<&str> {
@@ -192,10 +195,10 @@ impl StoreConfig {
 /// absent-vs-unreadable is a store-lane distinction). `root` is the store
 /// root path, used only in refusal messages and details.
 ///
-/// - Unparseable JSON → `store/config-unreadable`.
-/// - `integrity` present and a string, but wrong → `store/config-tampered`.
-///   Absent or non-string integrity is NOT checked.
-/// - Schema major mismatch → `store/unknown-schema-major`.
+/// - Well-formed future schema → `store/unknown-schema-major`.
+/// - Otherwise a mismatched `integrity` string produces
+///   `store/config-tampered`. An absent or non-string integrity is unchecked.
+/// - Unparseable, non-object or invalid-version configs → `store/config-unreadable`.
 /// - A retired `settings.chunking` block parses and is IGNORED, never
 ///   refused. There is deliberately no unknown-key check; adding one would
 ///   brick every store minted before 2026-08-09.
@@ -218,7 +221,7 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
 
     // JSON that is not an object (`[1,2]`, `7`) is a damaged config, not a
     // store of an unknown schema.
-    if value.as_object().is_none() {
+    let Some(object) = value.into_object() else {
         return Err(refusal(
             "store/config-unreadable",
             format!("store config at {store_file} is not a JSON object (truncated or corrupt)"),
@@ -227,40 +230,14 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
                 ("cause", JsonValue::from("not a JSON object")),
             ]),
         ));
-    }
+    };
 
-    // The only store file that is neither a content address nor a name
-    // carries its own hash for exactly that reason.
-    let object = value.as_object();
-    if let Some(claimed) = object
-        .and_then(|o| o.get("integrity"))
-        .and_then(JsonValue::as_str)
-    {
-        let actual = hash_canonical(&JsonValue::Object(omit(
-            object.expect("integrity implies object"),
-            &["integrity"],
-        )))?;
-        if actual != claimed {
-            return Err(refusal(
-                "store/config-tampered",
-                format!("store config at {store_file} does not match its integrity hash"),
-                JsonObject::from([
-                    ("root", JsonValue::from(root)),
-                    ("claimed", JsonValue::from(claimed)),
-                    ("actual", JsonValue::from(actual)),
-                ]),
-            ));
-        }
-    }
-
-    let found_version = object.and_then(|o| o.get("schema_version"));
-    if !schema_major(found_version).is_some_and(|major| SUPPORTED_STORE_MAJORS.contains(&major)) {
+    let found_version = object.get("schema_version");
+    let major = found_version.and_then(schema_version_major);
+    if major.is_some_and(|major| major > STORE_PACKS_MAJOR) {
         let found_display = found_version
-            .map(|v| match v {
-                JsonValue::Str(s) => s.clone(),
-                other => crate::canonical::canonicalize(other).unwrap_or_else(|_| "?".into()),
-            })
-            .unwrap_or_else(|| "null".into());
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
         return Err(refusal(
             "store/unknown-schema-major",
             format!(
@@ -274,19 +251,34 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
         ));
     }
 
-    // A non-object config has no schema_version and refused above; reaching
-    // here with a non-object is impossible, but refuse rather than panic.
-    let Some(object) = value.into_object() else {
+    // The only store file that is neither a content address nor a name
+    // carries its own hash for exactly that reason.
+    if let Some(claimed) = object.get("integrity").and_then(JsonValue::as_str) {
+        let actual = hash_canonical(&JsonValue::Object(omit(&object, &["integrity"])))?;
+        if actual != claimed {
+            return Err(refusal(
+                "store/config-tampered",
+                format!("store config at {store_file} does not match its integrity hash"),
+                JsonObject::from([
+                    ("root", JsonValue::from(root)),
+                    ("claimed", JsonValue::from(claimed)),
+                    ("actual", JsonValue::from(actual)),
+                ]),
+            ));
+        }
+    }
+
+    if !major.is_some_and(|major| SUPPORTED_STORE_MAJORS.contains(&major)) {
         return Err(refusal(
-            "store/unknown-schema-major",
-            format!("store at {root} is schema null; this version of ckpt speaks {STORE_SCHEMA_VERSION}"),
+            "store/config-unreadable",
+            format!("store config at {store_file} has a missing or invalid schema_version"),
             JsonObject::from([
                 ("root", JsonValue::from(root)),
-                ("found", JsonValue::Null),
-                ("speaks", JsonValue::from(STORE_SCHEMA_VERSION)),
+                ("found", found_version.cloned().unwrap_or(JsonValue::Null)),
             ]),
         ));
-    };
+    }
+
     Ok(StoreConfig { value: object })
 }
 
@@ -536,6 +528,18 @@ mod tests {
             err.detail.get("speaks"),
             Some(&JsonValue::from(STORE_SCHEMA_VERSION))
         );
+    }
+
+    #[test]
+    fn unknown_major_is_refused_before_its_integrity_is_interpreted() {
+        let mut stamped = stamp_config(&config_object()).unwrap();
+        stamped.set("schema_version", JsonValue::from("3.0"));
+        let error = decode_config(
+            &canonicalize(&JsonValue::Object(stamped)).unwrap(),
+            "/store",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "store/unknown-schema-major");
     }
 
     #[test]

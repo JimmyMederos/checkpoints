@@ -59,6 +59,7 @@ mod restore_verb;
 pub mod store;
 mod travel_verbs;
 mod upgrade_verb;
+mod version;
 mod ws_new_verb;
 mod ws_reclaim_lock;
 mod ws_reclaim_verbs;
@@ -75,12 +76,12 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::graph::DEFAULT_GRAPH_BUDGET_BYTES;
 use checkpoint_integrity::prove::{prove_checkpoint, render_prove, NOT_PROVED, PROVE_CANNOT_TELL};
 use checkpoint_integrity::verify::{
-    render_verify, verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED,
+    render_verify, verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_UNKNOWN_SCHEMA,
 };
 use checkpoint_integrity::KeyProvider;
 
 use crate::args::ParsedArgs;
-use crate::emit::{emit, pretty};
+use crate::emit::{emit, pretty, Output};
 use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
 
 /// How long this command waits for a busy store lock: `--lock-timeout`, else
@@ -138,6 +139,20 @@ pub(crate) fn open(
     let opened = resolve_store(flags)?;
     let key = load_key_provider(flags, &opened.config)?;
     Ok((opened, key))
+}
+
+fn verify_error(error: CliError) -> CliError {
+    match error {
+        CliError::Checkpoint(mut error) => {
+            error.code = match error.code {
+                "store/unknown-schema-major" => "verify/unknown-store-schema",
+                "store/config-unreadable" => "verify/damaged-store-config",
+                code => code,
+            };
+            error.into()
+        }
+        other => other,
+    }
 }
 
 fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
@@ -312,17 +327,17 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "verify" => {
-            let (opened, key) = open(parsed)?;
-            // THE TRUST VERB. It writes nothing, and its EXIT CODE is the
-            // answer: 0 intact, 1 damaged, 3 cannot-tell. Three answers need
-            // three codes; folding cannot-tell into either of the others is
-            // exactly the guess this verb exists to refuse.
+            let (opened, key) = open(parsed).map_err(verify_error)?;
+            // Verification writes nothing. The exit code distinguishes
+            // intact (0), damaged (1), and a scan that is inconclusive or
+            // encounters an unsupported schema (3).
             let verdict = verify_store(
                 &opened.store,
                 key.as_ref().map(|provider| provider as &dyn KeyProvider),
                 !parsed.flag_bool("quick"), // MUTANT:cli-verify-ignores-quick
                 now_ms,
-            )?;
+            )
+            .map_err(|error| verify_error(error.into()))?;
             emit(parsed, &verdict, &render_verify(&verdict), stdout)?;
             let state = verdict
                 .as_object()
@@ -332,7 +347,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             if state == VERIFY_DAMAGED {
                 return Ok(1); // MUTANT:cli-verify-exits-zero-on-damage
             }
-            if state == VERIFY_CANNOT_TELL {
+            if matches!(state, VERIFY_CANNOT_TELL | VERIFY_UNKNOWN_SCHEMA) {
                 return Ok(3); // MUTANT:cli-verify-cannot-tell-exits-zero
             }
             Ok(0)
@@ -503,12 +518,14 @@ fn into_io(err: std::io::Error) -> CliError {
 
 /// Run the CLI against explicit streams (the testable entry).
 ///
-/// Under `--json` the verb's stdout is held until the outcome is known, so
-/// stdout is always exactly one document: the verb's own on success, or the
+/// Under `--json` the verb's stdout is held until the outcome is known, so an
+/// open stdout receives exactly one document: the verb's own on success, or the
 /// refusal envelope (see [`refusal`]) on a refusal. Without `--json` output
 /// streams as it is produced and a refusal is a plain line on stderr.
 pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
-    let code = run_verb(argv, stdout, stderr);
+    let mut stdout = Output::new(stdout);
+    let mut stderr = Output::new(stderr);
+    let code = run_verb(argv, &mut stdout, &mut stderr);
     // Warnings raised after a verb's work was done (a lock release that could
     // not take its guard) never change the result, but they are not silent.
     for warning in checkpoint_store::take_late_warnings() {
@@ -518,6 +535,9 @@ pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
 }
 
 fn run_verb(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    if let Some(code) = version::answer(argv, stdout, stderr) {
+        return code;
+    }
     if !refusal::json_requested(argv) {
         return match dispatch(argv, stdout) {
             Ok(code) => code,
@@ -571,9 +591,10 @@ pub fn run_os(args: Vec<std::ffi::OsString>) -> i32 {
         ]),
     )
     .into();
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
-    if refusal::json_requested(&argv) {
+    let json = refusal::json_requested(&argv);
+    let mut stdout = Output::new(std::io::stdout().lock());
+    let mut stderr = Output::new(std::io::stderr().lock());
+    if json {
         refusal::report_json(&err, &[], &mut stdout, &mut stderr)
     } else {
         refusal::report_text(&err, &mut stdout, &mut stderr)
