@@ -96,15 +96,14 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
@@ -112,8 +111,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{
-    DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity,
-    ReplaceProbe, SharingConflict,
+    DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict,
 };
 
 #[path = "windows_impl/directory_entries.rs"]
@@ -140,27 +138,9 @@ pub(crate) fn file_link_count(file: &File) -> io::Result<u32> {
     Ok(file_information(file.as_raw_handle() as HANDLE)?.nNumberOfLinks)
 }
 
-/// Strong identity of one live Windows handle for publication verification.
-pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
-    let mut info: FILE_ID_INFO = unsafe { zeroed() };
-    // Safety: `info` is a correctly sized live out-param and `file` owns a
-    // valid handle for the duration of the call.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle() as HANDLE,
-            FileIdInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(PublicationIdentity {
-        volume: info.VolumeSerialNumber,
-        file_id: info.FileId.Identifier,
-    })
-}
+#[path = "windows_impl/identity.rs"]
+mod identity;
+pub(crate) use identity::publication_identity;
 
 /// The DOS code this backend reports for a no-follow refusal (a reparse
 /// point met under `OBJ_DONT_REPARSE`): `ERROR_CANT_RESOLVE_FILENAME`.
@@ -599,6 +579,10 @@ impl DirHandle for WinDir {
             special: None,
             facts: None,
         })
+    }
+
+    fn entry_file_id(&self, name: &OsStr) -> io::Result<crate::FileId> {
+        identity::entry_file_id(self, name)
     }
 
     fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {

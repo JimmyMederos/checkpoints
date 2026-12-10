@@ -317,3 +317,56 @@ fn the_backend_refuses_a_name_that_is_not_one_component_and_changes_nothing() {
     assert_eq!(read(tmp.path().join("outer").join("esc")), "OUTSIDE");
     assert_eq!(read(root_path.join("from")), "F");
 }
+
+/// `entry_file_id` opens the entry itself with attributes-only access and
+/// full sharing: a link is its own entry (never its target), a case variant
+/// names the same entry, and neither the read-only attribute nor a handle
+/// that shares nothing makes one file answer as two.
+#[test]
+fn entry_file_id_names_a_link_itself_under_minimal_access() {
+    let tmp = TempDir::new("win-entry-id");
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    std::fs::write(root.join("target.txt"), b"bytes").unwrap();
+    let rooted = WinRootedDir::open(&root).unwrap();
+    let id = |rel: &str| rooted.entry_file_id(rel).unwrap();
+
+    let target = id("target.txt").expect("file has an identity");
+    let dir = id("dir").expect("directory has an identity");
+    assert_ne!(dir, target);
+    assert_eq!(
+        id("TARGET.TXT"),
+        Some(target),
+        "NTFS opens the case variant"
+    );
+    assert_eq!(id("DIR"), Some(dir));
+    assert_eq!(id("absent"), None);
+    let opened = std::fs::File::open(root.join("target.txt")).unwrap();
+    assert_eq!(checkpoint_fs::file_id(&opened).unwrap(), target);
+    drop(opened);
+
+    // A holder that shares nothing, and the read-only attribute.
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("target.txt"))
+            .unwrap();
+        assert_eq!(id("target.txt"), Some(target));
+    }
+    let mut perms = std::fs::metadata(root.join("target.txt"))
+        .unwrap()
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(root.join("target.txt"), perms.clone()).unwrap();
+    assert_eq!(id("target.txt"), Some(target));
+    perms.set_readonly(false);
+    std::fs::set_permissions(root.join("target.txt"), perms).unwrap();
+
+    if super::plant_link(&root.join("target.txt"), &root.join("sym")) {
+        let link = id("sym").expect("link has an identity");
+        assert_ne!(link, target, "the link was followed");
+        assert_eq!(id("SYM"), Some(link));
+    }
+}

@@ -13,10 +13,10 @@ checkpoint-fs promote_verification 1
 checkpoint-fs staging_exclusivity 2
 checkpoint-fs capture_meta 8
 checkpoint-fs fast_walk 7
-checkpoint-fs link_mode 10
+checkpoint-fs link_mode 11
 checkpoint-fs name_semantics 7
 checkpoint-fs macos_name_admission 4
-checkpoint-fs lib 78
+checkpoint-fs lib 79
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
 checkpoint-fs removal_witness 11
