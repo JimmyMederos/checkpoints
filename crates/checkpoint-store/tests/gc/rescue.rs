@@ -417,6 +417,45 @@ fn a_head_named_by_an_in_flight_restore_intent_is_never_closed() {
 }
 
 #[test]
+fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
+    use checkpoint_store::{garbage_collect, GcRequest};
+
+    use super::support::{add_orphans, with_clock};
+    let root = fixture();
+    add_rescue_heads(&root, 10);
+    let (record, blob) = add_orphans(&root);
+    std::fs::create_dir_all(root.join("restore")).unwrap();
+    for malformed in [
+        &b"{"[..],
+        &b"null"[..],
+        &b"{}"[..],
+        &b"{\"rescue_head\":null,\"phase\":\"complete\"}"[..],
+        &b"{\"rescue_head\":null,\"lineage\":{}}"[..],
+    ] {
+        std::fs::write(root.join("restore/restore-intent.json"), malformed).unwrap();
+        for consented in [false, true] {
+            let error = with_clock(CLOCK, || {
+                garbage_collect(GcRequest {
+                    root: root.clone(),
+                    consented,
+                    project_id: None,
+                })
+            })
+            .unwrap_err();
+            assert_eq!(error.code, "gc/cannot-assess");
+            assert_eq!(
+                error.detail.get("reason").and_then(JsonValue::as_str),
+                Some("restore-intent-unreadable")
+            );
+            assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 11);
+            assert!(record.exists() && blob.exists());
+            assert!(!root.join("gc").exists());
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn unknown_head_keys_ride_through_readers_and_the_stamp_survives_a_real_checkpoint() {
     // The stamp must not break any reader that predates it: a head with an
     // extra key still lists, resolves and roots.

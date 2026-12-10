@@ -243,7 +243,7 @@ impl StoreRoot {
             let (actual_shard, alt_rel, alt_display) =
                 match self
                     .root
-                    .walk_open_dir(&records_handle, &shard_name, &shard_rel)
+                    .walk_open_listed_dir(&records_handle, &shard_name, &shard_rel)
                 {
                     Ok(Some(shard_handle)) => {
                         walk.visit_dir(&shard_display)?;
@@ -608,49 +608,50 @@ impl StoreRoot {
         for shard_name in entry_names {
             let shard_rel = format!("records/{shard_name}");
             let shard_display = format!("{records_dir}/{shard_name}");
-            let shard_handle = match self
-                .root
-                .walk_open_dir(records_handle, shard_name, &shard_rel)
-            {
-                Ok(Some(dir)) => dir,
-                Ok(None) => {
-                    let err = absent_member_error("scandir", &shard_display);
-                    if first_shard_error.is_none() {
-                        *first_shard_error = Some(err);
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    if let Some(reason) = self.non_symlink_non_dir_reason_in(
-                        records_handle,
-                        shard_name,
-                        &shard_rel,
-                        &err,
-                    ) {
-                        // B1(a): a plain file directly under `records/`
-                        // named `<64-hex>.json` is a misplaced record
-                        // candidate rather than a skipped stray file.
-                        if let Some(id) = top_level_record_id(shard_name) {
-                            if id.starts_with(reference) {
-                                candidates.push(Candidate {
-                                    shard: String::new(),
-                                    id: id.to_string(),
-                                    rel: shard_rel,
-                                    display: shard_display,
-                                });
-                            }
-                            continue;
+            let shard_handle =
+                match self
+                    .root
+                    .walk_open_listed_dir(records_handle, shard_name, &shard_rel)
+                {
+                    Ok(Some(dir)) => dir,
+                    Ok(None) => {
+                        let err = absent_member_error("scandir", &shard_display);
+                        if first_shard_error.is_none() {
+                            *first_shard_error = Some(err);
                         }
-                        skipped.push(shard_rel, reason);
                         continue;
                     }
-                    let mapped = fs_read_error(&err, "scandir", &shard_display);
-                    if first_shard_error.is_none() {
-                        *first_shard_error = Some(mapped);
+                    Err(err) => {
+                        if let Some(reason) = self.non_symlink_non_dir_reason_in(
+                            records_handle,
+                            shard_name,
+                            &shard_rel,
+                            &err,
+                        ) {
+                            // B1(a): a plain file directly under `records/`
+                            // named `<64-hex>.json` is a misplaced record
+                            // candidate rather than a skipped stray file.
+                            if let Some(id) = top_level_record_id(shard_name) {
+                                if id.starts_with(reference) {
+                                    candidates.push(Candidate {
+                                        shard: String::new(),
+                                        id: id.to_string(),
+                                        rel: shard_rel,
+                                        display: shard_display,
+                                    });
+                                }
+                                continue;
+                            }
+                            skipped.push(shard_rel, reason);
+                            continue;
+                        }
+                        let mapped = fs_read_error(&err, "scandir", &shard_display);
+                        if first_shard_error.is_none() {
+                            *first_shard_error = Some(mapped);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
+                };
             let files = match self.root.walk_list(&shard_handle, &shard_rel, dir_budget) {
                 Ok(files) => files,
                 Err(err) if err.code == "fs/budget-exceeded" => {

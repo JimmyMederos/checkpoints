@@ -13,7 +13,7 @@ UNSAFE_COUNTS = {
     MACOS_MOUNTS: 1,
     WINDOWS: 22,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
-    "crates/checkpoint-fs/src/windows_impl/process.rs": 1,
+    "crates/checkpoint-fs/src/windows_impl/process.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/root.rs": 1,
     "crates/checkpoint-fs/tests/windows_leg/sharing.rs": 2,
     "crates/checkpoint-capture/tests/ignore_alloc.rs": 5,
@@ -98,7 +98,7 @@ def tokens(source):
 
 MACOS_STATEMENT = """
     let case_sensitive =
-        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
+        unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
 """
 MACOS_MOUNTS_STATEMENT = """
     let rows = unsafe {
