@@ -31,7 +31,8 @@
 //! refuses (`ENOTEMPTY`) before `write_pass` runs and nothing unrescued is
 //! deleted.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use checkpoint_capture::walk::WalkBudgets;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -41,6 +42,7 @@ use checkpoint_fs::{ByteBudget, EntryKind};
 use super::{apfs, refuse, RestorePlan, Site};
 use crate::announce::Announcement;
 use crate::apfs::ObservedPaths;
+use crate::restore_names::NameResolver;
 use crate::LiveTreeAuthority;
 
 /// Blocking directories proven safe to remove (deepest-first) between
@@ -62,13 +64,18 @@ enum DeleteLookup<'a> {
         observed: ObservedPaths,
         listed: HashSet<String>,
     },
-    Folded(HashSet<String>),
+    /// Planned deletes by folded name. A fold only nominates: the leaf must
+    /// resolve, by on-disk identity, to the entry a planned delete opens.
+    Folded {
+        candidates: HashMap<String, Vec<&'a str>>,
+        names: RefCell<NameResolver<'a>>,
+    },
     Exact(HashSet<&'a str>),
 }
 
 impl<'a> DeleteLookup<'a> {
     fn new(
-        authority: &LiveTreeAuthority,
+        authority: &'a LiveTreeAuthority,
         deletes: &'a [crate::announce::DeleteRow],
         bindings: Option<&apfs::Bindings>,
     ) -> Self {
@@ -85,21 +92,36 @@ impl<'a> DeleteLookup<'a> {
             return Self::Apfs { observed, listed };
         }
         if authority.proven_case_insensitive() {
-            let folded = deletes.iter().map(|row| fold_for_ntfs(&row.path)).collect();
-            return Self::Folded(folded);
+            let mut candidates = HashMap::<_, Vec<_>>::new();
+            for row in deletes {
+                candidates
+                    .entry(fold_for_ntfs(&row.path))
+                    .or_default()
+                    .push(row.path.as_str());
+            }
+            return Self::Folded {
+                candidates,
+                names: RefCell::new(NameResolver::new(authority)),
+            };
         }
         let exact = deletes.iter().map(|row| row.path.as_str()).collect();
         Self::Exact(exact)
     }
 
-    fn contains(&self, rel: &str) -> bool {
+    fn contains(&self, rel: &str, kind: EntryKind) -> bool {
         match self {
             Self::Apfs { observed, listed } => observed
                 .find(rel)
                 .ok()
                 .flatten()
                 .is_some_and(|matched| listed.contains(&matched)),
-            Self::Folded(set) => set.contains(&fold_for_ntfs(rel)),
+            Self::Folded { candidates, names } => {
+                candidates.get(&fold_for_ntfs(rel)).is_some_and(|planned| {
+                    planned
+                        .iter()
+                        .any(|&path| path == rel || names.borrow_mut().same_entry(rel, path, kind))
+                })
+            }
             Self::Exact(set) => set.contains(rel),
         }
     }
@@ -240,7 +262,7 @@ fn collect_clearable_subtree(
                     }
                 }
                 EntryKind::File | EntryKind::Symlink => {
-                    if !deletes.contains(&rel) {
+                    if !deletes.contains(&rel, kind) {
                         return false;
                     }
                 }
@@ -601,6 +623,69 @@ mod tests {
                 .unwrap();
         assert_eq!(removed, vec!["a".to_string()]);
         assert!(!dir.join("a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A blocking directory is clearable only when every leaf in it is a
+    /// planned delete. On vfat `\u{212A}` (Kelvin sign) folds like a planned
+    /// `a/k` under `fold_for_ntfs` yet is another file the abort never
+    /// deletes, so `a/` must stay blocked (refused before the rescue) instead
+    /// of failing its `rmdir` after the deletes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folded_sibling_of_a_planned_delete_keeps_the_directory_blocked() {
+        const KELVIN: &str = "\u{212A}";
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-abort-fold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/k"), b"planned").unwrap();
+        std::fs::write(dir.join("a").join(KELVIN), b"not planned").unwrap();
+        let held = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+        let authority = LiveTreeAuthority::from_rooted(held, &dir).unwrap();
+        let authority = LiveTreeAuthority {
+            names: checkpoint_fs::NameSemantics {
+                case_insensitive: true,
+                ..authority.names
+            },
+            per_dir_casefold: false,
+            apfs_names: None,
+            native_apfs: false,
+            ..authority
+        };
+        assert!(authority.proven_case_insensitive());
+        let plan = RestorePlan {
+            delete_paths: vec!["a/k".into()],
+            source_tip: None,
+            entries: vec![],
+            store_root_real: None,
+            floor_paths: vec![],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![],
+            root_override: None,
+        };
+        let rows = [crate::announce::DeleteRow {
+            path: "a/k".into(),
+            resolved: dir.join("a/k"),
+            size: 7,
+            is_link: false,
+        }];
+        let skipped = HashSet::new();
+        let surviving = SurvivingWrites::new(&authority, &plan, &skipped);
+        let clearable = |authority: &LiveTreeAuthority| {
+            let deletes = DeleteLookup::new(authority, &rows, None);
+            collect_clearable_subtree(authority, &plan, &deletes, &surviving, "a")
+        };
+        assert_eq!(clearable(&authority), None);
+        std::fs::remove_file(dir.join("a").join(KELVIN)).unwrap();
+        assert_eq!(clearable(&authority), Some(vec!["a".to_string()]));
+        drop(surviving);
+        drop(authority);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

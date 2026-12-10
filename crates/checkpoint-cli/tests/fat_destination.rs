@@ -763,3 +763,129 @@ fn a_kept_husk_is_reported_in_text_and_json() {
         "{all}"
     );
 }
+
+/// Off APFS, the check after `--continue` accepted any entry whose name
+/// folded like a written one as "the same file under another case". On vfat
+/// the Kelvin sign `\u{212A}` folds like `K` under `fold_for_ntfs`, yet it is
+/// its own file: one put back after the delete pass removed it was taken for
+/// the written `K`, and the restore released its record with a planned
+/// delete still on disk. The alias now has to open the written entry. The
+/// control pass (nothing put back) still verifies, including `DIR`, the file
+/// the checkpoint's `dir/` replaces, which vfat opens as that directory.
+#[test]
+fn a_fat_continue_refuses_a_folded_sibling_put_back_before_verify() {
+    let test = "a_fat_continue_refuses_a_folded_sibling_put_back_before_verify";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.vfat") {
+        println!("SKIPPED (needs mkfs.vfat): {test}");
+        return;
+    }
+    const KELVIN: &str = "\u{212A}";
+    let mut script = String::from("PATH=$PATH:/usr/sbin:/sbin\n");
+    let mut sandboxes = Vec::new();
+    for tag in ["control", "put-back"] {
+        let sb = Sandbox::bare(&format!("fat-verify-fold-{tag}"));
+        let project = sb.project();
+        write(&project, "K", "checkpoint");
+        write(&project, "dir/x", "inside");
+        let saved = sb.ckpt(&["save", "--files", "--root", project.to_str().unwrap()]);
+        assert_eq!(saved.code, 0, "{}", saved.stderr);
+        let fat = sb.0.join("fat");
+        std::fs::create_dir(&fat).unwrap();
+        let fat_s = fat.to_str().unwrap().to_string();
+        let signal = sb.0.join("signal");
+        let release = sb.0.join("release");
+        let interrupted = sb.ckpt_as_user_sh(
+            &[
+                ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+                ("CHECKPOINT_CRASH_AT", "restore:rescued-nothing-deleted"),
+            ],
+            &[
+                "restore-files",
+                "main",
+                "--root",
+                &fat_s,
+                "--accept-different-root",
+                "--confirm-unusual",
+                "--yes",
+            ],
+        );
+        let put_back = tag == "put-back";
+        let mut env = vec![
+            ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+            ("CHECKPOINT_PAUSE_AT", "restore:written-before-verify"),
+            ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+            ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+        ];
+        if !put_back {
+            env.clear();
+        }
+        let resume = sb.ckpt_as_user_sh(
+            &env,
+            &[
+                "restore-files",
+                "--continue",
+                "--accept-different-root",
+                "--confirm-unusual",
+                "--yes",
+            ],
+        );
+        let fat_q = sh_quote(&fat_s);
+        let kelvin = sh_quote(&format!("{fat_s}/{KELVIN}"));
+        script.push_str(&format!(
+            "truncate -s 32M {image} && mkfs.vfat {image} >/dev/null && \
+             mount -o loop,utf8,uid={uid},gid={gid},fmask=0133,dmask=0022 {image} {fat_q} || exit 99\n\
+             printf local > {fat_q}/k && printf sibling > {kelvin} && printf file > {fat_q}/DIR || exit 98\n\
+             test {fat_q}/K -ef {fat_q}/k && ! test {fat_q}/k -ef {kelvin} || exit 97\n\
+             echo {tag}-FIRST; {interrupted}\n\
+             test -e {kelvin} || exit 96\n",
+            image = sh_quote(sb.0.join("fat.img").to_str().unwrap()),
+            uid = id("-u"),
+            gid = id("-g"),
+        ));
+        if put_back {
+            script.push_str(&format!(
+                "echo {tag}-BEGIN; ( {resume} ) > {out} 2>&1 &\n\
+                 pid=$!; i=0; while [ ! -f {signal} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n\
+                 test -f {signal} || echo NO-PAUSE\n\
+                 test ! -e {kelvin} && printf back > {kelvin} || echo NOT-DELETED\n\
+                 touch {release}; wait $pid; cat {out}; echo {tag}-END\n",
+                out = sh_quote(sb.0.join("out").to_str().unwrap()),
+                signal = sh_quote(signal.to_str().unwrap()),
+                release = sh_quote(release.to_str().unwrap()),
+            ));
+        } else {
+            script.push_str(&format!("echo {tag}-BEGIN; {resume}; echo {tag}-END\n"));
+        }
+        script.push_str(&format!(
+            "echo {tag}-TREE; ls -A {fat_q}; echo {tag}-TREE-END; umount {fat_q}\n"
+        ));
+        sandboxes.push(sb);
+    }
+    script.push_str("echo RC=0\n");
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    if rc == 99 {
+        println!("SKIPPED (vfat could not be mounted here): {test}\n{all}");
+        return;
+    }
+    assert_eq!(rc, 0, "{all}");
+    assert!(
+        !all.contains("NO-PAUSE") && !all.contains("NOT-DELETED"),
+        "{all}"
+    );
+
+    let control = between(&all, "control-BEGIN", "control-END");
+    assert!(control.contains("RC=0"), "{all}");
+    let tree = between(&all, "control-TREE", "control-TREE-END");
+    assert!(!tree.contains(KELVIN) && tree.contains("dir"), "{all}");
+
+    let put_back = between(&all, "put-back-BEGIN", "put-back-END");
+    assert!(
+        put_back.contains("RC=1") && put_back.contains("restore/outcome-unverified"),
+        "{all}"
+    );
+    assert!(put_back.contains(KELVIN), "{all}");
+    drop(sandboxes);
+}
