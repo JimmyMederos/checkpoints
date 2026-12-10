@@ -5,6 +5,89 @@ use super::*;
 // ------------------------------------------------------------- refusals
 
 #[test]
+fn a_damaged_store_blob_leaves_the_recycled_workspace_untouched() {
+    if !sudo_ok("a_damaged_store_blob_leaves_the_recycled_workspace_untouched") {
+        return;
+    }
+    let (w, c1, _) = world("recycle-damaged-blob");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let address = support::commit_large_blob(&w);
+    ok(&w, &["ws", "new", "seed", "--no-sync"]);
+    support::damage_loose_blob(&w, &address);
+    assert_recycle_refuses_bad_blob(&w, &ws, "cas/corrupt-object");
+}
+
+#[test]
+fn a_wrong_git_blob_leaves_the_recycled_workspace_untouched() {
+    if !sudo_ok("a_wrong_git_blob_leaves_the_recycled_workspace_untouched") {
+        return;
+    }
+    let (w, c1, _) = world("recycle-wrong-git-blob");
+    let ws = agent_day(&w, "agent-1", &c1);
+    ok(&w, &["ws", "new", "seed", "--no-sync"]);
+    // Recycle reads the checkpoint's manifest from the cache's record ID.
+    // Point it at a valid checkpoint holding a different blob at this path.
+    let proj = w.proj();
+    fs::write(proj.join("src/main.rs"), b"wrong checkout blob\n").unwrap();
+    let wrong = ok(&w, &["save", "-m", "wrong checkout"]);
+    w.git(&proj, &["restore", "--", "src/main.rs"]);
+    support::edit_git_cache(&w, |doc| {
+        doc.set("checkpoint", text(&wrong, &["checkpoint_id"]).into());
+    });
+    assert_recycle_refuses_bad_blob(&w, &ws, "ws/new-content-mismatch");
+}
+
+#[test]
+fn a_recycled_workspace_skips_a_damaged_pack_for_a_healthy_copy() {
+    if !sudo_ok("a_recycled_workspace_skips_a_damaged_pack_for_a_healthy_copy") {
+        return;
+    }
+    for later_pack in [false, true] {
+        let (w, c1, _) = world("recycle-pack-fallback");
+        let ws = agent_day(&w, "agent-1", &c1);
+        let address = support::commit_large_blob(&w);
+        ok(&w, &["ws", "new", "seed", "--no-sync"]);
+        let expected = support::plant_damaged_pack(&w, &address, later_pack);
+
+        let doc = ok(
+            &w,
+            &[
+                "ws",
+                "new",
+                "a2",
+                "--recycle-from",
+                "agent-1",
+                "--sudo-scan",
+            ],
+        );
+        assert_eq!(text(&doc, &["action"]), "recycled");
+        assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
+        assert_eq!(fs::read(ws.join("large.bin")).unwrap(), expected);
+    }
+}
+
+fn assert_recycle_refuses_bad_blob(w: &World, ws: &Path, code: &str) {
+    let before = snapshot(ws);
+    let records = w.records().len();
+    let before_head = w.git(ws, &["rev-parse", "HEAD"]);
+    let out = ck(
+        w,
+        &[
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    assert_eq!(out.code_word(), code, "{}{}", out.stdout, out.stderr);
+    assert_untouched(w, ws, &before, records);
+    assert_eq!(w.git(ws, &["rev-parse", "HEAD"]), before_head);
+    assert!(!w.ws("a2").exists());
+}
+
+#[test]
 fn a_tree_a_process_uses_is_refused() {
     if !sudo_ok("a_tree_a_process_uses_is_refused") {
         return;

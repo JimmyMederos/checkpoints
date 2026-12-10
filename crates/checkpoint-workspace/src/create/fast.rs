@@ -498,7 +498,7 @@ pub(super) fn stage(
     ))
 }
 
-/// The store's blobs, each also hashed as a git blob and compared with the
+/// The store's blobs, each hashed as a git blob and compared with the
 /// id the commit's tree has at the paths that name it.
 pub(crate) struct GitChecked<'a> {
     inner: &'a checkpoint_cas::BlobReader,
@@ -574,24 +574,25 @@ impl checkpoint_reconcile::VerifiedBlobs for GitChecked<'_> {
     fn read_verified(
         &self,
         hash: &checkpoint_format::ContentHash,
-        limit: u64,
+        _limit: u64,
     ) -> Result<Vec<u8>, CheckpointError> {
-        let bytes = self.inner.read_verified(hash, limit)?;
         let want = self
             .expect
             .get(hash.as_str())
             .ok_or_else(|| content_mismatch(format!("{} is not expected", hash.as_str())))?;
-        let got = checkpoint_gitread::hash_object("blob", &bytes)
-            .map_err(|e| content_mismatch(e.to_string()))?;
-        if &got != want {
-            return Err(content_mismatch(format!(
-                "content {} is git blob {}, the tree names {}",
-                &hash.as_str()[..12],
-                got.to_hex(),
-                want.to_hex()
-            )));
-        }
-        Ok(bytes)
+        self.inner.read_bytes_with_verifier(hash, |bytes| {
+            let got = checkpoint_gitread::hash_object("blob", bytes)
+                .map_err(|e| content_mismatch(e.to_string()))?;
+            if &got != want {
+                return Err(content_mismatch(format!(
+                    "content {} is git blob {}, the tree names {}",
+                    &hash.as_str()[..12],
+                    got.to_hex(),
+                    want.to_hex()
+                )));
+            }
+            Ok(())
+        })
     }
 
     fn size_hint(&self, hash: &checkpoint_format::ContentHash) -> Option<u64> {

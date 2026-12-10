@@ -544,68 +544,7 @@ fn an_include_for_the_new_branch_only_takes_the_git_path() {
 fn a_poisoned_cache_entry_never_reaches_the_tree() {
     let w = World::new("poison");
     w.new_ws(&["first", "--no-sync"]);
-    // `<mode> <type> <oid>\t<path>`, unquoted with -z.
-    let ls = w.git_out(&w.proj(), &["ls-tree", "-r", "-z", "HEAD"]);
-    let rows: Vec<(String, String, String)> = ls
-        .stdout
-        .split('\0')
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let (meta, path) = l.split_once('\t').unwrap();
-            let parts: Vec<&str> = meta.split(' ').collect();
-            (parts[0].to_string(), parts[2].to_string(), path.to_string())
-        })
-        .collect();
-    let cache = fs::read_dir(w.store().join("cache"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("git-tree-")
-        })
-        .unwrap();
-    let doc = checkpoint_format::parse_json(&fs::read_to_string(&cache).unwrap()).unwrap();
-    let mut doc = doc.as_object().unwrap().clone();
-    let contents = doc.get("contents").unwrap().as_str().unwrap().to_string();
-    let mut lines: Vec<String> = contents.lines().map(str::to_string).collect();
-    let bind = |lines: &[String]| -> String {
-        let mut binding = String::new();
-        for (row, line) in rows.iter().zip(lines) {
-            let (address, size) = match line.split_once(' ') {
-                Some((a, s)) => (a.to_string(), s.to_string()),
-                None => (
-                    "link".to_string(),
-                    fs::read_link(w.proj().join(&row.2))
-                        .unwrap()
-                        .to_string_lossy()
-                        .len()
-                        .to_string(),
-                ),
-            };
-            let mode = row.0.trim_start_matches('0');
-            binding.push_str(&format!("{mode} {} {address} {size} {}\n", row.1, row.2));
-        }
-        checkpoint_format::sha256_hex(binding.as_bytes())
-    };
-    assert_eq!(
-        bind(&lines),
-        doc.get("binding").unwrap().as_str().unwrap(),
-        "the test computes the binding as ws new does"
-    );
-    let readme = rows.iter().position(|r| r.2 == "README.md").unwrap();
-    let other = rows.iter().position(|r| r.2 == "src/main.rs").unwrap();
-    lines[readme] = lines[other].clone();
-    doc.set(
-        "contents",
-        checkpoint_format::JsonValue::from(lines.join("\n") + "\n"),
-    );
-    doc.set("binding", checkpoint_format::JsonValue::from(bind(&lines)));
-    let mut bytes =
-        checkpoint_format::canonical_bytes(&checkpoint_format::JsonValue::Object(doc)).unwrap();
-    bytes.push(b'\n');
-    fs::write(&cache, bytes).unwrap();
+    support::swap_cached_git_blobs(&w);
     let out = w.ckpt(&["ws", "new", "second", "--no-sync"]);
     assert_eq!(
         out.code, 1,
@@ -622,6 +561,41 @@ fn a_poisoned_cache_entry_never_reaches_the_tree() {
     );
     let head = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
     assert_exact(&w, &w.ws("second"), &head);
+}
+
+#[test]
+fn a_damaged_store_blob_never_reaches_a_fresh_workspace() {
+    let w = World::new("damaged-blob");
+    let address = support::commit_large_blob(&w);
+    let seed = w.new_ws(&["first", "--no-sync"]);
+    assert_eq!(method(&seed), "fast");
+    support::damage_loose_blob(&w, &address);
+
+    let out = w.ckpt(&["ws", "new", "second", "--no-sync"]);
+    assert_eq!(out.code_word(), "cas/corrupt-object", "{}", out.stderr);
+    assert!(!w.ws("second").exists());
+    assert_eq!(w.records().len(), 1);
+}
+
+#[test]
+fn a_fresh_workspace_skips_a_damaged_pack_for_a_healthy_copy() {
+    for later_pack in [false, true] {
+        let w = World::new("pack-fallback");
+        let address = support::commit_large_blob(&w);
+        w.new_ws(&["seed", "--no-sync"]);
+        let expected = support::plant_damaged_pack(&w, &address, later_pack);
+
+        let doc = w.new_ws(&["second", "--no-sync"]);
+        assert_eq!(method(&doc), "fast");
+        assert_eq!(
+            get(&doc, &["imported"]),
+            &checkpoint_format::JsonValue::Bool(false)
+        );
+        assert_eq!(
+            fs::read(w.ws("second").join("large.bin")).unwrap(),
+            expected
+        );
+    }
 }
 
 /// Finding 5: every branch `git worktree add -b` would refuse is refused

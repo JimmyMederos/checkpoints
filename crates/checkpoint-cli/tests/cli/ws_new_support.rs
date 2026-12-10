@@ -30,7 +30,7 @@ impl Out {
     /// JSON).
     pub fn code_word(&self) -> String {
         let all = format!("{}\n{}", self.stdout, self.stderr);
-        for open in ["[ws/", "[cli/", "[materialize/"] {
+        for open in ["[ws/", "[cli/", "[materialize/", "[cas/"] {
             if let Some(start) = all.find(open) {
                 let rest = &all[start + 1..];
                 if let Some(end) = rest.find(']') {
@@ -424,4 +424,113 @@ pub fn snapshot(dir: &Path) -> Vec<(String, Entry)> {
     let mut out = Vec::new();
     walk(dir, dir, &mut out);
     out
+}
+
+/// Warm-cache tests can damage a loose object without changing its length.
+pub fn commit_large_blob(w: &World) -> String {
+    let bytes = vec![b'x'; 2 * 1024 * 1024];
+    fs::write(w.proj().join("large.bin"), &bytes).unwrap();
+    w.git(&w.proj(), &["add", "large.bin"]);
+    w.git(&w.proj(), &["commit", "-m", "large blob"]);
+    checkpoint_format::sha256_hex(&bytes)
+}
+
+pub fn damage_loose_blob(w: &World, address: &str) {
+    let object = w.store().join("objects").join(&address[..2]).join(address);
+    let mut bytes = fs::read(&object).unwrap();
+    bytes[0] ^= 1;
+    fs::write(object, bytes).unwrap();
+}
+
+/// Damage only the first pack's payload, leaving framing and index intact.
+pub fn plant_damaged_pack(w: &World, address: &str, later_pack: bool) -> Vec<u8> {
+    use checkpoint_cas::pack::{encode_pack, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR};
+
+    let loose = w.store().join("objects").join(&address[..2]).join(address);
+    let expected = fs::read(&loose).unwrap();
+    let (mut first, mut first_name) = encode_pack(&[(&expected, 1)]);
+    let pack_dir = w.store().join(PACK_DIR);
+    fs::create_dir_all(&pack_dir).unwrap();
+    if later_pack {
+        let (mut later, mut later_name) = encode_pack(&[(&expected, 2)]);
+        // The reader visits packs in filename order.
+        if later_name < first_name {
+            std::mem::swap(&mut first, &mut later);
+            std::mem::swap(&mut first_name, &mut later_name);
+        }
+        assert!(first_name < later_name);
+        fs::write(pack_dir.join(format!("{later_name}.pack")), later).unwrap();
+        fs::remove_file(loose).unwrap();
+    }
+    first[(HEADER_LEN + ENTRY_HEADER_LEN) as usize] ^= 1;
+    fs::write(pack_dir.join(format!("{first_name}.pack")), first).unwrap();
+    expected
+}
+
+pub fn swap_cached_git_blobs(w: &World) {
+    edit_git_cache(w, |doc| {
+        // `<mode> <type> <oid>\t<path>`, unquoted with -z.
+        let ls = w.git_out(&w.proj(), &["ls-tree", "-r", "-z", "HEAD"]);
+        let rows: Vec<(String, String, String)> = ls
+            .stdout
+            .split('\0')
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (meta, path) = l.split_once('\t').unwrap();
+                let parts: Vec<&str> = meta.split(' ').collect();
+                (parts[0].to_string(), parts[2].to_string(), path.to_string())
+            })
+            .collect();
+        let contents = doc.get("contents").unwrap().as_str().unwrap().to_string();
+        let mut lines: Vec<String> = contents.lines().map(str::to_string).collect();
+        let bind = |lines: &[String]| -> String {
+            let mut binding = String::new();
+            for (row, line) in rows.iter().zip(lines) {
+                let (address, size) = match line.split_once(' ') {
+                    Some((a, s)) => (a.to_string(), s.to_string()),
+                    None => (
+                        "link".to_string(),
+                        fs::read_link(w.proj().join(&row.2))
+                            .unwrap()
+                            .to_string_lossy()
+                            .len()
+                            .to_string(),
+                    ),
+                };
+                let mode = row.0.trim_start_matches('0');
+                binding.push_str(&format!("{mode} {} {address} {size} {}\n", row.1, row.2));
+            }
+            checkpoint_format::sha256_hex(binding.as_bytes())
+        };
+        assert_eq!(
+            bind(&lines),
+            doc.get("binding").unwrap().as_str().unwrap(),
+            "the test computes the binding as ws new does"
+        );
+        let readme = rows.iter().position(|r| r.2 == "README.md").unwrap();
+        let other = rows.iter().position(|r| r.2 == "src/main.rs").unwrap();
+        // Swap addresses so each still belongs to only one Git ID. This gets
+        // past the manifest checks and exercises verification of the read bytes.
+        lines.swap(readme, other);
+        doc.set(
+            "contents",
+            checkpoint_format::JsonValue::from(lines.join("\n") + "\n"),
+        );
+        doc.set("binding", checkpoint_format::JsonValue::from(bind(&lines)));
+    });
+}
+
+pub fn edit_git_cache(w: &World, edit: impl FnOnce(&mut checkpoint_format::JsonObject)) {
+    let tree = w.git(&w.proj(), &["rev-parse", "HEAD^{tree}"]);
+    let cache = w
+        .store()
+        .join("cache")
+        .join(format!("git-tree-{}.json", tree.trim()));
+    let doc = checkpoint_format::parse_json(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let mut doc = doc.as_object().unwrap().clone();
+    edit(&mut doc);
+    let mut bytes =
+        checkpoint_format::canonical_bytes(&checkpoint_format::JsonValue::Object(doc)).unwrap();
+    bytes.push(b'\n');
+    fs::write(&cache, bytes).unwrap();
 }

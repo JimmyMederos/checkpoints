@@ -13,7 +13,7 @@
 //! All integers are little-endian. A pack's file name is
 //! `<hex sha256 of the index section>.pack`. Loading a pack reads the
 //! footer and the index only and verifies the index checksum; the bytes of
-//! an entry are rehashed on every read, never trusted.
+//! an entry are verified by the reader before it returns them.
 //!
 //! No `mmap` and no unsafe: positional reads (`pread` on unix, `seek_read`
 //! on Windows) against file handles kept open for the life of the set.

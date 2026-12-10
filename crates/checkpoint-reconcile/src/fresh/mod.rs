@@ -36,15 +36,11 @@
 //!
 //! # Integrity
 //!
-//! Every blob is hashed against its content address exactly once before a
-//! byte of it is written, by code this workspace owns: [`VerifiedBlobs`] is
-//! implemented for the store's own [`checkpoint_cas::BlobReader`], whose
-//! every read re-hashes the copy it serves (packed or loose) and never
-//! serves one that does not match (`cas/corrupt-object`); any other
-//! [`BlobSource`] goes through [`Rehashing`], which re-hashes what the port
-//! returns (the engine's unconditional law, review F2). Hashing a second
-//! time here would double the CPU cost of the whole materialization for
-//! nothing. Every read is also capped at [`FreshOptions::max_blob_bytes`].
+//! Every blob is verified before a byte of it is written. The store's own
+//! [`checkpoint_cas::BlobReader`] and [`Rehashing`] verify the content address.
+//! The Git workspace fast path verifies the Git blob ID from the commit's
+//! tree. The writer relies on [`VerifiedBlobs`] for this check and enforces
+//! [`FreshOptions::max_blob_bytes`].
 //! A damaged or missing object fails the materialization, the staging is
 //! removed, and no target appears. Blob bytes held in memory at
 //! once are bounded by [`FreshOptions::bytes_in_flight`] (a blob larger than
@@ -95,10 +91,9 @@ pub const STAGING_PREFIX: &str = ".ckpt-materialize-";
 /// Default bound on blob bytes held in memory at once.
 pub const DEFAULT_BYTES_IN_FLIGHT: u64 = 256 * 1024 * 1024;
 
-/// Blob bytes that were hashed against their address before they were
-/// returned. Implemented for the store's reader (which re-hashes every copy
-/// it serves) and for [`Rehashing`] over any other [`BlobSource`]; nothing
-/// else should implement it.
+/// Blob bytes checked against their content address or an independent
+/// expected identity before being returned. Sources without their own
+/// verification must go through [`Rehashing`].
 pub trait VerifiedBlobs {
     /// The bytes at `hash`, verified, or the read's refusal
     /// (`cas/corrupt-object`, `cas/missing-object`, ...). `limit` caps what
