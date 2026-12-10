@@ -39,10 +39,11 @@ pub struct OpenedStore {
     pub config: StoreConfig,
 }
 
-/// Advisory init probe. Parse/decode failures are intentionally retained for
-/// the authoritative initializer, which owns the established layout-prefix
-/// consequence before config refusal. Only an integrity-validated config may
-/// supply a legacy stored root identity.
+/// Advisory init probe. Parse/decode failures are intentionally left to the
+/// authoritative initializer, which validates an existing store.json (and
+/// refuses an unsupported or damaged one) before it creates any layout
+/// directory. Only an integrity-validated config may supply a legacy stored
+/// root identity.
 pub(crate) struct InitHint {
     pub(crate) project_id: Option<String>,
     pub(crate) config: Option<StoreConfig>,

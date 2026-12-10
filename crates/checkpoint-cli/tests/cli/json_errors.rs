@@ -747,6 +747,22 @@ fn verify_separates_unknown_schemas_from_damage_and_success() {
             .and_then(JsonValue::as_str),
         Some("unknown-schema")
     );
+    // The human footer names the newer schema as the cause, with or without
+    // --quick, never "--quick did not read the contents".
+    for args in [&["verify", "--quick"][..], &["verify"][..]] {
+        let human = fixture.run(args);
+        assert_eq!(human.code, 3, "{args:?}: {}{}", human.stdout, human.stderr);
+        assert!(
+            human.stdout.contains("written by a newer version of ckpt"),
+            "{args:?}: {}",
+            human.stdout
+        );
+        assert!(
+            !human.stdout.contains("--quick did not read the contents"),
+            "{args:?}: {}",
+            human.stdout
+        );
+    }
     std::fs::write(head_path, original_head).unwrap();
 
     let config_path = store.join("store.json");

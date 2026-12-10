@@ -196,6 +196,8 @@ pub(super) fn render_verify(verdict: &JsonValue) -> Vec<String> {
         );
     } else if state == VERIFY_DAMAGED {
         lines.push("A damaged object cannot be repaired from inside this store: restore from a copy, or take the checkpoints that still verify. Nothing was moved, deleted or quarantined by this run.".to_string());
+    } else if state == VERIFY_UNKNOWN_SCHEMA {
+        lines.push("Nothing above says this store is damaged. Part of it was written by a newer version of ckpt in a schema this one cannot read: use that newer version to verify it. Nothing was changed by this run.".to_string());
     } else {
         // THE KEY HINT ONLY WHERE THERE IS A LOCK.
         let needs_key = findings.iter().any(|row| {
