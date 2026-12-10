@@ -228,6 +228,16 @@ fn pure_deletion_uses_new_side_zero_length_convention() {
 }
 
 #[test]
+fn maximum_context_matches_context_covering_the_whole_file() {
+    let from = b"before\nold\nbetween\nalso old\nafter\n";
+    let to = b"before\nnew\nbetween\nalso new\nafter\n";
+    let whole_file = diff_file_content(from, to, 5, 20);
+    let maximum = diff_file_content(from, to, usize::MAX, 20);
+    assert_eq!(maximum.state, whole_file.state);
+    assert_eq!(maximum.hunks, whole_file.hunks);
+}
+
+#[test]
 fn changes_within_two_contexts_merge_into_one_hunk() {
     // Two one-line edits 4 flat rows apart (<= 2*context=6): ONE hunk.
     let a = lines(&["a", "x1", "k", "k", "k", "k", "y1", "b"]);

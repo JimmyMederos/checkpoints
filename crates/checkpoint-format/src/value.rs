@@ -12,6 +12,9 @@
 //! the safe-integer range; `canonicalize` re-checks the range before
 //! rendering.
 
+use std::collections::HashMap;
+use std::fmt;
+
 /// A finite number used only by API responses and plain GC receipts.
 ///
 /// The field is private so NaN and infinities cannot enter the value model.
@@ -150,9 +153,31 @@ impl From<JsonObject> for JsonValue {
 /// original position — the same thing `JSON.parse` does with a duplicate key
 /// (last value wins, first position kept). Position only matters for
 /// observability here, since canonicalization sorts keys anyway.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub struct JsonObject {
     entries: Vec<(String, JsonValue)>,
+    // Allocate the index only once the object outgrows a short scan.
+    positions: Option<Box<KeyPositions>>,
+}
+
+#[derive(Clone)]
+struct KeyPositions(HashMap<String, usize>);
+
+const INDEX_AT: usize = 16;
+
+impl PartialEq for JsonObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl fmt::Debug for JsonObject {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("JsonObject")
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl JsonObject {
@@ -169,26 +194,54 @@ impl JsonObject {
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
-        self.entries.iter().any(|(k, _)| k == key)
+        self.position(key).is_some()
     }
 
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
-        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.position(key).map(|index| &self.entries[index].1)
+    }
+
+    fn position(&self, key: &str) -> Option<usize> {
+        match &self.positions {
+            Some(positions) => positions.0.get(key).copied(),
+            None => self
+                .entries
+                .iter()
+                .position(|(existing, _)| existing == key),
+        }
     }
 
     /// Insert or replace: a replaced key keeps its first position.
     pub fn set(&mut self, key: impl Into<String>, value: JsonValue) {
         let key = key.into();
-        if let Some(entry) = self.entries.iter_mut().find(|(k, _)| *k == key) {
-            entry.1 = value;
-        } else {
-            self.entries.push((key, value));
+        if let Some(index) = self.position(&key) {
+            self.entries[index].1 = value;
+            return;
+        }
+        if let Some(positions) = &mut self.positions {
+            positions.0.insert(key.clone(), self.entries.len());
+        }
+        self.entries.push((key, value));
+        if self.positions.is_none() && self.entries.len() == INDEX_AT {
+            let positions = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, (key, _))| (key.clone(), index));
+            self.positions = Some(Box::new(KeyPositions(positions.collect())));
         }
     }
 
     pub fn remove(&mut self, key: &str) -> Option<JsonValue> {
-        let index = self.entries.iter().position(|(k, _)| k == key)?;
-        Some(self.entries.remove(index).1)
+        let index = self.position(key)?;
+        let (_, value) = self.entries.remove(index);
+        if let Some(positions) = &mut self.positions {
+            positions.0.remove(key);
+            for (index, (key, _)) in self.entries.iter().enumerate().skip(index) {
+                *positions.0.get_mut(key).expect("indexed key") = index;
+            }
+        }
+        Some(value)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
@@ -241,5 +294,41 @@ mod tests {
         assert_eq!(object.remove("a"), Some(JsonValue::Int(1)));
         assert_eq!(object.remove("a"), None);
         assert_eq!(object.len(), 1);
+    }
+
+    #[test]
+    fn large_object_keeps_order_and_canonical_bytes() {
+        use std::fmt::Write;
+        use std::time::Instant;
+
+        const COUNT: i64 = 20_000;
+        let start = Instant::now();
+        let mut object = JsonObject::new();
+        for i in (0..COUNT).rev() {
+            object.set(format!("k{i:05}"), JsonValue::Int(i));
+        }
+        eprintln!("{COUNT} JsonObject::set inserts: {:?}", start.elapsed());
+
+        object.set("k10000", JsonValue::Int(-1));
+        assert_eq!(object.remove("k00001"), Some(JsonValue::Int(1)));
+        object.set("k00001", JsonValue::Int(1));
+        assert_eq!(object.keys().next(), Some("k19999"));
+        assert_eq!(object.keys().last(), Some("k00001"));
+        assert_eq!(object.keys().nth(9_999), Some("k10000"));
+        assert_eq!(object.get("k10000"), Some(&JsonValue::Int(-1)));
+
+        let mut expected = String::from("{");
+        for i in 0..COUNT {
+            if i != 0 {
+                expected.push(',');
+            }
+            let value = if i == 10_000 { -1 } else { i };
+            write!(expected, "\"k{i:05}\":{value}").unwrap();
+        }
+        expected.push('}');
+        assert_eq!(
+            crate::canonical_bytes(&JsonValue::Object(object)).unwrap(),
+            expected.as_bytes()
+        );
     }
 }
