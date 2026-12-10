@@ -10,6 +10,15 @@ use std::path::{Path, PathBuf};
 
 use super::gitio::{self, Answer, Head};
 
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(any(test, target_os = "macos"))]
+mod worktree_config;
+#[cfg(target_os = "macos")]
+pub(crate) use darwin::{
+    build_private_on_apfs, manifest_on_apfs, publish_on_apfs, write_gitfile_on_apfs,
+};
+
 /// Where P lives: `<common>/ckpt-staging/<name>`, named with the
 /// operation's staging grammar (`.ckpt-wsnew-<ws>-<op>`,
 /// `.ckpt-restore-<ws>-<op>`), the same as its staging container S.
@@ -203,6 +212,11 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
         Err(why) => return Err(why),
     };
     write_file(dest, text.as_bytes())?;
+    filter_worktree_config(dest)
+}
+
+/// Unset `core.bare` and `core.worktree` in the copied `config.worktree`.
+fn filter_worktree_config(dest: &Path) -> Result<(), String> {
     let file = dest.to_string_lossy().into_owned();
     for key in ["core.bare", "core.worktree"] {
         let out = crate::git::run_raw(
@@ -235,11 +249,16 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
 /// `checkout.thresholdForParallelism` files sequential): about 2.5 times
 /// faster than one worker for a few thousand files on Windows, where every
 /// file create is costly.
+///
+/// `settings` are added to git's configuration for the checkout (on macOS,
+/// the destination volume's `core.ignoreCase`, which the caller reads from
+/// the tree it holds).
 pub(crate) fn checkout(
     common: &Path,
     private: &Path,
     tree: &Path,
     commit: &str,
+    settings: &[&str],
 ) -> Result<(), String> {
     let _ = common;
     let env: [(&str, &OsStr); 2] = [
@@ -257,14 +276,16 @@ pub(crate) fn checkout(
         &["config", "--get", "checkout.workers"],
     )
     .map_or(true, |out| out.code != 1);
-    let workers: &[&str] = if configured {
-        &[]
-    } else {
-        &["checkout.workers=0"]
-    };
+    let mut settings = settings.to_vec();
+    if !configured {
+        settings.push("checkout.workers=0");
+    }
+    if cfg!(target_os = "macos") {
+        settings.push("core.splitIndex=false");
+    }
     gitio::write_with(
         tree,
-        workers,
+        &settings,
         &env,
         None,
         &["read-tree", "-u", "--reset", commit],
@@ -381,7 +402,7 @@ pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, 
 /// Is `text` (a `locked` file's content) exactly `lock`, as ckpt writes it
 /// (`ckpt <nonce>\n`; git's `worktree lock --reason` writes no newline)?
 /// Nothing else is ckpt's: no other whitespace is forgiven.
-fn is_lock(text: &str, lock: &str) -> bool {
+pub(crate) fn is_lock(text: &str, lock: &str) -> bool {
     text.strip_suffix('\n')
         .map(|t| t.strip_suffix('\r').unwrap_or(t))
         .unwrap_or(text)
@@ -734,7 +755,7 @@ mod tests {
         .unwrap();
         let staging = r.base.join(".ckpt-s");
         std::fs::create_dir_all(staging.join("tree")).unwrap();
-        checkout(&r.common, &private, &staging.join("tree"), &r.head).unwrap();
+        checkout(&r.common, &private, &staging.join("tree"), &r.head, &[]).unwrap();
         assert_eq!(
             std::fs::read(staging.join("tree/a.txt")).unwrap(),
             b"a\r\n",

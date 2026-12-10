@@ -5,6 +5,8 @@ use super::*;
 /// Run a planned `ws new`. See the module docs.
 pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, CheckpointError> {
     let started = Instant::now();
+    #[cfg(target_os = "macos")]
+    let authority = darwin::Creation::preflight(registry, &plan)?;
     // One run per interrupted workspace: the lock first, then the record
     // as it is now (another run may have finished or abandoned it).
     let mut _held = None;
@@ -80,7 +82,11 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
     // A fresh run holds its own workspace's lock from before its intent is
     // written: an `--abandon` or `--continue` of the name meanwhile is busy.
     if _held.is_none() {
-        _held = Some(registry.create_lock(&record.workspace_id)?);
+        #[cfg(not(target_os = "macos"))]
+        let file = registry.create_lock(&record.workspace_id)?;
+        #[cfg(target_os = "macos")]
+        let file = authority.create_lock(&record.workspace_id)?;
+        _held = Some(file);
     }
     let mut run = Run {
         registry,
@@ -88,6 +94,8 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
         notes,
         plan,
         record,
+        #[cfg(target_os = "macos")]
+        darwin: Some(authority),
     };
     if let Method::Git { reason } = run.plan.method.clone() {
         run.notes.push(format!(
@@ -95,12 +103,28 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
         ));
         if !resumed {
             let t = Instant::now();
+            #[cfg(not(target_os = "macos"))]
             registry.begin_create(&run.record)?;
+            #[cfg(target_os = "macos")]
+            registry.locked("ws-new", || {
+                let authority = run.darwin();
+                authority.before_intent(registry, &run.plan)?;
+                registry.begin_create_locked_at(&run.record, &authority.store)
+            })?;
             run.timings.push(("intent", t.elapsed().as_millis() as u64));
             crash_point("ws-new:intent-recorded");
         }
     }
-    let mut report = run_new(&mut run, resumed, source)?;
+    let report = run_new(&mut run, resumed, source);
+    #[cfg(target_os = "macos")]
+    let report = report.map_err(|mut err| {
+        if !err.message.contains("recovery is unavailable on macOS") {
+            err.message.push_str(". ");
+            err.message.push_str(INTERRUPTED_ON_MACOS);
+        }
+        err
+    });
+    let mut report = report?;
     report.timings.push((
         "total",
         started.elapsed().as_millis() as u64 + run.plan.plan_ms,
@@ -256,6 +280,8 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         notes: Vec::new(),
         plan,
         record,
+        #[cfg(target_os = "macos")]
+        darwin: None,
     };
     let create = run.create().clone();
     let notes = abandon_run(&run)?;

@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{lexical_resolve, PlatformRootedDir, PublishOptions};
+use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 use checkpoint_gitread::{GitRepo, Limits, Oid, Reason, MODE_GITLINK, MODE_LINK};
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
@@ -96,12 +96,17 @@ use crate::registry::{
 use crate::restore::git::GitOutcome;
 use import::{GitTree, TreeVerdict};
 
+#[cfg(target_os = "macos")]
+mod darwin;
 mod execute;
 mod fast;
 mod flow;
 mod plan;
 mod slow;
 mod target;
+
+const INTERRUPTED_ON_MACOS: &str =
+    "Workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name.";
 
 pub(crate) use attrs::{checkout_transforms, AttrCheck};
 pub(crate) use execute::checkpoint_for;
@@ -353,9 +358,18 @@ struct Run<'r> {
     record: Record,
     timings: Vec<(&'static str, u64)>,
     notes: Vec<String>,
+    #[cfg(target_os = "macos")]
+    darwin: Option<darwin::Creation>,
 }
 
 impl Run<'_> {
+    fn store_authority(&self) -> Result<PlatformRootedDir, CheckpointError> {
+        #[cfg(target_os = "macos")]
+        return self.darwin().store.try_clone();
+        #[cfg(not(target_os = "macos"))]
+        PlatformRootedDir::open(self.registry.store())
+    }
+
     fn create(&self) -> &CreateInfo {
         self.record
             .create

@@ -61,7 +61,10 @@
 //!
 //! Any tracked name that is not UTF-8, and any file that cannot be looked
 //! at, refuses: no eligible file is ever skipped while the tree is called
-//! verified.
+//! verified. On macOS the APFS volume supplies the name rules, and each
+//! hashed or flushed path is opened below a held workspace directory,
+//! without following links or crossing a mount. The workspace, Git index
+//! and store bindings are checked again before recording success.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -69,8 +72,15 @@ use std::path::Path;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
+#[cfg(target_os = "macos")]
+mod darwin;
+mod files;
+
+use self::files::{directories, sync_directories, sync_files, Tree};
 use crate::git;
-use crate::registry::{liveness, now_iso, MarkerState, PathState, Record, Registry, STATE_READY};
+#[cfg(not(target_os = "macos"))]
+use crate::registry::{liveness, MarkerState, PathState};
+use crate::registry::{now_iso, Record, Registry, STATE_READY};
 
 /// What one `ws verify` run came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,45 +204,16 @@ fn handle_identity(file: &std::fs::File) -> std::io::Result<Identity> {
     })
 }
 
-/// A directory's identity: device and inode on Unix (where directories are
-/// synced); nothing on Windows, which has no directory fsync and whose file
-/// identities do not depend on the path.
-fn dir_identity(meta: &std::fs::Metadata) -> Option<Vec<i128>> {
-    if !meta.is_dir() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(vec![i128::from(meta.dev()), i128::from(meta.ino())])
-    }
-    #[cfg(not(unix))]
-    {
-        Some(Vec::new())
-    }
+/// Where git runs for this verification, and the settings it runs with.
+struct Git<'a> {
+    root: &'a Path,
+    config: &'static [&'static str],
 }
 
-/// Every directory holding one of `paths` (`""` is the root), with its
-/// identity now; `None` when one is not a directory (a link put in its
-/// place, say): the tree changed.
-fn directories(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Vec<i128>>> {
-    let mut dirs: BTreeSet<&str> = BTreeSet::new();
-    dirs.insert("");
-    for path in paths {
-        let mut rest = *path;
-        while let Some((parent, _)) = rest.rsplit_once('/') {
-            if !dirs.insert(parent) {
-                break;
-            }
-            rest = parent;
-        }
+impl Git<'_> {
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>, git::GitError> {
+        git::run_configured(self.root, self.config, args)
     }
-    dirs.into_iter()
-        .map(|dir| {
-            let meta = std::fs::symlink_metadata(root.join(dir)).ok()?;
-            Some((dir.to_string(), dir_identity(&meta)?))
-        })
-        .collect()
 }
 
 /// Check the tree of `record` (see the module docs).
@@ -259,24 +240,53 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         synced: 0,
         differs: Vec::new(),
     };
+    #[cfg(target_os = "macos")]
+    let (tree, store) = {
+        let tree = Tree::open(Path::new(&record.path))?;
+        let store = checkpoint_fs::PlatformRootedDir::open(registry.store())?;
+        checkpoint_store::init::require_apfs_store(&store)?;
+        (tree, store)
+    };
     if !needs {
         return Ok(outcome);
     }
-    let live = liveness(record);
-    if live.path != PathState::Ok || live.marker != MarkerState::Ok {
-        return Err(fail(
-            "ws/verify-not-here",
-            format!(
-                "the tree of workspace {} at {} is not there with its marker; nothing was checked",
-                record.name, record.path
-            ),
-            record,
-        ));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let live = liveness(record);
+        if live.path != PathState::Ok || live.marker != MarkerState::Ok {
+            return Err(fail(
+                "ws/verify-not-here",
+                format!(
+                    "the tree of workspace {} at {} is not there with its marker; nothing was checked",
+                    record.name, record.path
+                ),
+                record,
+            ));
+        }
     }
-    let root = Path::new(&record.path);
+    #[cfg(not(target_os = "macos"))]
+    let tree = Tree::open(Path::new(&record.path))?;
+    let root = tree.path();
+    // git compares names, and matches attribute patterns, under the
+    // workspace volume's case rule, as `ws new` checked the tree out.
+    let git = Git {
+        root,
+        config: tree.git_config(),
+    };
+    #[cfg(target_os = "macos")]
+    let witness = darwin::Witness::open(&tree, store, record)?;
 
-    let (entries, listing) = list_entries(root, record)?;
-    let changed = changed_paths(root, record)?;
+    let (entries, listing) = list_entries(&git, record)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::darwin::check_tree(tree.policy, entries.iter().map(|e| e.path.as_bytes()))?;
+        // Catch existing mounts or symlink parents even for entries Git
+        // would later classify as modified or unwatched.
+        for entry in &entries {
+            tree.root.metadata(&entry.path)?;
+        }
+    }
+    let changed = changed_paths(&git, record)?;
     let mut eligible: Vec<(String, String)> = Vec::new();
     for entry in &entries {
         // Regular files only, merged: a link is its target text and a
@@ -294,38 +304,39 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             outcome.modified += 1;
             continue;
         }
-        match std::fs::symlink_metadata(root.join(&entry.path)) {
-            Ok(meta) if meta.is_file() => eligible.push((entry.path.clone(), entry.blob.clone())),
-            // git would list a watched file that is gone or of another kind
-            // as changed: it changed after git looked.
-            Ok(_) => return Ok(changed_outcome(outcome)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(changed_outcome(outcome));
-            }
-            Err(err) => {
-                return Err(fail(
-                    "ws/verify-unreadable",
-                    format!(
-                        "{} in {} cannot be looked at ({err}); nothing was checked and the \
-                         workspace stays flagged",
-                        entry.path, record.path
-                    ),
-                    record,
-                ));
-            }
+        if !tree.is_regular(&entry.path).map_err(|why| {
+            fail(
+                "ws/verify-unreadable",
+                format!(
+                    "{} in {} cannot be looked at ({why}); the workspace stays flagged",
+                    entry.path, record.path
+                ),
+                record,
+            )
+        })? {
+            // Git would list this file as changed if it were absent or of
+            // another kind. It changed after Git looked.
+            return Ok(changed_outcome(outcome));
         }
+        eligible.push((entry.path.clone(), entry.blob.clone()));
     }
 
     // The directories holding the files, before any is read: the sync and
     // the last look must reach these same ones.
     let paths: Vec<&str> = eligible.iter().map(|(path, _)| path.as_str()).collect();
-    let Some(dirs) = directories(root, &paths) else {
+    let Some(dirs) = directories(&tree, &paths) else {
         return Ok(changed_outcome(outcome));
     };
-    let rules = conversions(root, record, &paths)?;
+    let rules = conversions(&git, record, &paths)?;
 
     checkpoint_format::seam::pause_point("ws-verify:listed-before-hash");
-    let Some(hashed) = hash_files(root, record, &eligible, &rules)? else {
+    #[cfg(target_os = "macos")]
+    if witness.check(&tree, registry, record).is_err()
+        || directories(&tree, &paths).as_ref() != Some(&dirs)
+    {
+        return Ok(changed_outcome(outcome));
+    }
+    let Some(hashed) = hash_files(&tree, &git, record, &eligible, &rules)? else {
         return Ok(changed_outcome(outcome));
     };
     outcome.checked = hashed.len() as u64;
@@ -338,14 +349,14 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     if !mismatched.is_empty() {
         // A file edited while it was being hashed changes its stat, and git
         // sees it now: that is an edit, not a difference to report.
-        let changed_now = changed_paths(root, record)?;
+        let changed_now = changed_paths(&git, record)?;
         let (edited, differs): (Vec<String>, Vec<String>) = mismatched
             .into_iter()
             .partition(|path| changed_now.contains(path));
         outcome.modified += edited.len() as u64;
         // Compared against an index that moved since (a blob staged): the
         // comparison means nothing.
-        if differs.is_empty() || list_entries(root, record)?.1 != listing {
+        if differs.is_empty() || list_entries(&git, record)?.1 != listing {
             return Ok(changed_outcome(outcome));
         }
         outcome.differs = differs;
@@ -354,14 +365,20 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     }
 
     checkpoint_format::seam::pause_point("ws-verify:hashed-before-sync");
+    #[cfg(target_os = "macos")]
+    if witness.check(&tree, registry, record).is_err()
+        || directories(&tree, &paths).as_ref() != Some(&dirs)
+    {
+        return Ok(changed_outcome(outcome));
+    }
     // Each handle synced must be the file (and directory) checked: a path
     // that leads elsewhere now (a directory swapped for a link) is a change.
-    let Some(synced) = sync_files(root, record, &candidates)? else {
+    let Some(synced) = sync_files(&tree, record, &candidates)? else {
         return Ok(changed_outcome(outcome));
     };
     outcome.synced = synced;
     checkpoint_format::seam::pause_point("ws-verify:files-synced-before-dirs");
-    if !sync_directories(root, record, &dirs)? {
+    if !sync_directories(&tree, record, &dirs)? {
         return Ok(changed_outcome(outcome));
     }
     checkpoint_format::seam::pause_point("ws-verify:synced-before-recheck");
@@ -370,24 +387,33 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     // was read: a file written or replaced since, a directory swapped, an
     // index entry staged, added or made watched or unwatched since, and
     // nothing is recorded.
-    if directories(root, &paths).as_ref() != Some(&dirs) {
+    if directories(&tree, &paths).as_ref() != Some(&dirs) {
         return Ok(changed_outcome(outcome));
     }
-    for checked in &candidates {
-        let now = checkpoint_fs::open_regular_nofollow(&root.join(&checked.path), false)
-            .ok()
-            .flatten()
-            .and_then(|file| handle_identity(&file).ok());
-        if now.as_ref() != Some(&checked.identity) {
-            return Ok(changed_outcome(outcome));
+    if candidates.iter().any(|file| !tree.still_matches(file)) {
+        return Ok(changed_outcome(outcome));
+    }
+    #[cfg(target_os = "macos")]
+    if witness.check(&tree, registry, record).is_err() {
+        return Ok(changed_outcome(outcome));
+    }
+    if list_entries(&git, record)?.1 != listing || conversions(&git, record, &paths)? != rules {
+        return Ok(changed_outcome(outcome));
+    }
+    let mark = |current: &mut Record| {
+        #[cfg(target_os = "macos")]
+        {
+            witness.check(&tree, registry, record)?;
+            if directories(&tree, &paths).as_ref() != Some(&dirs)
+                || candidates.iter().any(|file| !tree.still_matches(file))
+            {
+                return Err(darwin::changed(record));
+            }
         }
-    }
-    if list_entries(root, record)?.1 != listing || conversions(root, record, &paths)? != rules {
-        return Ok(changed_outcome(outcome));
-    }
-
-    let (updated, ()) = registry.update("ws verify", &record.workspace_id, |current| {
-        if current.state != STATE_READY || current.marker_nonce != record.marker_nonce {
+        if current.state != STATE_READY
+            || current.marker_nonce != record.marker_nonce
+            || current.path != record.path
+        {
             return Err(fail(
                 "ws/verify-changed",
                 format!(
@@ -402,7 +428,13 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             create.tree_verified_at = Some(now_iso());
         }
         Ok(())
-    })?;
+    };
+    // On macOS, through the store directory held since the start.
+    #[cfg(target_os = "macos")]
+    let (updated, ()) =
+        registry.update_at(witness.store(), "ws verify", &record.workspace_id, mark)?;
+    #[cfg(not(target_os = "macos"))]
+    let (updated, ()) = registry.update("ws verify", &record.workspace_id, mark)?;
     outcome.record = updated;
     outcome.action = VerifyAction::Verified;
     Ok(outcome)
@@ -417,8 +449,9 @@ fn changed_outcome(mut outcome: VerifyOutcome) -> VerifyOutcome {
 /// Every entry of `git ls-files -z -s -v`: `<tag> <mode> <blob> <stage>\t<path>`,
 /// and the listing as git printed it (compared whole at the end). A name
 /// that is not UTF-8 refuses: it is never skipped.
-fn list_entries(root: &Path, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), CheckpointError> {
-    let listed = git::run(root, &["ls-files", "-z", "-s", "-v"])
+fn list_entries(git: &Git<'_>, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), CheckpointError> {
+    let listed = git
+        .run(&["ls-files", "-z", "-s", "-v"])
         .map_err(|e| git_failed(record, "`git ls-files`", &e))?;
     let mut entries = Vec::new();
     for raw in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -451,8 +484,13 @@ fn list_entries(root: &Path, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), C
 }
 
 /// The tracked paths whose stat git sees as changed from the index.
-fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, CheckpointError> {
-    let out = git::run(root, &["diff-files", "-z", "--name-only"])
+fn changed_paths(git: &Git<'_>, record: &Record) -> Result<BTreeSet<String>, CheckpointError> {
+    #[cfg(target_os = "macos")]
+    let args = &["diff-files", "-z", "--name-only", "--ignore-submodules=all"][..];
+    #[cfg(not(target_os = "macos"))]
+    let args = &["diff-files", "-z", "--name-only"][..];
+    let out = git
+        .run(args)
         .map_err(|e| git_failed(record, "`git diff-files`", &e))?;
     Ok(git::parse_nul_paths(&out).into_iter().collect())
 }
@@ -468,14 +506,17 @@ fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, Check
 /// changed or went away while it was read.
 #[allow(clippy::type_complexity)]
 fn hash_files(
-    root: &Path,
+    tree: &Tree<'_>,
+    repo: &Git<'_>,
     record: &Record,
     files: &[(String, String)],
     rules: &Conversions,
 ) -> Result<Option<Vec<(Checked, bool)>>, CheckpointError> {
     use std::io::{Read, Seek};
     const THREADS: usize = 8;
-    let sha1 = git::run(root, &["rev-parse", "--show-object-format"])
+    let root = tree.path();
+    let sha1 = repo
+        .run(&["rev-parse", "--show-object-format"])
         .map(|out| String::from_utf8_lossy(&out).trim() == "sha1")
         .unwrap_or(false);
     let unreadable = |rel: &str, why: String| {
@@ -491,10 +532,10 @@ fn hash_files(
     };
     // `Ok(None)`: the file changed or went away while it was read.
     let hash_one = |rel: &str, blob: &str| -> Result<Option<(Identity, bool)>, CheckpointError> {
-        let mut file = match checkpoint_fs::open_regular_nofollow(&root.join(rel), false) {
+        let mut file = match tree.file(rel, false) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(None),
-            Err(err) => return Err(unreadable(rel, err.to_string())),
+            Err(why) => return Err(unreadable(rel, why)),
         };
         let before = handle_identity(&file).map_err(|e| unreadable(rel, e.to_string()))?;
         let meta = file
@@ -551,7 +592,7 @@ fn hash_files(
         let git_hash = |bytes: Vec<u8>, how: &str| -> Result<String, CheckpointError> {
             let out = git::run_raw(
                 root,
-                &[],
+                repo.config,
                 &[],
                 None,
                 Some(bytes),
@@ -644,12 +685,12 @@ struct Conversions {
 /// (it keeps CRLF it finds in the index), and bytes without one pass
 /// unchanged, so a raw match is git's.
 fn conversions(
-    root: &Path,
+    git: &Git<'_>,
     record: &Record,
     paths: &[&str],
 ) -> Result<Conversions, CheckpointError> {
     let ask = |input: Option<Vec<u8>>, args: &[&str], what: &str, ok: &[i32]| {
-        let out = git::run_raw(root, &[], &[], None, input, args)
+        let out = git::run_raw(git.root, git.config, &[], None, input, args)
             .map_err(|e| git_failed(record, what, &e))?;
         if !ok.contains(&out.code) {
             return Err(git_failed(
@@ -746,7 +787,7 @@ fn conversions(
             })
         })
         .collect();
-    let resolved = eol_actions(root, record, &ambiguous)?;
+    let resolved = eol_actions(git, record, &ambiguous)?;
     for (path, action) in &resolved {
         fingerprint.extend_from_slice(path.as_bytes());
         fingerprint.push(0);
@@ -796,7 +837,7 @@ fn conversions(
 /// column of `git ls-files --eol`: `-text`, `text eol=lf`, `text=auto`, or
 /// empty for none), asked in batches small enough for any command line.
 fn eol_actions(
-    root: &Path,
+    git: &Git<'_>,
     record: &Record,
     paths: &[&str],
 ) -> Result<BTreeMap<String, String>, CheckpointError> {
@@ -813,8 +854,9 @@ fn eol_actions(
         rest = more;
         let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--eol", "--"];
         args.extend_from_slice(batch);
-        let out =
-            git::run(root, &args).map_err(|e| git_failed(record, "`git ls-files --eol`", &e))?;
+        let out = git
+            .run(&args)
+            .map_err(|e| git_failed(record, "`git ls-files --eol`", &e))?;
         for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             let text = String::from_utf8_lossy(entry);
             let Some((columns, path)) = text.split_once('\t') else {
@@ -827,120 +869,4 @@ fn eol_actions(
         }
     }
     Ok(actions)
-}
-
-fn not_durable(record: &Record, rel: &str, why: String) -> CheckpointError {
-    fail(
-        "ws/verify-not-durable",
-        format!(
-            "{rel} in {} could not be made durable ({why}); the workspace stays flagged: run \
-             `ckpt ws verify` again",
-            record.path
-        ),
-        record,
-    )
-}
-
-/// Make the bytes of every checked file durable, a few at a time, with
-/// writeback started for all of them first. Never a filesystem-wide sync.
-/// Plain opens that do not follow a link in the last component, not the
-/// rooted walk (which refuses names git tracks fine on Linux, a `:` in a
-/// component), each bound to what was checked: the handle's own identity must be the checked file's, or the
-/// path leads elsewhere now and `None` says the tree changed.
-fn sync_files(
-    root: &Path,
-    record: &Record,
-    files: &[Checked],
-) -> Result<Option<u64>, CheckpointError> {
-    const THREADS: usize = 8;
-    let open = |checked: &Checked| -> Result<Option<std::fs::File>, CheckpointError> {
-        let rel = checked.path.as_str();
-        // Windows flushes a file only through a handle that may write.
-        let Some(file) = checkpoint_fs::open_regular_nofollow(&root.join(rel), cfg!(windows))
-            .map_err(|e| not_durable(record, rel, e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let now = handle_identity(&file).map_err(|e| not_durable(record, rel, e.to_string()))?;
-        Ok((now == checked.identity).then_some(file))
-    };
-    for checked in files {
-        match open(checked)? {
-            Some(file) => checkpoint_fs::start_writeback(&file),
-            None => return Ok(None),
-        }
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failed: std::sync::Mutex<Option<CheckpointError>> = std::sync::Mutex::new(None);
-    let moved = std::sync::atomic::AtomicBool::new(false);
-    let synced = std::sync::atomic::AtomicU64::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..THREADS.min(files.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let Some(checked) = files.get(i) else { break };
-                let done = open(checked).and_then(|file| match file {
-                    Some(file) => file
-                        .sync_data()
-                        .map(|()| true)
-                        .map_err(|e| not_durable(record, &checked.path, e.to_string())),
-                    None => Ok(false),
-                });
-                match done {
-                    Ok(true) => {
-                        synced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    Ok(false) => {
-                        moved.store(true, std::sync::atomic::Ordering::SeqCst);
-                        break;
-                    }
-                    Err(err) => {
-                        let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.get_or_insert(err);
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    if let Some(err) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        return Err(err);
-    }
-    if moved.into_inner() {
-        return Ok(None);
-    }
-    Ok(Some(synced.into_inner()))
-}
-
-/// fsync every directory in `dirs` through a handle that must be the
-/// directory recorded (`false`: one is not, the tree changed). Unix only:
-/// Windows has no directory fsync.
-fn sync_directories(
-    root: &Path,
-    record: &Record,
-    dirs: &BTreeMap<String, Vec<i128>>,
-) -> Result<bool, CheckpointError> {
-    if !cfg!(unix) {
-        return Ok(true);
-    }
-    for (dir, expected) in dirs {
-        let shown = if dir.is_empty() { "." } else { dir.as_str() };
-        #[cfg(unix)]
-        let opened = checkpoint_fs::open_directory_nofollow(&root.join(dir));
-        #[cfg(not(unix))]
-        let opened = std::fs::File::open(root.join(dir)).map(Some);
-        let Some(handle) = opened.map_err(|e| not_durable(record, shown, e.to_string()))? else {
-            return Ok(false);
-        };
-        let meta = handle
-            .metadata()
-            .map_err(|e| not_durable(record, shown, e.to_string()))?;
-        if dir_identity(&meta).as_ref() != Some(expected) {
-            return Ok(false);
-        }
-        handle
-            .sync_all()
-            .map_err(|e| not_durable(record, shown, e.to_string()))?;
-    }
-    Ok(true)
 }

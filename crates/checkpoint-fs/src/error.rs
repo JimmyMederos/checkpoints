@@ -80,11 +80,26 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
     if op == "readlink" && err.kind() == std::io::ErrorKind::Unsupported {
         return link_unsupported(path);
     }
-    CheckpointError::io(
-        err,
-        format!("{op} failed for {path:?}"),
-        JsonObject::from([("op", JsonValue::from(op)), ("path", JsonValue::from(path))]),
-    )
+    let mut detail =
+        JsonObject::from([("op", JsonValue::from(op)), ("path", JsonValue::from(path))]);
+    // An OS error keeps its meaning in the errno code. An error built with a
+    // message of its own (an injected fault, a backend's explanation) has no
+    // errno to carry it, so the message and the detail keep that text.
+    let message = match err
+        .raw_os_error()
+        .is_none()
+        .then(|| err.get_ref())
+        .flatten()
+    {
+        Some(cause) => {
+            let cause = cause.to_string();
+            let message = format!("{op} failed for {path:?}: {cause}");
+            detail.set("cause", JsonValue::from(cause));
+            message
+        }
+        None => format!("{op} failed for {path:?}"),
+    };
+    CheckpointError::io(err, message, detail)
 }
 
 /// `fs/link-unsupported` — the path is a symbolic link, junction or other
@@ -146,4 +161,32 @@ pub fn platform_unavailable(operation: &'static str) -> CheckpointError {
         format!("{operation}: ckpt cannot do this safely on this platform yet (there is no filesystem backend that guarantees it stays inside the directory)"),
         JsonObject::from([("operation", JsonValue::from(operation))]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_keeps_a_cause_only_an_error_of_its_own_carries() {
+        let err = io(std::io::Error::other("injected fault"), "sync dir", "src");
+        assert_eq!(err.message, "sync dir failed for \"src\": injected fault");
+        assert_eq!(
+            err.detail.get("cause").and_then(JsonValue::as_str),
+            Some("injected fault")
+        );
+        // An OS error's meaning is its errno code; the message is unchanged.
+        // Raw error 5 is EIO on Unix and ERROR_ACCESS_DENIED on Windows.
+        let (raw, code) = if cfg!(windows) {
+            (5, "EACCES")
+        } else {
+            (5, "EIO")
+        };
+        let err = io(std::io::Error::from_raw_os_error(raw), "sync dir", "src");
+        assert_eq!(err.code, code);
+        assert_eq!(err.message, "sync dir failed for \"src\"");
+        assert!(err.detail.get("cause").is_none());
+        let err = io(std::io::ErrorKind::NotFound.into(), "open", "x");
+        assert_eq!(err.message, "open failed for \"x\"");
+    }
 }

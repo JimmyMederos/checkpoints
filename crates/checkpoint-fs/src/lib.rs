@@ -62,7 +62,9 @@ pub(crate) fn rewrite_listing(entries: Vec<DirEntryInfo>) -> Vec<DirEntryInfo> {
     entries
 }
 
-pub(crate) fn sync_regular_file(file: &std::fs::File) -> std::io::Result<()> {
+/// Flush a held regular file through the platform's durability barrier.
+/// Rust's `sync_all` uses `F_FULLFSYNC` on macOS.
+pub fn sync_regular_file(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(all(target_os = "macos", feature = "test-directory-sync"))]
     directory_sync_test::before_file_sync(file)?;
     file.sync_all()

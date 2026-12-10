@@ -457,6 +457,11 @@ pub const PAUSE_POINTS: &[&str] = &[
     // Darwin status pauses after listing and after inspecting an ignored child.
     "ws-status:ignored-listed-before-stat",
     "ws-status:ignored-child-before-open",
+    // Darwin `ws new`: P made but empty; S/tree made, before git checks it
+    // out; the tree staged, before anything is published.
+    "ws-new:darwin-private-made",
+    "ws-new:darwin-before-checkout",
+    "ws-new:darwin-staged-before-publication",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last
@@ -591,6 +596,14 @@ pub const APFS_RESTORE_PAUSE_POINTS: &[&str] =
 pub const WS_STATUS_PAUSE_POINTS: &[&str] = &[
     "ws-status:ignored-listed-before-stat",
     "ws-status:ignored-child-before-open",
+];
+
+/// The private checkout races, proven in `checkpoint-cli/tests/macos_ws_new.rs`
+/// and `checkpoint-cli/tests/macos_ws_new_races.rs`.
+pub const DARWIN_WS_NEW_PAUSE_POINTS: &[&str] = &[
+    "ws-new:darwin-private-made",
+    "ws-new:darwin-before-checkout",
+    "ws-new:darwin-staged-before-publication",
 ];
 
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two

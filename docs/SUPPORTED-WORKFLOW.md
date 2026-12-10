@@ -17,11 +17,20 @@ containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
 (APFS, experimental) `init`, `save`, `load`, `restore-files`,
 `undo`, `redo`, `fork`, `delete`, `overwrite`, `gc`, the reading
-commands, `ws status`, `ws list` with optional `--status`, `ws path <name|id>`
-and `ws release` with optional
-`--undo` run. Store writes and restore destinations require APFS. A project
-on exFAT can be saved to an APFS store. Other commands and workspace modes
-refuse with `cli/unsupported-on-macos`.
+commands, `ws status`, `ws list` with optional `--status`, `ws path <name|id>`,
+`ws release` with optional `--undo`, fresh `ws new`, and `ws verify` run.
+Store writes and restore destinations require APFS. A project on exFAT can
+be saved to an APFS store. Other commands and workspace modes refuse with
+`cli/unsupported-on-macos`.
+
+For a fresh workspace on macOS, run `ckpt ws new agent` in the Git project.
+The destination, registry, and Git common directory each need APFS. The
+default checkout is unsynced and appears as `restart_unknown` in
+`ckpt ws list --json`. Run `ckpt ws verify agent` to check the files Git
+watches and calls unmodified, flush them, and clear the warning. Configured
+Git clean or process filters may run and write. If creation stops before it
+finishes, keep its artifacts and use another workspace name. The
+interrupted name stays reserved.
 
 ## Limits
 

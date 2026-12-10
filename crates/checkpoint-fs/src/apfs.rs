@@ -20,6 +20,29 @@ pub fn measure_comparison_keys<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     (result, after - before)
 }
 
+/// The filesystem name in a `statfs` answer.
+#[cfg(target_os = "macos")]
+pub(crate) fn fstypename(stat: &rustix::fs::StatFs) -> String {
+    let bytes: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The filesystem name for `path`, read by path (`statfs`) without opening
+/// the directory, which needs only search permission on the way there. It
+/// only explains a refusal for a directory that cannot be held: it grants
+/// nothing, and a held directory's type comes from its own descriptor.
+#[cfg(target_os = "macos")]
+pub fn filesystem_type_at(path: &Path) -> std::io::Result<String> {
+    let stat =
+        rustix::io::retry_on_intr(|| rustix::fs::statfs(path)).map_err(std::io::Error::from)?;
+    Ok(fstypename(&stat))
+}
+
 /// APFS name rules witnessed from a directory handle. An inconclusive case
 /// query uses the case-insensitive comparison.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

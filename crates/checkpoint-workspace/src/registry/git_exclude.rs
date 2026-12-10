@@ -6,6 +6,8 @@ use checkpoint_fs::PlatformRootedDir;
 use super::MARKER_FILE;
 
 const EXCLUDE: &str = "info/exclude";
+/// The most of `info/exclude` read to look for the marker line.
+const EXCLUDE_LIMIT: u64 = 1 << 20;
 
 #[cfg(all(test, unix))]
 thread_local! {
@@ -41,31 +43,65 @@ fn append_marker(tree: &Path) -> Option<()> {
     }
     let admin = tree.join(path.parent()?.parent()?);
     let root = PlatformRootedDir::open(&admin).ok()?;
-    let mut file = match root.open_append_lock_file(EXCLUDE).ok()? {
+    append_marker_at(&root, false).ok()
+}
+
+/// Add the marker line to `info/exclude` below the Git directory `root`
+/// holds, unless a line already names it. The check and the append run under
+/// the file's lock, through one append handle, and the file's bytes are
+/// compared as bytes: it may hold any encoding. A file with more than one
+/// link is left alone. `durable`: wait for the lock instead of giving up, and
+/// sync the line once it is written.
+pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Result<(), String> {
+    let why = |err: checkpoint_format::CheckpointError| err.to_string();
+    let mut created = false;
+    let mut file = match root.open_append_lock_file(EXCLUDE).map_err(why)? {
         Some(file) => file,
         None => {
-            root.ensure_dir_all("info").ok()?;
-            root.create_lock_file(EXCLUDE).ok()?;
-            root.open_append_lock_file(EXCLUDE).ok()??
+            root.ensure_dir_all("info").map_err(why)?;
+            created = root.create_lock_file(EXCLUDE).map_err(why)?;
+            root.open_append_lock_file(EXCLUDE)
+                .map_err(why)?
+                .ok_or_else(|| format!("{EXCLUDE} disappeared"))?
         }
     };
+    // A file made here is durable by name whatever comes next (another
+    // writer may add the marker first).
+    if durable && created {
+        root.sync_directory("info").map_err(why)?;
+    }
     // Linked worktrees and separate stores can update this same file.
     // Check and append while holding its lock, through the same handle.
-    file.try_lock().ok()?;
+    if durable {
+        file.lock()
+    } else {
+        file.try_lock().map_err(std::io::Error::from)
+    }
+    .map_err(|err| format!("locking {EXCLUDE}: {err}"))?;
     let mut current = Vec::new();
-    file.read_to_end(&mut current).ok()?;
+    (&mut file)
+        .take(EXCLUDE_LIMIT + 1)
+        .read_to_end(&mut current)
+        .map_err(|err| format!("reading {EXCLUDE}: {err}"))?;
+    if current.len() as u64 > EXCLUDE_LIMIT {
+        return Err(format!("{EXCLUDE} is larger than {EXCLUDE_LIMIT} bytes"));
+    }
     if current.split(|&b| b == b'\n').any(|line| {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         line.strip_prefix(MARKER_FILE.as_bytes())
             .is_some_and(|trailing| trailing.iter().all(|&b| b == b' '))
     }) {
-        return Some(());
+        return Ok(());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if file.metadata().ok()?.nlink() != 1 {
-            return None;
+        let links = file
+            .metadata()
+            .map_err(|err| format!("reading {EXCLUDE}: {err}"))?
+            .nlink();
+        if links != 1 {
+            return Err(format!("{EXCLUDE} has {links} links"));
         }
     }
     let newline: &[u8] = match current.iter().rposition(|&b| b == b'\n') {
@@ -80,5 +116,15 @@ fn append_marker(tree: &Path) -> Option<()> {
     // Other Git processes need not take our lock. The append handle places
     // this single write after any bytes they added since our read. The leading
     // newline separates our entry even if those bytes did not end a line.
-    (file.write(&suffix).ok()? == suffix.len()).then_some(())
+    match file.write(&suffix) {
+        Ok(n) if n == suffix.len() => {}
+        Ok(n) => return Err(format!("appending to {EXCLUDE}: wrote {n} bytes")),
+        Err(err) => return Err(format!("appending to {EXCLUDE}: {err}")),
+    }
+    if durable {
+        // `F_FULLFSYNC` on macOS.
+        checkpoint_fs::sync_regular_file(&file)
+            .map_err(|err| format!("syncing {EXCLUDE}: {err}"))?;
+    }
+    Ok(())
 }

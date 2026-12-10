@@ -38,6 +38,8 @@
 pub mod activity;
 pub mod classify;
 pub mod create;
+#[cfg(target_os = "macos")]
+mod darwin;
 pub mod git;
 mod git_metadata;
 pub mod observe;
