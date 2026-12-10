@@ -123,7 +123,7 @@ mod directory_entries;
 mod process;
 #[path = "windows_impl/root.rs"]
 mod root;
-pub use process::{process_probe, ProcessProbe};
+pub use process::{process_probe, windows_machine_guid, windows_uptime_ms, ProcessProbe};
 
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // Safety: all fields allow zero, even for partial results, and the caller holds the handle.
