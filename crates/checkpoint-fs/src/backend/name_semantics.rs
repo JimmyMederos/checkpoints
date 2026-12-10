@@ -85,6 +85,14 @@ impl NameSemantics {
         self.case_insensitive || self.ntfs_names || self.uncertain || self.may_fold_case
     }
 
+    /// True only when the directory is PROVEN to fold case — never when it is
+    /// merely `uncertain` (9p, NFS, `STRICTEST` fallback) or `may_fold_case`
+    /// (empty/numeric overlayfs, XFS, ZFS). Deletes and outcome verification
+    /// may fold only where this is true.
+    pub fn is_proven_case_insensitive(self) -> bool {
+        self.case_insensitive && !self.uncertain
+    }
+
     /// Refuse names that may be aliases of other names (8.3 shapes, a
     /// trailing dot or space): where Win32 rules apply or might.
     pub fn refuses_aliases(self) -> bool {
@@ -149,13 +157,23 @@ impl NameSemantics {
     /// ramfs): with the flag
     /// clear, a directory there is exact.
     pub fn linux_type_folds_only_by_flag(f_type: u32) -> bool {
+        Self::linux_type_supports_per_dir_casefold(f_type)
+            || matches!(
+                f_type,
+                0x9123_683E // BTRFS_SUPER_MAGIC
+                | 0x8584_58F6 // RAMFS_MAGIC
+            )
+    }
+
+    /// Known POSIX types on Linux where individual directories carry an
+    /// independent `FS_CASEFOLD_FL` (`+F` / `-F`) flag (so a `+F` subdir can
+    /// sit under a CS root and a `-F` subdir can sit under a `+F` parent).
+    pub fn linux_type_supports_per_dir_casefold(f_type: u32) -> bool {
         matches!(
             f_type,
             0xEF53 // EXT2/3/4_SUPER_MAGIC
             | 0xF2F5_2010 // F2FS_SUPER_MAGIC
-            | 0x9123_683E // BTRFS_SUPER_MAGIC
             | 0x0102_1994 // TMPFS_MAGIC
-            | 0x8584_58F6 // RAMFS_MAGIC
             | 0xCA45_1A4E // BCACHEFS_SUPER_MAGIC
         )
     }
@@ -193,6 +211,20 @@ fn linux_name_probe_preserves_positive_evidence_after_a_flags_error() {
             assert!(unknown.may_fold_case);
             assert!(!unknown.refuses_aliases());
         }
+    }
+    // Every other error (a seccomp ENOSYS, EPERM, EACCES, EIO, EINVAL) is
+    // "cannot tell": it folds the boundaries, and on a per-directory
+    // casefold filesystem the restore refuses (casefold_guard, #136).
+    for unknown in [
+        Errno::PERM,
+        Errno::ACCESS,
+        Errno::NOSYS,
+        Errno::IO,
+        Errno::INVAL,
+    ] {
+        let semantics = NameSemantics::for_linux_directory(Err(unknown), false, || None);
+        assert!(semantics.folds_boundaries(), "{unknown:?}");
+        assert!(semantics.may_fold_case, "{unknown:?}");
     }
     for unsupported in [Errno::NOTTY, Errno::OPNOTSUPP] {
         assert_eq!(

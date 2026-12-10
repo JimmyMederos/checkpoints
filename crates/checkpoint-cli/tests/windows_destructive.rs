@@ -122,14 +122,11 @@ fn take_never_writes_through_a_junction_that_replaced_a_directory() {
     assert_eq!(names(&outside), ["a.txt"]);
 }
 
-/// A junction that `.ckptignore` names (a typical build-output link). `save`
-/// skips it. `diff`, `load`, `take` and `restore-files` observe the whole tree
-/// and refuse while it is there, ignored or not, and the hint says exactly
-/// that (it used to name only load and restore-files). Nothing is followed or
-/// written. Checked for a junction at the top level and one inside an ignored
-/// directory.
+/// An ignored junction is skipped by save. A restore that reaches the
+/// junction during observation refuses before writing. A take of a sibling
+/// file can still put back that file.
 #[test]
-fn an_ignored_junction_lets_save_through_and_the_hint_names_every_verb_that_still_refuses() {
+fn an_ignored_junction_allows_save_and_a_take_that_selects_a_sibling() {
     for (tag, ignore, junction_at) in [
         ("top", "jn\n", "jn"),
         ("in-ignored-dir", "build/\n", "build/jn"),
@@ -138,39 +135,62 @@ fn an_ignored_junction_lets_save_through_and_the_hint_names_every_verb_that_stil
         let outside = scratch.path("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("sentinel.txt"), "OUTSIDE").unwrap();
-        let project = scratch.path("proj");
-        std::fs::create_dir_all(project.join("build")).unwrap();
-        std::fs::write(project.join("a.txt"), "one").unwrap();
-        std::fs::write(project.join(".ckptignore"), ignore).unwrap();
-        must_succeed(ckpt(&project, &["init"]));
+        // Keep a checkpoint that names a file beneath the future junction so
+        // the reverse selectors pass manifest validation and reach the walk.
+        let below_junction = format!("{junction_at}/saved.txt");
+        let project = project_with(
+            &scratch,
+            "proj",
+            &[("a.txt", "one"), (&below_junction, "checkpoint bytes")],
+        );
+        must_succeed(ckpt(
+            &project,
+            &["fork", "main", "before-junction", "--yes"],
+        ));
         let link = junction_at
             .split('/')
             .fold(project.clone(), |path, part| path.join(part));
+        std::fs::remove_file(project.join(&below_junction)).unwrap();
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::write(project.join(".ckptignore"), ignore).unwrap();
         scratch.junction(&link, &outside);
+        let junction_target = std::fs::read_link(&link).unwrap();
+        let assert_junction_unchanged = || {
+            assert_eq!(std::fs::read_link(&link).unwrap(), junction_target, "{tag}");
+            assert_eq!(read(outside.join("sentinel.txt")), "OUTSIDE", "{tag}");
+            assert_eq!(names(&outside), ["sentinel.txt"], "{tag}");
+        };
 
         // save skips what the ignore file names.
         must_succeed(ckpt(&project, &["save", "-m", "with an ignored junction"]));
         std::fs::write(project.join("a.txt"), "two").unwrap();
 
-        for args in [
-            vec!["diff", "main"],
-            vec!["load", "main", "--yes", "--confirm-unusual"],
-            vec!["take", "main", "--yes", "--", "a.txt"],
-            vec!["restore-files", "main", "--yes", "--confirm-unusual"],
-        ] {
-            let out = ckpt(&project, &args);
+        let heads = names(&project.join(".checkpoints/heads"));
+        let assert_refusal = |args: &[&str], code: &str| {
+            let out = ckpt(&project, args);
             assert_eq!(out.code, 1, "{tag} {args:?}\n{}", out.text());
-            assert!(
-                out.stderr.contains("fs/link-unsupported"),
-                "{tag} {args:?}\n{}",
-                out.text()
-            );
+            assert!(out.stderr.contains(code), "{tag} {args:?}\n{}", out.text());
             assert_eq!(read(project.join("a.txt")), "two", "{tag} {args:?}");
-            assert_eq!(read(outside.join("sentinel.txt")), "OUTSIDE");
-            assert_eq!(names(&outside), ["sentinel.txt"]);
+            assert_eq!(names(&project.join(".checkpoints/heads")), heads);
+            assert_junction_unchanged();
+            out
+        };
+        let diff = assert_refusal(&["diff", "main"], "fs/link-unsupported");
+        for args in [
+            &["load", "main", "--yes", "--confirm-unusual"][..],
+            &["restore-files", "main", "--yes", "--confirm-unusual"],
+            &["take", "main", "--yes", "--", "."],
+        ] {
+            assert_refusal(args, "fs/link-unsupported");
         }
-        // The hint (shown by `diff`) is the true one.
-        let diff = ckpt(&project, &["diff", "main"]);
+        assert_refusal(&["take", "main", "--yes"], "take/no-paths");
+        for path in [junction_at, below_junction.as_str()] {
+            let out = assert_refusal(
+                &["take", "before-junction", "--yes", "--", "a.txt", path],
+                "fs/link-unsupported",
+            );
+            assert!(out.stderr.contains(junction_at), "{tag}\n{}", out.text());
+        }
         for verb in ["`save`", "`diff`", "`load`", "`take`", "`restore-files`"] {
             assert!(
                 diff.stderr.contains(verb),
@@ -178,8 +198,89 @@ fn an_ignored_junction_lets_save_through_and_the_hint_names_every_verb_that_stil
                 diff.text()
             );
         }
-        assert!(diff.stderr.contains("ignored or not"), "{}", diff.text());
+        assert!(
+            diff.stderr.contains(
+                "`take` refuses when the selection includes the link or a path beneath it"
+            ),
+            "{}",
+            diff.text()
+        );
+
+        must_succeed(ckpt(&project, &["take", "main", "--yes", "--", "a.txt"]));
+        assert_eq!(read(project.join("a.txt")), "one", "{tag}");
+        assert_junction_unchanged();
     }
+}
+
+#[test]
+fn a_scoped_take_records_its_selector_and_rescues_the_listed_directory_spelling() {
+    use checkpoint_format::RecordId;
+    use checkpoint_history::heads::HeadStoreReader;
+    use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
+    use checkpoint_history::records::RecordStoreReader;
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_store::Publisher;
+
+    let scratch = Scratch::new("rescue-selectors");
+    let project = project_with(
+        &scratch,
+        "proj",
+        &[
+            ("Dir/a.txt", "checkpoint a"),
+            ("Dir/b.txt", "checkpoint b"),
+            ("outside.txt", "outside"),
+        ],
+    );
+    std::fs::rename(project.join("Dir"), project.join("moving")).unwrap();
+    std::fs::rename(project.join("moving"), project.join("dir")).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(project.join("dir").join(name), format!("local {name}")).unwrap();
+    }
+
+    must_succeed(ckpt(
+        &project,
+        &["take", "main", "--yes", "--confirm-unusual", "--", "Dir"],
+    ));
+    let publisher = Publisher::open(&project.join(".checkpoints")).unwrap();
+    let paths = publisher.paths();
+    let head_name = names(&paths.heads_dir)
+        .into_iter()
+        .find(|name| name.starts_with("pre-take-"))
+        .unwrap();
+    let head = HeadStoreReader::new(&paths.heads_dir, &paths.current_file)
+        .read(head_name.strip_suffix(".json").unwrap())
+        .unwrap();
+    let id = RecordId::from_json_field(head.as_object().unwrap().get("checkpoint_id")).unwrap();
+    let record = RecordStoreReader::new(&paths.records_dir)
+        .read(&id)
+        .unwrap();
+    let payload = read_manifest(
+        publisher.blob_reader().unwrap(),
+        &LaneRegistryReader::engine_lanes(),
+        &record,
+        FILES_LANE,
+    )
+    .unwrap();
+    let rescue = TreeManifest::from_payload(&payload).unwrap();
+    assert_eq!(rescue.scope().unwrap(), ["Dir"]);
+    assert_eq!(rescue.resolved_selectors().unwrap(), ["dir"]);
+    assert_eq!(
+        rescue
+            .entries()
+            .iter()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        ["dir/a.txt", "dir/b.txt"]
+    );
+
+    std::fs::write(project.join("outside.txt"), "later edit").unwrap();
+    must_succeed(ckpt(
+        &project,
+        &["restore-files", id.as_str(), "--yes", "--confirm-unusual"],
+    ));
+    assert_eq!(read(project.join("dir").join("a.txt")), "local a.txt");
+    assert_eq!(read(project.join("dir").join("b.txt")), "local b.txt");
+    assert_eq!(read(project.join("outside.txt")), "later edit");
 }
 
 /// Hazard W1, the layer the test above never reaches. There the junction is

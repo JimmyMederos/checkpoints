@@ -70,10 +70,12 @@ or reads a tree. Help is available for all commands. `ws list --stale` is a
 usage error (exit 2). `checkpoint-recover --out` and
 `checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
 
-On Windows a tree
-that holds a symbolic link or junction is refused `fs/link-unsupported`
-(exit 1) by `save`, `diff`, `load`, `take` and `restore-files`, naming the
-path. See "Windows" in HAZARDS.md.
+On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
+or other reparse point encountered during capture or observation.
+`save` skips links covered by `.ckptignore`. Whole-tree `diff`, `load`
+and `restore-files` still refuse ignored links. `take` refuses when its
+selection includes the link or a path beneath it. A whole-tree selection
+uses `take main --yes -- .`. See "Windows" in HAZARDS.md.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
@@ -318,6 +320,49 @@ and `ckpt show`.
   be measured, and a write under something that is not a directory and that this
   restore does not delete (`fs/type-mismatch`). Every path is named, 20 at most
   in the text and all of them in `--json` (HAZARDS.md H73).
+- **Scoped restores.** The live-tree plan and the rescue cover the selected
+  paths. For example, `ckpt take main -- path/a` can restore the selected file
+  even when a sibling is unreadable. When a filesystem resolves a selected
+  name to a different spelling, the restore verifies the spelling before
+  capturing it. If it cannot identify the entry, `restore/rescue-name-unproven`
+  stops the restore before it changes the destination. Retry using the
+  spelling shown by a directory listing.
+- **Per-directory case rules (known limit, issue #136).** On Linux ext4,
+  f2fs, tmpfs and bcachefs every directory carries its own casefold flag
+  (`chattr +F`). A `load`, `restore-files` or `take`, and their `--continue`
+  and `--abort`, that would change anything inside a case-insensitive
+  directory there (the root included), or inside a directory that cannot be
+  checked (one that opens but whose casefold flag cannot be read; one that
+  cannot be opened at all fails with its own error), is refused
+  `restore/per-dir-casefold-unsupported` (exit 1) before
+  anything is rescued, deleted or written. The check runs while the restore
+  is planned (`--dry-run` included) and again just before it runs, against
+  what it will actually change: a file edited after planning, or a pass that
+  rewrites every file after an unconfirmed durability barrier, counts. A
+  directory switched to `+F` while the restore runs stops it before the next
+  delete, write, chmod or directory removal there (an emptied directory is
+  kept instead and reported: a `kept <dir>/ — not removed: …` line, and in
+  `--json` the directory moves from the announcement's emptied list to its
+  kept list as `{path, reason}`); the rescue is kept. The message names the directory, says
+  what was already changed, and how to release an interrupted record by hand
+  when its `--continue` and `--abort` are refused for the same reason. Where
+  the root's case rule cannot be confirmed (NFS, 9p, an xfs `ascii-ci` or
+  overlay volume whose probe had nothing to answer with) the same code
+  refuses a change whose name, or one of whose directories, could be one name
+  with another path in the checkpoint, on disk (empty directories and special
+  files included) or in the selection. Names count as one under the widest
+  folding any filesystem applies: case, Unicode normalization (`café` in
+  either form), `ß`/`SS`, ligatures (`ﬁ`/`fi`) and dotted `İ`. Its hint
+  suggests renaming one spelling or using `take` on fewer paths. Only paths
+  the restore changes are judged, so a plan with no changes, or with changes
+  elsewhere, is not refused. On such a root each change also lists every
+  directory on its path just before it lands and stops if another spelling
+  of the name, or of a directory above it, appeared since planning (a
+  directory too large to list, more than 1 Mi names, refuses with reason
+  `directory-too-large`). A directory on the way that cannot be opened is
+  not a case rule: the restore fails with that error under its own code. Whole volumes that are case-insensitive (NTFS,
+  FAT, exFAT, SMB) or case-sensitive (btrfs, ext4 without `+F` directories)
+  and APFS are not affected.
 - **macOS restore destinations.** `load` and `restore-files` require an
   APFS destination, including for `--dry-run`, `--continue` and `--abort`.
   `restore/unsupported-filesystem` (exit 1) names the type reported by the
@@ -437,10 +482,13 @@ person decides. These are the two answers. ckpt never runs either by itself.
   (for `load`, also moving the head, which must still name that checkpoint:
   `restore/target-moved`). `--abort` puts the tree back as it was before the
   restore began, from the rescue copy taken then (`pre-load-*`, `pre-take-*`,
-  `pre-restore-*`); for a `take`, only the paths it was taking. A restore into a
-  directory that held nothing has no rescue copy: `--abort` removes what the
-  restore wrote. A file a scoped take created is named and left (a take never
-  deletes). If an interrupted whole-tree `load` or `restore-files` replaced an
+  `pre-restore-*`). When the checkpoint has a selection, the intent records it
+  and both recovery commands work within that selection. A partial rescue keeps
+  its scope when applied directly by `load` or `restore-files`. Preview the
+  plan before confirming either command. If the selected paths held nothing
+  before a `load` or `restore-files`, abort can remove the files the restore
+  planned to write there. A file a take created is named and left because a
+  take never deletes. If an interrupted whole-tree `load` or `restore-files` replaced an
   original file or link with a directory before stopping, a whole-tree
   `--abort` rescues and deletes every file or link inside that directory and
   removes any empty directories beneath it — including empty subdirectories

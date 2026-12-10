@@ -45,8 +45,10 @@ impl Scratch {
             .expect("run mklink");
         assert!(
             status.status.success(),
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&status.stdout)
+            "mklink /J failed ({}):\nstdout: {}\nstderr: {}",
+            status.status,
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr),
         );
         self.junctions.borrow_mut().push(link.to_path_buf());
     }

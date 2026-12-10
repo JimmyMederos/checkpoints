@@ -131,6 +131,26 @@ fn a_scope_disarms_deletes_and_names_only_in_selection_strays() {
 }
 
 #[test]
+fn scoped_pass_one_only_classifies_selected_manifest_entries() {
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["src/a.rs".into()]),
+        ..posix_policy()
+    };
+    let source = manifest(vec![
+        mfile("src/a.rs", 'a', 3, None),
+        mfile("src/changed.rs", 'a', 3, None),
+        mfile("src/missing.rs", 'a', 3, None),
+    ]);
+    let dest = observation(vec![ofile("src/changed.rs", 3, Some('b'), None)]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert_eq!(plan.effects.len(), 1, "{:?}", plan.effects);
+    assert_eq!(plan.summary.creates, 1);
+    assert_eq!(plan.summary.updates, 0);
+    assert_eq!(plan.summary.deletes, 0);
+    assert!(matches!(&plan.effects[0], Effect::CreateFile { path, .. } if path == "src/a.rs"));
+}
+
+#[test]
 fn the_empty_selector_means_the_whole_root() {
     let policy = ReconcilePolicy {
         scope: Some(vec![String::new()]),
@@ -516,4 +536,127 @@ fn ignored_paths_with_line_terminators_are_protected_never_deleted() {
     assert_eq!(deletes, vec!["secretive/a\nb", "stray\nfile.txt"]);
     assert_eq!(plan.summary.protected, 10);
     assert_eq!(plan.summary.deletes, 2);
+}
+
+#[test]
+fn scoped_undo_matches_apfs_case_and_normalization_spellings_and_refuses_ambiguity() {
+    use checkpoint_fs::apfs::ApfsNamePolicy;
+    use checkpoint_reconcile::plan::plan_reconcile_with_scoped_undo;
+    use std::collections::HashSet;
+
+    // Folding APFS: recorded `Dir/new.txt` matches on-disk `dir/new.txt`,
+    // while an unrelated sibling `dir/keep.txt` stays LeftAlone.
+    let empty_dir_rescue =
+        TreeManifest::new(None, vec![], Some(vec!["Dir".into()]), vec![]).unwrap();
+    let dest = observation(vec![
+        ofile("dir/new.txt", 3, Some('a'), None),
+        ofile("dir/keep.txt", 3, Some('b'), None),
+    ]);
+    let apfs_policy = ReconcilePolicy {
+        apfs_names: Some(ApfsNamePolicy::CONSERVATIVE),
+        ..posix_policy()
+    };
+    let undo = HashSet::from(["Dir/new.txt"]);
+    let rp =
+        plan_reconcile_with_scoped_undo(&empty_dir_rescue, &dest, &apfs_policy, &undo).unwrap();
+    assert_eq!(
+        rp.effects,
+        vec![Effect::Delete {
+            path: "dir/new.txt".into(),
+            kind: ObservedKind::File,
+        }]
+    );
+    assert_eq!(
+        rp.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "dir/keep.txt".into(),
+        }]
+    );
+
+    // APFS NFC/NFD: recorded NFC `Café/new.txt` matches on-disk NFD
+    // `Cafe\u{301}/new.txt`, leaving `Cafe\u{301}/keep.txt` alone.
+    let nfc_rescue = TreeManifest::new(None, vec![], Some(vec!["Café".into()]), vec![]).unwrap();
+    let nfd_dest = observation(vec![
+        ofile("Cafe\u{301}/new.txt", 3, Some('a'), None),
+        ofile("Cafe\u{301}/keep.txt", 3, Some('b'), None),
+    ]);
+    let undo = HashSet::from(["Café/new.txt"]);
+    let rp = plan_reconcile_with_scoped_undo(&nfc_rescue, &nfd_dest, &apfs_policy, &undo).unwrap();
+    assert_eq!(
+        rp.effects,
+        vec![Effect::Delete {
+            path: "Cafe\u{301}/new.txt".into(),
+            kind: ObservedKind::File,
+        }]
+    );
+    assert_eq!(
+        rp.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "Cafe\u{301}/keep.txt".into(),
+        }]
+    );
+
+    // Case-sensitive non-APFS must not fold ASCII case for undo paths.
+    let undo = HashSet::from(["Dir/new.txt"]);
+    let cs_diff_case =
+        plan_reconcile_with_scoped_undo(&empty_dir_rescue, &dest, &posix_policy(), &undo).unwrap();
+    assert!(
+        cs_diff_case.effects.is_empty(),
+        "{:?}",
+        cs_diff_case.effects
+    );
+
+    // Conservative APFS with ambiguous on-disk siblings refuses rather than guessing.
+    let ambiguous_dest = observation(vec![
+        ofile("Dir/new.txt", 3, Some('a'), None),
+        ofile("dir/new.txt", 3, Some('b'), None),
+    ]);
+    let err =
+        plan_reconcile_with_scoped_undo(&empty_dir_rescue, &ambiguous_dest, &apfs_policy, &undo)
+            .expect_err("ambiguous APFS undo target must refuse");
+    assert_eq!(err.code, "restore/apfs-name-unproven", "{err}");
+}
+
+#[test]
+fn scoped_undo_resolves_apfs_parents_without_folding_leaf_names() {
+    use checkpoint_fs::apfs::ApfsNamePolicy;
+    use checkpoint_reconcile::plan::plan_reconcile_with_scoped_undo;
+    use std::collections::HashSet;
+
+    // A user-created case variant of the leaf (`dir/NEW.txt`, `NEW.txt`) must
+    // NOT be matched by recorded undo paths `dir/new.txt` / `Dir/new.txt` /
+    // `new.txt`: only parent directory components fold.
+    let empty_rescue = TreeManifest::new(
+        None,
+        vec![],
+        Some(vec!["Dir".into(), "new.txt".into()]),
+        vec![],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("dir/NEW.txt", 18, Some('1'), None),
+        ofile("NEW.txt", 18, Some('2'), None),
+    ]);
+    let apfs_policy = ReconcilePolicy {
+        apfs_names: Some(ApfsNamePolicy::CONSERVATIVE),
+        ..posix_policy()
+    };
+    let undo = HashSet::from(["dir/new.txt", "Dir/new.txt", "new.txt"]);
+    let rp = plan_reconcile_with_scoped_undo(&empty_rescue, &dest, &apfs_policy, &undo).unwrap();
+    assert!(
+        rp.effects.is_empty(),
+        "user-created leaf case variants must be left alone, got {:?}",
+        rp.effects
+    );
+    assert_eq!(
+        rp.conflicts,
+        vec![
+            Conflict::LeftAlone {
+                path: "NEW.txt".into(),
+            },
+            Conflict::LeftAlone {
+                path: "dir/NEW.txt".into(),
+            },
+        ]
+    );
 }

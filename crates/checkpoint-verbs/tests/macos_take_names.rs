@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use checkpoint_capture::{CaptureRequest, IgnoreSet, MemorySink};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{sha256_hex, RecordId};
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
@@ -73,6 +74,7 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
         .unwrap()
         .any(|item| item.unwrap().file_name() == live));
     write_file(&root.join(&live_entry), b"old working bytes");
+    write_file(&root.join("another-file"), b"unselected working bytes");
     write_file(
         &root.join(live).join("ignored-sibling"),
         b"leave out of rescue",
@@ -100,6 +102,7 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
     )
     .unwrap();
     let manifest = checkpoint_reconcile::TreeManifest::from_payload(&payload).unwrap();
+    assert_eq!(manifest.scope().unwrap(), [entry.as_str()]);
     let entries = manifest.entries();
     assert!(entries.iter().any(|entry| match entry {
         checkpoint_reconcile::ManifestEntry::File { path, hash, .. } => {
@@ -108,9 +111,13 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
         }
         _ => false,
     }));
-    assert!(manifest.contains("another-file"));
+    assert!(!manifest.contains("another-file"));
+    assert_eq!(
+        fs::read(root.join("another-file")).unwrap(),
+        b"unselected working bytes"
+    );
     assert!(!manifest.contains(&format!("{live}/ignored-sibling")));
-    assert_eq!(manifest.contains("PRIVATE/notes"), !folds);
+    assert!(!manifest.contains("PRIVATE/notes"));
     assert_eq!(
         fs::read(root.join("PRIVATE/notes")).unwrap(),
         b"case-variant private notes"
@@ -119,6 +126,26 @@ fn the_store_rescue_captures_listed_paths_even_when_ignored() {
         manifest.ignore_patterns(),
         [format!("/{live}/*"), format!("/{live}"), "/private".into()]
     );
+
+    // Test the same ignore rules with PRIVATE/notes inside the selection.
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
+    let authority = LiveTreeAuthority::from_rooted(rooted, &root).unwrap();
+    let probe = authority
+        .capture_rescue_files(
+            CaptureRequest {
+                scope_selectors: Some(vec!["PRIVATE/notes".into()]),
+                ignore: Some(IgnoreSet::explicit(
+                    None,
+                    manifest.ignore_patterns().to_vec(),
+                )),
+                ..CaptureRequest::default()
+            },
+            &[],
+            &mut MemorySink::default(),
+        )
+        .unwrap();
+    let probe_manifest = TreeManifest::from_payload(&probe.payload).unwrap();
+    assert_eq!(probe_manifest.contains("PRIVATE/notes"), !folds);
 }
 
 #[test]

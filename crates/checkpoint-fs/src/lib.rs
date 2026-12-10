@@ -141,8 +141,9 @@ pub fn fsync_needs_write_handle(error: &std::io::Error) -> bool {
 #[cfg(unix)]
 pub use backend::open_directory_nofollow;
 pub use backend::{
-    file_id, open_regular_nofollow, DirEntryInfo, EntryKind, EntryMeta, FileId, HandleIdentity,
-    NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts, SyncVerified,
+    file_id, open_regular_nofollow, DirEntryInfo, DirSemanticsProbe, EntryKind, EntryMeta, FileId,
+    HandleIdentity, NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,
+    SyncVerified,
 };
 pub use budget::ByteBudget;
 pub use path::{

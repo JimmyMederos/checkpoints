@@ -52,13 +52,29 @@ fn sample_lineage(durability_unconfirmed: bool, durability_dirs: Option<Vec<Stri
             target_head: Some("main".to_string()),
             target_ref: "main".to_string(),
             scope: None,
+            resolved_scope: None,
         },
         rescue_id: Some("2".repeat(64)),
         later_rescues: Vec::new(),
         attempt: 1,
         durability_unconfirmed,
         durability_dirs,
+        resolved_planned_paths: false,
     }
+}
+
+#[test]
+fn a_load_scope_round_trips_and_legacy_missing_scope_means_whole_tree() {
+    let mut lineage = sample_lineage(false, None);
+    lineage.target.scope = Some(vec!["dir/file.txt".into()]);
+    let encoded = lineage.to_json().unwrap();
+    assert_eq!(Lineage::try_from(&encoded).unwrap(), lineage);
+
+    let mut legacy = encoded.into_object().unwrap();
+    legacy.remove("scope");
+    let decoded = Lineage::try_from(&JsonValue::Object(legacy)).unwrap();
+    assert_eq!(decoded.target.scope, None);
+    assert_eq!(decoded.rescue_id, lineage.rescue_id);
 }
 
 fn sample_rescued(lineage: Option<Lineage>) -> RestoreIntent {
@@ -262,4 +278,89 @@ fn oversized_intent_maps_to_unreadable_and_reads_under_raised_policy() {
         RestoreInspection::Complete(loaded) => assert_eq!(*loaded, complete),
         other => panic!("expected Complete under raised policy, got {other:?}"),
     }
+}
+
+#[test]
+fn resolved_scope_round_trips_and_rejects_mismatched_or_unscoped_values() {
+    let mut lineage = sample_lineage(false, None);
+    // Absent when None so ordinary intents stay byte-identical.
+    let plain = sample_rescued(Some(lineage.clone())).to_json().unwrap();
+    assert!(
+        plain
+            .as_object()
+            .unwrap()
+            .get("lineage")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("resolved_scope")
+            .is_none(),
+        "resolved_scope must be omitted when None"
+    );
+
+    // Widened spellings round-trip alongside the logical scope.
+    lineage.target.scope = Some(vec!["Dir".to_string()]);
+    lineage.target.resolved_scope = Some(vec!["Dir".to_string(), "dir".to_string()]);
+    let intent = sample_rescued(Some(lineage));
+    let json = intent.to_json().unwrap();
+    let parsed = RestoreIntent::try_from(&json).unwrap();
+    assert_eq!(parsed, intent);
+
+    // Tampered resolved_scope that widens outside scope is rejected.
+    let mut widened_obj = json.as_object().unwrap().clone();
+    let mut widened_lin = widened_obj
+        .get("lineage")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    widened_lin.set(
+        "resolved_scope",
+        JsonValue::Array(vec![JsonValue::from("Dir"), JsonValue::from("other")]),
+    );
+    widened_obj.set("lineage", JsonValue::Object(widened_lin));
+    assert!(RestoreIntent::try_from(&JsonValue::Object(widened_obj)).is_err());
+
+    // resolved_scope without scope is rejected.
+    let mut unscoped_obj = json.as_object().unwrap().clone();
+    let mut unscoped_lin = unscoped_obj
+        .get("lineage")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    unscoped_lin.set("scope", JsonValue::Null);
+    unscoped_obj.set("lineage", JsonValue::Object(unscoped_lin));
+    assert!(RestoreIntent::try_from(&JsonValue::Object(unscoped_obj)).is_err());
+
+    // resolved_scope on a take intent is rejected (take never legitimately mints one).
+    let mut take_obj = json.as_object().unwrap().clone();
+    let mut take_lin = take_obj
+        .get("lineage")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .clone();
+    take_lin.set("verb", JsonValue::from(crate::VERB_TAKE));
+    take_obj.set("lineage", JsonValue::Object(take_lin));
+    assert!(RestoreIntent::try_from(&JsonValue::Object(take_obj)).is_err());
+
+    // resolved_planned_paths is omitted when false and round-trips when true.
+    assert!(
+        plain
+            .as_object()
+            .unwrap()
+            .get("lineage")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("resolved_planned_paths")
+            .is_none(),
+        "resolved_planned_paths must be omitted when false"
+    );
+    let mut exact_lineage = sample_lineage(false, None);
+    exact_lineage.resolved_planned_paths = true;
+    let exact_intent = sample_rescued(Some(exact_lineage));
+    let exact_json = exact_intent.to_json().unwrap();
+    assert_eq!(RestoreIntent::try_from(&exact_json).unwrap(), exact_intent);
 }

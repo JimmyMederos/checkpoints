@@ -172,8 +172,8 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         !site.skipped_writes.contains(path)
     };
     {
-        let case_insensitive_non_apfs = site.authority.apfs_names().is_none()
-            && site.authority.name_semantics().case_insensitive;
+        let case_insensitive_non_apfs =
+            site.authority.apfs_names().is_none() && site.authority.proven_case_insensitive();
         let mut recreated: Option<RecreatedPaths<'_>> = None;
         let build_recreated = || {
             let writable: Vec<&ManifestEntry> = site
@@ -184,7 +184,7 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
                 .collect();
             RecreatedPaths::new(
                 site.authority.apfs_names(),
-                site.authority.name_semantics().case_insensitive,
+                site.authority.proven_case_insensitive(),
                 &writable,
             )
         };
