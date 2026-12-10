@@ -49,20 +49,37 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
         how: LockOpen,
     ) -> Result<Option<File>, CheckpointError> {
-        let components = validate_rel_path(rel)?;
-        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
-            return Ok(None);
-        };
-        let name = OsStr::new(last);
-        let opened = match how {
+        self.open_lock_file_with(rel, |dir, name| match how {
             LockOpen::Read => dir.open_file(name),
             LockOpen::ReadWrite => dir.open_file_write(name),
             LockOpen::ReadWriteOrRead => match dir.open_file_write(name) {
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => dir.open_file(name),
                 other => other,
             },
+        })
+    }
+
+    /// Open an existing regular file for a locked read followed by an
+    /// append at the kernel's current EOF. Fall back to reading if append
+    /// access is denied. Path and type checks match [`Self::open_lock_file`].
+    pub fn open_append_lock_file(&self, rel: &str) -> Result<Option<File>, CheckpointError> {
+        self.open_lock_file_with(rel, |dir, name| match dir.open_file_read_append(name) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => dir.open_file(name),
+            other => other,
+        })
+    }
+
+    fn open_lock_file_with(
+        &self,
+        rel: &str,
+        open: impl FnOnce(&D, &OsStr) -> io::Result<File>,
+    ) -> Result<Option<File>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
         };
-        let file = match opened {
+        let name = OsStr::new(last);
+        let file = match open(&dir, name) {
             Ok(file) => file,
             Err(e) if is_absent(&e) => return Ok(None),
             Err(e) if nofollow_refused(&e) => {
