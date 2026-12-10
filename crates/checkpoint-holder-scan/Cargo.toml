@@ -4,6 +4,7 @@
 # runs as root, and every dependency would run as root with it.
 [package]
 name = "checkpoint-holder-scan"
+description = "Find processes that hold workspace paths and files open"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
