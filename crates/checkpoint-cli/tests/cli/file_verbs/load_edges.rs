@@ -118,7 +118,7 @@ fn recover(out: &super::support::Outcome) -> String {
 }
 
 #[cfg(unix)]
-fn run_printed_command(cwd: &std::path::Path, command: &str) -> String {
+pub(super) fn run_printed_command(cwd: &std::path::Path, command: &str) -> String {
     let command = command.replacen(
         "ckpt",
         &checkpoint_format::shell_quote(super::support::BIN),
@@ -285,12 +285,14 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                             target_head: Some("main".into()),
                             target_ref: "main".into(),
                             scope: None,
+                            resolved_scope: None,
                         },
                         rescue_id: Some("2".repeat(64)),
                         later_rescues: vec![],
                         attempt: 1,
                         durability_unconfirmed: false,
                         durability_dirs: None,
+                        resolved_planned_paths: false,
                     }),
                 };
                 let store = temp.0.join("stores").join(value).join(".checkpoints");
@@ -326,7 +328,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                     let parsed =
                         assert_command(legacy_commands[1], store, Some(recorded_root), "load");
                     assert_eq!(parsed.positional, ["pre-load-1206"]);
-                    assert!(parsed.flag_bool("yes"));
+                    assert!(parsed.flag_bool("dry-run"));
                 }
 
                 let unreadable = unreadable_intent_advice("test record", &control).recover;
@@ -627,7 +629,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
         &legacy,
         &[
             &format!(
-                "load verb for checkpoint “{}” with --yes",
+                "load verb for checkpoint “{}” with --dry-run",
                 intent.rescue_head.as_deref().unwrap()
             ),
             "verifying the original destination independently and supplying its absolute path with --root",

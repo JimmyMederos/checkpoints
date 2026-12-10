@@ -31,7 +31,7 @@ use checkpoint_reconcile::execute::{
 use checkpoint_store::Publisher;
 
 use crate::interrupted::{bind_root, RestoreRun};
-use crate::plan::{captured_store_paths, open_authority, plan_restore};
+use crate::plan::{captured_store_paths, open_authority, plan_restore, RestoreSelection};
 use crate::restore_guard::RestoreGuard;
 use crate::source_check::preflight_blobs;
 
@@ -76,6 +76,9 @@ pub struct TakeOutcome {
     pub lines: Vec<String>,
     pub announcement: Option<Announcement>,
     pub assessment: Option<Assessment>,
+    /// Directories the run kept although the announcement said it would
+    /// remove them, each with why (`ExecuteOutcome::kept_dirs`).
+    pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
     pub rescue_head: Option<String>,
     pub written: usize,
@@ -319,27 +322,85 @@ pub fn take_from_store(
             mac_authority.as_ref(),
         )?,
     };
-    let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
+    if let Some(recorded_resolved) = &run.resolved_selectors {
+        let by_hand = run
+            .by_hand
+            .as_deref()
+            .unwrap_or(
+                "By hand: move restore/restore-intent.json in the store aside (rename it, keep it)",
+            )
+            .trim_end_matches('.');
+        return Err(refuse(
+            "restore/record-scope-invalid",
+            format!(
+                "the interrupted take's record carries unexpected widened paths \
+                 {recorded_resolved:?}, so ckpt will not write them. {by_hand}. Nothing was changed"
+            ),
+            JsonObject::from([(
+                "scope",
+                JsonValue::Array(
+                    recorded_resolved
+                        .iter()
+                        .map(|p| JsonValue::from(p.as_str()))
+                        .collect(),
+                ),
+            )]),
+        ));
+    }
 
-    // THE SCOPED PAYLOAD IS THE ONE THE PLANNER SEES — an entry that is
-    // not selected is not written by any code path, and the scope also
-    // disarms the delete branch by construction.
+    // The planner receives the scope alongside the manifest. It also
+    // disarms deletes for a scoped operation.
     // ACQUIRE FIRST: the plan is derived from the SAME
     // witnessed directory execution will own.
-    let authority = match mac_authority {
-        Some(authority) => authority,
-        None => open_authority(&target_root)?,
+    let (authority, selection, mut planned) = if run.is_abort() {
+        let authority = match mac_authority {
+            Some(authority) => authority,
+            None => open_authority(&target_root)?,
+        };
+        bind_root(run, &authority)?;
+        let manifest = checkpoint_reconcile::TreeManifest::from_payload(&payload)?;
+        let mut effective = crate::plan::scope::include_rescued_spellings(&manifest, &selectors);
+        if apfs.is_none() && !run.empty_source && manifest.resolved_selectors().is_none() {
+            effective.extend(authority.resolve_restore_scope(&selectors)?);
+        }
+        crate::plan::scope::dedup_preserve_order(&mut effective);
+        let selection =
+            select_entries_for_abort(&payload, &selectors, &effective, &manifest, run, apfs)?;
+        let planned = plan_restore(
+            &payload,
+            &target_root,
+            &authority,
+            Some(&store_root),
+            floor_paths.clone(),
+            RestoreSelection::TakeAbort {
+                selectors: selectors.clone(),
+                effective,
+                run,
+            },
+            accept_different_root,
+        )?;
+        (authority, selection, planned)
+    } else {
+        let selection = select_entries(&payload, &selectors, run.lenient_scope, apfs)?;
+        let authority = match mac_authority {
+            Some(authority) => authority,
+            None => open_authority(&target_root)?,
+        };
+        bind_root(run, &authority)?;
+        let planned = plan_restore(
+            &payload,
+            &target_root,
+            &authority,
+            Some(&store_root),
+            floor_paths.clone(),
+            RestoreSelection::Explicit(Some(selectors.clone())),
+            accept_different_root,
+        )
+        .map_err(|error| {
+            checkpoint_reconcile::casefold_guard::attach_by_hand(error, run.by_hand.as_deref())
+        })?;
+        (authority, selection, planned)
     };
-    bind_root(run, &authority)?;
-    let mut planned = plan_restore(
-        &payload,
-        &target_root,
-        &authority,
-        Some(&store_root),
-        floor_paths.clone(),
-        Some(selectors.clone()),
-        accept_different_root,
-    )?;
 
     // Tip witness when a head currently names the taken-from record; raw
     // serial/id takes pin nothing (the plan
@@ -361,6 +422,7 @@ pub fn take_from_store(
             target_head: resolved.head.clone(),
             target_ref: reference.to_string(),
             scope: Some(selectors.clone()),
+            resolved_scope: None,
         }),
         supersede: run.supersede.clone(),
     };
@@ -431,6 +493,7 @@ pub fn take_from_store(
             lines,
             announcement: Some(announcement),
             assessment: Some(assessment),
+            kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
             written: 0,
@@ -490,7 +553,11 @@ pub fn take_from_store(
             &payload,
             crate::payload::IgnoreContext::Take,
         )?),
-    };
+    }
+    .with_scopes(
+        planned.scope_selectors.clone(),
+        planned.effective_scope.clone(),
+    );
     let real_args = ExecuteArgs::held(store_root.join("restore"), guard.control());
     let execute = if run.is_abort() {
         execute_restore_abort
@@ -550,6 +617,9 @@ pub fn take_from_store(
             "-- {row} is here and NOT in that checkpoint — left alone (`restore-files` is the verb that makes a whole tree match)"
         ));
     }
+    lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
+        &taken.kept_dirs,
+    ));
     let summary = JsonObject::from([
         ("deleted", JsonValue::Int(taken.deleted.len() as i64)),
         ("skipped", JsonValue::Int(taken.skipped.len() as i64)),
@@ -601,6 +671,7 @@ pub fn take_from_store(
         lines,
         announcement: Some(announcement),
         assessment: Some(assessment),
+        kept_dirs: taken.kept_dirs.clone(),
         rescue_ref,
         rescue_head: taken.rescue_head,
         written: taken.written.len(),
@@ -615,8 +686,8 @@ mod selection;
 
 use render::{ceremony_detail, short_id};
 use selection::{
-    head_witness, normalize_selectors, resolve_reference, select_entries, state_floors,
-    ResolvedReference,
+    head_witness, normalize_selectors, resolve_reference, select_entries, select_entries_for_abort,
+    state_floors, ResolvedReference,
 };
 
 /// One sentence carrying the full measured take consequence.

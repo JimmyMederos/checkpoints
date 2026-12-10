@@ -34,6 +34,9 @@ mod lineage;
 mod recovery_advice;
 #[path = "resolve/refusals.rs"]
 mod refusals;
+#[cfg(unix)]
+#[path = "resolve/scoped.rs"]
+mod scoped;
 pub(super) fn write(temp: &TempDir, rel: &str, text: &str) {
     let path = temp.0.join("work").join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

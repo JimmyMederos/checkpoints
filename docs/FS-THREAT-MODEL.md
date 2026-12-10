@@ -56,7 +56,7 @@ it was created with mode 0700.
   `cas/tests/blob_reader.rs :: corrupt_object_is_reported_and_left_in_place`,
   `salvage/tests/hostile.rs` (the whole file), `recover/tests/hostile/` (all).
 - A2. **Hostile project trees.** Symlinks pointing out of the root, FIFOs,
-  sockets, devices, unreadable files and directories, names containing `` on
+  sockets, devices, unreadable files and directories, names containing `\` on
   POSIX, reserved Windows names, case- and Unicode-colliding names. Capture
   must see the whole tree or refuse: a partial capture is a manifest claiming
   authority over a tree it never saw, and a later restore deletes against it.
@@ -445,27 +445,35 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock`,
   `release_leaves_a_lock_swapped_in_after_the_ownership_check`,
   `release_never_deletes_another_owners_stamp`.
-- A HOLDER IS A PID PLUS ITS START TIME, PID NAMESPACE AND BOOT (Linux). A
-  same-host owner is taken to be dead only on positive proof, and every doubt is
-  "alive":
-  - a different boot id on the same host (every process of that boot is gone);
-  - a missing `/proc/<pid>`, but only where that means something: our own
-    `/proc/self/stat` is readable (a chroot or sandbox without `/proc` makes
-    every pid look absent), `/proc` is not mounted with `hidepid` (which hides
-    other users' live processes), our PID namespace is known, and the stamp's
-    namespace is the same; a stamp from before namespaces were recorded counts
-    only when we are in the host's initial namespace;
-  - a live pid whose start time differs from the recorded one (a reused pid).
-  A pid from another namespace (containers sharing a store over a bind mount), a
-  hidden or missing `/proc`, and a probe that failed are never stale. macOS records
-  no start time: its probe is `kill(pid, 0)` (only ESRCH proves absence, EPERM
-  is alive), so a live pid is always the owner and a reused pid keeps the lock
-  until it exits; the Windows start time is `GetProcessTimes`. The liveness
-  OUTCOMES are format-locked; the probe mechanics per platform are an
-  implementation detail. Tests: `store/tests/lock_identity.rs` (all nine,
-  including `a_pid_from_another_pid_namespace_is_never_judged_dead`,
-  `a_stamp_from_another_boot_is_a_dead_holder`, `an_older_stamp_without_identity_keeps_the_old_rule`)
-  (H40). The macOS and Windows probes are **[no test]** here beyond compilation.
+- A HOSTNAME CAN BE SHARED. A stamp records the hostname and, when available,
+  an application-specific digest of the OS machine identity. A stamped
+  machine identity must agree with the local one, and the hostname must
+  match even across boots. On Linux and macOS a different boot UUID
+  establishes a prior boot only when the stamp predates the local boot by
+  more than five seconds. Linux reads `btime` from `/proc/stat`, and macOS
+  reads `kern.boottime`. The margin accounts for clock skew and rounding.
+  A missing boot time or an invalid stamp timestamp leaves the lock held.
+  Within a boot, Linux requires matching PID namespaces before checking
+  visible, unhidden `/proc` for process absence or PID reuse. macOS probes
+  with `kill(pid, 0)`.
+  Windows records an estimated boot time using system uptime. A difference
+  of at most 250 ms permits a process probe. A distinct, earlier boot
+  estimate also needs a stamp that predates the local boot by more than
+  five seconds. Windows uses `GetProcessTimes` to detect PID reuse.
+  On Linux and macOS, a legacy stamp with a matching boot can still be
+  probed using the available PID evidence. Other legacy stamps without
+  verifiable boot evidence require manual recovery after the original
+  holder's exit has been verified. A stamp with a malformed machine digest
+  is treated as a mismatch.
+  Clones that share both a hostname and a machine ID must regenerate at
+  least one of them to distinguish their locks. The boot-time check catches
+  some collisions, but a live holder on an older clone can predate this
+  machine's boot.
+  Tests: `store/tests/lock_identity.rs`, `store/tests/lock.rs ::`
+  `only_a_matching_machine_can_reclaim_a_previous_boot` (H40).
+- A STORE LOCK ATTEMPTS RELEASE ON DROP. It uses the same witnessed release
+  as an explicit call, including when work panics and unwinds. A process
+  that is killed can leave a stamp for stale-lock recovery.
 - THE STORE MUST BE ON A LOCAL FILESYSTEM. The guard is `flock` / `LockFileEx`,
   and their behaviour on network filesystems (NFS, SMB, some FUSE mounts) is
   unreliable: locks may silently not exclude. Do not share a store across
@@ -669,9 +677,9 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `syncfs`
   (`FILESYSTEM_SYNC_AVAILABLE` is false; `sync_all` is `F_FULLFSYNC`), and
   no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
-  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`,
-  the reading verbs, `ws status`, `ws list` with optional `--status`, exact-name-or-ID `ws path`
-  and `ws release` with optional `--undo`. Release writes the ready workspace's
+  `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`, `gc`,
+  the reading verbs, `ws status`, `ws list` with optional `--status`, exact-name-or-ID `ws path`,
+  `ws release` with optional `--undo`, fresh unsynced `ws new` and `ws verify`. Release writes the ready workspace's
   registry record under the store lock through a held APFS authority. Git
   worktree locks stay in place and imported systemd session liveness remains
   unknown. Fresh unsynced workspace creation checks the destination, registry
@@ -696,9 +704,11 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   case-sensitive APFS volumes, including `cli/tests/macos_scope.rs` (a disk
   image mounted inside the project, before or during the save, is not
   saved), `cli/tests/macos_restore_scope.rs` (late mount and non-APFS
-  restore refusals, previews and recovery) and `cli/tests/macos_ws_registry.rs`
+  restore refusals, previews and recovery), `cli/tests/macos_gc.rs` (collection,
+  crash recovery, rescue retention, and mount and filesystem refusals),
+  `cli/tests/macos_ws_registry.rs`
   (workspace admission, record and marker health, and registry-only release),
-  and `cli/tests/macos_ws_status.rs` (workspace observation, nested images and
+  `cli/tests/macos_ws_status.rs` (workspace observation, nested images and
   timed mount and symlink swaps), `cli/tests/macos_ws_new.rs` (fresh checkout,
   aliases, other filesystems and interrupted publication), and
   `cli/tests/macos_ws_verify.rs` (clean and torn files, index and directory
@@ -723,11 +733,13 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   All three are compiled out on Linux.
   - **Windows backend.** `checkpoint-fs/src/windows_impl.rs` allows unsafe
     within the module for direct Win32 integration.
-  - **macOS APFS case query.** In `checkpoint-fs/src/std_impl/apfs_case.rs`,
-    `StdDir::apfs_name_policy` allows unsafe on the single statement calling
-    `libc::fpathconf(fd, _PC_CASE_SENSITIVE)` after `fstatfs` identifies APFS.
-    The call borrows a live directory descriptor and passes integer arguments.
-    Only an answer of `1` establishes case sensitivity.
+  - **macOS APFS/HFS+ case query.** In `checkpoint-fs/src/std_impl/apfs_case.rs`,
+    `StdDir::pathconf_case_sensitive` (used by `apfs_name_policy` and
+    `name_semantics`) allows unsafe on the single statement calling
+    `libc::fpathconf(fd, _PC_CASE_SENSITIVE)` after `fstatfs` identifies APFS
+    or HFS+. The call borrows a live directory descriptor and passes integer
+    arguments. Only an answer of `1` establishes case sensitivity (`0`
+    establishes case folding; any other answer falls back).
   - **Darwin mount census.** In `checkpoint-fs/src/mounts/darwin.rs`,
     `DarwinMounts::snapshot` calls `getfsstat(MNT_NOWAIT)` with a bounded,
     owned, aligned buffer. It exposes only complete rows the kernel returned

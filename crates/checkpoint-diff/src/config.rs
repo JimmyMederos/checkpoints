@@ -3,7 +3,7 @@
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::error::{refusal, Error};
 
-use crate::text_diff::{DEFAULT_CONTEXT_LINES, MAX_ROWS_PER_FILE};
+use crate::text_diff::{DEFAULT_CONTEXT_LINES, MAX_DIFF_LINES, MAX_ROWS_PER_FILE};
 
 /// One row per changed path; content is not read for hunks.
 pub const DIFF_DETAIL_FILES: &str = "files";
@@ -109,6 +109,12 @@ impl Default for DiffOptions {
             context: DEFAULT_CONTEXT_LINES,
             max_rows: MAX_ROWS_PER_FILE,
         }
+    }
+}
+
+impl DiffOptions {
+    pub(crate) fn context_lines(&self) -> usize {
+        self.context.clamp(0, MAX_DIFF_LINES as i64) as usize
     }
 }
 

@@ -70,7 +70,7 @@ pub fn build_hunks(
             continue;
         }
         match open {
-            Some((first, last)) if index - last <= context * 2 => {
+            Some((first, last)) if index - last <= context.saturating_mul(2) => {
                 open = Some((first, index));
                 groups.last_mut().expect("open group").1 = index;
             }
@@ -87,7 +87,7 @@ pub fn build_hunks(
     let mut truncated = false;
     for (first, last) in &groups {
         let start = first.saturating_sub(context);
-        let end = (*last + context).min(flat.len() - 1);
+        let end = last.saturating_add(context).min(flat.len() - 1);
         let mut slice: Vec<FlatRow> = flat[start..=end].to_vec();
         // THE CUT IS TAKEN HERE AND THE HEADER IS COMPUTED FROM WHAT SURVIVED
         // IT. MUTANT:hunk-row-budget-removed

@@ -59,3 +59,14 @@ fn cursor_borrowed_prefixes_handle_missing_ancestors_and_sibling_boundaries() {
     assert!(cursor.chain.is_empty());
     assert_eq!(zero.live(), 0);
 }
+
+#[test]
+fn read_chunk_len_never_truncates_large_remaining_counts() {
+    assert_eq!(read_chunk_len(0, 128 * 1024), 0);
+    assert_eq!(read_chunk_len(5, 128 * 1024), 5);
+    assert_eq!(
+        read_chunk_len(u64::from(u32::MAX) + 1, 128 * 1024),
+        128 * 1024
+    );
+    assert_eq!(read_chunk_len(u64::MAX, 128 * 1024), 128 * 1024);
+}

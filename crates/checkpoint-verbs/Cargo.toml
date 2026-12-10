@@ -3,6 +3,7 @@ name = "checkpoint-verbs"
 description = "Composition verbs: planning above the store (shared reconciliation planner bridge)"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 # Declared explicitly below: g4_conf.rs is claimed by TWO targets, and the
 # auto-discovery warning for that overlap would print on every build.

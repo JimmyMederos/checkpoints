@@ -270,7 +270,19 @@ fn dead_pid() -> u32 {
 fn a_dead_local_holder_is_reclaimed_without_waiting() {
     let sb = Sandbox::bare("lock-wait-stale");
     write(&sb.project(), "a.txt", "a\n");
-    plant_lock(&sb, dead_pid(), &host());
+    let mut lock = checkpoint_store::StoreLock::new(&sb.store()).unwrap();
+    lock.acquire("checkpoint").unwrap();
+    let path = lock.file().to_path_buf();
+    let mut stamp = checkpoint_format::parse_json(&fs::read_to_string(&path).unwrap()).unwrap();
+    let checkpoint_format::JsonValue::Object(fields) = &mut stamp else {
+        panic!("lock stamp must be an object");
+    };
+    fields.set(
+        "pid",
+        checkpoint_format::JsonValue::from(i64::from(dead_pid())),
+    );
+    lock.release().unwrap();
+    fs::write(path, checkpoint_format::canonicalize(&stamp).unwrap()).unwrap();
     let started = Instant::now();
     let out = run(&sb, &save_args(".", &["--lock-timeout", "30"]), &[]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);

@@ -186,6 +186,51 @@ fn fresh_seal() -> Sealed {
     Sealed { envelope, provider }
 }
 
+#[test]
+fn delimiter_in_a_label_component_cannot_change_its_boundary() {
+    let provider = StaticKeyProvider::new().insert("conformance-key", "1", &CONFORMANCE_KEY);
+    let capture = str_value(CAPTURE_ID);
+    let name = str_value("shell|TOKEN");
+    let scope = str_value("process");
+    let envelope = seal_value(
+        &provider,
+        &str_value("conformance-key"),
+        &JsonValue::Int(1),
+        &name,
+        &scope,
+        Some(&capture),
+        "value",
+    )
+    .unwrap();
+    assert_eq!(field(&envelope, "label_version"), Some(&JsonValue::Int(2)));
+    assert_eq!(
+        open_value(&provider, &envelope, &name, &scope, Some(&capture)).unwrap(),
+        b"value"
+    );
+    for (name, scope, capture) in [
+        ("TOKEN", "process|shell", CAPTURE_ID.to_owned()),
+        ("TOKEN", "shell", format!("{CAPTURE_ID}|process")),
+    ] {
+        let error = open_value(
+            &provider,
+            &envelope,
+            &str_value(name),
+            &str_value(scope),
+            Some(&str_value(&capture)),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "env/authentication-failed");
+    }
+    let mut edited = envelope.into_object().unwrap();
+    edited.remove("label_version");
+    let without_version = JsonValue::from(edited.clone());
+    edited.set("label_version", JsonValue::Int(3));
+    for envelope in [without_version, edited.into()] {
+        let error = open_value(&provider, &envelope, &name, &scope, Some(&capture)).unwrap_err();
+        assert_eq!(error.code, "env/authentication-failed");
+    }
+}
+
 fn try_open(
     sealed: &Sealed,
     envelope: &JsonValue,

@@ -60,6 +60,56 @@ fn ledger(root: &Path) -> Vec<JsonObject> {
 }
 
 #[test]
+fn recovery_repairs_swept_logs_even_without_removal_markers() {
+    let root = fixture();
+    let absent = "a".repeat(64);
+    let taken = "b".repeat(64);
+    let cases = [
+        ("old-tail", b"{\"run\":".as_slice(), false),
+        ("old-gap", b"\0\0\n", true),
+        ("old-malformed", b"{\"run\":\n", true),
+    ];
+    let row = |run: &str, id: &str, present: bool| {
+        format!(
+            "{{\"record_type\":\"checkpoint-gc-swept\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"present\":{present},\"at\":\"2100-01-01T00:00:00Z\"}}\n"
+        )
+    };
+    for (run, damage, interior) in cases {
+        let dir = root.join("gc").join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        let decisions = [&absent, &taken].map(|id| {
+            format!(
+                "{{\"record_type\":\"checkpoint-gc-decision\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":1,\"verdict\":\"collectable\"}}\n"
+            )
+        });
+        std::fs::write(dir.join("decisions.jsonl"), decisions.concat()).unwrap();
+        let mut log = row(run, &absent, false).into_bytes();
+        log.extend_from_slice(damage);
+        if interior {
+            log.extend_from_slice(row(run, &taken, true).as_bytes());
+        }
+        std::fs::write(dir.join("swept.jsonl"), log).unwrap();
+    }
+
+    gc(&root, true, &BASE.to_string());
+
+    for (run, _, interior) in cases {
+        let dir = root.join("gc").join(run);
+        let mut expected = row(run, &absent, false);
+        if interior {
+            expected.push_str(&row(run, &taken, true));
+        }
+        assert!(dir.join("done.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("swept.jsonl")).unwrap(),
+            expected,
+            "{run}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_newest_eight_finished_runs_stay_and_older_ones_are_ledgered_then_removed() {
     let root = fixture();
     let mut taken = Vec::new();
@@ -165,6 +215,52 @@ fn the_pruning_run_reports_what_it_pruned_and_kept() {
         .lines
         .iter()
         .any(|line| line.starts_with("Pruned 1 old GC receipt run(s), keeping the newest 8;")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_full_overflow_ledger_keeps_the_old_run_and_reports_the_skip() {
+    use std::io::Read;
+
+    let root = fixture();
+    let (oldest, _) = run_one(&root, 0);
+    for index in 1..8 {
+        run_one(&root, index);
+    }
+    let ledger_path = root.join(LEDGER);
+    let limit = 64 * 1024 * 1024;
+    // Blank space is readable as an empty ledger that has no append capacity.
+    let mut file = std::fs::File::create(&ledger_path).unwrap();
+    assert_eq!(
+        std::io::copy(&mut std::io::repeat(b' ').take(limit), &mut file).unwrap(),
+        limit
+    );
+    drop(file);
+
+    let outcome = gc(&root, true, &(BASE + 8 * 10_000_000).to_string());
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    let retention = sweep.get("receipt_retention").unwrap().as_object().unwrap();
+    assert!(retention
+        .get("pruned")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let [skip] = retention.get("skipped").unwrap().as_array().unwrap() else {
+        panic!("expected one overflow-budget skip: {retention:?}");
+    };
+    let skip = skip.as_object().unwrap();
+    assert_eq!(
+        skip.get("run").and_then(JsonValue::as_str),
+        Some(oldest.as_str())
+    );
+    assert_eq!(
+        skip.get("reason").and_then(JsonValue::as_str),
+        Some("overflow-budget")
+    );
+    assert_eq!(std::fs::metadata(ledger_path).unwrap().len(), limit);
+    assert!(root.join("gc").join(oldest).join("swept.jsonl").is_file());
+    assert_eq!(run_dirs(&root).len(), 9);
     std::fs::remove_dir_all(root).unwrap();
 }
 

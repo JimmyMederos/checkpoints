@@ -3,6 +3,12 @@
 This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 --help` lists the verbs; this page says what comes back.
 
+`ckpt --version` (or `ckpt version`) prints `ckpt <version> (<commit>, <os>
+<arch>)`, or `ckpt <version> (<os> <arch>)` for a build that recorded no
+commit, and exits 0, with no store needed. With `--json` it prints
+`{"version", "os", "arch", "commit"}`, where `commit` is `null` for a build
+that did not record one. Release builds record it.
+
 ## Exit codes
 
 | Code | Meaning | Examples |
@@ -10,13 +16,17 @@ This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 | 0 | ok | the verb did what it was asked; `verify` INTACT; `prove` PROVED |
 | 1 | refused | a typed refusal (`head/missing`, `cli/no-project`, `ws/reclaim-needs-yes`, ...); `verify` DAMAGED; `prove` NOT PROVED |
 | 2 | usage error | unknown command, unknown flag, a flag with no value, wrong arguments (`cli/usage`) |
-| 3 | cannot tell | `verify`/`prove`/`ws status`/`ws list` could not read something; `ws/cannot-tell` |
+| 3 | cannot tell | A check could not determine integrity, or the store, head, or record uses an unsupported schema |
 | 4 | store busy | `lock/timeout`: another writer held the store lock for the whole `--lock-timeout` (default 30 s; `0` = do not wait; `CKPT_LOCK_TIMEOUT`). Nothing was changed; run the command again. Retryable, unlike 1. |
 
 A usage error (2) touches nothing. A refusal (1) is decided before the first
 effect of the verb; the destructive verbs rescue before they delete, and a
 reclaim that was interrupted says so and is finished by running it again. Exit
 3 means the answer is unknown, not "fine": treat it as a failure to confirm.
+
+If a downstream reader closes stdout or stderr early, `ckpt` keeps the verb's
+exit code and stops writing to that stream. A successful `ckpt log | head`
+or `ckpt diff | head` still gives `ckpt` exit code 0.
 
 The mapping from a refusal code to an exit code lives in one function,
 `checkpoint_cli::refusal::exit_code_for`, and a test keeps the lists below equal
@@ -28,8 +38,8 @@ Exit 2, a usage error: `cli/usage`, `cli/flag-missing-value`,
 <!-- /exit-codes -->
 
 <!-- exit-codes: 3 -->
-Exit 3, cannot tell: `files/mount-table-unreadable`, `store/config-unreadable`,
-`prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
+Exit 3 covers `files/mount-table-unreadable`, `store/config-unreadable`,
+`verify/unknown-store-schema`, `prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
 `ws/marker-unreadable`, `ws/path-unreadable`, `ws/policy-unreadable`.
 <!-- /exit-codes -->
 
@@ -48,22 +58,28 @@ path), and a run that stops part way stays `creating` until it can be
 resumed on Windows.
 
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
-(`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
+(`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc` and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes `ws status`, `ws list` with
 optional `--status`, `ws path
 <name|id>` and `ws release <name|id>` with optional `--undo` (both select a
-workspace only by its exact name or id on macOS). Other
+workspace only by its exact name or id on macOS), a fresh unsynced `ws new`
+(no `--sync`, `--recycle`, `--continue` or `--abandon`) and `ws verify`.
+Creation needs APFS for the destination, store and Git common directory, and
+verification for the workspace and store. A `ws new` that stops part way
+keeps its artifacts and its name reserved; use another name. Other
 commands and workspace modes refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a
 usage error (exit 2). `checkpoint-recover --out` and
 `checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
 
-On Windows a tree
-that holds a symbolic link or junction is refused `fs/link-unsupported`
-(exit 1) by `save`, `diff`, `load`, `take` and `restore-files`, naming the
-path. See "Windows" in HAZARDS.md.
+On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
+or other reparse point encountered during capture or observation.
+`save` skips links covered by `.ckptignore`. Whole-tree `diff`, `load`
+and `restore-files` still refuse ignored links. `take` refuses when its
+selection includes the link or a path beneath it. A whole-tree selection
+uses `take main --yes -- .`. See "Windows" in HAZARDS.md.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
@@ -85,7 +101,7 @@ commands and other store writers refuse with
 `store/unsupported-filesystem` (exit 1) before changing anything if the held
 directory reports another filesystem or its type cannot be read. With
 `--json`, `details.filesystem` contains the reported type or `null` when
-unknown. Read-only restore previews and commands such as `heads`, `log`,
+unknown. Restore and GC previews and commands such as `heads`, `log`,
 `show` and `verify` can still use existing stores on other volumes. A project
 on exFAT can be saved into an APFS store. Support for stores on external exFAT drives is
 planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
@@ -219,6 +235,10 @@ and `ckpt show`.
 
 ## Other commands
 
+- **`diff`** reports changed paths and limits line hunks to text files whose
+  sides each fit within 8 MiB. Larger files still appear in the path list with
+  `hunks_state: "too-large"` in JSON. Live file hashes can be computed by
+  streaming under the usual FILES read limit.
 - **`log`** prints one line per checkpoint: short id, age, files changed against
   its parent, the heads naming it, and the first line of the message
   (`3fa9c1d2  3h ago    1 file changed        (main)  before the refactor`). It
@@ -241,7 +261,9 @@ and `ckpt show`.
   goes ahead if the head passes the usual guards.
 - **`verify`** checks records, heads, `current-head.json`, the journal, every
   referenced object, and pack files, answering INTACT (exit 0), DAMAGED (exit 1),
-  or CANNOT TELL (exit 3) without modifying the store. For `current-head.json`,
+  CANNOT TELL (exit 3), or UNKNOWN SCHEMA (exit 3) without modifying the store.
+  An unsupported head or record schema is listed as `unknown-schema`. Confirmed
+  damage still sets the overall verdict to DAMAGED. For `current-head.json`,
   absence is fine; invalid UTF-8, malformed JSON, or a non-object / missing string
   `name` reports DAMAGED (`current-head-readable`, naming `current-head.json`);
   an I/O or read-budget error reports CANNOT TELL. For packs under `objects/pack/`,
@@ -255,7 +277,15 @@ and `ckpt show`.
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
-  `--dry-run` explicitly requests that preview.
+  `--dry-run` explicitly requests that preview. When GC (or a save that
+  publishes a pack) meets an existing `objects/pack/<name>.pack` it would
+  reuse, it verifies and flushes that file in place first and otherwise
+  refuses with `pack/existing-unverified`: `details.reason` says why. For
+  `unsynced` the pack verified intact but could not be flushed to disk;
+  `details.os_code` and `details.os_error` give the cause. Do not remove that
+  pack (it may hold the only copy of older checkpoints' objects): fix the cause
+  and run again. Every other reason means the entry is not the pack it claims
+  to be; run `verify` and inspect or remove it.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
   directory held nothing to rescue. The refusal for an unfinished earlier restore
   (`restore/incomplete-restore-present`, from `load`, `take`, `restore-files`,
@@ -294,6 +324,49 @@ and `ckpt show`.
   be measured, and a write under something that is not a directory and that this
   restore does not delete (`fs/type-mismatch`). Every path is named, 20 at most
   in the text and all of them in `--json` (HAZARDS.md H73).
+- **Scoped restores.** The live-tree plan and the rescue cover the selected
+  paths. For example, `ckpt take main -- path/a` can restore the selected file
+  even when a sibling is unreadable. When a filesystem resolves a selected
+  name to a different spelling, the restore verifies the spelling before
+  capturing it. If it cannot identify the entry, `restore/rescue-name-unproven`
+  stops the restore before it changes the destination. Retry using the
+  spelling shown by a directory listing.
+- **Per-directory case rules (known limit, issue #136).** On Linux ext4,
+  f2fs, tmpfs and bcachefs every directory carries its own casefold flag
+  (`chattr +F`). A `load`, `restore-files` or `take`, and their `--continue`
+  and `--abort`, that would change anything inside a case-insensitive
+  directory there (the root included), or inside a directory that cannot be
+  checked (one that opens but whose casefold flag cannot be read; one that
+  cannot be opened at all fails with its own error), is refused
+  `restore/per-dir-casefold-unsupported` (exit 1) before
+  anything is rescued, deleted or written. The check runs while the restore
+  is planned (`--dry-run` included) and again just before it runs, against
+  what it will actually change: a file edited after planning, or a pass that
+  rewrites every file after an unconfirmed durability barrier, counts. A
+  directory switched to `+F` while the restore runs stops it before the next
+  delete, write, chmod or directory removal there (an emptied directory is
+  kept instead and reported: a `kept <dir>/ — not removed: …` line, and in
+  `--json` the directory moves from the announcement's emptied list to its
+  kept list as `{path, reason}`); the rescue is kept. The message names the directory, says
+  what was already changed, and how to release an interrupted record by hand
+  when its `--continue` and `--abort` are refused for the same reason. Where
+  the root's case rule cannot be confirmed (NFS, 9p, an xfs `ascii-ci` or
+  overlay volume whose probe had nothing to answer with) the same code
+  refuses a change whose name, or one of whose directories, could be one name
+  with another path in the checkpoint, on disk (empty directories and special
+  files included) or in the selection. Names count as one under the widest
+  folding any filesystem applies: case, Unicode normalization (`café` in
+  either form), `ß`/`SS`, ligatures (`ﬁ`/`fi`) and dotted `İ`. Its hint
+  suggests renaming one spelling or using `take` on fewer paths. Only paths
+  the restore changes are judged, so a plan with no changes, or with changes
+  elsewhere, is not refused. On such a root each change also lists every
+  directory on its path just before it lands and stops if another spelling
+  of the name, or of a directory above it, appeared since planning (a
+  directory too large to list, more than 1 Mi names, refuses with reason
+  `directory-too-large`). A directory on the way that cannot be opened is
+  not a case rule: the restore fails with that error under its own code. Whole volumes that are case-insensitive (NTFS,
+  FAT, exFAT, SMB) or case-sensitive (btrfs, ext4 without `+F` directories)
+  and APFS are not affected.
 - **macOS restore destinations.** `load` and `restore-files` require an
   APFS destination, including for `--dry-run`, `--continue` and `--abort`.
   `restore/unsupported-filesystem` (exit 1) names the type reported by the
@@ -413,10 +486,13 @@ person decides. These are the two answers. ckpt never runs either by itself.
   (for `load`, also moving the head, which must still name that checkpoint:
   `restore/target-moved`). `--abort` puts the tree back as it was before the
   restore began, from the rescue copy taken then (`pre-load-*`, `pre-take-*`,
-  `pre-restore-*`); for a `take`, only the paths it was taking. A restore into a
-  directory that held nothing has no rescue copy: `--abort` removes what the
-  restore wrote. A file a scoped take created is named and left (a take never
-  deletes). If an interrupted whole-tree `load` or `restore-files` replaced an
+  `pre-restore-*`). When the checkpoint has a selection, the intent records it
+  and both recovery commands work within that selection. A partial rescue keeps
+  its scope when applied directly by `load` or `restore-files`. Preview the
+  plan before confirming either command. If the selected paths held nothing
+  before a `load` or `restore-files`, abort can remove the files the restore
+  planned to write there. A file a take created is named and left because a
+  take never deletes. If an interrupted whole-tree `load` or `restore-files` replaced an
   original file or link with a directory before stopping, a whole-tree
   `--abort` rescues and deletes every file or link inside that directory and
   removes any empty directories beneath it — including empty subdirectories
@@ -520,7 +596,9 @@ store accepts (`--store`, `--json`, `--lock-timeout`, `--project`, `--key-file`)
 
 Sealed environment values are opened with the key given by `--key-file <path>`
 (the file's bytes) or, without that flag, the `CHECKPOINT_ENV_KEY` variable (its
-bytes). Both go through one rule:
+bytes). A key file must be a regular file of at most 64 KiB. An oversized
+file refuses with `cli/key-file-too-large`, and a device or pipe refuses with
+`cli/key-file-not-regular`. Both inputs go through one rule:
 
 1. exactly 32 bytes are the key, used as they are;
 2. otherwise the input is read as text and trimmed of surrounding whitespace
@@ -579,10 +657,10 @@ nothing it writes can end up under an old reading.
 
 ## Corrupt or missing `store.json`
 
-Inside an existing `.checkpoints`, a `store.json` that is missing, not valid JSON,
-or not a JSON object makes **every verb** refuse `store/config-unreadable`, exit 3
-(cannot tell), naming the file and saying to restore it from a backup or from a
-copy of the store. This includes `init`: it writes a new config only over a store
+Inside an existing `.checkpoints`, a missing or malformed `store.json` makes
+`verify` refuse `verify/damaged-store-config` (exit 1). Other verbs refuse
+`store/config-unreadable` (exit 3). The refusal identifies the file. Restore
+it from a backup or another copy of the store. `init` writes a new config over a store
 directory that holds nothing but what a half-finished `init` of its own leaves
 (the working directories empty, scratch files in `tmp/`, its own lock files).
 Anything else, such as records, heads, objects, a journal, workspaces or an
@@ -640,11 +718,17 @@ print the lines a dry run would (`destructive: yes`, `delete: path (N bytes)`,
 to choose from, and `take` refusals the selectors that were not found. Nothing
 else is printed on stdout for a refusal.
 
+Text `ckpt diff` doubles literal backslashes and shows control characters as
+`\xNN`, including a trailing carriage return as `\x0d`. Hidden Unicode
+characters such as U+202E and U+200B use `\u{HEX}`. The same escaping applies
+to paths, selectors, and hunk contents, except that a tab inside a hunk line is
+printed as a tab so indented files stay readable.
+
 ## `--json`
 
-With `--json`, stdout holds **exactly one JSON document and nothing else**,
-for every outcome of every verb, success or refusal. Human text goes to
-stderr. The exit code is still set as above.
+With `--json` and an open reader, stdout holds **exactly one JSON document and
+nothing else** for every outcome of every verb, success or refusal. Human text
+goes to stderr. The exit code is still set as above.
 
 The one verb that cannot keep this is `ws run`: the command it runs owns
 stdout, so no document could be all that stdout holds. `ckpt ws run --json`
@@ -1695,13 +1779,22 @@ Run this as the Linux account that will use `--sudo-scan`:
 ckpt ws setup-holder-scan
 ```
 
-The command prints the build and install commands for
-`/usr/local/libexec/ckpt-holder-scan` and a sudoers drop-in that allows your
-account to run that binary. Follow the printed instructions from a
-checkpoints source checkout, then run the setup command again. It checks
-the default helper with `sudo -n -l` and verifies passwordless invocation
-without using cached credentials. It exits 3 if setup cannot be confirmed.
-After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
+The command prints the build and install commands for the helper and a
+sudoers drop-in that allows your account to run that binary. Both name the
+path `sudo` will be handed: `CKPT_HOLDER_SCAN` when set, otherwise
+`/usr/local/libexec/ckpt-holder-scan`, fully resolved once an installed helper
+passes the checks below. The path must be absolute and use only letters,
+digits, `/`, `.`, `_` and `-`, which every sudo reads the same way unescaped;
+otherwise setup refuses `cli/usage` (exit 2). It emits the unquoted account name when it is in
+the literal subset accepted identically by classic sudo and sudo-rs (ASCII
+`[A-Za-z_][A-Za-z0-9._-]*` with an optional single trailing `$`, at most 32
+bytes, and not a sudoers alias or keyword) and falls back to `#<uid>`
+otherwise, keeping the `# Account UID: <uid>` comment. Follow the printed
+instructions from a checkpoints source checkout, then run the setup command
+again. It checks the helper selected for scanning (`CKPT_HOLDER_SCAN` when set,
+otherwise the default path) with `sudo -n -l` and verifies passwordless
+invocation without using cached credentials. It exits 3 if setup cannot be
+confirmed. After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
 
 The helper answers only for a canonical directory owned by the caller. For
 each requested PID whose `/proc/<pid>` directory and four UID fields belong
@@ -1710,9 +1803,12 @@ mapping holds that tree. The output contains the PID and verdict. A PID
 whose inspection fails or whose identity changes stays cannot tell. The
 helper accepts distinct decimal PIDs and limits each `maps` read to 64 MiB.
 
-`ckpt` requires a regular file named `ckpt-holder-scan` that root owns. All
-ancestors of the given and resolved paths must be root-owned, with write
-access restricted to root. A root-owned ancestor symlink is allowed. Upgrade
+`ckpt` resolves the helper path component by component from `/` (capped at 40
+symlink hops), resolving `..` against the resolved path. Every traversed
+directory must be owned by root with no group or other write access, every
+followed symlink must be owned by root, and the resolved final
+`ckpt-holder-scan` must be a root-owned regular file with no group or other
+write access. `sudo` is then invoked with that fully resolved path. Upgrade
 an installed helper by rebuilding and reinstalling it with the commands printed by setup.
 
 ## Root identity
