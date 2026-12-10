@@ -213,7 +213,7 @@ impl<D: DirHandle> RootedDir<D> {
                 staged_dir.sync_dir()
             })?;
             let moved = removal_step("verify staged removal", staged_rel, || {
-                staged_dir.open_file_write(staged_name)
+                staged_dir.open_file(staged_name)
             })?;
             let identity = removal_step("re-witness staged removal", staged_rel, || {
                 crate::backend::publication_identity(&moved)
@@ -224,6 +224,7 @@ impl<D: DirHandle> RootedDir<D> {
             Ok(Some(StagedRemoval {
                 file: moved,
                 identity,
+                staged_rel: staged_rel.to_string(),
             }))
         };
         verify().map_err(|error| {
@@ -272,17 +273,102 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
-    /// Finish a previously verified transition. The staged name lives under
-    /// the GC run rather than in the canonical object namespace.
+    /// Finish a previously verified transition by atomically swapping a freshly
+    /// created, fsynced 0-byte marker inode over the staged name in the same
+    /// directory.
+    ///
+    /// Never calls `set_len(0)` on the staged inode: any hard link created
+    /// before or concurrently with removal keeps its bytes intact, and at every
+    /// crash point either the staged inode or the 0-byte marker exists at the
+    /// staged name.
     pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
-        staged
-            .file
-            .set_len(0)
-            .map_err(|e| io_err(e, "truncate verified removal transition", "gc/removals"))?;
-        staged
-            .file
-            .sync_all()
-            .map_err(|e| io_err(e, "sync verified removal transition", "gc/removals"))?;
+        let components = validate_rel_path(&staged.staged_rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, &staged.staged_rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open staged-removal parent",
+                &staged.staged_rel,
+            ));
+        };
+        let staged_name = OsStr::new(last);
+        let current = match dir.open_file(staged_name) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Err(removal_identity_changed(&staged.staged_rel)),
+            Err(e) if nofollow_refused(&e) => {
+                return Err(removal_identity_changed(&staged.staged_rel));
+            }
+            Err(e) => return Err(io_err(e, "re-witness staged removal", &staged.staged_rel)),
+        };
+        let expected_id = crate::backend::file_id(&staged.file)
+            .map_err(|e| io_err(e, "witness staged marker swap", &staged.staged_rel))?;
+        let matches = same_file(&current, &staged.file)
+            .map_err(|e| io_err(e, "witness staged marker swap", &staged.staged_rel))?;
+        drop(current);
+        if !matches {
+            return Err(removal_identity_changed(&staged.staged_rel));
+        }
+
+        let mut marker = None;
+        for _ in 0..16 {
+            let candidate = crate::rooted::removal_marker_name(last)?;
+            match dir.create_staging(OsStr::new(&candidate)) {
+                Ok(file) => {
+                    marker = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_err(e, "create removal marker", &staged.staged_rel)),
+            }
+        }
+        let (marker_name, marker_file) = marker.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::AlreadyExists),
+                "create removal marker",
+                &staged.staged_rel,
+            )
+        })?;
+        let marker_id = crate::backend::file_id(&marker_file)
+            .map_err(|e| io_err(e, "witness removal marker", &staged.staged_rel))?;
+        let sync_res = marker_file.sync_all();
+        drop(marker_file);
+        if let Err(e) = sync_res {
+            remove_file_if_id(&dir, OsStr::new(&marker_name), marker_id);
+            return Err(io_err(e, "sync removal marker", &staged.staged_rel));
+        }
+        checkpoint_format::seam::crash_point("gc:removal-marker-created-before-swap");
+        checkpoint_format::seam::pause_point("fs:removal-before-marker-swap");
+        match dir.replace_verified(
+            OsStr::new(&marker_name),
+            &dir,
+            staged_name,
+            expected_id,
+            marker_id,
+        ) {
+            Ok(crate::backend::ReplaceVerified::Replaced) => {}
+            Ok(crate::backend::ReplaceVerified::IdentityChangedSourceUncertain) => {
+                // Rollback failed or a different inode landed at `marker_name`:
+                // NEVER unlink `marker_name`; keep it intact and refuse.
+                return Err(removal_identity_changed(&staged.staged_rel));
+            }
+            Ok(
+                crate::backend::ReplaceVerified::IdentityChanged
+                | crate::backend::ReplaceVerified::TargetAbsent,
+            ) => {
+                remove_file_if_id(&dir, OsStr::new(&marker_name), marker_id);
+                return Err(removal_identity_changed(&staged.staged_rel));
+            }
+            Err(e) => {
+                remove_file_if_id(&dir, OsStr::new(&marker_name), marker_id);
+                return Err(io_err(
+                    e,
+                    "swap verified removal marker",
+                    &staged.staged_rel,
+                ));
+            }
+        }
+        checkpoint_format::seam::crash_point("gc:removal-marker-swapped-dir-unsynced");
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync removal marker swap", &staged.staged_rel))?;
         Ok(())
     }
 
@@ -654,5 +740,45 @@ fn remove_in_place_checked<D: DirHandle>(
             dir.remove_opened_file(name, &file)
                 .map_err(|e| io_err(e, "unlink", rel))
         }
+    }
+}
+
+/// Unlink `(dir, name)` after confirming no-follow that it still denotes
+/// `expected_id` as a regular file. Best-effort: any failure leaves the name.
+///
+/// Where the backend can open the entry itself (`open_entry_for_removal`,
+/// Windows), removal is handle-pinned (`remove_opened_file`) with no
+/// path-reopen gap. A backend that answers `Unsupported` (the documented
+/// default, and every Unix backend) falls back to open → identity check →
+/// unlink by name. POSIX has no unlink-by-fd syscall, so a narrow window
+/// remains there between the `fstat` identity check and `unlinkat` (narrowed
+/// by the private marker or staging name inside a locked store directory).
+pub(crate) fn remove_file_if_id<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    expected_id: crate::backend::FileId,
+) {
+    match dir.open_entry_for_removal(name) {
+        Ok(current) => {
+            if current
+                .metadata()
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                && crate::backend::file_id(&current).ok() == Some(expected_id)
+            {
+                let _ = dir.remove_opened_file(name, &current);
+            }
+            return;
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(_) => return,
+    }
+    let Ok(current) = dir.open_file(name) else {
+        return;
+    };
+    let same = current.metadata().is_ok_and(|m| m.is_file())
+        && crate::backend::file_id(&current).ok() == Some(expected_id);
+    drop(current);
+    if same {
+        let _ = dir.remove_file(name);
     }
 }

@@ -107,11 +107,42 @@ pub(crate) fn sync_parent_at(dir: &impl backend::DirHandle, _rel: &str) -> std::
     dir.sync_dir()
 }
 
+/// Whether a failed flush of a file through a READ handle means only that this
+/// filesystem will not flush through a read handle, so retrying through a
+/// write handle on the same file is sound.
+///
+/// - Unix: `EBADF` (some filesystems, e.g. older NFS/CIFS clients and FUSE
+///   servers, refuse `fsync` on an `O_RDONLY` descriptor) and `EINVAL` (the
+///   descriptor does not support synchronization). Nothing else: `EIO`,
+///   `ENOSPC`, `EDQUOT` and their kin are writeback errors, which Linux
+///   reports ONCE per open file description (`errseq_t`), so a fresh
+///   descriptor's `fsync` can succeed and hide data that never reached the
+///   disk. `EROFS` and everything unknown also fail closed.
+/// - Windows: `ERROR_ACCESS_DENIED` (`FlushFileBuffers` needs write access).
+pub fn fsync_needs_write_handle(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        let code = error.raw_os_error();
+        code == Some(Errno::BADF.raw_os_error()) || code == Some(Errno::INVAL.raw_os_error())
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        error.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 #[cfg(unix)]
 pub use backend::open_directory_nofollow;
 pub use backend::{
     file_id, open_regular_nofollow, DirEntryInfo, EntryKind, EntryMeta, FileId, HandleIdentity,
-    NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,
+    NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts, SyncVerified,
 };
 pub use budget::ByteBudget;
 pub use path::{
@@ -119,9 +150,10 @@ pub use path::{
     MAX_PATH_COMPONENTS,
 };
 pub use rooted::{
-    ContentExpectation, Existing, ExistingGuard, FileObservation, FreshDir, FreshTree, LockOpen,
-    PublishOptions, PublishOutcome, RemovalWitness, RootedDir, StagedPublication, StagedRemoval,
-    StreamOutcome, SymlinkOutcome, WriteStagingCheck, WriteStagingPhase, MODE_MASK,
+    is_removal_marker_name, parse_removal_marker_name, ContentExpectation, Existing, ExistingGuard,
+    FileObservation, FreshDir, FreshTree, LockOpen, PublishOptions, PublishOutcome, RemovalWitness,
+    RootedDir, StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome, WriteStagingCheck,
+    WriteStagingPhase, MODE_MASK,
 };
 
 /// Whether this platform's production backend ([`PlatformRootedDir`]) makes
@@ -211,4 +243,57 @@ pub fn start_writeback(file: &std::fs::File) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = file;
+}
+
+#[cfg(test)]
+mod fsync_classification_tests {
+    use super::fsync_needs_write_handle;
+    use std::io;
+
+    #[test]
+    fn only_read_handle_refusals_retry_through_a_write_handle() {
+        #[cfg(unix)]
+        {
+            use rustix::io::Errno;
+            for retry in [Errno::BADF, Errno::INVAL].map(Errno::raw_os_error) {
+                assert!(
+                    fsync_needs_write_handle(&io::Error::from_raw_os_error(retry)),
+                    "errno {retry}"
+                );
+            }
+            for fail_closed in [
+                Errno::IO,
+                Errno::NOSPC,
+                Errno::DQUOT,
+                Errno::ROFS,
+                Errno::PERM,
+                Errno::ACCESS,
+                Errno::INTR,
+                Errno::NOTSUP,
+            ]
+            .map(Errno::raw_os_error)
+            {
+                assert!(
+                    !fsync_needs_write_handle(&io::Error::from_raw_os_error(fail_closed)),
+                    "errno {fail_closed} must fail closed"
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            assert!(fsync_needs_write_handle(&io::Error::from_raw_os_error(5)));
+            // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_WRITE_PROTECT,
+            // ERROR_CRC.
+            for fail_closed in [39, 112, 19, 23] {
+                assert!(!fsync_needs_write_handle(&io::Error::from_raw_os_error(
+                    fail_closed
+                )));
+            }
+        }
+        // A synthesized error with no OS code never retries.
+        assert!(!fsync_needs_write_handle(&io::Error::other("synthetic")));
+        assert!(!fsync_needs_write_handle(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
 }

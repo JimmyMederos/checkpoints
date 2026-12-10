@@ -230,3 +230,39 @@ fn stage_file(
     options.announce("save:staged-synced");
     Ok(staged)
 }
+
+/// Unlink `(dir, name)` after confirming no-follow that it still denotes
+/// `owned`'s regular-file inode (handle-pinned where the backend can open the
+/// entry itself, by name after an identity check elsewhere; see
+/// [`remove_file_if_id`](crate::rooted::tree::removal::remove_file_if_id)).
+pub(super) fn remove_if_owned<D: DirHandle>(dir: &D, name: &OsStr, owned: &std::fs::File) {
+    let Ok(expected) = crate::backend::file_id(owned) else {
+        return;
+    };
+    crate::rooted::tree::removal::remove_file_if_id(dir, name, expected);
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PromoteMode {
+    Replace,
+    NoReplace,
+}
+
+pub(super) fn execute_promote_rename<D: DirHandle>(
+    tmp_dir: &D,
+    staging: &OsStr,
+    dest_dir: &D,
+    dest_parent_rel: &str,
+    final_name: &str,
+    mode: PromoteMode,
+) -> Result<(), CheckpointError> {
+    let dest_name = OsStr::new(final_name);
+    match mode {
+        PromoteMode::Replace => tmp_dir
+            .rename(staging, dest_dir, dest_name)
+            .map_err(|e| io_err(e, "promote", dest_parent_rel)),
+        PromoteMode::NoReplace => tmp_dir
+            .rename_noreplace(staging, dest_dir, dest_name)
+            .map_err(|e| io_err(e, "promote", dest_parent_rel)),
+    }
+}

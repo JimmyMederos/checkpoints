@@ -324,6 +324,10 @@ fn verb_pause_surfaces_are_exact() {
         ]
     );
     assert_eq!(
+        checkpoint_format::seam::GC_REMOVAL_PAUSE_POINTS,
+        &["fs:removal-before-marker-swap"]
+    );
+    assert_eq!(
         checkpoint_format::seam::LOCK_PAUSE_POINTS,
         &[
             "open-store:pre-lock-read",

@@ -1,5 +1,6 @@
 [package]
 name = "checkpoint-capture"
+description = "Capture file trees with stable reads, ignore rules, and content hashes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

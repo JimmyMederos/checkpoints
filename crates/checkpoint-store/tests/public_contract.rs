@@ -194,6 +194,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "lock/timeout",
         "lock/host-unavailable",
         "pack/consolidation-not-durable",
+        "pack/existing-unverified",
         "random/entropy-unavailable",
         "record/bad-id",
         "record/multi-parent-unsupported",
@@ -309,6 +310,8 @@ fn gc_surface_and_crash_vocabulary_are_exact() {
             "gc:pack-replacements-durable-old-present",
             "gc:pack-old-staged-unfinished",
             "gc:pack-old-removed-rows-unwritten",
+            "gc:removal-marker-created-before-swap",
+            "gc:removal-marker-swapped-dir-unsynced",
         ]
     );
     for seam in checkpoint_store::GC_CRASH_POINTS {
