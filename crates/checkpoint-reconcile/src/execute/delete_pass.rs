@@ -98,7 +98,18 @@ pub(crate) fn phase_delete_pass(
                         crate::ChainCaseRule::Exact | crate::ChainCaseRule::MountBoundary(_) => None,
                     };
                     if let Some(refused) = refused {
-                        return Err(refused.to_error(site.authority.root_real()));
+                        let done = match deleted.len() {
+                            0 => format!("nothing was deleted yet; {path:?} is kept"),
+                            n => format!(
+                                "{n} path(s) this restore deletes were already deleted; \
+                                 {path:?} and the rest are kept, and nothing was written"
+                            ),
+                        };
+                        return Err(refused.to_error_part_way(
+                            site.authority.root_real(),
+                            &done,
+                            &site.resolve_with,
+                        ));
                     }
                 }
                 // THE LAST LOOK, on the open file the unlink acts on: a path

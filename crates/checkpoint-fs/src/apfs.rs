@@ -287,9 +287,11 @@ impl ApfsNamePolicy {
 /// The widest comparison key any case-folding filesystem a name may reach
 /// could apply to one component: canonical decomposition without default
 /// ignorables (APFS, ext4/f2fs casefold), full case folding approximated by
-/// uppercasing then lowercasing (`Straße`/`STRASSE`, `ﬁ`/`fi`), NTFS's
+/// lowercasing, uppercasing, then lowercasing again (`Straße`/`STRASSE`,
+/// `ﬁ`/`fi`, and capital sharp s `ẞ`, which uppercases to itself), NTFS's
 /// simple fold on top (Kelvin sign, dotless i), and the Turkic dotted
-/// capital I (`İ`, `i̇`) taken as `i`. Two names with one key MAY open one
+/// capital I (`İ`, `i̇`) taken as `i`, also with other combining marks
+/// between the letter and the dot. Two names with one key MAY open one
 /// file somewhere; names with different keys never do on any filesystem
 /// this engine knows. Used only to refuse, never to match.
 pub fn widest_case_key(name: &str) -> String {
@@ -298,14 +300,19 @@ pub fn widest_case_key(name: &str) -> String {
         .filter(|&ch| !default_ignorable(ch))
         .nfd()
         .collect();
-    let folded = crate::ntfs::fold_for_ntfs(&decomposed.to_uppercase().to_lowercase());
+    let folded =
+        crate::ntfs::fold_for_ntfs(&decomposed.to_lowercase().to_uppercase().to_lowercase());
     let mut out = String::with_capacity(folded.len());
+    // Whether the last starter (combining class 0) was `i` or `j`: a dot
+    // above that follows it, past any other combining marks, is dropped.
     let mut after_i = false;
     for ch in folded.nfd() {
         if ch == '\u{0307}' && after_i {
             continue;
         }
-        after_i = matches!(ch, 'i' | 'j');
+        if unicode_normalization::char::canonical_combining_class(ch) == 0 {
+            after_i = matches!(ch, 'i' | 'j');
+        }
         out.push(ch);
     }
     out
@@ -339,8 +346,23 @@ mod tests {
             ("\u{212A}", "k"),
             ("a\u{200B}b", "ab"),
             ("\u{3A3}\u{391}", "\u{3C3}\u{3B1}"),
+            // Capital sharp s uppercases to itself.
+            ("STRA\u{1E9E}E", "Stra\u{DF}e"),
+            ("STRA\u{1E9E}E", "STRASSE"),
+            // A dotted I with another mark between the letter and the dot.
+            ("\u{130}\u{323}", "i\u{323}"),
+            ("I\u{323}\u{307}", "i\u{323}"),
         ] {
             assert_eq!(widest_case_key(a), widest_case_key(b), "{a:?} {b:?}");
+        }
+        // Every scalar shares its key with its upper- and lowercase forms
+        // (every cased scalar is below U+20000).
+        for ch in (0..0x20000_u32).filter_map(char::from_u32) {
+            let one = ch.to_string();
+            let key = widest_case_key(&one);
+            for other in [ch.to_uppercase().to_string(), ch.to_lowercase().to_string()] {
+                assert_eq!(key, widest_case_key(&other), "{ch:?} vs {other:?}");
+            }
         }
         for (a, b) in [("a", "b"), ("ab", "a"), ("caf\u{E9}", "cafe")] {
             assert_ne!(widest_case_key(a), widest_case_key(b), "{a:?} {b:?}");

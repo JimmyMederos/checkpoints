@@ -240,6 +240,12 @@ enum FileOutcome {
 /// this write may land, creating missing parents through the owned handle
 /// after the ancestor checks. Every refusal keeps its pinned code.
 fn guard_write(site: &Site<'_>, paths: &EffectPaths<'_>, rel: &str) -> Result<(), CheckpointError> {
+    // THE CASE RULE, ASKED AT THE WRITE: every directory on the way to
+    // `rel` must still compare names exactly, asked through held handles
+    // just before anything is created, published or chmodded there (W24).
+    // Before the parents are made: a `+F` directory would turn a new
+    // `Sub` into an existing `sub`.
+    crate::casefold_guard::refuse_folding_write_path(site.authority, rel, &site.resolve_with)?;
     match crate::write::resolve_for_write(
         site.authority,
         rel,

@@ -208,7 +208,12 @@ pub(crate) fn collect_boundary_folding_dirs(
         .chain(observation.entries.iter().map(|entry| entry.path()))
         .chain(observation.specials.iter().map(|entry| entry.path.as_str()))
         .filter(|rel| boundary_differs_by_case(policy, rel) && authority.folds_under(rel))
-        .filter_map(|rel| rel.rsplit_once('/').map(|(dir, _)| dir.to_string()))
+        // A top-level name's directory is the root (`""`, which covers every
+        // path).
+        .map(|rel| {
+            rel.rsplit_once('/')
+                .map_or_else(String::new, |(dir, _)| dir.to_string())
+        })
         .collect();
     folding.sort();
     folding.dedup();
@@ -236,4 +241,50 @@ pub(crate) fn collect_undo_paths(
         .as_ref()
         .is_some_and(|lineage| lineage.resolved_planned_paths);
     authority.resolve_undo_paths_for(&raw, exact_leaf, |path| manifest.contains(path))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A root that folds (asked live) lists itself, `""`, for a top-level
+    /// name whose boundary differs by case: a `.GIT` at the root is the
+    /// `.git` boundary there.
+    #[test]
+    fn a_folding_root_is_listed_for_a_top_level_boundary_variant() {
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-verbs-folding-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
+        let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
+        authority.set_per_dir_casefold_root_for_test(false);
+        authority.set_dir_folds_for_test("", true);
+        let manifest = TreeManifest::new(
+            None,
+            vec![],
+            None,
+            vec![checkpoint_reconcile::ManifestEntry::File {
+                path: ".GIT".into(),
+                hash: None,
+                size: None,
+                mode: None,
+            }],
+        )
+        .unwrap();
+        let policy = ReconcilePolicy::default();
+        let folding = collect_boundary_folding_dirs(
+            &authority,
+            &manifest,
+            &TreeObservation::empty(),
+            &policy,
+        );
+        assert_eq!(folding, [""]);
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

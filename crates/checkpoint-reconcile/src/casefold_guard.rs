@@ -98,6 +98,33 @@ impl DestinationCaseRule {
     }
 }
 
+/// One directory's answer on a per-directory filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirCaseRule {
+    /// Its casefold flag is clear: names compare exactly.
+    Exact,
+    /// Its casefold flag is set.
+    Folds,
+    /// The flag could not be read (an ioctl error other than "not
+    /// supported"): the semantics fold boundaries to be safe, but nothing
+    /// says the directory is case-insensitive, so it is refused as
+    /// unreadable, not as casefold.
+    Unknown,
+}
+
+/// [`DirCaseRule`] of a directory's semantics on a per-directory filesystem
+/// (whose types never fold without the flag, so a fold that is only
+/// `may_fold_case` or `uncertain` means the flag was not read).
+pub(crate) fn case_rule_of(sem: NameSemantics) -> DirCaseRule {
+    if sem.case_insensitive {
+        DirCaseRule::Folds
+    } else if sem.folds_boundaries() {
+        DirCaseRule::Unknown
+    } else {
+        DirCaseRule::Exact
+    }
+}
+
 /// Why a restore was refused (before it is rendered as an error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaseRuleRefusal {
@@ -118,8 +145,35 @@ impl CaseRuleRefusal {
         }
     }
 
-    /// The refusal, naming the directory under `root`.
+    /// The refusal, naming the directory under `root`, before anything was
+    /// changed.
     pub fn to_error(&self, root: &std::path::Path) -> CheckpointError {
+        self.render(root, "Nothing was changed".to_string(), None)
+    }
+
+    /// The refusal of a run that already changed the tree (after the rescue
+    /// and the recorded intent): `done` says what was changed, and
+    /// `resolve_with` how to finish or undo it, as the other refusals made
+    /// part way through a restore do.
+    pub(crate) fn to_error_part_way(
+        &self,
+        root: &std::path::Path,
+        done: &str,
+        resolve_with: &str,
+    ) -> CheckpointError {
+        self.render(
+            root,
+            format!("The restore stopped part way: {done}. {resolve_with}"),
+            Some(resolve_with),
+        )
+    }
+
+    fn render(
+        &self,
+        root: &std::path::Path,
+        outcome: String,
+        resolve_with: Option<&str>,
+    ) -> CheckpointError {
         let dir = self.dir();
         let shown = if dir.is_empty() {
             root.display().to_string()
@@ -172,6 +226,9 @@ impl CaseRuleRefusal {
             ("issue", JsonValue::from(TRACKING_ISSUE)),
             ("hint", JsonValue::from(hint)),
         ]);
+        if let Some(resolve_with) = resolve_with {
+            detail.set("resolve_with", JsonValue::from(resolve_with));
+        }
         if let Self::UnprovenVariants { spellings, .. } = self {
             detail.set(
                 "paths",
@@ -187,7 +244,7 @@ impl CaseRuleRefusal {
             CODE,
             format!(
                 "{why}. Restores that depend on per-directory or unconfirmed case folding are not \
-                 supported yet (see {TRACKING_ISSUE}). Nothing was changed"
+                 supported yet (see {TRACKING_ISSUE}). {outcome}"
             ),
             detail,
         )
@@ -245,10 +302,13 @@ pub fn check_per_directory(
             }
         }
         match probe(dir) {
-            DirSemanticsProbe::Dir(sem) if sem.folds_boundaries() => {
-                return Err(CaseRuleRefusal::FoldingDirectory(dir.clone()));
-            }
-            DirSemanticsProbe::Dir(_) => {}
+            DirSemanticsProbe::Dir(sem) => match case_rule_of(sem) {
+                DirCaseRule::Exact => {}
+                DirCaseRule::Folds => return Err(CaseRuleRefusal::FoldingDirectory(dir.clone())),
+                DirCaseRule::Unknown => {
+                    return Err(CaseRuleRefusal::UnreadableDirectory(dir.clone()))
+                }
+            },
             // Not entered, so nothing beyond it is asked: a change there
             // meets the same boundary and is refused as a mount.
             DirSemanticsProbe::NotDir | DirSemanticsProbe::MountBoundary if !dir.is_empty() => {
@@ -410,6 +470,9 @@ fn list_dir(authority: &LiveTreeAuthority, dir: &str) -> Result<Vec<String>, Che
     } else {
         match rooted.read_dir_bounded(dir, BUDGET) {
             Ok(entries) => entries,
+            // Not a directory, or reached through a link (the walk reports a
+            // symlink component as a type mismatch too; the restore refuses
+            // it on its own): nothing to list here.
             Err(error) if error.code == "fs/type-mismatch" => None,
             Err(error) => return Err(error),
         }
@@ -455,11 +518,19 @@ pub fn refuse_unsupported_case_rule(
     check_live(authority, &effect_paths, &roots, context)
 }
 
-/// The executor's check, from what it is about to do: every path the
-/// execute-time `announcement` creates, overwrites, relinks or deletes, and
-/// every writable entry of `entries` when the pass rewrites them all
-/// (`rewrite_files`, after an unconfirmed durability barrier). Runs before
-/// consent, rescue or any change.
+/// The executor's check, from what it is about to do, before consent,
+/// rescue or any change: every path the execute-time `announcement`
+/// creates, overwrites, relinks, chmods (a byte-identical file whose mode
+/// is repaired) or deletes, every directory it empties, every write it
+/// could not place (`write_refused`, `blocked_writes`: preflight may clear
+/// one whose parent is a file being deleted, and the write pass then makes
+/// it), and every writable entry when the pass rewrites them all
+/// (`rewrite_files`, after an unconfirmed durability barrier). On an
+/// unproven root every writable entry counts, measured or not: a variant
+/// there is refused whether or not this run's measurement saw a
+/// difference, so a file edited after it cannot slip through. On a
+/// per-directory filesystem the write pass also asks each written path's
+/// directories live (`write_pass::guard_write`).
 pub(crate) fn refuse_for_execution(
     authority: &LiveTreeAuthority,
     entries: &[ManifestEntry],
@@ -468,7 +539,8 @@ pub(crate) fn refuse_for_execution(
     rewrite_files: bool,
     skipped_writes: &std::collections::HashSet<&str>,
 ) -> Result<(), CheckpointError> {
-    if rule_for(authority) == DestinationCaseRule::Uniform {
+    let rule = rule_for(authority);
+    if rule == DestinationCaseRule::Uniform {
         return Ok(());
     }
     let mut changes: Vec<&str> = announcement
@@ -477,16 +549,30 @@ pub(crate) fn refuse_for_execution(
         .map(String::as_str)
         .chain(announcement.overwrites.iter().map(|row| row.path.as_str()))
         .chain(announcement.relinks.iter().map(String::as_str))
+        .chain(announcement.mode_repairs.iter().map(String::as_str))
         .chain(announcement.deletes.iter().map(|row| row.path.as_str()))
         .chain(announcement.emptied_dirs.iter().map(String::as_str))
+        .chain(
+            announcement
+                .write_refused
+                .iter()
+                .map(|row| row.path.as_str()),
+        )
+        .chain(
+            announcement
+                .blocked_writes
+                .iter()
+                .map(|row| row.path.as_str()),
+        )
         .collect();
-    if rewrite_files {
+    if rewrite_files || rule == DestinationCaseRule::Unproven {
         changes.extend(
             entries
                 .iter()
                 .map(ManifestEntry::path)
                 .filter(|path| !skipped_writes.contains(path)),
         );
+        changes.extend(delete_paths.iter().map(String::as_str));
     }
     changes.sort_unstable();
     changes.dedup();
@@ -496,6 +582,34 @@ pub(crate) fn refuse_for_execution(
         .chain(delete_paths.iter().map(String::as_str))
         .collect();
     check_live(authority, &changes, &[], context)
+}
+
+/// The write pass's live check of one path it is about to write, chmod or
+/// link, on a per-directory filesystem: every directory from the root to
+/// the path's parent, asked through one held-handle walk just before the
+/// write. A mount on the way is left to the write's own no-cross-mount walk.
+/// Refuses part way (the rescue is kept and the intent recorded).
+pub(crate) fn refuse_folding_write_path(
+    authority: &LiveTreeAuthority,
+    rel: &str,
+    resolve_with: &str,
+) -> Result<(), CheckpointError> {
+    if !authority.supports_per_dir_casefold() {
+        return Ok(());
+    }
+    let refused = match authority.chain_case_rule(rel) {
+        crate::ChainCaseRule::Folds(dir) => CaseRuleRefusal::FoldingDirectory(dir),
+        crate::ChainCaseRule::Unreadable(dir) => CaseRuleRefusal::UnreadableDirectory(dir),
+        crate::ChainCaseRule::Exact | crate::ChainCaseRule::MountBoundary(_) => return Ok(()),
+    };
+    Err(refused.to_error_part_way(
+        authority.root_real(),
+        &format!(
+            "nothing was written to {rel:?}; files this restore deletes may already be gone and \
+             files written before it may already be in place"
+        ),
+        resolve_with,
+    ))
 }
 
 #[cfg(test)]

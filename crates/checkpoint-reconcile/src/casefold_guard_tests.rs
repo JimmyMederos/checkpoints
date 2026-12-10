@@ -674,3 +674,117 @@ fn a_mount_point_is_never_entered_or_called_a_case_rule() {
     );
     assert_eq!(tree.asked, ["", "sub"]);
 }
+
+/// Paths the announcement could not place (a file in the way that the plan
+/// deletes, so preflight clears them) are written too: they count.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_execute_time_check_counts_writes_the_announcement_could_not_place() {
+    let base = std::env::temp_dir().join(format!(
+        "ckpt-casefold-refused-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(base.join("box")).unwrap();
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
+    let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
+    if !authority.supports_per_dir_casefold() {
+        authority.set_per_dir_casefold_root_for_test(false);
+    }
+    authority.set_dir_folds_for_test("box", true);
+    let entries = vec![ManifestEntry::File {
+        path: "box/sub/a.txt".into(),
+        digest: "0".repeat(64),
+        size: 1,
+        mode: None,
+    }];
+    let none = std::collections::HashSet::new();
+    let refused_write = Announcement {
+        write_refused: vec![crate::announce::RefusedWrite {
+            path: "box/sub/a.txt".into(),
+            kind: crate::announce::RefusalKind::OutsideRoot(std::path::PathBuf::from("/x")),
+        }],
+        ..Announcement::default()
+    };
+    assert_eq!(
+        refuse_for_execution(&authority, &entries, &[], &refused_write, false, &none)
+            .unwrap_err()
+            .code,
+        CODE
+    );
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// On an unproven root every writable entry counts, measured or not: two
+/// spellings of one name in the checkpoint refuse even when this run's
+/// measurement saw nothing to write (a file edited after it would be).
+#[cfg(unix)]
+#[test]
+fn an_unproven_root_counts_every_entry_at_execution() {
+    let base = std::env::temp_dir().join(format!(
+        "ckpt-casefold-unproven-exec-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(base.join("2026/sub")).unwrap();
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
+    let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
+    authority.per_dir_casefold = false;
+    authority.names = MAY_FOLD;
+    if authority.apfs_names().is_some() {
+        std::fs::remove_dir_all(base).unwrap();
+        return;
+    }
+    let file = |path: &str| ManifestEntry::File {
+        path: path.into(),
+        digest: "0".repeat(64),
+        size: 1,
+        mode: None,
+    };
+    let none = std::collections::HashSet::new();
+    let quiet = Announcement::default();
+    let entries = vec![file("2026/sub/A.txt"), file("2026/sub/a.txt")];
+    let refused =
+        refuse_for_execution(&authority, &entries, &[], &quiet, false, &none).unwrap_err();
+    assert_eq!(refused.code, CODE);
+    // No variants: nothing refused.
+    let entries = vec![file("2026/sub/A.txt"), file("2026/sub/b.txt")];
+    assert!(refuse_for_execution(&authority, &entries, &[], &quiet, false, &none).is_ok());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A flags ioctl that failed for another reason leaves semantics that fold
+/// boundaries without saying the directory is case-insensitive: refused as
+/// unreadable, not as casefold.
+#[test]
+fn an_unread_flag_is_refused_as_unreadable_not_casefold() {
+    assert_eq!(case_rule_of(MAY_FOLD), DirCaseRule::Unknown);
+    assert_eq!(case_rule_of(UNCERTAIN), DirCaseRule::Unknown);
+    assert_eq!(case_rule_of(CASEFOLD), DirCaseRule::Folds);
+    assert_eq!(case_rule_of(POSIX), DirCaseRule::Exact);
+    let mut probe = |dir: &str| {
+        if dir == "box" {
+            DirSemanticsProbe::Dir(MAY_FOLD)
+        } else {
+            DirSemanticsProbe::Dir(POSIX)
+        }
+    };
+    assert_eq!(
+        check_per_directory(&["".into(), "box".into()], &mut probe),
+        Err(CaseRuleRefusal::UnreadableDirectory("box".into()))
+    );
+    let part_way = CaseRuleRefusal::FoldingDirectory("box".into()).to_error_part_way(
+        std::path::Path::new("/w"),
+        "2 path(s) were already deleted",
+        "Run `ckpt restore-files --continue` (or `--abort`).",
+    );
+    assert!(!part_way.message.contains("Nothing was changed"));
+    assert!(part_way.message.contains("2 path(s) were already deleted"));
+    assert!(part_way.message.contains("--abort"));
+}

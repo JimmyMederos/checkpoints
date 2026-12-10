@@ -79,6 +79,8 @@ pub struct WriteDescription {
     pub creates: Vec<String>,
     pub relinks: Vec<String>,
     pub verified_count: usize,
+    /// Byte-identical files whose mode the write pass repairs.
+    pub mode_repairs: Vec<String>,
     pub blocked_writes: Vec<BlockedWrite>,
     pub write_refused: Vec<RefusedWrite>,
     /// Plan-known boundary facts carried through verbatim.
@@ -94,6 +96,7 @@ impl WriteDescription {
         announcement.creates = self.creates.clone();
         announcement.relinks = self.relinks.clone();
         announcement.verified_count = self.verified_count;
+        announcement.mode_repairs = self.mode_repairs.clone();
         announcement
             .overwrites
             .extend(self.overwrites.iter().cloned());
@@ -326,8 +329,10 @@ pub fn describe_write_set(
                     }
                     continue;
                 }
-                let digest = match entry {
-                    ManifestEntry::File { digest, size, .. } => (digest, *size),
+                let (digest, claimed_mode) = match entry {
+                    ManifestEntry::File {
+                        digest, size, mode, ..
+                    } => ((digest, *size), *mode),
                     ManifestEntry::Link { .. } => unreachable!(),
                 };
                 let dest_is_link = meta.kind == EntryKind::Symlink;
@@ -343,6 +348,15 @@ pub fn describe_write_set(
                 match measurement {
                     Ok(matches) if matches && meta.len == digest.1 && !dest_is_link => {
                         out.verified_count += 1;
+                        // The write pass repairs a differing mode on this
+                        // file (`write_pass::mode_verdict`): a change too.
+                        if crate::engine::MODE_OBSERVABLE {
+                            if let Some(claimed) = claimed_mode {
+                                if meta.mode.unwrap_or(0) & 0o7777 != claimed & 0o7777 {
+                                    out.mode_repairs.push(path.clone());
+                                }
+                            }
+                        }
                         out.classified.push(ClassifiedWrite {
                             path: path.clone(),
                             class: WriteClass::Verified,

@@ -206,6 +206,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
         creates: vec!["c".into()],
         relinks: vec!["l".into()],
         verified_count: 1,
+        mode_repairs: Vec::new(),
         emptied_dirs: vec!["e".into()],
         kept_dirs: vec![("k".into(), 2)],
         gone_deletes: vec!["g".into()],

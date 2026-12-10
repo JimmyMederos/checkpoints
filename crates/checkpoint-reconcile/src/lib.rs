@@ -512,16 +512,42 @@ impl LiveTreeAuthority {
             .dir_probes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-seams"))]
-        if let Some(known) = self
-            .dir_probe_overrides
-            .lock()
-            .ok()
-            .and_then(|overrides| overrides.get(rel_dir).copied())
-            .and_then(|(known, from)| (_count >= from).then_some(known))
-        {
+        if let Some(known) = self.probe_override(rel_dir, _count) {
             return known;
         }
         self.rooted.probe_dir_name_semantics(rel_dir)
+    }
+
+    /// Count one directory answered during a chain walk, and let a test
+    /// override replace the answer.
+    fn counted_probe(
+        &self,
+        _rel_dir: &str,
+        probe: checkpoint_fs::DirSemanticsProbe,
+    ) -> checkpoint_fs::DirSemanticsProbe {
+        let _count = self
+            .dir_probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some(known) = self.probe_override(_rel_dir, _count) {
+            return known;
+        }
+        probe
+    }
+
+    /// The test override for `rel_dir`, if it is in force at the `count`th
+    /// probe.
+    #[cfg(any(test, feature = "test-seams"))]
+    fn probe_override(
+        &self,
+        rel_dir: &str,
+        count: usize,
+    ) -> Option<checkpoint_fs::DirSemanticsProbe> {
+        self.dir_probe_overrides
+            .lock()
+            .ok()
+            .and_then(|overrides| overrides.get(rel_dir).copied())
+            .and_then(|(known, from)| (count >= from).then_some(known))
     }
 
     /// Does the existing directory `rel_dir` open names in another case? The
@@ -565,28 +591,26 @@ impl LiveTreeAuthority {
         use checkpoint_fs::DirSemanticsProbe;
         let rel = rel.trim_matches('/');
         let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-        let mut dir = String::new();
-        let parts = std::iter::once("").chain(parent.split('/').filter(|part| !part.is_empty()));
-        for part in parts {
-            if !part.is_empty() {
-                if !dir.is_empty() {
-                    dir.push('/');
-                }
-                dir.push_str(part);
-            }
-            match self.probe_dir(&dir) {
-                DirSemanticsProbe::Dir(sem) if sem.folds_boundaries() => {
-                    return ChainCaseRule::Folds(dir)
-                }
-                DirSemanticsProbe::Dir(_) => {}
-                DirSemanticsProbe::NotDir if !dir.is_empty() => return ChainCaseRule::Exact,
-                DirSemanticsProbe::MountBoundary => return ChainCaseRule::MountBoundary(dir),
+        let mut found = ChainCaseRule::Exact;
+        self.rooted.probe_dir_chain(parent, &mut |dir, probe| {
+            let probe = self.counted_probe(dir, probe);
+            found = match probe {
+                DirSemanticsProbe::Dir(sem) => match casefold_guard::case_rule_of(sem) {
+                    casefold_guard::DirCaseRule::Exact => return false,
+                    casefold_guard::DirCaseRule::Folds => ChainCaseRule::Folds(dir.to_string()),
+                    casefold_guard::DirCaseRule::Unknown => {
+                        ChainCaseRule::Unreadable(dir.to_string())
+                    }
+                },
+                DirSemanticsProbe::NotDir if !dir.is_empty() => ChainCaseRule::Exact,
+                DirSemanticsProbe::MountBoundary => ChainCaseRule::MountBoundary(dir.to_string()),
                 DirSemanticsProbe::NotDir | DirSemanticsProbe::Unreadable => {
-                    return ChainCaseRule::Unreadable(dir)
+                    ChainCaseRule::Unreadable(dir.to_string())
                 }
-            }
-        }
-        ChainCaseRule::Exact
+            };
+            true
+        });
+        found
     }
 
     /// The REAL root this authority resolves to.

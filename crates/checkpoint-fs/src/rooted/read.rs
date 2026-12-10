@@ -565,6 +565,66 @@ impl<D: DirHandle> RootedDir<D> {
         }
     }
 
+    /// Probe every directory from the root to `rel` (inclusive) in ONE walk
+    /// through held handles: `visit` is called with the root (`""`) and then
+    /// each directory below it, root-relative, and the walk stops when it
+    /// returns true or at the first answer that is not a directory. Each
+    /// step is the same no-follow, forbidden-checked (and, under
+    /// [`Self::refuse_mount_crossing`], no-cross-mount) open as every other
+    /// walk, and each directory is asked through the handle just opened, so
+    /// nothing is probed across a mount, by a path that could have moved, or
+    /// twice. A missing directory ends the chain with `NotDir`.
+    pub fn probe_dir_chain(
+        &self,
+        rel: &str,
+        visit: &mut dyn FnMut(&str, crate::backend::DirSemanticsProbe) -> bool,
+    ) {
+        use crate::backend::DirSemanticsProbe;
+        if visit("", DirSemanticsProbe::Dir(self.root.name_semantics())) || rel.is_empty() {
+            return;
+        }
+        let Ok(components) = validate_rel_path(rel) else {
+            visit(rel, DirSemanticsProbe::Unreadable);
+            return;
+        };
+        let Ok(mut dir) = self.root_handle_clone() else {
+            visit("", DirSemanticsProbe::Unreadable);
+            return;
+        };
+        let mut at = String::with_capacity(rel.len());
+        for component in &components {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(component);
+            match self.open_dir_step(&dir, OsStr::new(component)) {
+                Ok(child) => {
+                    if self.check_not_forbidden(&child, &at).is_err() {
+                        visit(&at, DirSemanticsProbe::Unreadable);
+                        return;
+                    }
+                    if visit(&at, DirSemanticsProbe::Dir(child.name_semantics())) {
+                        return;
+                    }
+                    dir = child;
+                }
+                Err(e) if is_absent(&e) => {
+                    visit(&at, DirSemanticsProbe::NotDir);
+                    return;
+                }
+                Err(e) => {
+                    let probe = match self.step_err(e, &at).code {
+                        "fs/type-mismatch" => DirSemanticsProbe::NotDir,
+                        "fs/mount-boundary" => DirSemanticsProbe::MountBoundary,
+                        _ => DirSemanticsProbe::Unreadable,
+                    };
+                    visit(&at, probe);
+                    return;
+                }
+            }
+        }
+    }
+
     /// [`Self::name_semantics`] of the directory at `rel` (the root itself
     /// when empty), reached through the authority's no-follow walk. A
     /// directory that cannot be reached is judged by the strictest rules.

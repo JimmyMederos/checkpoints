@@ -259,8 +259,13 @@ pub struct Announcement {
     /// link carries no user bytes, folding it into DESTROY would inflate
     /// the one number that has to be trustworthy).
     pub relinks: Vec<String>,
-    /// Files already byte-identical: untouched by the write pass.
+    /// Files already byte-identical: untouched by the write pass, except
+    /// for a mode repair (below).
     pub verified_count: usize,
+    /// Byte-identical files whose recorded mode differs from the one on
+    /// disk: the write pass changes their mode (counted in
+    /// `verified_count` too).
+    pub mode_repairs: Vec<String>,
     /// Directories this restore empties (deepest-first removal order).
     pub emptied_dirs: Vec<String>,
     /// Directories that keep children (named with remaining count).

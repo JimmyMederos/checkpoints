@@ -184,6 +184,17 @@ fn the_delete_pass_refuses_when_a_directory_starts_folding_during_the_run() {
         tree.join("box/old.txt").exists(),
         "nothing is unlinked once the directory folds"
     );
+    // Part way, and said so: not "nothing was changed".
+    assert!(
+        refused.message.contains("stopped part way"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("Nothing was changed"),
+        "{}",
+        refused.message
+    );
     // The refusal came from the delete pass: the intent was recorded.
     assert!(matches!(
         inspect_intent(&control).unwrap(),
@@ -244,4 +255,130 @@ fn a_mount_on_the_way_to_a_delete_is_not_reported_as_case_folding() {
         assert_ne!(error.code, CODE, "{}", error.message);
     }
     assert!(authority.dir_probe_count() > 2);
+}
+
+fn one_file_plan(path: &str, bytes: &[u8], mode: Option<u32>) -> RestorePlan {
+    RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![],
+        entries: vec![ManifestEntry::File {
+            path: path.into(),
+            digest: checkpoint_format::sha256_hex(bytes),
+            size: bytes.len() as u64,
+            mode,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    }
+}
+
+/// A byte-identical file whose mode differs is changed too (chmod): the
+/// execute-time check counts it, before the rescue.
+#[test]
+fn a_mode_only_repair_in_a_folding_directory_is_refused_before_rescue() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_scratch, tree, control) = scratch("chmod");
+    let bytes = b"same\n";
+    std::fs::write(tree.join("box/a.txt"), bytes).unwrap();
+    std::fs::set_permissions(
+        tree.join("box/a.txt"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let plan = one_file_plan("box/a.txt", bytes, Some(0o755));
+    let authority = per_directory_authority(&tree);
+    authority.set_dir_folds_for_test("box", true);
+    let rescue = Rescue {
+        captured: Cell::new(false),
+        flip: None,
+    };
+    let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let refused = execute_restore_with(
+        &authority,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&rescue),
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, CODE, "{}", refused.message);
+    assert!(!rescue.captured.get(), "refused before the rescue");
+    let mode = std::fs::metadata(tree.join("box/a.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o644, "the mode was not changed");
+}
+
+/// The file matched when the run measured it, was edited before the rescue
+/// (which holds the edit), and its directory folds by the time it is
+/// written: the write pass asks the directory live and stops before the
+/// write, part way, with the rescue named.
+#[test]
+fn the_write_pass_refuses_a_directory_that_folds_when_it_writes() {
+    let (_scratch, tree, control) = scratch("write");
+    let bytes = b"restored\n";
+    std::fs::write(tree.join("box/a.txt"), bytes).unwrap();
+    let plan = one_file_plan("box/a.txt", bytes, None);
+    let authority = per_directory_authority(&tree);
+    struct EditThenFold<'a>(&'a LiveTreeAuthority);
+    impl RescueSink for EditThenFold<'_> {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            std::fs::write(root.join("box/a.txt"), b"edited\n").unwrap();
+            let digests = RescueDigests::scan(root)?;
+            self.0.set_dir_folds_for_test("box", true);
+            Ok(RescueRef {
+                ref_: "pre-restore@1".to_string(),
+                head: Some("pre-restore".to_string()),
+                id: None,
+                digests: Some(digests),
+            })
+        }
+    }
+    let blob_store = tree.parent().unwrap().join("store");
+    let digest = checkpoint_format::sha256_hex(bytes);
+    let shard = blob_store.join("objects").join(&digest[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&digest), bytes).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&blob_store));
+    let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let refused = execute_restore_with(
+        &authority,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&EditThenFold(&authority)),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, CODE, "{}", refused.message);
+    assert_eq!(
+        std::fs::read(tree.join("box/a.txt")).unwrap(),
+        b"edited\n",
+        "nothing was written into the folding directory"
+    );
+    assert!(
+        refused.message.contains("stopped part way"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("Nothing was changed"),
+        "{}",
+        refused.message
+    );
+    assert!(matches!(
+        inspect_intent(&control).unwrap(),
+        RestoreInspection::Incomplete(_)
+    ));
 }
