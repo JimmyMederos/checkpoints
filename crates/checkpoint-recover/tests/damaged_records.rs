@@ -76,6 +76,40 @@ fn only_ds_store_at_records_root_reproduces_and_is_tolerated() {
     assert!(stderr.contains("records/.DS_Store"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_nonportable_stray_file_is_reported_without_blocking_recovery() {
+    let (dir, store, id, _) = store_with_good_checkpoint("stray-trailing-dot");
+    std::fs::write(store.join("records/notes."), b"stray notes").unwrap();
+    let store_s = store.to_str().unwrap();
+    let out = dir.path().join("out");
+    let list = run_bin(&["--store", store_s, "--list"], dir.path());
+    let recover = run_bin(
+        &[
+            "--store",
+            store_s,
+            "--ref",
+            &id[..8],
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        (list.0, recover.0),
+        (0, 0),
+        "list: {list:?}, recover: {recover:?}"
+    );
+    assert!(list.1.contains(&id[..12]), "{}", list.1);
+    for stderr in [list.2, recover.2] {
+        assert!(stderr.contains("skipped: records/notes."), "{stderr}");
+    }
+    assert_eq!(
+        std::fs::read(out.join("notes.txt")).unwrap(),
+        b"important user data\n"
+    );
+}
+
 #[test]
 fn stray_ds_store_at_records_root_does_not_block_ref_or_list() {
     let (dir, store, id, _manifest) = store_with_good_checkpoint("stray-ds-store");

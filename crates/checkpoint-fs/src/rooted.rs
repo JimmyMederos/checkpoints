@@ -559,6 +559,7 @@ struct StagingParent<D> {
     dir: D,
     identity: HandleIdentity,
     rel: String,
+    depth: usize,
 }
 
 /// A staging directory pinned for a group of publications. Its handle and
