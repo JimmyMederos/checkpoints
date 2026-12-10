@@ -1124,6 +1124,21 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   it may not be inside the store (`ws/new-target-in-store`) nor inside a
   workspace being reclaimed (`ws/new-path-claimed`). The name follows
   `ws adopt`'s rules and must be free (`ws/name-taken`).
+- **On macOS.** Only a fresh, unsynced checkout runs, and git always does
+  it (`--sync`, `--recycle`, `--continue` and `--abandon` refuse
+  `cli/unsupported-on-macos`; any other mode the plan would take refuses
+  `ws/new-mode-unavailable`). The destination's parent, the store and the
+  Git common directory must each be on APFS, checked separately before
+  anything is recorded, previews included (`ws/unsupported-filesystem`). The
+  destination may not be inside the project, the store or the Git common
+  directory (`ws/new-target-nested`). Every path in the commit, implied
+  directories included, is compared under the destination volume's case and
+  Unicode rules and the new branch name under the Git volume's: an alias, or
+  a name that aliases `.git`, the marker or ckpt's temporary gitfile at the
+  root, refuses `ws/apfs-name-conflict`. A Git administration path with a
+  component that is not a directory refuses `ws/new-admin-unsafe`. The
+  checkout is staged privately and published with an exclusive rename. A run
+  that stops keeps its artifacts and its name reserved: use another name.
 - **Repositories it does not register.** A repository whose refs are kept
   in another backend than files (`extensions.refStorage`, reftable:
   `ws/new-ref-storage`); one whose configuration has any `includeIf
@@ -1388,6 +1403,12 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   `ws/verify-changed` (the record changed meanwhile). No eligible file (a
   tracked, merged, regular file git watches and calls unmodified) is ever
   skipped while the tree is called verified.
+- On macOS the workspace and the store must be on APFS
+  (`ws/unsupported-filesystem`). Tracked paths that alias one another under
+  the volume's case and Unicode rules refuse `ws/apfs-name-conflict`, even
+  when git calls them modified. Files are flushed with `F_FULLFSYNC` through
+  held directories, and a workspace or index that moves or changes while it
+  is checked records nothing and keeps the warning.
 
 `--json`: `{ "schema": 1, "action", "workspace": <record>, "checked",
 "modified", "unwatched", "synced", "differs": [ "<path>" ] }`.
