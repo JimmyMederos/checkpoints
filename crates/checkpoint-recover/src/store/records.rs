@@ -44,7 +44,7 @@ pub(super) fn parse_and_verify_record(
     assert_supported_schema(&value).map_err(|err| RecoverError::new(err.to_string()))?;
     let JsonValue::Object(object) = value else {
         return Err(RecoverError::new(
-            "record/unknown-schema-major: checkpoint record is not a JSON object",
+            "record/invalid-schema-version: checkpoint record is not a JSON object",
         ));
     };
     verify_record(&object).map_err(|err| RecoverError::new(err.to_string()))?;

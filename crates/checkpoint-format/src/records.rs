@@ -57,16 +57,24 @@ fn js_parse_int(s: &str) -> Option<i64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-/// Parse an on-disk `major.minor` version string. Both components must
-/// contain only decimal digits, and the major must be positive. A major too
-/// large for i64 is still a future version.
+/// Parse an on-disk `major.minor` version string. Both components must be
+/// canonical decimal integers (digits only, no leading zero unless the
+/// component is exactly `0`) that fit in an i64, and the major must be
+/// positive. Anything else, including `"02.0"`, `"2.00"`, or a major past
+/// i64, is malformed rather than a future version.
 pub fn schema_version_major(version: &JsonValue) -> Option<i64> {
     let (major, minor) = version.as_str()?.split_once('.')?;
-    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !decimal(major) || !decimal(minor) {
-        return None;
-    }
-    let major = major.parse().unwrap_or(i64::MAX);
+    let canonical = |s: &str| {
+        let digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let no_leading_zero = s == "0" || !s.starts_with('0');
+        if digits && no_leading_zero {
+            s.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let major = canonical(major)?;
+    canonical(minor)?;
     (major > 0).then_some(major)
 }
 

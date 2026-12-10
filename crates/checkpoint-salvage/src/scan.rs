@@ -466,7 +466,7 @@ fn authenticate_record(
     let Some(object) = value.as_object() else {
         return fail(
             checkpoint_format::error::refusal(
-                "record/unknown-schema-major",
+                "record/invalid-schema-version",
                 "checkpoint record is not a JSON object",
                 checkpoint_format::JsonObject::new(),
             ),

@@ -650,7 +650,18 @@ fn a_future_head_schema_is_reported_separately_from_damage() {
 fn malformed_head_versions_are_damaged_and_the_tip_is_still_checked() {
     let root = fixture_copy("single-files", "bad-head-versions");
     let path = root.join("heads/main.json");
-    for version in ["null", r#""corrupt""#, r#""""#, "false", "0", r#""0.0""#] {
+    for version in [
+        "null",
+        r#""corrupt""#,
+        r#""""#,
+        "false",
+        "0",
+        r#""0.0""#,
+        r#""02.0""#,
+        r#""01.0""#,
+        r#""1.00""#,
+        r#""99999999999999999999.0""#,
+    ] {
         std::fs::write(&path, format!(r#"{{"schema_version":{version}}}"#)).unwrap();
         let report = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
         assert_eq!(state_of(&report), VERIFY_DAMAGED, "{version}: {report:?}");
@@ -697,6 +708,10 @@ fn damaged_records_outrank_well_formed_future_records() {
         r#"{"schema_version":0}"#,
         r#"{"schema_version":[2]}"#,
         r#"{"schema_version":"2garbage.0"}"#,
+        r#"{"schema_version":"02.0"}"#,
+        r#"{"schema_version":"2.00"}"#,
+        r#"{"schema_version":"99999999999999999999.0"}"#,
+        r#"{"schema_version":"2.99999999999999999999"}"#,
     ] {
         std::fs::write(&damaged, content).unwrap();
         let report = verify_store(&store, None, true, || 0.0).unwrap();
