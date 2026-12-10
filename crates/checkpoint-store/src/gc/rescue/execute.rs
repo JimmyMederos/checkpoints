@@ -1,8 +1,8 @@
 //! Receipt-first rescue-head closing and interrupted-run reconciliation.
 
 use super::{
-    head_rel, protected_heads, CloseCandidate, CloseKind, RescueOutcome, RescuePlan, Skipped,
-    HEADS_FILE, HEAD_REMOVALS_DIR,
+    head_rel, heads_may_alias, protected_heads, CloseCandidate, CloseKind, RescueOutcome,
+    RescuePlan, Skipped, HEADS_FILE, HEAD_REMOVALS_DIR,
 };
 use crate::gc::receipts::{append_row, ensure_run_dir, line, PendingRun, RECEIPT_BUDGET};
 use checkpoint_format::error::refusal;
@@ -200,7 +200,7 @@ fn close_one(
     else {
         return Ok(Err("unreadable"));
     };
-    if cfg!(target_os = "macos") {
+    if heads_may_alias(authority) {
         match store.heads.exists(&row.name) {
             Ok(true) => {}
             Ok(false) => return Ok(Err("already-absent")),

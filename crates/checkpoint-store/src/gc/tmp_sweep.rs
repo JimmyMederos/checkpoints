@@ -246,7 +246,7 @@ fn remove_one(
         return Ok(false);
     };
     authority.finish_staged_removal(&staged)?;
-    let _ = authority.unlink_staged_removal(transition, &staged);
+    let _ = authority.remove_entry(transition);
     Ok(true)
 }
 
