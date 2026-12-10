@@ -228,11 +228,16 @@ pub(super) fn sync_file_verified(
         }
     }
 
-    set_readonly_on_handle(&attr_handle, false)?;
+    // Armed BEFORE the clear: `set_readonly_on_handle` can clear the bit and
+    // still fail afterwards (its read-back `metadata()`), and the file must
+    // not be left writable then. Restoring is idempotent (a file that is
+    // still read-only is left as it is), so the guard stays armed even when
+    // the clear reports failure.
     let mut guard = RestoreReadonly {
         file: &attr_handle,
         armed: true,
     };
+    set_readonly_on_handle(&attr_handle, false)?;
 
     let flush_res: io::Result<SyncVerified> = (|| {
         let writable = match dir.open_file_write(name) {

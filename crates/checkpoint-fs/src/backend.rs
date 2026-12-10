@@ -784,8 +784,14 @@ pub trait DirHandle: Sized {
         if !file.metadata()?.is_file() || file_id(&file)? != expected_id {
             return Ok(SyncVerified::IdentityChanged);
         }
-        if crate::sync_regular_file(&file).is_ok() {
-            return Ok(SyncVerified::Synced);
+        match crate::sync_regular_file(&file) {
+            Ok(()) => return Ok(SyncVerified::Synced),
+            // Only a refusal to flush through a read handle retries through
+            // a write handle: a writeback error (EIO, ENOSPC, ...) is
+            // reported once per open file description, and a fresh one's
+            // flush could succeed and hide it.
+            Err(e) if crate::fsync_needs_write_handle(&e) => {}
+            Err(e) => return Err(e),
         }
         drop(file);
         let writable = match self.open_file_write(name) {

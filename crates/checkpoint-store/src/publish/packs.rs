@@ -56,7 +56,9 @@ use super::*;
 mod verify;
 pub(crate) use verify::verify_existing_pack_file;
 #[cfg(test)]
-pub(crate) use verify::{with_test_flush_outcome, FlushOutcome};
+pub(crate) use verify::{
+    assert_unsynced_carries_cause, test_flush_failure, with_test_flush_outcome, FlushOutcome,
+};
 
 const WRITE_BUFFER: usize = 256 * 1024;
 

@@ -92,7 +92,8 @@ Rules:
 - L4. Staging names in `tmp/`: `<label>-<pid hex>-<8 random bytes hex>.tmp`,
   plus temporary removal markers `marker.<target>.<pid hex>-<8 random bytes hex>.tmp`
   (falling back to `marker-<pid hex>-<8 random bytes hex>.tmp` only if `<target>`
-  exceeds 200 bytes) written in `gc/<run>/removals/` and in `tmp/` (with
+  exceeds 200 bytes) written in `gc/<run>/removals/`, in `gc/<run>/head-removals/`
+  (GC rescue-head removals) and in `tmp/` (with
   `<target>` = `swept-<pid hex>-<16 hex>.tmp`) while finishing a staged removal.
   Test for the removal-marker name contract:
   `fs/tests/public_contract.rs :: removal_marker_name_contract_is_exact`.

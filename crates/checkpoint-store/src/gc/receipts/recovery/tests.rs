@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_cas::pack::encode_pack;
 use checkpoint_format::JsonValue;
 
-use crate::publish::{with_test_flush_outcome, FlushOutcome};
+use crate::publish::{test_flush_failure, with_test_flush_outcome, FlushOutcome};
 use crate::{garbage_collect, init_store, GcRequest};
 
 type Hook = Box<dyn Fn() + Send + Sync>;
@@ -84,13 +84,17 @@ fn recovery_existing_pack_durability_and_racing_publish() {
         std::fs::write(&canonical, &pack_bytes).unwrap();
         let before_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
 
-        let err = with_test_flush_outcome(FlushOutcome::Unavailable, || run_gc(&root)).unwrap_err();
+        let err = with_test_flush_outcome(FlushOutcome::Unavailable(test_flush_failure()), || {
+            run_gc(&root)
+        })
+        .unwrap_err();
         assert_eq!(err.code, "pack/existing-unverified", "{err}");
         assert_eq!(
             err.detail.get("reason").and_then(JsonValue::as_str),
             Some("unsynced"),
             "{err}"
         );
+        crate::publish::assert_unsynced_carries_cause(&err);
         let after_id = checkpoint_fs::file_id(&std::fs::File::open(&canonical).unwrap()).unwrap();
         assert_eq!(
             before_id, after_id,

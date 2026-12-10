@@ -884,12 +884,14 @@ mod packs;
 mod repack;
 mod revalidate;
 pub use batch::PublishBatch;
+#[cfg(test)]
+pub(crate) use packs::{
+    assert_unsynced_carries_cause, test_flush_failure, with_test_flush_outcome, FlushOutcome,
+};
 pub use packs::{
     plan_merge, plan_merge_within, MergeReport, PACK_MERGE_BYTES_PER_SAVE, PACK_MERGE_HARD_LIMIT,
 };
 pub(crate) use packs::{verify_existing_pack_file, Rewrite};
-#[cfg(test)]
-pub(crate) use packs::{with_test_flush_outcome, FlushOutcome};
 pub(crate) use repack::repack_inventory;
 pub use repack::RepackReport;
 

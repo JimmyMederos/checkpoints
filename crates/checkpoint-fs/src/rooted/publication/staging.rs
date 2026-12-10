@@ -238,42 +238,14 @@ fn stage_file(
 }
 
 /// Unlink `(dir, name)` after confirming no-follow that it still denotes
-/// `owned`'s regular-file inode.
-///
-/// On Windows, removal is handle-pinned (`open_entry_for_removal` +
-/// `remove_opened_file`) with no path-reopen gap. On Unix, POSIX has no
-/// unlink-by-fd syscall, so a narrow window remains between the `fstat`
-/// identity check and `unlinkat` (narrowed by the private staging name inside
-/// a locked store directory).
+/// `owned`'s regular-file inode (handle-pinned where the backend can open the
+/// entry itself, by name after an identity check elsewhere; see
+/// [`remove_file_if_id`](crate::rooted::tree::removal::remove_file_if_id)).
 pub(super) fn remove_if_owned<D: DirHandle>(dir: &D, name: &OsStr, owned: &std::fs::File) {
     let Ok(expected) = crate::backend::file_id(owned) else {
         return;
     };
-    #[cfg(windows)]
-    {
-        let Ok(current) = dir.open_entry_for_removal(name) else {
-            return;
-        };
-        if current
-            .metadata()
-            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            && crate::backend::file_id(&current).ok() == Some(expected)
-        {
-            let _ = dir.remove_opened_file(name, &current);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let Ok(current) = dir.open_file(name) else {
-            return;
-        };
-        let same = current.metadata().is_ok_and(|m| m.is_file())
-            && crate::backend::file_id(&current).ok() == Some(expected);
-        drop(current);
-        if same {
-            let _ = dir.remove_file(name);
-        }
-    }
+    crate::rooted::tree::removal::remove_file_if_id(dir, name, expected);
 }
 
 #[derive(Clone, Copy)]

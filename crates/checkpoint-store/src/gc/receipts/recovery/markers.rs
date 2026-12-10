@@ -2,6 +2,7 @@
 //! (`gc/<run>/removals/marker.<target>.*.tmp`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 
 use checkpoint_cas::pack::PackFile;
 use checkpoint_format::error::refusal;
@@ -26,9 +27,42 @@ pub(super) struct ScannedMarkers {
     /// `PackFile::open` (body integrity is verified once in `recovery.rs` so
     /// body-damaged packs route to `salvage_pack`).
     pub(super) stranded_packs: BTreeMap<String, (String, PackFile)>,
-    /// Verified marker names and `FileId`s observed during Pass 1 so Pass 2
-    /// (`verify_no_new_removals_or_markers`) does not re-hash unchanged files.
-    seen_markers: BTreeMap<String, FileId>,
+    /// Every marker Pass 1 saw (verified or 0-byte), by name, with the
+    /// [`MarkerStamp`] read from the handle it was judged through. Pass 2
+    /// (`verify_no_new_removals_or_markers`) refuses any marker that is not
+    /// here or whose stamp differs, so it never has to re-hash.
+    seen_markers: BTreeMap<String, MarkerStamp>,
+}
+
+/// What a write to a marker changes: its identity, its length and its
+/// modification time (and, on Unix, its inode change time, which also moves
+/// when the modification time is set back). The same name with an equal stamp
+/// is the file Pass 1 judged, unchanged; anything else is new to this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarkerStamp {
+    id: FileId,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+fn marker_stamp(file: &File, rel: &str) -> Result<MarkerStamp, CheckpointError> {
+    let meta = file
+        .metadata()
+        .map_err(|e| checkpoint_fs::error::io(e, "fstat removal marker", rel))?;
+    let id = checkpoint_fs::file_id(file)
+        .map_err(|e| checkpoint_fs::error::io(e, "witness removal marker", rel))?;
+    Ok(MarkerStamp {
+        id,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        changed: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ctime(), meta.ctime_nsec())
+        },
+    })
 }
 
 enum VerifiedMarker {
@@ -65,7 +99,7 @@ pub(super) fn scan_removals_and_markers(
     let Some(entries) = authority.read_dir_bounded(removals_rel, ByteBudget::DIR_ENTRIES)? else {
         return Ok(result);
     };
-    let mut nonempty_markers: Vec<(String, String)> = Vec::new();
+    let mut nonempty_markers: Vec<(String, String, File, u64)> = Vec::new();
     let mut empty_blob_markers: Vec<String> = Vec::new();
     for entry in entries {
         let name = entry.name.to_str().ok_or_else(|| {
@@ -94,14 +128,9 @@ pub(super) fn scan_removals_and_markers(
             let Some(file) = authority.open_regular_file(&rel)? else {
                 continue;
             };
-            let meta = file
-                .metadata()
-                .map_err(|e| checkpoint_fs::error::io(e, "fstat removal marker", &rel))?;
-            let id = checkpoint_fs::file_id(&file)
-                .map_err(|e| checkpoint_fs::error::io(e, "witness removal marker", &rel))?;
-            drop(file);
-            result.seen_markers.insert(name.to_string(), id);
-            if meta.len() == 0 {
+            let stamp = marker_stamp(&file, &rel)?;
+            result.seen_markers.insert(name.to_string(), stamp);
+            if stamp.len == 0 {
                 if marker_target == Some(EMPTY_BLOB_TARGET) && expected.contains(EMPTY_BLOB_TARGET)
                 {
                     empty_blob_markers.push(rel);
@@ -118,7 +147,9 @@ pub(super) fn scan_removals_and_markers(
                     ]),
                 ));
             };
-            nonempty_markers.push((target.to_string(), rel));
+            // Judged later through THIS handle: the bytes verified are the
+            // bytes of the file whose stamp Pass 2 compares.
+            nonempty_markers.push((target.to_string(), rel, file, stamp.len));
             continue;
         }
         if !expected.contains(name) {
@@ -134,8 +165,8 @@ pub(super) fn scan_removals_and_markers(
         }
     }
 
-    for (target, marker_rel) in nonempty_markers {
-        let verified = verify_marker_matches_target(authority, run, &target, &marker_rel)?;
+    for (target, marker_rel, file, len) in nonempty_markers {
+        let verified = verify_marker_matches_target(file, len, run, &target, &marker_rel)?;
         let target_rel = format!("{removals_rel}/{target}");
         if authority.metadata(&target_rel)?.is_none() {
             match verified {
@@ -176,8 +207,13 @@ pub(super) fn scan_removals_and_markers(
 }
 
 /// Re-check `gc/<run>/removals/` after the run's read loop to catch any
-/// unexplained entry or tampered marker that arrived mid-recovery, WITHOUT
-/// re-hashing markers whose `(name, FileId)` were already verified in Pass 1.
+/// unexplained entry or marker that arrived or changed mid-recovery. A marker
+/// counts as unchanged only under the name Pass 1 saw it with an equal
+/// [`MarkerStamp`]; any other marker (new, re-created, written in place, or a
+/// 0-byte one, which could be a stranded empty blob nobody planned to restore)
+/// refuses `gc/cannot-assess`: Pass 1's plan no longer describes the run, and
+/// closing it now could record a restorable object as swept or leave foreign
+/// bytes for pruning.
 pub(super) fn verify_no_new_removals_or_markers(
     authority: &PlatformRootedDir,
     run: &str,
@@ -211,35 +247,30 @@ pub(super) fn verify_no_new_removals_or_markers(
                 ]),
             ));
         }
-        if let Some(marker_target) = checkpoint_fs::parse_removal_marker_name(name) {
+        if checkpoint_fs::is_removal_marker_name(name) {
             let Some(file) = authority.open_regular_file(&rel)? else {
                 continue;
             };
-            let id = checkpoint_fs::file_id(&file)
-                .map_err(|e| checkpoint_fs::error::io(e, "re-witness removal marker", &rel))?;
-            if scanned.seen_markers.get(name) == Some(&id) {
+            let stamp = marker_stamp(&file, &rel)?;
+            if scanned.seen_markers.get(name) == Some(&stamp) {
                 continue;
             }
-            let len = file
-                .metadata()
-                .map_err(|e| checkpoint_fs::error::io(e, "fstat removal marker", &rel))?
-                .len();
-            drop(file);
-            if len == 0 {
-                continue;
-            }
-            let Some(target) = marker_target.filter(|t| expected.contains(*t)) else {
-                return Err(refusal(
-                    "gc/cannot-assess",
-                    "a pending GC run gained an unattributable non-empty removal marker",
-                    JsonObject::from([
-                        ("run", JsonValue::from(run)),
-                        ("name", JsonValue::from(name)),
-                    ]),
-                ));
-            };
-            let _ = verify_marker_matches_target(authority, run, target, &rel)?;
-            continue;
+            return Err(refusal(
+                "gc/cannot-assess",
+                "a removal marker appeared or changed while recovery was assessing the run",
+                JsonObject::from([
+                    ("run", JsonValue::from(run)),
+                    ("name", JsonValue::from(name)),
+                    (
+                        "seen",
+                        JsonValue::from(if scanned.seen_markers.contains_key(name) {
+                            "changed"
+                        } else {
+                            "new"
+                        }),
+                    ),
+                ]),
+            ));
         }
         if !expected.contains(name) {
             return Err(refusal(
@@ -269,8 +300,11 @@ fn duplicate_marker_refusal(run: &str, target: &str, first: &str, second: &str) 
     )
 }
 
+/// Judge a non-empty marker through the handle Pass 1 stamped it by (never a
+/// fresh open by path, which could name another file by now).
 fn verify_marker_matches_target(
-    authority: &PlatformRootedDir,
+    mut file: File,
+    len: u64,
     run: &str,
     target: &str,
     marker_rel: &str,
@@ -287,19 +321,14 @@ fn verify_marker_matches_target(
         )
     };
     if let Some(id) = target.strip_prefix("blob-") {
-        let Some(bytes) = authority.read_file_bounded(marker_rel, ByteBudget::FILES_CONTENT)?
-        else {
-            return Err(invalid());
-        };
+        let bytes = read_marker_bounded(&mut file, len, ByteBudget::FILES_CONTENT, marker_rel)?;
         if checkpoint_format::sha256_hex(&bytes) != id {
             return Err(invalid());
         }
         return Ok(VerifiedMarker::Object(bytes));
     }
     if let Some(id) = target.strip_prefix("record-") {
-        let Some(bytes) = authority.read_file_bounded(marker_rel, ByteBudget::RECORD)? else {
-            return Err(invalid());
-        };
+        let bytes = read_marker_bounded(&mut file, len, ByteBudget::RECORD, marker_rel)?;
         let valid = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| checkpoint_format::records::decode_record(text).ok())
@@ -310,9 +339,6 @@ fn verify_marker_matches_target(
         return Ok(VerifiedMarker::Object(bytes));
     }
     if let Some(name) = target.strip_prefix("pack-") {
-        let Some(file) = authority.open_regular_file(marker_rel)? else {
-            return Err(invalid());
-        };
         // Validate the pack's header, footer, and index hash against `name`
         // (matching `recovery.rs`'s `pack-<name>` check). Body verification
         // happens once in `recovery.rs` so a body-damaged pack routes to
@@ -323,4 +349,38 @@ fn verify_marker_matches_target(
         return Ok(VerifiedMarker::Pack(pack));
     }
     Err(invalid())
+}
+
+/// Read a whole marker from its open handle under `budget` (the same ceiling
+/// `read_file_bounded` applies by path).
+fn read_marker_bounded(
+    file: &mut File,
+    len: u64,
+    budget: ByteBudget,
+    rel: &str,
+) -> Result<Vec<u8>, CheckpointError> {
+    use std::io::{Read, Seek, SeekFrom};
+    if len > budget.bytes {
+        return Err(checkpoint_fs::error::budget_exceeded(
+            rel,
+            budget.role,
+            len,
+            budget.bytes,
+        ));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| checkpoint_fs::error::io(e, "seek removal marker", rel))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.take(budget.bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| checkpoint_fs::error::io(e, "read removal marker", rel))?;
+    if bytes.len() as u64 > budget.bytes {
+        return Err(checkpoint_fs::error::budget_exceeded(
+            rel,
+            budget.role,
+            bytes.len() as u64,
+            budget.bytes,
+        ));
+    }
+    Ok(bytes)
 }

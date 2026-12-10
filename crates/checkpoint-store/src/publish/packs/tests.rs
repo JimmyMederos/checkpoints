@@ -145,7 +145,7 @@ fn promote_pack_verifies_existing_and_racing_entries() {
     std::fs::copy(&source5, &dest5).unwrap();
     let before_id = checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap();
     let before_bytes = std::fs::read(&dest5).unwrap();
-    let err = with_test_flush_outcome(FlushOutcome::Unavailable, || {
+    let err = with_test_flush_outcome(FlushOutcome::Unavailable(test_flush_failure()), || {
         publisher.promote_pack(
             p5.staged,
             &p5.name,
@@ -160,6 +160,7 @@ fn promote_pack_verifies_existing_and_racing_entries() {
         Some("unsynced"),
         "{err}"
     );
+    assert_unsynced_carries_cause(&err);
     assert_eq!(
         checkpoint_fs::file_id(&std::fs::File::open(&dest5).unwrap()).unwrap(),
         before_id,
@@ -201,7 +202,7 @@ fn promote_pack_verifies_existing_and_racing_entries() {
             let tmp = dest5.with_extension("during-flush");
             std::fs::write(&tmp, &before_bytes).unwrap();
             std::fs::rename(&tmp, &dest5).unwrap();
-            FlushOutcome::Unavailable
+            FlushOutcome::Unavailable(test_flush_failure())
         },
     )
     .unwrap_err();
@@ -211,6 +212,14 @@ fn promote_pack_verifies_existing_and_racing_entries() {
         Some("identity"),
         "{err}"
     );
+    assert!(
+        err.detail
+            .get("recover")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|hint| hint.contains("inspect or remove")),
+        "a pack refused for what it is keeps the inspect-or-remove hint: {err}"
+    );
+    assert!(err.detail.get("os_code").is_none(), "{err}");
 
     // (d) Read-only existing pack is verified and flushed in place without
     // leaving its canonical name or losing its read-only permission.

@@ -16,12 +16,13 @@ checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 10
 checkpoint-fs name_semantics 7
 checkpoint-fs macos_name_admission 4
-checkpoint-fs lib 67
+checkpoint-fs lib 68
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
-checkpoint-fs removal_witness 9
+checkpoint-fs removal_witness 11
 checkpoint-fs witness_observed 1
 checkpoint-fs publication_identity 1
+checkpoint-fs sync_verified 2
 checkpoint-fs public_contract 6
 checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5

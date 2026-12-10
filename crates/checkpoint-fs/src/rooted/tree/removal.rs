@@ -744,37 +744,41 @@ fn remove_in_place_checked<D: DirHandle>(
 }
 
 /// Unlink `(dir, name)` after confirming no-follow that it still denotes
-/// `expected_id` as a regular file.
+/// `expected_id` as a regular file. Best-effort: any failure leaves the name.
 ///
-/// On Windows, removal is handle-pinned (`open_entry_for_removal` +
-/// `remove_opened_file`) with no path-reopen gap. On Unix, POSIX has no
-/// unlink-by-fd syscall, so a narrow window remains between the `fstat`
-/// identity check and `unlinkat` (narrowed by the private marker name inside a
-/// locked store directory).
-fn remove_file_if_id<D: DirHandle>(dir: &D, name: &OsStr, expected_id: crate::backend::FileId) {
-    #[cfg(windows)]
-    {
-        let Ok(current) = dir.open_entry_for_removal(name) else {
+/// Where the backend can open the entry itself (`open_entry_for_removal`,
+/// Windows), removal is handle-pinned (`remove_opened_file`) with no
+/// path-reopen gap. A backend that answers `Unsupported` (the documented
+/// default, and every Unix backend) falls back to open → identity check →
+/// unlink by name. POSIX has no unlink-by-fd syscall, so a narrow window
+/// remains there between the `fstat` identity check and `unlinkat` (narrowed
+/// by the private marker or staging name inside a locked store directory).
+pub(crate) fn remove_file_if_id<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    expected_id: crate::backend::FileId,
+) {
+    match dir.open_entry_for_removal(name) {
+        Ok(current) => {
+            if current
+                .metadata()
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                && crate::backend::file_id(&current).ok() == Some(expected_id)
+            {
+                let _ = dir.remove_opened_file(name, &current);
+            }
             return;
-        };
-        if current
-            .metadata()
-            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            && crate::backend::file_id(&current).ok() == Some(expected_id)
-        {
-            let _ = dir.remove_opened_file(name, &current);
         }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(_) => return,
     }
-    #[cfg(not(windows))]
-    {
-        let Ok(current) = dir.open_file(name) else {
-            return;
-        };
-        let same = current.metadata().is_ok_and(|m| m.is_file())
-            && crate::backend::file_id(&current).ok() == Some(expected_id);
-        drop(current);
-        if same {
-            let _ = dir.remove_file(name);
-        }
+    let Ok(current) = dir.open_file(name) else {
+        return;
+    };
+    let same = current.metadata().is_ok_and(|m| m.is_file())
+        && crate::backend::file_id(&current).ok() == Some(expected_id);
+    drop(current);
+    if same {
+        let _ = dir.remove_file(name);
     }
 }

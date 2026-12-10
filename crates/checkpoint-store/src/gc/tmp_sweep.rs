@@ -142,9 +142,30 @@ pub(crate) fn is_engine_staging_name(name: &str) -> bool {
     }
     matches!(
         checkpoint_fs::parse_removal_marker_name(name),
-        Some(Some(target))
-            if target.starts_with("swept-") && is_plain_engine_staging_name(target)
+        Some(Some(target)) if is_swept_husk_name(target)
     )
+}
+
+/// Is `name` exactly a `tmp_sweep` husk, `swept-<pid hex>-<16 hex>.tmp`
+/// (not merely an engine staging name whose label starts with `swept-`,
+/// such as `swept-extra-<pid>-<16 hex>.tmp`)?
+fn is_swept_husk_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("swept-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, random)) = stem.split_once('-') else {
+        return false;
+    };
+    let lower_hex = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    pid.len() <= 8 && lower_hex(pid) && random.len() == 16 && lower_hex(random)
 }
 
 /// The stale staging files of `tmp/`. Never fails: trouble is a `skipped`
@@ -284,6 +305,8 @@ mod tests {
             "files-3039-ffffffffffffffff.tmp",
             "big-lane-blob-1-0123456789abcdef.tmp",
             "write-7f-0123456789abcdef.tmp",
+            "marker.swept-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-12345678-0123456789abcdef.tmp.7f-fedcba9876543210.tmp",
         ] {
             assert!(is_engine_staging_name(good), "{good}");
         }
@@ -300,6 +323,17 @@ mod tests {
             "Pack-1a2b-0123456789abcdef.tmp",
             "pack-1a2b-0123456789ABCDEF.tmp",
             "notes.txt",
+            // Only `tmp_sweep`'s own husks: an engine staging name whose
+            // label merely starts with `swept-` is not one.
+            "marker.swept-extra-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-1a2b-cafe-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-123456789-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-1a2b-0123456789abcde.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-1a2b-0123456789ABCDEF.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept--0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-1a2b-0123456789abcdef.2c3d-fedcba9876543210.tmp",
+            "marker.pack-1a2b-0123456789abcdef.tmp.2c3d-fedcba9876543210.tmp",
+            "marker.swept-1a2b-0123456789abcdef.tmp.2c3d-fedcba987654321.tmp",
         ] {
             assert!(!is_engine_staging_name(bad), "{bad}");
         }

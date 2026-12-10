@@ -126,7 +126,14 @@ impl<D: DirHandle> RootedDir<D> {
             return Ok(crate::backend::SyncVerified::IdentityChanged);
         };
         dir.sync_file_verified(OsStr::new(last), expected_id)
-            .map_err(|e| io_err(e, "sync verified file", rel))
+            .map_err(|e| {
+                // Keep the OS's own words: a caller that refuses on this
+                // (an unflushable verified pack) passes them on as the cause.
+                let text = e.to_string();
+                let mut error = io_err(e, "sync verified file", rel);
+                error.message = format!("{}: {text}", error.message);
+                error
+            })
     }
 
     fn open_regular_file_with(

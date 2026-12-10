@@ -1,4 +1,12 @@
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use checkpoint_fs::backend::{
+    DirEntryInfo, DirHandle, EntryMeta, HandleIdentity, NameSemantics, ReplaceProbe,
+};
+use checkpoint_fs::PlatformDir;
 
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_fs::PublishOptions;
@@ -225,99 +233,143 @@ fn hard_linked_staged_removal_swaps_marker_without_truncating_shared_inode() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-#[test]
-fn finish_staged_removal_refuses_when_exchange_is_unavailable_without_blind_replace() {
-    use checkpoint_fs::backend::{
-        DirEntryInfo, DirHandle, EntryMeta, HandleIdentity, NameSemantics, ReplaceProbe,
-    };
-    use checkpoint_fs::PlatformDir;
-    use std::ffi::OsStr;
-    use std::fs::File;
-    use std::io;
-    use std::path::{Path, PathBuf};
+/// A platform directory without the atomic exchange (`replace_verified`
+/// keeps the fail-closed `Unsupported` default). With `FORWARD_ENTRY = false`
+/// it also keeps the `Unsupported` default of `open_entry_for_removal`, so
+/// best-effort cleanup has to take the by-name fallback on every platform.
+struct NoExchangeDir<const FORWARD_ENTRY: bool>(PlatformDir);
 
-    struct NoExchangeDir(PlatformDir);
-
-    impl DirHandle for NoExchangeDir {
-        fn open_root(path: &Path) -> io::Result<Self> {
-            PlatformDir::open_root(path).map(Self)
-        }
-        fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
-            self.0.open_subdir(name).map(Self)
-        }
-        fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
-            self.0.open_subdir_no_xdev(name).map(Self)
-        }
-        fn open_subdir_read(&self, name: &OsStr) -> io::Result<Self> {
-            self.0.open_subdir_read(name).map(Self)
-        }
-        fn try_clone(&self) -> io::Result<Self> {
-            self.0.try_clone().map(Self)
-        }
-        fn open_file(&self, name: &OsStr) -> io::Result<File> {
-            self.0.open_file(name)
-        }
-        fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
-            self.0.open_file_write(name)
-        }
-        fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
-            self.0.symlink_metadata(name)
-        }
-        fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
-            self.0.read_link(name)
-        }
-        fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
-            self.0.entries()
-        }
-        fn create_dir(&self, name: &OsStr) -> io::Result<()> {
-            self.0.create_dir(name)
-        }
-        fn create_staging(&self, name: &OsStr) -> io::Result<File> {
-            self.0.create_staging(name)
-        }
-        fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-            self.0.rename(from, &dest_dir.0, to)
-        }
-        fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-            self.0.rename_noreplace(from, &dest_dir.0, to)
-        }
-        // Deliberately inherits the default fail-closed `replace_verified` (`Unsupported`).
-        fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-            self.0.remove_file(name)
-        }
-        fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
+impl<const FORWARD_ENTRY: bool> DirHandle for NoExchangeDir<FORWARD_ENTRY> {
+    fn open_root(path: &Path) -> io::Result<Self> {
+        PlatformDir::open_root(path).map(Self)
+    }
+    fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
+        self.0.open_subdir(name).map(Self)
+    }
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        self.0.open_subdir_no_xdev(name).map(Self)
+    }
+    fn open_subdir_read(&self, name: &OsStr) -> io::Result<Self> {
+        self.0.open_subdir_read(name).map(Self)
+    }
+    fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+    fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        self.0.open_file(name)
+    }
+    fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+        self.0.open_file_write(name)
+    }
+    fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+        self.0.symlink_metadata(name)
+    }
+    fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        self.0.read_link(name)
+    }
+    fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
+        self.0.entries()
+    }
+    fn create_dir(&self, name: &OsStr) -> io::Result<()> {
+        self.0.create_dir(name)
+    }
+    fn create_staging(&self, name: &OsStr) -> io::Result<File> {
+        self.0.create_staging(name)
+    }
+    fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        self.0.rename(from, &dest_dir.0, to)
+    }
+    fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        self.0.rename_noreplace(from, &dest_dir.0, to)
+    }
+    // Deliberately inherits the default fail-closed `replace_verified` (`Unsupported`).
+    fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        self.0.remove_file(name)
+    }
+    fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
+        if FORWARD_ENTRY {
             self.0.open_entry_for_removal(name)
-        }
-        fn remove_opened_file(&self, name: &OsStr, opened: &File) -> io::Result<()> {
-            self.0.remove_opened_file(name, opened)
-        }
-        fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
-            self.0.remove_dir(name)
-        }
-        fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
-            self.0.create_symlink(target, name)
-        }
-        fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
-            self.0.chmod(name, mode)
-        }
-        fn sync_dir(&self) -> io::Result<bool> {
-            self.0.sync_dir()
-        }
-        fn identity(&self) -> io::Result<HandleIdentity> {
-            self.0.identity()
-        }
-        fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
-            self.0.probe_replace(name)
-        }
-        fn name_semantics(&self) -> NameSemantics {
-            self.0.name_semantics()
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this backend cannot open an entry itself for removal",
+            ))
         }
     }
+    fn remove_opened_file(&self, name: &OsStr, opened: &File) -> io::Result<()> {
+        self.0.remove_opened_file(name, opened)
+    }
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        self.0.remove_dir(name)
+    }
+    fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+        self.0.create_symlink(target, name)
+    }
+    fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        self.0.chmod(name, mode)
+    }
+    fn sync_dir(&self) -> io::Result<bool> {
+        self.0.sync_dir()
+    }
+    fn identity(&self) -> io::Result<HandleIdentity> {
+        self.0.identity()
+    }
+    fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
+        self.0.probe_replace(name)
+    }
+    fn name_semantics(&self) -> NameSemantics {
+        self.0.name_semantics()
+    }
+}
 
+#[test]
+fn finish_staged_removal_refuses_when_exchange_is_unavailable_without_blind_replace() {
+    refuses_without_exchange_and_cleans_marker::<true>();
+}
+
+/// A backend that keeps the documented `Unsupported` default for
+/// `open_entry_for_removal` must still get its marker cleaned up (by name,
+/// after an identity check), not leaked. Before the fallback existed, Windows
+/// skipped the cleanup outright.
+#[test]
+fn finish_staged_removal_cleans_marker_when_entry_open_is_unsupported() {
+    refuses_without_exchange_and_cleans_marker::<false>();
+}
+
+/// A staging file discarded through a backend without
+/// `open_entry_for_removal` is still removed.
+#[test]
+fn discarded_staging_is_removed_when_entry_open_is_unsupported() {
+    let path = root();
+    std::fs::create_dir_all(path.join("tmp")).unwrap();
+    let authority = checkpoint_fs::RootedDir::<NoExchangeDir<false>>::open(&path).unwrap();
+    let staged = authority
+        .stage_publication("tmp", "discard", b"bytes", PublishOptions::DURABLE)
+        .unwrap();
+    let name = staged.staging_name().to_owned();
+    assert!(path.join("tmp").join(&name).exists());
+    staged.discard();
+    assert!(
+        !path.join("tmp").join(&name).exists(),
+        "discarded staging must be removed through the by-name fallback"
+    );
+    let dropped = authority
+        .stage_publication("tmp", "dropped", b"bytes", PublishOptions::DURABLE)
+        .unwrap();
+    let name = dropped.staging_name().to_owned();
+    drop(dropped);
+    assert!(
+        !path.join("tmp").join(&name).exists(),
+        "dropped staging must be removed through the by-name fallback"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+fn refuses_without_exchange_and_cleans_marker<const FORWARD_ENTRY: bool>() {
     let path = root();
     std::fs::create_dir_all(path.join("gc/run/removals")).unwrap();
     std::fs::write(path.join("victim"), b"must-not-blind-replace").unwrap();
-    let authority = checkpoint_fs::RootedDir::<NoExchangeDir>::open(&path).unwrap();
+    let authority = checkpoint_fs::RootedDir::<NoExchangeDir<FORWARD_ENTRY>>::open(&path).unwrap();
     let witness = authority.witness_regular_file("victim").unwrap().unwrap();
     let staged = authority
         .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
