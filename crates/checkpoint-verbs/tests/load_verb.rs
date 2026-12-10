@@ -591,7 +591,6 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
         creates: Vec::new(),
         relinks: Vec::new(),
         verified_count: 0,
-        mode_repairs: Vec::new(),
         emptied_dirs: Vec::new(),
         kept_dirs: Vec::new(),
         gone_deletes: Vec::new(),

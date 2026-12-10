@@ -57,7 +57,6 @@ use checkpoint_format::{error::refusal, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::apfs::widest_case_key;
 use checkpoint_fs::{DirSemanticsProbe, NameSemantics};
 
-use crate::announce::{Announcement, ManifestEntry};
 use crate::manifest::{TreeManifest, TreeObservation};
 use crate::plan::Effect;
 use crate::LiveTreeAuthority;
@@ -155,17 +154,27 @@ impl CaseRuleRefusal {
     /// and the recorded intent): `done` says what was changed, and
     /// `resolve_with` how to finish or undo it, as the other refusals made
     /// part way through a restore do.
+    /// `by_hand` is the way out when `--continue` and `--abort` are refused
+    /// too (the case rule that stopped this run stops them).
     pub(crate) fn to_error_part_way(
         &self,
         root: &std::path::Path,
         done: &str,
         resolve_with: &str,
+        by_hand: Option<&str>,
     ) -> CheckpointError {
-        self.render(
-            root,
-            format!("The restore stopped part way: {done}. {resolve_with}"),
-            Some(resolve_with),
-        )
+        let mut outcome = format!("The restore stopped part way: {done}. {resolve_with}");
+        if let Some(by_hand) = by_hand {
+            outcome.push_str(&format!(
+                " If those are refused for the same reason: {}",
+                by_hand.trim_end_matches('.')
+            ));
+        }
+        let mut error = self.render(root, outcome, Some(resolve_with));
+        if let Some(by_hand) = by_hand {
+            error.detail.set("recover", JsonValue::from(by_hand));
+        }
+        error
     }
 
     fn render(
@@ -187,7 +196,12 @@ impl CaseRuleRefusal {
                  need, or restore onto a filesystem that is case-sensitive or \
                  case-insensitive throughout"
             }
-            _ => {
+            Self::UnreadableDirectory(_) => {
+                "the directory opened but its case rule could not be read (the casefold flag \
+                 query failed): check the filesystem, or restore onto a filesystem that is \
+                 case-sensitive or case-insensitive throughout"
+            }
+            Self::FoldingDirectory(_) => {
                 "restore into a directory whose case rule is the same as the whole volume's \
                  (for example remove the casefold flag with `chattr -F` on an empty \
                  directory), or onto a filesystem that is case-sensitive or \
@@ -206,8 +220,8 @@ impl CaseRuleRefusal {
             Self::UnreadableDirectory(_) => (
                 "unreadable-directory",
                 format!(
-                    "{shown} could not be checked for its case rule or listed, and this restore \
-                     changes paths there"
+                    "the case rule of {shown} could not be read (its casefold flag query \
+                     failed), and this restore changes paths there"
                 ),
             ),
             Self::UnprovenVariants { spellings, .. } => (
@@ -309,9 +323,15 @@ pub fn check_per_directory(
                     return Err(CaseRuleRefusal::UnreadableDirectory(dir.clone()))
                 }
             },
-            // Not entered, so nothing beyond it is asked: a change there
-            // meets the same boundary and is refused as a mount.
-            DirSemanticsProbe::NotDir | DirSemanticsProbe::MountBoundary if !dir.is_empty() => {
+            // Missing, a mount point (not entered) or a directory that cannot
+            // be opened: nothing beyond it is asked. A change there is
+            // created under the last existing rule, or meets the same
+            // boundary or error and is refused as what it is.
+            DirSemanticsProbe::NotDir
+            | DirSemanticsProbe::MountBoundary
+            | DirSemanticsProbe::Unreadable
+                if !dir.is_empty() =>
+            {
                 missing.insert(dir);
             }
             DirSemanticsProbe::NotDir
@@ -406,7 +426,7 @@ pub fn check_case_rule<'a>(
 }
 
 /// The rule for this authority's destination.
-fn rule_for(authority: &LiveTreeAuthority) -> DestinationCaseRule {
+pub(crate) fn rule_for(authority: &LiveTreeAuthority) -> DestinationCaseRule {
     DestinationCaseRule::of(
         authority.name_semantics(),
         authority.supports_per_dir_casefold(),
@@ -418,7 +438,7 @@ fn rule_for(authority: &LiveTreeAuthority) -> DestinationCaseRule {
 /// touched directory is listed now and its entries join the context, so an
 /// empty directory or a special file the observation did not record is a
 /// variant too; a directory that cannot be listed refuses.
-fn check_live(
+pub(crate) fn check_live(
     authority: &LiveTreeAuthority,
     effect_paths: &[&str],
     scope_roots: &[&str],
@@ -461,7 +481,10 @@ fn check_live(
 
 /// The names in the directory `dir` now (none when it does not exist or is
 /// not a directory).
-fn list_dir(authority: &LiveTreeAuthority, dir: &str) -> Result<Vec<String>, CheckpointError> {
+pub(crate) fn list_dir(
+    authority: &LiveTreeAuthority,
+    dir: &str,
+) -> Result<Vec<String>, CheckpointError> {
     const BUDGET: checkpoint_fs::ByteBudget =
         checkpoint_fs::ByteBudget::custom("dir-entries", 1024 * 1024);
     let rooted = authority.rooted();
@@ -516,127 +539,6 @@ pub fn refuse_unsupported_case_rule(
         .chain(dest.specials.iter().map(|special| special.path.as_str()))
         .collect();
     check_live(authority, &effect_paths, &roots, context)
-}
-
-/// The executor's check, from what it is about to do, before consent,
-/// rescue or any change: every path the execute-time `announcement`
-/// creates, overwrites, relinks, chmods (a byte-identical file whose mode
-/// is repaired) or deletes, every directory it empties, every write it
-/// could not place (`write_refused`, `blocked_writes`: preflight may clear
-/// one whose parent is a file being deleted, and the write pass then makes
-/// it), and every writable entry when the pass rewrites them all
-/// (`rewrite_files`, after an unconfirmed durability barrier). On an
-/// unproven root every writable entry counts, measured or not: a variant
-/// there is refused whether or not this run's measurement saw a
-/// difference, so a file edited after it cannot slip through. On a
-/// per-directory filesystem the write pass also asks each written path's
-/// directories live (`write_pass::guard_write`).
-pub(crate) fn refuse_for_execution(
-    authority: &LiveTreeAuthority,
-    entries: &[ManifestEntry],
-    delete_paths: &[String],
-    announcement: &Announcement,
-    rewrite_files: bool,
-    skipped_writes: &std::collections::HashSet<&str>,
-) -> Result<(), CheckpointError> {
-    let rule = rule_for(authority);
-    if rule == DestinationCaseRule::Uniform {
-        return Ok(());
-    }
-    let mut changes: Vec<&str> = announcement
-        .creates
-        .iter()
-        .map(String::as_str)
-        .chain(announcement.overwrites.iter().map(|row| row.path.as_str()))
-        .chain(announcement.relinks.iter().map(String::as_str))
-        .chain(announcement.mode_repairs.iter().map(String::as_str))
-        .chain(announcement.deletes.iter().map(|row| row.path.as_str()))
-        .chain(announcement.emptied_dirs.iter().map(String::as_str))
-        .chain(
-            announcement
-                .write_refused
-                .iter()
-                .map(|row| row.path.as_str()),
-        )
-        .chain(
-            announcement
-                .blocked_writes
-                .iter()
-                .map(|row| row.path.as_str()),
-        )
-        .collect();
-    if rewrite_files || rule == DestinationCaseRule::Unproven {
-        changes.extend(
-            entries
-                .iter()
-                .map(ManifestEntry::path)
-                .filter(|path| !skipped_writes.contains(path)),
-        );
-        changes.extend(delete_paths.iter().map(String::as_str));
-    }
-    changes.sort_unstable();
-    changes.dedup();
-    let context: Vec<&str> = entries
-        .iter()
-        .map(ManifestEntry::path)
-        .chain(delete_paths.iter().map(String::as_str))
-        .collect();
-    check_live(authority, &changes, &[], context)
-}
-
-/// The write pass's live check of one path it is about to write, chmod or
-/// link, on a per-directory filesystem: every directory from the root to
-/// the path's parent, asked through one held-handle walk just before the
-/// write. A mount on the way is left to the write's own no-cross-mount walk.
-/// Refuses part way (the rescue is kept and the intent recorded).
-pub(crate) fn refuse_folding_write_path(
-    authority: &LiveTreeAuthority,
-    rel: &str,
-    resolve_with: &str,
-) -> Result<(), CheckpointError> {
-    if !authority.supports_per_dir_casefold() {
-        return Ok(());
-    }
-    let refused = match authority.chain_case_rule(rel) {
-        crate::ChainCaseRule::Folds(dir) => CaseRuleRefusal::FoldingDirectory(dir),
-        crate::ChainCaseRule::Unreadable(dir) => CaseRuleRefusal::UnreadableDirectory(dir),
-        crate::ChainCaseRule::Exact | crate::ChainCaseRule::MountBoundary(_) => return Ok(()),
-    };
-    Err(refused.to_error_part_way(
-        authority.root_real(),
-        &format!(
-            "nothing was written to {rel:?}; files this restore deletes may already be gone and \
-             files written before it may already be in place"
-        ),
-        resolve_with,
-    ))
-}
-
-/// [`refuse_folding_write_path`] for the held parent directory the write
-/// is about to rename into, asked through its handle (`sem`).
-pub(crate) fn refuse_folding_held_parent(
-    authority: &LiveTreeAuthority,
-    sem: NameSemantics,
-    rel: &str,
-    resolve_with: &str,
-) -> Result<(), CheckpointError> {
-    let parent = rel
-        .trim_matches('/')
-        .rsplit_once('/')
-        .map_or("", |(parent, _)| parent);
-    let refused = match case_rule_of(sem) {
-        DirCaseRule::Exact => return Ok(()),
-        DirCaseRule::Folds => CaseRuleRefusal::FoldingDirectory(parent.to_string()),
-        DirCaseRule::Unknown => CaseRuleRefusal::UnreadableDirectory(parent.to_string()),
-    };
-    Err(refused.to_error_part_way(
-        authority.root_real(),
-        &format!(
-            "nothing was written to {rel:?}; files this restore deletes may already be gone and \
-             files written before it may already be in place"
-        ),
-        resolve_with,
-    ))
 }
 
 #[cfg(test)]

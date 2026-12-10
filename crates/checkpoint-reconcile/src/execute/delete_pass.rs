@@ -79,39 +79,27 @@ pub(crate) fn phase_delete_pass(
             UnlinkResolution::Ok { .. } => {
                 checkpoint_format::seam::pause_point("restore:resolved-before-unlink");
                 let destination = paths.path(path, false)?;
-                // THE CASE RULE, ASKED AGAIN: the plan proved every directory
-                // here compares names exactly (a folding one refuses before
-                // planning finishes). One flipped to `+F` since then would let
-                // this unlink reach a different spelling than the one the
-                // plan measured, so the run stops before it (W24).
-                // A mount found on the way is not a case rule: the unlink
-                // below meets the same boundary and refuses it as a mount.
-                if site.authority.supports_per_dir_casefold() {
-                    use crate::casefold_guard::CaseRuleRefusal;
-                    let refused = match site.authority.chain_case_rule(destination) {
-                        crate::ChainCaseRule::Folds(dir) => {
-                            Some(CaseRuleRefusal::FoldingDirectory(dir))
-                        }
-                        crate::ChainCaseRule::Unreadable(dir) => {
-                            Some(CaseRuleRefusal::UnreadableDirectory(dir))
-                        }
-                        crate::ChainCaseRule::Exact | crate::ChainCaseRule::MountBoundary(_) => None,
-                    };
-                    if let Some(refused) = refused {
-                        let done = match deleted.len() {
-                            0 => format!("nothing was deleted yet; {path:?} is kept"),
-                            n => format!(
-                                "{n} path(s) this restore deletes were already deleted; \
-                                 {path:?} and the rest are kept, and nothing was written"
-                            ),
-                        };
-                        return Err(refused.to_error_part_way(
-                            site.authority.root_real(),
-                            &done,
-                            &site.resolve_with,
-                        ));
-                    }
-                }
+                // THE CASE RULE, ASKED AGAIN (W24): the plan proved no change
+                // lands where names fold. A directory flipped to `+F` since,
+                // or (on an unproven root) another spelling put beside the
+                // target, would let this unlink reach a name the plan did not
+                // measure, so the run stops before it. A mount or a directory
+                // that cannot be opened is not a case rule: the unlink below
+                // meets the same boundary or error and reports it.
+                let already = deleted.len();
+                crate::casefold_exec::refuse_live_effect(
+                    site.authority,
+                    destination,
+                    &|| match already {
+                        0 => format!("nothing was deleted yet; {path:?} is kept"),
+                        n => format!(
+                            "{n} path(s) this restore deletes were already deleted; \
+                             {path:?} and the rest are kept, and nothing was written"
+                        ),
+                    },
+                    &site.resolve_with,
+                    Some((intent, site.control_dir)),
+                )?;
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created
                 // after the rescue) is left exactly as it is.

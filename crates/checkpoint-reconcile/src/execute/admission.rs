@@ -14,6 +14,33 @@ use crate::describe::{RestoreInspection, RestoreIntent};
 use crate::LiveTreeAuthority;
 use std::path::Path;
 
+impl RestorePlan {
+    /// [`Self::consequence_digest`] that also binds the byte-identical files
+    /// whose mode the write pass repairs, so a mode changed between consent
+    /// and execution stales the token. With no repairs it is the same digest.
+    pub(crate) fn consequence_digest_measured(
+        announcement: &crate::announce::Announcement,
+        assessment: &crate::announce::Assessment,
+        mode_repairs: &[String],
+    ) -> Result<String, CheckpointError> {
+        let digest = Self::consequence_digest(announcement, assessment)?;
+        if mode_repairs.is_empty() {
+            return Ok(digest);
+        }
+        let mut repairs: Vec<&str> = mode_repairs.iter().map(String::as_str).collect();
+        repairs.sort_unstable();
+        Ok(checkpoint_format::sha256_hex(
+            &checkpoint_format::canonical_bytes(&JsonValue::Object(JsonObject::from([
+                ("consequence", JsonValue::from(digest)),
+                (
+                    "mode_repairs",
+                    JsonValue::Array(repairs.into_iter().map(JsonValue::from).collect()),
+                ),
+            ])))?,
+        ))
+    }
+}
+
 /// A fresh run whose confirmation receipt has been judged against THIS
 /// announcement and assessment. `token` is present by construction —
 /// verification refuses a receipt-less fresh run itself — so no phase
@@ -151,6 +178,7 @@ pub(crate) fn verify_consent<'a>(
     confirmation: Option<&'a ConsentToken>,
     announcement: &crate::announce::Announcement,
     assessment: &crate::announce::Assessment,
+    mode_repairs: &[String],
 ) -> Result<VerifiedFresh<'a>, CheckpointError> {
     // THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the exact plan,
     // root, AND measured consequence. A file changed after consent
@@ -160,7 +188,8 @@ pub(crate) fn verify_consent<'a>(
     };
     {
         let root_id = authority.identity_summary();
-        let fresh_consequence = RestorePlan::consequence_digest(announcement, assessment)?;
+        let fresh_consequence =
+            RestorePlan::consequence_digest_measured(announcement, assessment, mode_repairs)?;
         // THE SOURCE WITNESS IS RE-READ HERE: a
         // moved source head stales the receipt even when the caller keeps
         // presenting the original string.
