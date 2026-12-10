@@ -49,6 +49,7 @@ pub(crate) struct FreshAuthorities<'a> {
     pub parent: &'a PlatformRootedDir,
     pub staging: &'a PlatformRootedDir,
     pub tree: &'a PlatformRootedDir,
+    pub private: &'a PlatformRootedDir,
 }
 
 /// The crash seams of one verb, step by step.
@@ -233,18 +234,21 @@ pub(crate) fn publish(
         crash_point(spec.seams.registering);
         #[cfg(target_os = "macos")]
         journal.check_authorities(false)?;
+        let by_path = || {
+            admin::publish(spec.common, &private, &info.wid)
+                .map_err(|why| fail(spec.verb.code("register-failed"), why))
+        };
         #[cfg(not(target_os = "macos"))]
-        let published = admin::publish(spec.common, &private, &info.wid);
+        let published = by_path()?;
         #[cfg(target_os = "macos")]
         let published = match journal.fresh_authorities() {
-            Some(auth) => admin::publish_on_apfs(auth.common, &private, &info.wid),
-            None => admin::publish(spec.common, &private, &info.wid),
+            Some(auth) => admin::publish_on_apfs(auth.common, auth.private, &private, &info.wid)?,
+            None => by_path()?,
         };
-        match published {
-            Ok(true) => break,
-            Ok(false) => info.wid = admin::free_id(spec.common, &info.wid),
-            Err(why) => return Err(fail(spec.verb.code("register-failed"), why)),
+        if published {
+            break;
         }
+        info.wid = admin::free_id(spec.common, &info.wid);
     }
     crash_point(spec.seams.published);
     Ok(spec.common.join("worktrees").join(&info.wid))
@@ -308,7 +312,13 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_none() {
+        #[cfg(not(target_os = "macos"))]
         let container = parent.open_child_root(&sname)?;
+        #[cfg(target_os = "macos")]
+        let container = match journal.fresh_authorities() {
+            Some(auth) => auth.staging.try_clone()?,
+            None => parent.open_child_root(&sname)?,
+        };
         container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
         crash_point(spec.seams.sentinel);
     }
@@ -326,7 +336,12 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         let container = parent.open_child_root(&sname)?;
         #[cfg(target_os = "macos")]
         let container = match journal.fresh_authorities() {
-            Some(auth) => auth.staging.try_clone()?,
+            Some(auth) => {
+                // The entry renamed is the held tree, a directory, not a
+                // link to it or anything else put at its name.
+                crate::darwin::held_at(auth.staging, "tree", auth.tree, "the staged tree")?;
+                auth.staging.try_clone()?
+            }
             None => parent.open_child_root(&sname)?,
         };
         if let Err(err) = container.rename_noreplace_into("tree", &parent, &tname) {

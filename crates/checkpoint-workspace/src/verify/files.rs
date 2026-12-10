@@ -26,6 +26,20 @@ impl<'a> Tree<'a> {
         self.path
     }
 
+    /// git's settings for this tree: on macOS the volume's case rule, which
+    /// `ws new` checked it out with, whatever the Git directory's volume says.
+    pub(super) fn git_config(&self) -> &'static [&'static str] {
+        #[cfg(target_os = "macos")]
+        let config: &[&str] = if self.policy.folds_case() {
+            &["core.ignoreCase=true"]
+        } else {
+            &["core.ignoreCase=false"]
+        };
+        #[cfg(not(target_os = "macos"))]
+        let config: &[&str] = &[];
+        config
+    }
+
     pub(super) fn file(&self, rel: &str, write: bool) -> Result<Option<std::fs::File>, String> {
         #[cfg(target_os = "macos")]
         {

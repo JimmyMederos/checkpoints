@@ -62,9 +62,10 @@ On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes `ws status`, `ws list` with
 optional `--status`, `ws path
-<name|id>` and `ws release <name|id>` with optional `--undo` (both select a
-workspace only by its exact name or id on macOS), a fresh unsynced `ws new`
-(no `--sync`, `--recycle`, `--continue` or `--abandon`) and `ws verify`.
+<name|id>` and `ws release <name|id>` with optional `--undo`, a fresh unsynced `ws new`
+(no `--sync`, `--recycle`, `--continue` or `--abandon`) and `ws verify
+<name|id>` (`ws path`, `ws release` and `ws verify` select a workspace only by
+its exact name or id on macOS).
 Creation needs APFS for the destination, store and Git common directory, and
 verification for the workspace and store. A `ws new` that stops part way
 keeps its artifacts and its name reserved; use another name. Other
@@ -1135,10 +1136,24 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   directories included, is compared under the destination volume's case and
   Unicode rules and the new branch name under the Git volume's: an alias, or
   a name that aliases `.git`, the marker or ckpt's temporary gitfile at the
-  root, refuses `ws/apfs-name-conflict`. A Git administration path with a
-  component that is not a directory refuses `ws/new-admin-unsafe`. The
-  checkout is staged privately and published with an exclusive rename. A run
-  that stops keeps its artifacts and its name reserved: use another name.
+  root, refuses `ws/apfs-name-conflict`. A Git branch checked out but not yet
+  made in another worktree counts. A Git administration path with a
+  component that is not a directory, or that is a link or a mount point,
+  refuses `ws/new-admin-unsafe`. The target is compared with every live
+  workspace and Git worktree with links resolved (`/tmp` is `/private/tmp`)
+  and under the destination's case and Unicode rules, nesting included
+  (`ws/new-path-claimed`, `ws/new-target-registered`). The `.ws` directory,
+  `ckpt-staging` and `worktrees` in the Git directory are made without the
+  group and other write bits your umask may allow; one another run made
+  meanwhile must pass the parent rule (`ws/new-parent-unsafe`). The
+  checkout is staged privately and published with an exclusive rename.
+  Every directory the run holds (the parent, its staging, the staged tree,
+  the private registration) is checked at its name without following a link
+  or crossing a mount before each step that uses the name, and right before
+  each rename: anything moved, replaced or mounted over refuses
+  `ws/new-staging-changed`. A target taken after the checkout refuses
+  `ws/new-placing-blocked`. A run that stops keeps its artifacts and its name
+  reserved: use another name.
 - **Repositories it does not register.** A repository whose refs are kept
   in another backend than files (`extensions.refStorage`, reftable:
   `ws/new-ref-storage`); one whose configuration has any `includeIf
@@ -1408,7 +1423,8 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   the volume's case and Unicode rules refuse `ws/apfs-name-conflict`, even
   when git calls them modified. Files are flushed with `F_FULLFSYNC` through
   held directories, and a workspace or index that moves or changes while it
-  is checked records nothing and keeps the warning.
+  is checked records nothing and keeps the warning. git runs with the
+  workspace volume's `core.ignoreCase`, as `ws new` checked the tree out.
 
 `--json`: `{ "schema": 1, "action", "workspace": <record>, "checked",
 "modified", "unwatched", "synced", "differs": [ "<path>" ] }`.

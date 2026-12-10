@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 
 use super::gitio::{self, Answer, Head};
 
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+pub(crate) use darwin::{build_private_on_apfs, publish_on_apfs, write_gitfile_on_apfs};
+
 /// Where P lives: `<common>/ckpt-staging/<name>`, named with the
 /// operation's staging grammar (`.ckpt-wsnew-<ws>-<op>`,
 /// `.ckpt-restore-<ws>-<op>`), the same as its staging container S.
@@ -162,10 +167,6 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     let staging = b.private.parent().expect("P has a parent");
     std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
     std::fs::create_dir(b.private).map_err(|e| fail("creating", b.private, e))?;
-    build_private_contents(b)
-}
-
-pub(crate) fn build_private_contents(b: &Build<'_>) -> Result<(), String> {
     write_file(&b.private.join("commondir"), b"../..\n")?;
     write_file(
         &b.private.join("gitdir"),
@@ -182,14 +183,8 @@ pub(crate) fn build_private_contents(b: &Build<'_>) -> Result<(), String> {
     match b.index {
         Some(bytes) => write_file(&b.private.join("index"), bytes)?,
         None => {
-            let config: &[&str] = if cfg!(target_os = "macos") {
-                &["core.splitIndex=false"]
-            } else {
-                &[]
-            };
-            gitio::write_with(
+            gitio::write(
                 b.common,
-                config,
                 &[],
                 Some(&b.private.join("index")),
                 &["read-tree", b.commit],
@@ -213,6 +208,11 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
         Err(why) => return Err(why),
     };
     write_file(dest, text.as_bytes())?;
+    filter_worktree_config(dest)
+}
+
+/// Unset `core.bare` and `core.worktree` in the copied `config.worktree`.
+fn filter_worktree_config(dest: &Path) -> Result<(), String> {
     let file = dest.to_string_lossy().into_owned();
     for key in ["core.bare", "core.worktree"] {
         let out = crate::git::run_raw(
@@ -245,11 +245,16 @@ fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
 /// `checkout.thresholdForParallelism` files sequential): about 2.5 times
 /// faster than one worker for a few thousand files on Windows, where every
 /// file create is costly.
+///
+/// `settings` are added to git's configuration for the checkout (on macOS,
+/// the destination volume's `core.ignoreCase`, which the caller reads from
+/// the tree it holds).
 pub(crate) fn checkout(
     common: &Path,
     private: &Path,
     tree: &Path,
     commit: &str,
+    settings: &[&str],
 ) -> Result<(), String> {
     let _ = common;
     let env: [(&str, &OsStr); 2] = [
@@ -267,23 +272,12 @@ pub(crate) fn checkout(
         &["config", "--get", "checkout.workers"],
     )
     .map_or(true, |out| out.code != 1);
-    let mut settings = Vec::new();
+    let mut settings = settings.to_vec();
     if !configured {
         settings.push("checkout.workers=0");
     }
     if cfg!(target_os = "macos") {
         settings.push("core.splitIndex=false");
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(policy) = checkpoint_fs::PlatformRootedDir::open(tree)
-        .map_err(|err| err.message)?
-        .apfs_name_policy()
-    {
-        settings.push(if policy.folds_case() {
-            "core.ignoreCase=true"
-        } else {
-            "core.ignoreCase=false"
-        });
     }
     gitio::write_with(
         tree,
@@ -398,32 +392,6 @@ pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, 
             private.display(),
             e.message
         )),
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn publish_on_apfs(
-    common: &checkpoint_fs::PlatformRootedDir,
-    private: &Path,
-    wid: &str,
-) -> Result<bool, String> {
-    let name = private
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or("invalid private registration name")?;
-    let from = format!("ckpt-staging/{name}");
-    let to = format!("worktrees/{wid}");
-    let why = |err: checkpoint_format::CheckpointError| err.to_string();
-    common.ensure_dir_all("worktrees").map_err(why)?;
-    match common.rename_noreplace(&from, &to) {
-        Ok(()) => {
-            common.sync_directory("worktrees").map_err(why)?;
-            common.sync_directory("ckpt-staging").map_err(why)?;
-            common.sync_directory("").map_err(why)?;
-            Ok(true)
-        }
-        Err(_) if common.metadata(&to).map_err(why)?.is_some() => Ok(false),
-        Err(err) => Err(why(err)),
     }
 }
 
@@ -620,25 +588,6 @@ pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(),
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn write_gitfile_on_apfs(
-    tree: &checkpoint_fs::PlatformRootedDir,
-    common: &Path,
-    wid: &str,
-) -> Result<(), String> {
-    let text = format!(
-        "gitdir: {}\n",
-        git_path_text(&common.join("worktrees").join(wid))
-    );
-    tree.durable_write(
-        ".git",
-        text.as_bytes(),
-        checkpoint_fs::PublishOptions::DURABLE,
-    )
-    .map(|_| ())
-    .map_err(|err| err.message)
-}
-
 /// The admin directory a tree's `.git` gitfile names, exactly as written:
 /// a regular file read with a bound, `gitdir: <path>`. `None` otherwise.
 pub(crate) fn gitfile_target(tree: &Path) -> Answer<PathBuf> {
@@ -802,7 +751,7 @@ mod tests {
         .unwrap();
         let staging = r.base.join(".ckpt-s");
         std::fs::create_dir_all(staging.join("tree")).unwrap();
-        checkout(&r.common, &private, &staging.join("tree"), &r.head).unwrap();
+        checkout(&r.common, &private, &staging.join("tree"), &r.head, &[]).unwrap();
         assert_eq!(
             std::fs::read(staging.join("tree/a.txt")).unwrap(),
             b"a\r\n",

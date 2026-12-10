@@ -75,6 +75,8 @@ use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, Getrand
 
 mod git_exclude;
 mod ops;
+#[cfg(target_os = "macos")]
+pub(crate) use git_exclude::append_marker_at;
 pub(crate) use git_exclude::exclude_marker_from_git;
 mod own;
 mod reclaim_lock;
@@ -405,17 +407,9 @@ impl TornRisk {
             TornRisk::Restarted => "the machine has restarted since",
             TornRisk::RestartUnknown => "whether the machine restarted since cannot be told here",
         };
-        if cfg!(target_os = "macos") {
-            format!(
-                "POSSIBLY TORN: this tree was created without a sync and {why}; \
-                 a file torn by a power loss can look unmodified to git. \
-                 Workspace verification is unavailable on macOS."
-            )
-        } else {
-            format!(
-                "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file torn by a power loss can look unmodified to git. `ckpt ws verify {selector}` checks every file"
-            )
-        }
+        format!(
+            "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file torn by a power loss can look unmodified to git. `ckpt ws verify {selector}` checks every file"
+        )
     }
 }
 

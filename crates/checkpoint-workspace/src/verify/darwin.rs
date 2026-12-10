@@ -48,6 +48,11 @@ impl Witness {
         })
     }
 
+    /// The store directory held since the start.
+    pub(super) fn store(&self) -> &PlatformRootedDir {
+        &self.store
+    }
+
     pub(super) fn check(
         &self,
         tree: &Tree<'_>,

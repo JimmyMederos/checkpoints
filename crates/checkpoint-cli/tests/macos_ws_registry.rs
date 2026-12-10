@@ -260,7 +260,20 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let human = ok(tree, &["ws", "list"]);
     assert!(human.stdout.contains("cannot tell"), "{}", human.stdout);
     assert!(human.stdout.contains("POSSIBLY TORN"), "{}", human.stdout);
-    assert!(!human.stdout.contains("`ckpt ws"), "{}", human.stdout);
+    // `ws verify` runs on macOS; no other `ckpt ws` advice is given.
+    assert!(
+        human.stdout.contains("`ckpt ws verify "),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        !human
+            .stdout
+            .replace("`ckpt ws verify ", "")
+            .contains("`ckpt ws"),
+        "{}",
+        human.stdout
+    );
     let list = json(&ok(tree, &["ws", "list", "--json"]));
     let imported = &field(&list, "workspaces").as_array().unwrap()[0];
     assert_eq!(field(imported, "session_state").as_str(), Some("unknown"));

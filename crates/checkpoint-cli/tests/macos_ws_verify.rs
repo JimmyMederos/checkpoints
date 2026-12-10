@@ -32,6 +32,16 @@ fn verify_flushes_the_apfs_tree_and_clears_restart_unknown() {
     git(&repo.project, &["commit", "-qm", "eol"]);
     let tree = repo.create("agent");
     assert_flagged(&repo);
+    // As `ws path` and `ws release`: a path selects nothing on macOS.
+    let by_path = ckpt(
+        &repo.project,
+        &["ws", "verify", tree.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(
+        field(&json(&by_path, 1), "code").as_str(),
+        Some("ws/no-such-workspace")
+    );
+    assert_flagged(&repo);
     let listed = json(&ok(&repo.project, &["ws", "list", "--json"]), 0);
     let row = &field(&listed, "workspaces").as_array().unwrap()[0];
     assert_eq!(field(row, "torn_risk").as_str(), Some("restart_unknown"));
@@ -86,19 +96,30 @@ fn a_changed_file_or_index_after_hashing_keeps_the_warning() {
     ] {
         let repo = Repo::new(tag);
         let tree = repo.create("agent");
+        let listing = git(&tree, &["ls-files", "-s", "-v"]);
         let out = paused(
             &repo,
             &["ws", "verify", "agent", "--json"],
             "ws-verify:hashed-before-sync",
             || {
-                fs::write(tree.join("src/file.txt"), b"edited while verifying\n").unwrap();
                 if index {
-                    git(&tree, &["add", "src/file.txt"]);
+                    // The index file is rewritten, the file and every
+                    // entry Git lists stay as they were: only the index
+                    // witness sees it. One of the two versions differs from
+                    // the current one, so Git writes the index at least once.
+                    git(&tree, &["update-index", "--index-version", "3"]);
+                    git(&tree, &["update-index", "--index-version", "4"]);
+                } else {
+                    fs::write(tree.join("src/file.txt"), b"edited while verifying\n").unwrap();
                 }
             },
         );
         assert_eq!(field(&json(&out, 3), "action").as_str(), Some("changed"));
         assert_flagged(&repo);
+        if index {
+            assert_eq!(git(&tree, &["ls-files", "-s", "-v"]), listing);
+            assert_eq!(fs::read(tree.join("src/file.txt")).unwrap(), b"first\n");
+        }
     }
 }
 
@@ -212,4 +233,157 @@ fn failed_file_and_directory_barriers_keep_the_warning() {
         assert!(err.message.contains("injected barrier failure"), "{err}");
         assert_flagged(&repo);
     }
+}
+
+#[test]
+fn mounts_and_other_volumes_refuse_verification() {
+    if std::env::var("CKPT_TEST_HDIUTIL").as_deref() != Ok("1") {
+        println!("SKIPPED mounts_and_other_volumes_refuse_verification: set CKPT_TEST_HDIUTIL=1");
+        return;
+    }
+    let _images = one_image_test_at_a_time();
+    let repo = Repo::new("ws-verify-volumes");
+    let disk = image(&repo.scratch.0, "ExFAT");
+    let tree = repo.create("agent");
+    let refuses = |code: &str| {
+        let out = ckpt(&repo.project, &["ws", "verify", "agent", "--json"]);
+        assert_eq!(field(&json(&out, 1), "code").as_str(), Some(code));
+        assert_flagged(&repo);
+    };
+    // A volume mounted inside the workspace before verification starts.
+    let src = tree.join("src");
+    let parked = repo.scratch.0.join("parked");
+    fs::rename(&src, &parked).unwrap();
+    fs::create_dir(&src).unwrap();
+    let mounted = attach(&disk, &src);
+    fs::write(src.join("file.txt"), b"first\n").unwrap();
+    refuses("fs/mount-boundary");
+    drop(mounted);
+    fs::remove_dir(&src).unwrap();
+    fs::rename(&parked, &src).unwrap();
+
+    // The workspace itself on exFAT.
+    let moved = repo.scratch.0.join("moved-tree");
+    fs::rename(&tree, &moved).unwrap();
+    fs::create_dir(&tree).unwrap();
+    let mounted = attach(&disk, &tree);
+    refuses("ws/unsupported-filesystem");
+    drop(mounted);
+    fs::remove_dir(&tree).unwrap();
+    fs::rename(&moved, &tree).unwrap();
+
+    // The store on exFAT.
+    let store = repo.project.join(".checkpoints");
+    let original = repo.scratch.0.join("store-before-mount");
+    fs::rename(&store, &original).unwrap();
+    fs::create_dir(&store).unwrap();
+    let _mounted = attach(&disk, &store);
+    copy_tree(&original, &store);
+    refuses("store/unsupported-filesystem");
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            fs::create_dir(&target).unwrap();
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A commit holding exactly these blobs, written without any filter.
+fn commit_blobs(repo: &Repo, files: &[(&str, &[u8])]) -> String {
+    let mut input = Vec::new();
+    for (path, bytes) in files {
+        let blob = git_input(
+            &repo.project,
+            &["hash-object", "-w", "--no-filters", "--stdin"],
+            bytes,
+        );
+        input.extend_from_slice(format!("100644 {}\t{path}\0", blob.trim()).as_bytes());
+    }
+    git_input(
+        &repo.project,
+        &["update-index", "-z", "--index-info"],
+        &input,
+    );
+    let tree = git(&repo.project, &["write-tree"]);
+    git(
+        &repo.project,
+        &["commit-tree", tree.trim(), "-p", "HEAD", "-m", "case rule"],
+    )
+    .trim()
+    .to_owned()
+}
+
+#[test]
+fn attributes_match_under_the_workspace_volume_case_rule() {
+    if std::env::var("CKPT_TEST_HDIUTIL").as_deref() != Ok("1") {
+        println!(
+            "SKIPPED attributes_match_under_the_workspace_volume_case_rule: set CKPT_TEST_HDIUTIL=1"
+        );
+        return;
+    }
+    let _images = one_image_test_at_a_time();
+    let repo = Repo::new("ws-verify-case-rule");
+    // The workspace goes on a volume with the other case rule. `*.TXT`
+    // matches `src/file.txt` only where case is folded.
+    let folds_on_workspace = repo.case_sensitive();
+    let disk = image(
+        &repo.scratch.0,
+        if folds_on_workspace {
+            "APFS"
+        } else {
+            "Case-sensitive APFS"
+        },
+    );
+    let mount = repo.scratch.0.join("external");
+    fs::create_dir(&mount).unwrap();
+    let _mounted = attach(&disk, &mount);
+    let parent = mount.join("parent");
+    fs::create_dir(&parent).unwrap();
+    git(
+        &repo.project,
+        &["config", "filter.upper.clean", "tr a-z A-Z"],
+    );
+    // The blob is what the workspace's own rule makes of the file `ws new`
+    // checked out there; the Git directory's rule would make another.
+    let blob: &[u8] = if folds_on_workspace {
+        git(
+            &repo.project,
+            &["config", "filter.upper.smudge", "tr A-Z a-z"],
+        );
+        b"FIRST\n"
+    } else {
+        b"first\n"
+    };
+    let rev = commit_blobs(
+        &repo,
+        &[
+            (".gitattributes", b"*.TXT filter=upper\n"),
+            ("src/file.txt", blob),
+        ],
+    );
+    let target = parent.join("agent");
+    ok(
+        &repo.project,
+        &[
+            "ws",
+            "new",
+            "agent",
+            "--rev",
+            &rev,
+            "--path",
+            target.to_str().unwrap(),
+            "--detach",
+        ],
+    );
+    assert_eq!(fs::read(target.join("src/file.txt")).unwrap(), b"first\n");
+    let out = json(&ok(&repo.project, &["ws", "verify", "agent", "--json"]), 0);
+    assert_eq!(field(&out, "action").as_str(), Some("verified"));
+    assert_eq!(repo.record("agent").torn_risk(), None);
 }

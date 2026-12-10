@@ -2,7 +2,7 @@
 //! directory may each be on a separate APFS volume.
 
 use super::*;
-use crate::darwin::{check_tree, open_apfs};
+use crate::darwin::{check_tree, held_at, moved, open_apfs};
 use crate::git;
 use checkpoint_fs::{apfs::ApfsNamePolicy, EntryKind};
 
@@ -116,8 +116,6 @@ impl Creation {
                 )
             })?;
         self.common.assert_path_binding(path)?;
-        check_parent(&self.anchor, &self.anchor_path)?;
-        check_parent(&self.common, &plan.common_dir)?;
         let leaf = if plan.make_parent {
             &self.parent_path
         } else {
@@ -141,19 +139,30 @@ impl Creation {
                 return Err(fail("ws/new-target-nested", "the workspace destination is inside the project, store or Git common directory"));
             }
         }
-        let conflicts = |path: &Path| {
+        // Both sides with their links resolved (`/tmp` is `/private/tmp`),
+        // compared under the destination's name rules, nesting included.
+        let target = canonical(&plan.target);
+        let overlap = |path: &Path, what: String| -> Result<(), CheckpointError> {
+            let path = canonical(path);
             let keys = |p: &Path| -> Option<Vec<_>> {
                 p.iter()
                     .map(|part| Some(self.policy.comparison_key(part.to_str()?)))
                     .collect()
             };
-            keys(path)
-                .zip(keys(&plan.target))
-                .is_some_and(|(left, right)| {
-                    left.iter()
-                        .zip(right.iter())
-                        .all(|(a, b)| a.collides_with(b))
-                })
+            let (code, how) = match (keys(&path), keys(&target)) {
+                (Some(left), Some(right)) => {
+                    if !left.iter().zip(&right).all(|(a, b)| a.collides_with(b)) {
+                        return Ok(());
+                    }
+                    ("overlaps", "")
+                }
+                // APFS's name rules cannot compare a name that is not UTF-8.
+                _ => ("cannot be compared with", " (a name is not UTF-8)"),
+            };
+            Err(fail(
+                "ws/new-path-claimed",
+                format!("{} {code} {what}{how}", plan.target.display()),
+            ))
         };
         for r in registry
             .list()?
@@ -161,28 +170,16 @@ impl Creation {
             .iter()
             .filter(|r| !crate::registry::is_history(&r.state))
         {
-            if conflicts(Path::new(&r.path))
-                || r.restore
-                    .as_ref()
-                    .is_some_and(|op| op.in_progress() && conflicts(Path::new(&op.target)))
-            {
-                return Err(fail(
-                    "ws/new-path-claimed",
-                    format!("{} overlaps workspace {}", plan.target.display(), r.name),
-                ));
+            overlap(Path::new(&r.path), format!("workspace {}", r.name))?;
+            if let Some(op) = r.restore.as_ref().filter(|op| op.in_progress()) {
+                overlap(Path::new(&op.target), format!("workspace {}", r.name))?;
             }
         }
         for r in crate::restore::git::registrations(&plan.common_dir) {
-            if conflicts(&r.tree) {
-                return Err(fail(
-                    "ws/new-target-registered",
-                    format!(
-                        "{} overlaps Git worktree {}",
-                        plan.target.display(),
-                        r.tree.display()
-                    ),
-                ));
-            }
+            overlap(&r.tree, format!("Git worktree {}", r.tree.display())).map_err(|mut err| {
+                err.code = "ws/new-target-registered";
+                err
+            })?;
         }
         self.check_branch(plan)
     }
@@ -192,9 +189,10 @@ impl Creation {
         registry: &Registry,
         plan: &NewPlan,
     ) -> Result<(), CheckpointError> {
-        self.anchor.assert_path_binding(&self.anchor_path)?;
+        // Each with its own name checked without following a link.
+        check_parent(&self.anchor, &self.anchor_path)?;
         self.store.assert_path_binding(registry.store())?;
-        self.common.assert_path_binding(&plan.common_dir)?;
+        check_parent(&self.common, &plan.common_dir)?;
         for dir in ["ckpt-staging", "worktrees", "info"] {
             check_dirs(&self.common, &plan.common_dir, dir)?;
         }
@@ -214,9 +212,20 @@ impl Creation {
             &["for-each-ref", "--format=%(refname)", "refs/heads"],
         )
         .map_err(|err| fail("ws/new-git-unanswered", err.reason()))?;
-        let refs = std::str::from_utf8(&refs)
-            .map_err(|_| fail("ws/apfs-name-conflict", "a Git branch name is not UTF-8"))?;
-        for existing in refs.lines() {
+        // A branch checked out but not yet made in another worktree has no
+        // ref for `for-each-ref` to list: its worktree's HEAD names it.
+        let worktrees = git::run(
+            &plan.request.project_root,
+            &["worktree", "list", "--porcelain"],
+        )
+        .map_err(|err| fail("ws/new-git-unanswered", err.reason()))?;
+        let not_utf8 = |_| fail("ws/apfs-name-conflict", "a Git branch name is not UTF-8");
+        let refs = std::str::from_utf8(&refs).map_err(not_utf8)?;
+        let worktrees = std::str::from_utf8(&worktrees).map_err(not_utf8)?;
+        let unborn = worktrees
+            .lines()
+            .filter_map(|line| line.strip_prefix("branch "));
+        for existing in refs.lines().chain(unborn) {
             for (want, have) in reference.split('/').zip(existing.split('/')) {
                 if want == have {
                     continue;
@@ -249,16 +258,18 @@ impl Creation {
     }
 
     pub(super) fn parent(&self, make_parent: bool) -> Result<PlatformRootedDir, CheckpointError> {
-        self.anchor.assert_path_binding(&self.anchor_path)?;
-        if make_parent {
-            let parent = self
-                .anchor
-                .create_child_root_exclusive(basename(&self.parent_path)?)?;
-            self.anchor.sync_directory("")?;
-            Ok(parent)
-        } else {
-            self.anchor.try_clone()
+        check_parent(&self.anchor, &self.anchor_path)?;
+        if !make_parent {
+            return self.anchor.try_clone();
         }
+        // Another `ws new` may have made it since this one's plan.
+        let parent = make_dir(
+            &self.anchor,
+            basename(&self.parent_path)?,
+            &self.parent_path,
+        )?;
+        self.anchor.sync_directory("")?;
+        Ok(parent)
     }
 
     pub(super) fn create_lock(&self, id: &str) -> Result<std::fs::File, CheckpointError> {
@@ -279,74 +290,136 @@ impl Creation {
         Ok(file)
     }
 
-    pub(super) fn make_private(&self, path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
-        self.common.ensure_dir_all("ckpt-staging")?;
-        let staging = self.common.open_child_root_no_xdev("ckpt-staging")?;
-        let name = basename(path)?;
-        staging.create_private_child_root(name)
+    /// P in `<common>/ckpt-staging`, and `<common>/worktrees` it will be
+    /// published into, each made safe or checked as found.
+    pub(super) fn make_private(
+        &self,
+        path: &Path,
+        common_dir: &Path,
+    ) -> Result<PlatformRootedDir, CheckpointError> {
+        let staging = make_dir(
+            &self.common,
+            "ckpt-staging",
+            &common_dir.join("ckpt-staging"),
+        )?;
+        make_dir(&self.common, "worktrees", &common_dir.join("worktrees"))?;
+        self.common.sync_directory("")?;
+        staging.create_private_child_root(basename(path)?)
     }
 
+    /// The marker line in `info/exclude`, under the file's lock, as every
+    /// other ckpt writer of that file adds it.
     pub(super) fn exclude_marker(&self) -> Result<(), CheckpointError> {
-        use std::io::Read;
-        self.common.ensure_dir_all("info")?;
-        let mut content = String::new();
-        if let Some(file) = self.common.open_regular_file("info/exclude")? {
-            file.take(1_048_577)
-                .read_to_string(&mut content)
-                .map_err(|err| {
-                    fail(
-                        "ws/new-register-failed",
-                        format!("reading info/exclude: {err}"),
-                    )
-                })?;
-            if content.len() > 1_048_576 {
-                return Err(fail(
-                    "ws/new-register-failed",
-                    "info/exclude exceeds the read limit",
-                ));
-            }
-        }
-        if !content.lines().any(|line| line.trim() == MARKER_FILE) {
-            let lead = if content.is_empty() || content.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            self.common.append_regular_file(
-                "info/exclude",
-                format!("{lead}{MARKER_FILE}\n").as_bytes(),
-                true,
-            )?;
-        }
-        Ok(())
+        crate::registry::append_marker_at(&self.common, true).map_err(|why| {
+            fail(
+                "ws/new-register-failed",
+                format!("adding {MARKER_FILE} to info/exclude failed: {why}"),
+            )
+        })
     }
 
+    /// The parent, S and the tree (in S, or at the target once `placed_at`
+    /// names it) are each still at their name, opened from the directory
+    /// held above it without following a link or crossing a mount.
     pub(super) fn check_staging(
         &self,
         path: &Path,
         placed_at: Option<&Path>,
     ) -> Result<(), CheckpointError> {
-        if let Some(held) = &self.parent {
-            held.assert_path_binding(&self.parent_path)?;
-        }
-        if let Some(held) = &self.staging {
-            held.assert_path_binding(path)?;
-        }
-        if let Some(held) = &self.tree {
-            held.assert_path_binding(
-                &placed_at.map_or_else(|| path.join("tree"), Path::to_path_buf),
+        let Some(parent) = &self.parent else {
+            return Ok(());
+        };
+        if self.parent_path == self.anchor_path {
+            if parent.identity() != self.anchor.identity() {
+                return Err(moved("the workspace parent", "it is not the destination"));
+            }
+        } else {
+            held_at(
+                &self.anchor,
+                basename(&self.parent_path)?,
+                parent,
+                "the workspace parent",
             )?;
+        }
+        let Some(staging) = &self.staging else {
+            return Ok(());
+        };
+        held_at(
+            parent,
+            basename(path)?,
+            staging,
+            "the private staging directory",
+        )?;
+        if let Some(tree) = &self.tree {
+            match placed_at {
+                None => held_at(staging, "tree", tree, "the staged tree")?,
+                Some(target) => held_at(parent, basename(target)?, tree, "the placed tree")?,
+            }
         }
         Ok(())
     }
 
-    pub(super) fn unlock(&self, lock: &str) -> Result<(), CheckpointError> {
+    /// The private registration P is still at `path` (in `ckpt-staging`, or
+    /// in `worktrees` once published), opened from the held Git directory.
+    pub(super) fn check_private(
+        &self,
+        path: &Path,
+        common_dir: &Path,
+    ) -> Result<(), CheckpointError> {
+        let Some(held) = &self.private else {
+            return Ok(());
+        };
+        let what = "this run's Git registration";
+        let rel = path
+            .strip_prefix(common_dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| moved(what, "it is not named below the Git directory"))?;
+        held_at(&self.common, rel, held, what)
+    }
+
+    /// The case rule git checks the tree out with: the staged tree's own
+    /// volume's, read from the held tree, which the path git is given must
+    /// still lead to. Without a rule nothing is checked out.
+    pub(super) fn checkout_case_rule(
+        &self,
+        tree_path: &Path,
+    ) -> Result<&'static str, CheckpointError> {
+        let (Some(staging), Some(tree)) = (&self.staging, &self.tree) else {
+            return Err(moved("the staged tree", "it is not held"));
+        };
+        held_at(staging, "tree", tree, "the staged tree")?;
+        let reopened = PlatformRootedDir::open(tree_path)
+            .map_err(|err| moved("the staged tree", &err.message))?;
+        if reopened.identity() != tree.identity() {
+            return Err(moved(
+                "the staged tree",
+                "its path leads to another directory",
+            ));
+        }
+        let policy = tree.apfs_name_policy().ok_or_else(|| {
+            fail(
+                "ws/unsupported-filesystem",
+                format!(
+                    "the case rule of the APFS volume holding {} could not be read",
+                    tree_path.display()
+                ),
+            )
+        })?;
+        Ok(if policy.folds_case() {
+            "core.ignoreCase=true"
+        } else {
+            "core.ignoreCase=false"
+        })
+    }
+
+    pub(super) fn unlock(&self, lock: &str, common_dir: &Path) -> Result<(), CheckpointError> {
         let dir = self
             .private
             .as_ref()
             .expect("published registration was built here");
         let path = self.published.as_ref().expect("registration was published");
-        dir.assert_path_binding(path)?;
+        self.check_private(path, common_dir)?;
         if let Some(witness) = dir.witness_regular_file("locked")? {
             let bytes = witness.read_bounded(4096)?;
             if std::str::from_utf8(&bytes)
@@ -369,7 +442,16 @@ fn check_dirs(root: &PlatformRootedDir, base: &Path, path: &str) -> Result<(), C
         match dir.metadata(part)? {
             None => break,
             Some(meta) if meta.kind == EntryKind::Dir => {
-                dir = dir.open_child_root_no_xdev(part)?;
+                // A mount over it, or a link swapped in since, is as unsafe.
+                dir = dir.open_child_root_no_xdev(part).map_err(|err| {
+                    fail(
+                        "ws/new-admin-unsafe",
+                        format!(
+                            "Git directory {path:?} cannot be entered at {part:?} ({})",
+                            err.message
+                        ),
+                    )
+                })?;
                 at.push(part);
                 check_parent(&dir, &at)?;
             }
@@ -402,4 +484,57 @@ fn check_parent(root: &PlatformRootedDir, path: &Path) -> Result<(), CheckpointE
         ));
     }
     Ok(())
+}
+
+/// A directory ckpt needs below `root`: made here, without the group and
+/// other write bits a permissive umask lets through (never widening what the
+/// umask allows), or the one another process made meanwhile, opened without
+/// following a link. Either way it must then pass [`check_parent`].
+fn make_dir(
+    root: &PlatformRootedDir,
+    name: &str,
+    path: &Path,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    let dir = match root.create_child_root_exclusive(name) {
+        Ok(dir) => {
+            if let Some(mode) = root.metadata(name)?.and_then(|meta| meta.mode) {
+                if mode & 0o022 != 0 {
+                    root.chmod_dir(name, mode & 0o7755)?;
+                }
+            }
+            dir
+        }
+        Err(err) if err.code == "EEXIST" => root.open_child_root_no_xdev(name).map_err(|err| {
+            fail(
+                "ws/new-parent-unsafe",
+                format!(
+                    "{} is not a plain directory ({})",
+                    path.display(),
+                    err.message
+                ),
+            )
+        })?,
+        Err(err) => return Err(err),
+    };
+    check_parent(&dir, path)?;
+    Ok(dir)
+}
+
+/// `path` with the links in its existing part resolved (`/tmp` is
+/// `/private/tmp`), the part that does not exist kept as written.
+fn canonical(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |whole, part| whole.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }

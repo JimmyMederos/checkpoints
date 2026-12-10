@@ -102,6 +102,28 @@ pub(super) fn git_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// The entries of `dir` (none when it does not exist).
+pub(super) fn entries(dir: &Path) -> Vec<String> {
+    match fs::read_dir(dir) {
+        Ok(read) => {
+            let mut names: Vec<String> = read
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => panic!("{}: {err}", dir.display()),
+    }
+}
+
+/// The one entry of `dir`.
+pub(super) fn only_entry(dir: &Path) -> PathBuf {
+    let names = entries(dir);
+    assert_eq!(names.len(), 1, "{}: {names:?}", dir.display());
+    dir.join(&names[0])
+}
+
 pub(super) fn field<'a>(doc: &'a JsonValue, name: &str) -> &'a JsonValue {
     doc.as_object()
         .and_then(|obj| obj.get(name))
@@ -179,6 +201,11 @@ pub(super) fn paused(repo: &Repo, args: &[&str], seam: &str, change: impl FnOnce
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        // A change that attaches a disk image can outlast the default wait.
+        .env(
+            "CHECKPOINT_PAUSE_TIMEOUT_MS",
+            super::macos_support::IMAGE_PAUSE_TIMEOUT_MS,
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

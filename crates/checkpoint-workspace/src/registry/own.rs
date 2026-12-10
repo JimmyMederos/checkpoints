@@ -77,3 +77,78 @@ impl Registry {
         Ok((record, value))
     }
 }
+
+impl Registry {
+    /// [`Self::update`] writing through `authority`, the store directory the
+    /// caller already holds (bound to the store's path again first), instead
+    /// of opening the store by its path.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn update_at<T>(
+        &self,
+        authority: &PlatformRootedDir,
+        command: &str,
+        workspace_id: &str,
+        mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
+        self.update_through(Some(authority), command, workspace_id, |record, _| {
+            f(record)
+        })
+    }
+
+    /// The read-modify-write of [`Self::update_seeing`] under the store lock,
+    /// written through `held` when given, else through the store opened by
+    /// its path.
+    pub(super) fn update_through<T>(
+        &self,
+        held: Option<&PlatformRootedDir>,
+        command: &str,
+        workspace_id: &str,
+        mut f: impl FnMut(&mut Record, &Listing) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
+        self.locked(command, || {
+            let listing = self.list()?;
+            let mut record = listing
+                .records
+                .iter()
+                .find(|r| r.workspace_id == workspace_id)
+                .cloned()
+                .ok_or_else(|| {
+                    refusal(
+                        "ws/no-such-workspace",
+                        format!("workspace {workspace_id} is no longer registered"),
+                        detail([("workspace_id", JsonValue::from(workspace_id))]),
+                    )
+                })?;
+            // A `ws new` run writes its own `creating` record under its
+            // workspace lock, not this one (`update_own_creating`), so no
+            // other command may write it back: an unchanged record is left
+            // alone, and a change is refused.
+            let own_creating = record.state == STATE_CREATING && record.recycled_from.is_none();
+            if own_creating && command != "ws-new" {
+                let before = record.clone();
+                let value = f(&mut record, &listing)?;
+                if record != before {
+                    return Err(refusal(
+                        "ws/creating",
+                        format!(
+                            "{} is still being created (`ckpt ws new`); finish it with `ckpt ws \
+                             new {} --continue` (or undo it with `--abandon`)",
+                            before.name, before.name
+                        ),
+                        detail([("workspace_id", JsonValue::from(workspace_id))]),
+                    ));
+                }
+                return Ok((record, value));
+            }
+            let value = f(&mut record, &listing)?;
+            match held {
+                Some(authority) => {
+                    authority.assert_path_binding(&self.store)?;
+                    self.write_record(authority, &record)?;
+                }
+                None => self.write_record(&PlatformRootedDir::open(&self.store)?, &record)?,
+            }
+            Ok((record, value))
+        })
+    }
+}
