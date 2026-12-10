@@ -63,11 +63,22 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
         auth.tree = Some(tree.try_clone()?);
         run.check_authorities(false)?;
     }
+    let tree_path = parent_path.join(&sname).join("tree");
+    #[cfg(not(target_os = "macos"))]
+    let settings: [&str; 0] = [];
+    // git takes the tree's path: it must lead to the held tree, and git
+    // gets that tree's volume's case rule, or nothing is checked out.
+    #[cfg(target_os = "macos")]
+    let settings = {
+        checkpoint_format::seam::pause_point("ws-new:darwin-before-checkout");
+        [run.darwin().checkout_case_rule(&tree_path)?]
+    };
     crate::register::admin::checkout(
         &run.plan.common_dir,
         &private,
-        &parent_path.join(&sname).join("tree"),
+        &tree_path,
         &run.plan.commit,
+        &settings,
     )
     .map_err(|why| {
         fail(

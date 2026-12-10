@@ -176,8 +176,14 @@ mod tests {
             Some("injected fault")
         );
         // An OS error's meaning is its errno code; the message is unchanged.
-        let err = io(std::io::Error::from_raw_os_error(5), "sync dir", "src");
-        assert_eq!(err.code, "EIO");
+        // Raw error 5 is EIO on Unix and ERROR_ACCESS_DENIED on Windows.
+        let (raw, code) = if cfg!(windows) {
+            (5, "EACCES")
+        } else {
+            (5, "EIO")
+        };
+        let err = io(std::io::Error::from_raw_os_error(raw), "sync dir", "src");
+        assert_eq!(err.code, code);
         assert_eq!(err.message, "sync dir failed for \"src\"");
         assert!(err.detail.get("cause").is_none());
         let err = io(std::io::ErrorKind::NotFound.into(), "open", "x");

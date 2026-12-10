@@ -112,3 +112,36 @@ pub(crate) fn check_tree<'a>(
 fn invalid_name(message: impl Into<String>) -> CheckpointError {
     refusal("ws/apfs-name-conflict", message, JsonObject::new())
 }
+
+/// Is `rel` below `root`, opened one component at a time without following a
+/// link or crossing a mount, still the directory `held`? A path check that
+/// follows links would accept a link swapped in at the name that leads to the
+/// held directory, and a later rename by that name would then move the link.
+pub(crate) fn held_at(
+    root: &PlatformRootedDir,
+    rel: &str,
+    held: &PlatformRootedDir,
+    what: &str,
+) -> Result<(), CheckpointError> {
+    let mut dir = root.try_clone()?;
+    for part in rel.split('/') {
+        dir = dir
+            .open_child_root_no_xdev(part)
+            .map_err(|err| moved(what, &err.message))?;
+    }
+    if dir.identity() != held.identity() {
+        return Err(moved(what, "another directory is at its name"));
+    }
+    Ok(())
+}
+
+/// The refusal when a directory a fresh `ws new` holds is no longer at its
+/// name: moved, replaced by a link or another directory, or mounted over.
+/// `ws new` adds its macOS recovery advice to every refusal after intent.
+pub(crate) fn moved(what: &str, why: &str) -> CheckpointError {
+    refusal(
+        "ws/new-staging-changed",
+        format!("{what} changed while ckpt held it ({why})"),
+        JsonObject::new(),
+    )
+}

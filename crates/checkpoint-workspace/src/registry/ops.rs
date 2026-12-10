@@ -222,48 +222,9 @@ impl Registry {
         &self,
         command: &str,
         workspace_id: &str,
-        mut f: impl FnMut(&mut Record, &Listing) -> Result<T, CheckpointError>,
+        f: impl FnMut(&mut Record, &Listing) -> Result<T, CheckpointError>,
     ) -> Result<(Record, T), CheckpointError> {
-        self.locked(command, || {
-            let listing = self.list()?;
-            let mut record = listing
-                .records
-                .iter()
-                .find(|r| r.workspace_id == workspace_id)
-                .cloned()
-                .ok_or_else(|| {
-                    refusal(
-                        "ws/no-such-workspace",
-                        format!("workspace {workspace_id} is no longer registered"),
-                        detail([("workspace_id", JsonValue::from(workspace_id))]),
-                    )
-                })?;
-            // A `ws new` run writes its own `creating` record under its
-            // workspace lock, not this one (`update_own_creating`), so no
-            // other command may write it back: an unchanged record is left
-            // alone, and a change is refused.
-            let own_creating = record.state == STATE_CREATING && record.recycled_from.is_none();
-            if own_creating && command != "ws-new" {
-                let before = record.clone();
-                let value = f(&mut record, &listing)?;
-                if record != before {
-                    return Err(refusal(
-                        "ws/creating",
-                        format!(
-                            "{} is still being created (`ckpt ws new`); finish it with `ckpt ws \
-                             new {} --continue` (or undo it with `--abandon`)",
-                            before.name, before.name
-                        ),
-                        detail([("workspace_id", JsonValue::from(workspace_id))]),
-                    ));
-                }
-                return Ok((record, value));
-            }
-            let value = f(&mut record, &listing)?;
-            let authority = PlatformRootedDir::open(&self.store)?;
-            self.write_record(&authority, &record)?;
-            Ok((record, value))
-        })
+        self.update_through(None, command, workspace_id, f)
     }
 
     /// `ws new`'s intent: write the `creating` record, under the store lock,

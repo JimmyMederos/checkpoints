@@ -715,7 +715,13 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     };
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
-    let record = registry.resolve(selector)?;
+    // As `ws path`: on macOS only an exact name or id selects a workspace
+    // (#79); a path is resolved only on Linux.
+    let record = if cfg!(target_os = "macos") {
+        registry.resolve_name_or_id(selector)?
+    } else {
+        registry.resolve(selector)?
+    };
     let outcome = checkpoint_workspace::verify::verify_tree(&registry, &record)?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA));

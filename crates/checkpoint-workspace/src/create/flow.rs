@@ -31,15 +31,13 @@ impl Journal for Run<'_> {
             &self.staging_path(),
             placed.then_some(self.plan.target.as_path()),
         )?;
-        if let Some(private) = &auth.private {
-            let info = self.register_info();
-            private.assert_path_binding(
-                auth.published
-                    .as_deref()
-                    .unwrap_or(Path::new(&info.private)),
-            )?;
-        }
-        Ok(())
+        let info = self.register_info();
+        auth.check_private(
+            auth.published
+                .as_deref()
+                .unwrap_or(Path::new(&info.private)),
+            &self.plan.common_dir,
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -55,6 +53,7 @@ impl Journal for Run<'_> {
             parent: auth.parent.as_ref()?,
             staging: auth.staging.as_ref()?,
             tree: auth.tree.as_ref()?,
+            private: auth.private.as_ref()?,
         })
     }
     fn phase(&self) -> String {
@@ -355,12 +354,15 @@ fn build_private(run: &mut Run<'_>, index: Option<&[u8]>) -> Result<(), Checkpoi
     #[cfg(target_os = "macos")]
     {
         run.check_authorities(false)?;
-        let private = run.darwin().make_private(Path::new(&info.private))?;
+        let private = run
+            .darwin()
+            .make_private(Path::new(&info.private), &run.plan.common_dir)?;
         run.darwin
             .as_mut()
             .expect("fresh run holds its Darwin authorities")
             .private = Some(private);
         run.check_authorities(false)?;
+        checkpoint_format::seam::pause_point("ws-new:darwin-private-made");
     }
     let build = admin::Build {
         common: &run.plan.common_dir,
@@ -375,7 +377,19 @@ fn build_private(run: &mut Run<'_>, index: Option<&[u8]>) -> Result<(), Checkpoi
     #[cfg(not(target_os = "macos"))]
     let built = admin::build_private(&build);
     #[cfg(target_os = "macos")]
-    let built = admin::build_private_contents(&build);
+    let built = {
+        let private = run
+            .darwin()
+            .private
+            .as_ref()
+            .expect("the registration was made");
+        // Every write ckpt makes in P goes through the held P. git's own
+        // (the index) is by path, between checks that P is still there.
+        run.check_authorities(false)?;
+        let built = admin::build_private_on_apfs(&build, private);
+        run.check_authorities(false)?;
+        built
+    };
     built.map_err(|why| {
         fail(
             "ws/new-register-failed",
@@ -490,12 +504,15 @@ pub(super) fn run_new(
         {
             checkpoint_format::seam::pause_point("ws-new:darwin-staged-before-publication");
             run.check_authorities(false)?;
+            // Taken after intent: the run's record stays, so this is never
+            // the slot race a new plan may retry (`ws/new-target-exists`).
             if std::fs::symlink_metadata(&run.plan.target).is_ok() {
                 return Err(fail(
-                    "ws/new-target-exists",
+                    "ws/new-placing-blocked",
                     format!(
-                        "{} became occupied. {}",
+                        "{} became occupied. The staged tree is still at {}. {}",
                         run.plan.target.display(),
+                        staging.join("tree").display(),
                         INTERRUPTED_ON_MACOS
                     ),
                 ));
@@ -571,7 +588,7 @@ pub(super) fn run_new(
     #[cfg(not(target_os = "macos"))]
     let left = engine::unlock(&run.plan.common_dir, &lock);
     #[cfg(target_os = "macos")]
-    let left = match run.darwin().unlock(&lock) {
+    let left = match run.darwin().unlock(&lock, &run.plan.common_dir) {
         Ok(()) => Vec::new(),
         Err(err) => vec![format!(
             "the workspace is ready. ckpt could not remove its Git lock ({})",

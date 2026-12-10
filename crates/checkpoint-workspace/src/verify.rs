@@ -204,6 +204,18 @@ fn handle_identity(file: &std::fs::File) -> std::io::Result<Identity> {
     })
 }
 
+/// Where git runs for this verification, and the settings it runs with.
+struct Git<'a> {
+    root: &'a Path,
+    config: &'static [&'static str],
+}
+
+impl Git<'_> {
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>, git::GitError> {
+        git::run_configured(self.root, self.config, args)
+    }
+}
+
 /// Check the tree of `record` (see the module docs).
 pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome, CheckpointError> {
     if record.state != STATE_READY {
@@ -255,10 +267,16 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     #[cfg(not(target_os = "macos"))]
     let tree = Tree::open(Path::new(&record.path))?;
     let root = tree.path();
+    // git compares names, and matches attribute patterns, under the
+    // workspace volume's case rule, as `ws new` checked the tree out.
+    let git = Git {
+        root,
+        config: tree.git_config(),
+    };
     #[cfg(target_os = "macos")]
     let witness = darwin::Witness::open(&tree, store, record)?;
 
-    let (entries, listing) = list_entries(root, record)?;
+    let (entries, listing) = list_entries(&git, record)?;
     #[cfg(target_os = "macos")]
     {
         crate::darwin::check_tree(tree.policy, entries.iter().map(|e| e.path.as_bytes()))?;
@@ -268,7 +286,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             tree.root.metadata(&entry.path)?;
         }
     }
-    let changed = changed_paths(root, record)?;
+    let changed = changed_paths(&git, record)?;
     let mut eligible: Vec<(String, String)> = Vec::new();
     for entry in &entries {
         // Regular files only, merged: a link is its target text and a
@@ -309,7 +327,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     let Some(dirs) = directories(&tree, &paths) else {
         return Ok(changed_outcome(outcome));
     };
-    let rules = conversions(root, record, &paths)?;
+    let rules = conversions(&git, record, &paths)?;
 
     checkpoint_format::seam::pause_point("ws-verify:listed-before-hash");
     #[cfg(target_os = "macos")]
@@ -318,7 +336,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     {
         return Ok(changed_outcome(outcome));
     }
-    let Some(hashed) = hash_files(&tree, record, &eligible, &rules)? else {
+    let Some(hashed) = hash_files(&tree, &git, record, &eligible, &rules)? else {
         return Ok(changed_outcome(outcome));
     };
     outcome.checked = hashed.len() as u64;
@@ -331,14 +349,14 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     if !mismatched.is_empty() {
         // A file edited while it was being hashed changes its stat, and git
         // sees it now: that is an edit, not a difference to report.
-        let changed_now = changed_paths(root, record)?;
+        let changed_now = changed_paths(&git, record)?;
         let (edited, differs): (Vec<String>, Vec<String>) = mismatched
             .into_iter()
             .partition(|path| changed_now.contains(path));
         outcome.modified += edited.len() as u64;
         // Compared against an index that moved since (a blob staged): the
         // comparison means nothing.
-        if differs.is_empty() || list_entries(root, record)?.1 != listing {
+        if differs.is_empty() || list_entries(&git, record)?.1 != listing {
             return Ok(changed_outcome(outcome));
         }
         outcome.differs = differs;
@@ -379,10 +397,10 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
     if witness.check(&tree, registry, record).is_err() {
         return Ok(changed_outcome(outcome));
     }
-    if list_entries(root, record)?.1 != listing || conversions(root, record, &paths)? != rules {
+    if list_entries(&git, record)?.1 != listing || conversions(&git, record, &paths)? != rules {
         return Ok(changed_outcome(outcome));
     }
-    let (updated, ()) = registry.update("ws verify", &record.workspace_id, |current| {
+    let mark = |current: &mut Record| {
         #[cfg(target_os = "macos")]
         {
             witness.check(&tree, registry, record)?;
@@ -410,7 +428,13 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             create.tree_verified_at = Some(now_iso());
         }
         Ok(())
-    })?;
+    };
+    // On macOS, through the store directory held since the start.
+    #[cfg(target_os = "macos")]
+    let (updated, ()) =
+        registry.update_at(witness.store(), "ws verify", &record.workspace_id, mark)?;
+    #[cfg(not(target_os = "macos"))]
+    let (updated, ()) = registry.update("ws verify", &record.workspace_id, mark)?;
     outcome.record = updated;
     outcome.action = VerifyAction::Verified;
     Ok(outcome)
@@ -425,8 +449,9 @@ fn changed_outcome(mut outcome: VerifyOutcome) -> VerifyOutcome {
 /// Every entry of `git ls-files -z -s -v`: `<tag> <mode> <blob> <stage>\t<path>`,
 /// and the listing as git printed it (compared whole at the end). A name
 /// that is not UTF-8 refuses: it is never skipped.
-fn list_entries(root: &Path, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), CheckpointError> {
-    let listed = git::run(root, &["ls-files", "-z", "-s", "-v"])
+fn list_entries(git: &Git<'_>, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), CheckpointError> {
+    let listed = git
+        .run(&["ls-files", "-z", "-s", "-v"])
         .map_err(|e| git_failed(record, "`git ls-files`", &e))?;
     let mut entries = Vec::new();
     for raw in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -459,12 +484,14 @@ fn list_entries(root: &Path, record: &Record) -> Result<(Vec<Entry>, Vec<u8>), C
 }
 
 /// The tracked paths whose stat git sees as changed from the index.
-fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, CheckpointError> {
+fn changed_paths(git: &Git<'_>, record: &Record) -> Result<BTreeSet<String>, CheckpointError> {
     #[cfg(target_os = "macos")]
     let args = &["diff-files", "-z", "--name-only", "--ignore-submodules=all"][..];
     #[cfg(not(target_os = "macos"))]
     let args = &["diff-files", "-z", "--name-only"][..];
-    let out = git::run(root, args).map_err(|e| git_failed(record, "`git diff-files`", &e))?;
+    let out = git
+        .run(args)
+        .map_err(|e| git_failed(record, "`git diff-files`", &e))?;
     Ok(git::parse_nul_paths(&out).into_iter().collect())
 }
 
@@ -480,6 +507,7 @@ fn changed_paths(root: &Path, record: &Record) -> Result<BTreeSet<String>, Check
 #[allow(clippy::type_complexity)]
 fn hash_files(
     tree: &Tree<'_>,
+    repo: &Git<'_>,
     record: &Record,
     files: &[(String, String)],
     rules: &Conversions,
@@ -487,7 +515,8 @@ fn hash_files(
     use std::io::{Read, Seek};
     const THREADS: usize = 8;
     let root = tree.path();
-    let sha1 = git::run(root, &["rev-parse", "--show-object-format"])
+    let sha1 = repo
+        .run(&["rev-parse", "--show-object-format"])
         .map(|out| String::from_utf8_lossy(&out).trim() == "sha1")
         .unwrap_or(false);
     let unreadable = |rel: &str, why: String| {
@@ -563,7 +592,7 @@ fn hash_files(
         let git_hash = |bytes: Vec<u8>, how: &str| -> Result<String, CheckpointError> {
             let out = git::run_raw(
                 root,
-                &[],
+                repo.config,
                 &[],
                 None,
                 Some(bytes),
@@ -656,12 +685,12 @@ struct Conversions {
 /// (it keeps CRLF it finds in the index), and bytes without one pass
 /// unchanged, so a raw match is git's.
 fn conversions(
-    root: &Path,
+    git: &Git<'_>,
     record: &Record,
     paths: &[&str],
 ) -> Result<Conversions, CheckpointError> {
     let ask = |input: Option<Vec<u8>>, args: &[&str], what: &str, ok: &[i32]| {
-        let out = git::run_raw(root, &[], &[], None, input, args)
+        let out = git::run_raw(git.root, git.config, &[], None, input, args)
             .map_err(|e| git_failed(record, what, &e))?;
         if !ok.contains(&out.code) {
             return Err(git_failed(
@@ -758,7 +787,7 @@ fn conversions(
             })
         })
         .collect();
-    let resolved = eol_actions(root, record, &ambiguous)?;
+    let resolved = eol_actions(git, record, &ambiguous)?;
     for (path, action) in &resolved {
         fingerprint.extend_from_slice(path.as_bytes());
         fingerprint.push(0);
@@ -808,7 +837,7 @@ fn conversions(
 /// column of `git ls-files --eol`: `-text`, `text eol=lf`, `text=auto`, or
 /// empty for none), asked in batches small enough for any command line.
 fn eol_actions(
-    root: &Path,
+    git: &Git<'_>,
     record: &Record,
     paths: &[&str],
 ) -> Result<BTreeMap<String, String>, CheckpointError> {
@@ -825,8 +854,9 @@ fn eol_actions(
         rest = more;
         let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--eol", "--"];
         args.extend_from_slice(batch);
-        let out =
-            git::run(root, &args).map_err(|e| git_failed(record, "`git ls-files --eol`", &e))?;
+        let out = git
+            .run(&args)
+            .map_err(|e| git_failed(record, "`git ls-files --eol`", &e))?;
         for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             let text = String::from_utf8_lossy(entry);
             let Some((columns, path)) = text.split_once('\t') else {
