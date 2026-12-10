@@ -12,6 +12,8 @@ use super::gitio::{self, Answer, Head};
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(any(test, target_os = "macos"))]
+mod worktree_config;
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::{
     build_private_on_apfs, manifest_on_apfs, publish_on_apfs, write_gitfile_on_apfs,

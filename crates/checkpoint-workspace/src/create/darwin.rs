@@ -262,12 +262,15 @@ impl Creation {
         if !make_parent {
             return self.anchor.try_clone();
         }
-        // Another `ws new` may have made it since this one's plan.
-        make_dir(
+        // Another `ws new` may have made it since this one's plan, and
+        // stopped before its name was durable: synced here either way.
+        let parent = make_dir(
             &self.anchor,
             basename(&self.parent_path)?,
             &self.parent_path,
-        )
+        )?;
+        self.anchor.sync_directory("")?;
+        Ok(parent)
     }
 
     pub(super) fn create_lock(&self, id: &str) -> Result<std::fs::File, CheckpointError> {
