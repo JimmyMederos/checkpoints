@@ -197,6 +197,71 @@ fn adopt_registers_a_tree_and_list_shows_it() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn adopt_opens_git_exclude_for_append_from_the_start() {
+    let sb = Sandbox::new("append-only-exclude");
+    let tree = sb.tree("tree");
+    let git = |args: &[&str]| Command::new("git").current_dir(&tree).args(args).output();
+    assert!(git(&["init", "--quiet", "--template="])
+        .unwrap()
+        .status
+        .success());
+    let exclude = tree.join(".git/info/exclude");
+    fs::create_dir(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, "existing-rule\n").unwrap();
+
+    let chattr = |flag: &str| Command::new("chattr").arg(flag).arg(&exclude).output();
+    let append_only = chattr("+a").is_ok_and(|out| out.status.success());
+    let trace = sb.0.join("adopt.trace");
+    let mut cmd = if append_only {
+        Command::new(BIN)
+    } else {
+        // CI uses tmpfs and runs as an unprivileged user. Check the initial
+        // open itself there: looking at the returned fd would miss a late fcntl.
+        let mut cmd = Command::new("strace");
+        cmd.args(["-e", "trace=openat,openat2", "-o"])
+            .arg(&trace)
+            .args(["--", BIN]);
+        cmd
+    };
+    let out = cmd
+        .current_dir(sb.project())
+        .args(["ws", "adopt", tree.to_str().unwrap(), "--json"])
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .output();
+    if append_only {
+        let cleared = chattr("-a").unwrap();
+        assert!(cleared.status.success(), "{:?}", cleared.stderr);
+    }
+    let adopted = match out {
+        Err(err) if !append_only && err.kind() == std::io::ErrorKind::NotFound => sb.adopt(&tree),
+        out => {
+            let out = out.unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            if !append_only {
+                let trace = fs::read_to_string(trace).unwrap();
+                let open = trace
+                    .lines()
+                    .find(|line| {
+                        line.contains("\"exclude\"")
+                            && (line.contains("O_RDWR") || line.contains("O_WRONLY"))
+                    })
+                    .expect("expected a writable open of .git/info/exclude");
+                assert!(
+                    open.contains("O_APPEND") && open.contains("O_NOFOLLOW"),
+                    "{open}"
+                );
+            }
+            checkpoint_format::parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap()
+        }
+    };
+    assert_eq!(get(&adopted, &["git_excluded"]).as_bool(), Some(true));
+    let ignored = git(&["check-ignore", ".checkpoint-workspace"]).unwrap();
+    assert!(ignored.status.success(), "{:?}", ignored.stderr);
+}
+
+#[test]
 fn adopting_again_changes_nothing_and_an_explicit_name_is_kept() {
     let sb = Sandbox::new("again");
     let tree = sb.tree("t");

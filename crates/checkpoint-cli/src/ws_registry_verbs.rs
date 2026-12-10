@@ -115,7 +115,7 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
 ///   "of": "<workspace_id>"?, // copied
 ///   "workspace": { <registry record without marker_nonce> },
 ///   "marker": "<path of the marker written or checked>",
-///   "git_excluded": true | false | null }  // null: not a git tree
+///   "git_excluded": true | false | null }  // false: exclusion could not be confirmed
 /// ```
 pub(crate) fn adopt_json(outcome: &AdoptOutcome) -> JsonValue {
     let mut doc = JsonObject::new();
@@ -183,7 +183,7 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
     if outcome.git_excluded == Some(false) {
         lines.push(
             "  note   could not add the marker to the repository's info/exclude; \
-             git will show it as untracked"
+             git may show it as untracked"
                 .to_string(),
         );
     }
