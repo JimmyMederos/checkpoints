@@ -635,7 +635,7 @@ fn is_own_refusal(error: &CheckpointError) -> bool {
     matches!(
         error.code,
         "restore/changed-after-rescue" | crate::casefold_guard::CODE
-    )
+    ) || crate::casefold_exec::is_staged_parent_refusal(error)
 }
 
 #[cfg(test)]
@@ -659,6 +659,25 @@ mod tests {
         let entries = files(paths);
         let run: Vec<&ManifestEntry> = entries.iter().collect();
         run_is_disjoint(&run)
+    }
+
+    /// A staged-parent refusal keeps its own path and directory: the
+    /// write pass does not wrap it again as a bare write failure.
+    #[test]
+    fn a_staged_parent_refusal_is_passed_through_as_it_is() {
+        let refused = crate::casefold_exec::staged_parent_refusal(
+            "2026/sub/a.txt",
+            "2026/sub",
+            "staged-parent-moved",
+            "moved",
+        );
+        assert!(super::is_own_refusal(&refused));
+        let other = checkpoint_format::error::refusal(
+            "restore/write-failed",
+            "disk full",
+            checkpoint_format::JsonObject::new(),
+        );
+        assert!(!super::is_own_refusal(&other));
     }
 
     #[test]
