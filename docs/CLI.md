@@ -3,6 +3,12 @@
 This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 --help` lists the verbs; this page says what comes back.
 
+`ckpt --version` (or `ckpt version`) prints `ckpt <version> (<commit>, <os>
+<arch>)`, or `ckpt <version> (<os> <arch>)` for a build that recorded no
+commit, and exits 0, with no store needed. With `--json` it prints
+`{"version", "os", "arch", "commit"}`, where `commit` is `null` for a build
+that did not record one. Release builds record it.
+
 ## Exit codes
 
 | Code | Meaning | Examples |
@@ -1721,13 +1727,22 @@ Run this as the Linux account that will use `--sudo-scan`:
 ckpt ws setup-holder-scan
 ```
 
-The command prints the build and install commands for
-`/usr/local/libexec/ckpt-holder-scan` and a sudoers drop-in that allows your
-account to run that binary. Follow the printed instructions from a
-checkpoints source checkout, then run the setup command again. It checks
-the default helper with `sudo -n -l` and verifies passwordless invocation
-without using cached credentials. It exits 3 if setup cannot be confirmed.
-After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
+The command prints the build and install commands for the helper and a
+sudoers drop-in that allows your account to run that binary. Both name the
+path `sudo` will be handed: `CKPT_HOLDER_SCAN` when set, otherwise
+`/usr/local/libexec/ckpt-holder-scan`, fully resolved once an installed helper
+passes the checks below. The path must be absolute and use only letters,
+digits, `/`, `.`, `_` and `-`, which every sudo reads the same way unescaped;
+otherwise setup refuses `cli/usage` (exit 2). It emits the unquoted account name when it is in
+the literal subset accepted identically by classic sudo and sudo-rs (ASCII
+`[A-Za-z_][A-Za-z0-9._-]*` with an optional single trailing `$`, at most 32
+bytes, and not a sudoers alias or keyword) and falls back to `#<uid>`
+otherwise, keeping the `# Account UID: <uid>` comment. Follow the printed
+instructions from a checkpoints source checkout, then run the setup command
+again. It checks the helper selected for scanning (`CKPT_HOLDER_SCAN` when set,
+otherwise the default path) with `sudo -n -l` and verifies passwordless
+invocation without using cached credentials. It exits 3 if setup cannot be
+confirmed. After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
 
 The helper answers only for a canonical directory owned by the caller. For
 each requested PID whose `/proc/<pid>` directory and four UID fields belong
@@ -1736,9 +1751,12 @@ mapping holds that tree. The output contains the PID and verdict. A PID
 whose inspection fails or whose identity changes stays cannot tell. The
 helper accepts distinct decimal PIDs and limits each `maps` read to 64 MiB.
 
-`ckpt` requires a regular file named `ckpt-holder-scan` that root owns. All
-ancestors of the given and resolved paths must be root-owned, with write
-access restricted to root. A root-owned ancestor symlink is allowed. Upgrade
+`ckpt` resolves the helper path component by component from `/` (capped at 40
+symlink hops), resolving `..` against the resolved path. Every traversed
+directory must be owned by root with no group or other write access, every
+followed symlink must be owned by root, and the resolved final
+`ckpt-holder-scan` must be a root-owned regular file with no group or other
+write access. `sudo` is then invoked with that fully resolved path. Upgrade
 an installed helper by rebuilding and reinstalling it with the commands printed by setup.
 
 ## Root identity

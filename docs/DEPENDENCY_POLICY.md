@@ -440,9 +440,11 @@ and is MIT OR Apache-2.0. `checkpoint-fs` uses the existing locked 0.2.189 as
 a direct dependency on macOS only. This adds no package or version to the
 lockfile. The held-directory case query uses the `fpathconf` declaration and
 `_PC_CASE_SENSITIVE` constant in `checkpoint-fs/src/std_impl/apfs_case.rs`, in
-`StdDir::apfs_name_policy`. The bounded mount census uses `getfsstat` in
-`checkpoint-fs/src/mounts/darwin.rs` and enables `extra_traits` for equality of
-the returned filesystem identifiers. Both statements are scoped macOS
+`StdDir::pathconf_case_sensitive`. The descriptor query uses the opened
+directory's filesystem; removing it requires an equivalent safe binding or a
+return to conservative case folding. The bounded mount census uses `getfsstat`
+in `checkpoint-fs/src/mounts/darwin.rs` and enables `extra_traits` for equality
+of the returned filesystem identifiers. Both statements are scoped macOS
 exceptions in §6 U2 of [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md).
 
 **`unicode-normalization`** 0.1.26 is maintained by

@@ -502,6 +502,7 @@ pub(crate) fn walk_tree(
     };
     let mut path = Buffer::new(budget);
     let mut files_seen = 0u64;
+    let mut dirs_seen = 0u64;
     let mut stack = Buffer::new(budget);
     stack.push(Frame {
         entries: load(tree)?,
@@ -525,6 +526,10 @@ pub(crate) fn walk_tree(
             if stack.len() >= MAX_TREE_DEPTH {
                 return ct(Reason::UnsupportedPath, "trees nested deeper than 1024");
             }
+            if dirs_seen >= budget.limits.max_listed {
+                return ct(Reason::BudgetCount, "too many tree directories");
+            }
+            dirs_seen += 1;
             path.push(b'/')?;
             // An equal index-derived id does not prove that the stored object
             // exists or is intact. Still load and traverse every tree.

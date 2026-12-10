@@ -9,6 +9,7 @@ use std::ptr;
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SYNCHRONIZE,
 };
 
 use super::{ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, SHARE_ALL};
@@ -17,7 +18,7 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
     // std handles long paths. A normal directory open lets Windows resolve
     // junctions and symlinks in the user-supplied path.
     let file = OpenOptions::new()
-        .read(true)
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .share_mode(SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;

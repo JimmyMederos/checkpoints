@@ -188,11 +188,10 @@ pub struct NameSemantics {
     /// trailing dot or space) are refused; nothing else is (no collision or
     /// Win32-character refusals on what is most often a POSIX export).
     pub uncertain: bool,
-    /// CANNOT TELL, on a known type that can fold case without saying so per
-    /// directory (xfs ascii-ci, zfs casesensitivity, an overlay over either)
-    /// and whose directory gave the case probe nothing to answer with (empty,
-    /// no name with an ASCII letter, entries vanishing under it). The
-    /// boundaries fold; nothing is refused (these have no 8.3 names).
+    /// CANNOT TELL, on a known POSIX type where reading the casefold flag
+    /// failed unexpectedly or where a type that can fold without the flag
+    /// (xfs ascii-ci, zfs casesensitivity, an overlay over either) gave the
+    /// case probe no evidence. Boundaries fold without 8.3 alias refusals.
     pub may_fold_case: bool,
 }
 
@@ -213,6 +212,39 @@ impl NameSemantics {
         uncertain: true,
         may_fold_case: true,
     };
+
+    /// Combine the flag and probe for a known POSIX directory. A failed
+    /// flag query leaves case folding possible, even if the probe does
+    /// not see it. A positive probe still establishes case insensitivity.
+    #[cfg(target_os = "linux")]
+    fn for_linux_directory(
+        flags: rustix::io::Result<rustix::fs::IFlags>,
+        may_fold_without_flag: bool,
+        probe: impl FnOnce() -> Option<bool>,
+    ) -> Self {
+        use rustix::io::Errno;
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        let insensitive = Self {
+            case_insensitive: true,
+            ..Self::default()
+        };
+        let flags_unknown = match flags {
+            Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => return insensitive,
+            Ok(_) | Err(Errno::NOTTY | Errno::OPNOTSUPP) => false,
+            Err(_) => true,
+        };
+        if !flags_unknown && !may_fold_without_flag {
+            return Self::default();
+        }
+        match probe() {
+            Some(true) => insensitive,
+            Some(false) if !flags_unknown => Self::default(),
+            _ => Self {
+                may_fold_case: true,
+                ..Self::default()
+            },
+        }
+    }
 
     /// Compare the restore boundaries (`.git`, the store, the floors) under
     /// the NTFS fold: wherever one name can, or might, open another.
@@ -338,6 +370,51 @@ pub enum DirSemanticsProbe {
     NotDir,
     /// The directory could not be opened or inspected.
     Unreadable,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_name_probe_preserves_positive_evidence_after_a_flags_error() {
+    use rustix::io::Errno;
+    for may_fold_without_flag in [false, true] {
+        let insensitive =
+            NameSemantics::for_linux_directory(Err(Errno::IO), may_fold_without_flag, || {
+                Some(true)
+            });
+        assert!(insensitive.case_insensitive);
+        assert!(!insensitive.may_fold_case);
+        for probe in [Some(false), None] {
+            let unknown =
+                NameSemantics::for_linux_directory(Err(Errno::IO), may_fold_without_flag, || probe);
+            assert!(!unknown.case_insensitive);
+            assert!(unknown.may_fold_case);
+            assert!(!unknown.refuses_aliases());
+        }
+    }
+    // Every other error (a seccomp ENOSYS, EPERM, EACCES, EIO, EINVAL) is
+    // "cannot tell": it folds the boundaries, and on a per-directory
+    // casefold filesystem the restore refuses (casefold_guard, #136).
+    for unknown in [
+        Errno::PERM,
+        Errno::ACCESS,
+        Errno::NOSYS,
+        Errno::IO,
+        Errno::INVAL,
+    ] {
+        let semantics = NameSemantics::for_linux_directory(Err(unknown), false, || None);
+        assert!(semantics.folds_boundaries(), "{unknown:?}");
+        assert!(semantics.may_fold_case, "{unknown:?}");
+    }
+    for unsupported in [Errno::NOTTY, Errno::OPNOTSUPP] {
+        assert_eq!(
+            NameSemantics::for_linux_directory(Err(unsupported), false, || panic!("no probe")),
+            NameSemantics::default()
+        );
+        assert!(
+            NameSemantics::for_linux_directory(Err(unsupported), true, || Some(true))
+                .case_insensitive
+        );
+    }
 }
 
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.

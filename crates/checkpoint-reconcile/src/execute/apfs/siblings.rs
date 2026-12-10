@@ -2,11 +2,12 @@
 //! namespace operation invalidates the changed directory's snapshot.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::apfs::ApfsNamePolicy;
-use checkpoint_fs::backend::StatFacts;
+use checkpoint_fs::backend::{DirHandle, StatFacts};
 use checkpoint_fs::{EntryKind, PlatformDir, PlatformRootedDir};
 
 use crate::apfs::{join, unproven, Names};
@@ -56,15 +57,13 @@ fn open_parent(root: &PlatformRootedDir, parent: &str) -> Result<PlatformDir, Ch
     Ok(dir)
 }
 
-fn stamp(
-    root: &PlatformRootedDir,
-    dir: &PlatformDir,
-    parent: &str,
-) -> Result<DirectoryStamp, CheckpointError> {
-    let meta = root
-        .walk_metadata(dir, ".", parent)?
-        .filter(|meta| meta.kind == EntryKind::Dir)
-        .ok_or_else(|| unproven(parent))?;
+fn stamp(dir: &PlatformDir, parent: &str) -> Result<DirectoryStamp, CheckpointError> {
+    let meta = dir
+        .symlink_metadata(OsStr::new("."))
+        .map_err(|e| checkpoint_fs::error::io(e, "metadata", parent))?;
+    if meta.kind != EntryKind::Dir {
+        return Err(unproven(parent));
+    }
     let facts = meta
         .facts
         .filter(|facts| facts.device.is_some() && facts.inode.is_some() && facts.ctime_ns.is_some())
@@ -136,11 +135,11 @@ impl Siblings {
         staging: Option<&str>,
     ) -> Result<bool, CheckpointError> {
         let parent = locked.path;
-        let before = stamp(root, dir, parent)?;
+        let before = stamp(dir, parent)?;
         if let Some(snapshot) = locked.snapshot.as_ref().filter(|_| staging.is_none()) {
             if snapshot.stamp == before {
                 let listed = is_listed(&snapshot.names, policy, parent, name)?;
-                if stamp(root, dir, parent)? == before {
+                if stamp(dir, parent)? == before {
                     return Ok(listed);
                 }
                 *locked.snapshot = None;
@@ -157,7 +156,7 @@ impl Siblings {
         let names = index_directory(listing, policy);
         let listed = is_listed(&names, policy, parent, name);
         checkpoint_format::seam::pause_point("restore:apfs-siblings-listed");
-        if stamp(root, dir, parent)? != before {
+        if stamp(dir, parent)? != before {
             return Err(unproven(&join(parent, name)));
         }
         if staging.is_none() {

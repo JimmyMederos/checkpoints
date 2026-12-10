@@ -138,7 +138,7 @@ impl StoreRoot {
         }
         match self
             .root
-            .walk_metadata(records_handle, entry_name, entry_rel)
+            .walk_listed_metadata(records_handle, entry_name, entry_rel)
         {
             Ok(Some(meta)) => plain_non_dir_reason(meta.kind),
             Ok(None) | Err(_) => None,
@@ -308,7 +308,7 @@ impl StoreRoot {
             let shard_handle =
                 match self
                     .root
-                    .walk_open_dir(&records_handle, shard_name, &shard_rel)
+                    .walk_open_listed_dir(&records_handle, shard_name, &shard_rel)
                 {
                     Ok(Some(dir)) => dir,
                     Ok(None) => {
