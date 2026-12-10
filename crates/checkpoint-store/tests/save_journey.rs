@@ -38,6 +38,44 @@ fn key_provider() -> StaticKeyProvider {
     StaticKeyProvider::new().insert("conformance-key", "1", KEY)
 }
 
+#[test]
+fn opens_a_v1_env_store_written_before_label_versioning() {
+    use checkpoint_history::lanes::read_manifest;
+    use checkpoint_history::store::StoreReader;
+
+    // Written by save_journey on origin/main at 0c57041a. The v1 label
+    // contained a pipe even though the envelope carried no version field.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/env-v1");
+    let config = std::fs::read_to_string(root.join("store.json")).unwrap();
+    checkpoint_format::config::decode_config(&config, "env-v1").unwrap();
+    let store = StoreReader::new(root);
+    let id = checkpoint_format::RecordId::new(
+        "ad2db1401c0923595a85f18b90c5fc4ba8df7de7de9c1e8f18cb0fa1fa31f353".to_owned(),
+    )
+    .unwrap();
+    let record = store.records.read(&id).unwrap();
+    let payload = read_manifest(&store.blobs, &store.registry, &record, "env").unwrap();
+    let payload = payload.as_object().unwrap();
+    let provider = payload.get("providers").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    let row = provider.get("entries").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    let envelope = row.get("envelope").unwrap();
+    assert_eq!(envelope.as_object().unwrap().get("label_version"), None);
+    let key = StaticKeyProvider::new().insert("fixture", "1", KEY);
+    let plaintext = open_value(
+        &key,
+        envelope,
+        row.get("name").unwrap(),
+        provider.get("scope").unwrap(),
+        payload.get("capture_id"),
+    )
+    .unwrap();
+    assert_eq!(plaintext, b"fixture-value");
+}
+
 struct Store {
     root: PathBuf,
 }

@@ -1,8 +1,6 @@
-//! A file over the line-diff ceiling is answered `too-large` from its
-//! manifest size, BEFORE its bytes are read: a diff of two 256 MiB versions
-//! must not hold half a gigabyte only to say it will not diff them. A
-//! peak-tracking global allocator (this test binary only) measures what one
-//! diff holds at once.
+//! Diff verifies large objects by streaming them and answers `too-large`
+//! for valid content over the line-diff ceiling. A peak-tracking global
+//! allocator (this test binary only) measures what one diff holds at once.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
@@ -148,11 +146,13 @@ fn get<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 /// One test, run in order: the allocator's peak is process-wide, so the
 /// scenarios must not overlap.
 #[test]
-fn a_file_over_the_line_diff_ceiling_is_refused_before_it_is_read() {
+fn large_objects_are_verified_without_buffering_their_bodies() {
     let project = TempDir::new("proj");
     let store = TempDir::new("store");
-    checkpoint_store::init_store(&store.0, "diff-project", "diff-root", || 1_767_225_600_000)
-        .unwrap();
+    checkpoint_store::init_store_legacy_loose(&store.0, "diff-project", "diff-root", || {
+        1_767_225_600_000
+    })
+    .unwrap();
     std::fs::write(project.0.join("small.txt"), b"one\n").unwrap();
     let from_bytes = big_text(b"a line from the first save\n");
     std::fs::write(project.0.join("big.txt"), &from_bytes).unwrap();
@@ -172,7 +172,7 @@ fn a_file_over_the_line_diff_ceiling_is_refused_before_it_is_read() {
     let options = DiffOptions::default();
     let too_large = format!("over the {MAX_DIFF_FILE_BYTES}-byte line-diff ceiling");
 
-    // Checkpoint form: neither stored side is read.
+    // Checkpoint form: both stored sides are verified in bounded memory.
     let (answer, held) = peak_during(|| diff_checkpoints(&reader, Some(&from), &to, &options));
     let answer = answer.unwrap();
     let hunks = row(&answer, "big.txt");
@@ -196,8 +196,7 @@ fn a_file_over_the_line_diff_ceiling_is_refused_before_it_is_read() {
         "the checkpoint diff held {held} bytes at once for two {BIG}-byte sides"
     );
 
-    // Tree form: the stored side is not read, and the tree side is hashed
-    // as it streams (its hash is still reported) but never held whole.
+    // Tree form: both sides stream and the live side reports its hash.
     let (answer, held) = peak_during(|| diff_tree(&reader, Some(&to), &project.0, &options));
     let answer = answer.unwrap();
     let big = row(&answer, "big.txt");
@@ -221,8 +220,30 @@ fn a_file_over_the_line_diff_ceiling_is_refused_before_it_is_read() {
         "the tree diff held {held} bytes at once for two {BIG}-byte sides"
     );
 
-    // A large side whose object is gone still answers content-gone, as when
-    // it was read: the stored size is asked for, never the bytes.
+    // An oversized loose object at a small file's address is corrupt.
+    let small_hash = sha256_hex(b"one\n");
+    let small_object = store
+        .0
+        .join("objects")
+        .join(&small_hash[..2])
+        .join(&small_hash);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&small_object)
+        .unwrap()
+        .set_len(BIG as u64)
+        .unwrap();
+    let (checkpoint_answer, held) =
+        peak_during(|| diff_checkpoints(&reader, Some(&from), &to, &options));
+    let error = checkpoint_answer.unwrap_err();
+    assert_eq!(error.code_string(), "cas/corrupt-object");
+    assert!(
+        held < MAX_DIFF_FILE_BYTES,
+        "the checkpoint diff held {held} bytes for an oversized object with a small manifest size"
+    );
+    std::fs::write(small_object, b"one\n").unwrap();
+
+    // A large side whose object is gone still answers content-gone.
     let from_hash = get(get(row(&answer, "big.txt"), "from"), "hash")
         .as_str()
         .unwrap()
