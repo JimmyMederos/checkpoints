@@ -873,12 +873,10 @@ fn finish_write<D: DirHandle>(
 /// Put the staged file at `final_name`, replacing what is there only if
 /// `guard` accepts it.
 ///
-/// THE OLD ENTRY IS MOVED ASIDE FIRST (`displace.rs`) and looked at there; the
-/// staged file is then renamed into the vacant name WITHOUT replacing, and only
-/// after that is the old entry removed. A name that was taken again in the gap
-/// is never overwritten: it is looked at (the guard says whether it is what
-/// was rescued) and the replacement stops. Any failure after the entry was
-/// moved renames it back.
+/// Refuse a directory at either name before moving anything. The old entry
+/// is otherwise moved aside and checked. Publish without replacing, then
+/// remove the old entry. On failure, restore it unless the name was taken
+/// meanwhile. The guard reports whether a newcomer matches the rescue.
 ///
 /// A filesystem that cannot rename without replacing keeps the older protocol:
 /// look through an open handle, then the replacing rename.
@@ -891,6 +889,19 @@ fn replace_checked<D: DirHandle>(
 ) -> Result<(), CheckpointError> {
     let name = OsStr::new(final_name);
     let staging_name = OsStr::new(staging);
+    for entry in [staging_name, name] {
+        match dir.symlink_metadata(entry) {
+            Ok(meta) if meta.kind == crate::backend::EntryKind::Dir => {
+                return Err(crate::error::type_mismatch(
+                    rel,
+                    "file or symlink",
+                    "directory",
+                ));
+            }
+            Err(err) if !is_absent(&err) => return Err(io_err(err, "inspect", rel)),
+            _ => {}
+        }
+    }
     let vacated = match displace(dir, name, rel, guard)?.vacated() {
         Some(vacated) => vacated,
         None => {

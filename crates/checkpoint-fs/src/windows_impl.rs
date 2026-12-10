@@ -190,6 +190,18 @@ impl WinDir {
         self.file.as_raw_handle() as HANDLE
     }
 
+    fn open_regular(&self, name: &OsStr, access: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+        // std I/O needs a synchronous handle. NT checks for SYNCHRONIZE
+        // before mapping generic access rights.
+        nt_open(
+            self.raw(),
+            name,
+            access | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    }
+
     /// Enumerate THROUGH THE HELD DIRECTORY HANDLE (I1): `NtQueryDirectoryFile`
     /// on a fresh handle to this same directory, opened relative to the held
     /// one (an empty name opens the directory itself), so no path is derived
@@ -553,29 +565,15 @@ impl DirHandle for WinDir {
     }
 
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        // FILE_SYNCHRONOUS_IO_NONALERT: std's File read/write use the
-        // handle's maintained file position, which only a synchronous
-        // handle has. SYNCHRONIZE must be EXPLICIT in DesiredAccess — the
-        // NT validation of the synchronous flag reads the raw access mask,
-        // before generic mapping (measured: GENERIC_READ alone →
-        // STATUS_INVALID_PARAMETER).
-        nt_open(
-            self.raw(),
-            name,
-            GENERIC_READ | SYNCHRONIZE,
-            FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        )
+        self.open_regular(name, GENERIC_READ)
     }
 
     fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
-        nt_open(
-            self.raw(),
-            name,
-            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-            FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        )
+        self.open_regular(name, GENERIC_READ | GENERIC_WRITE)
+    }
+
+    fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
+        self.open_regular(name, GENERIC_READ | FILE_APPEND_DATA)
     }
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
