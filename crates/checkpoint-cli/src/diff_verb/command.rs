@@ -7,11 +7,11 @@ use checkpoint_format::{stringify_json, ApiNumber, JsonObject, JsonValue};
 use checkpoint_fs::lexical_resolve;
 
 use crate::args::{js_number, ParsedArgs};
-use crate::emit::emit;
+use crate::emit::emit_with_notice_text;
 use crate::open;
 use crate::store::CliError;
 
-use super::render::render_diff;
+use super::render::{escape_text, render_diff};
 
 pub(crate) fn cmd_diff(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // Ordering: the store/key open precedes diff-specific flag checks.
@@ -38,7 +38,12 @@ pub(crate) fn cmd_diff(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         context: ApiNumber::finite(context).expect("non-finite refused"),
     };
     let result = diff_command(&opened.store, &request)?;
-    emit(parsed, &result, &render_diff(&result), stdout)?;
+    let lines = if parsed.flag_bool("json") {
+        Vec::new()
+    } else {
+        render_diff(&result)
+    };
+    emit_with_notice_text(parsed, &result, &lines, stdout, escape_text)?;
     Ok(0)
 }
 

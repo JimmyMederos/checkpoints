@@ -24,6 +24,10 @@ effect of the verb; the destructive verbs rescue before they delete, and a
 reclaim that was interrupted says so and is finished by running it again. Exit
 3 means the answer is unknown, not "fine": treat it as a failure to confirm.
 
+If a downstream reader closes stdout or stderr early, `ckpt` keeps the verb's
+exit code and stops writing to that stream. A successful `ckpt log | head`
+or `ckpt diff | head` still gives `ckpt` exit code 0.
+
 The mapping from a refusal code to an exit code lives in one function,
 `checkpoint_cli::refusal::exit_code_for`, and a test keeps the lists below equal
 to it.
@@ -265,7 +269,15 @@ and `ckpt show`.
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
-  `--dry-run` explicitly requests that preview.
+  `--dry-run` explicitly requests that preview. When GC (or a save that
+  publishes a pack) meets an existing `objects/pack/<name>.pack` it would
+  reuse, it verifies and flushes that file in place first and otherwise
+  refuses with `pack/existing-unverified`: `details.reason` says why. For
+  `unsynced` the pack verified intact but could not be flushed to disk;
+  `details.os_code` and `details.os_error` give the cause. Do not remove that
+  pack (it may hold the only copy of older checkpoints' objects): fix the cause
+  and run again. Every other reason means the entry is not the pack it claims
+  to be; run `verify` and inspect or remove it.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
   directory held nothing to rescue. The refusal for an unfinished earlier restore
   (`restore/incomplete-restore-present`, from `load`, `take`, `restore-files`,
@@ -530,7 +542,9 @@ store accepts (`--store`, `--json`, `--lock-timeout`, `--project`, `--key-file`)
 
 Sealed environment values are opened with the key given by `--key-file <path>`
 (the file's bytes) or, without that flag, the `CHECKPOINT_ENV_KEY` variable (its
-bytes). Both go through one rule:
+bytes). A key file must be a regular file of at most 64 KiB. An oversized
+file refuses with `cli/key-file-too-large`, and a device or pipe refuses with
+`cli/key-file-not-regular`. Both inputs go through one rule:
 
 1. exactly 32 bytes are the key, used as they are;
 2. otherwise the input is read as text and trimmed of surrounding whitespace
@@ -650,11 +664,17 @@ print the lines a dry run would (`destructive: yes`, `delete: path (N bytes)`,
 to choose from, and `take` refusals the selectors that were not found. Nothing
 else is printed on stdout for a refusal.
 
+Text `ckpt diff` doubles literal backslashes and shows control characters as
+`\xNN`, including a trailing carriage return as `\x0d`. Hidden Unicode
+characters such as U+202E and U+200B use `\u{HEX}`. The same escaping applies
+to paths, selectors, and hunk contents, except that a tab inside a hunk line is
+printed as a tab so indented files stay readable.
+
 ## `--json`
 
-With `--json`, stdout holds **exactly one JSON document and nothing else**,
-for every outcome of every verb, success or refusal. Human text goes to
-stderr. The exit code is still set as above.
+With `--json` and an open reader, stdout holds **exactly one JSON document and
+nothing else** for every outcome of every verb, success or refusal. Human text
+goes to stderr. The exit code is still set as above.
 
 The one verb that cannot keep this is `ws run`: the command it runs owns
 stdout, so no document could be all that stdout holds. `ckpt ws run --json`

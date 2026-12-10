@@ -39,8 +39,17 @@ pub const CODEC_RAW: u8 = 0;
 pub const PACK_OBJECT_LIMIT: u64 = 1024 * 1024;
 /// A writer rolls to a new pack once the current one would exceed this.
 pub const PACK_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+/// A writer also rolls to a new pack once the current one reaches this many
+/// entries, keeping every new pack's index bounded (~14 MiB) even for tiny blobs.
+pub const PACK_MAX_ENTRIES: usize = 256 * 1024;
 /// Merge small packs once the store holds more than this many.
 pub const PACK_MERGE_TRIGGER: usize = 16;
+/// Upper bound on a pack index section: derived with headroom above the
+/// largest index any past 256 MiB body-only writer could have emitted
+/// (`floor(256 MiB / 41) + 1` entries ≈ 350 MiB). Unverified files allocate
+/// nothing because [`PackIndex::read`] streams the index checksum in fixed
+/// chunks before allocating `entries`.
+pub const MAX_INDEX_BYTES: u64 = 512 * 1024 * 1024;
 /// Store-relative directory holding finished packs.
 pub const PACK_DIR: &str = "objects/pack";
 
@@ -216,6 +225,30 @@ pub fn encode_tail(entries: &mut Vec<IndexEntry>, index_offset: u64) -> EncodedT
     }
 }
 
+/// Bound a packed entry's allocation length in `u64` before converting to
+/// `usize` so a 4 GiB+ entry cannot truncate to zero on 32-bit targets.
+pub fn checked_entry_alloc_len(len: u64, max_addr: u64) -> io::Result<usize> {
+    if len > max_addr {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pack entry length {len} exceeds addressable limit {max_addr}"),
+        ));
+    }
+    usize::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pack entry length {len} exceeds addressable memory"),
+        )
+    })
+}
+
+/// Compute the next streaming read chunk size without truncating `remaining`
+/// to `usize` first (avoiding a zero-length chunk when `remaining >= 4 GiB`
+/// on 32-bit targets).
+pub fn verify_chunk_len(remaining: u64, buf_len: usize) -> usize {
+    remaining.min(buf_len as u64) as usize
+}
+
 /// Positional read of exactly `buf.len()` bytes at `offset`.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -292,6 +325,13 @@ impl PackIndex {
         if index_offset < HEADER_LEN || index_offset > footer_at {
             return Err(malformed("index offset outside the file"));
         }
+        let entry_region = index_offset - HEADER_LEN;
+        if count
+            .checked_mul(ENTRY_HEADER_LEN)
+            .is_none_or(|min_entries| min_entries > entry_region)
+        {
+            return Err(malformed("index count exceeds the entry region"));
+        }
         let index_len = footer_at - index_offset;
         if count
             .checked_mul(INDEX_ROW_LEN as u64)
@@ -300,38 +340,74 @@ impl PackIndex {
         {
             return Err(malformed("index length disagrees with the entry count"));
         }
-        let mut index = vec![0u8; index_len as usize];
-        read_exact_at(file, &mut index, index_offset)?;
-        let digest = sha256_hex(&index);
-        if raw_from_hex(&digest) != Some(claimed_sha) {
+        if index_len > MAX_INDEX_BYTES {
+            return Err(malformed("index length exceeds maximum bound"));
+        }
+        let entry_count = usize::try_from(count)
+            .map_err(|_| malformed("index count exceeds addressable memory"))?;
+        // Pass 1: stream-verify the index checksum and count prefix in fixed
+        // chunks before allocating `entries`, so crafted files allocate nothing.
+        let mut count_bytes = [0u8; 8];
+        read_exact_at(file, &mut count_bytes, index_offset)?;
+        let mut hasher = checkpoint_format::Sha256::new();
+        hasher.update(count_bytes);
+        let mut hash_buf = [0u8; 64 * 1024];
+        let mut hash_rem = index_len - 8;
+        let mut hash_off = index_offset + 8;
+        while hash_rem > 0 {
+            let chunk = verify_chunk_len(hash_rem, hash_buf.len());
+            if chunk == 0 {
+                return Err(malformed("truncated pack index read"));
+            }
+            read_exact_at(file, &mut hash_buf[..chunk], hash_off)?;
+            hasher.update(&hash_buf[..chunk]);
+            hash_rem -= chunk as u64;
+            hash_off += chunk as u64;
+        }
+        let digest_raw = hasher.finalize();
+        if digest_raw != claimed_sha {
             return Err(malformed("index checksum mismatch"));
         }
-        if u64::from_le_bytes(index[0..8].try_into().expect("8 bytes")) != count {
+        if u64::from_le_bytes(count_bytes) != count {
             return Err(malformed("index count disagrees with the footer"));
         }
-        let mut entries: Vec<IndexEntry> = Vec::with_capacity(count as usize);
-        for at in 0..count as usize {
-            let row = &index[8 + at * INDEX_ROW_LEN..8 + (at + 1) * INDEX_ROW_LEN];
-            let entry = IndexEntry {
-                hash: row[0..32].try_into().expect("32 bytes"),
-                offset: u64::from_le_bytes(row[32..40].try_into().expect("8 bytes")),
-                len: u64::from_le_bytes(row[40..48].try_into().expect("8 bytes")),
-                written_at_ms: u64::from_le_bytes(row[48..56].try_into().expect("8 bytes")),
-            };
-            if let Some(previous) = entries.last() {
-                if previous.hash >= entry.hash {
-                    return Err(malformed("index is not strictly sorted by hash"));
+        let digest = hex_from_raw(&digest_raw);
+        // Pass 2: decode verified rows in fixed chunks without allocating a
+        // duplicate raw-byte copy of the whole index.
+        const ROWS_PER_CHUNK: usize = 1024;
+        let mut row_buf = vec![0u8; ROWS_PER_CHUNK * INDEX_ROW_LEN];
+        let mut entries: Vec<IndexEntry> = Vec::with_capacity(entry_count);
+        let mut decoded = 0usize;
+        let mut row_off = index_offset + 8;
+        while decoded < entry_count {
+            let batch = (entry_count - decoded).min(ROWS_PER_CHUNK);
+            let bytes = batch * INDEX_ROW_LEN;
+            read_exact_at(file, &mut row_buf[..bytes], row_off)?;
+            for at in 0..batch {
+                let row = &row_buf[at * INDEX_ROW_LEN..(at + 1) * INDEX_ROW_LEN];
+                let entry = IndexEntry {
+                    hash: row[0..32].try_into().expect("32 bytes"),
+                    offset: u64::from_le_bytes(row[32..40].try_into().expect("8 bytes")),
+                    len: u64::from_le_bytes(row[40..48].try_into().expect("8 bytes")),
+                    written_at_ms: u64::from_le_bytes(row[48..56].try_into().expect("8 bytes")),
+                };
+                if let Some(previous) = entries.last() {
+                    if previous.hash >= entry.hash {
+                        return Err(malformed("index is not strictly sorted by hash"));
+                    }
                 }
+                let end = entry
+                    .offset
+                    .checked_add(ENTRY_HEADER_LEN)
+                    .and_then(|n| n.checked_add(entry.len));
+                match end {
+                    Some(end) if entry.offset >= HEADER_LEN && end <= index_offset => {}
+                    _ => return Err(malformed("an entry range lies outside the entry region")),
+                }
+                entries.push(entry);
             }
-            let end = entry
-                .offset
-                .checked_add(ENTRY_HEADER_LEN)
-                .and_then(|n| n.checked_add(entry.len));
-            match end {
-                Some(end) if entry.offset >= HEADER_LEN && end <= index_offset => {}
-                _ => return Err(malformed("an entry range lies outside the entry region")),
-            }
-            entries.push(entry);
+            decoded += batch;
+            row_off += bytes as u64;
         }
         Ok(PackIndex {
             entries,
@@ -371,7 +447,18 @@ impl PackFile {
 
     /// The object bytes of `entry` (NOT rehashed; callers rehash).
     pub fn read_entry(&self, entry: &IndexEntry) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; entry.len as usize];
+        let available = self.index.index_offset.saturating_sub(entry.data_offset());
+        if entry.len > available {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "pack entry length {} exceeds available entry region ({available} bytes)",
+                    entry.len
+                ),
+            ));
+        }
+        let len = checked_entry_alloc_len(entry.len, usize::MAX as u64)?;
+        let mut buf = vec![0u8; len];
         read_exact_at(&self.file, &mut buf, entry.data_offset())?;
         Ok(buf)
     }
@@ -400,6 +487,77 @@ impl PackFile {
         let mut buf = [0u8; ENTRY_HEADER_LEN as usize];
         read_exact_at(&self.file, &mut buf, entry.offset)?;
         Ok(buf)
+    }
+
+    /// Verify one entry's stored header and stream-hash its payload bytes
+    /// against its index row using a fixed-size buffer (no whole-payload
+    /// allocation).
+    pub fn verify_entry(&self, entry: &IndexEntry) -> Result<(), PackError> {
+        let expected = encode_entry_header(&entry.hash, entry.len);
+        let found = self.read_entry_header(entry)?;
+        if found != expected {
+            return Err(malformed(format!(
+                "entry {} header disagrees with the index",
+                hex_from_raw(&entry.hash)
+            )));
+        }
+        let mut hasher = checkpoint_format::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = entry.len;
+        let mut offset = entry.data_offset();
+        while remaining > 0 {
+            let chunk = verify_chunk_len(remaining, buf.len());
+            if chunk == 0 {
+                return Err(malformed("truncated pack entry read"));
+            }
+            read_exact_at(&self.file, &mut buf[..chunk], offset)?;
+            hasher.update(&buf[..chunk]);
+            remaining -= chunk as u64;
+            offset += chunk as u64;
+        }
+        let digest = hasher.finalize();
+        if digest != entry.hash {
+            return Err(malformed(format!(
+                "entry {} payload hashes to {}",
+                hex_from_raw(&entry.hash),
+                hex_from_raw(&digest)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verify one entry's stored header and payload bytes against its index
+    /// row, returning the verified bytes.
+    pub fn verify_entry_bytes(&self, entry: &IndexEntry) -> Result<Vec<u8>, PackError> {
+        let expected = encode_entry_header(&entry.hash, entry.len);
+        let found = self.read_entry_header(entry)?;
+        if found != expected {
+            return Err(malformed(format!(
+                "entry {} header disagrees with the index",
+                hex_from_raw(&entry.hash)
+            )));
+        }
+        let bytes = self.read_entry(entry)?;
+        let digest = checkpoint_format::Sha256::digest(&bytes);
+        if digest != entry.hash {
+            return Err(malformed(format!(
+                "entry {} payload hashes to {}",
+                hex_from_raw(&entry.hash),
+                hex_from_raw(&digest)
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Verify every entry header and payload hash in the pack, in file-offset
+    /// order for sequential streaming reads.
+    pub fn verify_body(&self) -> Result<(), PackError> {
+        let mut entries: Vec<&IndexEntry> = self.index.entries.iter().collect();
+        entries.sort_unstable_by_key(|entry| entry.offset);
+        for entry in entries {
+            self.verify_entry(entry)?;
+        }
+        Ok(())
     }
 }
 
