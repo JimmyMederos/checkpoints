@@ -90,6 +90,27 @@ fn rooted_reader_reads_packs_too() {
 }
 
 #[test]
+fn caller_limit_applies_to_packs_and_loose_objects() {
+    let t = Temp::new();
+    t.put_pack(&[b"packed"]);
+    t.put_loose(b"loose");
+    for reader in [t.reader_path(), t.reader_rooted()] {
+        for bytes in [b"packed".as_slice(), b"loose"] {
+            let address = hash(bytes);
+            let size = bytes.len() as u64;
+            assert_eq!(reader.read_bytes_bounded(&address, size).unwrap(), bytes);
+            let error = reader.read_bytes_bounded(&address, size - 1).unwrap_err();
+            assert_eq!(error.code, "cas/object-too-large");
+            assert_eq!(
+                error.detail.get("limit").and_then(|v| v.as_int()),
+                Some(size as i64 - 1)
+            );
+            assert_eq!(reader.read_bytes(&address).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
 fn corrupt_packed_entry_falls_back_to_loose_then_to_corrupt() {
     let t = Temp::new();
     let (path, _) = t.put_pack(&[b"alpha-bytes"]);
@@ -101,8 +122,12 @@ fn corrupt_packed_entry_falls_back_to_loose_then_to_corrupt() {
     let h = hash(b"alpha-bytes");
     let err = t.reader_path().read_bytes(&h).unwrap_err();
     assert_eq!(err.code, "cas/corrupt-object");
+    let err = t.reader_rooted().read_bytes_bounded(&h, 1).unwrap_err();
+    assert_eq!(err.code, "cas/corrupt-object");
     t.put_loose(b"alpha-bytes");
     assert_eq!(t.reader_path().read_bytes(&h).unwrap(), b"alpha-bytes");
+    let err = t.reader_rooted().read_bytes_bounded(&h, 1).unwrap_err();
+    assert_eq!(err.code, "cas/object-too-large");
 }
 
 #[test]
@@ -400,4 +425,146 @@ fn unsupported_pack_version_records_unsupported_cause() {
         assert_eq!(set.unreadable[0].cause, UnreadablePackCause::Malformed);
         assert_eq!(set.unreadable[0].reason, "unsupported pack version 0");
     }
+}
+
+#[test]
+fn pack_index_bounds_count_to_entry_region_and_verify_body_streams_large_payloads() {
+    use checkpoint_cas::pack::{
+        encode_header, PackError, PackFile, PackIndex, FOOTER_LEN, FOOTER_MAGIC, HEADER_LEN,
+        INDEX_ROW_LEN,
+    };
+
+    let t = Temp::new();
+
+    // 1. Streaming verify_body handles multi-chunk payloads (> 64 KiB) and
+    //    detects corruption past the first 64 KiB chunk.
+    let large = vec![0x5a_u8; 150 * 1024];
+    let (pack_path, pack_name) = t.put_pack(&[&large]);
+    let opened = PackFile::open(pack_name.clone(), fs::File::open(&pack_path).unwrap()).unwrap();
+    opened.verify_body().unwrap();
+
+    let mut damaged = fs::read(&pack_path).unwrap();
+    let corrupt_at = HEADER_LEN as usize + 41 + 100 * 1024;
+    damaged[corrupt_at] ^= 0x01;
+    let damaged_path = t.root.join("damaged-large.pack");
+    fs::write(&damaged_path, &damaged).unwrap();
+    let opened = PackFile::open(pack_name, fs::File::open(&damaged_path).unwrap()).unwrap();
+    assert!(matches!(opened.verify_body(), Err(PackError::Malformed(_))));
+
+    // 2. Crafted footer claiming more entries than the entry region can hold
+    //    is rejected before allocating the index buffer.
+    let crafted_path = t.root.join("crafted-index.pack");
+    let mut crafted = encode_header().to_vec();
+    let index_offset = HEADER_LEN;
+    let fake_count = 10u64;
+    let fake_index_len = 8 + fake_count * INDEX_ROW_LEN as u64;
+    crafted.resize(
+        HEADER_LEN as usize + fake_index_len as usize + FOOTER_LEN as usize,
+        0,
+    );
+    let footer_at = crafted.len() - FOOTER_LEN as usize;
+    crafted[footer_at..footer_at + 8].copy_from_slice(&index_offset.to_le_bytes());
+    crafted[footer_at + 8..footer_at + 16].copy_from_slice(&fake_count.to_le_bytes());
+    crafted[footer_at + 48..footer_at + 56].copy_from_slice(&FOOTER_MAGIC);
+    fs::write(&crafted_path, &crafted).unwrap();
+    let err = PackIndex::read(&fs::File::open(&crafted_path).unwrap()).unwrap_err();
+    assert!(
+        matches!(err, PackError::Malformed(ref msg) if msg.contains("entry region")),
+        "expected entry-region refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn verify_chunk_len_handles_u64_above_u32_max() {
+    use checkpoint_cas::pack::verify_chunk_len;
+
+    const BUF: usize = 64 * 1024;
+    assert_eq!(verify_chunk_len(1u64 << 32, BUF), BUF);
+    assert_eq!(verify_chunk_len(u64::from(u32::MAX) + 1, BUF), BUF);
+    assert_eq!(verify_chunk_len(u64::MAX, BUF), BUF);
+    assert_eq!(verify_chunk_len((1u64 << 32) + 17, BUF), BUF);
+    assert_eq!(verify_chunk_len(17, BUF), 17);
+    assert_eq!(verify_chunk_len(0, BUF), 0);
+    assert_eq!(verify_chunk_len(1u64 << 32, 0), 0);
+}
+
+#[test]
+fn reader_accepts_pack_at_writer_max_entries() {
+    use checkpoint_cas::pack::{
+        encode_entry_header, encode_header, encode_tail, IndexEntry, PackFile, HEADER_LEN,
+        PACK_MAX_ENTRIES,
+    };
+    use checkpoint_format::Sha256;
+    use std::io::{BufWriter, Write};
+
+    let t = Temp::new();
+    let pack_path = t.root.join("max-entries.pack");
+    let mut out = BufWriter::with_capacity(256 * 1024, fs::File::create(&pack_path).unwrap());
+    out.write_all(&encode_header()).unwrap();
+    let mut offset = HEADER_LEN;
+    let mut entries = Vec::with_capacity(PACK_MAX_ENTRIES);
+    for i in 0..PACK_MAX_ENTRIES {
+        let payload = (i as u32).to_le_bytes();
+        let hash = Sha256::digest(payload);
+        out.write_all(&encode_entry_header(&hash, payload.len() as u64))
+            .unwrap();
+        out.write_all(&payload).unwrap();
+        entries.push(IndexEntry {
+            hash,
+            offset,
+            len: payload.len() as u64,
+            written_at_ms: 1,
+        });
+        offset += 41 + payload.len() as u64;
+    }
+    let tail = encode_tail(&mut entries, offset);
+    out.write_all(&tail.bytes).unwrap();
+    out.flush().unwrap();
+    drop(out);
+
+    let opened = PackFile::open(tail.name, fs::File::open(&pack_path).unwrap())
+        .expect("reader must accept a pack at PACK_MAX_ENTRIES");
+    assert_eq!(opened.index.entries.len(), PACK_MAX_ENTRIES);
+    for sample in [0usize, PACK_MAX_ENTRIES / 2, PACK_MAX_ENTRIES - 1] {
+        let hash = Sha256::digest((sample as u32).to_le_bytes());
+        let entry = opened
+            .index
+            .find(&hash)
+            .expect("entry present in max-entries pack");
+        opened.verify_entry(entry).unwrap();
+    }
+}
+
+#[test]
+fn read_entry_and_verify_entry_bytes_reject_u64_lengths_above_address_limit() {
+    use checkpoint_cas::pack::{checked_entry_alloc_len, IndexEntry, PackFile, HEADER_LEN};
+    use checkpoint_format::Sha256;
+
+    // On 32-bit targets, 1u64 << 32 truncated to 0 via `as usize`; bounded
+    // conversion must reject any length above the addressable limit.
+    let err = checked_entry_alloc_len(1u64 << 32, u64::from(u32::MAX)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let err = checked_entry_alloc_len(u64::from(u32::MAX) + 1, u64::from(u32::MAX)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        checked_entry_alloc_len(4096, u64::from(u32::MAX)).unwrap(),
+        4096
+    );
+
+    // Fabricated IndexEntry claiming 4 GiB with the empty-string SHA-256 hash
+    // must be rejected by both `read_entry` and `verify_entry_bytes`, never
+    // silently reading 0 bytes and verifying as empty.
+    let t = Temp::new();
+    let (bytes, name) = encode_pack(&[(b"tiny".as_slice(), 1)]);
+    let path = t.root.join(PACK_DIR).join(format!("{name}.pack"));
+    fs::write(&path, &bytes).unwrap();
+    let opened = PackFile::open(name, fs::File::open(&path).unwrap()).unwrap();
+    let bogus = IndexEntry {
+        hash: Sha256::digest(b""),
+        offset: HEADER_LEN,
+        len: 1u64 << 32,
+        written_at_ms: 1,
+    };
+    assert!(opened.read_entry(&bogus).is_err());
+    assert!(opened.verify_entry_bytes(&bogus).is_err());
 }

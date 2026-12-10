@@ -1,14 +1,26 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use checkpoint_format::CheckpointError;
 
 use crate::backend::{DirEntryInfo, DirHandle, EntryKind, EntryMeta};
 use crate::budget::ByteBudget;
 use crate::error::{budget_exceeded, io as io_err, type_mismatch};
-use crate::path::validate_rel_path;
+use crate::path::{validate_child_name, validate_rel_path};
 
 use super::{is_absent, nofollow_refused, posix_slashed, RootedDir, StreamOutcome, STREAM_CHUNK};
+
+/// When to sync the held parent for an append that syncs its file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppendParentSync {
+    /// A directory sync error leaves the original file contents intact.
+    BeforeWrite,
+    /// A directory sync error leaves the newly synced bytes in the file.
+    AfterWrite,
+    /// The caller will sync the parent separately.
+    Deferred,
+}
 
 impl<D: DirHandle> RootedDir<D> {
     /// lstat-style metadata for `rel` without following a terminal symlink
@@ -95,20 +107,62 @@ impl<D: DirHandle> RootedDir<D> {
     /// closing the check-to-use window, C4/A3); every component is opened
     /// no-follow (C3). `Ok(None)` = absent.
     pub fn open_regular_file(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
-        self.open_regular_file_with(rel, false)
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
+        };
+        Self::open_regular_file_in(&dir, OsStr::new(last), rel, false)
     }
 
-    fn open_regular_file_with(
+    /// Like [`Self::open_regular_file`], opened with write access so platforms
+    /// whose file flush requires `GENERIC_WRITE` (Windows `FlushFileBuffers`)
+    /// can flush an existing regular file through the held authority.
+    pub fn open_regular_file_write(
         &self,
+        rel: &str,
+    ) -> Result<Option<std::fs::File>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
+        };
+        Self::open_regular_file_in(&dir, OsStr::new(last), rel, true)
+    }
+
+    /// Flush the regular file at `rel` durably to storage ONLY while it still
+    /// denotes `expected_id`.
+    ///
+    /// On Windows, if the verified file carries `FILE_ATTRIBUTE_READONLY`,
+    /// clears read-only through the verified handle, flushes via a verified
+    /// write handle, and restores `FILE_ATTRIBUTE_READONLY` on that handle
+    /// before returning — keeping the file in place at its canonical name.
+    pub fn sync_regular_file_verified(
+        &self,
+        rel: &str,
+        expected_id: crate::backend::FileId,
+    ) -> Result<crate::backend::SyncVerified, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        self.revalidate_binding()?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(crate::backend::SyncVerified::IdentityChanged);
+        };
+        dir.sync_file_verified(OsStr::new(last), expected_id)
+            .map_err(|e| {
+                // Keep the OS's own words: a caller that refuses on this
+                // (an unflushable verified pack) passes them on as the cause.
+                let text = e.to_string();
+                let mut error = io_err(e, "sync verified file", rel);
+                error.message = format!("{}: {text}", error.message);
+                error
+            })
+    }
+
+    fn open_regular_file_in(
+        dir: &D,
+        name: &OsStr,
         rel: &str,
         write: bool,
     ) -> Result<Option<std::fs::File>, CheckpointError> {
-        let components = validate_rel_path(rel)?;
-        let (dir, last) = match self.walk_parent(&components, rel)? {
-            Some(pair) => pair,
-            None => return Ok(None),
-        };
-        match dir.symlink_metadata(OsStr::new(last)) {
+        match dir.symlink_metadata(name) {
             Ok(meta) => {
                 if meta.kind != EntryKind::File {
                     return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
@@ -117,7 +171,6 @@ impl<D: DirHandle> RootedDir<D> {
             Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(io_err(e, "inspect", rel)),
         }
-        let name = OsStr::new(last);
         let opened = if write {
             dir.open_file_write(name)
         } else {
@@ -160,24 +213,13 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Check the same open and type rules as an append, without writing.
     pub fn check_append_target(&self, rel: &str) -> Result<(), CheckpointError> {
-        self.open_append_target(rel).map(drop)
-    }
-
-    fn open_append_target(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
-        let file = self.open_regular_file_with(rel, true)?;
-        #[cfg(unix)]
-        if let Some(file) = &file {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
-            if metadata.nlink() != 1 {
-                return Err(type_mismatch(
-                    rel,
-                    "singly linked regular file",
-                    "shared inode",
-                ));
+        let components = validate_rel_path(rel)?;
+        if let Some((dir, last)) = self.walk_parent(&components, rel)? {
+            if let Some(file) = Self::open_regular_file_in(&dir, OsStr::new(last), rel, true)? {
+                check_append_links(&file, rel)?;
             }
         }
-        Ok(file)
+        Ok(())
     }
 
     /// Append through this root. The caller must serialize writers across the
@@ -189,25 +231,64 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         sync: bool,
     ) -> Result<(), CheckpointError> {
+        self.append_regular_file_with_parent_sync(rel, bytes, sync, AppendParentSync::BeforeWrite)
+    }
+
+    /// Append with an explicit parent sync order. A new or empty file is
+    /// always synced. A write or file sync failure attempts to restore the
+    /// original length before reporting the error.
+    pub fn append_regular_file_with_parent_sync(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        sync: bool,
+        parent_sync: AppendParentSync,
+    ) -> Result<(), CheckpointError> {
         self.revalidate_binding()?;
-        let Some(mut file) = self.open_append_target(rel)? else {
-            if self.create_file_exclusive_durable(rel, bytes)?.is_some() {
-                return Ok(());
-            }
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
             return Err(io_err(
-                io::ErrorKind::AlreadyExists.into(),
-                "create append file",
+                io::ErrorKind::NotFound.into(),
+                "open append-file parent",
                 rel,
             ));
         };
-        file.seek(SeekFrom::End(0))
+        let name = OsStr::new(last);
+        let mut file = match Self::open_regular_file_in(&dir, name, rel, true)? {
+            Some(file) => file,
+            None => dir
+                .create_staging(name)
+                .map_err(|e| io_err(e, "create append file", rel))?,
+        };
+        check_append_links(&file, rel)?;
+        let start = file
+            .seek(SeekFrom::End(0))
             .map_err(|e| io_err(e, "seek to append", rel))?;
-        file.write_all(bytes)
-            .map_err(|e| io_err(e, "append", rel))?;
-        if sync {
-            file.sync_all().map_err(|e| io_err(e, "sync append", rel))?;
-            // Cover a retry after a failed first-create directory sync too.
-            self.sync_directory(rel.rsplit_once('/').map_or("", |(parent, _)| parent))?;
+        let durable = sync || start == 0;
+        if durable && parent_sync == AppendParentSync::BeforeWrite {
+            crate::sync_parent_at(&dir, rel)
+                .map_err(|e| io_err(e, "sync append-file parent", rel))?;
+        }
+        let written = crate::write_file_at(&mut file, bytes, rel)
+            .map_err(|e| io_err(e, "append", rel))
+            .and_then(|()| {
+                if durable {
+                    crate::sync_file_at(&file, rel).map_err(|e| io_err(e, "sync append", rel))?;
+                }
+                Ok(())
+            });
+        if written.is_err() {
+            file.set_len(start)
+                .map_err(|e| io_err(e, "roll back failed append", rel))?;
+            if durable {
+                file.sync_all()
+                    .map_err(|e| io_err(e, "sync append rollback", rel))?;
+            }
+        }
+        written?;
+        if durable && parent_sync == AppendParentSync::AfterWrite {
+            crate::sync_parent_at(&dir, rel)
+                .map_err(|e| io_err(e, "sync append-file parent", rel))?;
         }
         Ok(())
     }
@@ -269,6 +350,30 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
+        validate_walk_name(rel, name)?;
+        self.open_walk_child(parent, name, rel)
+    }
+
+    /// Inspect a child directory named by a listing of the held `parent`.
+    /// The native name must be a single component. It may be unsuitable for
+    /// a portable checkpoint path. Descent is still no-follow and applies the
+    /// rooted authority's mount and forbidden-identity checks.
+    pub fn walk_open_listed_dir(
+        &self,
+        parent: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<D>, CheckpointError> {
+        validate_listed_name(rel, name)?;
+        self.open_walk_child(parent, name, rel)
+    }
+
+    fn open_walk_child(
+        &self,
+        parent: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<D>, CheckpointError> {
         // An authority told to refuse mount crossing observes that way too:
         // a late mount is not entered by a read any more than by a write.
         let opened = if self.no_cross_mounts {
@@ -298,6 +403,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
+        validate_walk_name(rel, name)?;
         match parent.open_subdir_no_xdev(OsStr::new(name)) {
             Ok(child) => {
                 self.check_not_forbidden(&child, rel)?;
@@ -313,6 +419,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Enumerate the directory `dir` (the one at `rel`) under a cardinality
     /// budget, incrementally, exactly as [`Self::read_dir_bounded`] does.
+    /// The listing uses only the handle. `rel` describes it in errors.
     pub fn walk_list(
         &self,
         dir: &D,
@@ -334,6 +441,29 @@ impl<D: DirHandle> RootedDir<D> {
     /// symlink. `rel` is the child's full relative path (for errors).
     /// `Ok(None)` = absent.
     pub fn walk_metadata(
+        &self,
+        dir: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<EntryMeta>, CheckpointError> {
+        validate_walk_name(rel, name)?;
+        self.walk_child_metadata(dir, name, rel)
+    }
+
+    /// Inspect a name returned by a listing of the held `dir` without
+    /// following links. Accepts a single native component, including names
+    /// unsuitable for a portable checkpoint path.
+    pub fn walk_listed_metadata(
+        &self,
+        dir: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<EntryMeta>, CheckpointError> {
+        validate_listed_name(rel, name)?;
+        self.walk_child_metadata(dir, name, rel)
+    }
+
+    fn walk_child_metadata(
         &self,
         dir: &D,
         name: &str,
@@ -361,6 +491,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<String>, CheckpointError> {
+        validate_walk_name(rel, name)?;
         match dir.read_link(OsStr::new(name)) {
             Ok(target) => Ok(Some(posix_slashed(&target))),
             Err(e) if is_absent(&e) => Ok(None),
@@ -468,7 +599,7 @@ impl<D: DirHandle> RootedDir<D> {
         let mut buf = [0u8; STREAM_CHUNK];
         let mut total: u64 = 0;
         loop {
-            let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+            let n = read_chunk(&mut file, &mut buf).map_err(|e| io_err(e, "read", rel))?;
             if n == 0 {
                 break;
             }
@@ -481,6 +612,152 @@ impl<D: DirHandle> RootedDir<D> {
                 .map_err(|e| io_err(e, "consume", rel))?;
         }
         Ok(Some(StreamOutcome { bytes: total }))
+    }
+
+    /// How the filesystem holding this root compares and accepts names
+    /// ([`DirHandle::name_semantics`], asked of the held root handle).
+    pub fn name_semantics(&self) -> crate::backend::NameSemantics {
+        self.root.name_semantics()
+    }
+
+    /// Whether subdirectories on this root's filesystem can carry independent
+    /// per-directory case-folding flags (`FS_CASEFOLD_FL`).
+    pub fn supports_per_dir_casefold(&self) -> bool {
+        self.root.supports_per_dir_casefold()
+    }
+
+    /// Probe [`Self::name_semantics`] of the directory at `rel` without
+    /// conflating absent/non-directory paths with unreadable errors.
+    pub fn probe_dir_name_semantics(&self, rel: &str) -> crate::backend::DirSemanticsProbe {
+        use crate::backend::DirSemanticsProbe;
+        if rel.is_empty() {
+            return DirSemanticsProbe::Dir(self.root.name_semantics());
+        }
+        let Ok(components) = validate_rel_path(rel) else {
+            return DirSemanticsProbe::Unreadable;
+        };
+        match self.walk(&components, rel) {
+            Ok(Some(dir)) => DirSemanticsProbe::Dir(dir.name_semantics()),
+            Ok(None) => DirSemanticsProbe::NotDir,
+            Err(error) if error.code == "fs/type-mismatch" => DirSemanticsProbe::NotDir,
+            Err(error) if error.code == "fs/mount-boundary" => DirSemanticsProbe::MountBoundary,
+            Err(_) => DirSemanticsProbe::Unreadable,
+        }
+    }
+
+    /// Probe every directory from the root to `rel` (inclusive) in ONE walk
+    /// through held handles: `visit` is called with the root (`""`) and then
+    /// each directory below it, root-relative, and the walk stops when it
+    /// returns true or at the first answer that is not a directory. Each
+    /// step is the same no-follow, forbidden-checked (and, under
+    /// [`Self::refuse_mount_crossing`], no-cross-mount) open as every other
+    /// walk, and each directory is asked through the handle just opened, so
+    /// nothing is probed across a mount, by a path that could have moved, or
+    /// twice. A missing directory ends the chain with `NotDir`.
+    pub fn probe_dir_chain(
+        &self,
+        rel: &str,
+        visit: &mut dyn FnMut(&str, crate::backend::DirSemanticsProbe) -> bool,
+    ) {
+        use crate::backend::DirSemanticsProbe;
+        if visit("", DirSemanticsProbe::Dir(self.root.name_semantics())) || rel.is_empty() {
+            return;
+        }
+        let Ok(components) = validate_rel_path(rel) else {
+            visit(rel, DirSemanticsProbe::Unreadable);
+            return;
+        };
+        let Ok(mut dir) = self.root_handle_clone() else {
+            visit("", DirSemanticsProbe::Unreadable);
+            return;
+        };
+        let mut at = String::with_capacity(rel.len());
+        for component in &components {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(component);
+            match self.open_dir_step(&dir, OsStr::new(component)) {
+                Ok(child) => {
+                    if self.check_not_forbidden(&child, &at).is_err() {
+                        visit(&at, DirSemanticsProbe::Unreadable);
+                        return;
+                    }
+                    if visit(&at, DirSemanticsProbe::Dir(child.name_semantics())) {
+                        return;
+                    }
+                    dir = child;
+                }
+                Err(e) if is_absent(&e) => {
+                    visit(&at, DirSemanticsProbe::NotDir);
+                    return;
+                }
+                Err(e) => {
+                    let probe = match self.step_err(e, &at).code {
+                        "fs/type-mismatch" => DirSemanticsProbe::NotDir,
+                        "fs/mount-boundary" => DirSemanticsProbe::MountBoundary,
+                        _ => DirSemanticsProbe::Unreadable,
+                    };
+                    visit(&at, probe);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// [`Self::name_semantics`] of the directory at `rel` (the root itself
+    /// when empty), reached through the authority's no-follow walk. A
+    /// directory that cannot be reached is judged by the strictest rules.
+    pub fn dir_name_semantics(&self, rel: &str) -> crate::backend::NameSemantics {
+        match self.probe_dir_name_semantics(rel) {
+            crate::backend::DirSemanticsProbe::Dir(sem) => sem,
+            _ => crate::backend::NameSemantics::STRICTEST,
+        }
+    }
+}
+
+fn check_append_links(file: &std::fs::File, rel: &str) -> Result<(), CheckpointError> {
+    #[cfg(unix)]
+    let links = {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .map_err(|e| io_err(e, "fstat", rel))?
+            .nlink()
+    };
+    #[cfg(windows)]
+    let links = crate::backend::windows_impl::file_link_count(file)
+        .map_err(|e| io_err(e, "read file link count", rel))?;
+    if links != 1 {
+        return Err(type_mismatch(
+            rel,
+            "singly linked regular file",
+            "shared inode",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_walk_name(rel: &str, name: &str) -> Result<(), CheckpointError> {
+    let parent_depth = rel.bytes().filter(|&byte| byte == b'/').count();
+    validate_child_name(rel, name, parent_depth)
+}
+
+fn validate_listed_name(rel: &str, name: &str) -> Result<(), CheckpointError> {
+    if Path::new(name).file_name() != Some(OsStr::new(name))
+        || name.contains('\0')
+        || (cfg!(windows) && name.contains(':'))
+    {
+        return Err(crate::error::path_invalid(rel, "expected one native name"));
+    }
+    Ok(())
+}
+
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }
 
@@ -504,7 +781,7 @@ pub(super) fn stream_hash_under_budget(
     let mut buf = [0u8; STREAM_CHUNK];
     let mut total: u64 = 0;
     loop {
-        let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+        let n = read_chunk(file, &mut buf).map_err(|e| io_err(e, "read", rel))?;
         if n == 0 {
             break;
         }
@@ -530,5 +807,46 @@ impl Write for HashSink<'_> {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_read_retries_interrupted_but_returns_other_errors() {
+        struct ScriptedReader {
+            interruptions: usize,
+            result: io::Result<&'static [u8]>,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interruptions > 0 {
+                    self.interruptions -= 1;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match &mut self.result {
+                    Ok(bytes) => bytes.read(buf),
+                    Err(err) => Err(err.kind().into()),
+                }
+            }
+        }
+
+        let mut buf = [0; 8];
+        let mut reader = ScriptedReader {
+            interruptions: 2,
+            result: Ok(b"ok"),
+        };
+        assert_eq!(read_chunk(&mut reader, &mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ok");
+
+        let mut reader = ScriptedReader {
+            interruptions: 1,
+            result: Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        let err = read_chunk(&mut reader, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

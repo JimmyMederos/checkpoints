@@ -274,21 +274,6 @@ pub fn init_store_with_probe(
     drop(store_rooted);
     let paths = publisher.paths().clone();
 
-    // The four working directories; quarantine/ deliberately NOT created
-    // (it appears only after an actual quarantine).
-    {
-        let rooted = publisher.rooted();
-        for dir in ["objects", "records", "heads", "tmp"] {
-            rooted.ensure_dir_all(dir)?;
-        }
-        // Confirm layout entries and any config already visible after a
-        // failed publication before relying on them.
-        #[cfg(unix)]
-        rooted.sync_directory("")?;
-    }
-    #[cfg(test)]
-    probe.on_layout_synced();
-
     let root_str = root.display().to_string();
     let load = |publisher: &Publisher| -> Result<Option<JsonObject>, CheckpointError> {
         let bytes = match publisher
@@ -305,6 +290,26 @@ pub fn init_store_with_probe(
         assert_store_ownership(&config, project_id, root_id, &root_str)?;
         Ok(Some(config.value().clone()))
     };
+
+    // An existing store.json is checked before anything is created inside
+    // the store, so a store this binary cannot read (a future schema, a
+    // different layout) is refused untouched.
+    load(&publisher)?;
+
+    // The four working directories; quarantine/ deliberately NOT created
+    // (it appears only after an actual quarantine).
+    {
+        let rooted = publisher.rooted();
+        for dir in ["objects", "records", "heads", "tmp"] {
+            rooted.ensure_dir_all(dir)?;
+        }
+        // Confirm layout entries and any config already visible after a
+        // failed publication before relying on them.
+        #[cfg(unix)]
+        rooted.sync_directory("")?;
+    }
+    #[cfg(test)]
+    probe.on_layout_synced();
 
     let mut current = load(&publisher)?;
     let mut created = false;

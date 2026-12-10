@@ -13,46 +13,26 @@
 //! <user> ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan
 //! ```
 //!
-//! instead of running `/bin/sh -c <script>` as root, which no sudoers rule
-//! can narrow. What it does as root is therefore its whole contract:
+//! The helper checks that PATH is a directory owned by SUDO_UID. It scans
+//! only pids whose /proc directory and all four UID fields belong to that
+//! user. SUDO_UID 0 is refused, as is a mismatch with a set audit login UID.
+//! It checks the process identity again after the scan. An unreadable or
+//! changed process gets no verdict.
 //!
-//! - it only reads `/proc`: no writes, no other files, no environment beyond
-//!   `SUDO_UID` and `SUDO_GID` (which sudo sets and the caller cannot), no
-//!   subprocesses;
-//! - it answers only for the caller's own processes: every uid (real,
-//!   effective, saved, filesystem) is `SUDO_UID`. A setuid program the
-//!   caller started (`passwd`, `su`, `sudo` at its prompt) and every other
-//!   account's process print nothing, which `ckpt` reads as cannot tell;
-//! - it prints a verdict, not the process's files: `clear`, or the first
-//!   way it holds the tree (`hold-cwd`, `hold-root`, `hold-fd`, `hold-map`).
-//!   The path under the tree comes with it only when the kernel would show
-//!   the caller that path anyway if the process were dumpable (every gid is
-//!   `SUDO_GID` and it holds no capabilities); for a setgid or capability
-//!   process the answer is the bare verdict;
-//! - `SUDO_UID` 0 is refused, and so is a `SUDO_UID` that disagrees with
-//!   this process's audit login uid when one is set: under a wrapper that
-//!   lets the caller set the environment, the caller cannot pose as root or
-//!   as another logged-in account;
-//! - a pid reused while it is read is never answered for under the old
-//!   process's name: its credentials and start time are read before and
-//!   after, and any difference prints nothing;
-//! - a pid is answered whole or not at all: a descriptor list, link or
-//!   `maps` file that cannot be read whole (or a `maps` over
-//!   [`MAX_MAPS_BYTES`]) prints nothing for it (cannot tell), never `clear`;
-//! - argv is `--tree <absolute path>` and at most [`MAX_PIDS`] decimal pids,
-//!   and nothing else; anything else refuses the whole run before anything
-//!   is read.
-//!
-//! Output, per answered pid, is `pid NUL kind NUL path NUL` (the path empty
-//! when not shown, and for `clear`). Every live thread is asked (see
-//! [`judge_process`]); a process none of whose threads lives is `clear`.
+//! Output is `pid NUL kind NUL NUL`, where kind is `clear`, `hold-cwd`,
+//! `hold-root`, `hold-fd` or `hold-map`. Every live thread is asked (see
+//! [`judge_process`]). A `maps` read over [`MAX_MAPS_BYTES`] leaves the
+//! process unanswered. The helper writes only to stdout or stderr and
+//! starts no subprocesses.
 //!
 //! [`under`] and [`map_path`] are shared with `ckpt`'s own unprivileged scan,
 //! so both judge "holds the tree" by the same rule.
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 #[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
@@ -70,13 +50,6 @@ pub const MAX_MAPS_BYTES: u64 = 64 << 20;
 
 /// The audit login uid of a process that has none (`/proc/<pid>/loginuid`).
 pub const NO_LOGIN_UID: u32 = u32::MAX;
-
-/// Who ran sudo: the uid and gid sudo recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Caller {
-    pub uid: u32,
-    pub gid: u32,
-}
 
 /// Is `path` (as the kernel reports a cwd, root, descriptor or mapping) the
 /// tree or inside it? A path the kernel marks ` (deleted)` still counts.
@@ -105,34 +78,60 @@ pub fn map_path(line: &[u8]) -> Option<&[u8]> {
 /// What one run was asked: the tree and the pids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    pub tree: Vec<u8>,
+    pub tree: PathBuf,
     pub pids: Vec<u32>,
 }
 
-/// Run the scan for `argv` on behalf of the account in `sudo_uid` /
-/// `sudo_gid`. `Err` refuses the whole run: wrong argv, not run through
-/// sudo, or not running as root.
-pub fn run(
-    argv: &[String],
-    sudo_uid: Option<&str>,
-    sudo_gid: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    if argv.iter().any(|a| a == "-h" || a == "--help") {
+/// Run the scan for the account sudo recorded.
+pub fn run(argv: &[OsString], sudo_uid: Option<&str>) -> Result<Vec<u8>, String> {
+    if matches!(argv, [flag] if flag == "-h" || flag == "--help") {
         return Ok(help().into_bytes());
     }
     let request = parse_args(argv)?;
-    let caller = parse_caller(sudo_uid, sudo_gid)?;
+    let uid = parse_caller(sudo_uid)?;
+    scan(request, uid)
+}
+
+#[cfg(target_os = "linux")]
+fn scan(request: Request, uid: u32) -> Result<Vec<u8>, String> {
+    use std::os::unix::ffi::OsStrExt;
+
     match own_uid(1) {
         Some(0) => {}
         Some(_) => return Err("must run as root, through `sudo -n`".to_string()),
         None => return Err("cannot read this process's own uid from /proc".to_string()),
     }
-    check_login_uid(caller.uid, own_login_uid())?;
+    check_login_uid(uid, own_login_uid())?;
+    let identity = owned_tree(&request.tree, uid)?;
     let mut out = Vec::new();
     for pid in request.pids {
-        scan_one(pid, caller, &request.tree, &mut out);
+        scan_one(pid, uid, request.tree.as_os_str().as_bytes(), &mut out);
+    }
+    if owned_tree(&request.tree, uid)? != identity {
+        return Err("--tree changed during the scan".to_string());
     }
     Ok(out)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan(_request: Request, _uid: u32) -> Result<Vec<u8>, String> {
+    Err("process inspection is only available on Linux".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn owned_tree(path: &Path, uid: u32) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let refused = || "--tree must be a canonical directory owned by SUDO_UID".to_string();
+    let canonical = path.canonicalize().map_err(|_| refused())?;
+    if canonical.as_os_str() != path.as_os_str() {
+        return Err(refused());
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| refused())?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(refused());
+    }
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn help() -> String {
@@ -140,67 +139,65 @@ fn help() -> String {
         "ckpt-holder-scan --tree PATH PID...\n\n\
          Read-only helper for `ckpt ws reclaim --stale --sudo-scan`. Run as root\n\
          through `sudo -n`; for each given process of the account in SUDO_UID,\n\
-         says whether it holds PATH (its cwd, root, an open file or a mapping\n\
-         under it), and nothing for any other process. At most {MAX_PIDS} pids.\n"
+         says whether it holds PATH. PATH must be a canonical directory owned by\n\
+         SUDO_UID. Give at most {MAX_PIDS} distinct pids.\n"
     )
 }
 
 /// `--tree <absolute path>` first, then plain decimal pids (no sign, no
 /// leading zero, not 0), at least one.
-pub fn parse_args(argv: &[String]) -> Result<Request, String> {
+pub fn parse_args(argv: &[OsString]) -> Result<Request, String> {
     let (tree, pids) = match argv {
         [flag, tree, pids @ ..] if flag == "--tree" => (tree, pids),
         _ => return Err("usage: ckpt-holder-scan --tree PATH PID...".to_string()),
     };
-    if !tree.starts_with('/') || tree.len() < 2 || tree.ends_with('/') {
+    let raw_tree = tree.as_encoded_bytes();
+    if !raw_tree.starts_with(b"/") || raw_tree.ends_with(b"/") {
         return Err(format!(
             "--tree must be an absolute path other than /: {tree:?}"
         ));
     }
     Ok(Request {
-        tree: tree.as_bytes().to_vec(),
+        tree: PathBuf::from(tree),
         pids: parse_pids(pids)?,
     })
 }
 
 /// Every argument must be a plain decimal pid and there must be at least
 /// one.
-pub fn parse_pids(argv: &[String]) -> Result<Vec<u32>, String> {
+pub fn parse_pids(argv: &[OsString]) -> Result<Vec<u32>, String> {
     if argv.is_empty() {
         return Err("give at least one pid".to_string());
     }
     if argv.len() > MAX_PIDS {
         return Err(format!("at most {MAX_PIDS} pids"));
     }
+    let mut seen = std::collections::HashSet::with_capacity(argv.len());
     argv.iter()
         .map(|arg| {
+            let raw = arg.as_encoded_bytes();
             let plain =
-                !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) && !arg.starts_with('0');
-            match arg.parse::<u32>() {
-                Ok(pid) if plain => Ok(pid),
+                raw.first().is_some_and(|b| *b != b'0') && raw.iter().all(u8::is_ascii_digit);
+            let pid = arg.to_str().and_then(|s| s.parse::<u32>().ok());
+            match pid {
+                Some(pid) if plain && seen.insert(pid) => Ok(pid),
+                Some(pid) if plain => Err(format!("duplicate pid: {pid}")),
                 _ => Err(format!("not a pid: {arg:?}")),
             }
         })
         .collect()
 }
 
-/// The caller sudo recorded. Root is refused: root needs no helper, and a
-/// wrapper that passes the caller's environment through must not turn this
-/// into a reader of every root process.
-pub fn parse_caller(sudo_uid: Option<&str>, sudo_gid: Option<&str>) -> Result<Caller, String> {
-    let id = |name: &str, raw: Option<&str>| -> Result<u32, String> {
-        let raw = raw.ok_or(format!("{name} is not set: run this through `sudo -n`"))?;
-        raw.parse::<u32>()
-            .map_err(|_| format!("{name} is not a number: {raw:?}"))
-    };
-    let caller = Caller {
-        uid: id("SUDO_UID", sudo_uid)?,
-        gid: id("SUDO_GID", sudo_gid)?,
-    };
-    if caller.uid == 0 {
+/// The non-root caller sudo recorded.
+fn parse_caller(sudo_uid: Option<&str>) -> Result<u32, String> {
+    let raw = sudo_uid.ok_or("SUDO_UID is not set: run this through `sudo -n`")?;
+    let uid = raw
+        .parse::<u32>()
+        .map_err(|_| format!("SUDO_UID is not a number: {raw:?}"))?;
+    if uid == 0 {
         return Err("SUDO_UID is 0: root does not need this helper".to_string());
     }
-    Ok(caller)
+    Ok(uid)
 }
 
 /// A set audit login uid must agree with `SUDO_UID`; an unset one (no audit
@@ -215,11 +212,13 @@ pub fn check_login_uid(sudo_uid: u32, login_uid: Option<u32>) -> Result<(), Stri
 }
 
 /// Field `index` of this process's own `Uid:` line.
+#[cfg(target_os = "linux")]
 fn own_uid(index: usize) -> Option<u32> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status_ids(&status, "Uid:")?.get(index).copied()
 }
 
+#[cfg(target_os = "linux")]
 fn own_login_uid() -> Option<u32> {
     std::fs::read_to_string("/proc/self/loginuid")
         .ok()?
@@ -276,20 +275,9 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Is this the caller's own process (every uid is the caller's)? Only
-    /// those are answered.
-    pub fn owned_by(&self, caller: Caller) -> bool {
-        self.uids.iter().all(|u| *u == caller.uid)
-    }
-
-    /// Would the kernel show the caller this process's files if it were
-    /// dumpable (ptrace_may_access: all uids and gids match, and no
-    /// capabilities the caller lacks)? Only then is the path printed.
-    pub fn paths_visible_to(&self, caller: Caller) -> bool {
-        self.owned_by(caller)
-            && self.gids.iter().all(|g| *g == caller.gid)
-            && self.cap_permitted == 0
-            && self.cap_effective == 0
+    #[cfg(any(target_os = "linux", test))]
+    fn owned_by(&self, uid: u32) -> bool {
+        self.uids == [uid; 4]
     }
 }
 
@@ -305,44 +293,18 @@ pub fn identity_of(status: &str, stat: &str) -> Option<Identity> {
     })
 }
 
-/// How a process holds the tree: the first hold found, or none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Verdict {
-    Clear,
-    Holds { how: &'static str, path: Vec<u8> },
-}
-
-/// The record for `pid`'s verdict; the path only when `show_path`.
-pub fn record(pid: u32, verdict: &Verdict, show_path: bool) -> Vec<u8> {
-    let (kind, path): (&str, &[u8]) = match verdict {
-        Verdict::Clear => ("clear", b""),
-        Verdict::Holds { how, path } => {
-            let kind = match *how {
-                "cwd" => "hold-cwd",
-                "root" => "hold-root",
-                "fd" => "hold-fd",
-                _ => "hold-map",
-            };
-            (kind, if show_path { path } else { b"" })
-        }
-    };
-    let mut out = Vec::new();
-    out.extend_from_slice(pid.to_string().as_bytes());
-    out.push(0);
-    out.extend_from_slice(kind.as_bytes());
-    out.push(0);
-    out.extend_from_slice(path);
-    out.push(0);
-    out
-}
-
-/// Who a pid is right now. `None` when it is gone or unreadable.
+/// Who a pid is right now. `None` when it is gone, unreadable or foreign.
 #[cfg(target_os = "linux")]
-fn identity(pid: u32) -> Option<Identity> {
-    let dir = PathBuf::from(format!("/proc/{pid}"));
+fn identity(dir: &Path, uid: u32) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+
+    if std::fs::metadata(dir).ok()?.uid() != uid {
+        return None;
+    }
     let status = std::fs::read_to_string(dir.join("status")).ok()?;
     let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
-    identity_of(&status, &stat)
+    let identity = identity_of(&status, &stat)?;
+    identity.owned_by(uid).then_some(identity)
 }
 
 /// What looking at one process found.
@@ -460,46 +422,44 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
 }
 
 #[cfg(target_os = "linux")]
-fn scan_one(pid: u32, caller: Caller, tree: &[u8], out: &mut Vec<u8>) {
-    let Some(before) = identity(pid) else {
+fn scan_one(pid: u32, uid: u32, tree: &[u8], out: &mut Vec<u8>) {
+    use std::os::fd::AsRawFd;
+
+    // Use the open proc directory for the whole scan. If the process exits,
+    // subsequent reads through it cannot switch to a new process with this pid.
+    let Ok(proc) = std::fs::File::open(format!("/proc/{pid}")) else {
         return;
     };
-    if !before.owned_by(caller) {
+    let dir = PathBuf::from(format!("/proc/self/fd/{}", proc.as_raw_fd()));
+    let Some(before) = identity(&dir, uid) else {
         return;
-    }
-    let verdict = match judge_process(&PathBuf::from(format!("/proc/{pid}")), tree) {
-        Judgement::Clear => Verdict::Clear,
-        Judgement::Holds { how, path } => Verdict::Holds { how, path },
+    };
+    let kind = match judge_process(&dir, tree) {
+        Judgement::Clear => "clear",
+        Judgement::Holds { how, .. } => match how {
+            "cwd" => "hold-cwd",
+            "root" => "hold-root",
+            "fd" => "hold-fd",
+            _ => "hold-map",
+        },
         Judgement::Gone | Judgement::Unreadable => return,
     };
-    // A pid that exited and was reused, or changed credentials, while it was
-    // read must not lend its answer to the process it was before.
-    if identity(pid).is_some_and(|after| after == before) {
-        out.extend_from_slice(&record(pid, &verdict, before.paths_visible_to(caller)));
+    if identity(&dir, uid).as_ref() == Some(&before) {
+        out.extend_from_slice(format!("{pid}\0{kind}\0\0").as_bytes());
     }
 }
-
-/// Linux only: elsewhere there is no `/proc` to read, and [`run`] refuses
-/// before it gets here (the effective uid cannot be read).
-#[cfg(not(target_os = "linux"))]
-fn scan_one(_pid: u32, _caller: Caller, _tree: &[u8], _out: &mut Vec<u8>) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
     }
 
     const STATUS: &str = "Name:\tsh\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n\
                           Gid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\n\
                           CapEff:\t0000000000000000\n";
-
-    const CALLER: Caller = Caller {
-        uid: 1000,
-        gid: 1000,
-    };
 
     fn stat_with_start(start: u64) -> String {
         let mut fields: Vec<String> = (3..=30).map(|n| n.to_string()).collect();
@@ -538,7 +498,7 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["--tree", "/w/a", "1", "4323"])).unwrap(),
             Request {
-                tree: b"/w/a".to_vec(),
+                tree: PathBuf::from("/w/a"),
                 pids: vec![1, 4323]
             }
         );
@@ -548,6 +508,7 @@ mod tests {
             &["--tree", "w/a", "1"],
             &["--tree", "/", "1"],
             &["--tree", "/w/a/", "1"],
+            &["--tree", "/w/a", "1", "1"],
             &["--tree"],
             &[],
         ] {
@@ -570,17 +531,16 @@ mod tests {
                 "{bad:?} was accepted"
             );
         }
-        let many: Vec<String> = (1..=MAX_PIDS as u32 + 1).map(|p| p.to_string()).collect();
+        let many: Vec<OsString> = (1..=MAX_PIDS + 1).map(|p| p.to_string().into()).collect();
         assert!(parse_pids(&many).is_err());
     }
 
     #[test]
     fn the_caller_comes_from_sudo_and_is_never_root() {
-        assert_eq!(parse_caller(Some("1000"), Some("1000")).unwrap(), CALLER);
-        assert!(parse_caller(None, Some("1000")).is_err());
-        assert!(parse_caller(Some("1000"), None).is_err());
-        assert!(parse_caller(Some("alice"), Some("1000")).is_err());
-        assert!(parse_caller(Some("0"), Some("0")).is_err());
+        assert_eq!(parse_caller(Some("1000")).unwrap(), 1000);
+        assert!(parse_caller(None).is_err());
+        assert!(parse_caller(Some("alice")).is_err());
+        assert!(parse_caller(Some("0")).is_err());
     }
 
     #[test]
@@ -612,29 +572,12 @@ mod tests {
     }
 
     #[test]
-    fn the_callers_own_processes_are_answered_and_paths_shown_only_as_the_kernel_would() {
+    fn all_of_the_process_uids_must_match_the_caller() {
         let id = |status: &str| identity_of(status, &stat_with_start(7)).unwrap();
-        let plain = id(STATUS);
-        assert!(plain.owned_by(CALLER) && plain.paths_visible_to(CALLER));
-        // ssh-agent on Ubuntu: setgid _ssh. Answered, path not shown.
-        let setgid = id(&STATUS.replace(
-            "Gid:\t1000\t1000\t1000\t1000",
-            "Gid:\t1000\t1000\t102\t1000",
-        ));
-        assert!(setgid.owned_by(CALLER) && !setgid.paths_visible_to(CALLER));
-        // systemd --user: an ambient CAP_WAKE_ALARM. Answered, path not shown.
-        let caps = id(&STATUS
-            .replace("CapPrm:\t0000000000000000", "CapPrm:\t0000000800000000")
-            .replace("CapEff:\t0000000000000000", "CapEff:\t0000000800000000"));
-        assert!(caps.owned_by(CALLER) && !caps.paths_visible_to(CALLER));
-        // setuid root (passwd, su, sudo at its prompt): not answered at all.
+        assert!(id(STATUS).owned_by(1000));
+        assert!(!id(STATUS).owned_by(1001));
         let setuid = id(&STATUS.replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t1000\t0\t0\t0"));
-        assert!(!setuid.owned_by(CALLER));
-        // Another account entirely.
-        assert!(!plain.owned_by(Caller {
-            uid: 1001,
-            gid: 1001
-        }));
+        assert!(!setuid.owned_by(1000));
     }
 
     #[test]
@@ -644,24 +587,10 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    #[test]
-    fn records_carry_the_path_only_when_shown() {
-        let holds = Verdict::Holds {
-            how: "fd",
-            path: b"/w/a/db.bin".to_vec(),
-        };
-        assert_eq!(
-            record(9, &holds, true),
-            b"9\0hold-fd\0/w/a/db.bin\0".to_vec()
-        );
-        assert_eq!(record(9, &holds, false), b"9\0hold-fd\0\0".to_vec());
-        assert_eq!(record(9, &Verdict::Clear, true), b"9\0clear\0\0".to_vec());
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_identity_is_readable() {
-        let id = identity(std::process::id()).expect("own /proc entry");
+        let id = identity(Path::new("/proc/self"), own_uid(1).unwrap()).expect("own /proc entry");
         assert!(id.start_time > 0);
         assert!(!id.zombie);
     }
@@ -672,7 +601,7 @@ mod tests {
         if own_uid(1) == Some(0) {
             return;
         }
-        let err = run(&args(&["--tree", "/w", "1"]), Some("1000"), Some("1000")).unwrap_err();
+        let err = run(&args(&["--tree", "/w", "1"]), Some("1000")).unwrap_err();
         assert!(err.contains("must run as root"), "{err}");
     }
 }

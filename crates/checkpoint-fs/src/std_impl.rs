@@ -40,10 +40,10 @@
 //!   no whole-listing `getdents` buffers (`entries_whole` is the default
 //!   `None`).
 //! - name semantics: APFS and HFS+ exist case-sensitive and case-insensitive;
-//!   the directory is asked (`case_probe`), and an inconclusive answer
-//!   folds the boundaries. Any other filesystem type is judged by the
-//!   strictest rules. Restore uses the APFS-specific `fpathconf` query in
-//!   `apfs_case.rs` (the macOS U2 exception).
+//!   `fpathconf(_PC_CASE_SENSITIVE)` on the held descriptor answers first
+//!   (`apfs_case.rs`, the macOS U2 exception), falling back to `case_probe`
+//!   only when it fails, and an inconclusive answer folds the boundaries. Any
+//!   other filesystem type is judged by the strictest rules.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 #[cfg(target_os = "linux")]
 use rustix::fs::{ResolveFlags, StatxAttributes, StatxFlags};
-use rustix::io::Errno;
+use rustix::io::{retry_on_intr, Errno};
 
 use super::{
     DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, SpecialKind, StatFacts,
@@ -276,7 +276,7 @@ impl StdDir {
         let mut dir = if self.listed.swap(true, Ordering::Relaxed) {
             // A listing was already started here (and may still be running
             // on another thread): never share its offset.
-            rustix::fs::Dir::read_from(&self.file).map_err(io::Error::from)?
+            retry_on_intr(|| rustix::fs::Dir::read_from(&self.file)).map_err(io::Error::from)?
         } else {
             // First listing of a handle nobody else reads: one `dup`
             // instead of `fcntl(GETFL)` + `openat(".")`.
@@ -299,106 +299,29 @@ impl StdDir {
         Ok(())
     }
 
-    /// One attempt at [`DirHandle::entries_whole`] with a `size`-byte
-    /// buffer, reading `fd` from its start: `Ok(None)` when the listing took
-    /// more than one `getdents`.
-    #[cfg(target_os = "linux")]
-    fn entries_in_one_call(
-        fd: &impl std::os::fd::AsFd,
-        size: usize,
-    ) -> io::Result<Option<Vec<DirEntryInfo>>> {
-        rustix::fs::seek(fd, rustix::fs::SeekFrom::Start(0))?;
-        let mut buf = vec![std::mem::MaybeUninit::<u8>::uninit(); size];
-        let mut dir = rustix::fs::RawDir::new(fd, &mut buf);
-        let mut out = Vec::new();
-        while let Some(entry) = dir.next() {
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                out.push(DirEntryInfo {
-                    name: OsString::from_vec(name.to_vec()),
-                    kind: entry_kind(entry.file_type()),
-                });
-            }
-            // The first call's entries are all taken: the listing is whole
-            // only if the next call finds the end of the directory.
-            if dir.is_buffer_empty() {
-                return match dir.next() {
-                    None => Ok(Some(out)),
-                    Some(next) => next.map(|_| None).map_err(io::Error::from),
-                };
-            }
-        }
-        Ok(Some(out))
-    }
-
-    fn open_child(&self, name: &OsStr, extra: OFlags) -> io::Result<File> {
-        let fd = rustix::fs::openat(
-            &self.file,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | extra,
-            Mode::empty(),
-        )
+    fn open_child(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(&self.file, name, flags | OFlags::CLOEXEC, Mode::empty())
+        })
         .map_err(io::Error::from)?;
         Ok(File::from(fd))
     }
 }
 
+#[path = "std_impl/case_probe.rs"]
+mod case_probe;
+
+#[cfg(target_os = "linux")]
+#[path = "std_impl/linux_semantics.rs"]
+mod linux_semantics;
+
+#[cfg(target_os = "linux")]
+#[path = "std_impl/whole_listing.rs"]
+mod whole_listing;
+
 #[cfg(target_os = "macos")]
 #[path = "std_impl/apfs_case.rs"]
 mod apfs_case;
-
-impl StdDir {
-    /// Does this directory open a name spelled in another case? Asked of
-    /// existing entries whose names have an ASCII letter: look the name up
-    /// with every ASCII letter's case flipped. The same file: yes. Another
-    /// file, or absent while the original is still there: no. An entry that
-    /// vanished between the listing and the lookup is passed over for the
-    /// next (a few are tried). Nothing conclusive (no such entry, an empty
-    /// directory, an error, every candidate vanishing): `None`, never "no".
-    /// Read-only: one directory listing and a few lookups, nothing written.
-    fn case_probe(&self) -> Option<bool> {
-        const TRIES: usize = 8;
-        let entries = self.entries().ok()?;
-        let inode = |n: &str| {
-            self.symlink_metadata(std::ffi::OsStr::new(n))
-                .map(|meta| meta.facts.and_then(|facts| facts.inode))
-        };
-        let candidates = entries.iter().filter_map(|entry| {
-            let name = entry.name.to_str()?;
-            let flipped: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_lowercase() {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c.to_ascii_lowercase()
-                    }
-                })
-                .collect();
-            (flipped != name).then(|| (name.to_string(), flipped))
-        });
-        for (name, flipped) in candidates.take(TRIES) {
-            match inode(&flipped) {
-                Ok(other) => {
-                    return match (inode(&name).ok()?, other) {
-                        (Some(a), Some(b)) => Some(a == b),
-                        _ => None,
-                    };
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => match inode(&name) {
-                    // The original is there and its other spelling is not.
-                    Ok(_) => return Some(false),
-                    // Vanished since the listing: ask the next one.
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(_) => return None,
-                },
-                Err(_) => return None,
-            }
-        }
-        None
-    }
-}
 
 impl DirHandle for StdDir {
     fn open_root(path: &Path) -> io::Result<Self> {
@@ -406,11 +329,13 @@ impl DirHandle for StdDir {
         // crate. Follows a symlinked root path like an ordinary path
         // resolution + open would; everything after this is
         // handle-relative.
-        let fd = rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
+        let fd = retry_on_intr(|| {
+            rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+        })
         .map_err(io::Error::from)?;
         Ok(StdDir::new(File::from(fd)))
     }
@@ -426,12 +351,14 @@ impl DirHandle for StdDir {
     }
 
     fn open_filesystem_root() -> io::Result<Self> {
-        let fd = rustix::fs::openat(
-            rustix::fs::CWD,
-            "/",
-            OFlags::RDONLY | OFlags::CLOEXEC | search_only(),
-            Mode::empty(),
-        )
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(
+                rustix::fs::CWD,
+                "/",
+                OFlags::RDONLY | OFlags::CLOEXEC | search_only(),
+                Mode::empty(),
+            )
+        })
         .map_err(io::Error::from)?;
         Ok(StdDir::new(File::from(fd)))
     }
@@ -443,9 +370,10 @@ impl DirHandle for StdDir {
         let statx = if STATX_UNAVAILABLE.load(Ordering::Relaxed) {
             Err(Errno::NOSYS)
         } else {
-            rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map(|stx| {
-                (stx.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stx.stx_mnt_id)
+            retry_on_intr(|| {
+                rustix::fs::statx(&self.file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
             })
+            .map(|stx| (stx.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stx.stx_mnt_id))
         };
         if matches!(statx, Err(Errno::NOSYS | Errno::PERM)) {
             STATX_UNAVAILABLE.store(true, Ordering::Relaxed);
@@ -456,7 +384,7 @@ impl DirHandle for StdDir {
 
     #[cfg(target_os = "macos")]
     fn mount_tag(&self) -> io::Result<Option<Vec<u8>>> {
-        let stat = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;
+        let stat = retry_on_intr(|| rustix::fs::fstatfs(&self.file)).map_err(io::Error::from)?;
         let name: Vec<u8> = stat
             .f_mntonname
             .iter()
@@ -471,16 +399,18 @@ impl DirHandle for StdDir {
         if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
             return Err(openat2_unsupported());
         }
-        match rustix::fs::openat2(
-            &self.file,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-            Mode::empty(),
-            ResolveFlags::NO_XDEV
-                | ResolveFlags::NO_SYMLINKS
-                | ResolveFlags::NO_MAGICLINKS
-                | ResolveFlags::BENEATH,
-        ) {
+        match retry_on_intr(|| {
+            rustix::fs::openat2(
+                &self.file,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+                ResolveFlags::NO_XDEV
+                    | ResolveFlags::NO_SYMLINKS
+                    | ResolveFlags::NO_MAGICLINKS
+                    | ResolveFlags::BENEATH,
+            )
+        }) {
             Ok(fd) => Ok(StdDir::new(File::from(fd))),
             Err(Errno::NOSYS | Errno::PERM) => {
                 OPENAT2_UNAVAILABLE.store(true, Ordering::Relaxed);
@@ -500,8 +430,9 @@ impl DirHandle for StdDir {
     #[cfg(target_os = "macos")]
     fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
         let parent = self.identity()?;
-        let entry = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
+        let entry =
+            retry_on_intr(|| rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW))
+                .map_err(io::Error::from)?;
         if entry.st_dev as u64 != parent.device {
             return Err(io::Error::from(Errno::XDEV));
         }
@@ -516,8 +447,8 @@ impl DirHandle for StdDir {
         if child.identity()?.device != parent.device {
             return Err(io::Error::from(Errno::XDEV));
         }
-        let here = rustix::fs::fstatfs(&self.file).map_err(io::Error::from)?;
-        let there = rustix::fs::fstatfs(&child.file).map_err(io::Error::from)?;
+        let here = retry_on_intr(|| rustix::fs::fstatfs(&self.file)).map_err(io::Error::from)?;
+        let there = retry_on_intr(|| rustix::fs::fstatfs(&child.file)).map_err(io::Error::from)?;
         if here.f_mntonname != there.f_mntonname {
             return Err(io::Error::from(Errno::XDEV));
         }
@@ -534,12 +465,14 @@ impl DirHandle for StdDir {
         if STATX_UNAVAILABLE.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        match rustix::fs::statx(
-            &self.file,
-            name,
-            AtFlags::SYMLINK_NOFOLLOW,
-            StatxFlags::TYPE,
-        ) {
+        match retry_on_intr(|| {
+            rustix::fs::statx(
+                &self.file,
+                name,
+                AtFlags::SYMLINK_NOFOLLOW,
+                StatxFlags::TYPE,
+            )
+        }) {
             Ok(stx) => Ok(stx
                 .stx_attributes_mask
                 .contains(StatxAttributes::MOUNT_ROOT)
@@ -557,7 +490,7 @@ impl DirHandle for StdDir {
     /// "no".
     #[cfg(target_os = "macos")]
     fn child_is_mount_root(&self, name: &OsStr) -> io::Result<Option<bool>> {
-        let st = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+        let st = retry_on_intr(|| rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW))
             .map_err(io::Error::from)?;
         Ok((st.st_dev as u64 != self.identity()?.device).then_some(true))
     }
@@ -573,13 +506,15 @@ impl DirHandle for StdDir {
             && !FORCE_COMPONENT_WALK.load(Ordering::Relaxed)
         {
             let joined = components.join("/");
-            match rustix::fs::openat2(
-                &self.file,
-                joined.as_str(),
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS | ResolveFlags::BENEATH,
-            ) {
+            match retry_on_intr(|| {
+                rustix::fs::openat2(
+                    &self.file,
+                    joined.as_str(),
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS | ResolveFlags::BENEATH,
+                )
+            }) {
                 Ok(fd) => return Ok(StdDir::new(File::from(fd))),
                 // Unsupported here: remember it and use the loop.
                 Err(Errno::NOSYS | Errno::PERM) => {
@@ -609,14 +544,14 @@ impl DirHandle for StdDir {
     }
 
     fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
-        let fd = rustix::fs::openat(
-            &self.file,
+        self.open_child(name, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK)
+    }
+
+    fn open_file_read_append(&self, name: &OsStr) -> io::Result<File> {
+        self.open_child(
             name,
-            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
+            OFlags::RDWR | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         )
-        .map_err(io::Error::from)?;
-        Ok(File::from(fd))
     }
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
@@ -627,12 +562,14 @@ impl DirHandle for StdDir {
         // too).
         #[cfg(target_os = "linux")]
         if !STATX_UNAVAILABLE.load(Ordering::Relaxed) {
-            match rustix::fs::statx(
-                &self.file,
-                name,
-                AtFlags::SYMLINK_NOFOLLOW,
-                StatxFlags::BASIC_STATS | StatxFlags::BTIME,
-            ) {
+            match retry_on_intr(|| {
+                rustix::fs::statx(
+                    &self.file,
+                    name,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                    StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+                )
+            }) {
                 Ok(stx) => return Ok(meta_of_statx(&stx)),
                 // A kernel (or sandbox filter) without statx: remember it
                 // and use plain fstatat, which has no birth time.
@@ -642,14 +579,14 @@ impl DirHandle for StdDir {
                 Err(e) => return Err(io::Error::from(e)),
             }
         }
-        let st = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+        let st = retry_on_intr(|| rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW))
             .map_err(io::Error::from)?;
         Ok(meta_of_stat(&st))
     }
 
     fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
-        let target =
-            rustix::fs::readlinkat(&self.file, name, Vec::new()).map_err(io::Error::from)?;
+        let target = retry_on_intr(|| rustix::fs::readlinkat(&self.file, name, Vec::new()))
+            .map_err(io::Error::from)?;
         Ok(PathBuf::from(OsString::from_vec(target.into_bytes())))
     }
 
@@ -673,12 +610,14 @@ impl DirHandle for StdDir {
         // handle reads through a `dup` of its own description; a later one
         // opens a fresh description, so no two listings share an offset.
         let fd: std::os::fd::OwnedFd = if self.listed.swap(true, Ordering::Relaxed) {
-            rustix::fs::openat(
-                &self.file,
-                ".",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
+            retry_on_intr(|| {
+                rustix::fs::openat(
+                    &self.file,
+                    ".",
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            })
             .ok()?
         } else {
             self.file.try_clone().ok()?.into()
@@ -713,86 +652,129 @@ impl DirHandle for StdDir {
     }
 
     fn create_dir(&self, name: &OsStr) -> io::Result<()> {
-        rustix::fs::mkdirat(&self.file, name, Mode::from_raw_mode(0o777)).map_err(io::Error::from)
+        retry_on_intr(|| rustix::fs::mkdirat(&self.file, name, Mode::from_raw_mode(0o777)))
+            .map_err(io::Error::from)
     }
 
     fn create_dir_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<()> {
-        rustix::fs::mkdirat(
-            &self.file,
-            name,
-            Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode),
-        )
+        retry_on_intr(|| {
+            rustix::fs::mkdirat(
+                &self.file,
+                name,
+                Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode),
+            )
+        })
         .map_err(io::Error::from)
     }
 
     fn create_staging(&self, name: &OsStr) -> io::Result<File> {
-        let fd = rustix::fs::openat(
-            &self.file,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o666),
-        )
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(
+                &self.file,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o666),
+            )
+        })
         .map_err(io::Error::from)?;
         Ok(File::from(fd))
     }
 
     fn create_file_append(&self, name: &OsStr) -> io::Result<File> {
-        let fd = rustix::fs::openat(
-            &self.file,
-            name,
-            OFlags::WRONLY
-                | OFlags::APPEND
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::NOFOLLOW
-                | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o666),
-        )
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(
+                &self.file,
+                name,
+                OFlags::WRONLY
+                    | OFlags::APPEND
+                    | OFlags::CREATE
+                    | OFlags::EXCL
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o666),
+            )
+        })
         .map_err(io::Error::from)?;
         Ok(File::from(fd))
     }
 
     fn create_file_with_mode(&self, name: &OsStr, mode: u32) -> io::Result<File> {
         // One `openat`: the mode rides on the create (minus the umask).
-        let fd = rustix::fs::openat(
-            &self.file,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode),
-        )
+        let fd = retry_on_intr(|| {
+            rustix::fs::openat(
+                &self.file,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode),
+            )
+        })
         .map_err(io::Error::from)?;
         Ok(File::from(fd))
     }
 
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        rustix::fs::renameat(&self.file, from, &dest_dir.file, to).map_err(io::Error::from)
+        retry_on_intr(|| rustix::fs::renameat(&self.file, from, &dest_dir.file, to))
+            .map_err(io::Error::from)
     }
 
     fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        use std::os::fd::AsFd;
-        rustix::fs::renameat_with(
-            self.file.as_fd(),
-            from,
-            dest_dir.file.as_fd(),
-            to,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )
+        retry_on_intr(|| {
+            rustix::fs::renameat_with(
+                &self.file,
+                from,
+                &dest_dir.file,
+                to,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+        })
         .map_err(io::Error::from)
     }
 
+    fn replace_verified(
+        &self,
+        from: &OsStr,
+        dest_dir: &Self,
+        to: &OsStr,
+        expected_id: crate::backend::FileId,
+        source_id: crate::backend::FileId,
+    ) -> io::Result<crate::backend::ReplaceVerified> {
+        crate::backend::unix_replace_verified(
+            self,
+            from,
+            dest_dir,
+            to,
+            expected_id,
+            source_id,
+            |a, f, b, t| {
+                retry_on_intr(|| {
+                    rustix::fs::renameat_with(
+                        &a.file,
+                        f,
+                        &b.file,
+                        t,
+                        rustix::fs::RenameFlags::EXCHANGE,
+                    )
+                })
+                .map_err(io::Error::from)
+            },
+        )
+    }
+
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-        rustix::fs::unlinkat(&self.file, name, AtFlags::empty()).map_err(io::Error::from)
+        retry_on_intr(|| rustix::fs::unlinkat(&self.file, name, AtFlags::empty()))
+            .map_err(io::Error::from)
     }
 
     fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
-        rustix::fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR).map_err(io::Error::from)
+        retry_on_intr(|| rustix::fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR))
+            .map_err(io::Error::from)
     }
 
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         // symlinkat(2) creates the link AT the handle-relative name and never
         // resolves `target`; an existing entry at `name` fails EEXIST, so
         // this can never write through anything.
-        rustix::fs::symlinkat(target, &self.file, name).map_err(io::Error::from)
+        retry_on_intr(|| rustix::fs::symlinkat(target, &self.file, name)).map_err(io::Error::from)
     }
 
     fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
@@ -817,7 +799,7 @@ impl DirHandle for StdDir {
         // syncfs(2) on the held descriptor: the filesystem this handle is on,
         // never one named by a path. Since Linux 5.8 it also reports a
         // writeback error met by any earlier write on that filesystem.
-        rustix::fs::syncfs(&self.file).map_err(io::Error::from)?;
+        retry_on_intr(|| rustix::fs::syncfs(&self.file)).map_err(io::Error::from)?;
         Ok(true)
     }
 
@@ -829,38 +811,22 @@ impl DirHandle for StdDir {
     #[cfg(target_os = "macos")]
     fn name_semantics(&self) -> crate::backend::NameSemantics {
         use crate::backend::NameSemantics;
-        let Ok(stat) = rustix::fs::fstatfs(&self.file) else {
+        let Ok(fs_type) = self.filesystem_type() else {
             return NameSemantics::STRICTEST;
         };
-        let type_name: Vec<u8> = stat
-            .f_fstypename
-            .iter()
-            .take_while(|c| **c != 0)
-            .map(|c| *c as u8)
-            .collect();
         // APFS and HFS+ come case-sensitive and case-insensitive, both
         // compare names Unicode-normalized; anything else is not judged.
-        if !matches!(type_name.as_slice(), b"apfs" | b"hfs") {
+        if !matches!(fs_type.as_str(), "apfs" | "hfs") {
             return NameSemantics::STRICTEST;
         }
-        match self.case_probe() {
-            Some(false) => NameSemantics::default(),
-            Some(true) => NameSemantics {
-                case_insensitive: true,
-                ..NameSemantics::default()
-            },
-            None => NameSemantics {
-                may_fold_case: true,
-                ..NameSemantics::default()
-            },
-        }
+        case_probe::macos_case_semantics(self.pathconf_case_sensitive(), || self.case_probe())
     }
 
     #[cfg(target_os = "linux")]
     fn name_semantics(&self) -> crate::backend::NameSemantics {
         use crate::backend::NameSemantics;
         // A filesystem that cannot be asked is not assumed to be POSIX.
-        let Ok(stat) = rustix::fs::fstatfs(&self.file) else {
+        let Ok(stat) = retry_on_intr(|| rustix::fs::fstatfs(&self.file)) else {
             return NameSemantics::STRICTEST;
         };
         let by_type = NameSemantics::of_linux_magic(stat.f_type as u32);
@@ -871,34 +837,16 @@ impl DirHandle for StdDir {
         // directory (Unicode full folding, which the NTFS fold approximates;
         // HAZARDS W24), xfs ascii-ci, zfs casesensitivity, an overlay over
         // any of them. Ask this directory: its casefold flag first.
-        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
-        if rustix::fs::ioctl_getflags(&self.file)
-            .is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
-        {
-            return NameSemantics {
-                case_insensitive: true,
-                ..NameSemantics::default()
-            };
-        }
-        // A type that folds only through that flag (ext4, f2fs, tmpfs,
-        // btrfs, ramfs, bcachefs) is exact here. One that can fold
-        // filesystem-wide without a flag (xfs ascii-ci, zfs, an overlay or
-        // ecryptfs over either) is
-        // probed, and folds the boundaries when the probe cannot answer.
-        if !NameSemantics::linux_type_may_fold(stat.f_type as u32) {
-            return NameSemantics::default();
-        }
-        match self.case_probe() {
-            Some(false) => NameSemantics::default(),
-            Some(true) => NameSemantics {
-                case_insensitive: true,
-                ..NameSemantics::default()
-            },
-            None => NameSemantics {
-                may_fold_case: true,
-                ..NameSemantics::default()
-            },
-        }
+        NameSemantics::for_linux_directory(
+            retry_on_intr(|| rustix::fs::ioctl_getflags(&self.file)),
+            NameSemantics::linux_type_may_fold(stat.f_type as u32),
+            || self.case_probe(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn supports_per_dir_casefold(&self) -> bool {
+        linux_semantics::linux_supports_per_dir_casefold(self)
     }
 
     fn identity(&self) -> io::Result<HandleIdentity> {
@@ -911,7 +859,7 @@ impl DirHandle for StdDir {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod case_probe_tests {
+mod mount_id_tests {
     use super::*;
 
     #[test]
@@ -952,44 +900,5 @@ mod case_probe_tests {
         assert_eq!(mount_id_from(Ok(None), || None).unwrap(), None);
         // Any other error is the answer, not a reason to guess.
         assert!(mount_id_from(Err(Errno::BADF), fdinfo).is_err());
-    }
-
-    fn dir(tag: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("ckpt-probe-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    /// W24, third review: the probe answered "exact" when it had nothing to
-    /// ask (an empty directory, names without an ASCII letter), so an empty
-    /// xfs ascii-ci or zfs-insensitive root read as exact. Nothing
-    /// conclusive is now `None`, which folds the boundaries on those types.
-    #[test]
-    fn the_case_probe_never_answers_exact_without_evidence() {
-        let probe = |path: &std::path::Path| StdDir::open_root(path).unwrap().case_probe();
-        let empty = dir("empty");
-        assert_eq!(probe(&empty), None, "an empty directory proves nothing");
-
-        let digits = dir("digits");
-        std::fs::write(digits.join("123"), b"x").unwrap();
-        std::fs::write(digits.join("4-5_6"), b"x").unwrap();
-        assert_eq!(
-            probe(&digits),
-            None,
-            "names without a cased letter prove nothing"
-        );
-
-        // On this case-sensitive temp filesystem, evidence says exact.
-        let lettered = dir("lettered");
-        std::fs::write(lettered.join("Readme.txt"), b"x").unwrap();
-        assert_eq!(probe(&lettered), Some(false));
-        // Both spellings present as two files: still exact.
-        std::fs::write(lettered.join("rEADME.TXT"), b"y").unwrap();
-        assert_eq!(probe(&lettered), Some(false));
-
-        for path in [empty, digits, lettered] {
-            let _ = std::fs::remove_dir_all(path);
-        }
     }
 }

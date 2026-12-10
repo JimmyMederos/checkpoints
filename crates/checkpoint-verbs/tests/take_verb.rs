@@ -495,7 +495,8 @@ fn cross_root_take_needs_only_the_override_flag() {
         THRESHOLDS,
     )
     .unwrap_or_else(|e| panic!("cross-root one-flag take refused: {} {}", e.code, e.message));
-    assert!(out.rescue_ref.is_some());
+    // The selected file is new. The unrelated local file stays outside the rescue.
+    assert!(out.rescue_ref.is_none());
     assert_eq!(
         std::fs::read(target.join("r.txt")).unwrap(),
         b"from-elsewhere\n"

@@ -26,7 +26,8 @@ thread_local! {
 
 /// Queue a warning for the caller on this thread.
 pub fn record_late_warning(warning: LateWarning) {
-    LATE_WARNINGS.with(|warnings| warnings.borrow_mut().push(warning));
+    // A destructor may report a warning after this thread's queue was torn down.
+    let _ = LATE_WARNINGS.try_with(|warnings| warnings.borrow_mut().push(warning));
 }
 
 /// Drain this thread's late warnings in the order they were recorded.

@@ -98,7 +98,12 @@ linux_tests() {
     # A passing test's stdout is otherwise discarded, and the SKIPPED lines
     # are printed by passing tests.
     RUST_TEST_NOCAPTURE=1 CKPT_GITREAD_CORPORA="$PWD/$out/no-corpora" \
-        cargo_ test --locked --workspace --no-fail-fast >"$out/test.log" 2>&1 || status=1
+        cargo_ test --locked --workspace --no-fail-fast >"$out/test.log" 2>&1 || status=$?
+    # Only Cargo's test/build failure exit can carry a completed failure
+    # summary. An interrupted command must fail even after a known test failed.
+    if [ "$status" -ne 0 ] && [ "$status" -ne 101 ]; then
+        return 1
+    fi
     sed -E 's/\x1b\[[0-9;]*m//g' "$out/test.log" >"$out/test.plain.log"
     grep -E '^test .* \.\.\. FAILED$' "$out/test.plain.log" \
         | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | sort -u >"$out/failed.txt"
@@ -107,6 +112,10 @@ linux_tests() {
     grep -xF -f "$out/known.txt" "$out/failed.txt" >"$out/known-failures.txt" || true
     grep -vxF -f "$out/known.txt" "$out/failed.txt" >"$out/unexpected-failures.txt" || true
     cat "$out/unexpected-failures.txt"
+    if [ "$status" -ne 0 ]; then
+        scripts/check-test-log.sh failed-targets "$out/test.plain.log" \
+            | sed 's/^/Failed Cargo target /' || return 1
+    fi
     if [ "$status" -ne 0 ] && [ -s "$out/unexpected-failures.txt" ]; then
         return 1
     fi
@@ -122,7 +131,7 @@ linux_tests() {
             return 1
         fi
         local failed_targets known_targets
-        failed_targets=$(sed -nE 's/^error: ([0-9]+) targets? failed:$/\1/p' "$out/test.plain.log" | tail -n 1)
+        failed_targets=$(scripts/check-test-log.sh failed-target-count "$out/test.plain.log")
         known_targets=$(awk '
             FNR == NR { known[$0] = 1; next }
             /^ *(Running|Doc-tests) / { target = $0 }
@@ -141,10 +150,7 @@ linux_tests() {
 }
 
 no_skips_and_privileged_ran() {
-    if grep -nE "SKIP(PED)?[ (:]|SKIPPED [a-z]" "$out/test.plain.log"; then
-        echo "a test printed a skip marker; the privileged tests must run"
-        return 1
-    fi
+    scripts/check-test-log.sh no-skips "$out/test.plain.log" || return 1
     local t
     for t in \
         a_real_same_device_bind_mount_is_found_by_every_layer_but_the_device \
@@ -179,7 +185,12 @@ dist_seam_guard() {
 
 linux_setup() {
     local uid
+    local holder_scan="${CKPT_HOLDER_SCAN:-/usr/local/libexec/ckpt-holder-scan}"
     sudo -n true || { echo "passwordless sudo is required"; return 1; }
+    if ! [ -x "$holder_scan" ] || ! /usr/bin/sudo -n -l -- "$holder_scan" --help >/dev/null; then
+        echo "Install the holder-scan helper before running the Linux tests. See docs/CLI.md."
+        return 1
+    fi
     for tool in strace mkfs.btrfs mkfs.vfat mkfs.ext4 python3 node; do
         command -v "$tool" >/dev/null || { echo "missing: $tool"; return 1; }
     done
@@ -212,6 +223,7 @@ git -c safe.directory=* checkout -q --detach '$sha'
 if (\$LASTEXITCODE -ne 0) { 'checkout failed' | Out-File local-ci-$sha-clippy.log; 'checkout failed' | Out-File local-ci-$sha-test.log; exit 0 }
 cargo clippy --locked --workspace --all-targets -- -D warnings *> local-ci-$sha-clippy.log
 "EXIT \$LASTEXITCODE" | Out-File -Append local-ci-$sha-clippy.log
+\$env:RUST_TEST_NOCAPTURE = '1'
 cargo test --locked --workspace --no-fail-fast *> local-ci-$sha-test.log
 "EXIT \$LASTEXITCODE" | Out-File -Append local-ci-$sha-test.log
 PS
@@ -256,6 +268,7 @@ if [ "$windows" = 1 ]; then
             tail -n 30 "$out/windows-$part.log"
         fi
     done
+    step "test (windows): no skips" windows-skips.log scripts/check-test-log.sh no-skips "$out/windows-test.log"
 fi
 
 {

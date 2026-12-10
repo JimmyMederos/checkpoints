@@ -152,6 +152,7 @@ fn an_apfs_directory_reports_its_case_rule() {
     let dir = std::env::temp_dir().join(format!("ckpt-apfs-names-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let empty_semantics = StdRootedDir::open(&dir).unwrap().name_semantics();
     std::fs::write(dir.join("Readme.txt"), b"x").unwrap();
     let semantics = StdRootedDir::open(&dir).unwrap().name_semantics();
     let _ = std::fs::remove_dir_all(&dir);
@@ -159,6 +160,7 @@ fn an_apfs_directory_reports_its_case_rule() {
         case_insensitive: true,
         ..NameSemantics::default()
     };
+    assert_eq!(empty_semantics, semantics);
     match std::env::var("CKPT_TEST_APFS_CASE").as_deref() {
         Ok("sensitive") => assert_eq!(semantics, NameSemantics::default()),
         Ok("insensitive") => assert_eq!(semantics, insensitive),

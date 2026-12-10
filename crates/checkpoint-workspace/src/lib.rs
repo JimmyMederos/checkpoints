@@ -1,4 +1,4 @@
-//! checkpoint-workspace: the policy and read-only status behind Workspaces.
+//! checkpoint-workspace: policy, status, and lifecycle operations for Workspaces.
 //!
 //! Workspaces v1 makes one promise
 //! before any workspace is created or reclaimed: the tool can say, for any

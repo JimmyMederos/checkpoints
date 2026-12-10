@@ -34,7 +34,9 @@ use checkpoint_store::Publisher;
 
 use crate::history_error::flatten;
 use crate::interrupted::RestoreRun;
-use crate::plan::{captured_store_paths, floors_inside_root_for, plan_restore, state_floor_rows};
+use crate::plan::{
+    captured_store_paths, floors_inside_root_for, plan_restore, state_floor_rows, RestoreSelection,
+};
 use crate::rescue_core::StoreRescue;
 use crate::restore_guard::RestoreGuard;
 
@@ -84,6 +86,7 @@ pub struct RestoreFilesOutcome {
     /// The dry run's lines (the same ones a refusal for want of `yes` prints).
     pub rendered: Vec<String>,
     pub cross_root: bool,
+    pub scoped: bool,
     /// `Some` only when the executor ran.
     pub executed: Option<ExecuteOutcome>,
     /// Strays inside the scope that the checkpoint does not hold and a scoped
@@ -208,14 +211,14 @@ pub fn restore_files_from_store(
     let store_real = checkpoint_capture::walk::lexical_resolve(&store_root);
     // `run.empty_source` stands in for the original rescue when the directory
     // held nothing to rescue: the same checkpoint's settings with no entries.
-    let payload = run_payload(request.run, files_payload.clone());
+    let payload = run_payload(request.run, files_payload);
     let mut planned = plan_restore(
         &payload,
         &target_root,
         &authority,
         Some(&store_real),
         floor_paths,
-        None,
+        RestoreSelection::Recorded(request.run),
         request.accept_different_root,
     )?;
     planned.plan.source_tip = request
@@ -236,7 +239,8 @@ pub fn restore_files_from_store(
             target_id: request.source_id.to_string(),
             target_head: request.source_head.map(str::to_string),
             target_ref: request.reference.to_string(),
-            scope: None,
+            scope: planned.scope_selectors.clone(),
+            resolved_scope: planned.widened_scope(),
         }),
         supersede: request.run.supersede.clone(),
     };
@@ -261,7 +265,14 @@ pub fn restore_files_from_store(
         &ctx,
     )?;
     let announcement = preview.announcement;
-    let rendered = preview.lines;
+    let mut rendered = preview.lines;
+    let scoped = planned.scope_selectors.is_some();
+    if scoped {
+        rendered.insert(
+            0,
+            "This restore is limited to the recorded selection.".to_string(),
+        );
+    }
     let assessment = assess_delete_set(&announcement, Some(&captured), request.thresholds);
     let cross_root = planned.plan.root_override.is_some();
     let outcome = |executed: Option<ExecuteOutcome>| RestoreFilesOutcome {
@@ -270,6 +281,7 @@ pub fn restore_files_from_store(
         assessment: assessment.clone(),
         rendered: rendered.clone(),
         cross_root,
+        scoped,
         executed,
         left_alone: planned.left_alone.clone(),
     };
@@ -308,7 +320,11 @@ pub fn restore_files_from_store(
         basis: request.run.basis.unwrap_or("restore").to_string(),
         floor_paths: planned.plan.floor_paths.clone(),
         ignore: Some(payload_ignore_set(&payload)?),
-    };
+    }
+    .with_scopes(
+        planned.scope_selectors.clone(),
+        planned.effective_scope.clone(),
+    );
     let execute = if request.run.is_abort() {
         execute_restore_abort
     } else {
@@ -339,9 +355,8 @@ pub(crate) fn run_payload(run: &RestoreRun, payload: JsonValue) -> JsonValue {
     match payload {
         JsonValue::Object(mut object) => {
             object.set("entries", JsonValue::Array(Vec::new()));
-            // A whole-tree payload only: a scoped capture's scope would turn
-            // the removal into a scoped (never-deleting) plan.
-            object.remove("scope");
+            // The source's scope still limits the undo when there is no
+            // separate rescue manifest, including older scoped intents.
             JsonValue::Object(object)
         }
         other => other,

@@ -44,11 +44,64 @@ pub struct FileObservation {
 /// Opaque handle authority for one verified removal transition.
 ///
 /// Only [`RootedDir::stage_witnessed_removal`] can construct it. Finishing
-/// consumes bytes through this retained handle, never through a pathname.
+/// atomically replaces the staged directory entry with a freshly created,
+/// fsynced 0-byte marker inode so the staged inode's bytes are never modified.
 #[derive(Debug)]
 pub struct StagedRemoval {
     file: std::fs::File,
     identity: crate::backend::PublicationIdentity,
+    staged_rel: String,
+}
+
+/// Parse a temporary removal-marker filename staged by
+/// [`RootedDir::finish_staged_removal`] (or moved aside by Windows
+/// `replace_verified`):
+///
+/// - Attributable form `marker.<target>.<pid hex>-<16 hex>.tmp` → `Some(Some(target))`
+/// - Fallback form `marker-<pid hex>-<16 hex>.tmp` (only for targets > 200 bytes) → `Some(None)`
+/// - Anything else → `None`
+pub fn parse_removal_marker_name(name: &str) -> Option<Option<&str>> {
+    let stem = name.strip_suffix(".tmp")?;
+    let lower_hex = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    if let Some(rest) = stem.strip_prefix("marker.") {
+        let (target, suffix) = rest.rsplit_once('.')?;
+        if target.is_empty() {
+            return None;
+        }
+        let (pid, random) = suffix.split_once('-')?;
+        if pid.len() <= 8 && lower_hex(pid) && random.len() == 16 && lower_hex(random) {
+            return Some(Some(target));
+        }
+        return None;
+    }
+    let rest = stem.strip_prefix("marker-")?;
+    let (pid, random) = rest.split_once('-')?;
+    if pid.len() <= 8 && lower_hex(pid) && random.len() == 16 && lower_hex(random) {
+        return Some(None);
+    }
+    None
+}
+
+/// Whether `name` is a temporary removal-marker file staged by
+/// [`RootedDir::finish_staged_removal`].
+pub fn is_removal_marker_name(name: &str) -> bool {
+    parse_removal_marker_name(name).is_some()
+}
+
+pub(crate) fn removal_marker_name(
+    staged_name: &str,
+) -> Result<String, checkpoint_format::CheckpointError> {
+    let raw = publication::staging_name("x")?;
+    let tail = raw.strip_prefix("x-").unwrap_or(&raw);
+    if !staged_name.is_empty() && staged_name.len() <= 200 {
+        Ok(format!("marker.{staged_name}.{tail}"))
+    } else {
+        Ok(format!("marker-{tail}"))
+    }
 }
 
 impl RemovalWitness {
@@ -559,6 +612,7 @@ struct StagingParent<D> {
     dir: D,
     identity: HandleIdentity,
     rel: String,
+    depth: usize,
 }
 
 /// A staging directory pinned for a group of publications. Its handle and
@@ -694,6 +748,7 @@ mod identity;
 mod legacy_tests;
 mod lock;
 mod publication;
+
 mod read;
 mod replace_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -702,3 +757,4 @@ mod tree;
 
 pub use fresh::{FreshDir, FreshTree};
 pub use lock::LockOpen;
+pub use read::AppendParentSync;
