@@ -323,7 +323,7 @@ fn sweep_with_limit(
     run: &str,
     plan: &mut CollectionPlan,
     resurrected: &[JsonValue],
-    now: fn() -> f64,
+    now: impl Fn() -> f64,
     limit: usize,
 ) -> Result<JsonObject, CheckpointError> {
     if !valid_run(run) {
@@ -497,8 +497,13 @@ mod tests {
             objects: Vec::new(),
             roots: Vec::new(),
         };
-        let mut plan =
-            plan::build(&authority, &root, &mark, JsonObject::new(), now, now()).unwrap();
+        // Planned at the real clock, the blobs just written are inside the
+        // grace window and are withheld.
+        let written = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64;
+        let mut plan = plan::build(&authority, &root, &mark, JsonObject::new(), written).unwrap();
         assert_eq!(plan.withheld.len(), 3);
         assert!(plan.collectable.is_empty());
 
@@ -548,7 +553,7 @@ mod tests {
             objects: Vec::new(),
             roots: Vec::new(),
         };
-        let build = || plan::build(&authority, &root, &mark, JsonObject::new(), now, 0.0).unwrap();
+        let build = || plan::build(&authority, &root, &mark, JsonObject::new(), now()).unwrap();
         let mut first = build();
         assert_eq!(
             first.collectable[0].kind,

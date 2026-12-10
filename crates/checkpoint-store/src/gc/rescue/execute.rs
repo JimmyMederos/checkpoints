@@ -85,7 +85,7 @@ pub(super) fn close_with_budget(
     store: &StoreReader,
     run: &str,
     plan: &RescuePlan,
-    now: fn() -> f64,
+    now: f64,
     budget: ByteBudget,
 ) -> Result<RescueOutcome, CheckpointError> {
     let mut outcome = RescueOutcome::default();
