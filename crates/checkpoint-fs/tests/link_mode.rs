@@ -419,3 +419,30 @@ fn journal_line_role_is_registered_at_16_mib() {
         16 * 1024 * 1024
     );
 }
+
+// ------------------------------------------------------- entry identity law
+
+/// `entry_file_id` names the entry itself, of any kind: a link is its own
+/// entry, never its target, and two names of one inode are one entry.
+#[test]
+fn entry_file_id_names_a_link_itself_and_not_its_target() {
+    let tmp = TempDir::new("entry-id");
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    std::fs::write(root.join("target"), b"bytes").unwrap();
+    std::fs::hard_link(root.join("target"), root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+    let rooted = StdRootedDir::open(&root).unwrap();
+    let id = |rel: &str| rooted.entry_file_id(rel).unwrap();
+
+    let target = id("target").expect("file has an identity");
+    let link = id("link").expect("link has an identity");
+    let dir = id("dir").expect("directory has an identity");
+    assert_ne!(link, target, "the link was followed");
+    assert_ne!(dir, target);
+    assert_eq!(id("alias"), Some(target));
+    let opened = std::fs::File::open(root.join("target")).unwrap();
+    assert_eq!(checkpoint_fs::file_id(&opened).unwrap(), target);
+    assert_eq!(id("absent"), None);
+    assert_eq!(id("dir/absent"), None);
+}

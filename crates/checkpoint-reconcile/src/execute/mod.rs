@@ -727,6 +727,9 @@ fn execute_restore_impl<S: RescueSink>(
                 "restore targets changed during rescue",
             ));
         }
+        if site.apfs.is_none() {
+            rescue_intent::recheck_non_apfs_rescue_bindings(&site, &witnessed, &mut names)?;
+        }
         preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
         // THE CASE RULE AGAIN, MEASURED ANEW (W24), while no intent exists.
         case_rule::refuse_remeasured(

@@ -93,15 +93,35 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             ));
         }
     };
-    let digests = digests.with_resolved_names(bindings);
+    let digests = digests.with_resolved_names(bindings.clone());
     Ok(WitnessedRescue {
         ref_: rescue_ref,
         head: rescue_head,
         id: rescue_id,
         digests,
         extra_required_paths,
+        rescue_bindings: bindings,
         coverage_paths,
     })
+}
+
+/// Off APFS, ask again after the rescue and before the intent which on-disk
+/// entries the writes meet: one that appeared in the rescue window is in no
+/// rescue, and the write pass would meet it only after the deletes.
+pub(crate) fn recheck_non_apfs_rescue_bindings(
+    site: &Site<'_>,
+    witnessed: &WitnessedRescue,
+    names: &mut NameResolver<'_>,
+) -> Result<(), CheckpointError> {
+    let reprobed = non_apfs_required_rescue_paths(names, &site.plan.entries, site.skipped_writes)?;
+    if reprobed != witnessed.rescue_bindings {
+        return Err(refuse(
+            "restore/changed-after-rescue",
+            "the on-disk entries restore targets meet changed during the rescue. Nothing was changed",
+            JsonObject::new(),
+        ));
+    }
+    Ok(())
 }
 
 /// Pre-existing files and symlinks off APFS that this restore will delete or
@@ -450,6 +470,7 @@ mod name_the_rescue_tests {
             id: None,
             digests: crate::RescueDigests::empty(),
             extra_required_paths: Vec::new(),
+            rescue_bindings: Vec::new(),
             coverage_paths: Vec::new(),
         }
     }
