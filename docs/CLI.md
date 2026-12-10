@@ -58,7 +58,7 @@ path), and a run that stops part way stays `creating` until it can be
 resumed on Windows.
 
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
-(`undo`, `redo`, `fork`, `delete`, `overwrite`) and the reading commands (`heads`,
+(`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc` and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes `ws status`, `ws list` with
 optional `--status`, `ws path
@@ -97,7 +97,7 @@ commands and other store writers refuse with
 `store/unsupported-filesystem` (exit 1) before changing anything if the held
 directory reports another filesystem or its type cannot be read. With
 `--json`, `details.filesystem` contains the reported type or `null` when
-unknown. Read-only restore previews and commands such as `heads`, `log`,
+unknown. Restore and GC previews and commands such as `heads`, `log`,
 `show` and `verify` can still use existing stores on other volumes. A project
 on exFAT can be saved into an APFS store. Support for stores on external exFAT drives is
 planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).

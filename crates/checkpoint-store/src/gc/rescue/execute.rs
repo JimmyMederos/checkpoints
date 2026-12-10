@@ -1,7 +1,7 @@
 //! Receipt-first rescue-head closing and interrupted-run reconciliation.
 
 use super::{
-    current_name, head_rel, intent_rescue_heads, CloseCandidate, CloseKind, RescueOutcome,
+    head_rel, heads_may_alias, protected_heads, CloseCandidate, CloseKind, RescueOutcome,
     RescuePlan, Skipped, HEADS_FILE, HEAD_REMOVALS_DIR,
 };
 use crate::gc::receipts::{append_row, ensure_run_dir, line, PendingRun, RECEIPT_BUDGET};
@@ -200,6 +200,20 @@ fn close_one(
     else {
         return Ok(Err("unreadable"));
     };
+    let may_alias = heads_may_alias(authority);
+    if may_alias {
+        match store.heads.exists(&row.name) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Err("already-absent")),
+            Err(error) if error.code_string() == "head/name-alias" => {
+                return Ok(Err("name-mismatch"));
+            }
+            Err(error) => return Err(error.into_checkpoint("recheck the rescue head filename")),
+        }
+    }
+    if head.get("name").and_then(JsonValue::as_str) != Some(row.name.as_str()) {
+        return Ok(Err("name-mismatch"));
+    }
     if head.get("checkpoint_id").and_then(JsonValue::as_str) != Some(row.checkpoint_id.as_str()) {
         return Ok(Err("tip-moved"));
     }
@@ -209,13 +223,11 @@ fn close_one(
     if head.get("rescue") != Some(&JsonValue::Bool(true)) {
         return Ok(Err("not-a-rescue-head"));
     }
-    if current_name(store)?.as_deref() == Some(row.name.as_str()) {
+    let (current, in_flight) = protected_heads(authority, store, may_alias)?;
+    if current.as_deref() == Some(row.name.as_str()) {
         return Ok(Err("current"));
     }
-    if intent_rescue_heads(authority)?
-        .iter()
-        .any(|head| head == &row.name)
-    {
+    if in_flight.iter().any(|head| head == &row.name) {
         return Ok(Err("in-flight-restore"));
     }
     let staged_rel = format!("gc/{run}/{HEAD_REMOVALS_DIR}/{}", head_filename(&row.name)?);
