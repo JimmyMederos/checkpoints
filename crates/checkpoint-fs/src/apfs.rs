@@ -286,7 +286,7 @@ impl ApfsNamePolicy {
 
 /// Unicode 17.0 DerivedCoreProperties, Default_Ignorable_Code_Point.
 /// https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
-fn default_ignorable(ch: char) -> bool {
+pub(crate) fn default_ignorable(ch: char) -> bool {
     matches!(ch,
         '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}'..='\u{1160}'
         | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'

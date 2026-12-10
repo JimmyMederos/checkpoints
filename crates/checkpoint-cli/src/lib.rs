@@ -59,6 +59,7 @@ mod restore_verb;
 pub mod store;
 mod travel_verbs;
 mod upgrade_verb;
+mod version;
 mod ws_new_verb;
 mod ws_reclaim_lock;
 mod ws_reclaim_verbs;
@@ -532,6 +533,9 @@ pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
 }
 
 fn run_verb(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    if let Some(code) = version::answer(argv, stdout, stderr) {
+        return code;
+    }
     if !refusal::json_requested(argv) {
         return match dispatch(argv, stdout) {
             Ok(code) => code,

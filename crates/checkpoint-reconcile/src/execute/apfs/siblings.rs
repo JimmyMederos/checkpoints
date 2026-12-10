@@ -2,11 +2,12 @@
 //! current directory handle reports the same identity and change times.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::apfs::ApfsNamePolicy;
-use checkpoint_fs::backend::StatFacts;
+use checkpoint_fs::backend::{DirHandle, StatFacts};
 use checkpoint_fs::{EntryKind, PlatformDir, PlatformRootedDir};
 
 use crate::apfs::{join, unproven, Names};
@@ -50,15 +51,13 @@ fn open_parent(root: &PlatformRootedDir, parent: &str) -> Result<PlatformDir, Ch
     Ok(dir)
 }
 
-fn stamp(
-    root: &PlatformRootedDir,
-    dir: &PlatformDir,
-    parent: &str,
-) -> Result<Option<StatFacts>, CheckpointError> {
-    let meta = root
-        .walk_metadata(dir, ".", parent)?
-        .filter(|meta| meta.kind == EntryKind::Dir)
-        .ok_or_else(|| unproven(parent))?;
+fn stamp(dir: &PlatformDir, parent: &str) -> Result<Option<StatFacts>, CheckpointError> {
+    let meta = dir
+        .symlink_metadata(OsStr::new("."))
+        .map_err(|e| checkpoint_fs::error::io(e, "metadata", parent))?;
+    if meta.kind != EntryKind::Dir {
+        return Err(unproven(parent));
+    }
     Ok(meta.facts.filter(|facts| {
         facts.device.is_some() && facts.inode.is_some() && facts.ctime_ns.is_some()
     }))
@@ -125,7 +124,7 @@ impl Siblings {
         staging: Option<&str>,
     ) -> Result<bool, CheckpointError> {
         let parent = locked.path;
-        let before = stamp(root, dir, parent)?;
+        let before = stamp(dir, parent)?;
         if let Some(snapshot) = &*locked.snapshot {
             if Some(snapshot.stamp) == before {
                 return is_listed(&snapshot.names, policy, parent, name);
@@ -143,7 +142,7 @@ impl Siblings {
         // A concurrent mutation can split a listing. Use an unstable
         // listing for this check only.
         if let Some(before) = before {
-            if stamp(root, dir, parent)? == Some(before) {
+            if stamp(dir, parent)? == Some(before) {
                 *locked.snapshot = Some(Snapshot {
                     stamp: before,
                     names,
@@ -172,7 +171,7 @@ impl Siblings {
             |dir, path| {
                 let (name, parents) = path.split_last().expect("mkdir has a child name");
                 let _ = self.with_directory(&parents.join("/"), |locked| {
-                    locked.record_stamp(stamp(root, dir, locked.path), |names| {
+                    locked.record_stamp(stamp(dir, locked.path), |names| {
                         names.insert(policy, name);
                     });
                     Ok(())
@@ -209,10 +208,10 @@ impl Siblings {
 }
 
 impl LockedDirectory<'_> {
-    pub(super) fn staging_created(&mut self, root: &PlatformRootedDir, dir: &PlatformDir) {
+    pub(super) fn staging_created(&mut self, dir: &PlatformDir) {
         // Adopt the stamp of our exclusive create while keeping the
         // temporary name out of the index.
-        self.record_stamp(stamp(root, dir, self.path), |_| {});
+        self.record_stamp(stamp(dir, self.path), |_| {});
     }
 
     pub(super) fn record_effect(
@@ -223,7 +222,7 @@ impl LockedDirectory<'_> {
         if self.snapshot.is_none() {
             return;
         }
-        let after = open_parent(root, self.path).and_then(|dir| stamp(root, &dir, self.path));
+        let after = open_parent(root, self.path).and_then(|dir| stamp(&dir, self.path));
         self.record_stamp(after, edit);
     }
 
