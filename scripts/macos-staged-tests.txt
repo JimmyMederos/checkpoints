@@ -16,7 +16,7 @@ checkpoint-fs fast_walk 7
 checkpoint-fs link_mode 11
 checkpoint-fs name_semantics 7
 checkpoint-fs macos_name_admission 4
-checkpoint-fs lib 79
+checkpoint-fs lib 80
 checkpoint-fs listing_twice 1
 checkpoint-fs guarded_removal 9
 checkpoint-fs removal_witness 11
