@@ -284,6 +284,33 @@ impl ApfsNamePolicy {
     }
 }
 
+/// The widest comparison key any case-folding filesystem a name may reach
+/// could apply to one component: canonical decomposition without default
+/// ignorables (APFS, ext4/f2fs casefold), full case folding approximated by
+/// uppercasing then lowercasing (`Straße`/`STRASSE`, `ﬁ`/`fi`), NTFS's
+/// simple fold on top (Kelvin sign, dotless i), and the Turkic dotted
+/// capital I (`İ`, `i̇`) taken as `i`. Two names with one key MAY open one
+/// file somewhere; names with different keys never do on any filesystem
+/// this engine knows. Used only to refuse, never to match.
+pub fn widest_case_key(name: &str) -> String {
+    let decomposed: String = name
+        .nfd()
+        .filter(|&ch| !default_ignorable(ch))
+        .nfd()
+        .collect();
+    let folded = crate::ntfs::fold_for_ntfs(&decomposed.to_uppercase().to_lowercase());
+    let mut out = String::with_capacity(folded.len());
+    let mut after_i = false;
+    for ch in folded.nfd() {
+        if ch == '\u{0307}' && after_i {
+            continue;
+        }
+        after_i = matches!(ch, 'i' | 'j');
+        out.push(ch);
+    }
+    out
+}
+
 /// Unicode 17.0 DerivedCoreProperties, Default_Ignorable_Code_Point.
 /// https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
 pub(crate) fn default_ignorable(ch: char) -> bool {
@@ -298,6 +325,28 @@ pub(crate) fn default_ignorable(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_widest_key_pairs_every_fold_a_backing_filesystem_may_apply() {
+        for (a, b) in [
+            ("README", "readme"),
+            ("Stra\u{DF}e", "STRASSE"),
+            ("\u{FB01}le", "file"),
+            ("\u{130}", "i\u{307}"),
+            ("\u{130}", "i"),
+            ("\u{131}", "I"),
+            ("caf\u{E9}", "cafe\u{301}"),
+            ("\u{212A}", "k"),
+            ("a\u{200B}b", "ab"),
+            ("\u{3A3}\u{391}", "\u{3C3}\u{3B1}"),
+        ] {
+            assert_eq!(widest_case_key(a), widest_case_key(b), "{a:?} {b:?}");
+        }
+        for (a, b) in [("a", "b"), ("ab", "a"), ("caf\u{E9}", "cafe")] {
+            assert_ne!(widest_case_key(a), widest_case_key(b), "{a:?} {b:?}");
+        }
+    }
+
     use super::*;
 
     fn collides(policy: ApfsNamePolicy, a: &str, b: &str) -> bool {

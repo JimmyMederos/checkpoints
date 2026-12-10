@@ -314,15 +314,24 @@ and `ckpt show`.
   (`chattr +F`). A `load`, `restore-files` or `take`, and their `--continue`
   and `--abort`, that would change anything inside a case-insensitive
   directory there (the root included), or inside a directory that cannot be
-  checked, is refused `restore/per-dir-casefold-unsupported` (exit 1) while it
-  is planned, `--dry-run` included, before anything is rescued, deleted or
-  written. The message names the directory. Where the root's case rule cannot
-  be confirmed (NFS, 9p, an xfs `ascii-ci` or overlay volume whose probe had
-  nothing to answer with) the same code refuses a change whose name, or one
-  of whose directories, differs only by case from another path in the
-  checkpoint or on disk. A plan with no changes is not refused. Whole volumes
-  that are case-insensitive (NTFS, FAT, exFAT, SMB) or case-sensitive (btrfs,
-  ext4 without `+F` directories) and APFS are not affected.
+  checked, is refused `restore/per-dir-casefold-unsupported` (exit 1) before
+  anything is rescued, deleted or written. The check runs while the restore
+  is planned (`--dry-run` included) and again just before it runs, against
+  what it will actually change: a file edited after planning, or a pass that
+  rewrites every file after an unconfirmed durability barrier, counts. A
+  directory switched to `+F` while the restore runs stops it before the next
+  delete there; the rescue is kept. The message names the directory. Where
+  the root's case rule cannot be confirmed (NFS, 9p, an xfs `ascii-ci` or
+  overlay volume whose probe had nothing to answer with) the same code
+  refuses a change whose name, or one of whose directories, could be one name
+  with another path in the checkpoint, on disk (empty directories and special
+  files included) or in the selection. Names count as one under the widest
+  folding any filesystem applies: case, Unicode normalization (`café` in
+  either form), `ß`/`SS`, ligatures (`ﬁ`/`fi`) and dotted `İ`. Its hint
+  suggests renaming one spelling or using `take` on fewer paths. A plan with
+  no changes is not refused. Whole volumes that are case-insensitive (NTFS,
+  FAT, exFAT, SMB) or case-sensitive (btrfs, ext4 without `+F` directories)
+  and APFS are not affected.
 - **macOS restore destinations.** `load` and `restore-files` require an
   APFS destination, including for `--dry-run`, `--continue` and `--abort`.
   `restore/unsupported-filesystem` (exit 1) names the type reported by the

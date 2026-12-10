@@ -79,6 +79,17 @@ pub(crate) fn phase_delete_pass(
             UnlinkResolution::Ok { .. } => {
                 checkpoint_format::seam::pause_point("restore:resolved-before-unlink");
                 let destination = paths.path(path, false)?;
+                // THE CASE RULE, ASKED AGAIN: the plan proved every directory
+                // here compares names exactly (a folding one refuses before
+                // planning finishes). One flipped to `+F` since then would let
+                // this unlink reach a different spelling than the one the
+                // plan measured, so the run stops before it (W24).
+                if site.authority.supports_per_dir_casefold() {
+                    if let Some(dir) = site.authority.folding_dir_on_chain(destination) {
+                        return Err(crate::casefold_guard::CaseRuleRefusal::FoldingDirectory(dir)
+                            .to_error(site.authority.root_real()));
+                    }
+                }
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created
                 // after the rescue) is left exactly as it is.

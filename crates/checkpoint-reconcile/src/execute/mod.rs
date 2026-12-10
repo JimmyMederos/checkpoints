@@ -19,6 +19,7 @@ mod admission;
 mod apfs;
 mod control;
 mod delete_pass;
+mod dry_run;
 mod entry;
 mod husk_finalize;
 mod preflight;
@@ -31,6 +32,8 @@ pub use control::{ExecuteArgs, RestoreControl};
 pub use entry::{execute_restore, execute_restore_abort, execute_restore_with};
 pub use husk_finalize::tree_durability_barriers;
 
+#[cfg(all(test, target_os = "linux"))]
+mod casefold_exec_tests;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(all(test, unix))]
@@ -305,6 +308,34 @@ fn prune_empty_dirs(ctx: &RestoreContext) -> bool {
         .is_none_or(|target| target.scope.is_none())
 }
 
+/// A pass after a failed durability barrier rewrites every file (H132):
+/// bytes that read correctly may be cache, not disk.
+fn rewrites_all_files(ctx: &RestoreContext) -> bool {
+    ctx.supersede
+        .as_ref()
+        .and_then(|prior| prior.lineage.as_ref())
+        .is_some_and(|lineage| lineage.durability_unconfirmed)
+}
+
+/// The case-rule check against what this run will change
+/// ([`crate::casefold_guard`]): before consent, rescue or any change.
+fn refuse_unsupported_case_rule_for(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    announcement: &Announcement,
+    skipped_writes: &HashSet<&str>,
+    rewrite_files: bool,
+) -> Result<(), CheckpointError> {
+    crate::casefold_guard::refuse_for_execution(
+        authority,
+        &plan.entries,
+        &plan.delete_paths,
+        announcement,
+        rewrite_files,
+        skipped_writes,
+    )
+}
+
 fn confirm_plan_impl(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
@@ -504,13 +535,14 @@ fn execute_restore_impl<S: RescueSink>(
         // The rehearsal of `--continue`/`--abort` stands where the real run
         // would: behind the exact record it would replace.
         admission::admit(&existing, ctx.supersede.as_ref(), &args.control_dir)?;
-        return phase_dry_run(
+        return dry_run::phase_dry_run(
             authority,
             plan,
             captured_paths,
             thresholds,
             clear_blocking_dirs,
             prune_dirs,
+            rewrites_all_files(ctx),
         );
     }
 
@@ -554,6 +586,18 @@ fn execute_restore_impl<S: RescueSink>(
     // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
     // found NOW, before consent, rescue or any change.
     preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
+    // ---- 0d. CASE RULE: a destination whose directories fold names on
+    // their own, or whose rule cannot be confirmed, refuses here too (a
+    // library caller, or a file edited after planning, reaches this point
+    // without the planner's check having seen it).
+    let rewrite_files = rewrites_all_files(ctx);
+    refuse_unsupported_case_rule_for(
+        authority,
+        plan,
+        &announcement,
+        &skipped_writes,
+        rewrite_files,
+    )?;
 
     // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
     // phase below ever re-checks for a missing token.
@@ -636,13 +680,7 @@ fn execute_restore_impl<S: RescueSink>(
         control_dir: &args.control_dir,
         root_real: authority.root_real().to_path_buf(),
         rescued: None,
-        // A pass after a failed durability barrier rewrites every file
-        // (H132): bytes that read correctly may be cache, not disk.
-        rewrite_files: ctx
-            .supersede
-            .as_ref()
-            .and_then(|prior| prior.lineage.as_ref())
-            .is_some_and(|lineage| lineage.durability_unconfirmed),
+        rewrite_files,
         resolve_with: match verb {
             Some(verb) => crate::restore_command::with_control_store(&args.control_dir, || {
                 use crate::describe::Resolution;
@@ -689,6 +727,13 @@ fn execute_restore_impl<S: RescueSink>(
             ));
         }
         preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
+        refuse_unsupported_case_rule_for(
+            authority,
+            plan,
+            &announcement,
+            &skipped_writes,
+            rewrite_files,
+        )?;
         abort_dirs::reverify_clearable_blocking_dirs(
             authority,
             plan,
@@ -812,48 +857,6 @@ fn execute_restore_impl<S: RescueSink>(
         })
     };
     after_rescue().map_err(|error| rescue_intent::name_the_rescue(error, &witnessed, superseding))
-}
-
-/// Phase 0 — the rehearsal. Touches nothing; returns before any
-/// requirement only a destructive run has (no rescue, no control dir).
-fn phase_dry_run(
-    authority: &crate::LiveTreeAuthority,
-    plan: &RestorePlan,
-    captured_paths: Option<&CapturedPaths>,
-    thresholds: DeleteThresholds,
-    clear_blocking_dirs: bool,
-    prune_dirs: bool,
-) -> Result<ExecuteOutcome, CheckpointError> {
-    // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
-    // Returns before any requirement only a destructive run has — no
-    // rescue, no control dir. It touches nothing. (The caller checked
-    // args.dry_run.)
-    let (announcement, _, _) = build_announcement(
-        authority,
-        plan,
-        &plan.skipped_writes(),
-        clear_blocking_dirs,
-        prune_dirs,
-    )?;
-    // The rehearsal refuses what the real run would: a plan nobody can run is
-    // not printed as if it could be.
-    preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
-    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
-    Ok(ExecuteOutcome {
-        rescue_head: None,
-        lines: render_announcement(&announcement, &assessment),
-        announcement,
-        deleted: vec![],
-        skipped: vec![],
-        written: vec![],
-        verified: vec![],
-        mode_repaired: vec![],
-        mode_unclaimed: vec![],
-        mode_unenforceable: vec![],
-        removed_dirs: vec![],
-        kept_dirs: vec![],
-        rescue_ref: None,
-    })
 }
 
 /// Phase preflight — the doors a destructive run cannot pass without:

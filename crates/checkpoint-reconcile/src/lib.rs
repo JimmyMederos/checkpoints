@@ -249,13 +249,16 @@ pub struct LiveTreeAuthority {
     native_apfs: bool,
     #[cfg(target_os = "macos")]
     filesystem_type: std::io::Result<String>,
-    /// Directories below the root probed for their case rule, counted (W24).
+    /// Directories (the root included) probed for their case rule, counted
+    /// (W24).
     /// Never cached: see [`Self::probe_dir`].
     dir_probes: std::sync::atomic::AtomicUsize,
-    /// Test-only directory semantics overrides.
+    /// Test-only directory semantics overrides, each in force once the probe
+    /// count reaches its threshold.
     #[cfg(any(test, feature = "test-seams"))]
-    dir_probe_overrides:
-        std::sync::Mutex<std::collections::HashMap<String, checkpoint_fs::DirSemanticsProbe>>,
+    dir_probe_overrides: std::sync::Mutex<
+        std::collections::HashMap<String, (checkpoint_fs::DirSemanticsProbe, usize)>,
+    >,
 }
 
 impl LiveTreeAuthority {
@@ -446,6 +449,15 @@ impl LiveTreeAuthority {
     #[cfg(any(test, feature = "test-seams"))]
     #[doc(hidden)]
     pub fn set_dir_folds_for_test(&self, rel_dir: &str, folds: bool) {
+        self.set_dir_folds_after_probes_for_test(rel_dir, folds, 0);
+    }
+
+    /// As [`Self::set_dir_folds_for_test`], in force only after `probes`
+    /// more probes (of any directory): a flip between two live questions.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn set_dir_folds_after_probes_for_test(&self, rel_dir: &str, folds: bool, probes: usize) {
+        let from = self.dir_probe_count() + probes;
         let sem = checkpoint_fs::NameSemantics {
             case_insensitive: folds,
             ..checkpoint_fs::NameSemantics::default()
@@ -453,12 +465,12 @@ impl LiveTreeAuthority {
         if let Ok(mut overrides) = self.dir_probe_overrides.lock() {
             overrides.insert(
                 rel_dir.to_string(),
-                checkpoint_fs::DirSemanticsProbe::Dir(sem),
+                (checkpoint_fs::DirSemanticsProbe::Dir(sem), from),
             );
         }
     }
 
-    /// How many directories below the root were probed for their case rule
+    /// How many directories (the root included) were probed for their case rule
     /// since this authority was minted.
     #[cfg(any(test, feature = "test-seams"))]
     #[doc(hidden)]
@@ -466,19 +478,20 @@ impl LiveTreeAuthority {
         self.dir_probes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Ask the directory `rel_dir` (root-relative, never the root itself) for
-    /// its case rule NOW. Never cached: a `chattr +F` between two questions
+    /// Ask the directory `rel_dir` (root-relative, `""` for the root) for its
+    /// case rule NOW. Never cached: a `chattr +F` between two questions
     /// is seen by the second one.
     pub(crate) fn probe_dir(&self, rel_dir: &str) -> checkpoint_fs::DirSemanticsProbe {
-        self.dir_probes
+        let _count = self
+            .dir_probes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-seams"))]
-        if let Some(&known) = self
+        if let Some(known) = self
             .dir_probe_overrides
             .lock()
             .ok()
             .and_then(|overrides| overrides.get(rel_dir).copied())
-            .as_ref()
+            .and_then(|(known, from)| (_count >= from).then_some(known))
         {
             return known;
         }
@@ -497,39 +510,47 @@ impl LiveTreeAuthority {
 
     /// Does any EXISTING ancestor directory of `rel` fold boundaries? Fail-
     /// closed for `BoundaryPolicy` and `resolve.rs`; asked only when a path's
-    /// boundary status actually differs by case. Every directory is probed
-    /// LIVE: a directory flipped to `+F` after planning still makes `.GIT`
-    /// the `.git` boundary for the write or unlink that follows.
+    /// boundary status actually differs by case. On a per-directory
+    /// filesystem every directory is probed LIVE, the root included: a root
+    /// or directory flipped to `+F` after planning still makes `.GIT` the
+    /// `.git` boundary (and `.checkpoint-workspace` the marker) for the write
+    /// or unlink that follows.
     pub fn folds_under(&self, rel: &str) -> bool {
-        if self.names.folds_boundaries() {
-            return true;
-        }
-        if !self.per_dir_casefold {
-            return false;
-        }
+        self.names.folds_boundaries() || (self.per_dir_casefold && self.chain_folds(rel))
+    }
+
+    /// Does the root, or an existing directory on the way from it to `rel`'s
+    /// parent, fold names now? Probed live, never cached. A directory that
+    /// cannot be asked counts as folding; a missing one ends the chain (what
+    /// follows is created under the last existing directory's rule).
+    pub(crate) fn chain_folds(&self, rel: &str) -> bool {
+        self.folding_dir_on_chain(rel).is_some()
+    }
+
+    /// The first directory (root-relative, `""` for the root) on the way to
+    /// `rel`'s parent that folds names now or cannot be asked; see
+    /// [`Self::chain_folds`].
+    pub(crate) fn folding_dir_on_chain(&self, rel: &str) -> Option<String> {
+        use checkpoint_fs::DirSemanticsProbe;
         let rel = rel.trim_matches('/');
-        let Some((parent, _)) = rel.rsplit_once('/') else {
-            return false;
-        };
+        let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
         let mut dir = String::new();
-        for part in parent.split('/') {
-            if !dir.is_empty() {
-                dir.push('/');
-            }
-            dir.push_str(part);
-            match self.probe_dir(&dir) {
-                checkpoint_fs::DirSemanticsProbe::Dir(sem) => {
-                    if sem.folds_boundaries() {
-                        return true;
-                    }
+        let parts = std::iter::once("").chain(parent.split('/').filter(|part| !part.is_empty()));
+        for part in parts {
+            if !part.is_empty() {
+                if !dir.is_empty() {
+                    dir.push('/');
                 }
-                // The chain ends: what follows is created by the restore and
-                // inherits the last existing directory's rule.
-                checkpoint_fs::DirSemanticsProbe::NotDir => return false,
-                checkpoint_fs::DirSemanticsProbe::Unreadable => return true,
+                dir.push_str(part);
+            }
+            match self.probe_dir(&dir) {
+                DirSemanticsProbe::Dir(sem) if sem.folds_boundaries() => return Some(dir),
+                DirSemanticsProbe::Dir(_) => {}
+                DirSemanticsProbe::NotDir if !dir.is_empty() => return None,
+                DirSemanticsProbe::NotDir | DirSemanticsProbe::Unreadable => return Some(dir),
             }
         }
-        false
+        None
     }
 
     /// The REAL root this authority resolves to.
