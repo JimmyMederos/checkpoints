@@ -134,12 +134,17 @@ pub enum CaseRuleRefusal {
     UnreadableDirectory(String),
     /// On an unproven root, these two spellings of one name meet in `dir`.
     UnprovenVariants { dir: String, spellings: [String; 2] },
+    /// On an unproven root, this directory holds more names than are listed
+    /// to look for another spelling ([`LIST_BUDGET`]).
+    TooLargeToList(String),
 }
 
 impl CaseRuleRefusal {
     fn dir(&self) -> &str {
         match self {
-            Self::FoldingDirectory(dir) | Self::UnreadableDirectory(dir) => dir,
+            Self::FoldingDirectory(dir)
+            | Self::UnreadableDirectory(dir)
+            | Self::TooLargeToList(dir) => dir,
             Self::UnprovenVariants { dir, .. } => dir,
         }
     }
@@ -196,6 +201,11 @@ impl CaseRuleRefusal {
                  need, or restore onto a filesystem that is case-sensitive or \
                  case-insensitive throughout"
             }
+            Self::TooLargeToList(_) => {
+                "this filesystem's case rule cannot be confirmed and the directory is too large \
+                 to search for another spelling: `take` only paths outside it, or restore onto a \
+                 filesystem that is case-sensitive or case-insensitive throughout"
+            }
             Self::UnreadableDirectory(_) => {
                 "the directory opened but its case rule could not be read (the casefold flag \
                  query failed): check the filesystem, or restore onto a filesystem that is \
@@ -222,6 +232,16 @@ impl CaseRuleRefusal {
                 format!(
                     "the case rule of {shown} could not be read (its casefold flag query \
                      failed), and this restore changes paths there"
+                ),
+            ),
+            Self::TooLargeToList(_) => (
+                "directory-too-large",
+                format!(
+                    "this filesystem may treat names that differ only by case or Unicode form \
+                     as one name and cannot be asked, and {shown} holds more than {} names, \
+                     more than are listed to look for another spelling of one this restore \
+                     changes",
+                    LIST_BUDGET.bytes
                 ),
             ),
             Self::UnprovenVariants { spellings, .. } => (
@@ -300,8 +320,8 @@ pub fn touched_dirs<'a>(
 /// Check every touched directory on a per-directory filesystem by `probe`,
 /// the root (`""`) included, shallowest first. Directories below one that
 /// does not exist are skipped (they do not exist either, and are created
-/// under the last existing directory's rule). A root that cannot be asked
-/// refuses.
+/// under the last existing directory's rule), and so are directories below
+/// one that cannot be opened (left to the effect, as in [`case_refusal_of`]).
 pub fn check_per_directory(
     dirs: &[String],
     probe: &mut dyn FnMut(&str) -> DirSemanticsProbe,
@@ -324,20 +344,13 @@ pub fn check_per_directory(
                 }
             },
             // Missing, a mount point (not entered) or a directory that cannot
-            // be opened: nothing beyond it is asked. A change there is
-            // created under the last existing rule, or meets the same
-            // boundary or error and is refused as what it is.
+            // be opened (the root included): nothing beyond it is asked. A
+            // change there is created under the last existing rule, or meets
+            // the same boundary or error and is refused as what it is.
             DirSemanticsProbe::NotDir
             | DirSemanticsProbe::MountBoundary
-            | DirSemanticsProbe::Unreadable
-                if !dir.is_empty() =>
-            {
+            | DirSemanticsProbe::Unreadable => {
                 missing.insert(dir);
-            }
-            DirSemanticsProbe::NotDir
-            | DirSemanticsProbe::Unreadable
-            | DirSemanticsProbe::MountBoundary => {
-                return Err(CaseRuleRefusal::UnreadableDirectory(dir.clone()));
             }
         }
     }
@@ -434,10 +447,49 @@ pub(crate) fn rule_for(authority: &LiveTreeAuthority) -> DestinationCaseRule {
     )
 }
 
+/// How many names a directory is listed to (an entry count): past it, an
+/// unproven root's directory is refused as too large to check.
+pub(crate) const LIST_BUDGET: checkpoint_fs::ByteBudget =
+    checkpoint_fs::ByteBudget::custom("dir-entries", 1024 * 1024);
+
+/// THE error mapping of every case-rule check (planner, executor, live): a
+/// directory that could not be opened or listed (`error`, about `dir`) is
+/// not a case rule. Permissions, a mount, a non-directory on the way: the
+/// effect that goes there meets the same error and reports it under its own
+/// code (`None`). Only a listing past [`LIST_BUDGET`] is a refusal here: the
+/// directory cannot be searched for another spelling. A casefold flag that
+/// could not be read is [`DirCaseRule::Unknown`], never this.
+pub(crate) fn case_refusal_of(error: &CheckpointError, dir: &str) -> Option<CaseRuleRefusal> {
+    (error.code == "fs/budget-exceeded").then(|| CaseRuleRefusal::TooLargeToList(dir.to_string()))
+}
+
+/// A case-rule refusal of a run that supersedes an interrupted restore (its
+/// `--continue` or `--abort`, a preview of either, or the executor checking
+/// again) names the way out by hand, `by_hand`
+/// (`release_record_by_hand`): the same refusal would stop every retry.
+/// Any other error, and one that already names it, is returned as it is.
+pub fn attach_by_hand(mut error: CheckpointError, by_hand: Option<&str>) -> CheckpointError {
+    let Some(by_hand) = by_hand else {
+        return error;
+    };
+    if error.code != CODE || error.detail.get("recover").is_some() {
+        return error;
+    }
+    error.message = format!(
+        "{}. The interrupted restore's `--continue` and `--abort` are refused for the same \
+         reason; {}",
+        error.message.trim_end_matches('.'),
+        by_hand.trim_end_matches('.')
+    );
+    error.detail.set("recover", JsonValue::from(by_hand));
+    error
+}
+
 /// Run the check against the live destination. On an unproven root every
 /// touched directory is listed now and its entries join the context, so an
 /// empty directory or a special file the observation did not record is a
-/// variant too; a directory that cannot be listed refuses.
+/// variant too; a directory that cannot be listed is mapped by
+/// [`case_refusal_of`] (skipped, or refused as too large).
 pub(crate) fn check_live(
     authority: &LiveTreeAuthority,
     effect_paths: &[&str],
@@ -452,14 +504,13 @@ pub(crate) fn check_live(
     let mut listed: Vec<String> = Vec::new();
     if rule == DestinationCaseRule::Unproven {
         for dir in touched_dirs(effect_paths.iter().copied(), scope_roots.iter().copied()) {
-            let names = list_dir(authority, &dir).map_err(|error| {
-                if error.code == "fs/mount-boundary" {
-                    // A mount is reported as one, never as a case rule.
-                    error
-                } else {
-                    refuse(CaseRuleRefusal::UnreadableDirectory(dir.clone()))
-                }
-            })?;
+            let names = match list_dir(authority, &dir) {
+                Ok(names) => names,
+                Err(error) => match case_refusal_of(&error, &dir) {
+                    Some(refused) => return Err(refuse(refused)),
+                    None => continue,
+                },
+            };
             listed.extend(names.into_iter().map(|name| {
                 if dir.is_empty() {
                     name
@@ -481,17 +532,12 @@ pub(crate) fn check_live(
 
 /// The names in the directory `dir` now (none when it does not exist or is
 /// not a directory).
-pub(crate) fn list_dir(
-    authority: &LiveTreeAuthority,
-    dir: &str,
-) -> Result<Vec<String>, CheckpointError> {
-    const BUDGET: checkpoint_fs::ByteBudget =
-        checkpoint_fs::ByteBudget::custom("dir-entries", 1024 * 1024);
+fn list_dir(authority: &LiveTreeAuthority, dir: &str) -> Result<Vec<String>, CheckpointError> {
     let rooted = authority.rooted();
     let entries = if dir.is_empty() {
-        Some(rooted.walk_list(&rooted.walk_root()?, ".", BUDGET)?)
+        Some(rooted.walk_list(&rooted.walk_root()?, ".", LIST_BUDGET)?)
     } else {
-        match rooted.read_dir_bounded(dir, BUDGET) {
+        match rooted.read_dir_bounded(dir, LIST_BUDGET) {
             Ok(entries) => entries,
             // Not a directory, or reached through a link (the walk reports a
             // symlink component as a type mismatch too; the restore refuses

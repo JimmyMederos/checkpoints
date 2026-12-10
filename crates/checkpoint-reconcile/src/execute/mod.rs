@@ -17,6 +17,7 @@
 mod abort_dirs;
 mod admission;
 mod apfs;
+mod case_rule;
 mod control;
 mod delete_pass;
 mod dry_run;
@@ -520,14 +521,18 @@ fn execute_restore_impl<S: RescueSink>(
         // The rehearsal of `--continue`/`--abort` stands where the real run
         // would: behind the exact record it would replace.
         admission::admit(&existing, ctx.supersede.as_ref(), &args.control_dir)?;
+        let by_hand = ctx
+            .supersede
+            .as_ref()
+            .map(|prior| crate::describe::release_record_by_hand(prior, &args.control_dir));
         return dry_run::phase_dry_run(
             authority,
             plan,
             captured_paths,
             thresholds,
-            clear_blocking_dirs,
-            prune_dirs,
+            (clear_blocking_dirs, prune_dirs),
             rewrites_all_files(ctx),
+            by_hand.as_deref(),
         );
     }
 
@@ -580,13 +585,12 @@ fn execute_restore_impl<S: RescueSink>(
         .supersede
         .as_ref()
         .map(|prior| crate::describe::release_record_by_hand(prior, &args.control_dir));
-    crate::casefold_exec::refuse_for_execution(
+    case_rule::refuse_measured(
         authority,
-        &crate::casefold_exec::PlannedChanges::of(plan, &announcement, &skipped_writes).with(
-            &mode_repairs,
-            &blocking_dirs.dirs_to_remove,
-            rewrite_files,
-        ),
+        plan,
+        &skipped_writes,
+        (&announcement, &blocking_dirs.dirs_to_remove, &mode_repairs),
+        rewrite_files,
         by_hand.as_deref(),
     )?;
 
@@ -724,10 +728,15 @@ fn execute_restore_impl<S: RescueSink>(
             ));
         }
         preflight::refuse_if_blocked_for(authority, &announcement, clear_blocking_dirs)?;
-        // The announcement above was measured before the rescue: files in a
-        // directory that folds are measured again, so one changed since
-        // refuses while no intent exists.
-        crate::casefold_exec::refuse_changed_since_measurement(authority, plan, &skipped_writes)?;
+        // THE CASE RULE AGAIN, MEASURED ANEW (W24), while no intent exists.
+        case_rule::refuse_remeasured(
+            authority,
+            plan,
+            &skipped_writes,
+            (clear_blocking_dirs, prune_dirs),
+            rewrite_files,
+            by_hand.as_deref(),
+        )?;
         abort_dirs::reverify_clearable_blocking_dirs(
             authority,
             plan,

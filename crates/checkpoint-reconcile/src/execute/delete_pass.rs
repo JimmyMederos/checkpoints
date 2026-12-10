@@ -87,9 +87,14 @@ pub(crate) fn phase_delete_pass(
                 // that cannot be opened is not a case rule: the unlink below
                 // meets the same boundary or error and reports it.
                 let already = deleted.len();
-                crate::casefold_exec::refuse_live_effect(
-                    site.authority,
+                crate::casefold_exec::refuse_live(
+                    &crate::casefold_exec::LiveSite {
+                        authority: site.authority,
+                        resolve_with: &site.resolve_with,
+                        recover: Some((intent, site.control_dir)),
+                    },
                     destination,
+                    crate::casefold_exec::LivePoint::Path,
                     &|| match already {
                         0 => format!("nothing was deleted yet; {path:?} is kept"),
                         n => format!(
@@ -97,8 +102,6 @@ pub(crate) fn phase_delete_pass(
                              {path:?} and the rest are kept, and nothing was written"
                         ),
                     },
-                    &site.resolve_with,
-                    Some((intent, site.control_dir)),
                 )?;
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created

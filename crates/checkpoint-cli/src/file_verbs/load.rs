@@ -41,10 +41,10 @@ fn files_json(outcome: &LoadOutcome) -> Result<JsonValue, checkpoint_format::Che
             .get("plan")
             .and_then(JsonValue::as_object)
             .and_then(|plan| plan.get("root_override"));
-        files.set(
-            "announcement",
-            checkpoint_verbs::consequence_wrap::frozen_announcement(announcement, root_override)?,
-        );
+        let mut frozen =
+            checkpoint_verbs::consequence_wrap::frozen_announcement(announcement, root_override)?;
+        checkpoint_reconcile::consequence_json::record_kept_by_run(&mut frozen, &outcome.kept_dirs);
+        files.set("announcement", frozen);
     }
     if let Some(assessment) = outcome.assessment.as_ref() {
         files.set(
@@ -171,6 +171,9 @@ pub(super) fn render_load(
                 "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct",
                 count("deleted"), count("written"), count("announced_overwrites"),
                 count("announced_overwrite_bytes"), count("verified")
+            ));
+            lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
+                &outcome.kept_dirs,
             ));
         }
         lines

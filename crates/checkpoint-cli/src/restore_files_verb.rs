@@ -222,6 +222,9 @@ pub(crate) fn present(
     }
     lines.push(rescue_line);
     lines.push(summary_line);
+    lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
+        &executed.kept_dirs,
+    ));
     emit(
         parsed,
         &consequence_payload(outcome, Some(executed), target_root, false, resolution)?,
@@ -251,6 +254,14 @@ fn consequence_payload(
         o.set("resolution", JsonValue::from(resolution));
     }
     if let Some(executed) = executed {
+        if let Some(announcement) = o.get("announcement").cloned() {
+            let mut announcement = announcement;
+            checkpoint_reconcile::consequence_json::record_kept_by_run(
+                &mut announcement,
+                &executed.kept_dirs,
+            );
+            o.set("announcement", announcement);
+        }
         let list = |rows: &[String]| {
             JsonValue::Array(rows.iter().map(|p| JsonValue::from(p.as_str())).collect())
         };

@@ -57,12 +57,15 @@ pub(crate) fn phase_husk_pass(
         // would let `rmdir` remove a different directory than the one the
         // plan emptied. An empty husk left behind costs nothing, so it is
         // kept (and reported), not refused.
-        if let Err(error) = crate::casefold_exec::refuse_live_effect(
-            site.authority,
+        if let Err(error) = crate::casefold_exec::refuse_live(
+            &crate::casefold_exec::LiveSite {
+                authority: site.authority,
+                resolve_with: &site.resolve_with,
+                recover: None,
+            },
             dir,
+            crate::casefold_exec::LivePoint::Path,
             &String::new,
-            &site.resolve_with,
-            None,
         ) {
             kept_dirs.push((dir.clone(), error.code.to_string()));
             continue;

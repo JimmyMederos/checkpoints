@@ -430,7 +430,7 @@ fn an_emptied_directory_under_a_directory_that_folds_now_is_kept() {
         inert_by_boundary: vec![],
     };
     let authority = per_directory_authority(&tree);
-    // Exact through the delete pass (the root, `box` and `box/Sub`), and
+    // Exact through the re-check after the rescue and the delete pass, and
     // folding from the husk pass on.
     let rescue = Rescue {
         captured: Cell::new(false),
@@ -452,7 +452,9 @@ fn an_emptied_directory_under_a_directory_that_folds_now_is_kept() {
     assert!(!tree.join("box/Sub/stray.txt").exists(), "the delete ran");
     assert!(tree.join("box/Sub").is_dir(), "the husk was kept");
 }
-const HUSK_FLIP: usize = 4;
+/// Probes before the husk pass: the re-check after the rescue (the root,
+/// `box`, `box/Sub`) and the delete pass's chain (the same three).
+const HUSK_FLIP: usize = 6;
 
 /// A mode repair is part of the measured consequence: a chmod between
 /// confirmation and execution makes the confirmation stale.
@@ -538,4 +540,116 @@ fn an_unchanged_file_in_a_folding_directory_does_not_block_a_change_elsewhere() 
     .unwrap();
     assert_eq!(outcome.written, ["src/a.txt"]);
     assert_eq!(std::fs::read(tree.join("src/a.txt")).unwrap(), restored);
+}
+
+/// Changes the tree inside the rescue, after scanning it (so the rescue
+/// holds the tree as it was).
+struct ChangeDuringRescue<F: Fn(&Path)>(F);
+impl<F: Fn(&Path)> RescueSink for ChangeDuringRescue<F> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+        let digests = RescueDigests::scan(root)?;
+        (self.0)(root);
+        Ok(RescueRef {
+            ref_: "pre-restore@1".to_string(),
+            head: Some("pre-restore".to_string()),
+            id: None,
+            digests: Some(digests),
+        })
+    }
+}
+
+fn delete_plan(path: &str) -> RestorePlan {
+    RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![path.into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    }
+}
+
+/// The execution set is checked again after the rescue by the SAME builder
+/// and check, measured anew: a planned delete under a directory that starts
+/// folding while the rescue runs refuses before any intent is recorded (the
+/// old re-check looked at writes only and stranded an intent).
+#[test]
+fn a_delete_under_a_directory_that_folds_during_the_rescue_is_refused_before_any_intent() {
+    let (_scratch, tree, control) = scratch("rescue-delete");
+    std::fs::write(tree.join("box/old.txt"), b"old\n").unwrap();
+    let plan = delete_plan("box/old.txt");
+    let authority = per_directory_authority(&tree);
+    let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let refused = execute_restore_with(
+        &authority,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&ChangeDuringRescue(|_: &Path| {
+            authority.set_dir_folds_for_test("box", true)
+        })),
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, CODE, "{}", refused.message);
+    assert!(
+        refused.message.contains("Nothing was changed"),
+        "{}",
+        refused.message
+    );
+    assert!(tree.join("box/old.txt").exists());
+    assert!(matches!(
+        inspect_intent(&control).unwrap(),
+        RestoreInspection::None
+    ));
+}
+
+/// The same on an unproven root (the old re-check ran on per-directory
+/// filesystems only): another spelling made while the rescue ran refuses
+/// before any intent is recorded.
+#[test]
+fn another_spelling_made_during_the_rescue_is_refused_before_any_intent_on_an_unproven_root() {
+    let (_scratch, tree, control) = scratch("rescue-unproven");
+    std::fs::write(tree.join("box/a.txt"), b"edited\n").unwrap();
+    let plan = one_file_plan("box/a.txt", b"restored\n", None);
+    let mut authority = per_directory_authority(&tree);
+    authority.per_dir_casefold = false;
+    authority.names = checkpoint_fs::NameSemantics {
+        may_fold_case: true,
+        ..checkpoint_fs::NameSemantics::default()
+    };
+    if authority.apfs_names().is_some() {
+        return;
+    }
+    let token = confirm_plan(&authority, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let refused = execute_restore_with(
+        &authority,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&ChangeDuringRescue(|root: &Path| {
+            std::fs::write(root.join("box/A.txt"), b"other\n").unwrap()
+        })),
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+        &RestoreContext::default(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, CODE, "{}", refused.message);
+    assert!(
+        refused.message.contains("Nothing was changed"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(std::fs::read(tree.join("box/a.txt")).unwrap(), b"edited\n");
+    assert!(matches!(
+        inspect_intent(&control).unwrap(),
+        RestoreInspection::None
+    ));
 }
