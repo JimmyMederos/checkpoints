@@ -34,7 +34,7 @@ interrupted name stays reserved.
 
 ## Limits
 
-This is a pre-release workflow on a local filesystem. Finish file writes before
+This is an early-release workflow on a local filesystem. Finish file writes before
 saving; capture reads current selected bytes but is not an atomic snapshot of
 files being edited concurrently. Inspect the reported policy and any skipped
 paths. A tree's `.ckptignore` takes precedence over the project's; an empty one
