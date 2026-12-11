@@ -88,7 +88,7 @@ pub(super) fn recover(
             ..Recovery::default()
         })
     };
-    let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
+    let no_intent = || {
         if !skip_unchanged {
             return Ok(None);
         }
@@ -99,7 +99,10 @@ pub(super) fn recover(
         {
             return Ok(uncertain());
         }
-        return Ok(Some(Recovery::default()));
+        Ok(Some(Recovery::default()))
+    };
+    let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
+        return no_intent();
     };
     let parsed = parse_json_bytes(&bytes)?;
     let malformed = || {
@@ -115,10 +118,18 @@ pub(super) fn recover(
     let forward = object(entry, "forward").ok_or_else(malformed)?;
     let named = object(forward, "heads").ok_or_else(malformed)?;
     let anchor = receipt.get("journal_tail").ok_or_else(malformed)?;
-    if entry.get("command").and_then(JsonValue::as_str) != Some("checkpoint")
-        || named.get(name).and_then(JsonValue::as_object).is_none()
-    {
+    if entry.get("command").and_then(JsonValue::as_str) != Some("checkpoint") {
         return Err(malformed());
+    }
+    match named.get(name) {
+        Some(JsonValue::Object(_)) => {}
+        // Where the volume folds case, opening `FOO`'s intent finds one that
+        // `foo` left. That head is gone, so its save has nothing to finish.
+        None if left_by_deleted_spelling(root, named, name)? => {
+            root.remove_entry(rel)?;
+            return no_intent();
+        }
+        _ => return Err(malformed()),
     }
 
     let names: Vec<_> = named.keys().collect();
@@ -204,6 +215,35 @@ pub(super) fn recover(
             format!("repaired the save journal for head {name:?} at {tip}."),
         )],
     }))
+}
+
+/// True when the file found at `name`'s intent path is really spelled for a
+/// head that differs from `name` only by case, the intent is that head's, and
+/// that head no longer exists.
+fn left_by_deleted_spelling(
+    root: &PlatformRootedDir,
+    named: &JsonObject,
+    name: &str,
+) -> Result<bool, CheckpointError> {
+    let lists = |dir: &str, file: &str| -> Result<bool, CheckpointError> {
+        Ok(root
+            .read_dir(dir)?
+            .is_some_and(|entries| entries.iter().any(|entry| entry.name == file)))
+    };
+    // Head names are ASCII (`assert_head_name`).
+    for other in named.keys() {
+        if other == name || !other.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let file = head_filename(other)?;
+        if lists("journal-pending", &file)?
+            && !lists("journal-pending", &head_filename(name)?)?
+            && !lists("heads", &file)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn matches_entry(row: &JsonObject, entry: &JsonObject) -> Result<bool, CheckpointError> {

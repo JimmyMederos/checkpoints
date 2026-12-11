@@ -104,7 +104,7 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     else {
         return Err(refusal(
             "cli/usage",
-            "the holder-scan helper path must be absolute and use only letters, digits, `/`, `.`, `_` and `-`; set CKPT_HOLDER_SCAN to such a path or unset it",
+            "the holder-scan helper path must be the absolute path of one file and use only letters, digits, `/`, `.`, `_` and `-`; set CKPT_HOLDER_SCAN to such a path or unset it",
             JsonObject::from([(
                 "path",
                 JsonValue::from(helper_path.to_string_lossy().into_owned()),
@@ -209,12 +209,16 @@ fn is_safe_sudoers_account(name: &str) -> bool {
 }
 
 /// An absolute path made only of characters that need no escaping in a
-/// sudoers command field, for classic sudo and sudo-rs alike.
+/// sudoers command field, for classic sudo and sudo-rs alike. It must name
+/// one file: sudoers reads a command that ends in `/` as every program in
+/// that directory, so an empty, `.` or `..` component is refused.
 fn is_plain_sudoers_path(path: &str) -> bool {
-    path.starts_with('/')
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    path.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/')
+            .all(|component| !matches!(component, "" | "." | ".."))
+    }) && path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
 }
 
 fn sudoers_rule(name: &str, uid: u32, helper: &str) -> String {
@@ -461,6 +465,12 @@ mod sudoers_tests {
             "/opt/a*/ckpt-holder-scan",
             "/opt/caf\u{e9}/ckpt-holder-scan",
             "",
+            "/",
+            "/usr/local/bin/",
+            "/usr/local//ckpt-holder-scan",
+            "/usr/local/bin/.",
+            "/usr/local/bin/..",
+            "/opt/../usr/bin/ckpt-holder-scan",
         ] {
             assert!(!is_plain_sudoers_path(unsafe_path), "{unsafe_path}");
         }

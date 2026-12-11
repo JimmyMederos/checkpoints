@@ -787,3 +787,63 @@ fn a_save_with_changed_files_repairs_the_pending_row_before_its_own() {
     );
     assert!(!pending_intent_exists(&store));
 }
+
+#[test]
+fn a_deleted_heads_pending_intent_does_not_block_its_other_spelling() {
+    let store = Store::new("pending-other-spelling");
+    let publisher = store.publisher();
+    let heads = HeadStore::new(&publisher);
+    let first = checkpoint(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
+    let id = first.record.id().as_str().to_string();
+
+    // What a killed `save` onto `foo` leaves behind.
+    let options = || crate::heads::CreateOptions {
+        promoted: false,
+        forked_from: None,
+        rescue: false,
+    };
+    heads.create("foo", &id, &options()).unwrap();
+    let named = |value| JsonValue::Object(JsonObject::from([("foo", value)]));
+    let side = |value| {
+        JsonValue::Object(JsonObject::from([
+            ("heads", named(value)),
+            ("current", JsonValue::from(HEAD)),
+        ]))
+    };
+    let head = JsonObject::from([("checkpoint_id", JsonValue::from(id.as_str()))]);
+    let receipt = JsonObject::from([
+        (
+            "entry",
+            JsonValue::Object(JsonObject::from([
+                ("command", JsonValue::from("checkpoint")),
+                ("inverse", side(JsonValue::Null)),
+                ("forward", side(JsonValue::Object(head))),
+            ])),
+        ),
+        ("request", JsonValue::Null),
+        ("journal_tail", JsonValue::Null),
+    ]);
+    let receipt = checkpoint_format::canonical_bytes(&JsonValue::Object(receipt)).unwrap();
+    let intent = store.root.join("journal-pending").join("foo.json");
+    let upper = intent.with_file_name("FOO.json");
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    crate::delete_head(&publisher, || FIXED_MS, "foo", true).unwrap();
+    heads.create("FOO", &id, &options()).unwrap();
+
+    let mut other = args();
+    other.head = Some("FOO");
+    other.lanes.push(("state".into(), JsonValue::Int(3)));
+    let save = || checkpoint(&publisher, "project", "root", || FIXED_MS, &other);
+
+    // An intent filed under this very name is damaged if it records another.
+    std::fs::write(&upper, &receipt).unwrap();
+    assert_eq!(save().unwrap_err().code, "save/bad-journal-intent");
+    assert!(upper.exists());
+    std::fs::remove_file(&upper).unwrap();
+
+    // Where the volume folds case, `FOO` finds the intent `foo` left.
+    std::fs::write(&intent, &receipt).unwrap();
+    let folds = upper.exists();
+    assert_ne!(save().unwrap().record.id().as_str(), id);
+    assert_eq!(intent.exists(), !folds);
+}
