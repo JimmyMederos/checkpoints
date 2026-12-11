@@ -810,4 +810,25 @@ fn verify_separates_unknown_schemas_from_damage_and_success() {
             .and_then(JsonValue::as_str),
         Some("verify/unknown-store-schema")
     );
+
+    // A config the system will not open is not evidence of damage.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(&config_path, mode(0o000)).unwrap();
+        // Root reads it anyway.
+        let readable = std::fs::read(&config_path).is_ok();
+        let verify = fixture.run(&["verify", "--json"]);
+        std::fs::set_permissions(&config_path, mode(0o644)).unwrap();
+        assert_eq!(verify.code, 3, "{}{}", verify.stdout, verify.stderr);
+        if !readable {
+            let error = checkpoint_format::parse_json(&verify.stdout).unwrap();
+            let error = error.as_object().unwrap();
+            assert_eq!(
+                error.get("code").and_then(JsonValue::as_str),
+                Some("verify/store-unreadable")
+            );
+        }
+    }
 }

@@ -148,7 +148,9 @@ function Install-Ckpt {
     $dir = if ($env:CKPT_INSTALL_DIR) { $env:CKPT_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\ckpt\bin' }
 
     # Only an x86-64 build is published; Windows 11 on Arm runs it emulated.
-    $arch = $env:PROCESSOR_ARCHITECTURE
+    # A 32-bit PowerShell names its own processor there and the machine's in
+    # PROCESSOR_ARCHITEW6432.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64' -and $arch -ne 'ARM64') {
         throw "ckpt install: no release build for the $arch processor; build from source (README, Install)"
     }

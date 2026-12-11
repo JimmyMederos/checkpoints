@@ -88,7 +88,7 @@ pub(super) fn recover(
             ..Recovery::default()
         })
     };
-    let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
+    let no_intent = || {
         if !skip_unchanged {
             return Ok(None);
         }
@@ -99,7 +99,10 @@ pub(super) fn recover(
         {
             return Ok(uncertain());
         }
-        return Ok(Some(Recovery::default()));
+        Ok(Some(Recovery::default()))
+    };
+    let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
+        return no_intent();
     };
     let parsed = parse_json_bytes(&bytes)?;
     let malformed = || {
@@ -115,10 +118,20 @@ pub(super) fn recover(
     let forward = object(entry, "forward").ok_or_else(malformed)?;
     let named = object(forward, "heads").ok_or_else(malformed)?;
     let anchor = receipt.get("journal_tail").ok_or_else(malformed)?;
-    if entry.get("command").and_then(JsonValue::as_str) != Some("checkpoint")
-        || named.get(name).and_then(JsonValue::as_object).is_none()
-    {
+    if entry.get("command").and_then(JsonValue::as_str) != Some("checkpoint") {
         return Err(malformed());
+    }
+    match named.get(name) {
+        Some(JsonValue::Object(_)) => {}
+        // On a volume that folds case, the file found is the intent of a head
+        // spelled differently (`foo` for `FOO`). Both names share one head
+        // file and `name` is the one that is live, so that head is deleted
+        // and its save has nothing left to finish.
+        None if heads.folds_head_case() => {
+            root.remove_entry(rel)?;
+            return no_intent();
+        }
+        _ => return Err(malformed()),
     }
 
     let names: Vec<_> = named.keys().collect();

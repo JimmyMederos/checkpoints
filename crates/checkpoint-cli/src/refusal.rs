@@ -38,9 +38,10 @@ const USAGE_CODES: [&str; 5] = [
 /// the answer decides whether anything may be deleted.
 /// (The workspace crate owns the `ws/` ones and the integrity crate the
 /// `prove/` one, so a verdict and an exit code can never disagree.)
-const CANNOT_TELL_CODES: [&str; 3] = [
+const CANNOT_TELL_CODES: [&str; 4] = [
     "files/mount-table-unreadable",
     "store/config-unreadable",
+    "verify/store-unreadable",
     "verify/unknown-store-schema",
 ];
 

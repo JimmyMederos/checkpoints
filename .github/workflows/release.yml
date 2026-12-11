@@ -93,10 +93,14 @@ jobs:
           cargo build --locked --profile dist --target "$TARGET" $packages
       # Windows runners have no `strings`. The same sources and profile are
       # checked on the other four.
-      - name: No test seams in the shipped binary
+      - name: No test seams in the shipped binaries
         if: runner.os != 'Windows'
         shell: bash
-        run: scripts/check-dist-no-test-seams.sh "target/$TARGET/dist/ckpt"
+        run: |
+          dist="target/$TARGET/dist"
+          set -- "$dist/ckpt" "$dist/checkpoint-recover"
+          if [ "$RUNNER_OS" = Linux ]; then set -- "$@" "$dist/ckpt-holder-scan"; fi
+          scripts/check-dist-no-test-seams.sh "$@"
       - name: Smoke test
         shell: bash
         run: |
@@ -379,5 +383,9 @@ jobs:
           cd release
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
+          # A version with a suffix (0.2.0-rc.1) must not become the release
+          # the installers' `latest` link points at.
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "ckpt $VERSION" --generate-notes --verify-tag -- *
+            --title "ckpt $VERSION" --generate-notes --verify-tag "${prerelease[@]}" -- *

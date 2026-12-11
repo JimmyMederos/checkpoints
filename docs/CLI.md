@@ -39,7 +39,7 @@ Exit 2, a usage error: `cli/usage`, `cli/flag-missing-value`,
 
 <!-- exit-codes: 3 -->
 Exit 3 covers `files/mount-table-unreadable`, `store/config-unreadable`,
-`verify/unknown-store-schema`, `prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
+`verify/store-unreadable`, `verify/unknown-store-schema`, `prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
 `ws/marker-unreadable`, `ws/path-unreadable`, `ws/policy-unreadable`.
 <!-- /exit-codes -->
 
@@ -659,8 +659,10 @@ nothing it writes can end up under an old reading.
 ## Corrupt or missing `store.json`
 
 Inside an existing `.checkpoints`, a missing or malformed `store.json` makes
-`verify` refuse `verify/damaged-store-config` (exit 1). Other verbs refuse
-`store/config-unreadable` (exit 3). The refusal identifies the file. Restore
+`verify` refuse `verify/damaged-store-config` (exit 1). If the system will not
+let `ckpt` read the store (permission denied, an I/O error), `verify` refuses
+`verify/store-unreadable` (exit 3) instead. For a missing or malformed file, other
+verbs refuse `store/config-unreadable` (exit 3). The refusal identifies the file. Restore
 it from a backup or another copy of the store. `init` writes a new config over a store
 directory that holds nothing but what a half-finished `init` of its own leaves
 (the working directories empty, scratch files in `tmp/`, its own lock files).
