@@ -76,7 +76,8 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::graph::DEFAULT_GRAPH_BUDGET_BYTES;
 use checkpoint_integrity::prove::{prove_checkpoint, render_prove, NOT_PROVED, PROVE_CANNOT_TELL};
 use checkpoint_integrity::verify::{
-    render_verify, verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_UNKNOWN_SCHEMA,
+    render_verify, verify_store, CANNOT_TELL_CODES as IO_CANNOT_TELL_CODES, VERIFY_CANNOT_TELL,
+    VERIFY_DAMAGED, VERIFY_UNKNOWN_SCHEMA,
 };
 use checkpoint_integrity::KeyProvider;
 
@@ -147,7 +148,15 @@ fn verify_error(error: CliError) -> CliError {
             error.code = match error.code {
                 // The system would not let ckpt read the store, which says
                 // nothing about its bytes. The errno stays in the detail.
-                _ if error.kind == ErrorKind::Io => "verify/store-unreadable",
+                _ if error.kind == ErrorKind::Io
+                    && error
+                        .detail
+                        .get("code")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|errno| IO_CANNOT_TELL_CODES.contains(&errno)) =>
+                {
+                    "verify/store-unreadable"
+                }
                 "store/unknown-schema-major" => "verify/unknown-store-schema",
                 "store/config-unreadable" => "verify/damaged-store-config",
                 code => code,

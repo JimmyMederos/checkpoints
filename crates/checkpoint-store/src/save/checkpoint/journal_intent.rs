@@ -123,11 +123,9 @@ pub(super) fn recover(
     }
     match named.get(name) {
         Some(JsonValue::Object(_)) => {}
-        // On a volume that folds case, the file found is the intent of a head
-        // spelled differently (`foo` for `FOO`). Both names share one head
-        // file and `name` is the one that is live, so that head is deleted
-        // and its save has nothing left to finish.
-        None if heads.folds_head_case() => {
+        // Where the volume folds case, opening `FOO`'s intent finds one that
+        // `foo` left. That head is gone, so its save has nothing to finish.
+        None if left_by_deleted_spelling(root, named, name)? => {
             root.remove_entry(rel)?;
             return no_intent();
         }
@@ -217,6 +215,35 @@ pub(super) fn recover(
             format!("repaired the save journal for head {name:?} at {tip}."),
         )],
     }))
+}
+
+/// True when the file found at `name`'s intent path is really spelled for a
+/// head that differs from `name` only by case, the intent is that head's, and
+/// that head no longer exists.
+fn left_by_deleted_spelling(
+    root: &PlatformRootedDir,
+    named: &JsonObject,
+    name: &str,
+) -> Result<bool, CheckpointError> {
+    let lists = |dir: &str, file: &str| -> Result<bool, CheckpointError> {
+        Ok(root
+            .read_dir(dir)?
+            .is_some_and(|entries| entries.iter().any(|entry| entry.name == file)))
+    };
+    // Head names are ASCII (`assert_head_name`).
+    for other in named.keys() {
+        if other == name || !other.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let file = head_filename(other)?;
+        if lists("journal-pending", &file)?
+            && !lists("journal-pending", &head_filename(name)?)?
+            && !lists("heads", &file)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn matches_entry(row: &JsonObject, entry: &JsonObject) -> Result<bool, CheckpointError> {

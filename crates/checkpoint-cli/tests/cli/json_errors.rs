@@ -830,5 +830,12 @@ fn verify_separates_unknown_schemas_from_damage_and_success() {
                 Some("verify/store-unreadable")
             );
         }
+
+        // A file where the store belongs is damage, not a failed look.
+        let moved = store.with_extension("moved");
+        std::fs::rename(&store, &moved).unwrap();
+        std::fs::write(&store, "").unwrap();
+        let verify = fixture.run(&["verify", "--json"]);
+        assert_eq!(verify.code, 1, "{}{}", verify.stdout, verify.stderr);
     }
 }

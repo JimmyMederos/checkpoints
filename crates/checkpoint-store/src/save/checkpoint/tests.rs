@@ -793,7 +793,6 @@ fn a_deleted_heads_pending_intent_does_not_block_its_other_spelling() {
     let store = Store::new("pending-other-spelling");
     let publisher = store.publisher();
     let heads = HeadStore::new(&publisher);
-    let folds = heads.folds_head_case();
     let first = checkpoint(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
     let id = first.record.id().as_str().to_string();
 
@@ -824,21 +823,27 @@ fn a_deleted_heads_pending_intent_does_not_block_its_other_spelling() {
         ("request", JsonValue::Null),
         ("journal_tail", JsonValue::Null),
     ]);
+    let receipt = checkpoint_format::canonical_bytes(&JsonValue::Object(receipt)).unwrap();
     let intent = store.root.join("journal-pending").join("foo.json");
+    let upper = intent.with_file_name("FOO.json");
     std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
-    std::fs::write(
-        &intent,
-        checkpoint_format::canonical_bytes(&JsonValue::Object(receipt)).unwrap(),
-    )
-    .unwrap();
     crate::delete_head(&publisher, || FIXED_MS, "foo", true).unwrap();
     heads.create("FOO", &id, &options()).unwrap();
 
-    // Where the volume folds case, `FOO` finds the intent `foo` left.
     let mut other = args();
     other.head = Some("FOO");
     other.lanes.push(("state".into(), JsonValue::Int(3)));
-    let saved = checkpoint(&publisher, "project", "root", || FIXED_MS, &other).unwrap();
-    assert_ne!(saved.record.id().as_str(), id);
+    let save = || checkpoint(&publisher, "project", "root", || FIXED_MS, &other);
+
+    // An intent filed under this very name is damaged if it records another.
+    std::fs::write(&upper, &receipt).unwrap();
+    assert_eq!(save().unwrap_err().code, "save/bad-journal-intent");
+    assert!(upper.exists());
+    std::fs::remove_file(&upper).unwrap();
+
+    // Where the volume folds case, `FOO` finds the intent `foo` left.
+    std::fs::write(&intent, &receipt).unwrap();
+    let folds = upper.exists();
+    assert_ne!(save().unwrap().record.id().as_str(), id);
     assert_eq!(intent.exists(), !folds);
 }
