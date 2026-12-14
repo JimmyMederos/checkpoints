@@ -1,4 +1,4 @@
-//! One way to ask whether two paths name one place (docs/HAZARDS.md W29).
+//! One way to ask whether two paths name one place (docs/HAZARDS.md W31).
 //!
 //! On Windows `std::fs::canonicalize` returns the verbatim form
 //! (`\\?\C:\x`), the long name of every 8.3 alias, and each name in the case

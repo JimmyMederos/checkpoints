@@ -117,6 +117,25 @@ service signs in, that account can rename or delete the new tree while `ws
 new` writes it, until ckpt makes its staging folder private (HAZARDS W28). On
 such a machine, put workspaces under your user profile.
 
+`ws new` on Windows also needs its parent folder (or, for the default
+`<project>.ws` folder it creates, that folder's parent) to be:
+
+- on a local, fixed NTFS volume, not a network share, a removable disk, or a
+  ReFS, FAT or exFAT volume (`ws/new-volume-unsupported`, which also covers a
+  volume ckpt cannot read these facts from);
+- not a case-sensitive folder (`fsutil file setCaseSensitiveInfo`): a folder
+  made in one is case-sensitive too, and the workspace verbs assume NTFS's
+  case-insensitive names (`ws/new-case-sensitive`);
+- not inside a folder a cloud sync client keeps, such as OneDrive
+  (`ws/new-cloud-sync`): the client would upload what the workspace writes,
+  delete in the cloud what a later reclaim removes, and download what a rescue
+  reads. ckpt asks the cloud filter, and looks at the folder and every folder
+  above it for a cloud file's reparse tag or attributes (offline, pinned,
+  unpinned, recall on open or on data access).
+
+`save` and `diff` do not apply these rules: they read a OneDrive folder as
+any other.
+
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
 `lock/timeout`. The message is one sentence naming the holder (pid and host);

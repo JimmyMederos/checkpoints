@@ -1,4 +1,4 @@
-//! Paths compared as the filesystem compares them (docs/HAZARDS.md W29).
+//! Paths compared as the filesystem compares them (docs/HAZARDS.md W31).
 //!
 //! Three comparisons read a path through `std::fs::canonicalize` and
 //! compared the answer, byte for byte, with a path the registry recorded. On

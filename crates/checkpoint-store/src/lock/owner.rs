@@ -242,13 +242,13 @@ fn seconds_to_boot_ms(seconds: &str) -> Option<i64> {
     (seconds > 0).then_some(seconds)?.checked_mul(1000)
 }
 
+/// The kernel's own record of this boot's start (B10): the same number for
+/// every process of one boot, where `now - uptime` wobbled by the timer's
+/// granularity. Stamps written by earlier versions hold that estimate; the
+/// same-boot tolerance below still covers them.
 #[cfg(windows)]
 fn boot_time_ms() -> Option<i64> {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    let uptime = Duration::from_millis(checkpoint_fs::windows_uptime_ms());
-    let boot = SystemTime::now().checked_sub(uptime)?;
-    i64::try_from(boot.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+    checkpoint_fs::windows_boot_time_ms()
 }
 
 fn normalize_uuid(id: &str) -> Option<String> {
@@ -401,9 +401,10 @@ fn windows_owner_boot(
     recorded_boot: Option<i64>,
     current_boot: Option<i64>,
 ) -> OwnerBoot {
-    // Uptime-derived estimates include the system timer's granularity and
-    // the time between reading the clock and uptime. Small differences can
-    // occur within one boot. Missing evidence or a clock shift fails closed.
+    // Stamps from earlier versions hold an uptime-derived estimate, which
+    // includes the system timer's granularity and the time between reading
+    // the clock and uptime, so small differences occur within one boot.
+    // Missing evidence or a clock shift fails closed.
     const SAME_BOOT_TOLERANCE_MS: u64 = 250;
     let (Some(theirs), Some(ours)) = (recorded_boot, current_boot) else {
         return OwnerBoot::Unverified;
@@ -632,8 +633,9 @@ pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
         {
             return false;
         }
-        // Even with prior-boot evidence, keep the process check. The
-        // uptime-derived estimate can shift if the wall clock changes.
+        // Even with prior-boot evidence, keep the process check: a stamp
+        // from an earlier version holds an uptime-derived estimate, which
+        // can shift if the wall clock changes.
     }
     match probe_process(pid) {
         Probe::Absent => true,

@@ -765,6 +765,8 @@ mod replace_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 mod tree;
+#[cfg(windows)]
+mod windows;
 
 pub use fresh::{FreshDir, FreshTree};
 pub use lock::LockOpen;

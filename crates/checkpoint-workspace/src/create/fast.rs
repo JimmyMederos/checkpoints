@@ -386,7 +386,7 @@ pub(super) fn stage(
                 ))
             }
         }
-        refuse_unsafe_parent(&parent_path)?;
+        admit_parent(&parent_path)?;
     }
     let mut laps = Laps::new();
     let parent = PlatformRootedDir::open(&parent_path)?;

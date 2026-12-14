@@ -531,9 +531,9 @@ pub(super) fn plan_target(
     #[cfg(not(target_os = "macos"))]
     {
         if make_parent {
-            refuse_unsafe_parent(parent.parent().unwrap_or(&parent))?;
+            admit_parent(parent.parent().unwrap_or(&parent))?;
         } else {
-            refuse_unsafe_parent(&parent)?;
+            admit_parent(&parent)?;
         }
     }
     let store_real = plain_or_refuse(request.store.clone(), "the store")?;

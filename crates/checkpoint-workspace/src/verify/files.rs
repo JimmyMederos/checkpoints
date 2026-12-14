@@ -112,7 +112,11 @@ fn dir_identity(meta: &std::fs::Metadata) -> Option<Vec<i128>> {
 #[cfg(target_os = "macos")]
 fn dir_identity(dir: &PlatformRootedDir) -> Vec<i128> {
     let id = dir.identity();
-    vec![i128::from(id.device), i128::from(id.inode)]
+    // A macOS inode number is 64 bits, so it always fits.
+    vec![
+        i128::from(id.device),
+        i128::try_from(id.inode).unwrap_or(i128::MIN),
+    ]
 }
 
 /// Every directory holding one of `paths` (`""` is the root), with its

@@ -1,7 +1,7 @@
 //! Every raw `canonicalize` in the workspace and CLI sources either goes
 //! through `checkpoint_fs::ntfs::real_path` (plain on Windows, compared with
 //! `same_path` / `path_within`) or says why not in a `real-path:` comment on
-//! the line or just above it (docs/HAZARDS.md W29). On Windows the raw call
+//! the line or just above it (docs/HAZARDS.md W31). On Windows the raw call
 //! answers `\\?\C:\...`, in the case and long names found on disk; comparing
 //! that with a recorded or typed path byte for byte missed a store inside a
 //! tree, and refused every git tree as a subdirectory of itself.

@@ -108,3 +108,39 @@ pub fn windows_uptime_ms() -> u64 {
     // SAFETY: GetTickCount64 takes no arguments and reads the system timer.
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
+
+/// FILETIME ticks (100 ns) between 1601-01-01 and 1970-01-01.
+const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+/// When this boot started, as the kernel keeps it
+/// (`SystemTimeOfDayInformation.BootTime`): FILETIME ticks, 100 ns since
+/// 1601 UTC. Read, not derived: `now - uptime` moves by the timer's
+/// granularity and the time between its two reads, so two processes of one
+/// boot could disagree; this is the same number for every reader of one
+/// boot. `None` when the query fails or answers nothing plausible.
+pub fn windows_boot_time() -> Option<i64> {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemTimeOfDayInformation,
+    };
+    // SYSTEM_TIMEOFDAY_INFORMATION: BootTime, CurrentTime (i64 each),
+    // TimeZoneBias (i64), TimeZoneId, Reserved (u32 each), BootTimeBias,
+    // SleepTimeBias (u64 each): 48 bytes.
+    let mut info = [0i64; 6];
+    let mut written = 0u32;
+    // SAFETY: `info` is a live, aligned 48-byte out-buffer of the size passed.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemTimeOfDayInformation,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info) as u32,
+            &mut written,
+        )
+    };
+    let (boot, now) = (info[0], info[1]);
+    (status >= 0 && written >= 16 && boot > UNIX_EPOCH_TICKS && boot <= now).then_some(boot)
+}
+
+/// [`windows_boot_time`] in milliseconds since the Unix epoch.
+pub fn windows_boot_time_ms() -> Option<i64> {
+    windows_boot_time().map(|ticks| (ticks - UNIX_EPOCH_TICKS) / 10_000)
+}

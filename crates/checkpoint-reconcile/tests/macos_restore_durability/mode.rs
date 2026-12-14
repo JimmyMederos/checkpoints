@@ -8,7 +8,7 @@ fn file_id(path: &Path) -> HandleIdentity {
     let metadata = fs::metadata(path).unwrap();
     HandleIdentity {
         device: metadata.dev(),
-        inode: metadata.ino(),
+        inode: u128::from(metadata.ino()),
     }
 }
 
