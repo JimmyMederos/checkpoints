@@ -113,10 +113,34 @@ fn write_file(path: &Path, text: &[u8]) -> Result<(), String> {
         .map_err(|e| fail("writing", path, e))
 }
 
+/// Flush a directory's entries, best effort (git's own files are not synced
+/// either). On Windows `File::open` cannot open a directory (it needs
+/// `FILE_FLAG_BACKUP_SEMANTICS`) and NTFS flushes a directory only through a
+/// handle with write access to it (`FILE_ADD_FILE`), so the plain open
+/// skipped the flush every time (HAZARDS W30).
 fn sync_dir(path: &Path) {
-    if let Ok(dir) = std::fs::File::open(path) {
+    if let Ok(dir) = open_dir_for_sync(path) {
         let _ = dir.sync_all();
     }
+}
+
+#[cfg(not(windows))]
+fn open_dir_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(windows)]
+fn open_dir_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SHARE_ALL: u32 = 0x7;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 /// Remove P whole. P is private: git never reads it, and nothing in it was
@@ -152,6 +176,9 @@ pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String
         .open_child_root_no_xdev(name)
         .map_err(|e| e.message)?;
     crate::reclaim::delete::remove_contents(&dir, &mut |_| {}).map_err(|e| e.message)?;
+    // Windows refuses to delete a directory while this process still holds
+    // a handle to it without delete sharing; never hold it across.
+    drop(dir);
     staging
         .remove_empty_dir_no_xdev(name)
         .map_err(|e| e.message)
@@ -679,6 +706,27 @@ pub(crate) fn exclude_marker(common: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// W30: the directory flush really runs (on Windows the plain open
+    /// failed, so it never did), read-only directory included.
+    #[test]
+    fn a_directory_is_opened_for_its_flush_and_flushed() {
+        let dir = std::env::temp_dir().join(format!("ckpt-admin-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        open_dir_for_sync(&dir).unwrap().sync_all().unwrap();
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&dir, permissions.clone()).unwrap();
+            let flushed = open_dir_for_sync(&dir).and_then(|d| d.sync_all());
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&dir, permissions).unwrap();
+            flushed.unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     struct Repo {
         base: PathBuf,

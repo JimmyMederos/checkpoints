@@ -33,10 +33,14 @@ use checkpoint_fs::{ByteBudget, EntryKind, PublishOptions, SymlinkOutcome, WinRo
 mod support;
 use support::TempDir;
 
+#[path = "windows_leg/bind_links.rs"]
+mod bind_links;
 #[path = "windows_leg/containment.rs"]
 mod containment;
 #[path = "windows_leg/names.rs"]
 mod names;
+#[path = "windows_leg/parent_acl.rs"]
+mod parent_acl;
 #[path = "windows_leg/sharing.rs"]
 mod sharing;
 /// Create a fixture symlink, or report the win32 privilege limit LOUDLY.

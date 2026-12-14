@@ -825,6 +825,8 @@ fn remove_into(
 
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 /// The accounting: the delete removes only what the verified walk saw,
 /// unchanged, and what is ignored or approved on purpose. Every case here

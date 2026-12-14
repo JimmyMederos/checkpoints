@@ -82,6 +82,34 @@ and `restore-files` still refuse ignored links. `take` refuses when its
 selection includes the link or a path beneath it. A whole-tree selection
 uses `take main --yes -- .`. See "Windows" in HAZARDS.md.
 
+On Windows a bind link (Windows 11 24H2, made by an administrator with
+`CreateBindLink`) shows another directory or file under a name in the tree;
+it is not a reparse point. ckpt treats one as it treats a mount point
+(HAZARDS W26):
+
+- `save` names it in `files/mount-point-skipped` and reads nothing behind it,
+  for a directory and for a single file alike.
+- A restore (`load`, `restore-files`, `take`) that would write or delete
+  there refuses `fs/mount-boundary` before changing anything.
+- `gc` keeps a stale staging file in the store's `tmp/` that is one, and says
+  so.
+- A project or store directory that is itself a bind link is refused. A path
+  that only passes through one above the directory is accepted, as a path
+  through a junction is.
+- `ws status` lists one under `mounts` and does not count its bytes.
+
+Every entry ckpt opens is checked against its directory's own names, so a
+volume that cannot list an entry's names (FAT, exFAT, some network shares)
+refuses `fs/mount-guard-unavailable`: ckpt supports NTFS on Windows.
+
+`ws new` on Windows refuses `ws/new-parent-unsafe` when the parent folder's
+owner, or an access entry on the folder itself, lets someone other than you,
+the Administrators group or the system delete or rename its entries, or change
+who may (delete-subfolders-and-files, change permissions, take ownership or
+full control). The message names who and the `icacls` command that shows it.
+`Modify` given to Authenticated Users or Users, the default on a secondary
+drive and in folders at the root of `C:`, is accepted (HAZARDS W28).
+
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
 `lock/timeout`. The message is one sentence naming the holder (pid and host);

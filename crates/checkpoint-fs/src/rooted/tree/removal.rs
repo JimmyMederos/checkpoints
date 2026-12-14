@@ -515,7 +515,7 @@ impl<D: DirHandle> RootedDir<D> {
                 if meta.kind == EntryKind::Dir {
                     return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
                 }
-                dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+                dir.remove_file(name).map_err(|e| unlink_err(e, rel))
             }
             Err(e) if is_absent(&e) => Ok(()), // gone since verdict (R3)
             Err(e) => Err(io_err(e, "inspect", rel)),
@@ -543,7 +543,7 @@ impl<D: DirHandle> RootedDir<D> {
                 if meta.kind == EntryKind::Dir {
                     return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
                 }
-                dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+                dir.remove_file(name).map_err(|e| unlink_err(e, rel))
             }
             Err(e) if is_absent(&e) => Ok(()),
             Err(e) => Err(io_err(e, "inspect", rel)),
@@ -741,6 +741,19 @@ fn remove_in_place_checked<D: DirHandle>(
                 .map_err(|e| io_err(e, "unlink", rel))
         }
     }
+}
+
+/// A failed unlink of an entry the lstat called a file or link. The backend
+/// looks at the entry it opened and refuses a directory with the
+/// wrong-container code (Windows: a junction is unlinked as a link, a real
+/// directory or a cloud placeholder directory is refused), which is the
+/// typed mismatch here.
+fn unlink_err(e: io::Error, rel: &str) -> CheckpointError {
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(crate::backend::windows_impl::ERROR_DIRECTORY) {
+        return type_mismatch(rel, "file or symlink to unlink", "directory");
+    }
+    io_err(e, "unlink", rel)
 }
 
 /// Unlink `(dir, name)` after confirming no-follow that it still denotes

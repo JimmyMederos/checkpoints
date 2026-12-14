@@ -1,0 +1,192 @@
+//! HAZARDS W26: a bind link (Windows 11 24H2) is not a reparse point, so
+//! `OBJ_DONT_REPARSE` does not refuse it. The backend checks every entry it
+//! opens by name, and the root, against the held directory's own names: a
+//! crossing is `fs/mount-boundary`, and nothing behind it is read, written
+//! or deleted. W27: a junction is unlinked as a link.
+//!
+//! The bind-link legs need an elevated token (the CI runner has one); without
+//! one they print SKIP-LOUD, which the CI log check refuses.
+
+use super::support::bindlink::bind_or_skip;
+use super::{ByteBudget, PublishOptions, TempDir, WinRootedDir};
+
+fn tree(tmp: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = tmp.path().join("root");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(root.join("own")).unwrap();
+    std::fs::write(root.join("own").join("a.txt"), b"own").unwrap();
+    std::fs::create_dir_all(outside.join("sub")).unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"OUTSIDE").unwrap();
+    std::fs::write(outside.join("sub").join("deep.txt"), b"DEEP").unwrap();
+    (root, outside)
+}
+
+fn outside_intact(outside: &std::path::Path) {
+    assert_eq!(
+        std::fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"OUTSIDE"
+    );
+    assert_eq!(
+        std::fs::read(outside.join("sub").join("deep.txt")).unwrap(),
+        b"DEEP"
+    );
+}
+
+#[test]
+fn a_directory_bind_link_is_a_mount_boundary_and_nothing_behind_it_is_touched() {
+    for merged in [false, true] {
+        let tmp = TempDir::new("bindlink-dir");
+        let (root, outside) = tree(&tmp);
+        std::fs::create_dir(root.join("bl")).unwrap();
+        let Some(_link) = bind_or_skip(&root.join("bl"), &outside, merged) else {
+            return;
+        };
+        // The plain view goes through: this is the crossing.
+        assert_eq!(
+            std::fs::read(root.join("bl").join("sentinel.txt")).unwrap(),
+            b"OUTSIDE"
+        );
+
+        let rooted = WinRootedDir::open(&root).unwrap();
+        // The tree's own entries, and a second hard link to one, still open.
+        std::fs::hard_link(
+            root.join("own").join("a.txt"),
+            root.join("own").join("b.txt"),
+        )
+        .unwrap();
+        for own in ["own/a.txt", "own/b.txt"] {
+            assert_eq!(
+                rooted
+                    .read_file_bounded(own, ByteBudget::FILES_CONTENT)
+                    .unwrap()
+                    .unwrap(),
+                b"own"
+            );
+        }
+        let codes = [
+            rooted.metadata("bl").map(drop).unwrap_err().code,
+            rooted.read_dir("bl").map(drop).unwrap_err().code,
+            rooted
+                .read_file_bounded("bl/sentinel.txt", ByteBudget::FILES_CONTENT)
+                .map(drop)
+                .unwrap_err()
+                .code,
+            rooted.remove_entry("bl/sentinel.txt").unwrap_err().code,
+            rooted
+                .remove_entry_no_xdev("bl/sub/deep.txt")
+                .unwrap_err()
+                .code,
+            rooted
+                .durable_write("bl/new.txt", b"x", PublishOptions::DURABLE)
+                .map(drop)
+                .unwrap_err()
+                .code,
+            rooted.open_child_root("bl").map(drop).unwrap_err().code,
+        ];
+        for code in codes {
+            assert_eq!(code, "fs/mount-boundary", "merged={merged}");
+        }
+        outside_intact(&outside);
+        assert!(!outside.join("new.txt").exists());
+    }
+}
+
+#[test]
+fn a_file_bind_link_is_a_mount_boundary_and_its_backing_file_is_untouched() {
+    let tmp = TempDir::new("bindlink-file");
+    let (root, outside) = tree(&tmp);
+    std::fs::write(root.join("virt.txt"), b"placeholder").unwrap();
+    let Some(_link) = bind_or_skip(&root.join("virt.txt"), &outside.join("sentinel.txt"), false)
+    else {
+        return;
+    };
+    assert_eq!(std::fs::read(root.join("virt.txt")).unwrap(), b"OUTSIDE");
+
+    let rooted = WinRootedDir::open(&root).unwrap();
+    for code in [
+        rooted.metadata("virt.txt").map(drop).unwrap_err().code,
+        rooted
+            .read_file_bounded("virt.txt", ByteBudget::FILES_CONTENT)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        rooted.remove_entry("virt.txt").unwrap_err().code,
+        rooted
+            .durable_write("virt.txt", b"overwritten", PublishOptions::DURABLE)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        rooted.chmod("virt.txt", 0o444).map(drop).unwrap_err().code,
+    ] {
+        assert_eq!(code, "fs/mount-boundary");
+    }
+    outside_intact(&outside);
+    assert!(!std::fs::metadata(outside.join("sentinel.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+}
+
+#[test]
+fn a_root_that_is_a_bind_link_is_refused_at_open() {
+    let tmp = TempDir::new("bindlink-root");
+    let (_, outside) = tree(&tmp);
+    let virtual_root = tmp.path().join("virtual-root");
+    std::fs::create_dir(&virtual_root).unwrap();
+    let Some(_link) = bind_or_skip(&virtual_root, &outside, false) else {
+        return;
+    };
+    let err = WinRootedDir::open(&virtual_root).err().expect("refused");
+    assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    // A root BELOW a bind link is that directory itself, as a root below a
+    // junction is (the root's path may pass through links; nothing below the
+    // root may): it opens, and it is the backing's own `sub`.
+    let below = WinRootedDir::open(&virtual_root.join("sub")).unwrap();
+    assert_eq!(
+        below
+            .read_file_bounded("deep.txt", ByteBudget::FILES_CONTENT)
+            .unwrap()
+            .unwrap(),
+        b"DEEP"
+    );
+    outside_intact(&outside);
+}
+
+/// The root check derives the parent from the opened handle: a volume's root
+/// directory (no parent) and a relative root open as before.
+#[test]
+fn a_volume_root_and_a_relative_root_still_open() {
+    let drive = std::env::temp_dir()
+        .components()
+        .next()
+        .map(|prefix| {
+            std::path::PathBuf::from(format!("{}\\", prefix.as_os_str().to_string_lossy()))
+        })
+        .unwrap();
+    WinRootedDir::open(&drive).unwrap();
+    WinRootedDir::open(std::path::Path::new(".")).unwrap();
+}
+
+/// W27: a junction is removed as the link it is (the open used to refuse it
+/// as a directory, so a failed `ws new`'s staging cleanup could not remove
+/// one), its target is untouched, and a real directory is still refused.
+#[test]
+fn a_junction_is_unlinked_as_a_link_and_a_directory_is_still_refused() {
+    let tmp = TempDir::new("junction-unlink");
+    let (root, outside) = tree(&tmp);
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(root.join("jn"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let rooted = WinRootedDir::open(&root).unwrap();
+    rooted.remove_entry("jn").unwrap();
+    assert!(std::fs::symlink_metadata(root.join("jn")).is_err());
+    outside_intact(&outside);
+
+    let err = rooted.remove_entry("own").unwrap_err();
+    assert_eq!(err.code, "fs/type-mismatch", "{}", err.message);
+    assert!(root.join("own").join("a.txt").exists());
+}

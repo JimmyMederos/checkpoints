@@ -44,7 +44,7 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 
 use super::{
-    check_component, mark_deleted, nt_err, nt_open, nt_open_shared, rename_handle,
+    check_component, mark_deleted, nt_err, nt_open, nt_open_reparse, nt_open_shared, rename_handle,
     set_readonly_on_handle, Reparse, WinDir, ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY,
     SHARE_ALL, STATUS_FILE_IS_A_DIRECTORY,
 };
@@ -80,7 +80,30 @@ pub(super) fn rename_impl(
         FILE_OPEN,
         FILE_SYNCHRONOUS_IO_NONALERT,
     )?;
+    if replace {
+        // The name to be replaced is never opened by the rename itself: a
+        // bind link there would take the replacement in its backing
+        // directory (I5). Look at it first; absent is fine.
+        match nt_open_reparse(
+            dest_dir.raw(),
+            to,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            Reparse::OpenTheLink,
+        ) {
+            Err(e) if is_name_crossing(&e) => return Err(e),
+            _ => {}
+        }
+    }
     rename_handle(&file, dest_dir, to, replace)
+}
+
+/// The no-crossing check's refusal (`crossing.rs`), as opposed to an
+/// ordinary open error.
+fn is_name_crossing(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<crate::backend::NameCrossing>())
 }
 
 pub(super) fn replace_verified(

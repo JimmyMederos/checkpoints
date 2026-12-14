@@ -11,7 +11,10 @@ WINDOWS = "crates/checkpoint-fs/src/windows_impl.rs"
 UNSAFE_COUNTS = {
     MACOS: 1,
     MACOS_MOUNTS: 1,
-    WINDOWS: 15,
+    WINDOWS: 12,
+    "crates/checkpoint-fs/src/windows_impl/acl.rs": 13,
+    "crates/checkpoint-fs/src/windows_impl/crossing.rs": 4,
+    "crates/checkpoint-fs/src/windows_impl/disposition.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
     "crates/checkpoint-fs/src/windows_impl/identity.rs": 2,
     "crates/checkpoint-fs/src/windows_impl/process.rs": 3,

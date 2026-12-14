@@ -29,10 +29,13 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         validate_reparse_tag(reparse_tag(&file)?)?;
     }
+    // A bind link AT the root (its virtual path is the root) is found only
+    // by comparing the root with its parent (I5).
+    super::crossing::check_root(&file)?;
     Ok(file)
 }
 
-fn reparse_tag(file: &File) -> io::Result<u32> {
+pub(super) fn reparse_tag(file: &File) -> io::Result<u32> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO {
         FileAttributes: 0,
         ReparseTag: 0,
@@ -53,12 +56,33 @@ fn reparse_tag(file: &File) -> io::Result<u32> {
     Ok(info.ReparseTag)
 }
 
-fn validate_reparse_tag(tag: u32) -> io::Result<()> {
-    // The SDK's IsReparseTagNameSurrogate tests this bit. A remaining
-    // surrogate represents another name. Cloud placeholders and other
-    // tags that describe the opened directory itself are allowed.
+/// The SDK's `IsReparseTagNameSurrogate`: the reparse point stands for
+/// another name (a junction, a symbolic link, a mount point), as opposed to
+/// a tag that describes the entry itself (a cloud placeholder, WOF, dedup).
+pub(super) fn is_name_surrogate(tag: u32) -> bool {
     const NAME_SURROGATE: u32 = 0x2000_0000;
-    if tag & NAME_SURROGATE != 0 {
+    tag & NAME_SURROGATE != 0
+}
+
+/// For an unlink of the entry `file` is opened on: a directory may only go
+/// as the link it is (a name surrogate: junction, symbolic link, mount
+/// point). A real directory, or one whose tag describes the directory itself
+/// (a cloud-files placeholder, WOF, dedup), is the wrong type.
+pub(super) fn refuse_a_directory_unless_a_link(file: &File) -> io::Result<()> {
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && (attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            || !is_name_surrogate(reparse_tag(file)?))
+    {
+        return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
+    }
+    Ok(())
+}
+
+fn validate_reparse_tag(tag: u32) -> io::Result<()> {
+    // A remaining surrogate represents another name. Cloud placeholders and
+    // other tags that describe the opened directory itself are allowed.
+    if is_name_surrogate(tag) {
         return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
     }
     Ok(())

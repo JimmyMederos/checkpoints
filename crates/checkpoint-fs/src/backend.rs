@@ -870,6 +870,34 @@ impl std::fmt::Display for PlatformGap {
 
 impl std::error::Error for PlatformGap {}
 
+/// A DISTINGUISHED marker error type for an entry reached under a name that
+/// is not its own (a Windows bind link): the error layer maps `Crossed` to
+/// `fs/mount-boundary` and `CannotTell` to `fs/mount-guard-unavailable`, the
+/// codes a mount crossing has on Linux and macOS.
+#[derive(Debug)]
+pub enum NameCrossing {
+    /// The entry opened is not the held directory's own entry of that name.
+    Crossed,
+    /// The filesystem could not answer, so it is not known.
+    CannotTell(String),
+}
+
+impl std::fmt::Display for NameCrossing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NameCrossing::Crossed => f.write_str(
+                "the name leads outside the directory (a bind link or another virtualized name)",
+            ),
+            NameCrossing::CannotTell(why) => write!(
+                f,
+                "cannot show that the name is the directory's own entry: {why}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NameCrossing {}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_nofollow_or_dir(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::IsADirectory
