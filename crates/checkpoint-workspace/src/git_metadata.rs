@@ -10,15 +10,28 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_gitread::{GitRepo, Limits};
 
 pub(crate) fn head(tree: &Path) -> Option<String> {
+    head_with(tree, false)
+}
+
+/// [`head`] in a repository that may borrow objects through
+/// `objects/info/alternates` (as `ws new` reads it; HEAD itself is never
+/// read from a borrowed store).
+pub(crate) fn head_following_alternates(tree: &Path) -> Option<String> {
+    head_with(tree, true)
+}
+
+fn head_with(tree: &Path, follow_alternates: bool) -> Option<String> {
     let root = PlatformRootedDir::open(tree).ok()?;
-    let repo = GitRepo::open(
-        &root,
-        Limits {
-            time: Duration::from_millis(250),
-            memory: 8 * 1024 * 1024,
-            ..Limits::default()
-        },
-    )
+    let limits = Limits {
+        time: Duration::from_millis(250),
+        memory: 8 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let repo = if follow_alternates {
+        GitRepo::open_following_alternates(&root, limits)
+    } else {
+        GitRepo::open(&root, limits)
+    }
     .ok()?;
     repo.head().ok()?.oid.map(|oid| oid.to_hex())
 }

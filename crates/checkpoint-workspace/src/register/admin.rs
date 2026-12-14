@@ -123,19 +123,27 @@ fn write_file_unsynced(path: &Path, text: &[u8]) -> Result<std::fs::File, String
 /// together instead of once each. Every one is synced (or this fails)
 /// before it returns.
 fn sync_all_of(files: Vec<(std::path::PathBuf, std::fs::File)>) -> Result<(), String> {
+    let sync = |(path, file): &(std::path::PathBuf, std::fs::File)| {
+        file.sync_all().map_err(|e| fail("writing", path, e))
+    };
+    let Some((last, others)) = files.split_last() else {
+        return Ok(());
+    };
     std::thread::scope(|scope| {
-        let synced: Vec<_> = files
+        let synced: Vec<_> = others
             .iter()
-            .map(|(path, file)| {
-                scope.spawn(move || file.sync_all().map_err(|e| fail("writing", path, e)))
-            })
+            .map(|f| scope.spawn(move || sync(f)))
             .collect();
+        // One on this thread; every result is waited for before any is
+        // answered.
+        let here = sync(last);
         synced
             .into_iter()
             .map(|h| {
                 h.join()
                     .unwrap_or_else(|_| Err("a sync thread panicked".to_string()))
             })
+            .chain(std::iter::once(here))
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<Result<(), String>>()

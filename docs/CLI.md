@@ -1208,10 +1208,12 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   for conversion keep the fast path. A repository that borrows objects
   through `objects/info/alternates` (`git clone --shared` or `--reference`)
   keeps it too: the reader follows each absolute path there, and the stores
-  those name, as deep as git does (a relative or quoted entry, or
-  `http-alternates`, is a repository the reader cannot read). Its objects are
-  verified like any other, and once imported the workspace no longer depends
-  on the borrowed store. The output (`method`,
+  those name, as deep as git does (a relative or quoted entry, one holding a
+  carriage return, or `http-alternates`, is a repository the reader cannot
+  read). Its objects are verified like any other. The imported checkpoint
+  holds its own copy of the tree's file contents, but the workspace's git
+  still borrows from the same stores, and the next `ws new` reads the commit,
+  its trees and its links from them again. The output (`method`,
   `fallback_reason`) says which ran and why. On the fast path every blob is
   hashed as a git blob with collision-detecting SHA-1 before it is written
   and compared with the id the commit names for its path. A copy that fails

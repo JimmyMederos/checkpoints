@@ -259,6 +259,8 @@ cat "$scratch/summary.txt"
 # Optional syscall evidence is separate from measured samples.
 if [[ ${BENCH_STRACE:-0} == 1 ]]; then
   mkdir -p "$scratch/src.ws"
+  # Only git variants may have run: the store is made here then.
+  if [[ ! -d "$src/.checkpoints" ]]; then run "$bin" init --project bench; fi
   run "$bin" ws new trace-seed --path "$scratch/src.ws/trace-seed" --rev "$commit" --no-sync
   run sync
   run strace -f -c -o "$scratch/strace-ckpt.txt" "$bin" ws new traced --path "$scratch/src.ws/traced" --rev "$commit" --no-sync

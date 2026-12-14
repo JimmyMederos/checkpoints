@@ -245,9 +245,15 @@ struct Pacer {
     due_ms: std::sync::atomic::AtomicU64,
 }
 
+/// Whole milliseconds of `d`, saturating.
+fn millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 impl Pacer {
     fn new(every: Option<std::time::Duration>) -> Pacer {
-        let every_ms = every.map_or(0, |d| d.as_millis().max(1) as u64);
+        // 0 is "never"; any interval asked for is at least 1 ms.
+        let every_ms = every.map_or(0, |d| millis(d).max(1));
         Pacer {
             every_ms,
             started: std::time::Instant::now(),
@@ -257,21 +263,66 @@ impl Pacer {
 
     /// Whether this file (of `size` bytes) is to be synced now.
     fn claim(&self, size: u64) -> bool {
+        self.claim_at(millis(self.started.elapsed()), size)
+    }
+
+    /// [`Self::claim`] at `now` milliseconds since the pacer started.
+    fn claim_at(&self, now: u64, size: u64) -> bool {
         if self.every_ms == 0 || size > PACE_FILE_MAX {
             return false;
         }
-        let now = self.started.elapsed().as_millis() as u64;
         let due = self.due_ms.load(Ordering::Relaxed);
         now >= due
             && self
                 .due_ms
                 .compare_exchange(
                     due,
-                    now + self.every_ms,
+                    now.saturating_add(self.every_ms),
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 )
                 .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn no_interval_never_syncs() {
+        let pacer = Pacer::new(None);
+        assert!(!pacer.claim_at(0, 1));
+        assert!(!pacer.claim_at(u64::MAX, 1));
+    }
+
+    #[test]
+    fn one_small_file_per_interval() {
+        let pacer = Pacer::new(Some(Duration::from_millis(100)));
+        // Not before the first interval has passed.
+        assert!(!pacer.claim_at(99, 1));
+        // A large file is never the one synced, and does not use the turn.
+        assert!(!pacer.claim_at(100, PACE_FILE_MAX + 1));
+        assert!(pacer.claim_at(100, PACE_FILE_MAX));
+        // Once per interval, whoever asks first.
+        assert!(!pacer.claim_at(150, 1));
+        assert!(!pacer.claim_at(199, 1));
+        assert!(pacer.claim_at(250, 1));
+        assert!(!pacer.claim_at(349, 1));
+        assert!(pacer.claim_at(350, 0));
+    }
+
+    #[test]
+    fn extreme_intervals_and_times_do_not_overflow() {
+        // Below a millisecond is one millisecond, not "never".
+        let pacer = Pacer::new(Some(Duration::from_nanos(1)));
+        assert!(pacer.claim_at(1, 1));
+        let pacer = Pacer::new(Some(Duration::MAX));
+        assert!(!pacer.claim_at(u64::MAX - 1, 1));
+        assert!(pacer.claim_at(u64::MAX, 1));
+        // The next turn saturates instead of wrapping around to 0.
+        assert_eq!(pacer.due_ms.load(Ordering::Relaxed), u64::MAX);
     }
 }
 

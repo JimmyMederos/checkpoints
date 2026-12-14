@@ -644,7 +644,7 @@ pub(crate) fn manifest_for_checkout(
     manifest: &TreeManifest,
     umask: u32,
 ) -> Result<TreeManifest, CheckpointError> {
-    Ok(manifest.with_file_modes(|mode| {
+    Ok(manifest.unscoped_with_file_modes(|mode| {
         Some(if mode.unwrap_or(0o644) & 0o111 != 0 {
             0o777 & !umask
         } else {

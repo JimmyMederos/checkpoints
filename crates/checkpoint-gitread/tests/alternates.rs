@@ -119,6 +119,24 @@ fn what_is_not_followed_is_refused() {
         refused(&format!("\"{}\"\n", src.join(".git/objects").display())),
         Reason::Alternates
     );
+    // Git splits on \n only and trims nothing: a \r is part of the path
+    // (a store git does not find), and a line of spaces is a relative
+    // path. Neither is read as anything else here.
+    let objects = src.join(".git/objects").display().to_string();
+    let git_reads = |text: &str| {
+        std::fs::write(&alternates, text).unwrap();
+        git(&b, &["cat-file", "-e", "HEAD~1:a.txt"]).is_some()
+    };
+    assert!(!git_reads(&format!("{objects}\r\n")));
+    assert_eq!(refused(&format!("{objects}\r\n")), Reason::Alternates);
+    assert!(git_reads(&format!("   \n{objects}\n")));
+    assert_eq!(refused(&format!("   \n{objects}\n")), Reason::Alternates);
+    assert_eq!(refused(&format!(" {objects}\n")), Reason::Alternates);
+    assert_eq!(refused(&format!("{objects}\0x\n")), Reason::Alternates);
+    // Empty entries and comments are all git skips.
+    assert!(git_reads(&format!("\n# c\n#{objects}\n{objects}")));
+    std::fs::write(&alternates, format!("\n# c\n#{objects}\n{objects}")).unwrap();
+    same_as_git(&b);
     // A store that is not there.
     assert!(refused(&format!("{}\n", scratch.path().join("gone").display())) != Reason::Alternates);
     // http-alternates is never followed.
@@ -176,4 +194,50 @@ fn borrowing_deeper_than_git_follows_is_refused() {
     through(6);
     assert!(git(&b, &["cat-file", "-e", "HEAD~1:a.txt"]).is_none());
     assert_eq!(open_following(&b).err().unwrap().reason, Reason::Alternates);
+}
+
+#[test]
+fn stores_that_borrow_from_each_other_are_read_once() {
+    let scratch = Scratch::new("alt-cycle");
+    let src = source(&scratch);
+    let b = borrower(&scratch, &src, "b");
+    // The source now borrows from b too: b -> source -> b.
+    std::fs::create_dir_all(src.join(".git/objects/info")).unwrap();
+    std::fs::write(
+        src.join(".git/objects/info/alternates"),
+        format!("{}\n", b.join(".git/objects").display()),
+    )
+    .unwrap();
+    same_as_git(&b);
+}
+
+#[test]
+fn a_damaged_object_in_a_borrowed_store_is_refused() {
+    let scratch = Scratch::new("alt-damaged");
+    let src = source(&scratch);
+    let b = borrower(&scratch, &src, "b");
+    // "two\n" (the source's last a.txt) is loose in the source. Put another
+    // blob's bytes under its name.
+    let two = git_text(&src, &["rev-parse", "HEAD:a.txt"]).unwrap();
+    let two = two.trim();
+    let mut hash = git_cmd(&src)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    hash.stdin.take().unwrap().write_all(b"evil\n").unwrap();
+    let out = hash.wait_with_output().unwrap();
+    let evil = String::from_utf8(out.stdout).unwrap();
+    let loose = |id: &str| src.join(format!(".git/objects/{}/{}", &id[..2], &id[2..]));
+    let target = loose(two);
+    assert!(target.exists(), "the blob is loose");
+    std::fs::remove_file(&target).unwrap();
+    std::fs::copy(loose(evil.trim()), &target).unwrap();
+    let repo = open_following(&b).unwrap();
+    let err = repo
+        .read_blob(&Oid::from_hex(two.as_bytes()).unwrap())
+        .unwrap_err();
+    assert_eq!(err.reason, Reason::CorruptObject);
 }

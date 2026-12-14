@@ -203,10 +203,15 @@ impl TreeManifest {
         })
     }
 
-    /// This manifest's entries, each file's mode replaced by `mode(old)`,
-    /// with its root id and no ignore patterns or scope. The paths are this
-    /// manifest's, already validated and indexed, so neither is done again.
-    pub fn with_file_modes(&self, mode: impl Fn(Option<u32>) -> Option<u32>) -> TreeManifest {
+    /// A whole-tree manifest of this one's entries, each file's mode
+    /// replaced by `mode(old)`: its root id, and NO ignore patterns, scope
+    /// or resolved selectors (a fresh checkout writes every entry). The
+    /// paths are this manifest's, already validated and indexed, so neither
+    /// is done again.
+    pub fn unscoped_with_file_modes(
+        &self,
+        mode: impl Fn(Option<u32>) -> Option<u32>,
+    ) -> TreeManifest {
         let entries = self
             .entries
             .iter()
@@ -484,6 +489,53 @@ mod tests {
             size: Some(3),
             mode: Some(0o644),
         }
+    }
+
+    #[test]
+    fn unscoped_with_file_modes_is_the_same_as_building_it_afresh() {
+        let link = ManifestEntry::Link {
+            path: "l".to_string(),
+            target: "a".to_string(),
+        };
+        let mut exec = file("bin/x");
+        if let ManifestEntry::File { mode, .. } = &mut exec {
+            *mode = Some(0o755);
+        }
+        let entries = vec![file("a"), exec, link.clone()];
+        let scoped = TreeManifest::new(
+            Some("root".to_string()),
+            vec!["*.log".to_string()],
+            Some(vec!["a".to_string()]),
+            entries,
+        )
+        .unwrap();
+        let got = scoped.unscoped_with_file_modes(|m| m.map(|m| m & 0o700));
+        let want = TreeManifest::new(
+            Some("root".to_string()),
+            Vec::new(),
+            None,
+            vec![
+                ManifestEntry::File {
+                    path: "a".to_string(),
+                    hash: Some("ab".repeat(32)),
+                    size: Some(3),
+                    mode: Some(0o600),
+                },
+                ManifestEntry::File {
+                    path: "bin/x".to_string(),
+                    hash: Some("ab".repeat(32)),
+                    size: Some(3),
+                    mode: Some(0o700),
+                },
+                link,
+            ],
+        )
+        .unwrap();
+        // Equal fields, the path index included.
+        assert_eq!(got, want);
+        assert!(got.contains("bin/x") && !got.contains("bin"));
+        assert_eq!(got.scope(), None);
+        assert!(got.ignore_patterns().is_empty());
     }
 
     #[test]

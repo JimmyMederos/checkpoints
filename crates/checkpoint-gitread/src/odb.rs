@@ -120,6 +120,44 @@ const MAX_ALTERNATE_DEPTH: usize = 5;
 /// The most alternate object stores followed in all.
 const MAX_ALTERNATES: usize = 64;
 
+/// The entries of an `info/alternates` file as git's `parse_alternates`
+/// reads them: split on `\n` only, an empty entry or one starting with `#`
+/// skipped, nothing trimmed (a `\r` or a space is part of the path, and a
+/// line of spaces is a relative path to git).
+fn alternate_entries(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|c| *c == b'\n')
+        .filter(|entry| !entry.is_empty() && entry[0] != b'#')
+        .collect()
+}
+
+/// The path of an entry the reader follows: an absolute path, as `git clone
+/// --shared` and `--reference` write it. Anything git would read
+/// differently, or that names a path git would resolve against the store
+/// (relative, which includes a line of spaces), or quoted, or holding a
+/// `\r`, a NUL or bytes that are not UTF-8, is refused: git reads it.
+fn followed_entry(entry: &[u8]) -> Result<&str> {
+    let refuse = |why: &str| {
+        ct(
+            Reason::Alternates,
+            format!("objects/info/alternates names an entry {why}; git reads it"),
+        )
+    };
+    if entry.contains(&b'\r') || entry.contains(&0) {
+        return refuse("holding a carriage return or a NUL");
+    }
+    let Ok(text) = std::str::from_utf8(entry) else {
+        return refuse("that is not UTF-8");
+    };
+    if text.starts_with('"') {
+        return refuse("that is quoted");
+    }
+    if !std::path::Path::new(text).is_absolute() {
+        return refuse(&format!("{text:?}, which is not an absolute path"));
+    }
+    Ok(text)
+}
+
 impl Odb {
     pub fn new(objects: Dir) -> Odb {
         Odb {
@@ -163,46 +201,37 @@ impl Odb {
         found: &mut Vec<Odb>,
         budget: &Budget,
     ) -> Result<()> {
-        for f in ["info/alternates", "info/http-alternates"] {
-            let Some(b) = objects.read(f, 1 << 20, budget)? else {
-                continue;
-            };
-            let lines: Vec<&[u8]> = b
+        // Never followed (git reads it only for dumb-HTTP fetches): refused
+        // before anything it would sit beside is opened.
+        if let Some(b) = objects.read("info/http-alternates", 1 << 20, budget)? {
+            let useful = b
                 .split(|c| *c == b'\n')
-                .filter(|l| !l.iter().all(u8::is_ascii_whitespace) && l.first() != Some(&b'#'))
-                .collect();
-            if lines.is_empty() {
-                continue;
-            }
-            if f == "info/http-alternates" || !follow_alternates {
+                .any(|l| !l.iter().all(u8::is_ascii_whitespace) && l.first() != Some(&b'#'));
+            if useful {
                 return ct(
                     Reason::Alternates,
-                    format!("objects/{f} names another object store"),
+                    "objects/info/http-alternates names another object store",
                 );
             }
-            if depth > MAX_ALTERNATE_DEPTH {
-                return ct(
-                    Reason::Alternates,
-                    "alternate object stores are nested deeper than git follows them",
-                );
-            }
-            for line in lines {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                // Git trims nothing else; a quoted or relative entry is
-                // left to git itself.
-                let text = std::str::from_utf8(line).map_err(|_| {
-                    CannotTell::new(
-                        Reason::Alternates,
-                        format!("objects/{f}: a path that is not UTF-8"),
-                    )
-                })?;
-                if text.starts_with('"') || !std::path::Path::new(text).is_absolute() {
+        }
+        if let Some(b) = objects.read("info/alternates", 1 << 20, budget)? {
+            let entries = alternate_entries(&b);
+            if !entries.is_empty() {
+                if !follow_alternates {
                     return ct(
                         Reason::Alternates,
-                        format!("objects/{f} names {text:?}, which is not an absolute path"),
+                        "objects/info/alternates names another object store",
                     );
                 }
-                let dir = Dir::open_root(std::path::Path::new(text))?;
+                if depth > MAX_ALTERNATE_DEPTH {
+                    return ct(
+                        Reason::Alternates,
+                        "alternate object stores are nested deeper than git follows them",
+                    );
+                }
+            }
+            for entry in entries {
+                let dir = Dir::open_root(std::path::Path::new(followed_entry(entry)?))?;
                 let id = dir.identity()?;
                 if seen.contains(&id) {
                     continue;
@@ -219,7 +248,7 @@ impl Odb {
         if let Some(entries) = objects.list("pack", MAX_PACKS as u64 * 8)? {
             if entries
                 .iter()
-                .any(|e| e.name.to_str().is_some_and(|n| n.ends_with(".promisor")))
+                .any(|e| e.name.as_encoded_bytes().ends_with(b".promisor"))
             {
                 return ct(Reason::PartialClone, "objects/pack holds a .promisor file");
             }

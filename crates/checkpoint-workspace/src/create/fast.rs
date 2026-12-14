@@ -17,21 +17,24 @@ fn writer_threads(request: &NewRequest, manifest: &TreeManifest) -> usize {
     if request.threads_explicit {
         return request.threads;
     }
-    let bytes: u64 = manifest
-        .entries()
-        .iter()
-        .map(|e| match e {
-            ManifestEntry::File { size, .. } => size.unwrap_or(0),
-            ManifestEntry::Link { .. } => 0,
-        })
-        .sum();
+    // The sizes may come from a damaged cache: never overflow on them.
+    let bytes = manifest.entries().iter().fold(0u64, |total, e| match e {
+        ManifestEntry::File { size, .. } => total.saturating_add(size.unwrap_or(0)),
+        ManifestEntry::Link { .. } => total,
+    });
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let sized = request
-        .threads
-        .saturating_add((bytes / BYTES_PER_EXTRA_WRITER) as usize)
+    sized_writers(request.threads, bytes, cores)
+}
+
+/// `default` writers plus one per [`BYTES_PER_EXTRA_WRITER`] of `bytes`, at
+/// most `cores` and [`MAX_SIZED_WRITERS`], never fewer than `default`.
+fn sized_writers(default: usize, bytes: u64, cores: usize) -> usize {
+    let extra = usize::try_from(bytes / BYTES_PER_EXTRA_WRITER).unwrap_or(usize::MAX);
+    let sized = default
+        .saturating_add(extra)
         .min(cores)
         .min(MAX_SIZED_WRITERS);
-    request.threads.max(sized)
+    default.max(sized)
 }
 
 /// How often the journal is made to commit while a tree is written
@@ -648,4 +651,28 @@ pub(super) fn pinned_mtime(now: std::time::SystemTime) -> std::time::SystemTime 
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     std::time::UNIX_EPOCH + Duration::from_secs(secs) - Duration::from_nanos(1)
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    #[test]
+    fn writers_grow_with_the_tree_within_the_cores_and_the_cap() {
+        const MIB: u64 = 1 << 20;
+        // A small tree keeps the default.
+        assert_eq!(sized_writers(8, 13 * MIB, 48), 8);
+        assert_eq!(sized_writers(8, 63 * MIB, 48), 8);
+        // One more per 64 MiB.
+        assert_eq!(sized_writers(8, 64 * MIB, 48), 9);
+        assert_eq!(sized_writers(8, 640 * MIB, 48), 18);
+        // At most the cap, and the cores.
+        assert_eq!(sized_writers(8, 1536 * MIB, 48), MAX_SIZED_WRITERS);
+        assert_eq!(sized_writers(8, 1536 * MIB, 12), 12);
+        // Never fewer than the default, even on fewer cores.
+        assert_eq!(sized_writers(8, 1536 * MIB, 4), 8);
+        // Sizes no store holds do not overflow.
+        assert_eq!(sized_writers(8, u64::MAX, 48), MAX_SIZED_WRITERS);
+        assert_eq!(sized_writers(usize::MAX, u64::MAX, 48), usize::MAX);
+    }
 }
