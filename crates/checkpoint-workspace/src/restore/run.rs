@@ -218,7 +218,7 @@ impl Run<'_> {
         // leaves a container the record still names.
         self.op.staging.push(spath.to_string_lossy().into_owned());
         self.record_op()?;
-        let container = parent.create_child_root_exclusive(&sname).map_err(|err| {
+        let container = parent.create_private_child_root(&sname).map_err(|err| {
             refusal(
                 "ws/restore-staging-unavailable",
                 format!("cannot create {}: {}", spath.display(), err.message),

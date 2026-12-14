@@ -32,3 +32,16 @@ checkpoint-holder-scan = { path = "../checkpoint-holder-scan" }
 
 [dev-dependencies]
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Test fixtures only: a reparse point that is not a link (FSCTL_SET_REPARSE_POINT)
+# and a writable mapping whose handles are closed, for the workspace removal's
+# refusals (Windows parity B4(a), B6b). The same windows-sys version
+# checkpoint-fs already uses.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+] }

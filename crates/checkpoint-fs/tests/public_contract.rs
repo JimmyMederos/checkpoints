@@ -201,6 +201,9 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/aside-lost",
         "fs/budget-exceeded",
         "fs/budget-override-invalid",
+        "fs/case-sensitive-directory",
+        "fs/cloud-sync-root",
+        "fs/delete-semantics-unavailable",
         "fs/file-identity-changed",
         "fs/forbidden-identity",
         "fs/fresh-tree-changed",
@@ -211,13 +214,16 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/name-taken-aside-kept",
         "fs/path-invalid",
         "fs/platform-unavailable",
+        "fs/private-dir-changed",
         "fs/promote-unverified",
         "fs/removal-recovery-conflict",
         "fs/removal-recovery-failed",
         "fs/removal-transition-exists",
         "fs/replaced-half-done",
+        "fs/reparse-point-refused",
         "fs/root-identity-changed",
         "fs/type-mismatch",
+        "fs/unsupported-volume",
     ])
     .into_iter()
     .map(str::to_string)

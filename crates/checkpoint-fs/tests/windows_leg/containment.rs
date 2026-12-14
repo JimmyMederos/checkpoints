@@ -14,11 +14,12 @@ fn windows_backend_roundtrip_and_publication() {
     assert_eq!(rooted.identity(), rooted.identity());
     rooted.revalidate().unwrap();
 
-    // Durable publication; dir_synced is the honest win32 false (R5).
+    // Durable publication; on NTFS the directory is flushed too (B9: it
+    // used to answer `false` for every directory, R5).
     let outcome = rooted
         .durable_write("a/b/c.txt", b"content", PublishOptions::DURABLE)
         .unwrap();
-    assert!(!outcome.dir_synced);
+    assert!(outcome.dir_synced);
     let bytes = rooted
         .read_file_bounded("a/b/c.txt", ByteBudget::FILES_CONTENT)
         .unwrap()

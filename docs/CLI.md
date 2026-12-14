@@ -118,10 +118,13 @@ inherit) lets anyone else delete or rename its entries, or change who may
 control). An access list ckpt cannot read refuses too. The message names who
 and the `icacls` command that shows it. `Modify` given to Authenticated Users
 or Users, the default on a secondary drive and in folders at the root of `C:`,
-is accepted, but it is not private: on a machine where another person or
-service signs in, that account can rename or delete the new tree while `ws
-new` writes it, until ckpt makes its staging folder private (HAZARDS W28). On
-such a machine, put workspaces under your user profile.
+is accepted: the tree is built in a staging folder that is private from the
+moment it is created (owned by you, with an access list that gives full
+control to you and the system only and inherits nothing from the parent), so
+no other account can rename or delete it while `ws new` writes it (HAZARDS
+W28). The placed workspace keeps that list: on Windows a new workspace is
+yours and the system's only (`icacls <workspace>` shows it), where on Linux it
+gets your usual permissions.
 
 `ws new` on Windows also needs its parent folder (or, for the default
 `<project>.ws` folder it creates, that folder's parent) to be:
@@ -147,6 +150,27 @@ such a machine, put workspaces under your user profile.
 
 `save` and `diff` do not apply these rules: they read a OneDrive folder as
 any other.
+
+When ckpt deletes a workspace's files on Windows (today the cleanup of a
+failed `ws new`'s staging; `ws reclaim` and the other refused verbs when they
+are enabled), it deletes read-only files and folders too, and refuses rather
+than deletes:
+
+- a file another program has open for writing, or mapped for writing
+  (`ws/delete-failed`; nothing further is removed);
+- a reparse point that is not a link: a cloud files placeholder, a
+  compressed or deduplicated file, a socket (`fs/reparse-point-refused`);
+- a case-sensitive folder (`fs/case-sensitive-directory`);
+- a tree on a volume other than a local fixed NTFS one
+  (`fs/unsupported-volume`), or inside a sync client's folder
+  (`fs/cloud-sync-root`);
+- on a volume or Windows that cannot delete with POSIX semantics
+  (`fs/delete-semantics-unavailable`);
+- a private staging folder whose owner or access list was changed since ckpt
+  made it (`fs/private-dir-changed`): nothing in it is removed.
+
+Under an ignored folder, names a checkpoint path cannot hold (`CON`,
+`trail.`) are deleted by the name Windows lists.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
@@ -1518,8 +1542,8 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
 - **Verified** (`action: "verified"`, exit 0). When every file checked holds
   git's bytes, each one's bytes are made durable (`fdatasync`, eight at a
   time, writeback started first; a write handle's `FlushFileBuffers` on
-  Windows) and, on Unix, every directory holding one is fsynced (Windows has
-  no directory fsync); never a filesystem-wide sync. Then the files and the
+  Windows) and, on Unix, every directory holding one is fsynced (`ws verify`
+  does not flush directories on Windows yet); never a filesystem-wide sync. Then the files and the
   index are compared with what was hashed once more, and only then does the
   record keep `create.tree_verified_at`: the flag is gone for good. A file
   that cannot be made durable refuses `ws/verify-not-durable` and records

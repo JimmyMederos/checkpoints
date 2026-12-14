@@ -35,7 +35,7 @@ use std::io;
 
 use checkpoint_format::{CheckpointError, JsonValue};
 
-use crate::backend::DirHandle;
+use crate::backend::{DirHandle, Unlinked};
 use crate::error::{io as io_err, type_mismatch};
 
 #[cfg(not(windows))]
@@ -51,7 +51,7 @@ pub(crate) enum Displaced<'d, D: DirHandle> {
     /// the handle it was looked at by (writers were denied for as long as the
     /// handle was held); the name is vacant.
     #[cfg_attr(not(windows), allow(dead_code))]
-    Removed,
+    Removed(Unlinked),
     /// The filesystem cannot rename without replacing.
     #[cfg_attr(all(windows, not(test)), allow(dead_code))]
     Unsupported,
@@ -71,6 +71,45 @@ pub(crate) struct Aside<'d, D: DirHandle> {
     /// The private name it has now.
     aside: String,
     held: Held,
+    /// How the moved-aside entry is unlinked by [`Aside::discard`].
+    how: Unlink,
+}
+
+/// How a removal unlinks: the restore verbs' plain unlink, or a workspace
+/// removal's (read-only entries too, writers kept out, reparse points that
+/// are not links refused: [`DirHandle::remove_file_for_workspace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unlink {
+    Plain,
+    Workspace,
+}
+
+/// Unlink `name` of `dir` by name, as `how` says.
+pub(crate) fn unlink_named<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    how: Unlink,
+) -> io::Result<Unlinked> {
+    match how {
+        Unlink::Plain => dir.remove_file(name).map(|()| Unlinked::default()),
+        Unlink::Workspace => dir.remove_file_for_workspace(name),
+    }
+}
+
+/// Unlink the entry `opened` (from `open_file_for_removal` or
+/// `open_entry_for_removal` for `name`), as `how` says.
+pub(crate) fn unlink_opened<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    opened: &std::fs::File,
+    how: Unlink,
+) -> io::Result<Unlinked> {
+    match how {
+        Unlink::Plain => dir
+            .remove_opened_file(name, opened)
+            .map(|()| Unlinked::default()),
+        Unlink::Workspace => dir.remove_opened_file_for_workspace(name, opened),
+    }
 }
 
 // Tests force the answer "this filesystem cannot rename without replacing"
@@ -134,12 +173,22 @@ fn noreplace_unsupported(e: &io::Error) -> bool {
 /// name denotes by then, and the name is vacant at once). A program that wants
 /// to write the file in the meantime is told so by the system; one that
 /// already had it open for writing makes the open fail (`fs/held-open`).
-#[cfg(windows)]
 pub(crate) fn displace<'d, D: DirHandle>(
     dir: &'d D,
     name: &'d OsStr,
     rel: &'d str,
     guard: ExistingGuard<'_>,
+) -> Result<Displaced<'d, D>, CheckpointError> {
+    displace_as(dir, name, rel, guard, Unlink::Plain)
+}
+
+#[cfg(windows)]
+pub(crate) fn displace_as<'d, D: DirHandle>(
+    dir: &'d D,
+    name: &'d OsStr,
+    rel: &'d str,
+    guard: ExistingGuard<'_>,
+    how: Unlink,
 ) -> Result<Displaced<'d, D>, CheckpointError> {
     #[cfg(test)]
     if FORCE_UNSUPPORTED.with(|f| f.get()) {
@@ -153,27 +202,26 @@ pub(crate) fn displace<'d, D: DirHandle>(
     match held {
         Held::Absent | Held::Directory => Ok(Displaced::Nothing),
         Held::File(file) => {
-            dir.remove_opened_file(name, &file)
-                .map_err(|e| io_err(e, "unlink", rel))?;
+            let unlinked =
+                unlink_opened(dir, name, &file, how).map_err(|e| io_err(e, "unlink", rel))?;
             // The name is vacant once the handle is closed on a Windows that
             // predates POSIX delete semantics.
             drop(file);
-            Ok(Displaced::Removed)
+            Ok(Displaced::Removed(unlinked))
         }
         // A link (or a special file) is removed through the handle it was
         // judged by: the entry itself, never its target, and never whatever
         // the name denotes by now (a name swapped for another file since the
         // look is not what is deleted).
         Held::Link(_, Some(handle)) | Held::Other(Some(handle)) => {
-            dir.remove_opened_file(name, &handle)
-                .map_err(|e| io_err(e, "unlink", rel))?;
+            let unlinked =
+                unlink_opened(dir, name, &handle, how).map_err(|e| io_err(e, "unlink", rel))?;
             drop(handle);
-            Ok(Displaced::Removed)
+            Ok(Displaced::Removed(unlinked))
         }
         Held::Link(_, None) | Held::Other(None) => {
-            dir.remove_file(name)
-                .map_err(|e| io_err(e, "unlink", rel))?;
-            Ok(Displaced::Removed)
+            let unlinked = unlink_named(dir, name, how).map_err(|e| io_err(e, "unlink", rel))?;
+            Ok(Displaced::Removed(unlinked))
         }
     }
 }
@@ -183,11 +231,12 @@ pub(crate) fn displace<'d, D: DirHandle>(
 /// entry is back under its own name (or, if that is taken, under a recovery
 /// name the returned error names).
 #[cfg(not(windows))]
-pub(crate) fn displace<'d, D: DirHandle>(
+pub(crate) fn displace_as<'d, D: DirHandle>(
     dir: &'d D,
     name: &'d OsStr,
     rel: &'d str,
     guard: ExistingGuard<'_>,
+    how: Unlink,
 ) -> Result<Displaced<'d, D>, CheckpointError> {
     #[cfg(test)]
     if FORCE_UNSUPPORTED.with(|f| f.get()) {
@@ -209,6 +258,7 @@ pub(crate) fn displace<'d, D: DirHandle>(
         rel,
         aside,
         held: Held::Absent,
+        how,
     };
     moved.held = match hold_existing(dir, OsStr::new(&moved.aside), true, rel) {
         Ok(Held::Absent) => {
@@ -273,7 +323,7 @@ impl<'d, D: DirHandle> Displaced<'d, D> {
     pub(crate) fn vacated(self) -> Option<Vacated<'d, D>> {
         match self {
             Displaced::Nothing => Some(Vacated::Nothing),
-            Displaced::Removed => Some(Vacated::Removed),
+            Displaced::Removed(_) => Some(Vacated::Removed),
             Displaced::Aside(aside) => Some(Vacated::Aside(aside)),
             Displaced::Unsupported => None,
         }
@@ -463,6 +513,7 @@ impl<D: DirHandle> Aside<'_, D> {
             rel,
             aside,
             held,
+            ..
         } = self;
         drop(held);
         let aside_name = OsStr::new(&aside);
@@ -525,11 +576,17 @@ impl<D: DirHandle> Aside<'_, D> {
     /// The step succeeded: remove the moved-aside entry (through the handle it
     /// was looked at by, where the platform can).
     pub(crate) fn discard(self) -> Result<(), CheckpointError> {
+        self.discard_counted().map(drop)
+    }
+
+    /// [`Self::discard`], saying what went with the entry.
+    pub(crate) fn discard_counted(self) -> Result<Unlinked, CheckpointError> {
         let Aside {
             dir,
             aside,
             held,
             rel,
+            how,
             ..
         } = self;
         // The window a crash can leave a moved-aside file in (proven by
@@ -537,8 +594,8 @@ impl<D: DirHandle> Aside<'_, D> {
         // only when it is the rescued copy of a file it was removing).
         checkpoint_format::seam::crash_point("fs:aside-checked-before-unlink");
         let removed = match &held {
-            Held::File(file) => dir.remove_opened_file(OsStr::new(&aside), file),
-            _ => dir.remove_file(OsStr::new(&aside)),
+            Held::File(file) => unlink_opened(dir, OsStr::new(&aside), file, how),
+            _ => unlink_named(dir, OsStr::new(&aside), how),
         };
         drop(held);
         removed.map_err(|e| {

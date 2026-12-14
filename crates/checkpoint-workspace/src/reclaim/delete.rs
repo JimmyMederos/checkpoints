@@ -3,10 +3,11 @@
 //! Never `rm -rf` by path string. The tree to delete is held as a
 //! [`PlatformRootedDir`] (its identity witnessed when it was opened), and
 //! every removal is a single-component, handle-relative, no-follow call
-//! through the `checkpoint-fs` authority: each subdirectory is entered with
-//! `open_child_root_no_xdev` (no-follow on its name, identity pinned, and the
-//! kernel itself refusing to cross into a mount, a same-filesystem bind
-//! mount included) and its entries are unlinked by name, so a directory
+//! through the `checkpoint-fs` authority's workspace removal
+//! (`open_workspace_child`, `remove_workspace_child*`): each subdirectory is
+//! entered no-follow on its name, identity pinned, and the kernel itself
+//! refusing to cross into a mount (a same-filesystem bind mount, a Windows
+//! bind link included), and its entries are unlinked by name, so a directory
 //! swapped for a symlink while the delete runs refuses instead of
 //! redirecting the delete, and a symlink is removed as a link and its target
 //! is never entered. A directory is removed only when empty (`rmdir`), so the
@@ -52,6 +53,19 @@
 //! passed the range it writes and before the unlink returns) and H101's, on
 //! the private name itself.
 //!
+//! # Workspace removal on Windows (DESIGN B6)
+//!
+//! Every removal here is a workspace removal: read-only files and folders go
+//! (`IGNORE_READONLY`, POSIX semantics only, no legacy fallback); a regular
+//! file is held denying writers while it is marked, so a program writing it,
+//! or mapping it for writing, keeps it (`ws/delete-failed`); a reparse point
+//! that is not a link, a case-sensitive folder, and a tree on another volume
+//! kind or in a cloud sync root are refused with their own `fs/` codes. In
+//! the regions nothing is rescued from (ignored roots, disposable contents)
+//! entries are removed by the name the listing gave (`CON`, `trail.`); project
+//! data keeps the checked names a rescue holds. Entries that carried named
+//! data streams are counted (`Removed::with_streams`).
+//!
 //! Directories the owner made read-only (Go's module cache is the common
 //! case) cannot have their entries removed; the owner bits are restored
 //! through the parent's no-follow chmod first. Names that are not UTF-8
@@ -65,7 +79,9 @@ use std::collections::{HashMap, HashSet};
 use checkpoint_capture::{StatStamp, WalkEntryKind};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{EntryKind, EntryMeta, Existing, HandleIdentity, PlatformRootedDir};
+use checkpoint_fs::{
+    ChildName, EntryKind, EntryMeta, Existing, HandleIdentity, PlatformRootedDir, Unlinked,
+};
 
 use crate::observe::{is_aside_name, Walked};
 
@@ -76,6 +92,19 @@ pub struct Removed {
     pub dirs: u64,
     /// Bytes of regular files unlinked.
     pub bytes: u64,
+    /// Entries removed that carried named data streams other than
+    /// `Zone.Identifier` (Windows alternate data streams): no save holds
+    /// them, so they went with their entry unrescued (HAZARDS W7). Zero
+    /// elsewhere.
+    pub with_streams: u64,
+}
+
+impl Removed {
+    fn count_streams(&mut self, unlinked: Unlinked) {
+        if unlinked.named_streams > 0 {
+            self.with_streams += 1;
+        }
+    }
 }
 
 /// How a verified file is recognised again right before it is unlinked.
@@ -261,6 +290,30 @@ enum Region {
     Protected,
 }
 
+/// A refusal the workspace removal itself made (`fs/case-sensitive-directory`,
+/// `fs/reparse-point-refused`, `fs/delete-semantics-unavailable`,
+/// `fs/unsupported-volume`, `fs/cloud-sync-root`): kept as it is, with the
+/// tree path; anything else is `ws/delete-failed`.
+fn refused(err: CheckpointError, here: &str) -> CheckpointError {
+    const OWN: [&str; 5] = [
+        "fs/case-sensitive-directory",
+        "fs/reparse-point-refused",
+        "fs/delete-semantics-unavailable",
+        "fs/unsupported-volume",
+        "fs/cloud-sync-root",
+    ];
+    if OWN.contains(&err.code) {
+        let mut err = err;
+        let path = here.trim_start_matches('/');
+        err.detail.set(
+            "path",
+            JsonValue::from(if path.is_empty() { "." } else { path }),
+        );
+        return err;
+    }
+    failure(format!("{here}: {}", err.message), here)
+}
+
 fn failure(why: String, path: &str) -> CheckpointError {
     refusal(
         "ws/delete-failed",
@@ -352,6 +405,14 @@ fn remove_with(
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
     before_git: &mut dyn FnMut() -> Result<(), CheckpointError>,
 ) -> Result<Removed, CheckpointError> {
+    // The top of a workspace tree (Windows: a local NTFS volume, not in a
+    // cloud sync root, not case-sensitive, not a reparse point other than a
+    // link). Disposable contents (`remove_contents`: a staging container, a
+    // worktree's administrative directory) are not a workspace tree; every
+    // directory inside them is still checked as it is opened.
+    if !known.unrestricted {
+        dir.check_workspace_root().map_err(|err| refused(err, ""))?;
+    }
     let mut walk = Walk {
         removed: Removed::default(),
         after_each,
@@ -605,6 +666,10 @@ fn remove_into(
         };
         let here = format!("{shown}/{name}");
         let rel = here.trim_start_matches('/');
+        // What nothing is rescued from is removed by the name the listing
+        // gave (DESIGN B6f: `CON` or `trail.` under an ignored `node_modules`
+        // goes); project data and approved metadata keep the checked name
+        // every rescue holds, and such a name there refuses.
         // A file left at a private name by a removal or a restore that
         // stopped, in any region: an ignore rule such as `*.tmp` must never
         // make it disposable (H136). The listing was taken before this
@@ -622,6 +687,11 @@ fn remove_into(
             ));
         }
         let region = known.region(rel, inherited);
+        let child = if region == Region::Ignored || known.unrestricted {
+            ChildName::Listed(&entry.name)
+        } else {
+            ChildName::Checked(name)
+        };
         // Selective: ignored roots and protected metadata are carried as they
         // are, never entered.
         if known.selected.is_some() && region != Region::Data {
@@ -646,7 +716,7 @@ fn remove_into(
             ));
         }
         let kind = match entry.kind {
-            EntryKind::Unknown => match dir.metadata(name)? {
+            EntryKind::Unknown => match dir.workspace_child_metadata(child)? {
                 Some(meta) => meta.kind,
                 // Gone since the listing: that is the goal.
                 None => continue,
@@ -654,8 +724,8 @@ fn remove_into(
             other => other,
         };
         if kind == EntryKind::Dir {
-            let child = match dir.open_child_root_no_xdev(name) {
-                Ok(child) => child,
+            let opened = match dir.open_workspace_child(child) {
+                Ok(opened) => opened,
                 Err(first) if first.code == "fs/mount-boundary" => {
                     return Err(failure(
                         format!(
@@ -671,11 +741,21 @@ fn remove_into(
                         &here,
                     ));
                 }
+                // Windows: case-sensitive, or a reparse point that is not a
+                // link (a cloud placeholder folder). Nothing in it was touched.
+                Err(first)
+                    if matches!(
+                        first.code,
+                        "fs/case-sensitive-directory" | "fs/reparse-point-refused"
+                    ) =>
+                {
+                    return Err(refused(first, &here));
+                }
                 Err(first) => {
                     // A directory without owner rwx cannot be opened or
                     // emptied: restore the owner bits through the parent's
                     // no-follow chmod, then try once more.
-                    let Some(meta) = dir.metadata(name)? else {
+                    let Some(meta) = dir.workspace_child_metadata(child)? else {
                         // Removed by another run finishing the same
                         // reclaim: that is the goal.
                         continue;
@@ -688,14 +768,14 @@ fn remove_into(
                     }
                     match meta.mode {
                         Some(mode) => {
-                            dir.chmod_dir(name, mode | 0o700)?;
-                            dir.open_child_root_no_xdev(name).map_err(|_| first)?
+                            dir.chmod_workspace_child_dir(child, mode | 0o700)?;
+                            dir.open_workspace_child(child).map_err(|_| first)?
                         }
                         None => return Err(first),
                     }
                 }
             };
-            if !(w.same_volume)(dir.identity(), child.identity()) {
+            if !(w.same_volume)(dir.identity(), opened.identity()) {
                 return Err(failure(
                     format!(
                         "{here} is on a different volume than the tree (a mount point); it was \
@@ -706,18 +786,24 @@ fn remove_into(
             }
             let keeps_mode =
                 (known.only_ignored && region != Region::Ignored) || known.selected.is_some();
-            if let Some(mode) = dir.metadata(name)?.and_then(|meta| meta.mode) {
+            if let Some(mode) = dir
+                .workspace_child_metadata(child)?
+                .and_then(|meta| meta.mode)
+            {
                 if mode & 0o700 != 0o700 && !keeps_mode {
-                    dir.chmod_dir(name, mode | 0o700)?;
+                    dir.chmod_workspace_child_dir(child, mode | 0o700)?;
                 }
             }
-            remove_into(&child, &here, region, known, w)?;
-            drop(child);
+            remove_into(&opened, &here, region, known, w)?;
+            drop(opened);
             // Selective: an emptied directory the result does not need goes
             // (`rmdir` refuses one that still holds anything: kept).
             if let Some(selection) = &known.selected {
-                if !selection.keep_dirs.contains(rel) && dir.remove_empty_dir(name).is_ok() {
-                    w.removed.dirs += 1;
+                if !selection.keep_dirs.contains(rel) {
+                    if let Ok(unlinked) = dir.remove_empty_workspace_child_dir(child) {
+                        w.removed.dirs += 1;
+                        w.removed.count_streams(unlinked);
+                    }
                 }
                 (w.after_each)(w.removed.files + w.removed.dirs);
                 continue;
@@ -728,16 +814,17 @@ fn remove_into(
                 (w.after_each)(w.removed.files + w.removed.dirs);
                 continue;
             }
-            match dir.remove_empty_dir(name) {
-                Ok(()) => w.removed.dirs += 1,
-                // Gone already (another run finishing the same reclaim).
-                Err(_) if dir.metadata(name)?.is_none() => {}
-                Err(err) => {
-                    return Err(failure(format!("{here}: {}", err.message), &here));
+            match dir.remove_empty_workspace_child_dir(child) {
+                Ok(unlinked) => {
+                    w.removed.dirs += 1;
+                    w.removed.count_streams(unlinked);
                 }
+                // Gone already (another run finishing the same reclaim).
+                Err(_) if dir.workspace_child_metadata(child)?.is_none() => {}
+                Err(err) => return Err(refused(err, &here)),
             }
         } else {
-            let meta = match dir.metadata(name)? {
+            let meta = match dir.workspace_child_metadata(child)? {
                 Some(meta) => meta,
                 // Gone since the listing: that is the goal.
                 None => continue,
@@ -791,30 +878,33 @@ fn remove_into(
                 EntryKind::File => meta.len,
                 _ => 0,
             };
-            match data_witness {
+            let unlinked = match data_witness {
                 // Project data goes only through the last look at its
                 // content, on the entry the unlink removes (H75).
                 Some(witness) => {
                     let seen = Cell::new(false);
-                    dir.remove_entry_no_xdev_guarded(name, &|existing| {
-                        held_is_rescued(rel, existing, witness, &seen)
-                    })
-                    .map_err(|err| {
-                        if err.code == "ws/changed-after-verify" {
-                            err
-                        } else {
-                            failure(format!("{here}: {}", err.message), &here)
-                        }
-                    })?;
+                    let unlinked = dir
+                        .remove_workspace_child_guarded(name, &|existing| {
+                            held_is_rescued(rel, existing, witness, &seen)
+                        })
+                        .map_err(|err| {
+                            if err.code == "ws/changed-after-verify" {
+                                err
+                            } else {
+                                refused(err, &here)
+                            }
+                        })?;
                     if !seen.get() {
                         // Gone since the listing: that is the goal.
                         continue;
                     }
+                    unlinked
                 }
                 None => dir
-                    .remove_entry(name)
-                    .map_err(|err| failure(format!("{here}: {}", err.message), &here))?,
-            }
+                    .remove_workspace_child(child)
+                    .map_err(|err| refused(err, &here))?,
+            };
+            w.removed.count_streams(unlinked);
             w.removed.files += 1;
             w.removed.bytes = w.removed.bytes.saturating_add(len);
         }

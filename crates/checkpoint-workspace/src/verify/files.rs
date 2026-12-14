@@ -91,8 +91,8 @@ impl<'a> Tree<'a> {
 }
 
 /// A directory's identity: device and inode on Unix (where directories are
-/// synced); nothing on Windows, which has no directory fsync and whose file
-/// identities do not depend on the path.
+/// synced); nothing on Windows, where `ws verify` does not flush directories
+/// yet and whose file identities do not depend on the path.
 #[cfg(not(target_os = "macos"))]
 fn dir_identity(meta: &std::fs::Metadata) -> Option<Vec<i128>> {
     if !meta.is_dir() {
@@ -250,7 +250,7 @@ pub(super) fn sync_files(
 
 /// fsync every directory in `dirs` through a handle that must be the
 /// directory recorded (`false`: one is not, the tree changed). Unix only:
-/// Windows has no directory fsync.
+/// on Windows `ws verify` does not flush directories yet.
 pub(super) fn sync_directories(
     tree: &Tree<'_>,
     record: &Record,

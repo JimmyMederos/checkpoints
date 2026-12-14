@@ -10,6 +10,8 @@
 //! - W31: `ws new` refuses a path a workspace holds, in any letter case.
 //! - W32: `ws new` refuses a case-sensitive parent folder, and one inside a
 //!   folder a cloud sync client keeps.
+//! - W28 (B5): `ws new` builds the tree in private staging, so nobody but
+//!   this user and SYSTEM can rename or delete it while it is written.
 
 #![cfg(windows)]
 
@@ -288,4 +290,62 @@ fn ws_status_counts_names_win32_would_rename_and_names_a_bind_link_as_a_mount() 
         std::fs::metadata(outside.join("big.bin")).unwrap().len(),
         100_000
     );
+}
+
+/// W28, B5: the staging container is private from its first instant (owner
+/// the user, a protected list for the user and SYSTEM), so the tree built in
+/// it carries exactly those two entries and nothing from the folder it is
+/// placed in. Measured on NTFS: when the tree is renamed out of the
+/// container, the entries it inherited become its own, protected (`P`, not
+/// inherited), and everything below keeps inheriting them; so the placed
+/// workspace stays the user's and SYSTEM's only. It used to inherit the
+/// parent's list (Authenticated Users' Modify on a secondary drive's root
+/// included).
+#[test]
+fn ws_new_builds_the_tree_in_private_staging() {
+    let scratch = Scratch::new("ws-private");
+    let project = git_project(&scratch);
+    let tree = scratch.path("w1");
+    must_succeed(ckpt(
+        &project,
+        &["ws", "new", "w1", "--path", tree.to_str().unwrap()],
+    ));
+    assert!(tree.join("a.txt").is_file(), "{}", tree.display());
+    let ps = |script: String| {
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let me = ps("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value".into());
+    // (path, the access list's flags, each entry's flags)
+    for (path, protected, entry_flags) in [
+        (tree.clone(), true, "OICI"),
+        (tree.join("a.txt"), false, "ID"),
+    ] {
+        let sddl = ps(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()));
+        let dacl = sddl.split_once("D:").map(|(_, d)| d.to_string()).unwrap();
+        let (flags, rest) = dacl.split_once('(').unwrap();
+        assert_eq!(flags.contains('P'), protected, "{}: {sddl}", path.display());
+        let mut sids: Vec<&str> = rest
+            .split('(')
+            .map(|ace| ace.trim_end_matches(')'))
+            .map(|ace| {
+                let fields: Vec<&str> = ace.split(';').collect();
+                assert_eq!(
+                    (fields[0], fields[1], fields[2]),
+                    ("A", entry_flags, "FA"),
+                    "{}: {sddl}",
+                    path.display()
+                );
+                fields[5]
+            })
+            .collect();
+        sids.sort();
+        let mut want = vec![me.as_str(), "SY"];
+        want.sort();
+        assert_eq!(sids, want, "{}: {sddl}", path.display());
+    }
 }

@@ -23,11 +23,33 @@ impl<D: DirHandle> RootedDir<D> {
         self.create_child_root_exclusive_with_mode(name, 0o777)
     }
 
-    /// Claim a private staging directory with mode 0700 from its first
-    /// instant on Unix. The same exclusive-open rules apply.
-    #[cfg(target_os = "macos")]
+    /// Claim a private staging directory, private from its first instant:
+    /// mode 0700 on Unix; on Windows owned by the user, with a protected
+    /// access list giving full control to the user and SYSTEM only (DESIGN
+    /// B5), read back before the authority is handed out. The same
+    /// exclusive-open rules apply.
     pub fn create_private_child_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
-        self.create_child_root_exclusive_with_mode(name, 0o700)
+        let child =
+            self.create_child_root_exclusive_via(name, |dir, os| dir.create_private_dir(os))?;
+        child
+            .root
+            .check_private_dir()
+            .map_err(|e| io_err(e, "check the new private directory", name))?;
+        Ok(child)
+    }
+
+    /// Open the direct child directory `name` that
+    /// [`Self::create_private_child_root`] made, and refuse unless it is
+    /// still private (Windows: the owner and the access list are exactly what
+    /// they were made with; `fs/private-dir-changed`). Nothing in a directory
+    /// that fails this is trusted or removed.
+    pub fn open_private_child_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        let child = self.open_child_root(name)?;
+        child
+            .root
+            .check_private_dir()
+            .map_err(|e| io_err(e, "check the private directory", name))?;
+        Ok(child)
     }
 
     /// Claim a directory others may read but only its owner may change,
@@ -48,6 +70,15 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         mode: u32,
     ) -> Result<RootedDir<D>, CheckpointError> {
+        self.create_child_root_exclusive_via(name, |dir, os| dir.create_dir_with_mode(os, mode))
+    }
+
+    /// [`Self::create_child_root_exclusive`] with the creating call given.
+    fn create_child_root_exclusive_via(
+        &self,
+        name: &str,
+        create: impl FnOnce(&D, &OsStr) -> io::Result<()>,
+    ) -> Result<RootedDir<D>, CheckpointError> {
         let components = validate_rel_path(name)?;
         if components.len() != 1 {
             return Err(checkpoint_format::error::refusal(
@@ -57,8 +88,7 @@ impl<D: DirHandle> RootedDir<D> {
             ));
         }
         self.check_not_forbidden(&self.root, name)?;
-        self.root
-            .create_dir_with_mode(OsStr::new(&components[0]), mode)
+        create(&self.root, OsStr::new(&components[0]))
             .map_err(|error| io_err(error, "create exclusive child directory", name))?;
         let mut child = if self.no_cross_mounts {
             self.open_child_root_no_xdev(name)?

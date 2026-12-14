@@ -337,6 +337,7 @@ dependencies = [
  "checkpoint-holder-scan",
  "checkpoint-reconcile",
  "checkpoint-store",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -32,9 +32,8 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
     let sname = run
         .staging_name()
         .ok_or_else(|| fail("ws/new-staging", "the record names no staging directory"))?;
-    #[cfg(not(target_os = "macos"))]
-    let container = parent.create_child_root_exclusive(&sname);
-    #[cfg(target_os = "macos")]
+    // Private from its first instant (Windows: owned by the user, with a
+    // protected access list for the user and SYSTEM only; HAZARDS W28).
     let container = parent.create_private_child_root(&sname);
     let container = container.map_err(|err| {
         fail(

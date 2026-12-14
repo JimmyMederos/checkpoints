@@ -219,7 +219,7 @@ impl<D: DirHandle> RootedDir<D> {
         self.check_identity_not_forbidden(identity, rel)
     }
 
-    fn check_identity_not_forbidden(
+    pub(in crate::rooted) fn check_identity_not_forbidden(
         &self,
         identity: HandleIdentity,
         rel: &str,

@@ -141,8 +141,9 @@ impl<D: DirHandle> RootedDir<D> {
     /// more open than that, even for an instant) and set to exactly 0700 on
     /// its held handle (the umask may have taken more). The name is OS
     /// randomness (no deterministic fallback); exclusivity rests on the
-    /// creating syscall. Windows has no POSIX modes: the container gets the
-    /// parent's inherited permissions there.
+    /// creating syscall. Windows has no POSIX modes: the container is made
+    /// private by its access list there
+    /// ([`Self::create_private_child_root`]).
     pub fn create_private_dir(
         &self,
         prefix: &str,
@@ -150,7 +151,7 @@ impl<D: DirHandle> RootedDir<D> {
         let name = super::publication::staging_name(prefix.trim_end_matches('-'))?;
         // `staging_name` ends in `.tmp`, which is a file's suffix: drop it.
         let name = name.trim_end_matches(".tmp").to_string();
-        let child = self.create_child_root_exclusive_with_mode(&name, 0o700)?;
+        let child = self.create_private_child_root(&name)?;
         // Through the held handle (`.` of the new directory), never by name.
         #[cfg(unix)]
         if let Err(err) = child.root.chmod(OsStr::new("."), 0o700) {

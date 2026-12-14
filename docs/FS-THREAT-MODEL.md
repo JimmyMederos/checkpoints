@@ -664,7 +664,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `fs/tests/torture.rs`, `fs/tests/fast_walk.rs`.
 - P2. **Windows** (partially supported): `windows-sys` handle-relative opens
   (`NtCreateFile` with object attributes, no-reparse), reparse-point and
-  junction inspection, no directory fsync (R5), reserved-name and
+  junction inspection, directory flush on NTFS only (R5, through a handle
+  with `FILE_ADD_FILE` reopened from the held one), reserved-name and
   trailing-dot/space refusals, and a `GetProcessTimes`-based liveness probe. The
   backend is one of the crate's scoped unsafe exceptions (§6, U2). Tests: `fs/tests/windows_leg.rs`
   (Windows-only), `verbs/tests/g4_conf_windows.rs`; the

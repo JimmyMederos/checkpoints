@@ -11,7 +11,8 @@
 //! 2. staging under `<root>/tmp/` with an exclusive create,
 //!    filename `<label>-<pid hex>-<16 random hex>.tmp`.
 //! 3. fsync of the staged file, rename into the shard, then fsync of the
-//!    shard directory — POSIX; win32 reports the honest `dir_synced: false`.
+//!    shard directory — POSIX, and NTFS on Windows; elsewhere win32 reports
+//!    the honest `dir_synced: false`.
 //! 4. a promote failure sweeps the staging file and rethrows
 //!
 //! # Authority continuity

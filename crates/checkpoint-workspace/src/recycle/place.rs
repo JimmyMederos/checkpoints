@@ -49,12 +49,12 @@ impl Run<'_> {
         // wrong is written again from the store first. Nothing unverified
         // reaches the tree.
         let container = match parent.metadata(&sname)? {
-            Some(_) => parent.open_child_root(&sname)?,
+            Some(_) => parent.open_private_child_root(&sname)?,
             None if need.is_empty() => {
                 return self.finish_place(&parent, &tree, &sname, &same_tree, BTreeSet::new(), t)
             }
             None => {
-                let made = parent.create_child_root_exclusive(&sname)?;
+                let made = parent.create_private_child_root(&sname)?;
                 parent.chmod_dir(&sname, 0o700)?;
                 made
             }
@@ -298,7 +298,18 @@ impl Run<'_> {
                 scope.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let Some(rel) = paths.get(i) else { break };
-                    let done = open(rel).and_then(|file| {
+                    // Windows flushes only through a handle with write
+                    // access (DESIGN B9); elsewhere the read handle does.
+                    #[cfg(windows)]
+                    let opened = dir
+                        .open_regular_file_write(rel)
+                        .map_err(|e| not_durable(rel, e.message))
+                        .and_then(|f| {
+                            f.ok_or_else(|| not_durable(rel, "it is not there".to_string()))
+                        });
+                    #[cfg(not(windows))]
+                    let opened = open(rel);
+                    let done = opened.and_then(|file| {
                         file.sync_data()
                             .map_err(|e| not_durable(rel, e.to_string()))
                     });

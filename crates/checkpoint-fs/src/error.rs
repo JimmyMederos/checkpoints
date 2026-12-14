@@ -84,6 +84,12 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
         }
         None => {}
     }
+    if let Some(refused) = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::backend::WorkspaceRefusal>())
+    {
+        return workspace_refusal(refused, op, path);
+    }
     // A backend that cannot read a link's target (Windows: symbolic links,
     // junctions and every other reparse point) says so; name the path and
     // what to do instead of a bare "readlink failed".
@@ -196,6 +202,67 @@ pub fn platform_unavailable(operation: &'static str) -> CheckpointError {
         "fs/platform-unavailable",
         format!("{operation}: ckpt cannot do this safely on this platform yet (there is no filesystem backend that guarantees it stays inside the directory)"),
         JsonObject::from([("operation", JsonValue::from(operation))]),
+    )
+}
+
+/// What a workspace removal or a private directory refuses (Windows parity
+/// B5, B6), as its typed code:
+///
+/// - `fs/case-sensitive-directory`: a directory that compares names exactly;
+/// - `fs/reparse-point-refused`: a reparse point that is not a link (a cloud
+///   files placeholder, WOF, dedup, a socket, a container layer);
+/// - `fs/delete-semantics-unavailable`: the volume cannot delete the way a
+///   workspace removal must (POSIX semantics, ignoring read-only), and no
+///   fallback that changes the entry first is taken;
+/// - `fs/private-dir-changed`: a private directory's owner or access list is
+///   not what ckpt made;
+/// - `fs/unsupported-volume`: not a local, fixed NTFS volume;
+/// - `fs/cloud-sync-root`: inside a cloud files sync root (OneDrive).
+pub fn workspace_refusal(
+    refused: &crate::backend::WorkspaceRefusal,
+    op: &'static str,
+    path: &str,
+) -> CheckpointError {
+    use crate::backend::WorkspaceRefusal as R;
+    let (code, hint) = match refused {
+        R::CaseSensitive => (
+            "fs/case-sensitive-directory",
+            "ckpt does not support case-sensitive directories on Windows yet; `fsutil file \
+             setCaseSensitiveInfo <dir> disable` turns it off when no two names in it differ \
+             only by case",
+        ),
+        R::ReparseTag(_) => (
+            "fs/reparse-point-refused",
+            "nothing was removed from it; remove or dehydrate it yourself (a cloud files \
+             placeholder's delete reaches the cloud)",
+        ),
+        R::DeleteSemantics(_) => (
+            "fs/delete-semantics-unavailable",
+            "workspaces need an NTFS volume on Windows 10 1709 or later",
+        ),
+        R::PrivateDirChanged(_) => (
+            "fs/private-dir-changed",
+            "ckpt made this directory private and someone changed who may use it since, so \
+             nothing in it is trusted or removed; look at it and remove it yourself",
+        ),
+        R::Volume(_) => (
+            "fs/unsupported-volume",
+            "workspaces need a local, fixed NTFS volume on Windows",
+        ),
+        R::CloudSync(_) => (
+            "fs/cloud-sync-root",
+            "ckpt does not keep workspaces in a OneDrive or other sync client's folder: a \
+             delete there reaches the cloud",
+        ),
+    };
+    refusal(
+        code,
+        format!("{op} refused for {path:?}: {refused}"),
+        JsonObject::from([
+            ("op", JsonValue::from(op)),
+            ("path", JsonValue::from(path)),
+            ("hint", JsonValue::from(hint)),
+        ]),
     )
 }
 

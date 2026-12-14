@@ -20,7 +20,7 @@ impl Run<'_> {
         if name.is_empty() || parent.metadata(&name)?.is_none() {
             return Ok(false);
         }
-        let container = parent.open_child_root(&name)?;
+        let container = parent.open_private_child_root(&name)?;
         crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;
         drop(container);
         parent.remove_empty_dir(&name)?;
@@ -44,7 +44,7 @@ impl Run<'_> {
                 "the record names no staging directory of this recycle beside the tree",
             ));
         }
-        let container = parent.create_child_root_exclusive(&name).map_err(|err| {
+        let container = parent.create_private_child_root(&name).map_err(|err| {
             fail(
                 "ws/recycle-staging",
                 format!(

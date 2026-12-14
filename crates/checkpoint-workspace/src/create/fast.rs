@@ -393,7 +393,7 @@ pub(super) fn stage(
     let sname = run
         .staging_name()
         .ok_or_else(|| fail("ws/new-staging", "the record names no staging directory"))?;
-    let container = parent.create_child_root_exclusive(&sname).map_err(|err| {
+    let container = parent.create_private_child_root(&sname).map_err(|err| {
         fail(
             "ws/new-staging",
             format!(

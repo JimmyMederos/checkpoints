@@ -250,11 +250,9 @@ pub(super) fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::
         run_writing(root, args)?
     };
     let fsync = |path: &Path| -> Result<(), crate::git::GitError> {
-        std::fs::File::open(path)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| {
-                crate::git::GitError::Io(format!("{} could not be synced: {e}", path.display()))
-            })
+        sync_path(path).map_err(|e| {
+            crate::git::GitError::Io(format!("{} could not be synced: {e}", path.display()))
+        })
     };
     // git syncs the ref files it writes (2.36+); the directories their
     // renames went into are synced here in every case (review round 4,
@@ -347,7 +345,44 @@ pub(super) fn replace_index(admin: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
     std::fs::rename(&lock, admin.join("index"))?;
-    std::fs::File::open(admin)?.sync_all()
+    sync_path(admin)
+}
+
+/// Flush the file or directory at `path`. A directory goes through the
+/// platform's rooted authority (DESIGN B9: on Windows `File::open` cannot
+/// open one, and NTFS flushes it only through a handle with write access);
+/// so does a file on Windows, where a flush needs a write handle. A
+/// directory the platform cannot flush is an error here: the caller
+/// promised it durable.
+pub(super) fn sync_path(path: &Path) -> std::io::Result<()> {
+    let as_io = |e: CheckpointError| std::io::Error::other(e.message);
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        let synced = PlatformRootedDir::open(path)
+            .and_then(|dir| dir.sync_held_directory())
+            .map_err(as_io)?;
+        if !synced {
+            return Err(std::io::Error::other(
+                "this platform or volume cannot flush a directory",
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(std::io::Error::other("not a file in a directory"));
+        };
+        let name = name
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("not a UTF-8 name"))?;
+        PlatformRootedDir::open(parent)
+            .and_then(|dir| dir.open_regular_file_write(name))
+            .map_err(as_io)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?
+            .sync_all()
+    }
+    #[cfg(not(windows))]
+    std::fs::File::open(path)?.sync_all()
 }
 
 // ---------------------------------------------------------------------
