@@ -10,8 +10,8 @@
   `ws status` does not count its bytes. Before, `save` captured the files
   behind it, `take` overwrote and deleted them, and `gc` deleted one. ckpt
   now refuses `fs/mount-guard-unavailable` on a Windows volume that cannot
-  list an entry's names (FAT, exFAT, some network shares); NTFS is the
-  supported filesystem.
+  list an entry's names or gives no file ids (FAT, exFAT, some network
+  shares), or has 128-bit file ids (ReFS); NTFS is the supported filesystem.
 - **Windows: removing a junction as a link.** The unlink used by `ws new`'s
   cleanup of a failed run could not remove a directory junction or directory
   symbolic link; it now removes it as a link and never what it points at. A

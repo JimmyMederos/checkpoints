@@ -10,8 +10,30 @@
 //! `FileHardLinkFullIdInformation` is refused by NTFS with
 //! `STATUS_INVALID_PARAMETER`, measured on Windows 11 26100.) An entry opened by the
 //! name `name` relative to the held directory `parent` is that directory's own
-//! entry only if one of its names is `name` in `parent`. Anything else is a
-//! crossing, refused as `fs/mount-boundary` (docs/HAZARDS.md W26).
+//! entry only if one of its links is in `parent` (identity: the file reference
+//! of the directory that holds the link, on the same volume) and that link is
+//! the one `name` named. Anything else is a crossing, refused as
+//! `fs/mount-boundary` (docs/HAZARDS.md W26).
+//!
+//! Identity decides containment: an entry with no link in `parent` is outside
+//! it, whatever it is called. The name is still needed for one case identity
+//! cannot see, a bind link whose backing is a SIBLING in the same directory
+//! (one entry of the tree shown under a second name, so a restore deleting
+//! under one name would delete the other). NTFS opens an entry by more than
+//! one spelling, while its link lists one: the comparison is normalised to
+//! what NTFS itself treats as the same name, so it can only refuse an alias,
+//! never accept an entry identity refused:
+//! - letter case: `CompareStringOrdinal` ignoring case (the same upper-case
+//!   table NTFS folds with; a difference fails closed);
+//! - the 8.3 alias (`RUNNER~1` for `runneradmin`, the CI runner's TEMP): the
+//!   link lists only the long name, so a name that is not the long name is
+//!   compared with the opened entry's own short name
+//!   (`FileAlternateNameInformation`), an attribute of that entry, not of the
+//!   spelling used;
+//! - trailing dots and spaces, and `\\?\` prefixes, are Win32 path rewrites:
+//!   a handle-relative NT open takes the name as given (and `check_component`
+//!   refuses a trailing dot or space), and the root's name comes from the
+//!   final path the handle reports.
 //!
 //! Measured (2026-12, Windows 11 26100): a plain directory link, a merged
 //! link, a link whose virtual path is the tree root and a link on a single
@@ -31,8 +53,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path};
 
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileHardLinkInformation, NtQueryInformationFile, FILE_LINKS_INFORMATION,
-    FILE_LINK_ENTRY_INFORMATION,
+    FileAlternateNameInformation, FileHardLinkInformation, NtQueryInformationFile,
+    FILE_LINKS_INFORMATION, FILE_LINK_ENTRY_INFORMATION,
 };
 use windows_sys::Win32::Foundation::{
     HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
@@ -42,13 +64,36 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::backend::NameCrossing;
 
-/// The volume and 64-bit file reference of the object behind `handle`: what
-/// `FileHardLinkInformation` names a parent by.
-fn id_of(handle: HANDLE) -> io::Result<(u32, u64)> {
-    let info = super::file_information(handle)?;
+/// The full volume serial and the 64-bit file reference of the object behind
+/// `handle`: what `FileHardLinkInformation` names a parent by. Cannot-tell
+/// when the volume gives no identity (a zero serial or id, as some network
+/// and FUSE-style filesystems do) or a 128-bit id that a 64-bit reference
+/// cannot name (ReFS): comparing truncated ids could take another directory
+/// for this one.
+///
+/// The volume serial is what tells volume roots apart (every NTFS root is
+/// file 5); a bind link does not virtualize it (measured: a handle opened
+/// through a link on E: to a directory on C: reports C:'s serial).
+fn id_of(handle: HANDLE) -> io::Result<(u64, u64)> {
+    let info = super::identity::id_info(handle)
+        .map_err(|e| unknown(format!("the volume gave no file id ({e})")))?;
+    let id = info.FileId.Identifier;
+    let (low, high) = id.split_at(8);
+    if info.VolumeSerialNumber == 0 || id.iter().all(|&b| b == 0) {
+        return Err(unknown(
+            "the volume gives no volume serial or file id".to_string(),
+        ));
+    }
+    if high.iter().any(|&b| b != 0) {
+        return Err(unknown(
+            "the volume's file ids are 128-bit (ReFS), which its list of an entry's names \
+             cannot name"
+                .to_string(),
+        ));
+    }
     Ok((
-        info.dwVolumeSerialNumber,
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        info.VolumeSerialNumber,
+        u64::from_le_bytes(low.try_into().expect("eight bytes")),
     ))
 }
 
@@ -90,8 +135,14 @@ fn links(handle: HANDLE) -> Result<Vec<Link>, i32> {
         if status < 0 {
             return Err(status);
         }
-        // Safety: the buffer is initialized u64s, read as bytes in bounds.
-        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes_len) };
+        // Only the bytes the kernel says it wrote are the answer.
+        let written = iosb.Information;
+        if written > bytes_len {
+            return Err(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        // Safety: the buffer is initialized u64s, read as bytes in bounds
+        // (`written` <= its length).
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), written) };
         return parse_links(bytes).ok_or(STATUS_INFO_LENGTH_MISMATCH);
     }
 }
@@ -100,8 +151,13 @@ fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Parse a `FILE_LINKS_INFORMATION` buffer; `None` if it is malformed.
+/// Parse a `FILE_LINKS_INFORMATION` answer; `None` if it is malformed: shorter
+/// than its header, an entry or a name past its end, or a chain of entries
+/// that ends before `EntriesReturned` of them.
 fn parse_links(bytes: &[u8]) -> Option<Vec<Link>> {
+    if bytes.len() < offset_of!(FILE_LINKS_INFORMATION, Entry) {
+        return None;
+    }
     let count = read_u32(bytes, offset_of!(FILE_LINKS_INFORMATION, EntriesReturned))?;
     let mut at = offset_of!(FILE_LINKS_INFORMATION, Entry);
     let mut out = Vec::new();
@@ -130,7 +186,7 @@ fn parse_links(bytes: &[u8]) -> Option<Vec<Link>> {
         }
         at = at.checked_add(next)?;
     }
-    Some(out)
+    (out.len() == count as usize).then_some(out)
 }
 
 /// The same name to NTFS (ordinal, case-insensitive with the system's
@@ -146,11 +202,47 @@ fn same_name(a: &[u16], b: &[u16]) -> bool {
     unsafe { CompareStringOrdinal(a.as_ptr(), la, b.as_ptr(), lb, 1) == CSTR_EQUAL }
 }
 
+/// The entry's own 8.3 name, if it has one (`FILE_NAME_INFORMATION`: the
+/// length in bytes, then the name).
+fn short_name(handle: HANDLE) -> Option<Vec<u16>> {
+    // u64 storage keeps the u32 length aligned; an 8.3 name is 12 characters.
+    let mut buffer = [0u64; 8];
+    let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
+    // Safety: `buffer` is live for its 64 bytes and `iosb` a live out-param;
+    // the handle is held by the caller.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut iosb,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            FileAlternateNameInformation,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let len = read_u32(&bytes, 0)? as usize;
+    let name: Vec<u16> = bytes
+        .get(4..4usize.checked_add(len)?)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn unknown(why: String) -> io::Error {
+    io::Error::other(NameCrossing::CannotTell(why))
+}
+
 fn cannot_tell(status: i32) -> io::Error {
-    io::Error::other(NameCrossing::CannotTell(format!(
+    unknown(format!(
         "the volume could not list the entry's own names (NTSTATUS 0x{:08x})",
         status as u32
-    )))
+    ))
 }
 
 /// What the look at an opened entry found.
@@ -171,14 +263,24 @@ pub(super) fn check_own_entry(parent: HANDLE, name: &OsStr, opened: &File) -> io
     let opened = opened.as_raw_handle() as HANDLE;
     let own = links(opened).map_err(cannot_tell)?;
     let name: Vec<u16> = name.encode_wide().collect();
+    let (opened_volume, _) = id_of(opened)?;
     let info = super::file_information(opened)?;
-    if info.dwVolumeSerialNumber == volume
-        && own
-            .iter()
-            .any(|(id, link)| *id == held && same_name(link, &name))
-    {
-        return Ok(Own::Yes);
+    let in_parent: Vec<&[u16]> = own
+        .iter()
+        .filter(|(id, _)| *id == held)
+        .map(|(_, link)| link.as_slice())
+        .collect();
+    if opened_volume == volume && !in_parent.is_empty() {
+        // Identity holds; the name must be one of this entry's own spellings.
+        if in_parent.iter().any(|link| same_name(link, &name))
+            || short_name(opened).is_some_and(|short| same_name(&short, &name))
+        {
+            return Ok(Own::Yes);
+        }
     }
+    // The kernel's own count of names: zero once the entry is deleted. Its
+    // link list is not empty then (measured: the one link moves to
+    // `$Extend\$Deleted`), so the count, not the list, says it.
     if info.nNumberOfLinks == 0 {
         return Ok(Own::Deleted);
     }
@@ -227,16 +329,25 @@ fn is_crossed(e: &io::Error) -> bool {
 /// entry under its own final name? The path the handle reports (the virtual
 /// one under a bind link) gives the parent and the name; the parent is opened
 /// by that path. A volume's root directory has no parent and is not checked.
+///
+/// A root renamed between its final path and the look fails the look once;
+/// the path is read and looked at again, as `open_own` does.
 pub(super) fn check_root(root: &File) -> io::Result<()> {
-    let path = super::handle_path_as(root, super::VOLUME_NAME_GUID)
-        .or_else(|_| super::handle_path(root))?;
-    let (Some(parent), Some(Component::Normal(name))) =
-        (path.parent(), path.components().next_back())
-    else {
-        return Ok(());
-    };
-    let parent = open_parent(parent)?;
-    check_own_entry(parent.as_raw_handle() as HANDLE, name, root).map(drop)
+    let mut crossed_once = false;
+    loop {
+        let path = super::handle_path_as(root, super::VOLUME_NAME_GUID)
+            .or_else(|_| super::handle_path(root))?;
+        let (Some(parent), Some(Component::Normal(name))) =
+            (path.parent(), path.components().next_back())
+        else {
+            return Ok(());
+        };
+        let parent = open_parent(parent)?;
+        match check_own_entry(parent.as_raw_handle() as HANDLE, name, root) {
+            Err(e) if !crossed_once && is_crossed(&e) => crossed_once = true,
+            other => return other.map(drop),
+        }
+    }
 }
 
 fn open_parent(path: &Path) -> io::Result<File> {
@@ -283,6 +394,20 @@ mod tests {
         assert_eq!(links[0].0, 1);
         assert_eq!(String::from_utf16(&links[1].1).unwrap(), "other name");
         assert!(parse_links(&buffer[..buffer.len() - 20]).is_none());
+        // Shorter than the header: what an Information of 0 leaves.
+        assert!(parse_links(&[]).is_none());
+        assert!(parse_links(&buffer[..7]).is_none());
+        // The chain ends (NextEntryOffset 0) before EntriesReturned entries.
+        let mut early = Vec::new();
+        early.extend_from_slice(&0u32.to_le_bytes());
+        early.extend_from_slice(&2u32.to_le_bytes());
+        early.extend(entry(1, "a.txt", true));
+        early.extend(entry(2, "other name", true));
+        assert!(parse_links(&early).is_none());
+        // More entries than the count claims are not read past it.
+        let mut one = buffer.clone();
+        one[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(parse_links(&one).unwrap().len(), 1);
     }
 
     /// The answer NTFS gave for a directory `qdir` (Windows 11 26100).

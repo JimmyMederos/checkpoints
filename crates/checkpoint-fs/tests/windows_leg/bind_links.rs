@@ -136,6 +136,8 @@ fn a_root_that_is_a_bind_link_is_refused_at_open() {
     let Some(_link) = bind_or_skip(&virtual_root, &outside, false) else {
         return;
     };
+    // The backing is a sibling in the same directory: identity alone (a link
+    // in the parent) would accept it; its link is under another name.
     let err = WinRootedDir::open(&virtual_root).err().expect("refused");
     assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
     // A root BELOW a bind link is that directory itself, as a root below a
@@ -167,26 +169,136 @@ fn a_volume_root_and_a_relative_root_still_open() {
     WinRootedDir::open(std::path::Path::new(".")).unwrap();
 }
 
-/// W27: a junction is removed as the link it is (the open used to refuse it
-/// as a directory, so a failed `ws new`'s staging cleanup could not remove
-/// one), its target is untouched, and a real directory is still refused.
+/// W27: a junction or a directory symbolic link is removed as the link it
+/// is, by both unlinks (the open used to refuse it as a directory, so a failed
+/// `ws new`'s staging cleanup could not remove one); its target is untouched,
+/// and a real directory is still refused.
 #[test]
 fn a_junction_is_unlinked_as_a_link_and_a_directory_is_still_refused() {
-    let tmp = TempDir::new("junction-unlink");
-    let (root, outside) = tree(&tmp);
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(root.join("jn"))
-        .arg(&outside)
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-    let rooted = WinRootedDir::open(&root).unwrap();
-    rooted.remove_entry("jn").unwrap();
-    assert!(std::fs::symlink_metadata(root.join("jn")).is_err());
-    outside_intact(&outside);
+    type Unlink = fn(&WinRootedDir, &str) -> Result<(), checkpoint_format::CheckpointError>;
+    let unlinks: [(&str, Unlink); 2] = [
+        ("remove_entry", |rooted, name| rooted.remove_entry(name)),
+        ("remove_entry_no_xdev", |rooted, name| {
+            rooted.remove_entry_no_xdev(name)
+        }),
+    ];
+    for (which, unlink) in unlinks {
+        let tmp = TempDir::new("junction-unlink");
+        let (root, outside) = tree(&tmp);
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(root.join("jn"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let symlink = match std::os::windows::fs::symlink_dir(&outside, root.join("dl")) {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!(
+                    "SKIP-LOUD: ERROR_PRIVILEGE_NOT_HELD: no directory symbolic link; the \
+                     {which} symlink leg did not run"
+                );
+                false
+            }
+            Err(e) => panic!("directory symlink: {e:?}"),
+        };
+        let rooted = WinRootedDir::open(&root).unwrap();
+        unlink(&rooted, "jn").unwrap_or_else(|e| panic!("{which} jn: {} {}", e.code, e.message));
+        assert!(
+            std::fs::symlink_metadata(root.join("jn")).is_err(),
+            "{which}"
+        );
+        if symlink {
+            unlink(&rooted, "dl")
+                .unwrap_or_else(|e| panic!("{which} dl: {} {}", e.code, e.message));
+            assert!(
+                std::fs::symlink_metadata(root.join("dl")).is_err(),
+                "{which}"
+            );
+        }
+        outside_intact(&outside);
 
-    let err = rooted.remove_entry("own").unwrap_err();
-    assert_eq!(err.code, "fs/type-mismatch", "{}", err.message);
-    assert!(root.join("own").join("a.txt").exists());
+        let err = unlink(&rooted, "own").unwrap_err();
+        assert_eq!(err.code, "fs/type-mismatch", "{which}: {}", err.message);
+        assert!(root.join("own").join("a.txt").exists(), "{which}");
+    }
+}
+
+/// W26 across volumes: every NTFS volume's root directory is file 5, so a
+/// bind link to another volume is told apart by the volume serial, which the
+/// filter does not virtualize (measured: a handle through a link on E: to a
+/// directory on C: reports C:'s serial). Needs a second local volume: on the
+/// CI runner the build directory (D:) and TEMP (C:); elsewhere
+/// `CKPT_TEST_OTHER_VOLUME_DIR` names a scratch directory on another volume.
+#[test]
+fn a_bind_link_to_another_volume_is_a_mount_boundary() {
+    let volume_of = |path: &std::path::Path| {
+        path.components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_uppercase())
+    };
+    let temp_volume = volume_of(&std::env::temp_dir());
+    let other = std::env::var_os("CKPT_TEST_OTHER_VOLUME_DIR")
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .chain(std::iter::once(std::path::PathBuf::from(env!(
+            "CARGO_TARGET_TMPDIR"
+        ))))
+        .find(|dir| volume_of(dir) != temp_volume);
+    let Some(other) = other else {
+        eprintln!(
+            "SKIP-LOUD: no directory on a volume other than TEMP's (set \
+             CKPT_TEST_OTHER_VOLUME_DIR); the cross-volume bind-link leg did not run"
+        );
+        return;
+    };
+    let tmp = TempDir::new("bindlink-volume");
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("bl")).unwrap();
+    std::fs::write(root.join("f.txt"), b"placeholder").unwrap();
+    let outside = other.join(format!("ckpt-bindlink-volume-{}", std::process::id()));
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir_all(outside.join("sub")).unwrap();
+    let _remove = Remove(outside.clone());
+    std::fs::write(outside.join("sentinel.txt"), b"OUTSIDE").unwrap();
+    std::fs::write(outside.join("sub").join("deep.txt"), b"DEEP").unwrap();
+    std::fs::write(outside.join("f.txt"), b"OUTSIDE-FILE").unwrap();
+    // Dropped (links removed) before `_remove` and `tmp`.
+    let Some(_dir_link) = bind_or_skip(&root.join("bl"), &outside, false) else {
+        return;
+    };
+    let Some(_file_link) = bind_or_skip(&root.join("f.txt"), &outside.join("f.txt"), false) else {
+        return;
+    };
+    assert_eq!(
+        std::fs::read(root.join("bl").join("sentinel.txt")).unwrap(),
+        b"OUTSIDE"
+    );
+    let rooted = WinRootedDir::open(&root).unwrap();
+    let codes = [
+        rooted.metadata("bl").map(drop).unwrap_err().code,
+        rooted.read_dir("bl").map(drop).unwrap_err().code,
+        rooted.open_child_root("bl").map(drop).unwrap_err().code,
+        rooted.remove_entry("bl/sentinel.txt").unwrap_err().code,
+        rooted.metadata("f.txt").map(drop).unwrap_err().code,
+        rooted.remove_entry("f.txt").unwrap_err().code,
+        WinRootedDir::open(&root.join("bl"))
+            .map(drop)
+            .unwrap_err()
+            .code,
+    ];
+    for code in codes {
+        assert_eq!(code, "fs/mount-boundary");
+    }
+    outside_intact(&outside);
+    assert_eq!(
+        std::fs::read(outside.join("f.txt")).unwrap(),
+        b"OUTSIDE-FILE"
+    );
 }

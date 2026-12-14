@@ -33,6 +33,8 @@ fn a_private_directory_is_not_shared_and_a_grant_of_delete_child_or_acl_rights_i
     // or delete its entries, or give itself that right.
     for (name, ace, who) in [
         ("delete-child", "*S-1-1-0:(DC)", "Everyone"),
+        // Inherit-only: not the directory's own, but the new tree's.
+        ("inherit-only", "*S-1-1-0:(OI)(CI)(IO)(F)", "Everyone"),
         ("full", "*S-1-5-32-545:(F)", "Users"),
         ("write-dac", "*S-1-5-11:(WDAC)", "Authenticated Users"),
         ("write-owner", "*S-1-5-11:(WO)", "Authenticated Users"),
@@ -43,12 +45,12 @@ fn a_private_directory_is_not_shared_and_a_grant_of_delete_child_or_acl_rights_i
         assert!(how.contains(who), "{ace}: {how}");
     }
 
-    // Not shared: an entry that applies only to what is created below
-    // (CREATOR OWNER on every profile), and Modify, which gives DELETE on
+    // Not shared: full control inherited by CREATOR OWNER (on every
+    // profile; it becomes the creator), and Modify, which gives DELETE on
     // the new entries but not FILE_DELETE_CHILD on the directory: the
     // default for folders at the root of a drive (documented in W28).
     for (name, ace) in [
-        ("inherit-only", "*S-1-1-0:(OI)(CI)(IO)(F)"),
+        ("creator-owner", "*S-1-3-0:(OI)(CI)(IO)(F)"),
         ("modify", "*S-1-5-11:(OI)(CI)(M)"),
         ("read", "*S-1-1-0:(RX)"),
     ] {

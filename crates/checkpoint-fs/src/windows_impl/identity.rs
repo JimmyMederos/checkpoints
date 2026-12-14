@@ -15,14 +15,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
 };
 
-/// Strong identity of one live Windows handle for publication verification.
-pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
+/// The full volume serial and 128-bit file id of a live handle.
+pub(super) fn id_info(handle: HANDLE) -> io::Result<FILE_ID_INFO> {
     let mut info: FILE_ID_INFO = unsafe { zeroed() };
-    // Safety: `info` is a correctly sized live out-param and `file` owns a
-    // valid handle for the duration of the call.
+    // Safety: `info` is a correctly sized live out-param and the caller holds
+    // `handle` for the duration of the call.
     if unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle() as HANDLE,
+            handle,
             FileIdInfo,
             (&raw mut info).cast(),
             size_of::<FILE_ID_INFO>() as u32,
@@ -31,6 +31,12 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
     {
         return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+/// Strong identity of one live Windows handle for publication verification.
+pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
+    let info = id_info(file.as_raw_handle() as HANDLE)?;
     Ok(PublicationIdentity {
         volume: info.VolumeSerialNumber,
         file_id: info.FileId.Identifier,

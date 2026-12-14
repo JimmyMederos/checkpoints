@@ -711,21 +711,26 @@ mod tests {
     /// failed, so it never did), read-only directory included.
     #[test]
     fn a_directory_is_opened_for_its_flush_and_flushed() {
-        let dir = std::env::temp_dir().join(format!("ckpt-admin-sync-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        open_dir_for_sync(&dir).unwrap().sync_all().unwrap();
+        struct Scratch(PathBuf); // removed even when an assertion fails
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                #[cfg(windows)] // read-only (below), or the removal fails
+                let _ = Command::new("attrib").arg("-R").arg(&self.0).status();
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("ckpt-admin-sync-{}", std::process::id())));
+        let dir = &scratch.0;
+        std::fs::create_dir_all(dir).unwrap();
+        open_dir_for_sync(dir).unwrap().sync_all().unwrap();
         #[cfg(windows)]
         {
-            let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
+            let mut permissions = std::fs::metadata(dir).unwrap().permissions();
             permissions.set_readonly(true);
-            std::fs::set_permissions(&dir, permissions.clone()).unwrap();
-            let flushed = open_dir_for_sync(&dir).and_then(|d| d.sync_all());
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(&dir, permissions).unwrap();
-            flushed.unwrap();
+            std::fs::set_permissions(dir, permissions).unwrap();
+            open_dir_for_sync(dir).and_then(|d| d.sync_all()).unwrap();
         }
-        std::fs::remove_dir(&dir).unwrap();
     }
 
     struct Repo {

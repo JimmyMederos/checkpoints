@@ -83,7 +83,10 @@ pub(super) fn rename_impl(
     if replace {
         // The name to be replaced is never opened by the rename itself: a
         // bind link there would take the replacement in its backing
-        // directory (I5). Look at it first; absent is fine.
+        // directory (I5). Look at it first. Only an entry that passed the
+        // look, or no entry at all, may be replaced: any other error (a
+        // crossing, or a name that refuses even FILE_READ_ATTRIBUTES) means
+        // nobody looked, and the rename does not go ahead.
         match nt_open_reparse(
             dest_dir.raw(),
             to,
@@ -92,18 +95,12 @@ pub(super) fn rename_impl(
             0,
             Reparse::OpenTheLink,
         ) {
-            Err(e) if is_name_crossing(&e) => return Err(e),
-            _ => {}
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     rename_handle(&file, dest_dir, to, replace)
-}
-
-/// The no-crossing check's refusal (`crossing.rs`), as opposed to an
-/// ordinary open error.
-fn is_name_crossing(e: &io::Error) -> bool {
-    e.get_ref()
-        .is_some_and(|inner| inner.is::<crate::backend::NameCrossing>())
 }
 
 pub(super) fn replace_verified(

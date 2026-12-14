@@ -11,6 +11,7 @@ use super::super::displace::{displace, settle, Placement, Waiting};
 use super::super::{
     hold_existing, is_absent, nofollow_refused, ExistingGuard, RootedDir, SymlinkOutcome, MODE_MASK,
 };
+use super::removal::unlink_err;
 
 impl<D: DirHandle> RootedDir<D> {
     /// Create the symlink `rel` → `target`, under the materializer's
@@ -124,15 +125,13 @@ impl<D: DirHandle> RootedDir<D> {
                         None => {
                             let held = hold_existing(&dir, name, false, rel)?;
                             guard(held.as_existing())?;
-                            dir.remove_file(name)
-                                .map_err(|e| io_err(e, "unlink for replace", rel))?;
+                            dir.remove_file(name).map_err(|e| unlink_err(e, rel))?;
                             dir.create_symlink(OsStr::new(target), name)
                                 .map_err(|e| io_err(e, "create symlink", rel))?;
                         }
                     },
                     None => {
-                        dir.remove_file(name)
-                            .map_err(|e| io_err(e, "unlink for replace", rel))?;
+                        dir.remove_file(name).map_err(|e| unlink_err(e, rel))?;
                         dir.create_symlink(OsStr::new(target), name)
                             .map_err(|e| io_err(e, "create symlink", rel))?;
                     }

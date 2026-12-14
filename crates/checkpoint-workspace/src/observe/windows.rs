@@ -241,6 +241,15 @@ fn scan_dir(shared: &Shared<'_>, job: &Job) {
         };
         let rel = format!("{}/{name}", job.rel);
         let is_dir = info.kind == EntryKind::Dir;
+        // From the listing, before any open: a name that cannot be opened
+        // (an unreadable `ckpt-aside-…`) is still reported.
+        if is_aside_name(name) {
+            locked(&shared.aside).push(rel.clone());
+        }
+        if is_metadata_name(name) {
+            locked(&shared.metadata).push(rel.clone());
+        }
+        names.push((name.to_string(), is_dir));
         if is_dir {
             match rooted.walk_open_listed_dir(&job.dir, name, &rel) {
                 Ok(Some(dir)) => shared.push(Job {
@@ -272,13 +281,6 @@ fn scan_dir(shared: &Shared<'_>, job: &Job) {
             // A link (any reparse point) counts as one entry and no bytes.
             files += 1;
         }
-        if is_aside_name(name) {
-            locked(&shared.aside).push(rel.clone());
-        }
-        if is_metadata_name(name) {
-            locked(&shared.metadata).push(rel);
-        }
-        names.push((name.to_string(), is_dir));
     }
     let entries = || names.iter().map(|(name, is_dir)| (name.as_str(), *is_dir));
     if looks_like_store(entries()) || looks_like_bare_repo(entries()) {

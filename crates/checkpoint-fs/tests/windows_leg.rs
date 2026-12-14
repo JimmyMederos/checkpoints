@@ -43,6 +43,8 @@ mod names;
 mod parent_acl;
 #[path = "windows_leg/sharing.rs"]
 mod sharing;
+#[path = "windows_leg/short_names.rs"]
+mod short_names;
 /// Create a fixture symlink, or report the win32 privilege limit LOUDLY.
 /// Returns false only when the OS refused for privilege reasons; any other
 /// failure panics (a broken fixture is a broken test, not a skip).

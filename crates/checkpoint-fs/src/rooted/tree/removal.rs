@@ -748,7 +748,7 @@ fn remove_in_place_checked<D: DirHandle>(
 /// wrong-container code (Windows: a junction is unlinked as a link, a real
 /// directory or a cloud placeholder directory is refused), which is the
 /// typed mismatch here.
-fn unlink_err(e: io::Error, rel: &str) -> CheckpointError {
+pub(super) fn unlink_err(e: io::Error, rel: &str) -> CheckpointError {
     #[cfg(windows)]
     if e.raw_os_error() == Some(crate::backend::windows_impl::ERROR_DIRECTORY) {
         return type_mismatch(rel, "file or symlink to unlink", "directory");
