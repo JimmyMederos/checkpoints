@@ -34,6 +34,7 @@ const NEVER_SUGGESTED: &[&str] = &[
     "stale",
     "move-back",
     "purge-only",
+    "repack",
     "undo",
 ];
 

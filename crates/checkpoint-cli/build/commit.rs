@@ -59,31 +59,34 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 /// than that repository's commit.
 pub fn from_checkout(manifest: &Path) -> Option<Found> {
     let root = manifest.parent()?.parent()?;
-    let root = root.canonicalize().ok()?;
-    if manifest.canonicalize().ok()? != root.join("crates").join("checkpoint-cli") {
+    // Canonical forms only for the identity checks: on Windows
+    // `canonicalize` gives a verbatim `\\?\` path, which git cannot take as
+    // `-C` and which turns git's forward slashes into literal names.
+    let canonical = root.canonicalize().ok()?;
+    if manifest.canonicalize().ok()? != canonical.join("crates").join("checkpoint-cli") {
         return None;
     }
-    let top = PathBuf::from(git(&root, &["rev-parse", "--show-toplevel"])?);
-    if top.canonicalize().ok()? != root {
+    let top = PathBuf::from(git(root, &["rev-parse", "--show-toplevel"])?);
+    if top.canonicalize().ok()? != canonical {
         return None;
     }
-    git(&root, &["ls-files", "--error-unmatch", "--", OWN_MANIFEST])?;
-    let commit = git(&root, &["rev-parse", "--short=12", "HEAD"])?;
+    git(root, &["ls-files", "--error-unmatch", "--", OWN_MANIFEST])?;
+    let commit = git(root, &["rev-parse", "--short=12", "HEAD"])?;
     if commit.is_empty() {
         return None;
     }
-    let sources = sources(&root);
+    let sources = sources(root);
     // Dirty means a source the binary is built from differs, the same paths
     // that are watched: a doc edit neither marks the build nor reruns it.
     let mut status = vec!["status", "--porcelain", "--untracked-files=no", "--"];
     let relative: Vec<String> = sources
         .iter()
-        .filter_map(|path| path.strip_prefix(&root).ok())
+        .filter_map(|path| path.strip_prefix(root).ok())
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .collect();
     status.extend(relative.iter().map(String::as_str));
-    let dirty = !git(&root, &status)?.is_empty();
-    let mut watch = git_files(&root);
+    let dirty = !git(root, &status)?.is_empty();
+    let mut watch = git_files(root);
     watch.extend(sources);
     Some(Found {
         commit: if dirty {

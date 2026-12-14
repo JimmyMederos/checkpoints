@@ -12,7 +12,7 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The commit the binary was built from, when the build named one: release
 /// builds set `CKPT_BUILD_COMMIT`; otherwise `build.rs` records the checkout's
-/// short commit (`+dirty` when a tracked file differs), or nothing without git.
+/// short commit (`+dirty` when a source it is built from differs), or nothing without git.
 pub(crate) const BUILD_COMMIT: Option<&str> = option_env!("CKPT_BUILD_COMMIT");
 
 /// The commit to print: an empty recorded value (`CKPT_BUILD_COMMIT=`) is none.
@@ -162,6 +162,9 @@ mod build_script {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_PREFIX")
             .status()
             .is_ok_and(|s| s.success())
     }
