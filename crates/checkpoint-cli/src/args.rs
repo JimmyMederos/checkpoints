@@ -20,6 +20,9 @@ pub struct ParsedArgs {
     pub flags: Vec<(String, FlagValue)>,
     /// Everything after a bare `--` — operand text, never a flag.
     pub rest: Vec<String>,
+    /// The words as given (after the program name), for a message that
+    /// shows the command line to run again.
+    pub argv: Vec<String>,
 }
 
 impl ParsedArgs {
@@ -356,6 +359,7 @@ pub(crate) fn parse_for_dispatch(
             positional,
             flags,
             rest,
+            argv: argv.to_vec(),
         },
         boolean_error,
     ))

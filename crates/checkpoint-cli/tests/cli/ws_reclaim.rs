@@ -623,17 +623,8 @@ fn a_linked_worktree_whose_commits_are_pushed_needs_no_flag() {
     let stash = git(&main, &["stash", "list"]);
     assert_eq!(stash.lines().count(), 1);
     let wt = sb.ws_dir().join("wt1");
-    git(
-        &main,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feature",
-            wt.to_str().unwrap(),
-        ],
-    );
+    let wt_arg = wt.to_str().unwrap();
+    git(&main, &["worktree", "add", "-q", "-b", "feature", wt_arg]);
     write(&wt, "src/extra.rs", "// pushed\n");
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-q", "-m", "pushed work"]);
@@ -642,6 +633,10 @@ fn a_linked_worktree_whose_commits_are_pushed_needs_no_flag() {
     sb.adopt(&wt);
     let plan = sb.ckpt(&["ws", "reclaim", "wt1", "--dry-run"]);
     assert!(!plan.stdout.contains("stash entr"), "{}", plan.stdout);
+    // The main repository's stash is not the worktree's: not at risk, not counted.
+    let doc = json(&sb.ckpt(&["ws", "reclaim", "wt1", "--dry-run", "--json"]));
+    assert_eq!(text(&doc, &["vcs", "layout"]), "linked_worktree");
+    assert_eq!(int(&doc, &["vcs", "stashes"]), 0);
     let out = sb.ckpt(&["ws", "reclaim", "wt1", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!wt.exists());

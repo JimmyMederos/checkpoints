@@ -1921,8 +1921,8 @@ impl<'a> Run<'a> {
         // Step 3: look again, now that no new process can open the tree by
         // its old path. (Its change time is not looked at: the move itself
         // changed it.)
-        if let Some((why, code)) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
-            return Err(self.undo_rename_as(&trash, &why, code));
+        if let Some(b) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
+            return Err(b.attach(self.undo_rename_as(&trash, &b.why, b.code)));
         }
         // Step 4: free only what `.ckptignore` designates disposable.
         let freed =
@@ -2185,15 +2185,15 @@ pub fn purge(
             JsonObject::new(),
         )
     })?;
-    if let Some((why, code)) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
-        if code == "ws/cannot-tell" {
-            return Err(refusal(
-                code,
-                format!("{why}; it stays quarantined"),
+    if let Some(b) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
+        if b.code == "ws/cannot-tell" {
+            return Err(b.attach(refusal(
+                b.code,
+                format!("{}; it stays quarantined", b.why),
                 JsonObject::new(),
-            ));
+            )));
         }
-        return Err(run.hold(&why));
+        return Err(b.attach(run.hold(&b.why)));
     }
     let tip = info.rescue_checkpoint.clone().unwrap_or_default();
     let policy = run.trash_policy(&trash.path)?;

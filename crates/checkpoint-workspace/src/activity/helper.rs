@@ -29,7 +29,7 @@ pub(super) fn trusted_helper() -> Result<PathBuf, String> {
 }
 
 /// `CKPT_HOLDER_SCAN` when set, otherwise [`HOLDER_SCAN_PATH`].
-fn configured_helper() -> PathBuf {
+pub(super) fn configured_helper() -> PathBuf {
     std::env::var_os("CKPT_HOLDER_SCAN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(HOLDER_SCAN_PATH))

@@ -110,6 +110,9 @@ pub struct GitReclaim {
     pub unpushed_all: u64,
     /// Detached only: commits of HEAD that no branch, tag or remote holds.
     pub unheld_head: u64,
+    /// Standalone only: stash entries in the repository deleted with the
+    /// tree. 0 when the repository is outside the tree (a linked worktree's
+    /// stashes are the shared repository's, and stay).
     pub stashes: u64,
     pub in_progress: Option<&'static str>,
     /// Standalone only: other worktrees registered with this repository.
@@ -439,9 +442,16 @@ pub fn probe(root: &Path) -> VcsReclaim {
             Err(why) => return unreadable("unpushed commits on local branches", why),
         };
     }
-    let stashes = match run(root, &["stash", "list"]) {
-        Ok(out) => text(out).lines().filter(|l| !l.trim().is_empty()).count() as u64,
-        Err(err) => return unreadable("stashes", err.reason()),
+    // Stashes live in the common repository (`refs/stash`), so only a
+    // repository inside the tree loses them; a linked worktree's reclaim
+    // leaves the main repository's stashes where they are (issue #104).
+    let stashes = if storage == Storage::InsideTree {
+        match run(root, &["stash", "list"]) {
+            Ok(out) => text(out).lines().filter(|l| !l.trim().is_empty()).count() as u64,
+            Err(err) => return unreadable("stashes", err.reason()),
+        }
+    } else {
+        0
     };
     let other_worktrees = if storage == Storage::InsideTree {
         match run(root, &["worktree", "list", "--porcelain"]) {
