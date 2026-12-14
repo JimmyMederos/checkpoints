@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! ckpt ws adopt [<path>] [--name <name>] [--store <dir>] [--json]
-//! ckpt ws list  [--status] [--store <dir>] [--json]
+//! ckpt ws list  [--status] [--all] [--store <dir>] [--json]
 //! ```
 //!
 //! The store is `--store`, else the workspace marker's, else the nearest; it
@@ -332,7 +332,7 @@ pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     emit(
         parsed,
         &list_json(&opened.root, &listing, &rows),
-        &list_lines(&opened.root, &listing, &rows),
+        &list_lines(&opened.root, &listing, &rows, parsed.flag_bool("all")),
         stdout,
     )?;
     Ok(if cannot_tell { 3 } else { 0 })
@@ -455,12 +455,32 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
     ]))
 }
 
-fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<String> {
+/// A record the lifecycle is done with: reclaimed (the tree deleted, its
+/// rescue recorded) or recycled (the tree taken over by another workspace or,
+/// after an abandoned recycle, left on disk unregistered). The text listing
+/// counts it instead of listing it unless `--all`; `--json` always lists it.
+fn finished(record: &Record) -> bool {
+    matches!(
+        RecordState::parse(&record.state),
+        Some(RecordState::Reclaimed | RecordState::Recycled)
+    )
+}
+
+fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: bool) -> Vec<String> {
     let mut lines = vec![format!(
         "{} workspace(s) registered in {}",
         rows.len(),
         store.display()
     )];
+    let hidden = if all {
+        0
+    } else {
+        rows.iter().filter(|row| finished(&row.record)).count()
+    };
+    let rows: Vec<&Row> = rows
+        .iter()
+        .filter(|row| all || !finished(&row.record))
+        .collect();
     let name_width = rows
         .iter()
         .map(|r| r.record.name.chars().count())
@@ -585,6 +605,11 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
     }
     for d in &listing.damaged {
         lines.push(format!("  DAMAGED {}: {}", d.file, d.reason));
+    }
+    if hidden > 0 {
+        lines.push(format!(
+            "{hidden} finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
+        ));
     }
     lines
 }
@@ -875,13 +900,26 @@ mod tests {
             };
             assert_eq!(row_health(&row), expected_json, "{state:?}");
 
-            let lines = list_lines(std::path::Path::new("/tmp/store"), &listing, &[row]);
+            let store = std::path::Path::new("/tmp/store");
+            let lines = list_lines(store, &listing, std::slice::from_ref(&row), true);
             let expected_word = expected_json.to_ascii_uppercase();
             assert!(
                 lines[1].contains(&expected_word),
                 "{state:?}: expected {expected_word} in {:?}",
                 lines[1]
             );
+            // Without --all only reclaimed and recycled are hidden, and counted.
+            let short = list_lines(store, &listing, &[row], false);
+            let hidden = matches!(state, RecordState::Reclaimed | RecordState::Recycled);
+            if hidden {
+                assert_eq!(short.len(), 2, "{state:?}: {short:?}");
+                assert_eq!(
+                    short[1],
+                    "1 finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
+                );
+            } else {
+                assert_eq!(short, lines, "{state:?}");
+            }
         }
 
         let unknown = row_with_state("future-state", missing);

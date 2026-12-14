@@ -10,9 +10,15 @@ use checkpoint_format::{JsonObject, JsonValue};
 /// The release version, from the workspace manifest.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The commit the binary was built from, when the build named one (release
-/// builds set `CKPT_BUILD_COMMIT`; a local `cargo build` does not).
+/// The commit the binary was built from, when the build named one: release
+/// builds set `CKPT_BUILD_COMMIT`; otherwise `build.rs` records the checkout's
+/// short commit (`+dirty` when a source it is built from differs), or nothing without git.
 pub(crate) const BUILD_COMMIT: Option<&str> = option_env!("CKPT_BUILD_COMMIT");
+
+/// The commit to print: an empty recorded value (`CKPT_BUILD_COMMIT=`) is none.
+fn shown(commit: Option<&str>) -> Option<&str> {
+    commit.filter(|c| !c.is_empty())
+}
 
 /// `Some(exit code)` when `argv` asks for the version, alone or with
 /// `--json`; `None` for anything else.
@@ -33,7 +39,7 @@ pub(crate) fn answer(
     if !asked {
         return None;
     }
-    let commit = BUILD_COMMIT.filter(|c| !c.is_empty());
+    let commit = shown(BUILD_COMMIT);
     let text = if json {
         let mut object = JsonObject::from([
             ("version", JsonValue::from(VERSION)),
@@ -62,6 +68,10 @@ pub(crate) fn answer(
     }
     Some(0)
 }
+
+#[cfg(test)]
+#[path = "../build/commit.rs"]
+mod build_commit;
 
 #[cfg(test)]
 mod tests {
@@ -112,5 +122,163 @@ mod tests {
         ] {
             assert_eq!(run(words).0, None, "{words:?}");
         }
+    }
+
+    /// A build from this repository's checkout records its commit (12 hex
+    /// digits, maybe `+dirty`), unless the build was given one.
+    #[test]
+    fn a_checkout_build_records_its_commit() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if std::env::var_os(build_commit::VAR).is_some()
+            || build_commit::from_checkout(manifest).is_none()
+        {
+            return; // not a git checkout (a tarball), or a release build
+        }
+        let commit = BUILD_COMMIT.expect("a checkout build records its commit");
+        let sha = commit.strip_suffix("+dirty").unwrap_or(commit);
+        assert_eq!(sha.len(), 12, "{commit}");
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "{commit}");
+    }
+}
+
+#[cfg(test)]
+mod build_script {
+    use super::build_commit::{from_checkout, record};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_PREFIX")
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ckpt-build-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A repository laid out like this one: `<root>/crates/checkpoint-cli`.
+    fn checkout(tag: &str) -> Option<PathBuf> {
+        let root = scratch(tag);
+        put(
+            &root.join("crates/checkpoint-cli/Cargo.toml"),
+            "[package]\n",
+        );
+        put(&root.join("crates/checkpoint-cli/src/lib.rs"), "\n");
+        put(&root.join("docs/a.md"), "a\n");
+        let made = git(&root, &["init", "-q"])
+            && git(&root, &["add", "-A"])
+            && git(&root, &["commit", "-q", "-m", "x"]);
+        made.then_some(root)
+    }
+
+    #[test]
+    fn this_layout_records_its_commit_and_marks_only_source_edits_dirty() {
+        let Some(root) = checkout("own") else {
+            return; // no git here
+        };
+        let manifest = root.join("crates/checkpoint-cli");
+        let clean = from_checkout(&manifest).expect("a commit").commit;
+        assert_eq!(clean.len(), 12, "{clean}");
+        assert!(!clean.ends_with("+dirty"));
+        put(&root.join("docs/a.md"), "edited\n");
+        assert_eq!(from_checkout(&manifest).unwrap().commit, clean);
+        put(&root.join("crates/checkpoint-cli/src/lib.rs"), "edited\n");
+        let found = from_checkout(&manifest).unwrap();
+        assert_eq!(found.commit, format!("{clean}+dirty"));
+        assert!(found.watch.iter().all(|path| path.exists()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_branch_only_in_packed_refs_is_watched_through_its_directory() {
+        let Some(root) = checkout("packed") else {
+            return;
+        };
+        assert!(git(&root, &["pack-refs", "--all"]));
+        let found = from_checkout(&root.join("crates/checkpoint-cli")).unwrap();
+        let heads = root.join(".git/refs/heads").canonicalize().unwrap();
+        assert!(
+            found
+                .watch
+                .iter()
+                .any(|p| p.canonicalize().ok() == Some(heads.clone())),
+            "{:?}",
+            found.watch
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_given_commit_wins_and_an_empty_one_records_none() {
+        let Some(root) = checkout("given") else {
+            return;
+        };
+        let manifest = root.join("crates/checkpoint-cli");
+        let (value, watch) = record(Some("abc123".to_string()), &manifest);
+        assert_eq!(value.as_deref(), Some("abc123"));
+        assert!(watch.is_empty());
+        let (value, _) = record(Some(String::new()), &manifest);
+        assert_eq!(value.as_deref(), Some(""));
+        assert_eq!(super::shown(value.as_deref()), None);
+        let (value, watch) = record(None, &manifest);
+        assert_eq!(value.map(|v| v.len()), Some(12));
+        assert!(!watch.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_inside_another_repository_or_outside_git_records_nothing() {
+        // `cargo vendor` layout: <other>/vendor/checkpoint-cli.
+        let other = scratch("vendored");
+        put(
+            &other.join("vendor/checkpoint-cli/Cargo.toml"),
+            "[package]\n",
+        );
+        put(&other.join("vendor/checkpoint-cli/src/lib.rs"), "\n");
+        if git(&other, &["init", "-q"])
+            && git(&other, &["add", "-A"])
+            && git(&other, &["commit", "-q", "-m", "x"])
+        {
+            assert!(from_checkout(&other.join("vendor/checkpoint-cli")).is_none());
+            // The same layout as ours, but the manifest is not tracked.
+            put(
+                &other.join("crates/checkpoint-cli/Cargo.toml"),
+                "[package]\n",
+            );
+            assert!(from_checkout(&other.join("crates/checkpoint-cli")).is_none());
+        }
+        let plain = scratch("plain");
+        put(
+            &plain.join("crates/checkpoint-cli/Cargo.toml"),
+            "[package]\n",
+        );
+        assert!(from_checkout(&plain.join("crates/checkpoint-cli")).is_none());
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&plain);
     }
 }

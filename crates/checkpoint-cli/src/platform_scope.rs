@@ -123,7 +123,7 @@ const MACOS_GENERAL_WHY: &str = "it is not reviewed for macOS yet";
 
 /// The macOS workspace subcommands and the extra flags each admits.
 const MACOS_WS_MODES: &[(&str, &[&str])] = &[
-    ("list", &["status"]),
+    ("list", &["status", "all"]),
     ("status", &[]),
     ("path", &[]),
     ("release", &["undo"]),
@@ -229,7 +229,7 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                      `ckpt undo`, `ckpt redo`, `ckpt fork`, `ckpt delete`, `ckpt overwrite`, `ckpt gc` and \
                      the verbs that only read (heads, log, journal, show, graph, diff, \
                      size-report, verify, ids, reachability) run. Workspace support includes \
-                     status, list with optional --status, path, release with optional --undo, \
+                     status, list with optional --status and --all, path, release with optional --undo, \
                      fresh unsynced new and verify. Store writes, restore destinations, and \
                      workspace creation and verification require APFS",
                 ),
@@ -498,6 +498,8 @@ mod tests {
             &["ws", "list"][..],
             &["ws", "list", "--store=store", "--json"],
             &["ws", "list", "--status", "--json"],
+            &["ws", "list", "--all"],
+            &["ws", "list", "--all", "--status", "--json"],
             &["ws", "status"],
             &["ws", "status", "tree", "--store=store"],
             &["ws", "path", "agent"],

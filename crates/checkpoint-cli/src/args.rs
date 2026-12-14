@@ -225,14 +225,23 @@ pub(crate) fn reject_unknown_flags(parsed: &ParsedArgs) -> Result<(), Checkpoint
         if TAKES_VALUE.contains(&name.as_str()) || BOOLEAN_FLAGS.contains(&name.as_str()) {
             continue;
         }
-        let squash = |s: &str| s.replace(['-', '_'], "").to_ascii_lowercase();
-        let guess = TAKES_VALUE
-            .iter()
-            .chain(BOOLEAN_FLAGS.iter())
-            .find(|known| squash(known) == squash(name));
-        let hint = match guess {
-            Some(known) => format!("did you mean --{known}? (`ckpt --help` lists the flags)"),
-            None => "run `ckpt --help` to list the flags".to_string(),
+        // The command's own flags when it has a page, so the guess is one
+        // it takes (`ws new --base` is `--rev`); every flag otherwise.
+        let command = crate::flag_hint::command_name(parsed);
+        let page = command
+            .as_deref()
+            .and_then(|command| Some((command, crate::help::flags_of(command)?)));
+        let hint = match page {
+            Some((command, taken)) => crate::flag_hint::hint(name, &taken, command),
+            None => {
+                let all = TAKES_VALUE.iter().chain(BOOLEAN_FLAGS.iter()).copied();
+                match crate::flag_hint::closest(name, all) {
+                    Some(known) => {
+                        format!("did you mean --{known}? (`ckpt --help` lists the flags)")
+                    }
+                    None => "run `ckpt --help` to list the flags".to_string(),
+                }
+            }
         };
         return Err(refusal(
             "cli/unknown-flag",
@@ -504,6 +513,14 @@ mod tests {
         assert!(hint.contains("--dry-run"), "{hint}");
         let err = reject_unknown_flags(&args(&["heads", "--zzz"]).unwrap()).unwrap_err();
         assert!(err.detail.get("hint").is_some());
+        // The guess is one of the command's own flags, by name or synonym.
+        let parsed = args(&["ws", "new", "a", "--base", "origin/main"]).unwrap();
+        let err = reject_unknown_flags(&parsed).unwrap_err();
+        let hint = err.detail.get("hint").and_then(JsonValue::as_str).unwrap();
+        assert_eq!(
+            hint,
+            "did you mean --rev? (`ckpt ws new --help` lists its options)"
+        );
     }
 
     #[test]
