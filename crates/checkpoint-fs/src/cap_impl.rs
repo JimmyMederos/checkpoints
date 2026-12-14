@@ -272,7 +272,7 @@ impl DirHandle for CapDir {
         let md = self.dir.dir_metadata()?;
         Ok(HandleIdentity {
             device: md.dev(),
-            inode: md.ino(),
+            inode: u128::from(md.ino()),
         })
     }
 }

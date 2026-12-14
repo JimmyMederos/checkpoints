@@ -238,7 +238,7 @@ fn gc_syncs_the_run_and_gc_directory_entries_before_receipts() {
                     };
                     let gc_id = HandleIdentity {
                         device: meta.dev(),
-                        inode: meta.ino(),
+                        inode: u128::from(meta.ino()),
                     };
                     let mut observed = observed.lock().unwrap();
                     let parent = match observed.as_slice() {

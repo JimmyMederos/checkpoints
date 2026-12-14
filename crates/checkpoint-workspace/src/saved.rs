@@ -399,6 +399,7 @@ fn stamps_for(entries: &[WalkedEntry], paths: &[String]) -> Vec<Option<StatStamp
     paths
         .iter()
         .map(|path| {
+            // real-path: tree-relative paths, spelled by the same walk.
             remaining
                 .by_ref()
                 .find(|entry| entry.path == *path)

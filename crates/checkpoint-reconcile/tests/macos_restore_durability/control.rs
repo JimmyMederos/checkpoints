@@ -95,7 +95,7 @@ fn check_control_path_syncs(retry: bool) {
         move |id| {
             for (index, path) in parents.iter().enumerate() {
                 if fs::metadata(path)
-                    .is_ok_and(|meta| id.device == meta.dev() && id.inode == meta.ino())
+                    .is_ok_and(|meta| id.device == meta.dev() && id.inode == u128::from(meta.ino()))
                 {
                     observations.lock().unwrap().push((
                         index,

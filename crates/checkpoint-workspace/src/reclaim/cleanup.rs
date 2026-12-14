@@ -62,7 +62,10 @@ fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
     }
     let admin = PathBuf::from(&cleanup.admin_dir);
     let worktrees = Path::new(&cleanup.common_dir).join("worktrees");
-    if admin.parent() != Some(worktrees.as_path()) {
+    if !admin
+        .parent()
+        .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
+    {
         return Err(format!(
             "{} is not directly under {}",
             admin.display(),
@@ -76,7 +79,10 @@ fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
     }
     let said = std::fs::read_to_string(admin.join("gitdir"))
         .map_err(|err| format!("its gitdir file cannot be read: {err}"))?;
-    if normalized(said.trim()) != normalized(&cleanup.gitdir_expect) {
+    if !checkpoint_fs::ntfs::same_path(
+        &normalized(said.trim()),
+        &normalized(&cleanup.gitdir_expect),
+    ) {
         return Err(format!(
             "its gitdir names {}, not {}",
             said.trim(),
@@ -136,7 +142,7 @@ fn normalized(dotgit: &str) -> PathBuf {
     let path = Path::new(dotgit);
     let resolved = (|| {
         let tree = path.parent()?;
-        let parent = std::fs::canonicalize(tree.parent()?).ok()?;
+        let parent = checkpoint_fs::ntfs::real_path(tree.parent()?).ok()?;
         Some(parent.join(tree.file_name()?).join(path.file_name()?))
     })();
     resolved.unwrap_or_else(|| path.to_path_buf())
@@ -156,7 +162,10 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
     let Some(name) = admin.file_name().and_then(|n| n.to_str()) else {
         return finished(cleanup, "skipped", "the recorded entry has no name");
     };
-    if admin.parent() != Some(worktrees.as_path()) {
+    if !admin
+        .parent()
+        .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
+    {
         return finished(
             cleanup,
             "skipped",
@@ -209,7 +218,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             );
         }
     };
-    if normalized(&said) != normalized(&cleanup.gitdir_expect) {
+    if !checkpoint_fs::ntfs::same_path(&normalized(&said), &normalized(&cleanup.gitdir_expect)) {
         return finished(
             cleanup,
             "skipped",

@@ -7,6 +7,9 @@
 //! - W29: `ws status` measures ignored paths through held directory handles,
 //!   so a directory named with a trailing dot (which Win32 path calls cannot
 //!   open) is counted, and a bind link is named with the mounts, not counted.
+//! - W31: `ws new` refuses a path a workspace holds, in any letter case.
+//! - W32: `ws new` refuses a case-sensitive parent folder, and one inside a
+//!   folder a cloud sync client keeps.
 
 #![cfg(windows)]
 
@@ -39,7 +42,10 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// A git project with one commit and a store, ignoring `build/`.
 fn git_project(scratch: &Scratch) -> PathBuf {
-    let project = scratch.path("proj");
+    git_project_at(scratch.path("proj"))
+}
+
+fn git_project_at(project: PathBuf) -> PathBuf {
     std::fs::create_dir_all(&project).unwrap();
     git(&project, &["init", "-q", "-b", "main"]);
     std::fs::write(project.join("a.txt"), "one").unwrap();
@@ -93,6 +99,133 @@ fn ws_new_refuses_a_parent_others_may_rename_entries_in_and_accepts_an_ordinary_
 
     // The default place beside the project (an ordinary folder) is fine.
     must_succeed(ckpt(&project, &["ws", "new", "w1"]));
+}
+
+/// W32 (D7): a case-sensitive parent folder (a new tree would inherit the
+/// flag) refuses before anything is made; so does the default `.ws` folder
+/// beside a project in one.
+#[test]
+fn ws_new_refuses_a_case_sensitive_parent() {
+    let scratch = Scratch::new("ws-case");
+    let project = git_project(&scratch);
+    let exact = scratch.path("exact");
+    std::fs::create_dir(&exact).unwrap();
+    let set = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&exact)
+        .arg("enable")
+        .output()
+        .unwrap();
+    if !set.status.success() {
+        eprintln!(
+            "SKIP-LOUD: `fsutil file setCaseSensitiveInfo` failed ({}); the case-sensitive leg \
+             did not run",
+            String::from_utf8_lossy(&set.stdout).trim()
+        );
+        return;
+    }
+    let target = exact.join("w1");
+    let outcome = ckpt(
+        &project,
+        &["ws", "new", "w1", "--path", target.to_str().unwrap()],
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("REFUSED [ws/new-case-sensitive]"),
+        "{}",
+        outcome.text()
+    );
+    assert!(!target.exists());
+    // The default place of a project in that folder is `<project>.ws\slot-NN`
+    // beside it, in the same folder.
+    let inside = git_project_at(exact.join("proj"));
+    let outcome = ckpt(&inside, &["ws", "new", "w1"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("REFUSED [ws/new-case-sensitive]"),
+        "{}",
+        outcome.text()
+    );
+    assert!(!exact.join("proj.ws").exists());
+    // Nothing was registered: the name is free for an ordinary folder.
+    must_succeed(ckpt(&project, &["ws", "new", "w1"]));
+}
+
+/// W31: a path a workspace holds is claimed in any letter case. Its tree
+/// gone, `ws new` once made another workspace at `foo` while `w1` held
+/// `Foo`: two records named one tree, and `ws list` read `w1` as a marker
+/// mismatch.
+#[test]
+fn ws_new_refuses_a_case_variant_of_a_registered_path() {
+    let scratch = Scratch::new("ws-claimed");
+    let project = git_project(&scratch);
+    let work = scratch.path("work");
+    std::fs::create_dir(&work).unwrap();
+    let held = work.join("Foo");
+    must_succeed(ckpt(
+        &project,
+        &["ws", "new", "w1", "--path", held.to_str().unwrap()],
+    ));
+    std::fs::remove_dir_all(&held).unwrap();
+    git(&project, &["worktree", "prune"]);
+    for spelled in ["Foo", "foo", "FOO"] {
+        let target = work.join(spelled);
+        let outcome = ckpt(
+            &project,
+            &["ws", "new", "w2", "--path", target.to_str().unwrap()],
+        );
+        assert_eq!(outcome.code, 1, "{spelled}: {}", outcome.text());
+        assert!(
+            outcome.stderr.contains("REFUSED [ws/new-path-claimed]")
+                && outcome.stderr.contains("`w1`"),
+            "{spelled}: {}",
+            outcome.text()
+        );
+        assert!(!target.exists(), "{spelled}");
+    }
+}
+
+/// W32 (D9): a folder whose ancestor carries a cloud file's attribute (the
+/// mark of a sync client's folder; here `Offline`, which anyone may set) is
+/// refused, naming that ancestor.
+#[test]
+fn ws_new_refuses_a_parent_inside_a_cloud_marked_folder() {
+    let scratch = Scratch::new("ws-cloud");
+    let project = git_project(&scratch);
+    let synced = scratch.path("synced");
+    let parent = synced.join("work");
+    std::fs::create_dir_all(&parent).unwrap();
+    let set = |attributes: &str| {
+        let script = format!(
+            "(Get-Item -LiteralPath '{}').Attributes = '{attributes}'",
+            synced.display()
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    set("Directory, Offline");
+    let target = parent.join("w1");
+    let outcome = ckpt(
+        &project,
+        &["ws", "new", "w1", "--path", target.to_str().unwrap()],
+    );
+    set("Directory");
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("REFUSED [ws/new-cloud-sync]")
+            && outcome.stderr.contains("synced")
+            && outcome.stderr.contains("OneDrive"),
+        "{}",
+        outcome.text()
+    );
+    assert!(!target.exists());
+    must_succeed(ckpt(
+        &project,
+        &["ws", "new", "w1", "--path", target.to_str().unwrap()],
+    ));
 }
 
 #[test]

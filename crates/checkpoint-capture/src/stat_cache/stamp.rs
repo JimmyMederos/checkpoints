@@ -79,13 +79,19 @@ impl StatStamp {
     /// The stamp of a regular file from the facts a rooted `lstat` reported
     /// (the walk's own stat): the very tuple [`StatStamp::of`] would read
     /// from a second stat of the same file, without making one.
+    /// An inode number that does not fit the stamp's 64 bits (a 128-bit
+    /// Windows file id) yields no stamp: not cached, never a wrong match.
     pub fn from_facts(size: u64, facts: &checkpoint_fs::StatFacts) -> Option<StatStamp> {
+        let inode = match facts.inode {
+            Some(inode) => Some(u64::try_from(inode).ok()?),
+            None => None,
+        };
         StatStamp::assemble(
             size,
             facts.mtime_ns,
             facts.ctime_ns,
             facts.birth_ns,
-            facts.inode,
+            inode,
             facts.device,
             facts.st_mode,
         )

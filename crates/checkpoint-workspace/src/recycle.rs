@@ -142,7 +142,7 @@ pub const METHOD_RECYCLE: &str = "recycle";
 const MAX_ROUNDS: u32 = 3;
 /// What a staged entry was checked as: inode, mtime and ctime (a link has
 /// no inode recorded).
-type StagedId = (Option<u64>, i128, Option<i128>);
+type StagedId = (Option<u128>, i128, Option<i128>);
 
 /// `recycle.git_step` values (see [`RecycleInfo::git_step`]).
 const GIT_BRANCH_MADE: &str = "branch-made";
@@ -451,7 +451,7 @@ struct Run<'r> {
     policy: ResolvedPolicy,
     proof: Option<Proof>,
     /// Placed by this run: path -> (inode, size, mtime ns) it was written with.
-    placed: HashMap<String, (u64, u64, i128, i128)>,
+    placed: HashMap<String, (u128, u64, i128, i128)>,
     counts: Counts,
     timings: Vec<(&'static str, u64)>,
     notes: Vec<String>,

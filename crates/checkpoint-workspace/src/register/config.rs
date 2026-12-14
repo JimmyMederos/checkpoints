@@ -115,7 +115,7 @@ fn closure(root: &Path) -> Answer<Vec<Row>> {
         // relative include inside the file resolves from the directory of
         // the path as named (git joins the strings; the kernel resolves the
         // join from that directory itself, so its real path identifies it).
-        let canonical = |path: &Path| match std::fs::canonicalize(path) {
+        let canonical = |path: &Path| match checkpoint_fs::ntfs::real_path(path) {
             Ok(real) => Ok(Some(real)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!(

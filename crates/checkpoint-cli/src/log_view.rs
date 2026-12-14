@@ -58,6 +58,7 @@ fn files_of(store: &StoreReader, id: &str) -> Option<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     for row in field(&payload, "entries")?.as_array()? {
         let path = field(row, "path")?.as_str()?.to_string();
+        // real-path: the canonical JSON of a row, not a path.
         files.insert(path, canonicalize(row).ok()?);
     }
     Some(files)

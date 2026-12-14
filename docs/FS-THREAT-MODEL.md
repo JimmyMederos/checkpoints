@@ -456,8 +456,11 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   Within a boot, Linux requires matching PID namespaces before checking
   visible, unhidden `/proc` for process absence or PID reuse. macOS probes
   with `kill(pid, 0)`.
-  Windows records an estimated boot time using system uptime. A difference
-  of at most 250 ms permits a process probe. A distinct, earlier boot
+  Windows records the kernel's boot time (`SystemTimeOfDayInformation`);
+  stamps from earlier versions hold an estimate from system uptime. Setting
+  the wall clock moves the kernel's boot time by the step, so a stamp from
+  before a clock change can read as another boot. A difference of at most
+  250 ms permits a process probe. A distinct, earlier boot
   estimate also needs a stamp that predates the local boot by more than
   five seconds. Windows uses `GetProcessTimes` to detect PID reuse.
   On Linux and macOS, a legacy stamp with a matching boot can still be

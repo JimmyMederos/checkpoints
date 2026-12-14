@@ -22,7 +22,7 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
                 ));
             }
         }
-        refuse_unsafe_parent(&parent)?;
+        admit_parent(&parent)?;
     }
     let parent_path = run.parent_path();
     #[cfg(not(target_os = "macos"))]

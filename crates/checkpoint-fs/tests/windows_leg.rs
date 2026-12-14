@@ -37,6 +37,8 @@ use support::TempDir;
 mod bind_links;
 #[path = "windows_leg/containment.rs"]
 mod containment;
+#[path = "windows_leg/groundwork.rs"]
+mod groundwork;
 #[path = "windows_leg/names.rs"]
 mod names;
 #[path = "windows_leg/parent_acl.rs"]

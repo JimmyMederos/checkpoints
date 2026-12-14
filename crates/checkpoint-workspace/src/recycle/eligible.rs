@@ -54,7 +54,7 @@ fn plan_inner(
         );
     };
     let listing = registry.list()?;
-    let project_real = std::fs::canonicalize(&source.request.project_root)
+    let project_real = checkpoint_fs::ntfs::real_path(&source.request.project_root)
         .unwrap_or_else(|_| source.request.project_root.clone());
     let candidates: Vec<Record> = match &request.choice {
         Choice::Named(selector) => vec![resolve_named(registry, &source, selector)?],
@@ -264,8 +264,8 @@ pub(super) fn quick_check(
     }
     crate::reclaim::require_live(record)?;
     let tree = Path::new(&record.path);
-    let real = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.to_path_buf());
-    if real == project_real {
+    let real = checkpoint_fs::ntfs::real_path(tree).unwrap_or_else(|_| tree.to_path_buf());
+    if checkpoint_fs::ntfs::same_path(&real, project_real) {
         return Err(fail(
             "ws/recycle-project-tree",
             "the project's own tree is never recycled",
@@ -377,8 +377,13 @@ pub(super) fn deep_check(
             format!("{} is not a git worktree git can read", record.path),
         ));
     };
-    let same_repo = std::fs::canonicalize(&git.common_dir).ok()
-        == std::fs::canonicalize(&source.common_dir).ok();
+    let same_repo = match (
+        checkpoint_fs::ntfs::real_path(&git.common_dir),
+        checkpoint_fs::ntfs::real_path(&source.common_dir),
+    ) {
+        (Ok(a), Ok(b)) => checkpoint_fs::ntfs::same_path(&a, &b),
+        _ => false,
+    };
     if !git.linked || git.storage != crate::reclaim::Storage::Outside || !same_repo {
         return Err(fail(
             "ws/recycle-not-linked",

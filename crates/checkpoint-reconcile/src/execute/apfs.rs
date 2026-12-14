@@ -23,7 +23,7 @@ const LIST_BUDGET: ByteBudget = ByteBudget::custom("dir-entries", 1024 * 1024);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Identity {
     device: u64,
-    inode: u64,
+    inode: u128,
     birth: Option<i128>,
     kind: EntryKind,
 }

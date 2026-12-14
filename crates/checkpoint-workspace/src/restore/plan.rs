@@ -141,7 +141,7 @@ pub fn plan(
         .as_ref()
         .is_some_and(|op| is_placed(Path::new(&op.target), &record.workspace_id, op));
     if let (true, Some(op)) = (placed, &resume) {
-        if target != Path::new(&op.target) {
+        if !checkpoint_fs::ntfs::same_path(&target, Path::new(&op.target)) {
             blockers.push(Blocker::verdict(
                 "ws/restore-path-differs",
                 format!(
@@ -158,7 +158,7 @@ pub fn plan(
             record.workspace_id,
             git::q(&target.to_string_lossy())
         );
-        if target != recorded_target {
+        if !checkpoint_fs::ntfs::same_path(&target, &recorded_target) {
             blockers.push(Blocker::verdict(
                 "ws/restore-parent-moved",
                 format!(
@@ -597,7 +597,7 @@ pub(super) fn original_outer<'r>(
     target: &Path,
     own_path: bool,
 ) -> Option<&'r str> {
-    if !own_path || target != Path::new(&record.path) {
+    if !own_path || !checkpoint_fs::ntfs::same_path(target, Path::new(&record.path)) {
         return None;
     }
     record.reclaim.as_ref()?.inside_workspace.as_deref()

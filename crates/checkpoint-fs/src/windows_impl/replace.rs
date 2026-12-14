@@ -44,19 +44,29 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 
 use super::{
-    check_component, mark_deleted, nt_err, nt_open, nt_open_reparse, nt_open_shared, rename_handle,
-    set_readonly_on_handle, Reparse, WinDir, ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY,
-    SHARE_ALL, STATUS_FILE_IS_A_DIRECTORY,
+    check_component, extended_unsupported, forced_win32_error, mark_deleted, nt_err, nt_open,
+    nt_open_reparse, nt_open_shared, set_readonly_on_handle, Reparse, WinDir,
+    ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, SHARE_ALL, STATUS_FILE_IS_A_DIRECTORY,
 };
 use crate::backend::{file_id, DirHandle, FileId, ReplaceVerified, SharingConflict, SyncVerified};
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
+use std::ptr;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileRenameInformation, FileRenameInformationEx, NtSetInformationFile, FILE_INFORMATION_CLASS,
+    FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+};
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::NTSTATUS;
+use windows_sys::Win32::Foundation::{ERROR_FILENAME_EXCED_RANGE, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_READONLY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 pub(super) fn rename_err(status: NTSTATUS) -> io::Error {
     if status as u32 == STATUS_FILE_IS_A_DIRECTORY {
@@ -113,7 +123,8 @@ pub(super) fn replace_verified(
 ) -> io::Result<ReplaceVerified> {
     check_component(from)?;
     check_component(to)?;
-    if source.identity()? != dest_dir.identity()? {
+    // The full ids (the volume's 64-bit serial, the 128-bit file id).
+    if source.file_id()? != dest_dir.file_id()? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Windows replace_verified only supports same-directory removal marker swaps",
@@ -333,4 +344,97 @@ pub(super) fn sharing_conflict(dir: &WinDir, name: &OsStr) -> io::Result<Sharing
         (false, true) => SharingConflict::NoDelete,
         (false, false) => SharingConflict::Unknown,
     })
+}
+
+/// Rename the entry `from` of `source` to the single component `to` of
+/// `dest_dir`, RELATIVE TO THE HELD DESTINATION HANDLE (I1): the new name is
+/// `to` and `FILE_RENAME_INFORMATION.RootDirectory` is `dest_dir`'s handle, set
+/// through `NtSetInformationFile` (the Win32 `SetFileInformationByHandle`
+/// refuses a non-null `RootDirectory`, which is why the destination used to be
+/// derived from `GetFinalPathNameByHandle` and could follow a swapped
+/// ancestor). Nothing here resolves a path: both ends are handles.
+///
+/// Replacing uses POSIX semantics (`FILE_RENAME_POSIX_SEMANTICS`, Windows 10
+/// 1809 on NTFS), as the unlink does (W3): the new file takes the name at once
+/// and a program holding the old one open with `FILE_SHARE_DELETE` keeps
+/// reading its bytes, where the legacy replace failed `EACCES` for any open
+/// handle. A holder WITHOUT `FILE_SHARE_DELETE`, and the read-only attribute,
+/// still refuse (a sharing violation / access denied): nothing is replaced.
+/// Only "this volume or OS does not know the extended rename" (the codes of
+/// [`extended_unsupported`]) falls back to the legacy rename, with the legacy
+/// semantics; every other error is returned.
+fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> io::Result<()> {
+    // The destination is a single plain name; the kernel treats a relative
+    // `FileName` with separators as a path below `RootDirectory`.
+    check_component(to)?;
+    let name_wide: Vec<u16> = to.encode_wide().collect();
+    let name_bytes = name_wide.len() * 2;
+    // The kernel keeps the name in a counted string whose length is a u16:
+    // a longer one is cut short, and the rename lands on a prefix of it, which
+    // can be an existing file (measured: a 32769-unit name replaced `a`).
+    if u16::try_from(name_bytes).is_err() {
+        return Err(io::Error::from_raw_os_error(
+            ERROR_FILENAME_EXCED_RANGE as i32,
+        ));
+    }
+    let name_at = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    // The kernel refuses a request shorter than the whole struct (24 bytes,
+    // trailing padding included) with STATUS_INFO_LENGTH_MISMATCH, and the
+    // struct already holds room for one UTF-16 unit: a one-character name makes
+    // `name_at + name_bytes` only 22. Never ask for less than the struct.
+    let size = (name_at + name_bytes).max(size_of::<FILE_RENAME_INFORMATION>());
+    // u64-allocated so the HANDLE member is aligned.
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let extended_flags = if replace {
+        FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+    } else {
+        0
+    };
+    let mut set = |class: FILE_INFORMATION_CLASS, flags: u32| -> NTSTATUS {
+        // Safety: `buf` is aligned and holds the header plus the counted name;
+        // every field is written before the call and the name copy stays
+        // inside the allocation; the handles are live for the call.
+        unsafe {
+            let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+            (*info).Anonymous.Flags = flags;
+            (*info).RootDirectory = dest_dir.raw();
+            (*info).FileNameLength = name_bytes as u32;
+            ptr::copy_nonoverlapping(
+                name_wide.as_ptr().cast::<u8>(),
+                buf.as_mut_ptr().cast::<u8>().add(name_at),
+                name_bytes,
+            );
+            let mut iosb: IO_STATUS_BLOCK = zeroed();
+            NtSetInformationFile(
+                file.as_raw_handle() as HANDLE,
+                &mut iosb,
+                buf.as_ptr().cast(),
+                size as u32,
+                class,
+            )
+        }
+    };
+    checkpoint_format::seam::pause_point("fs:rename-prepared-before-call");
+    let first: io::Result<()> = match forced_win32_error("posix-rename") {
+        Some(code) => Err(io::Error::from_raw_os_error(code)),
+        None => {
+            let status = set(FileRenameInformationEx, extended_flags);
+            if status >= 0 {
+                Ok(())
+            } else {
+                Err(rename_err(status))
+            }
+        }
+    };
+    match first {
+        Ok(()) => return Ok(()),
+        Err(error) if !extended_unsupported(error.raw_os_error()) => return Err(error),
+        Err(_) => {}
+    }
+    // The legacy rename: the first byte of the union is `ReplaceIfExists`.
+    let status = set(FileRenameInformation, u32::from(replace));
+    if status < 0 {
+        return Err(rename_err(status));
+    }
+    Ok(())
 }

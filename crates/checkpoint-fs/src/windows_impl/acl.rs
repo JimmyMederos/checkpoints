@@ -27,15 +27,15 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, IsValidSid, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+    GetLengthSid, IsValidSid, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use super::owner::current_user;
 use super::SHARE_ALL;
 
 /// `FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL`.
@@ -91,7 +91,7 @@ fn parse_sid(bytes: &[u8]) -> io::Result<String> {
 }
 
 /// The SID a system call handed back, validated and parsed.
-fn sid_from(sid: PSID) -> io::Result<String> {
+pub(super) fn sid_from(sid: PSID) -> io::Result<String> {
     // Safety: `sid` is null or points at a SID the caller keeps alive;
     // IsValidSid reads only its header and sub-authorities.
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
@@ -102,36 +102,6 @@ fn sid_from(sid: PSID) -> io::Result<String> {
         std::slice::from_raw_parts(sid.cast::<u8>().cast_const(), GetLengthSid(sid) as usize)
     };
     parse_sid(bytes)
-}
-
-fn current_user() -> io::Result<String> {
-    let mut token: HANDLE = ptr::null_mut();
-    // Safety: the pseudo-handle of this process; `token` is an out-param.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut buffer = vec![0u64; 64];
-    let mut needed = 0u32;
-    // Safety: `buffer` is a live, aligned allocation of the size passed.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            (buffer.len() * 8) as u32,
-            &mut needed,
-        )
-    };
-    let error = io::Error::last_os_error();
-    // Safety: `token` was opened above and is closed once.
-    unsafe { CloseHandle(token) };
-    if ok == 0 {
-        return Err(error);
-    }
-    // Safety: a successful TokenUser query starts the buffer with TOKEN_USER,
-    // whose SID points into the same buffer, which is alive for the call.
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    sid_from(user.User.Sid)
 }
 
 /// A short name for the principals a shared folder usually names.

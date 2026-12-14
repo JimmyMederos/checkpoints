@@ -66,53 +66,84 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     } else {
         admin
     };
-    let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
-    let real = std::fs::canonicalize(&admin).ok()?;
-    if real.parent() != Some(worktrees.as_path()) || !real.is_dir() {
+    let worktrees = checkpoint_fs::ntfs::real_path(&common.join("worktrees")).ok()?;
+    let real = checkpoint_fs::ntfs::real_path(&admin).ok()?;
+    if !real
+        .parent()
+        .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
+        || !real.is_dir()
+    {
         return None;
     }
     let back = gitdir_of(&real)?;
     // The registration must name this very `.git` back (registrations
     // ckpt did not make are only read; its own are found by their lock).
-    (place_of(&back) == place_of(dotgit)).then_some(real)
+    let same_place = match (place_of(&back), place_of(dotgit)) {
+        (Some(a), Some(b)) => checkpoint_fs::ntfs::same_path(&a, &b),
+        // A place that cannot be found is no match, not even for another.
+        _ => false,
+    };
+    same_place.then_some(real)
 }
 
 /// Where `p` lies, for comparing paths: resolved lexically, its parent
 /// resolved through the filesystem (the leaf itself may be gone).
 pub(crate) fn place_of(p: &Path) -> Option<PathBuf> {
     let p = checkpoint_fs::lexical_resolve(p);
-    let parent = std::fs::canonicalize(p.parent()?).ok()?;
+    let parent = checkpoint_fs::ntfs::real_path(p.parent()?).ok()?;
     Some(parent.join(p.file_name()?))
 }
 
-/// The forms of `p` that identify the place it names, for comparing paths:
-/// normalised lexically, with its parent resolved through the filesystem
-/// ([`place_of`]), and resolved whole; a form that cannot be resolved is
-/// left out, never stands in as "nothing". Under `ignorecase` (a
-/// case-insensitive filesystem, macOS's default) each is folded, leaf
-/// included (review round 6, finding 7c).
-pub(crate) fn place_keys(p: &Path, ignorecase: bool) -> Vec<std::ffi::OsString> {
-    let mut forms = vec![checkpoint_fs::lexical_resolve(p)];
-    forms.extend(place_of(p));
-    forms.extend(std::fs::canonicalize(p).ok());
-    forms
-        .into_iter()
-        .map(|f| {
-            if ignorecase {
-                f.to_string_lossy().to_lowercase().into()
-            } else {
-                f.into_os_string()
-            }
-        })
-        .collect()
+/// The forms of a path that identify the place it names, for comparing
+/// paths: normalised lexically, with its parent resolved through the
+/// filesystem ([`place_of`]), and resolved whole; a form that cannot be
+/// resolved is left out, never stands in as "nothing".
+pub(crate) struct Place {
+    forms: Vec<PathBuf>,
+    /// A case-insensitive filesystem by the repository's word (macOS's
+    /// default): forms are compared folded, leaf included (review round 6,
+    /// finding 7c).
+    ignorecase: bool,
 }
 
-/// Whether `a` and `b` name the same place: some form of one
-/// ([`place_keys`]) is a form of the other. Two paths that are both missing
-/// are not "the same" because neither resolves (review round 6, finding 5).
+impl Place {
+    pub(crate) fn of(p: &Path, ignorecase: bool) -> Place {
+        let mut forms = vec![checkpoint_fs::lexical_resolve(p)];
+        forms.extend(place_of(p));
+        forms.extend(checkpoint_fs::ntfs::real_path(p).ok());
+        Place { forms, ignorecase }
+    }
+
+    /// Some form of one is a form of the other. On Windows forms compare
+    /// as NTFS compares them, `\\?\` prefix and letter case aside
+    /// (`checkpoint_fs::ntfs::same_path`, docs/HAZARDS.md W31), whatever
+    /// the repository says; elsewhere byte for byte, or folded under
+    /// `ignorecase`.
+    pub(crate) fn is(&self, other: &Place) -> bool {
+        let fold = |f: &PathBuf| -> std::ffi::OsString {
+            if self.ignorecase || other.ignorecase {
+                f.to_string_lossy().to_lowercase().into()
+            } else {
+                f.clone().into_os_string()
+            }
+        };
+        self.forms.iter().any(|mine| {
+            other.forms.iter().any(|theirs| {
+                if cfg!(windows) {
+                    checkpoint_fs::ntfs::same_path(mine, theirs)
+                } else {
+                    fold(mine) == fold(theirs)
+                }
+            })
+        })
+    }
+}
+
+/// Whether `a` and `b` name the same place ([`Place::is`]). Two paths that
+/// are both missing are not "the same" because neither resolves (review
+/// round 6, finding 5).
 pub(crate) fn same_place(a: &Path, b: &Path, ignorecase: bool) -> bool {
-    let theirs = place_keys(b, ignorecase);
-    place_keys(a, ignorecase).iter().any(|k| theirs.contains(k))
+    Place::of(a, ignorecase).is(&Place::of(b, ignorecase))
 }
 
 /// One worktree registration of a repository, read from its admin

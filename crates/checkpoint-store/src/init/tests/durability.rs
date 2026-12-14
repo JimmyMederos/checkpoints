@@ -90,7 +90,7 @@ fn init_rechecks_visible_ancestors_before_publishing_config() {
                 if dir
                     != (HandleIdentity {
                         device: meta.dev(),
-                        inode: meta.ino(),
+                        inode: u128::from(meta.ino()),
                     })
                 {
                     continue;
@@ -151,7 +151,7 @@ fn init_retries_the_store_root_barrier_for_a_visible_config() {
                 let meta = std::fs::metadata(&store).unwrap();
                 let root = HandleIdentity {
                     device: meta.dev(),
-                    inode: meta.ino(),
+                    inode: u128::from(meta.ino()),
                 };
                 if dir == root {
                     attempts.fetch_add(1, Ordering::SeqCst);

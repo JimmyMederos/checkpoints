@@ -44,6 +44,8 @@ pub mod git;
 mod git_metadata;
 pub mod observe;
 pub mod policy;
+#[cfg(test)]
+mod real_path_tests;
 pub mod reclaim;
 pub mod recycle;
 pub(crate) mod register;

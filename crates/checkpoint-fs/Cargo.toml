@@ -56,7 +56,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_Registry",
@@ -64,6 +66,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemInformation",
 ] }
 
 [dev-dependencies]
@@ -73,5 +76,9 @@ sha2.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 # One test loads a DLL into the test process to prove the replace probe sees a
-# loaded image (docs/HAZARDS.md W2). Test-only.
-windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader"] }
+# loaded image (docs/HAZARDS.md W2); one makes a standard-user (Safer) token
+# from the test's own to prove ownership under UAC. Test-only.
+windows-sys = { version = "0.59", features = [
+    "Win32_Security_AppLocker",
+    "Win32_System_LibraryLoader",
+] }

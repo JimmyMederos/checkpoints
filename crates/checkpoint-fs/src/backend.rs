@@ -127,7 +127,9 @@ pub struct StatFacts {
     pub ctime_ns: Option<i128>,
     /// Birth time where the filesystem reports one, nanoseconds.
     pub birth_ns: Option<i128>,
-    pub inode: Option<u64>,
+    /// The inode number; 128 bits wide because a Windows file id is (ReFS
+    /// uses all of them). A Unix inode number fits in the low 64.
+    pub inode: Option<u128>,
     pub device: Option<u64>,
     /// Full `st_mode`, file-type bits included.
     pub st_mode: Option<u32>,
@@ -212,12 +214,16 @@ mod name_semantics;
 pub use dir_probe::DirSemanticsProbe;
 pub use name_semantics::NameSemantics;
 
-/// Witnessed identity of an opened handle (R2): device + inode on Unix.
-/// Windows returns `Ok(None)`.
+/// Witnessed identity of an opened handle (R2): device + inode on Unix; on
+/// Windows the volume serial and the 128-bit `FILE_ID_INFO` file id (an
+/// NTFS id is the 64-bit file index, so it reads as it always did; a ReFS id
+/// needs all 128 bits to be unique). The device is the 32-bit volume serial
+/// Windows has always reported, the low half of the 64-bit one, so identity
+/// strings recorded by earlier versions still compare equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandleIdentity {
     pub device: u64,
-    pub inode: u64,
+    pub inode: u128,
 }
 
 /// Strong private identity used to authorize publication receipts.
@@ -235,11 +241,9 @@ pub(crate) struct PublicationIdentity {
 pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
     use std::os::unix::fs::MetadataExt;
     let md = file.metadata()?;
-    let mut file_id = [0_u8; 16];
-    file_id[..8].copy_from_slice(&md.ino().to_ne_bytes());
     Ok(PublicationIdentity {
         volume: md.dev(),
-        file_id,
+        file_id: u128::from(md.ino()).to_le_bytes(),
     })
 }
 
@@ -281,9 +285,10 @@ pub(crate) fn entry_id_of_meta(meta: &EntryMeta) -> io::Result<FileId> {
         .facts
         .and_then(|facts| Some((facts.device?, facts.inode?)))
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "entry identity unavailable"))?;
-    let mut file_id = [0; 16];
-    file_id[..8].copy_from_slice(&inode.to_ne_bytes());
-    proven_entry_id(FileId(PublicationIdentity { volume, file_id }))
+    proven_entry_id(FileId(PublicationIdentity {
+        volume,
+        file_id: inode.to_le_bytes(),
+    }))
 }
 
 /// Open the regular file at `path` without following a link in its last
@@ -380,7 +385,7 @@ pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
     let md = file.metadata()?;
     Ok(Some(HandleIdentity {
         device: md.dev(),
-        inode: md.ino(),
+        inode: u128::from(md.ino()),
     }))
 }
 
@@ -838,14 +843,12 @@ pub trait DirHandle: Sized {
     /// The STRONG identity of this directory, comparable with [`file_id`] of
     /// another handle: device and inode where [`Self::identity`] already is
     /// that, the volume and full 128-bit `FILE_ID_INFO` on Windows (whose
-    /// [`Self::identity`] is the legacy 64-bit index, not unique on ReFS).
+    /// [`Self::identity`] carries the 32-bit volume serial).
     fn file_id(&self) -> io::Result<FileId> {
         let identity = self.identity()?;
-        let mut file_id = [0_u8; 16];
-        file_id[..8].copy_from_slice(&identity.inode.to_ne_bytes());
         Ok(FileId(PublicationIdentity {
             volume: identity.device,
-            file_id,
+            file_id: identity.inode.to_le_bytes(),
         }))
     }
 }
@@ -953,7 +956,7 @@ pub mod unavailable_impl;
 mod entry_id_tests {
     use super::*;
 
-    fn meta(device: Option<u64>, inode: Option<u64>) -> EntryMeta {
+    fn meta(device: Option<u64>, inode: Option<u128>) -> EntryMeta {
         EntryMeta {
             kind: EntryKind::File,
             len: 0,

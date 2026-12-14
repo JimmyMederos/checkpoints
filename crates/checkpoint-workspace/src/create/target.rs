@@ -27,14 +27,15 @@ pub fn default_target(
     listing: &crate::registry::Listing,
 ) -> Option<PathBuf> {
     let dir = workspaces_dir(project_root)?;
-    let real_dir = checkpoint_fs::ntfs::canonicalize_plain(&dir).unwrap_or_else(|_| dir.clone());
+    let real_dir = checkpoint_fs::ntfs::real_path(&dir).unwrap_or_else(|_| dir.clone());
+    let same = checkpoint_fs::ntfs::same_path;
     let claimed = |path: &Path| {
         listing.records.iter().any(|r| {
             !crate::registry::is_history(&r.state)
-                && (Path::new(&r.path) == path
+                && (same(Path::new(&r.path), path)
                     || r.restore
                         .as_ref()
-                        .is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))
+                        .is_some_and(|op| op.in_progress() && same(Path::new(&op.target), path)))
         })
     };
     // A registration git still has (a locked one whose tree was deleted by
@@ -44,16 +45,16 @@ pub fn default_target(
     // its filesystem does (review round 6, finding 7c).
     let registered = crate::restore::git::registrations(common_dir);
     let ignorecase = !registered.is_empty() && crate::git::ignorecase(common_dir);
-    let registered: Vec<std::ffi::OsString> = registered
+    let registered: Vec<_> = registered
         .iter()
-        .flat_map(|r| crate::restore::git::place_keys(&r.tree, ignorecase))
+        .map(|r| crate::restore::git::Place::of(&r.tree, ignorecase))
         .collect();
     let held = |path: &Path| {
         claimed(path)
-            || (!registered.is_empty()
-                && crate::restore::git::place_keys(path, ignorecase)
-                    .iter()
-                    .any(|k| registered.contains(k)))
+            || (!registered.is_empty() && {
+                let here = crate::restore::git::Place::of(path, ignorecase);
+                registered.iter().any(|r| r.is(&here))
+            })
     };
     (1..10_000u32)
         .map(|n| format!("{SLOT_PREFIX}{n:02}"))
@@ -133,6 +134,69 @@ pub(crate) fn refuse_unsafe_parent(parent: &Path) -> Result<(), CheckpointError>
         }
     }
     Ok(())
+}
+
+/// [`refuse_unsafe_parent`] for a workspace, and on Windows the volume and
+/// folder rules too ([`refuse_unadmitted_volume`]).
+pub(crate) fn admit_parent(parent: &Path) -> Result<(), CheckpointError> {
+    refuse_unsafe_parent(parent)?;
+    #[cfg(windows)]
+    refuse_unadmitted_volume(parent)?;
+    Ok(())
+}
+
+/// A workspace lives only in a folder of a local, fixed NTFS volume that
+/// compares names as NTFS usually does (not a case-sensitive folder, D7)
+/// and that no cloud sync client keeps (D9): see
+/// `checkpoint_fs::windows_workspace_admission`. A new tree inherits its
+/// parent's case sensitivity, so the parent decides.
+#[cfg(windows)]
+pub(crate) fn refuse_unadmitted_volume(parent: &Path) -> Result<(), CheckpointError> {
+    unadmitted(parent, checkpoint_fs::windows_workspace_admission(parent))
+}
+
+/// The refusal for what [`checkpoint_fs::windows_workspace_admission`]
+/// answered about `parent`.
+#[cfg(windows)]
+fn unadmitted(
+    parent: &Path,
+    answer: std::io::Result<Option<checkpoint_fs::Unadmitted>>,
+) -> Result<(), CheckpointError> {
+    use checkpoint_fs::Unadmitted;
+    let shown = parent.display();
+    match answer {
+        Ok(None) => Ok(()),
+        Ok(Some(Unadmitted::Volume(what))) => Err(fail(
+            "ws/new-volume-unsupported",
+            format!(
+                "{shown} is on {what}; workspaces need a local, fixed NTFS volume. Choose a \
+                 folder on one with --path"
+            ),
+        )),
+        Ok(Some(Unadmitted::CaseSensitive)) => Err(fail(
+            "ws/new-case-sensitive",
+            format!(
+                "{shown} is a case-sensitive folder, and a workspace made in it would be one \
+                 too; workspaces assume NTFS's case-insensitive names. Choose another folder \
+                 with --path (`fsutil file queryCaseSensitiveInfo \"{shown}\"` shows the flag)"
+            ),
+        )),
+        Ok(Some(Unadmitted::CloudSync(how))) => Err(fail(
+            "ws/new-cloud-sync",
+            format!(
+                "{how}: a sync client uploads what a workspace writes, deletes in the cloud what \
+                 a reclaim removes, and downloads what a rescue reads. Choose a folder outside \
+                 OneDrive (or any other sync client) with --path"
+            ),
+        )),
+        Err(err) => Err(fail(
+            "ws/new-volume-unsupported",
+            format!(
+                "cannot tell which volume {shown} is on, or whether a sync client keeps it \
+                 ({err}); choose a folder on a local NTFS volume with --path"
+            ),
+        )),
+    }
 }
 
 /// `<raw>` absolute, its parent's symlinks resolved, its own name kept.
@@ -329,4 +393,43 @@ pub(crate) fn check_new_branch(project: &Path, branch: &str) -> Result<(), Check
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use checkpoint_fs::Unadmitted;
+
+    /// Each refusal reads as one line of prose: no line break, no run of
+    /// spaces where a source line was continued.
+    #[test]
+    fn each_admission_refusal_reads_as_one_line() {
+        let parent = Path::new(r"C:\work");
+        for (answer, code) in [
+            (
+                Ok(Some(Unadmitted::Volume("a network share".into()))),
+                "ws/new-volume-unsupported",
+            ),
+            (Ok(Some(Unadmitted::CaseSensitive)), "ws/new-case-sensitive"),
+            (
+                Ok(Some(Unadmitted::CloudSync(
+                    r"C:\work carries Offline".into(),
+                ))),
+                "ws/new-cloud-sync",
+            ),
+            (
+                Err(std::io::Error::other("no answer")),
+                "ws/new-volume-unsupported",
+            ),
+        ] {
+            let err = unadmitted(parent, answer).unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(
+                !err.message.contains("  ") && !err.message.contains('\n'),
+                "{:?}",
+                err.message
+            );
+        }
+        assert!(unadmitted(parent, Ok(None)).is_ok());
+    }
 }

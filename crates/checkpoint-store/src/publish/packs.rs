@@ -253,7 +253,7 @@ pub(super) struct PackDirState {
     pub(super) dirty: bool,
     /// Held staging parents for deferred pack and loose-object renames.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    staging_parents: std::collections::BTreeMap<(u64, u64), checkpoint_fs::PlatformRootedDir>,
+    staging_parents: std::collections::BTreeMap<(u64, u128), checkpoint_fs::PlatformRootedDir>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

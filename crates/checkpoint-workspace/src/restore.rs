@@ -387,10 +387,13 @@ fn quarantined(record: &Record) -> CheckpointError {
 /// Where `path` really leads: its parent made canonical (every link on the
 /// way resolved) with its own name kept as it is (a link AT the path is the
 /// thing found there, never followed), else the path made lexically
-/// absolute.
-fn real_path(path: &Path) -> PathBuf {
+/// absolute. Plain where the plain form names the same place
+/// ([`checkpoint_fs::ntfs::real_path`]): a recorded path is plain, and a
+/// verbatim answer never equalled it, so every Windows restore read as "the
+/// parent moved".
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+        (Some(parent), Some(name)) => match checkpoint_fs::ntfs::real_path(parent) {
             Ok(real) => real.join(name),
             Err(_) => lexical_resolve(path),
         },
@@ -412,13 +415,20 @@ fn components(path: &Path, fold: bool) -> Vec<String> {
 }
 
 /// `inner` is `outer` or lies beneath it, comparing names case-folded where
-/// the filesystem folds them.
+/// the filesystem folds them; on Windows as NTFS compares them, whatever
+/// `fold` says (docs/HAZARDS.md W31).
 fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
+    if cfg!(windows) {
+        return checkpoint_fs::ntfs::path_within(inner, outer);
+    }
     let (inner, outer) = (components(inner, fold), components(outer, fold));
     inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
 }
 
 fn same_path(a: &Path, b: &Path, fold: bool) -> bool {
+    if cfg!(windows) {
+        return checkpoint_fs::ntfs::same_path(a, b);
+    }
     components(a, fold) == components(b, fold)
 }
 
@@ -571,7 +581,7 @@ fn resolve_target(raw: &Path) -> Result<PathBuf, CheckpointError> {
             JsonObject::new(),
         ));
     };
-    match std::fs::canonicalize(parent) {
+    match checkpoint_fs::ntfs::real_path(parent) {
         Ok(real) => Ok(real.join(name)),
         // Kept as typed: the plan refuses a missing parent by name.
         Err(_) => Ok(lexical.clone()),

@@ -159,46 +159,10 @@ pub(crate) fn interrupted_restore_blocker(registry: &Registry, tree: &Path) -> O
     ))
 }
 
-#[cfg(not(windows))]
+/// Is `path` `tree` or inside it, as the filesystem compares names (on
+/// Windows: a verbatim prefix matches its plain spelling, letter case folds).
 fn path_is_within(path: &Path, tree: &Path) -> bool {
-    path.starts_with(tree)
-}
-
-#[cfg(windows)]
-fn path_is_within(path: &Path, tree: &Path) -> bool {
-    use std::ffi::OsStr;
-    use std::path::{Component, Prefix};
-
-    let same_name = |left: &OsStr, right: &OsStr| {
-        left == right
-            || match (left.to_str(), right.to_str()) {
-                (Some(left), Some(right)) => checkpoint_fs::ntfs::same_name_any_case(left, right),
-                _ => false,
-            }
-    };
-    let mut path = path.components();
-    tree.components()
-        .all(|expected| match (path.next(), expected) {
-            (Some(Component::Normal(left)), Component::Normal(right)) => same_name(left, right),
-            (Some(Component::Prefix(left)), Component::Prefix(right)) => {
-                match (left.kind(), right.kind()) {
-                    (
-                        Prefix::Disk(left) | Prefix::VerbatimDisk(left),
-                        Prefix::Disk(right) | Prefix::VerbatimDisk(right),
-                    ) => left.eq_ignore_ascii_case(&right),
-                    (
-                        Prefix::UNC(left_host, left_share)
-                        | Prefix::VerbatimUNC(left_host, left_share),
-                        Prefix::UNC(right_host, right_share)
-                        | Prefix::VerbatimUNC(right_host, right_share),
-                    ) => same_name(left_host, right_host) && same_name(left_share, right_share),
-                    (Prefix::Verbatim(left), Prefix::Verbatim(right)) => same_name(left, right),
-                    (left, right) => left == right,
-                }
-            }
-            (Some(actual), expected) => actual == expected,
-            (None, _) => false,
-        })
+    checkpoint_fs::ntfs::path_within(path, tree)
 }
 
 /// Protect the path recovery must open even if a symlink on it points
@@ -207,7 +171,7 @@ fn path_is_within(path: &Path, tree: &Path) -> bool {
 /// If the root does not resolve to its recorded identity, fail closed.
 fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool, String> {
     if path_is_within(root, tree)
-        || std::fs::canonicalize(tree).is_ok_and(|current| path_is_within(root, &current))
+        || checkpoint_fs::ntfs::real_path(tree).is_ok_and(|current| path_is_within(root, &current))
     {
         return Ok(true);
     }
@@ -231,8 +195,9 @@ fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool
             ) {
                 (Some(restored), Some(candidate)) => Ok(path_is_within(&restored, &candidate)),
                 _ => {
-                    let canonical =
-                        |path: &Path| std::fs::canonicalize(path).map_err(|err| err.to_string());
+                    let canonical = |path: &Path| {
+                        checkpoint_fs::ntfs::real_path(path).map_err(|err| err.to_string())
+                    };
                     Ok(path_is_within(&canonical(root)?, &canonical(tree)?))
                 }
             }

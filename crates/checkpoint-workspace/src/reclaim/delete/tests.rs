@@ -180,8 +180,10 @@ fn a_directory_on_another_volume_is_never_entered_and_fails_the_delete() {
     std::fs::write(root.join("a/ours.txt"), b"ours").unwrap();
     let foreign = std::fs::metadata(root.join("a/mnt")).unwrap().ino();
     let dir = PlatformRootedDir::open(&root).unwrap();
-    let err =
-        remove_contents_with(&dir, &mut |_| {}, &|_, child| child.inode != foreign).unwrap_err();
+    let err = remove_contents_with(&dir, &mut |_| {}, &|_, child| {
+        child.inode != u128::from(foreign)
+    })
+    .unwrap_err();
     assert_eq!(err.code, "ws/delete-failed");
     assert!(err.message.contains("a/mnt"), "{}", err.message);
     assert!(err.message.contains("mount point"), "{}", err.message);

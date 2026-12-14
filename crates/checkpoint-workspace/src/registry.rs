@@ -800,7 +800,7 @@ fn is_record_file(name: &str) -> Option<&str> {
 
 /// Canonical absolute path of an existing tree (symlinks resolved).
 pub fn canonical_tree(path: &Path) -> Result<PathBuf, CheckpointError> {
-    let canonical = std::fs::canonicalize(path).map_err(|err| {
+    let canonical = checkpoint_fs::ntfs::real_path(path).map_err(|err| {
         refusal(
             if err.kind() == std::io::ErrorKind::NotFound {
                 "ws/no-such-path"
@@ -811,22 +811,7 @@ pub fn canonical_tree(path: &Path) -> Result<PathBuf, CheckpointError> {
             detail([("path", JsonValue::from(path.display().to_string()))]),
         )
     })?;
-    Ok(strip_verbatim(canonical))
-}
-
-/// Windows `canonicalize` returns `\\?\C:\...`; keep the plain form so paths
-/// compare and print like the ones users type (and git can use them), where
-/// the plain form names the same file (`checkpoint_fs::ntfs::plain_from_verbatim`).
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    if cfg!(windows) {
-        if let Some(plain) = path
-            .to_str()
-            .and_then(checkpoint_fs::ntfs::plain_from_verbatim)
-        {
-            return PathBuf::from(plain);
-        }
-    }
-    path
+    Ok(canonical)
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {

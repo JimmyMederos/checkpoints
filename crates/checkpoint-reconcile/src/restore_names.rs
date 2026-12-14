@@ -408,7 +408,7 @@ fn join_remaining<'a>(prefix: &str, rest: impl Iterator<Item = &'a str>) -> Stri
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ApfsIdentity {
     device: u64,
-    inode: u64,
+    inode: u128,
     birth: Option<i128>,
     kind: EntryKind,
 }

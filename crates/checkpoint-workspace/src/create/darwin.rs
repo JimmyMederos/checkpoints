@@ -473,7 +473,8 @@ fn check_parent(root: &PlatformRootedDir, path: &Path) -> Result<(), CheckpointE
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|err| fail("ws/new-parent-unsafe", err.to_string()))?;
     root.assert_path_binding(path)?;
-    if (metadata.dev(), metadata.ino()) != (root.identity().device, root.identity().inode)
+    if (metadata.dev(), u128::from(metadata.ino()))
+        != (root.identity().device, root.identity().inode)
         || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
     {
         return Err(fail(
@@ -524,6 +525,7 @@ fn canonical(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
+        // real-path: macOS only.
         if let Ok(real) = std::fs::canonicalize(at) {
             return rest.iter().rev().fold(real, |whole, part| whole.join(part));
         }
