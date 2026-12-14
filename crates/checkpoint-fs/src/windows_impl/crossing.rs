@@ -23,13 +23,27 @@
 //! one spelling, while its link lists one: the comparison is normalised to
 //! what NTFS itself treats as the same name, so it can only refuse an alias,
 //! never accept an entry identity refused:
-//! - letter case: `CompareStringOrdinal` ignoring case (the same upper-case
-//!   table NTFS folds with; a difference fails closed);
+//! - letter case: `CompareStringOrdinal` ignoring case. That is the running
+//!   system's upper-case table; NTFS folds with the volume's `$UpCase`,
+//!   written when the volume was formatted. A pair of letters the system
+//!   folds but the volume does not (one added to Unicode since the format)
+//!   can name two siblings that NTFS keeps apart, and a bind link under one
+//!   of them to the other would pass: identity holds (same directory), so it
+//!   is an alias inside the tree, never a way out of it. A pair the volume
+//!   folds and the system does not fails closed (refused);
 //! - the 8.3 alias (`RUNNER~1` for `runneradmin`, the CI runner's TEMP): the
 //!   link lists only the long name, so a name that is not the long name is
-//!   compared with the opened entry's own short name
-//!   (`FileAlternateNameInformation`), an attribute of that entry, not of the
-//!   spelling used;
+//!   compared with the opened entry's short name
+//!   (`FileAlternateNameInformation`). That is the short name of the LINK the
+//!   handle was opened through (measured: one file hard-linked as
+//!   `Q\outside_long_name.txt`, short `OUTSID~1.TXT`, and `P\local_name.txt`
+//!   answers `OUTSID~1.TXT` through the first and no short name through the
+//!   second; a bind link `P\OUTSID~1.TXT` to the first answers
+//!   `OUTSID~1.TXT` while its link list names `P`). So it is consulted only
+//!   for an entry with exactly one link, in this directory: then the link
+//!   opened is that one. A bind link does not rewrite it (measured: a sibling
+//!   link opened by its own short name answers the backing's short name, or
+//!   none);
 //! - trailing dots and spaces, and `\\?\` prefixes, are Win32 path rewrites:
 //!   a handle-relative NT open takes the name as given (and `check_component`
 //!   refuses a trailing dot or space), and the root's name comes from the
@@ -60,6 +74,9 @@ use windows_sys::Win32::Foundation::{
     HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows_sys::Win32::Storage::FileSystem::{
+    FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::backend::NameCrossing;
@@ -148,7 +165,9 @@ fn links(handle: HANDLE) -> Result<Vec<Link>, i32> {
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 /// Parse a `FILE_LINKS_INFORMATION` answer; `None` if it is malformed: shorter
@@ -162,17 +181,18 @@ fn parse_links(bytes: &[u8]) -> Option<Vec<Link>> {
     let mut at = offset_of!(FILE_LINKS_INFORMATION, Entry);
     let mut out = Vec::new();
     for _ in 0..count {
+        let field = |offset: usize| at.checked_add(offset);
         let next = read_u32(
             bytes,
-            at + offset_of!(FILE_LINK_ENTRY_INFORMATION, NextEntryOffset),
+            field(offset_of!(FILE_LINK_ENTRY_INFORMATION, NextEntryOffset))?,
         )? as usize;
-        let id_at = at + offset_of!(FILE_LINK_ENTRY_INFORMATION, ParentFileId);
-        let parent = u64::from_le_bytes(bytes.get(id_at..id_at + 8)?.try_into().ok()?);
+        let id_at = field(offset_of!(FILE_LINK_ENTRY_INFORMATION, ParentFileId))?;
+        let parent = u64::from_le_bytes(bytes.get(id_at..id_at.checked_add(8)?)?.try_into().ok()?);
         let chars = read_u32(
             bytes,
-            at + offset_of!(FILE_LINK_ENTRY_INFORMATION, FileNameLength),
+            field(offset_of!(FILE_LINK_ENTRY_INFORMATION, FileNameLength))?,
         )? as usize;
-        let name_at = at + offset_of!(FILE_LINK_ENTRY_INFORMATION, FileName);
+        let name_at = field(offset_of!(FILE_LINK_ENTRY_INFORMATION, FileName))?;
         let name = bytes
             .get(name_at..name_at.checked_add(chars.checked_mul(2)?)?)?
             .as_chunks::<2>()
@@ -189,8 +209,8 @@ fn parse_links(bytes: &[u8]) -> Option<Vec<Link>> {
     (out.len() == count as usize).then_some(out)
 }
 
-/// The same name to NTFS (ordinal, case-insensitive with the system's
-/// upper-case table).
+/// The same name, ignoring case with the running system's upper-case table
+/// (ordinal; see the module docs on how that can differ from the volume's).
 fn same_name(a: &[u16], b: &[u16]) -> bool {
     if a == b {
         return true;
@@ -222,8 +242,13 @@ fn short_name(handle: HANDLE) -> Option<Vec<u16>> {
     if status < 0 {
         return None;
     }
+    // Only what the kernel says it wrote, and whole UTF-16 units.
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let len = read_u32(&bytes, 0)? as usize;
+    let bytes = bytes.get(..iosb.Information)?;
+    let len = read_u32(bytes, 0)? as usize;
+    if !len.is_multiple_of(2) {
+        return None;
+    }
     let name: Vec<u16> = bytes
         .get(4..4usize.checked_add(len)?)?
         .as_chunks::<2>()
@@ -232,6 +257,25 @@ fn short_name(handle: HANDLE) -> Option<Vec<u16>> {
         .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     (!name.is_empty()).then_some(name)
+}
+
+/// The kernel's count of the entry's names, and whether a delete is pending.
+fn standard_info(handle: HANDLE) -> io::Result<FILE_STANDARD_INFO> {
+    let mut info: FILE_STANDARD_INFO = unsafe { zeroed() };
+    // Safety: `info` is a correctly sized live out-param; the caller holds
+    // `handle` for the call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
 }
 
 fn unknown(why: String) -> io::Error {
@@ -264,24 +308,28 @@ pub(super) fn check_own_entry(parent: HANDLE, name: &OsStr, opened: &File) -> io
     let own = links(opened).map_err(cannot_tell)?;
     let name: Vec<u16> = name.encode_wide().collect();
     let (opened_volume, _) = id_of(opened)?;
-    let info = super::file_information(opened)?;
+    let info = standard_info(opened)?;
     let in_parent: Vec<&[u16]> = own
         .iter()
         .filter(|(id, _)| *id == held)
         .map(|(_, link)| link.as_slice())
         .collect();
     if opened_volume == volume && !in_parent.is_empty() {
-        // Identity holds; the name must be one of this entry's own spellings.
+        // Identity holds; the name must be one of this entry's own spellings:
+        // a long name, or the short name of its one link (module docs).
+        let one_link_here = info.NumberOfLinks == 1 && own.len() == 1;
         if in_parent.iter().any(|link| same_name(link, &name))
-            || short_name(opened).is_some_and(|short| same_name(&short, &name))
+            || (one_link_here && short_name(opened).is_some_and(|short| same_name(&short, &name)))
         {
             return Ok(Own::Yes);
         }
     }
-    // The kernel's own count of names: zero once the entry is deleted. Its
-    // link list is not empty then (measured: the one link moves to
-    // `$Extend\$Deleted`), so the count, not the list, says it.
-    if info.nNumberOfLinks == 0 {
+    // Deleted: no name counts any more AND the kernel has a delete pending
+    // on it. The link list is not empty then (measured: the one link moves
+    // to `$Extend\$Deleted`), so the list cannot say it; a filesystem that
+    // answered zero links for a live entry would still not have a delete
+    // pending, and is not taken for a deleted entry.
+    if info.NumberOfLinks == 0 && info.DeletePending != 0 {
         return Ok(Own::Deleted);
     }
     Err(io::Error::other(NameCrossing::Crossed))
@@ -345,7 +393,15 @@ pub(super) fn check_root(root: &File) -> io::Result<()> {
         let parent = open_parent(parent)?;
         match check_own_entry(parent.as_raw_handle() as HANDLE, name, root) {
             Err(e) if !crossed_once && is_crossed(&e) => crossed_once = true,
-            other => return other.map(drop),
+            Ok(Own::Yes) => return Ok(()),
+            // A root deleted while it is opened is no root to work in.
+            Ok(Own::Deleted) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the directory was deleted while it was opened",
+                ))
+            }
+            Err(e) => return Err(e),
         }
     }
 }

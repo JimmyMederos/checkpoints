@@ -7,6 +7,7 @@
 //! The bind-link legs need an elevated token (the CI runner has one); without
 //! one they print SKIP-LOUD, which the CI log check refuses.
 
+use super::short_names::short_name;
 use super::support::bindlink::bind_or_skip;
 use super::{ByteBudget, PublishOptions, TempDir, WinRootedDir};
 
@@ -300,5 +301,111 @@ fn a_bind_link_to_another_volume_is_a_mount_boundary() {
     assert_eq!(
         std::fs::read(outside.join("f.txt")).unwrap(),
         b"OUTSIDE-FILE"
+    );
+}
+
+/// W26 and 8.3 names (Neon, #146): a bind link to a SIBLING, opened by the
+/// link's own short name, is refused. The filter does not rewrite the short
+/// name the opened entry answers (measured: the backing's own, or none), so
+/// the link's short name matches neither the backing's link nor its short
+/// name.
+#[test]
+fn a_sibling_bind_link_opened_by_its_short_name_is_refused() {
+    let tmp = TempDir::new("bindlink-short");
+    let p = tmp.path().join("P");
+    let outside = p.join("outside long name");
+    let virtual_dir = p.join("virtual-root long name");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&virtual_dir).unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"SIBLING").unwrap();
+    // Short names first: once the link exists, its path shows the backing.
+    let Some(_) = short_name(&outside, "OUTSID~1") else {
+        return;
+    };
+    let Some(short) = short_name(&virtual_dir, "VIRTUA~1") else {
+        return;
+    };
+    let Some(_link) = bind_or_skip(&virtual_dir, &outside, false) else {
+        return;
+    };
+    assert_eq!(
+        std::fs::read(p.join(&short).join("sentinel.txt")).unwrap(),
+        b"SIBLING"
+    );
+    let rooted = WinRootedDir::open(&p).unwrap();
+    let codes = [
+        rooted.metadata(&short).map(drop).unwrap_err().code,
+        rooted
+            .metadata("virtual-root long name")
+            .map(drop)
+            .unwrap_err()
+            .code,
+        rooted.open_child_root(&short).map(drop).unwrap_err().code,
+        rooted
+            .read_file_bounded(&format!("{short}/sentinel.txt"), ByteBudget::FILES_CONTENT)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        rooted
+            .remove_entry(&format!("{short}/sentinel.txt"))
+            .unwrap_err()
+            .code,
+        rooted.remove_entry(&short).unwrap_err().code,
+    ];
+    for code in codes {
+        assert_eq!(code, "fs/mount-boundary");
+    }
+    assert_eq!(
+        std::fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"SIBLING"
+    );
+}
+
+/// W26 and 8.3 names (Neon, #146): a file outside the tree with a hard link
+/// inside it, and a bind link in the tree named as the OUTSIDE link's short
+/// name. Through the bind link the file answers that short name (it is the
+/// short name of the link the handle was opened through, measured) and its
+/// link list names the tree's directory (the inside hard link): a check that
+/// took any short name would unlink the outside link. The short name counts
+/// only for an entry with one link.
+#[test]
+fn a_bind_link_named_as_a_hard_linked_files_outside_short_name_is_refused() {
+    let tmp = TempDir::new("bindlink-hardlink-short");
+    let p = tmp.path().join("P");
+    let q = tmp.path().join("Q");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::create_dir_all(&q).unwrap();
+    let target = q.join("outside_long_name.txt");
+    std::fs::write(&target, b"OUTSIDE").unwrap();
+    let Some(short) = short_name(&target, "OUTSID~1.TXT") else {
+        return;
+    };
+    std::fs::hard_link(&target, p.join("local_name.txt")).unwrap();
+    std::fs::write(p.join(&short), b"placeholder").unwrap();
+    let Some(_link) = bind_or_skip(&p.join(&short), &target, false) else {
+        return;
+    };
+    assert_eq!(std::fs::read(p.join(&short)).unwrap(), b"OUTSIDE");
+    let rooted = WinRootedDir::open(&p).unwrap();
+    let codes = [
+        rooted.metadata(&short).map(drop).unwrap_err().code,
+        rooted
+            .read_file_bounded(&short, ByteBudget::FILES_CONTENT)
+            .map(drop)
+            .unwrap_err()
+            .code,
+        rooted.remove_entry(&short).unwrap_err().code,
+    ];
+    for code in codes {
+        assert_eq!(code, "fs/mount-boundary");
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), b"OUTSIDE");
+    // The tree's own hard link to the same file is still its own.
+    assert_eq!(
+        rooted
+            .read_file_bounded("local_name.txt", ByteBudget::FILES_CONTENT)
+            .unwrap()
+            .unwrap(),
+        b"OUTSIDE"
     );
 }

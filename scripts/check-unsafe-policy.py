@@ -13,7 +13,7 @@ UNSAFE_COUNTS = {
     MACOS_MOUNTS: 1,
     WINDOWS: 12,
     "crates/checkpoint-fs/src/windows_impl/acl.rs": 10,
-    "crates/checkpoint-fs/src/windows_impl/crossing.rs": 6,
+    "crates/checkpoint-fs/src/windows_impl/crossing.rs": 8,
     "crates/checkpoint-fs/src/windows_impl/disposition.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/handle_path.rs": 1,
     "crates/checkpoint-fs/src/windows_impl/identity.rs": 2,

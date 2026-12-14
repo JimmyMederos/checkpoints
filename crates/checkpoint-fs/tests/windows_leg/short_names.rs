@@ -1,8 +1,8 @@
-//! HAZARDS W26: the no-crossing check is by identity, never by name. NTFS
-//! opens an entry by its 8.3 alias (`RUNNER~1` for `runneradmin`, the CI
-//! runner's TEMP) and in any letter case, while the entry's own link lists
-//! only its long name; a check that compared names refused all of them as
-//! bind links. Every spelling below must open the same entry, through every
+//! HAZARDS W26: the no-crossing check decides by identity and compares the
+//! name only as NTFS resolves it. NTFS opens an entry by its 8.3 alias
+//! (`RUNNER~1` for `runneradmin`, the CI runner's TEMP) and in any letter
+//! case, while the entry's own link lists only its long name; a check that
+//! compared the raw name refused all of them as bind links. Every spelling below must open the same entry, through every
 //! open the backend makes: a component of a rooted path, a child root, a
 //! root path, and a walk from the drive root one component at a time (what
 //! the store's bootstrap does with its parent path).
@@ -32,7 +32,7 @@ fn short_form(path: &Path, modifier: &str) -> String {
 
 /// The 8.3 alias of `path`'s last component, given one (`wanted`) when the
 /// volume made none. `None`, said LOUDLY, if it cannot have one.
-fn short_name(path: &Path, wanted: &str) -> Option<String> {
+pub(super) fn short_name(path: &Path, wanted: &str) -> Option<String> {
     let long = path.file_name().unwrap().to_string_lossy().into_owned();
     let current = short_form(path, "snx");
     if !current.eq_ignore_ascii_case(&long) {
