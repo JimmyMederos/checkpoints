@@ -46,6 +46,12 @@
 //! - I4. Errors are normalized HERE: NTSTATUS never escapes this module.
 //!   Names are validated by `RootedDir` before they arrive (C5), so a
 //!   component reaching `nt_open` contains no separator, NUL, or `..`.
+//! - I5. Every open of an EXISTING entry by name, and the root itself, is
+//!   checked to be the held directory's own entry of that name
+//!   (`crossing.rs`): a bind link (Windows 11 24H2) is not a reparse point,
+//!   so I2 does not refuse it, and it shows a directory or file from
+//!   elsewhere under the name. A crossing is `fs/mount-boundary`; a volume
+//!   that cannot answer is `fs/mount-guard-unavailable` (HAZARDS W26).
 //!
 //! ## What this backend deliberately does NOT do
 //!
@@ -75,7 +81,6 @@ use std::fs::File;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -96,12 +101,9 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-    GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+    CreateSymbolicLinkW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
     FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
@@ -114,6 +116,14 @@ use super::{
     DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict,
 };
 
+#[path = "windows_impl/acl.rs"]
+mod acl;
+#[path = "windows_impl/crossing.rs"]
+mod crossing;
+#[path = "windows_impl/disposition.rs"]
+mod disposition;
+pub use acl::directory_shared_with;
+use disposition::{extended_unsupported, forced_win32_error, mark_deleted, set_readonly_on_handle};
 #[path = "windows_impl/directory_entries.rs"]
 mod directory_entries;
 
@@ -324,7 +334,7 @@ fn nt_open(
 /// link as a link need FILE_OPEN_REPARSE_POINT, which opens the reparse
 /// point rather than its target. Both never resolve the target; they differ
 /// only in whether the link may be addressed.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Reparse {
     /// Refuse a reparse point (the traversal operations; C3).
     NoFollow,
@@ -358,7 +368,22 @@ fn nt_open_shared(
     // `RootedDir` validated the name before it reached here (I4); this is the
     // second check, because the cost of a wrong name here is another file.
     check_component(name)?;
-    nt_open_unchecked(root, name, access, disposition, options, reparse, share)
+    if disposition != FILE_OPEN {
+        // A create makes the directory's own entry; nothing to check.
+        return nt_open_unchecked(root, name, access, disposition, options, reparse, share);
+    }
+    // I5: an existing entry must be the held directory's own (crossing.rs).
+    crossing::open_own(root, name, || {
+        nt_open_unchecked(
+            root,
+            name,
+            access | FILE_READ_ATTRIBUTES,
+            disposition,
+            options,
+            reparse,
+            share,
+        )
+    })
 }
 
 /// Open the directory `root` ITSELF, as a fresh handle with its own cursor
@@ -774,16 +799,23 @@ impl DirHandle for WinDir {
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         // Open the entry ITSELF (no-follow: a link is unlinked as a link)
-        // and mark it delete-on-close — the win32 unlink. A directory fails
-        // the open (FILE_NON_DIRECTORY_FILE), never a recursive removal.
+        // and mark it delete-on-close — the win32 unlink. No
+        // FILE_NON_DIRECTORY_FILE: a junction or a directory symlink is a
+        // directory by attribute and must be removable as the link it is
+        // (with that flag the open failed STATUS_FILE_IS_A_DIRECTORY, so a
+        // directory link could never be unlinked). A real directory, and a
+        // directory whose reparse point is not a name surrogate (a cloud
+        // placeholder is the directory itself), is refused here as the
+        // wrong type: never a recursive removal.
         let file = nt_open_reparse(
             self.raw(),
             name,
-            DELETE | SYNCHRONIZE,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_SYNCHRONOUS_IO_NONALERT,
             Reparse::OpenTheLink,
         )?;
+        root::refuse_a_directory_unless_a_link(&file)?;
         mark_deleted(&file, false)
     }
 
@@ -907,130 +939,6 @@ impl DirHandle for WinDir {
             inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         })
     }
-}
-
-/// Test hook: force the extended ("POSIX semantics") call of `op`
-/// (`posix-unlink` or `posix-rename`) to fail with this Win32 error code, so
-/// the fallback to the legacy call, and the refusal to fall back on any other
-/// error, can be tested without a volume that lacks the extended call. Set
-/// `CHECKPOINT_RS_FORCE_WIN32_ERROR=<op>=<code>`; it is live ONLY in builds
-/// compiled with `test-seams` and `CHECKPOINT_ALLOW_TEST_HOOKS=1`, and can
-/// only make a call fail, never succeed.
-fn forced_win32_error(op: &str) -> Option<i32> {
-    checkpoint_format::seam::forced_win32_error(op)
-}
-
-/// The Win32 codes that mean "this volume or this Windows does not know the
-/// extended (POSIX-semantics) call": ERROR_INVALID_FUNCTION (1),
-/// ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87). Only these fall back
-/// to the legacy call; a sharing violation, an access error or a non-empty
-/// directory is the answer and is returned.
-fn set_readonly_on_handle(file: &File, readonly: bool) -> io::Result<()> {
-    let attributes = file.metadata()?.file_attributes();
-    if (attributes & FILE_ATTRIBUTE_READONLY != 0) == readonly {
-        return Ok(());
-    }
-    let mut attributes = attributes & !(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NORMAL);
-    if readonly {
-        attributes |= FILE_ATTRIBUTE_READONLY;
-    }
-    let basic = FILE_BASIC_INFO {
-        // Zero leaves the timestamps to the filesystem.
-        CreationTime: 0,
-        LastAccessTime: 0,
-        LastWriteTime: 0,
-        ChangeTime: 0,
-        // Zero here would leave the read-only bit set.
-        FileAttributes: if attributes == 0 {
-            FILE_ATTRIBUTE_NORMAL
-        } else {
-            attributes
-        },
-    };
-    // Safety: `basic` is a live struct of the declared size.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileBasicInfo,
-            &basic as *const FILE_BASIC_INFO as *const core::ffi::c_void,
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if file.metadata()?.permissions().readonly() != readonly {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "filesystem did not apply the requested read-only attribute",
-        ));
-    }
-    Ok(())
-}
-
-fn extended_unsupported(code: Option<i32>) -> bool {
-    matches!(code, Some(1 | 50 | 87))
-}
-
-/// Unlink the file or empty directory `file` is a handle to (DELETE access).
-/// Asks for POSIX semantics first (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`)
-/// plus `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` when `ignore_readonly`
-/// is set; falls back to legacy `FileDispositionInfo` only on `extended_unsupported`
-/// (clearing `FILE_ATTRIBUTE_READONLY` on the handle first when `ignore_readonly`
-/// is requested).
-fn mark_deleted(file: &File, ignore_readonly: bool) -> io::Result<()> {
-    let flags = FILE_DISPOSITION_FLAG_DELETE
-        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-        | if ignore_readonly {
-            FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
-        } else {
-            0
-        };
-    let extended = FILE_DISPOSITION_INFO_EX { Flags: flags };
-    let first: io::Result<()> = match forced_win32_error("posix-unlink") {
-        Some(code) => Err(io::Error::from_raw_os_error(code)),
-        // Safety: `extended` is a live struct of the declared size and `file`
-        // owns a valid handle for the call.
-        None => {
-            if unsafe {
-                SetFileInformationByHandle(
-                    file.as_raw_handle() as HANDLE,
-                    FileDispositionInfoEx,
-                    &extended as *const FILE_DISPOSITION_INFO_EX as *const core::ffi::c_void,
-                    size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-                )
-            } != 0
-            {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
-    };
-    match first {
-        Ok(()) => return Ok(()),
-        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
-        // the volume or the OS predates the extended disposition.
-        Err(error) if !extended_unsupported(error.raw_os_error()) => return Err(error),
-        Err(_) => {}
-    }
-    if ignore_readonly {
-        let _ = set_readonly_on_handle(file, false);
-    }
-    let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // Safety: `legacy` is a live struct of the declared size.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileDispositionInfo,
-            &legacy as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// NTSTATUS `STATUS_NO_MORE_FILES` / `STATUS_NO_SUCH_FILE`: the end of a

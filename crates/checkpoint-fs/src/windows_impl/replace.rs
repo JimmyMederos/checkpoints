@@ -44,7 +44,7 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 
 use super::{
-    check_component, mark_deleted, nt_err, nt_open, nt_open_shared, rename_handle,
+    check_component, mark_deleted, nt_err, nt_open, nt_open_reparse, nt_open_shared, rename_handle,
     set_readonly_on_handle, Reparse, WinDir, ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY,
     SHARE_ALL, STATUS_FILE_IS_A_DIRECTORY,
 };
@@ -80,6 +80,26 @@ pub(super) fn rename_impl(
         FILE_OPEN,
         FILE_SYNCHRONOUS_IO_NONALERT,
     )?;
+    if replace {
+        // The name to be replaced is never opened by the rename itself: a
+        // bind link there would take the replacement in its backing
+        // directory (I5). Look at it first. Only an entry that passed the
+        // look, or no entry at all, may be replaced: any other error (a
+        // crossing, or a name that refuses even FILE_READ_ATTRIBUTES) means
+        // nobody looked, and the rename does not go ahead.
+        match nt_open_reparse(
+            dest_dir.raw(),
+            to,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            Reparse::OpenTheLink,
+        ) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     rename_handle(&file, dest_dir, to, replace)
 }
 

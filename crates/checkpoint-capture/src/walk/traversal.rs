@@ -422,6 +422,10 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                         let err = self.absent_race(&rel);
                         return self.tolerate(&rel, err);
                     }
+                    // A file shown here from elsewhere (a Windows bind link
+                    // on a single file): named with the mounts, as a
+                    // directory one is, never read.
+                    Err(err) if err.code == "fs/mount-boundary" => self.out.walk.mounts.push(rel),
                     Err(err) => return self.tolerate(&rel, err),
                 }
             }
@@ -434,6 +438,10 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                     Ok(None) => {
                         let err = self.absent_race(&rel);
                         return self.tolerate(&rel, err);
+                    }
+                    Err(err) if err.code == "fs/mount-boundary" => {
+                        self.out.walk.mounts.push(rel);
+                        return Ok(());
                     }
                     Err(err) => return self.tolerate(&rel, err),
                 };

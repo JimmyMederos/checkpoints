@@ -1,0 +1,158 @@
+//! The workspace verbs Windows ships today (`ws new`, `ws status`), against
+//! real NTFS behaviour:
+//!
+//! - W28: `ws new` refuses a parent directory in which someone other than
+//!   this user, the administrators or the system may delete or rename
+//!   entries, and accepts an ordinary one.
+//! - W29: `ws status` measures ignored paths through held directory handles,
+//!   so a directory named with a trailing dot (which Win32 path calls cannot
+//!   open) is counted, and a bind link is named with the mounts, not counted.
+
+#![cfg(windows)]
+
+mod windows_common;
+
+#[path = "../../checkpoint-fs/tests/support/bindlink.rs"]
+mod bindlink;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use bindlink::bind_or_skip;
+use checkpoint_format::{parse_json, JsonValue};
+use windows_common::{ckpt, must_succeed, Scratch};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=ckpt-test",
+            "-c",
+            "user.email=ckpt-test@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A git project with one commit and a store, ignoring `build/`.
+fn git_project(scratch: &Scratch) -> PathBuf {
+    let project = scratch.path("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    std::fs::write(project.join("a.txt"), "one").unwrap();
+    std::fs::write(project.join(".gitignore"), "build/\n").unwrap();
+    std::fs::write(project.join(".ckptignore"), "build/\n").unwrap();
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "init"]);
+    must_succeed(ckpt(&project, &["init"]));
+    project
+}
+
+/// `\\?\` + the path: Win32 leaves names such as `CON` and `d.` alone.
+fn verbatim(path: &Path) -> PathBuf {
+    PathBuf::from(format!(r"\\?\{}", path.display()))
+}
+
+fn get<'a>(value: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
+    path.iter().fold(value, |v, key| {
+        v.as_object()
+            .and_then(|o| o.get(key))
+            .unwrap_or_else(|| panic!("no {key} in {v:?}"))
+    })
+}
+
+#[test]
+fn ws_new_refuses_a_parent_others_may_rename_entries_in_and_accepts_an_ordinary_one() {
+    let scratch = Scratch::new("ws-parent");
+    let project = git_project(&scratch);
+    let shared = scratch.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let granted = Command::new("icacls")
+        .arg(&shared)
+        .args(["/grant", "*S-1-1-0:(DC)"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let target = shared.join("w2");
+    let outcome = ckpt(
+        &project,
+        &["ws", "new", "w2", "--path", target.to_str().unwrap()],
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("REFUSED [ws/new-parent-unsafe]")
+            && outcome.stderr.contains("Everyone")
+            && outcome.stderr.contains("icacls"),
+        "{}",
+        outcome.text()
+    );
+    assert!(!target.exists());
+
+    // The default place beside the project (an ordinary folder) is fine.
+    must_succeed(ckpt(&project, &["ws", "new", "w1"]));
+}
+
+#[test]
+fn ws_status_counts_names_win32_would_rename_and_names_a_bind_link_as_a_mount() {
+    let scratch = Scratch::new("ws-status");
+    let project = git_project(&scratch);
+    must_succeed(ckpt(&project, &["ws", "new", "w1"]));
+    let ws = PathBuf::from(
+        must_succeed(ckpt(&project, &["ws", "path", "w1"]))
+            .stdout
+            .trim(),
+    );
+    let build = ws.join("build");
+    std::fs::create_dir_all(build.join("sub")).unwrap();
+    std::fs::write(build.join("normal.txt"), "n".repeat(10)).unwrap();
+    std::fs::write(verbatim(&build.join("CON")), "c".repeat(20)).unwrap();
+    std::fs::write(verbatim(&build.join("trail.")), "t".repeat(30)).unwrap();
+    std::fs::write(build.join("sub").join("x.txt"), "x".repeat(40)).unwrap();
+    std::fs::create_dir(verbatim(&build.join("d."))).unwrap();
+    std::fs::write(verbatim(&build.join("d.").join("y.txt")), "y".repeat(2000)).unwrap();
+
+    let status = |label: &str| {
+        let out = must_succeed(ckpt(
+            &project,
+            &["ws", "status", ws.to_str().unwrap(), "--json"],
+        ));
+        let json = parse_json(&out.stdout).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let ignored = get(&json, &["classes", "ignored"]);
+        (
+            get(ignored, &["files"]).as_int().unwrap(),
+            get(ignored, &["bytes"]).as_int().unwrap(),
+            get(&json, &["classes", "cannot_tell", "count"])
+                .as_int()
+                .unwrap(),
+            get(&json, &["mounts", "paths"])
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    // Every name counted, the trailing-dot directory's file included
+    // (`std::fs` reported it ENOENT and left it out).
+    assert_eq!(status("plain"), (5, 2100, 0, Vec::<String>::new()));
+
+    let outside = scratch.path("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("big.bin"), vec![b'z'; 100_000]).unwrap();
+    std::fs::create_dir(build.join("bl")).unwrap();
+    let Some(_link) = bind_or_skip(&build.join("bl"), &outside, false) else {
+        return;
+    };
+    // The bind link is a mount: named, and its 100 000 bytes not counted.
+    assert_eq!(
+        status("bind link"),
+        (5, 2100, 0, vec!["build/bl".to_string()])
+    );
+    assert_eq!(
+        std::fs::metadata(outside.join("big.bin")).unwrap().len(),
+        100_000
+    );
+}

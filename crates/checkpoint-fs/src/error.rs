@@ -74,6 +74,16 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
     if is_gap {
         return platform_unavailable(op);
     }
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::backend::NameCrossing>())
+    {
+        Some(crate::backend::NameCrossing::Crossed) => return name_crossing(path),
+        Some(crate::backend::NameCrossing::CannotTell(why)) => {
+            return name_crossing_unknown(path, why)
+        }
+        None => {}
+    }
     // A backend that cannot read a link's target (Windows: symbolic links,
     // junctions and every other reparse point) says so; name the path and
     // what to do instead of a bare "readlink failed".
@@ -148,6 +158,32 @@ pub fn mount_guard_unavailable(path: &str) -> CheckpointError {
         format!(
             "{path:?}: this system cannot be made to refuse to cross a mount (openat2              RESOLVE_NO_XDEV needs Linux 5.6 or newer), so it will not descend here"
         ),
+        JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
+/// `fs/mount-boundary` on Windows: the entry at `path` is reached under a
+/// name that is not its own (a bind link, Windows 11 24H2), so it lies
+/// outside the directory being walked. Nothing was opened beneath it, read
+/// through it, or changed.
+pub fn name_crossing(path: &str) -> CheckpointError {
+    refusal(
+        "fs/mount-boundary",
+        format!("{path:?} is a bind link (another directory's or file's contents shown under this name); it was not entered"),
+        JsonObject::from([
+            ("path", JsonValue::from(path)),
+            ("hint", JsonValue::from("remove the bind link (RemoveBindLink, or the tool that made it) or move the work out from under it, then run the command again")),
+        ]),
+    )
+}
+
+/// `fs/mount-guard-unavailable` on Windows: the volume could not say whether
+/// the entry at `path` is the directory's own (FAT, exFAT and some network
+/// shares do not list an entry's names), so ckpt does not open it.
+pub fn name_crossing_unknown(path: &str, why: &str) -> CheckpointError {
+    refusal(
+        "fs/mount-guard-unavailable",
+        format!("{path:?}: this volume cannot show that the name is the directory's own entry and not a bind link, so ckpt will not open it ({why}); ckpt supports NTFS volumes on Windows"),
         JsonObject::from([("path", JsonValue::from(path))]),
     )
 }

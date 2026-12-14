@@ -9,9 +9,13 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::gitio::{self, Answer, Head};
+use files::{sync_all_of, sync_dir, write_file, write_file_unsynced};
 
 #[cfg(target_os = "macos")]
 mod darwin;
+mod files;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(any(test, target_os = "macos"))]
 mod worktree_config;
 #[cfg(target_os = "macos")]
@@ -101,61 +105,6 @@ fn fail(what: &str, path: &Path, e: impl std::fmt::Display) -> String {
     format!("{what} {} failed: {e}", path.display())
 }
 
-fn write_file(path: &Path, text: &[u8]) -> Result<(), String> {
-    let file = write_file_unsynced(path, text)?;
-    file.sync_all().map_err(|e| fail("writing", path, e))
-}
-
-/// Create `path` (never replacing anything) holding `text`, not yet synced:
-/// the open file, for [`sync_all_of`].
-fn write_file_unsynced(path: &Path, text: &[u8]) -> Result<std::fs::File, String> {
-    use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| fail("creating", path, e))?;
-    file.write_all(text).map_err(|e| fail("writing", path, e))?;
-    Ok(file)
-}
-
-/// Sync every file, all at once: a journaling filesystem commits them
-/// together instead of once each. Every one is synced (or this fails)
-/// before it returns.
-fn sync_all_of(files: Vec<(std::path::PathBuf, std::fs::File)>) -> Result<(), String> {
-    let sync = |(path, file): &(std::path::PathBuf, std::fs::File)| {
-        file.sync_all().map_err(|e| fail("writing", path, e))
-    };
-    let Some((last, others)) = files.split_last() else {
-        return Ok(());
-    };
-    std::thread::scope(|scope| {
-        let synced: Vec<_> = others
-            .iter()
-            .map(|f| scope.spawn(move || sync(f)))
-            .collect();
-        // One on this thread; every result is waited for before any is
-        // answered.
-        let here = sync(last);
-        synced
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("a sync thread panicked".to_string()))
-            })
-            .chain(std::iter::once(here))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect::<Result<(), String>>()
-    })
-}
-
-fn sync_dir(path: &Path) {
-    if let Ok(dir) = std::fs::File::open(path) {
-        let _ = dir.sync_all();
-    }
-}
-
 /// Remove P whole. P is private: git never reads it, and nothing in it was
 /// written by anyone but this operation (section 2).
 pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String> {
@@ -189,6 +138,9 @@ pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String
         .open_child_root_no_xdev(name)
         .map_err(|e| e.message)?;
     crate::reclaim::delete::remove_contents(&dir, &mut |_| {}).map_err(|e| e.message)?;
+    // Windows refuses to delete a directory while this process still holds
+    // a handle to it without delete sharing; never hold it across.
+    drop(dir);
     staging
         .remove_empty_dir_no_xdev(name)
         .map_err(|e| e.message)

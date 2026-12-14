@@ -105,6 +105,33 @@ pub(crate) fn refuse_unsafe_parent(parent: &Path) -> Result<(), CheckpointError>
             ));
         }
     }
+    // The Windows form (HAZARDS W28): an owner, or an allow entry (one only
+    // new entries inherit included), that lets someone other than this user,
+    // the administrators or the system delete or rename its entries.
+    #[cfg(windows)]
+    {
+        let shared = checkpoint_fs::windows_directory_shared_with(parent).map_err(|err| {
+            fail(
+                "ws/new-parent-unsafe",
+                format!(
+                    "cannot read who may change {} ({err}); choose a directory only you control",
+                    parent.display()
+                ),
+            )
+        })?;
+        if let Some(how) = shared {
+            return Err(fail(
+                "ws/new-parent-unsafe",
+                format!(
+                    "{} is {how}, so another user could rename the new tree or its staging \
+                     directory while it is written; choose a directory only you control \
+                     (`icacls \"{}\"` lists who may change it)",
+                    parent.display(),
+                    parent.display()
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
