@@ -11,6 +11,13 @@
 //! only what its user owns.
 //!
 //! Owners read as SID strings (`S-1-5-21-...`), compared exactly.
+//!
+//! What this cannot tell (docs/HAZARDS.md W33): an entry Administrators own
+//! is every administrator's alike. On a machine with several administrator
+//! accounts, what one of them made elevated is "mine" to each of the
+//! others; and a restricted or sandboxed token that still lists
+//! Administrators, deny-only, counts it as its own too. Windows records
+//! nothing that says which administrator made it.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -132,7 +139,8 @@ fn token_groups(token: HANDLE) -> io::Result<Vec<(String, u32)>> {
     let count = buffer[0] as u32 as usize;
     let first = std::mem::offset_of!(windows_sys::Win32::Security::TOKEN_GROUPS, Groups);
     let size = std::mem::size_of::<SID_AND_ATTRIBUTES>();
-    if first + count * size > bytes {
+    let end = count.checked_mul(size).and_then(|n| n.checked_add(first));
+    if !end.is_some_and(|end| end <= bytes) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "a token group list longer than its buffer",

@@ -3,6 +3,14 @@
 
 use super::*;
 
+use checkpoint_fs::ntfs::{path_within, same_path};
+
+/// Whether two recorded paths name one place: on Windows, however their
+/// letter case differs (HAZARDS W31).
+fn same_place(a: &str, b: &str) -> bool {
+    same_path(Path::new(a), Path::new(b))
+}
+
 impl Registry {
     pub fn open(store: impl Into<PathBuf>) -> Registry {
         Registry {
@@ -265,10 +273,10 @@ impl Registry {
             if let Some(other) = listing.records.iter().find(|r| {
                 r.workspace_id != record.workspace_id
                     && !is_history(&r.state)
-                    && (r.path == record.path
-                        || r.restore
-                            .as_ref()
-                            .is_some_and(|op| op.in_progress() && op.target == record.path))
+                    && (same_place(&r.path, &record.path)
+                        || r.restore.as_ref().is_some_and(|op| {
+                            op.in_progress() && same_place(&op.target, &record.path)
+                        }))
             }) {
                 return Err(refusal(
                     "ws/new-path-claimed",
@@ -284,7 +292,8 @@ impl Registry {
             // tree before this record existed refuses as its intent is
             // written, under this same lock.)
             if let Some(other) = listing.records.iter().find(|r| {
-                r.state == STATE_RECLAIMING && Path::new(&record.path).starts_with(&r.path)
+                r.state == STATE_RECLAIMING
+                    && path_within(Path::new(&record.path), Path::new(&r.path))
             }) {
                 return Err(refusal(
                     "ws/new-path-claimed",
@@ -717,7 +726,7 @@ impl Registry {
 
         if let Some(retained) = listing.records.iter().find(|record| {
             record.state == STATE_PRESERVED
-                && (record.path == tree_text
+                && (same_place(&record.path, tree_text)
                     || matches!(&marker, MarkerRead::Valid(m)
                         if m.workspace_id == record.workspace_id
                             && m.marker_nonce == record.marker_nonce))
@@ -733,12 +742,10 @@ impl Registry {
         // not ours to adopt: its tree is (or is about to be) in the trash
         // area. (A reclaim that judged the tree before this record existed
         // refuses as its intent is written, under this same lock.)
-        if let Some(busy) = listing
-            .records
-            .iter()
-            .find(|r| r.state == STATE_RECLAIMING && Path::new(tree_text).starts_with(&r.path))
-        {
-            let inside = if busy.path == tree_text {
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_RECLAIMING && path_within(Path::new(tree_text), Path::new(&r.path))
+        }) {
+            let inside = if same_place(&busy.path, tree_text) {
                 String::new()
             } else {
                 format!(" (inside {})", busy.path)
@@ -758,9 +765,9 @@ impl Registry {
         // a marker the record takes only when the restore finishes.
         if let Some(busy) = listing.records.iter().find(|r| {
             r.state == STATE_RESTORING
-                && r.restore
-                    .as_ref()
-                    .is_some_and(|op| op.target == tree_text || r.path == tree_text)
+                && r.restore.as_ref().is_some_and(|op| {
+                    same_place(&op.target, tree_text) || same_place(&r.path, tree_text)
+                })
         }) {
             return Err(refusal(
                 "ws/restoring",
@@ -774,7 +781,7 @@ impl Registry {
         // A path `ws new` is creating a workspace at belongs to that run.
         if let Some(busy) = listing.records.iter().find(|r| {
             r.state == STATE_CREATING
-                && (r.path == tree_text
+                && (same_place(&r.path, tree_text)
                     || matches!(&marker, MarkerRead::Valid(m) if m.workspace_id == r.workspace_id))
         }) {
             return Err(refusal(
@@ -791,7 +798,7 @@ impl Registry {
         if let Some(busy) = listing
             .records
             .iter()
-            .find(|r| r.path == tree_text && r.state == STATE_RECYCLING)
+            .find(|r| same_place(&r.path, tree_text) && r.state == STATE_RECYCLING)
         {
             return Err(refusal(
                 "ws/recycling",
@@ -810,7 +817,7 @@ impl Registry {
         if let Some(existing) = listing
             .records
             .iter()
-            .find(|r| r.path == tree_text && r.state == STATE_READY)
+            .find(|r| same_place(&r.path, tree_text) && r.state == STATE_READY)
         {
             let agrees = matches!(&marker, MarkerRead::Valid(m)
                 if m.workspace_id == existing.workspace_id

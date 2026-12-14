@@ -12,12 +12,24 @@
 //!   exactly (`fsutil file setCaseSensitiveInfo`), its new subdirectories
 //!   inherit that, and every name comparison here assumes NTFS's usual
 //!   case-insensitive one;
-//! - not inside a Cloud Files sync root such as OneDrive's (D9): deleting a
-//!   placeholder there deletes it in the cloud, and reading one downloads it.
-//!   A sync root is found by asking the cloud filter
-//!   (`CfGetSyncRootInfoByPath`), and, whatever it says, by looking at the
-//!   directory and each one above it for a cloud reparse tag or a cloud
-//!   file's attributes (a folder made inside a sync root may carry neither).
+//! - not inside a folder a sync client keeps, such as OneDrive's (D9):
+//!   deleting a file there deletes it in the cloud, and reading a placeholder
+//!   downloads it. Three looks, and any one refuses:
+//!   1. the cloud files filter, asked about the open directory
+//!      (`CfGetSyncRootInfoByHandle`). Only "not under a sync root" and "no
+//!      filter on this volume" (`0x80070186`, `0x80070001`) count as no;
+//!      any other answer is "cannot tell";
+//!   2. the sync roots registered with Windows, and OneDrive's own folders
+//!      (`sync_roots`), compared with the directory's final path;
+//!   3. the directory and each one above it, for a cloud reparse tag or a
+//!      cloud file's attributes.
+//!
+//!   No look sees everything: the filter answers only where it is attached,
+//!   a folder fully downloaded carries no cloud attribute, a reparse tag is
+//!   hidden from a process that has not asked to see placeholders, and
+//!   OneDrive with Files On-Demand off registers nothing with Cloud Files
+//!   and marks nothing. A sync client that does none of this (one that keeps
+//!   plain folders in step and registers nowhere) is not seen.
 //!
 //! Only the workspace verbs ask. `save` and `diff` read trees wherever they
 //! are, OneDrive included (#119).
@@ -25,7 +37,6 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -35,7 +46,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileFsDeviceInformation, NtQueryVolumeInformationFile,
 };
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::CloudFilters::{CfGetSyncRootInfoByPath, CF_SYNC_ROOT_INFO_BASIC};
+use windows_sys::Win32::Storage::CloudFilters::{
+    CfGetSyncRootInfoByHandle, CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
     GetVolumeInformationByHandleW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -44,6 +57,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::handle_path::handle_path;
+use super::sync_roots::{registered_sync_roots, SyncRoot};
 use super::SHARE_ALL;
 
 /// `FILE_DEVICE_DISK`.
@@ -63,8 +77,10 @@ const ONEDRIVE_TAG: u32 = 0x8000_0021;
 const CLOUD_ATTRIBUTES: u32 = 0x1000 | 0x4_0000 | 0x8_0000 | 0x10_0000 | 0x40_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// `HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)`.
-#[cfg(test)]
-pub(super) const NOT_UNDER_SYNC_ROOT: i32 = 0x8007_0186_u32 as i32;
+const NOT_UNDER_SYNC_ROOT: i32 = 0x8007_0186_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)`: the cloud files filter is
+/// not attached to this volume, so nothing on it is a sync root.
+const NO_CLOUD_FILTER: i32 = 0x8007_0001_u32 as i32;
 
 /// What the volume holding a directory says about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +116,7 @@ pub fn workspace_admission(path: &Path) -> io::Result<Option<Unadmitted>> {
     if case_sensitive(&dir)? {
         return Ok(Some(Unadmitted::CaseSensitive));
     }
-    Ok(cloud_sync(path, &dir)?.map(Unadmitted::CloudSync))
+    Ok(cloud_sync(&dir)?.map(Unadmitted::CloudSync))
 }
 
 fn open_dir(path: &Path, link_itself: bool) -> io::Result<File> {
@@ -241,14 +257,27 @@ fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
     Ok((info.FileAttributes, info.ReparseTag))
 }
 
-/// How `path` (open as `dir`) was seen to be inside a sync root, or `None`.
-fn cloud_sync(path: &Path, dir: &File) -> io::Result<Option<String>> {
-    if let Some(how) = sync_root_of(path)? {
-        return Ok(Some(how));
-    }
-    // The directory itself and every directory above it, by the path the
-    // handle has now (links resolved), each opened as itself.
+/// How the open directory `dir` was seen to be inside a sync root, or
+/// `None`.
+fn cloud_sync(dir: &File) -> io::Result<Option<String>> {
+    // The path the handle has now (links resolved).
     let real = handle_path(dir)?;
+    if sync_root_answer(dir)? {
+        return Ok(Some(format!(
+            "{} is inside a cloud files sync root (OneDrive or another sync client)",
+            shown(&real)
+        )));
+    }
+    if let Some(root) = registered_root_of(&real, &registered_sync_roots()?) {
+        return Ok(Some(format!(
+            "{} is inside {}, registered as a sync client's folder ({})",
+            shown(&real),
+            root.path.display(),
+            root.by
+        )));
+    }
+    // The directory itself and every directory above it, each opened as
+    // itself.
     for at in real.ancestors() {
         if at.file_name().is_none() {
             break;
@@ -261,32 +290,49 @@ fn cloud_sync(path: &Path, dir: &File) -> io::Result<Option<String>> {
     Ok(None)
 }
 
-/// What the cloud filter says: `Some` when `path` is under a sync root,
-/// `None` when it says it is not, or cannot say (no cloud filter on this
-/// Windows): the ancestor walk still looks.
-fn sync_root_of(path: &Path) -> io::Result<Option<String>> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut info = 0i64;
+/// The registered root `real` is in, compared as written and as its own
+/// real path (the root reached through a link or a short name).
+fn registered_root_of<'a>(real: &Path, roots: &'a [SyncRoot]) -> Option<&'a SyncRoot> {
+    roots.iter().find(|root| {
+        crate::ntfs::path_within(real, &root.path)
+            || crate::ntfs::real_path(&root.path)
+                .is_ok_and(|resolved| crate::ntfs::path_within(real, &resolved))
+    })
+}
+
+/// Whether the cloud files filter says `dir` is under a sync root. Only
+/// "not under a sync root" and "no filter on this volume" are no; any other
+/// answer (access denied, a provider not running, a buffer it wanted
+/// larger) is an error: the caller cannot tell, and refuses.
+fn sync_root_answer(dir: &File) -> io::Result<bool> {
+    let answer = filter_answer(dir);
+    match answer {
+        0 => Ok(true),
+        NOT_UNDER_SYNC_ROOT | NO_CLOUD_FILTER => Ok(false),
+        other => Err(io::Error::other(format!(
+            "the cloud files filter could not say whether the folder is in a sync root \
+             ({other:#010x})"
+        ))),
+    }
+}
+
+/// The cloud files filter's raw answer for the open directory `dir`.
+fn filter_answer(dir: &File) -> i32 {
+    // SAFETY: `CF_SYNC_ROOT_BASIC_INFO` is plain data.
+    let mut info: CF_SYNC_ROOT_BASIC_INFO = unsafe { zeroed() };
     let mut written = 0u32;
-    // Safety: `wide` is NUL-terminated; `info` is CF_SYNC_ROOT_BASIC_INFO
-    // (one i64), the size passed.
-    let result = unsafe {
-        CfGetSyncRootInfoByPath(
-            wide.as_ptr(),
+    // SAFETY: the handle is open for the call (it needs read-attributes
+    // access, which `open_dir` asks for); `info` is the basic class's
+    // struct, the size passed.
+    unsafe {
+        CfGetSyncRootInfoByHandle(
+            dir.as_raw_handle() as HANDLE,
             CF_SYNC_ROOT_INFO_BASIC,
             (&raw mut info).cast(),
-            size_of::<i64>() as u32,
+            size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32,
             &mut written,
         )
-    };
-    // Anything but S_OK (usually NOT_UNDER_SYNC_ROOT) is not a sync root as
-    // far as the filter can say.
-    Ok((result == 0).then(|| {
-        format!(
-            "{} is inside a cloud files sync root (OneDrive or another sync client)",
-            shown(path)
-        )
-    }))
+    }
 }
 
 fn shown(path: &Path) -> String {
@@ -294,26 +340,10 @@ fn shown(path: &Path) -> String {
     crate::ntfs::plain_from_verbatim(&text).unwrap_or(text)
 }
 
-/// For tests: the cloud filter's raw answer for `path`.
-#[cfg(test)]
-pub(super) fn sync_root_answer(path: &Path) -> i32 {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut info = 0i64;
-    let mut written = 0u32;
-    // Safety: as in `sync_root_of`.
-    unsafe {
-        CfGetSyncRootInfoByPath(
-            wide.as_ptr(),
-            CF_SYNC_ROOT_INFO_BASIC,
-            (&raw mut info).cast(),
-            size_of::<i64>() as u32,
-            &mut written,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn volume(filesystem: &str, device_type: u32, remote: bool, removable: bool) -> VolumeFacts {
@@ -363,19 +393,54 @@ mod tests {
     }
 
     /// The cloud filter's answer for an ordinary folder: "not under a sync
-    /// root" where the filter runs. Printed for the record either way.
+    /// root", or "no filter on this volume" (the test machine and, it
+    /// seems, CI). Printed for the record.
     #[test]
     fn an_ordinary_folder_is_not_a_sync_root() {
-        let dir = std::env::temp_dir();
-        let answer = sync_root_answer(&dir);
+        let path = std::env::temp_dir();
+        let dir = open_dir(&path, false).unwrap();
+        let answer = filter_answer(&dir);
         eprintln!(
-            "CfGetSyncRootInfoByPath({}) = {answer:#010x}",
-            dir.display()
+            "CfGetSyncRootInfoByHandle({}) = {answer:#010x}",
+            path.display()
         );
-        assert_ne!(answer, 0);
-        if answer != NOT_UNDER_SYNC_ROOT {
-            eprintln!("note: the cloud filter gave another answer; the ancestor walk decides");
+        assert!(
+            answer == NOT_UNDER_SYNC_ROOT || answer == NO_CLOUD_FILTER,
+            "{answer:#010x}"
+        );
+        assert!(!sync_root_answer(&dir).unwrap());
+        assert_eq!(cloud_sync(&dir).unwrap(), None);
+    }
+
+    /// A folder at or under a registered root is in it, however either is
+    /// spelled; a sibling whose name merely starts the same is not.
+    #[test]
+    fn a_registered_root_holds_what_is_under_it() {
+        let root = |path: &str| SyncRoot {
+            path: PathBuf::from(path),
+            by: "test".into(),
+        };
+        let roots = [root(r"C:\Users\me\OneDrive"), root(r"D:\Sync")];
+        for inside in [
+            r"\\?\C:\Users\me\OneDrive",
+            r"\\?\C:\Users\me\OneDrive\work\w1",
+            r"C:\USERS\ME\onedrive\work",
+            r"\\?\d:\sync\x",
+        ] {
+            assert!(
+                registered_root_of(Path::new(inside), &roots).is_some(),
+                "{inside}"
+            );
         }
-        assert_eq!(sync_root_of(&dir).unwrap(), None);
+        for outside in [
+            r"\\?\C:\Users\me\OneDrive2",
+            r"\\?\C:\Users\me",
+            r"\\?\E:\Sync",
+        ] {
+            assert!(
+                registered_root_of(Path::new(outside), &roots).is_none(),
+                "{outside}"
+            );
+        }
     }
 }

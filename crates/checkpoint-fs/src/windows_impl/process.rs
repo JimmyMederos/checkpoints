@@ -116,8 +116,11 @@ const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 /// (`SystemTimeOfDayInformation.BootTime`): FILETIME ticks, 100 ns since
 /// 1601 UTC. Read, not derived: `now - uptime` moves by the timer's
 /// granularity and the time between its two reads, so two processes of one
-/// boot could disagree; this is the same number for every reader of one
-/// boot. `None` when the query fails or answers nothing plausible.
+/// boot could disagree; this answers them alike. It is not fixed for the
+/// boot: setting the wall clock adds the step to it (`KeSetSystemTime` adds
+/// it to `KeBootTime` and to `BootTimeBias`), so a reading from before a
+/// clock change differs from one after by the step. `None` when the query
+/// fails or answers nothing plausible.
 pub fn windows_boot_time() -> Option<i64> {
     use windows_sys::Wdk::System::SystemInformation::{
         NtQuerySystemInformation, SystemTimeOfDayInformation,

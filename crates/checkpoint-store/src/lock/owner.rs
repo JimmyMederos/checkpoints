@@ -242,10 +242,12 @@ fn seconds_to_boot_ms(seconds: &str) -> Option<i64> {
     (seconds > 0).then_some(seconds)?.checked_mul(1000)
 }
 
-/// The kernel's own record of this boot's start (B10): the same number for
-/// every process of one boot, where `now - uptime` wobbled by the timer's
-/// granularity. Stamps written by earlier versions hold that estimate; the
-/// same-boot tolerance below still covers them.
+/// The kernel's own record of this boot's start (B10): one number for every
+/// process of one boot, where `now - uptime` wobbled by the timer's
+/// granularity, until the wall clock is set, which moves it by the step (a
+/// stamp from before then reads as unverified, and the lock stays held).
+/// Stamps written by earlier versions hold the estimate; the same-boot
+/// tolerance below still covers them.
 #[cfg(windows)]
 fn boot_time_ms() -> Option<i64> {
     checkpoint_fs::windows_boot_time_ms()
@@ -633,9 +635,10 @@ pub(super) fn owner_provably_dead(owner: &OwnerStamp) -> bool {
         {
             return false;
         }
-        // Even with prior-boot evidence, keep the process check: a stamp
-        // from an earlier version holds an uptime-derived estimate, which
-        // can shift if the wall clock changes.
+        // Even with prior-boot evidence, keep the process check: a boot
+        // time, read from the kernel or estimated from uptime by an earlier
+        // version, moves when the wall clock is set (Windows adds the step
+        // to its record of the boot), so it is evidence, not proof.
     }
     match probe_process(pid) {
         Probe::Absent => true,

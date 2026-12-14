@@ -166,6 +166,7 @@ pub fn read_tree(repo: &GitRepo, commit: Oid) -> Result<TreeVerdict, CheckpointE
         return Ok(TreeVerdict::Fallback(why));
     }
     let marker = checkpoint_format::layout::WORKSPACE_MARKER;
+    // real-path: rows are tree-relative, spelled as git spells them.
     if rows.iter().any(|r| r.path == marker) || gitlinks.iter().any(|g| g == marker) {
         return Err(refusal(
             "ws/new-marker-tracked",

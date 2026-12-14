@@ -74,17 +74,15 @@ fn a_store_inside_the_tree_is_seen_however_its_path_is_spelled() {
     let tree = canonical_tree(&typed).unwrap();
     for spelled in spellings(&typed.join(".checkpoints")) {
         assert!(
-            crate::reclaim::store_inside(&spelled, &tree).is_some(),
+            crate::reclaim::store_inside(&crate::reclaim::real_store(&spelled), &tree),
             "{} inside {}",
             spelled.display(),
             tree.display()
         );
     }
     std::fs::create_dir_all(scratch.0.join("elsewhere/.checkpoints")).unwrap();
-    assert_eq!(
-        crate::reclaim::store_inside(&scratch.0.join("elsewhere/.checkpoints"), &tree),
-        None
-    );
+    let elsewhere = crate::reclaim::real_store(&scratch.0.join("elsewhere/.checkpoints"));
+    assert!(!crate::reclaim::store_inside(&elsewhere, &tree));
 }
 
 /// B: a standalone clone and a linked worktree, each at its recorded path.
@@ -133,4 +131,56 @@ fn a_recorded_path_leads_to_itself() {
             recorded.display()
         );
     }
+}
+
+/// D: a path the registry holds is claimed however a later command spells
+/// it, and so is a path inside a tree being reclaimed. On Windows,
+/// `ws new w2 --path C:\work\foo` once went through while `w1` held
+/// `C:\work\Foo` (its tree gone), leaving two records on one tree.
+#[test]
+fn a_registered_path_is_claimed_however_it_is_spelled() {
+    use crate::registry::{AdoptRequest, Registry, STATE_CREATING, STATE_RECLAIMING};
+
+    let scratch = Scratch::new("claimed");
+    let store = scratch.0.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let tree = scratch.0.join("Foo");
+    std::fs::create_dir_all(tree.join("inner")).unwrap();
+    let registry = Registry::open(&store);
+    let adopt = |tree: &Path| {
+        registry.adopt(AdoptRequest {
+            tree,
+            name: None,
+            project_id: Some("demo"),
+        })
+    };
+    let held = adopt(&tree).unwrap().record;
+    for spelled in spellings(Path::new(&held.path)) {
+        let mut other = held.clone();
+        other.workspace_id = "ws-00000000000000aa".into();
+        other.name = "other".into();
+        other.state = STATE_CREATING.into();
+        other.path = spelled.to_str().unwrap().into();
+        let err = registry.begin_create(&other).unwrap_err();
+        assert_eq!(err.code, "ws/new-path-claimed", "{}", err.message);
+
+        let mut reclaiming = held.clone();
+        reclaiming.state = STATE_RECLAIMING.into();
+        registry.write_locked(&reclaiming).unwrap();
+        other.path = spelled.join("inner").to_str().unwrap().into();
+        let err = registry.begin_create(&other).unwrap_err();
+        assert_eq!(err.code, "ws/new-path-claimed", "{}", err.message);
+        // The same refusal when the reclaiming record is the one spelled
+        // otherwise, for adopt as for `ws new`.
+        reclaiming.path = spelled.to_str().unwrap().into();
+        registry.write_locked(&reclaiming).unwrap();
+        let err = adopt(&tree.join("inner")).unwrap_err();
+        assert_eq!(err.code, "ws/reclaiming", "{}", err.message);
+        registry.write_locked(&held).unwrap();
+    }
+    assert_eq!(
+        registry.list().unwrap().records.len(),
+        1,
+        "nothing was written"
+    );
 }

@@ -196,11 +196,10 @@ pub(crate) fn real_store(store: &Path) -> PathBuf {
     checkpoint_fs::ntfs::real_path(store).unwrap_or_else(|_| checkpoint_fs::lexical_resolve(store))
 }
 
-/// The store's real path when it is `tree` or lies inside it (`tree` as
-/// the registry records it: real when it was recorded).
-pub(crate) fn store_inside(store: &Path, tree: &Path) -> Option<PathBuf> {
-    let real = real_store(store);
-    checkpoint_fs::ntfs::path_within(&real, tree).then_some(real)
+/// Whether the store (its [`real_store`] path) is `tree` or lies inside it
+/// (`tree` as the registry records it: real when it was recorded).
+pub(crate) fn store_inside(store_real: &Path, tree: &Path) -> bool {
+    checkpoint_fs::ntfs::path_within(store_real, tree)
 }
 
 fn paths_overlap_inside(tree: &Path, other: &str) -> bool {
@@ -500,7 +499,7 @@ pub fn plan(
 
     // The store must not be inside what is about to be deleted.
     let store_real = real_store(store);
-    if store_inside(store, &tree).is_some() {
+    if store_inside(&store_real, &tree) {
         blockers.push(Blocker::verdict(
             "ws/store-inside-tree",
             format!(
@@ -626,6 +625,7 @@ pub(crate) fn history_blockers(
     if let Vcs::Git(facts) = &status.vcs {
         let under_ignored = |path: &str| {
             let roots = &status.classification.ignored_roots;
+            // real-path: both repo-relative, as git spells them.
             roots.iter().any(|root| {
                 path == root.path
                     || path

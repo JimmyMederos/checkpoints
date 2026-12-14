@@ -22,6 +22,7 @@ UNSAFE_COUNTS = {
     "crates/checkpoint-fs/src/windows_impl/process.rs": 4,
     "crates/checkpoint-fs/src/windows_impl/replace.rs": 1,
     "crates/checkpoint-fs/src/windows_impl/root.rs": 1,
+    "crates/checkpoint-fs/src/windows_impl/sync_roots.rs": 4,
     "crates/checkpoint-fs/src/windows_impl/volume.rs": 7,
     "crates/checkpoint-fs/tests/windows_leg/sharing.rs": 2,
     "crates/checkpoint-capture/tests/ignore_alloc.rs": 5,

@@ -83,7 +83,9 @@ impl Run<'_> {
                     .as_ref()
                     .filter(|o| o.in_progress())
                     .map(|o| o.target.as_str());
-                if other.path == target || theirs == Some(target.as_str()) || other.name == name {
+                let same =
+                    |p: &str| checkpoint_fs::ntfs::same_path(Path::new(p), Path::new(&target));
+                if same(&other.path) || theirs.is_some_and(same) || other.name == name {
                     return Err(refusal(
                         "ws/busy",
                         format!(

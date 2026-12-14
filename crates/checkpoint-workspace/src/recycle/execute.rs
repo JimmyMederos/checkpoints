@@ -1,6 +1,7 @@
 //! Starting a recycle: begin, execute, and the report.
 
 use super::*;
+use checkpoint_fs::ntfs::same_path;
 
 /// Run a planned recycle. See the module docs.
 pub fn execute(
@@ -256,10 +257,10 @@ pub(super) fn begin(
         if let Some(other) = listing.records.iter().find(|r| {
             r.workspace_id != old.workspace_id
                 && !crate::registry::is_history(&r.state)
-                && (r.path == old.path
-                    || r.restore
-                        .as_ref()
-                        .is_some_and(|op| op.in_progress() && op.target == old.path))
+                && (same_path(Path::new(&r.path), Path::new(&old.path))
+                    || r.restore.as_ref().is_some_and(|op| {
+                        op.in_progress() && same_path(Path::new(&op.target), Path::new(&old.path))
+                    }))
         }) {
             return Err(fail(
                 "ws/new-path-claimed",

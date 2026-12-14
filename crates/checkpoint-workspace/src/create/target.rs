@@ -151,32 +151,48 @@ pub(crate) fn admit_parent(parent: &Path) -> Result<(), CheckpointError> {
 /// parent's case sensitivity, so the parent decides.
 #[cfg(windows)]
 pub(crate) fn refuse_unadmitted_volume(parent: &Path) -> Result<(), CheckpointError> {
+    unadmitted(parent, checkpoint_fs::windows_workspace_admission(parent))
+}
+
+/// The refusal for what [`checkpoint_fs::windows_workspace_admission`]
+/// answered about `parent`.
+#[cfg(windows)]
+fn unadmitted(
+    parent: &Path,
+    answer: std::io::Result<Option<checkpoint_fs::Unadmitted>>,
+) -> Result<(), CheckpointError> {
     use checkpoint_fs::Unadmitted;
     let shown = parent.display();
-    match checkpoint_fs::windows_workspace_admission(parent) {
+    match answer {
         Ok(None) => Ok(()),
         Ok(Some(Unadmitted::Volume(what))) => Err(fail(
             "ws/new-volume-unsupported",
             format!(
-                "{shown} is on {what}; workspaces need a local, fixed NTFS volume. Choose a                  folder on one with --path"
+                "{shown} is on {what}; workspaces need a local, fixed NTFS volume. Choose a \
+                 folder on one with --path"
             ),
         )),
         Ok(Some(Unadmitted::CaseSensitive)) => Err(fail(
             "ws/new-case-sensitive",
             format!(
-                "{shown} is a case-sensitive folder, and a workspace made in it would be one                  too; workspaces assume NTFS's case-insensitive names. Choose another folder                  with --path (`fsutil file queryCaseSensitiveInfo \"{shown}\"` shows the flag)"
+                "{shown} is a case-sensitive folder, and a workspace made in it would be one \
+                 too; workspaces assume NTFS's case-insensitive names. Choose another folder \
+                 with --path (`fsutil file queryCaseSensitiveInfo \"{shown}\"` shows the flag)"
             ),
         )),
         Ok(Some(Unadmitted::CloudSync(how))) => Err(fail(
             "ws/new-cloud-sync",
             format!(
-                "{how}: a sync client uploads what a workspace writes, deletes in the cloud what                  a reclaim removes, and downloads what a rescue reads. Choose a folder outside                  OneDrive (or any other sync client) with --path"
+                "{how}: a sync client uploads what a workspace writes, deletes in the cloud what \
+                 a reclaim removes, and downloads what a rescue reads. Choose a folder outside \
+                 OneDrive (or any other sync client) with --path"
             ),
         )),
         Err(err) => Err(fail(
             "ws/new-volume-unsupported",
             format!(
-                "cannot tell which volume {shown} is on, or whether a sync client keeps it                  ({err}); choose a folder on a local NTFS volume with --path"
+                "cannot tell which volume {shown} is on, or whether a sync client keeps it \
+                 ({err}); choose a folder on a local NTFS volume with --path"
             ),
         )),
     }
@@ -376,4 +392,43 @@ pub(crate) fn check_new_branch(project: &Path, branch: &str) -> Result<(), Check
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use checkpoint_fs::Unadmitted;
+
+    /// Each refusal reads as one line of prose: no line break, no run of
+    /// spaces where a source line was continued.
+    #[test]
+    fn each_admission_refusal_reads_as_one_line() {
+        let parent = Path::new(r"C:\work");
+        for (answer, code) in [
+            (
+                Ok(Some(Unadmitted::Volume("a network share".into()))),
+                "ws/new-volume-unsupported",
+            ),
+            (Ok(Some(Unadmitted::CaseSensitive)), "ws/new-case-sensitive"),
+            (
+                Ok(Some(Unadmitted::CloudSync(
+                    r"C:\work carries Offline".into(),
+                ))),
+                "ws/new-cloud-sync",
+            ),
+            (
+                Err(std::io::Error::other("no answer")),
+                "ws/new-volume-unsupported",
+            ),
+        ] {
+            let err = unadmitted(parent, answer).unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(
+                !err.message.contains("  ") && !err.message.contains('\n'),
+                "{:?}",
+                err.message
+            );
+        }
+        assert!(unadmitted(parent, Ok(None)).is_ok());
+    }
 }

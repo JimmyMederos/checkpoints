@@ -129,9 +129,14 @@ such a machine, put workspaces under your user profile.
 - not inside a folder a cloud sync client keeps, such as OneDrive
   (`ws/new-cloud-sync`): the client would upload what the workspace writes,
   delete in the cloud what a later reclaim removes, and download what a rescue
-  reads. ckpt asks the cloud filter, and looks at the folder and every folder
-  above it for a cloud file's reparse tag or attributes (offline, pinned,
-  unpinned, recall on open or on data access).
+  reads. ckpt asks the cloud files filter about the folder, compares it with
+  the sync roots registered with Windows and each OneDrive account's folder
+  (in the registry), and looks at the folder and every folder above it for a
+  cloud file's reparse tag or attributes (offline, pinned, unpinned, recall on
+  open or on data access). When the filter gives any answer other than "not
+  a sync root" or "not on this volume", or the registry cannot be read, ckpt
+  cannot tell and refuses (`ws/new-volume-unsupported`). A sync client that
+  registers nowhere and marks nothing is not seen.
 
 `save` and `diff` do not apply these rules: they read a OneDrive folder as
 any other.

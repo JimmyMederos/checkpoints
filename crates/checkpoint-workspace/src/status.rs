@@ -464,6 +464,7 @@ fn workspace_status_impl(
     // A file whose bytes cannot be read is not project data anyone can
     // rescue: it moves to cannot-tell with the code that says why.
     if !unreadable_files.is_empty() {
+        // real-path: both rows are tree-relative, spelled by the same walk.
         walked
             .entries
             .retain(|entry| !unreadable_files.iter().any(|row| row.path == entry.path));

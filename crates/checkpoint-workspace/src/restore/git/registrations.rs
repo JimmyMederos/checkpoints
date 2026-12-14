@@ -80,7 +80,8 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     // ckpt did not make are only read; its own are found by their lock).
     let same_place = match (place_of(&back), place_of(dotgit)) {
         (Some(a), Some(b)) => checkpoint_fs::ntfs::same_path(&a, &b),
-        (a, b) => a == b,
+        // A place that cannot be found is no match, not even for another.
+        _ => false,
     };
     same_place.then_some(real)
 }

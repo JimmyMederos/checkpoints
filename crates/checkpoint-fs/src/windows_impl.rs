@@ -133,6 +133,8 @@ mod owner;
 mod process;
 #[path = "windows_impl/root.rs"]
 mod root;
+#[path = "windows_impl/sync_roots.rs"]
+mod sync_roots;
 #[path = "windows_impl/volume.rs"]
 mod volume;
 pub use facts::{NtfsFacts, UsnJournal};

@@ -410,6 +410,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
                 return Err(darwin::changed(record));
             }
         }
+        // real-path: one record read twice; any change to its text is a change.
         if current.state != STATE_READY
             || current.marker_nonce != record.marker_nonce
             || current.path != record.path

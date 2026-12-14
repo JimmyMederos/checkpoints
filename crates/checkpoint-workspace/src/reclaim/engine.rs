@@ -1007,8 +1007,8 @@ impl<'a> Run<'a> {
             .filter(|r| {
                 r.workspace_id != self.record.workspace_id
                     && !crate::registry::is_history(&r.state)
-                    && Path::new(&r.path) != tree
-                    && tree.starts_with(&r.path)
+                    && !checkpoint_fs::ntfs::same_path(Path::new(&r.path), tree)
+                    && checkpoint_fs::ntfs::path_within(tree, Path::new(&r.path))
             })
             .max_by_key(|r| r.path.len())
             .map(|r| r.workspace_id)

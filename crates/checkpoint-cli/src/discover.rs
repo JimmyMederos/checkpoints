@@ -155,6 +155,7 @@ fn resolve_homes(raw: Vec<PathBuf>) -> Vec<Home> {
         // compares both spellings itself (`windows_matches_any`, H182).
         match std::fs::canonicalize(&candidate) {
             Ok(real) => {
+                // real-path: a home seen twice only costs a repeated check.
                 if real.is_dir() && !homes.iter().any(|home| home.path == real) {
                     homes.push(Home::canonical(real));
                 }
@@ -166,6 +167,7 @@ fn resolve_homes(raw: Vec<PathBuf>) -> Vec<Home> {
             #[cfg(windows)]
             Err(_) => {
                 if let Some(kept) = windows_fallback_home(&candidate) {
+                    // real-path: as above, a repeat costs only a check.
                     if !homes.iter().any(|home| home.path == kept) {
                         homes.push(Home::fallback(kept));
                     }

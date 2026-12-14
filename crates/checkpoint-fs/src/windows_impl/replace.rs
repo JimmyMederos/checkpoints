@@ -123,7 +123,8 @@ pub(super) fn replace_verified(
 ) -> io::Result<ReplaceVerified> {
     check_component(from)?;
     check_component(to)?;
-    if source.identity()? != dest_dir.identity()? {
+    // The full ids (the volume's 64-bit serial, the 128-bit file id).
+    if source.file_id()? != dest_dir.file_id()? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Windows replace_verified only supports same-directory removal marker swaps",

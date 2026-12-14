@@ -84,7 +84,8 @@ pub struct NtfsFacts {
 impl NtfsFacts {
     /// Is the entry `earlier` described the same entry, not changed since?
     /// Same volume, same id, same journal, same USN. `None` (cannot tell)
-    /// when either look lacks a journal or a USN, or the USN is 0.
+    /// when either look lacks a journal or a USN, or the USN is not
+    /// positive (0: no change journaled since the journal began).
     pub fn unchanged_since(&self, earlier: &NtfsFacts) -> Option<bool> {
         if (self.volume, self.file_id) != (earlier.volume, earlier.file_id) {
             return Some(false);
@@ -94,7 +95,7 @@ impl NtfsFacts {
             return None;
         }
         let (now_usn, then_usn) = (self.usn?, earlier.usn?);
-        if now_usn == 0 || then_usn == 0 {
+        if now_usn <= 0 || then_usn <= 0 {
             return None;
         }
         Some(now_usn == then_usn)
@@ -207,7 +208,7 @@ fn journal(handle: HANDLE) -> io::Result<Option<UsnJournal>> {
 fn usn(handle: HANDLE) -> io::Result<Option<i64>> {
     // READ_FILE_USN_DATA { MinMajorVersion: 2, MaxMajorVersion: 3 }: a V2
     // record has the USN at byte 24, a V3 one (128-bit references) at 40.
-    let input = [2u16, 3].map(u16::to_le_bytes).concat();
+    let input: [u8; 4] = [2, 0, 3, 0];
     let mut out = [0u64; 128];
     match fsctl(handle, FSCTL_READ_FILE_USN_DATA, &input, &mut out) {
         Ok(n) => {
@@ -230,8 +231,14 @@ fn usn(handle: HANDLE) -> io::Result<Option<i64>> {
 }
 
 /// Everything [`NtfsFacts`] holds, from the one handle `file`.
+///
+/// The journal and the USN are read first: a change made while the rest is
+/// read moves the USN past the one kept, so a later look sees a change.
+/// Read last, the USN could already count a change the other facts miss.
 pub(super) fn facts_of(file: &File) -> io::Result<NtfsFacts> {
     let handle = file.as_raw_handle() as HANDLE;
+    let journal = journal(handle)?;
+    let usn = usn(handle)?;
     let id = id_info(handle)?;
     let basic: FILE_BASIC_INFO = info(handle, FileBasicInfo)?;
     let standard: FILE_STANDARD_INFO = info(handle, FileStandardInfo)?;
@@ -246,8 +253,8 @@ pub(super) fn facts_of(file: &File) -> io::Result<NtfsFacts> {
         size: u64::try_from(standard.EndOfFile).unwrap_or(0),
         links: standard.NumberOfLinks,
         directory: standard.Directory != 0,
-        usn: usn(handle)?,
-        journal: journal(handle)?,
+        usn,
+        journal,
     })
 }
 
@@ -289,11 +296,15 @@ mod tests {
             facts(2, 7, Some(5), Some(40)).unchanged_since(&then),
             Some(false)
         );
-        // No journal, a new journal, no USN, USN 0: cannot tell.
+        // No journal, a new journal, no USN, a USN not positive: cannot
+        // tell.
         assert_eq!(facts(1, 7, None, Some(40)).unchanged_since(&then), None);
         assert_eq!(facts(1, 7, Some(6), Some(40)).unchanged_since(&then), None);
         assert_eq!(facts(1, 7, Some(5), None).unchanged_since(&then), None);
-        let zero = facts(1, 7, Some(5), Some(0));
-        assert_eq!(zero.unchanged_since(&zero), None);
+        for usn in [0, -1, i64::MIN] {
+            let odd = facts(1, 7, Some(5), Some(usn));
+            assert_eq!(odd.unchanged_since(&odd), None, "{usn}");
+            assert_eq!(odd.unchanged_since(&then), None, "{usn}");
+        }
     }
 }
