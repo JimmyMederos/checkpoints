@@ -126,22 +126,52 @@ fn cmd_ws_setup_holder_scan(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
          sudo visudo -f /etc/sudoers.d/ckpt-holder-scan-{uid}\n\n\
          {rule}"
     )?;
-    match check_holder_scan_setup() {
-        Ok(()) => {
-            writeln!(
-                stdout,
-                "The installed helper can run through sudo without a password."
-            )?;
-            Ok(0)
-        }
-        Err(why) => {
-            writeln!(
-                stdout,
-                "Setup check failed ({why}). Run this command again after setup."
-            )?;
-            Ok(3)
-        }
+    let setup = check_holder_scan_setup();
+    writeln!(stdout, "Checks:")?;
+    for check in &setup.checks {
+        writeln!(stdout, "  {}", setup_check_line(check, &setup.configured))?;
     }
+    if setup.ready() {
+        writeln!(
+            stdout,
+            "The installed helper can run through sudo without a password. Pass --sudo-scan, \
+             or set CKPT_SUDO_SCAN=1 to make it the default for recycle and stale reclaim."
+        )?;
+        return Ok(0);
+    }
+    let why = setup
+        .checks
+        .iter()
+        .find_map(|check| check.state.detail())
+        .unwrap_or("a check did not pass");
+    writeln!(
+        stdout,
+        "Setup check failed ({why}). Run this command again after setup."
+    )?;
+    Ok(3)
+}
+
+/// One line of the setup report: what was checked and how it came out.
+fn setup_check_line(
+    check: &checkpoint_workspace::activity::SetupCheck,
+    configured: &std::path::Path,
+) -> String {
+    use checkpoint_workspace::activity::SetupState;
+    let what = match check.name {
+        "helper_installed" => format!("helper installed at {}", configured.display()),
+        "helper_trusted" => {
+            "helper and its directories owned by root, writable by no one else".to_string()
+        }
+        "sudo_listed" => "`sudo -n -l` lists the helper".to_string(),
+        _ => "sudo runs the helper without a password".to_string(),
+    };
+    let state = match &check.state {
+        SetupState::Ok => "ok".to_string(),
+        SetupState::Missing(_) => "MISSING".to_string(),
+        SetupState::CannotTell(why) => format!("cannot tell ({why})"),
+        SetupState::Skipped => "not checked (an earlier check failed)".to_string(),
+    };
+    format!("{what}: {state}")
 }
 
 /// Linux `UT_NAMESIZE` / `useradd(8)` account-name bound (32 bytes), well

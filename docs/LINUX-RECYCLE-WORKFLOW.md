@@ -22,10 +22,21 @@ is refused.
 Build `ckpt` using the [installation instructions](../README.md#install).
 Run `ckpt ws setup-holder-scan` to print the installation commands and the
 sudoers entry for the [holder-scan helper](CLI.md#installing-the-holder-scan-helper).
-After following the instructions, run the setup command again to check
-passwordless access. Then pass `--sudo-scan` when recycling or reclaiming
-stale workspaces. A scan that cannot inspect a required process reports
-cannot tell.
+After following the instructions, run the setup command again: it prints
+each check (helper installed, owned by root, listed by `sudo -n -l`, runs
+without a password) and which one is missing. Then pass `--sudo-scan` when
+recycling or reclaiming stale workspaces, or set `CKPT_SUDO_SCAN=1` in the
+environment that runs them to make it the default
+([details](CLI.md#making---sudo-scan-the-default)).
+
+This step is not optional on a machine people log into. Your own
+`systemd --user`, `(sd-pam)`, `ssh-agent` and `sshd-session` processes do
+not allow inspection without privilege, so without the helper the holder
+scan cannot tell whether they use a released tree, and refuses it
+(`ws/cannot-tell`). `ckpt ws new --recycle` then makes a fresh workspace
+instead, and its output says so: `NOT recycled ... the warm build ... is
+lost`, the processes it could not inspect, and the commands to run
+(`recycle.next` in `--json`).
 
 From the disposable clone, initialize a store if it does not have one:
 

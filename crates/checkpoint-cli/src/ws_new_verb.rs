@@ -37,6 +37,7 @@ use checkpoint_workspace::registry::Registry;
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
 use crate::store::{resolve_store, CliError};
+use crate::ws_sudo_scan::Need;
 use crate::ws_verbs::short;
 
 fn usage(message: impl Into<String>, got: String) -> CliError {
@@ -212,19 +213,27 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             "--no-fallback".to_string(),
         ));
     }
-    let sudo_scan = parsed.flag_bool("sudo-scan");
-    if resume != Resume::No && recycle::is_interrupted(&registry, &request.name)? {
+    let interrupted = resume != Resume::No && recycle::is_interrupted(&registry, &request.name)?;
+    // Only a recycle, or the --continue of one, scans processes, so only
+    // they read CKPT_SUDO_SCAN (--abandon does not).
+    let sudo_scan = if recycle || (interrupted && resume == Resume::Continue) {
+        crate::ws_sudo_scan::sudo_scan_requested(parsed.flag_bool("sudo-scan"))?
+    } else {
+        parsed.flag_bool("sudo-scan")
+    };
+    if interrupted {
         let report = recycle::resume(
             &registry,
             &ident,
             &request,
             resume == Resume::Abandon,
             sudo_scan,
-        )?;
+        )
+        .map_err(|err| with_next(parsed, sudo_scan, err))?;
         emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
         return Ok(0);
     }
-    let mut fallback: Option<(String, Vec<recycle::Considered>)> = None;
+    let mut fallback: Option<Fallback> = None;
     if recycle {
         let choice = match &recycle_from {
             Some(from) => recycle::Choice::Named(from.clone()),
@@ -236,10 +245,11 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             sudo_scan,
         };
         let planned = if dry_run {
-            recycle::preview(&registry, request)?
+            recycle::preview(&registry, request)
         } else {
-            recycle::plan(&registry, request)?
-        };
+            recycle::plan(&registry, request)
+        }
+        .map_err(|err| with_next(parsed, sudo_scan, err))?;
         match planned {
             recycle::Planned::Recycle(plan) => {
                 if dry_run {
@@ -253,15 +263,25 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             recycle::Planned::Nothing {
                 reason, considered, ..
             } => {
-                if parsed.flag_bool("no-fallback") || recycle_from.is_some() {
+                // A refusal writes nothing, so the same command can be run again.
+                let refused = parsed.flag_bool("no-fallback") || recycle_from.is_some();
+                let next = next_steps(parsed, &considered, sudo_scan, dry_run || refused);
+                if refused {
                     return Err(refusal(
                         "ws/recycle-none",
                         format!("nothing was recycled: {reason}"),
-                        JsonObject::from([("considered", recycle::considered_json(&considered))]),
+                        JsonObject::from([
+                            ("considered", recycle::considered_json(&considered)),
+                            ("next", crate::ws_sudo_scan::strings_json(&next)),
+                        ]),
                     )
                     .into());
                 }
-                fallback = Some((reason, considered));
+                fallback = Some(Fallback {
+                    reason,
+                    considered,
+                    next,
+                });
             }
         }
     }
@@ -398,31 +418,91 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     Ok(0)
 }
 
+/// Why a `--recycle` made a fresh workspace instead.
+struct Fallback {
+    reason: String,
+    considered: Vec<recycle::Considered>,
+    /// Commands that would let a recycle go ahead (see [`next_steps`]).
+    next: Vec<String>,
+}
+
 /// A `--recycle` that found nothing to recycle made a fresh workspace: the
-/// document says so (`recycle: {fallback, reason, considered}`), and so does
-/// a line.
-fn add_fallback(
-    doc: &mut JsonValue,
-    lines: &mut Vec<String>,
-    fallback: &Option<(String, Vec<recycle::Considered>)>,
-) {
-    let Some((reason, considered)) = fallback else {
+/// document says so (`recycle: {fallback, warm_build_lost, reason, next,
+/// considered}`), and so do the lines. When released trees were there, the
+/// build output in them was not reused: the lines say that, not just
+/// "fresh".
+fn add_fallback(doc: &mut JsonValue, lines: &mut Vec<String>, fallback: &Option<Fallback>) {
+    let Some(Fallback {
+        reason,
+        considered,
+        next,
+    }) = fallback
+    else {
         return;
     };
+    let lost = !considered.is_empty();
     if let JsonValue::Object(o) = doc {
         o.set(
             "recycle",
             JsonValue::Object(JsonObject::from([
                 ("fallback", JsonValue::Bool(true)),
+                ("warm_build_lost", JsonValue::Bool(lost)),
                 ("reason", JsonValue::from(reason.as_str())),
+                ("next", crate::ws_sudo_scan::strings_json(next)),
                 ("considered", recycle::considered_json(considered)),
             ])),
         );
     }
     lines.push(row(
         "recycle",
-        format!("nothing recycled, so a fresh workspace instead: {reason}"),
+        if lost {
+            format!(
+                "NOT recycled: a fresh workspace instead, so the warm build (the build output \
+                 in a released tree) is lost. {reason}"
+            )
+        } else {
+            format!("nothing recycled, so a fresh workspace instead: {reason}")
+        },
     ));
+    for command in next {
+        lines.push(row("", format!("run: {command}")));
+    }
+}
+
+/// What to run so that a recycle refused only for processes the holder
+/// scan could not inspect goes ahead. `same_command`: no workspace was
+/// made, so this very command line, plus `--sudo-scan`, is the one to run;
+/// otherwise the name is taken now and the next recycle needs a new one.
+fn next_steps(
+    parsed: &ParsedArgs,
+    considered: &[recycle::Considered],
+    sudo_scan: bool,
+    same_command: bool,
+) -> Vec<String> {
+    let blocked = considered.iter().any(recycle::Considered::needs_sudo_scan);
+    crate::ws_sudo_scan::next_steps(
+        &parsed.argv,
+        Need::of(blocked, sudo_scan),
+        (!same_command).then_some("ckpt ws new <next-name> --recycle --sudo-scan"),
+    )
+}
+
+/// A refusal of a recycle's plan or `--continue` that processes the holder
+/// scan could not inspect caused (`--recycle-from`'s `ws/cannot-tell`)
+/// gets `next` in its details. Nothing was made, so this command line, with
+/// `--sudo-scan`, is the one to run again.
+fn with_next(
+    parsed: &ParsedArgs,
+    sudo_scan: bool,
+    mut err: checkpoint_format::CheckpointError,
+) -> checkpoint_format::CheckpointError {
+    let seen = !checkpoint_workspace::activity::uninspectable_of(&err.detail).is_empty();
+    let next = crate::ws_sudo_scan::next_steps(&parsed.argv, Need::of(seen, sudo_scan), None);
+    if !next.is_empty() {
+        err.detail
+            .set("next", crate::ws_sudo_scan::strings_json(&next));
+    }
+    err
 }
 
 fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {

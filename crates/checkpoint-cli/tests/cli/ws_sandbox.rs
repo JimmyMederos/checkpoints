@@ -123,12 +123,25 @@ impl Sandbox {
             .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
-            .env_remove("CHECKPOINT_CRASH_AT");
+            .env_remove("CHECKPOINT_CRASH_AT")
+            .env_remove("CKPT_SUDO_SCAN");
         command
     }
 
     pub fn ckpt(&self, args: &[&str]) -> Out {
         let output = self.command(args).output().expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// [`Self::ckpt`] with extra environment.
+    pub fn ckpt_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
+        let mut command = self.command(args);
+        command.envs(env.iter().copied());
+        let output = command.output().expect("spawn ckpt");
         Out {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

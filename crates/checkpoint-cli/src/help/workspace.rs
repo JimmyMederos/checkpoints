@@ -102,8 +102,10 @@ pub(super) const SETUP_HOLDER_SCAN: Verb = Verb {
 Prints the commands and sudoers entry for installing the holder-scan helper
 used by --sudo-scan. Checks the helper selected for scanning
 (CKPT_HOLDER_SCAN when set, otherwise the default path) through sudo -n -l
-and verifies passwordless invocation without using cached credentials. Run
-the printed installation commands yourself.",
+and verifies passwordless invocation without using cached credentials,
+printing each check and which one is missing. Run the printed installation
+commands yourself. Once it passes, CKPT_SUDO_SCAN=1 makes --sudo-scan the
+default for recycle and stale reclaim.",
     flags: &[],
     exit: "3 when the helper setup could not be confirmed.",
     examples: &["ckpt ws setup-holder-scan"],

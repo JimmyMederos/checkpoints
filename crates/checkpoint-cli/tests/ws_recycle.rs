@@ -40,6 +40,8 @@ mod review_r1;
 mod review_r2;
 #[path = "ws_recycle/review_r3.rs"]
 mod review_r3;
+#[path = "ws_recycle/sudo_scan.rs"]
+mod sudo_scan;
 
 const LIMIT: Duration = Duration::from_secs(120);
 
