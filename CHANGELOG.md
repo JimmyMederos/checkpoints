@@ -9,12 +9,16 @@
   lists what to run: `ckpt ws setup-holder-scan` when the helper is not
   usable yet, then the recycle with `--sudo-scan` (`recycle.warm_build_lost`,
   `recycle.next` and `considered[].uninspectable` in `--json`;
-  `details.next` on `ws/recycle-none`). `ws reclaim --stale` gives the same
-  advice and a top-level `next`.
+  `details.uninspectable` and `details.next` on `ws/recycle-none` and on the
+  `ws/cannot-tell` of `--recycle-from` and `--continue`). With `--sudo-scan`
+  on and the helper unusable, the output says why and names the setup
+  command. `ws reclaim --stale` gives the same advice and a top-level `next`,
+  including for a quarantine or purge the processes stopped.
 - **`CKPT_SUDO_SCAN=1`** makes `--sudo-scan` the default for recycle and
-  stale reclaim, for a user who has set up the helper. Any other value than
-  `1`, `0` or empty is refused by those verbs. sudo is still never run
-  without the flag or the variable.
+  stale reclaim (and `--continue` of a recycle), for a user who has set up
+  the helper. Any other value than `1`, `0` or empty is refused by those
+  verbs; the flag wins over it. sudo is still never run without the flag or
+  the variable.
 - **`ws setup-holder-scan`** prints each check it makes (helper installed,
   owned by root, listed by `sudo -n -l`, runs without a password) and which
   one is missing.

@@ -12,8 +12,9 @@ use crate::store::CliError;
 pub(crate) const SUDO_SCAN_ENV: &str = "CKPT_SUDO_SCAN";
 
 /// Whether the holder scan may ask `sudo -n` about the processes it cannot
-/// inspect: `--sudo-scan` (`flag`, which the verb reads), or the standing opt-in `CKPT_SUDO_SCAN=1` (Linux
-/// only, where the helper exists). Unset, empty or `0` is off; any other
+/// inspect: `--sudo-scan` (`flag`, which the verb reads), or the standing
+/// opt-in `CKPT_SUDO_SCAN=1` (Linux only, where the helper exists). The
+/// flag wins over the variable, even over a value that would be refused. Unset, empty or `0` is off; any other
 /// value is refused rather than guessed at. Called only by the verbs that
 /// scan, so a stray value does not stop the others. sudo is never run
 /// without one of the two.
@@ -48,36 +49,74 @@ fn sudo_scan_from_env(value: Option<std::ffi::OsString>) -> Result<bool, CliErro
     }
 }
 
-/// What to run when a holder scan without `--sudo-scan` met processes it
-/// could not inspect (`needed`): `ckpt ws setup-holder-scan` when the helper
-/// is not usable yet (looked at, sudo not run), then `instead`, or else this
-/// very command line with `--sudo-scan` added. Empty when not `needed`.
-pub(crate) fn sudo_scan_next_steps(needed: bool, instead: Option<&str>) -> Vec<String> {
-    if !needed {
-        return Vec::new();
-    }
-    let mut next = Vec::new();
-    if checkpoint_workspace::activity::usable_helper().is_err() {
-        next.push("ckpt ws setup-holder-scan".to_string());
-    }
-    next.push(match instead {
-        Some(command) => command.to_string(),
-        None => {
-            // `args_os`: `args` panics on an argument that is not UTF-8.
-            let mut words: Vec<String> = std::env::args_os()
-                .skip(1)
-                .map(|w| shell_word(&w.to_string_lossy()))
-                .collect();
-            words.push("--sudo-scan".to_string());
-            format!("ckpt {}", words.join(" "))
-        }
-    });
-    next
+/// What a holder scan that met uninspectable processes leaves to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// None were met (or nothing would help).
+    Nothing,
+    /// They were met without `--sudo-scan`: pass it.
+    SudoScan,
+    /// They were met with `--sudo-scan` on, so the helper could not run or
+    /// did not answer: check the setup.
+    Setup,
 }
 
-/// `word` as a POSIX shell reads it: bare when it needs no quoting.
+impl Need {
+    /// `seen`: some refusal or verdict was caused by uninspectable processes.
+    pub(crate) fn of(seen: bool, sudo_scan: bool) -> Need {
+        match (seen, sudo_scan) {
+            (false, _) => Need::Nothing,
+            (true, false) => Need::SudoScan,
+            (true, true) => Need::Setup,
+        }
+    }
+}
+
+/// The setup command, as `next` names it.
+const SETUP: &str = "ckpt ws setup-holder-scan";
+
+/// The commands to run for `need`. For [`Need::SudoScan`]: the setup
+/// command when the helper is not usable yet (judged from the helper file;
+/// sudo is not run), then `instead`, or else this very command line
+/// (`argv`, the words after `ckpt`) with `--sudo-scan` added. The command
+/// line is left out when an argument holds a control character, which a
+/// terminal could rewrite or hide as it is pasted back.
+pub(crate) fn next_steps(argv: &[String], need: Need, instead: Option<&str>) -> Vec<String> {
+    match need {
+        Need::Nothing => Vec::new(),
+        Need::Setup => vec![SETUP.to_string()],
+        Need::SudoScan => {
+            let mut next = Vec::new();
+            if checkpoint_workspace::activity::usable_helper().is_err() {
+                next.push(SETUP.to_string());
+            }
+            match instead {
+                Some(command) => next.push(command.to_string()),
+                None => next.extend(replay_with_sudo_scan(argv)),
+            }
+            next
+        }
+    }
+}
+
+/// `ckpt <argv> --sudo-scan`, quoted for a POSIX shell, with the flag before
+/// a bare `--` (after it, it would be an operand). `None` when an argument
+/// cannot be printed safely.
+fn replay_with_sudo_scan(argv: &[String]) -> Option<String> {
+    if argv.iter().any(|w| w.chars().any(char::is_control)) {
+        return None;
+    }
+    let mut words: Vec<String> = argv.iter().map(|w| shell_word(w)).collect();
+    let at = argv.iter().position(|w| w == "--").unwrap_or(words.len());
+    words.insert(at, "--sudo-scan".to_string());
+    Some(format!("ckpt {}", words.join(" ")))
+}
+
+/// `word` as a POSIX shell reads it: bare when it needs no quoting. A
+/// leading `=` is quoted too (zsh expands `=cmd` to a path).
 fn shell_word(word: &str) -> String {
     let plain = !word.is_empty()
+        && !word.starts_with('=')
         && word
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@%+,".contains(&b));
@@ -96,6 +135,10 @@ pub(crate) fn strings_json(items: &[String]) -> JsonValue {
 mod tests {
     use super::*;
 
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| w.to_string()).collect()
+    }
+
     #[test]
     fn suggested_command_words_are_quoted_only_when_needed() {
         assert_eq!(shell_word("--rev=main"), "--rev=main");
@@ -103,9 +146,47 @@ mod tests {
         assert_eq!(shell_word("my tree"), "'my tree'");
         assert_eq!(shell_word("it's"), "'it'\\''s'");
         assert_eq!(shell_word(""), "''");
-        assert!(sudo_scan_next_steps(false, None).is_empty());
-        let next = sudo_scan_next_steps(true, Some("ckpt x --sudo-scan"));
+        assert_eq!(shell_word("=ls"), "'=ls'");
+        assert_eq!(shell_word("a=b"), "a=b");
+    }
+
+    #[test]
+    fn the_flag_goes_before_a_bare_double_dash_and_control_characters_are_not_replayed() {
+        assert_eq!(
+            replay_with_sudo_scan(&words(&["ws", "new", "a", "--recycle"])).as_deref(),
+            Some("ckpt ws new a --recycle --sudo-scan")
+        );
+        assert_eq!(
+            replay_with_sudo_scan(&words(&["ws", "new", "--recycle", "--", "-a"])).as_deref(),
+            Some("ckpt ws new --recycle --sudo-scan -- -a")
+        );
+        for bad in ["a\nb", "a\u{1b}[2Jb", "tab\there"] {
+            assert_eq!(
+                replay_with_sudo_scan(&words(&["ws", "new", bad])),
+                None,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_next_follows_from_whether_sudo_scan_was_on() {
+        assert_eq!(Need::of(false, false), Need::Nothing);
+        assert_eq!(Need::of(true, false), Need::SudoScan);
+        assert_eq!(Need::of(true, true), Need::Setup);
+        let argv = words(&["ws", "new", "a", "--recycle"]);
+        assert!(next_steps(&argv, Need::Nothing, None).is_empty());
+        assert_eq!(next_steps(&argv, Need::Setup, None), [SETUP]);
+        let next = next_steps(&argv, Need::SudoScan, Some("ckpt x --sudo-scan"));
         assert_eq!(next.last().map(String::as_str), Some("ckpt x --sudo-scan"));
+        let next = next_steps(&argv, Need::SudoScan, None);
+        assert_eq!(
+            next.last().map(String::as_str),
+            Some("ckpt ws new a --recycle --sudo-scan")
+        );
+        // A command line that cannot be printed leaves at most the setup step.
+        let next = next_steps(&words(&["ws", "new", "a\n"]), Need::SudoScan, None);
+        assert!(next.iter().all(|c| c == SETUP), "{next:?}");
     }
 
     #[test]

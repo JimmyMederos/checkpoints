@@ -241,22 +241,13 @@ pub(crate) fn cmd_ws_reclaim_stale(
         !listing.damaged.is_empty() || judged.iter().any(|j| j.verdict() == "cannot_tell");
     let mut doc = stale_json(&judged, idle, released_only, listing.damaged.len());
     let mut lines = stale_lines(&judged, idle, listing.damaged.len(), !yes);
-    let next = crate::ws_sudo_scan::sudo_scan_next_steps(
-        !sudo_scan
-            && judged.iter().any(|j| {
-                j.activity
-                    .as_ref()
-                    .is_some_and(|a| !a.unreadable_processes.is_empty())
-            }),
-        None,
-    );
-    if let JsonValue::Object(o) = &mut doc {
-        o.set("next", crate::ws_sudo_scan::strings_json(&next));
-    }
-    lines.extend(next.iter().map(|command| {
-        format!("To inspect the processes that kept a verdict open, run: {command}")
-    }));
+    let mut uninspected = judged.iter().any(|j| {
+        j.activity
+            .as_ref()
+            .is_some_and(|a| !a.unreadable_processes.is_empty())
+    });
     if !yes {
+        add_next(parsed, &mut doc, &mut lines, uninspected, sudo_scan);
         emit(parsed, &doc, &lines, stdout)?;
         if !dry_run {
             return Err(refusal(
@@ -334,6 +325,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
         };
         let (row, line, unknown) = record_action_outcome(&name, action, result);
         any_unknown |= unknown;
+        uninspected |= row.contains_key(activity::UNINSPECTABLE);
         lines.push(line);
         actions.push(JsonValue::Object(row));
     }
@@ -345,8 +337,30 @@ pub(crate) fn cmd_ws_reclaim_stale(
         o.set("grace_seconds", count(grace.as_secs()));
         o.set("actions", JsonValue::Array(actions));
     }
+    // Last, after every action: a quarantine or purge can meet the processes
+    // too (issue #104 review).
+    add_next(parsed, &mut doc, &mut lines, uninspected, sudo_scan);
     emit(parsed, &doc, &lines, stdout)?;
     Ok(if any_unknown { 3 } else { 0 })
+}
+
+/// The commands that would settle verdicts uninspectable processes left
+/// open (`uninspected`), as the document's `next` and the closing lines.
+fn add_next(
+    parsed: &ParsedArgs,
+    doc: &mut JsonValue,
+    lines: &mut Vec<String>,
+    uninspected: bool,
+    sudo_scan: bool,
+) {
+    let need = crate::ws_sudo_scan::Need::of(uninspected, sudo_scan);
+    let next = crate::ws_sudo_scan::next_steps(&parsed.argv, need, None);
+    if let JsonValue::Object(o) = doc {
+        o.set("next", crate::ws_sudo_scan::strings_json(&next));
+    }
+    lines.extend(next.iter().map(|command| {
+        format!("To inspect the processes that kept a verdict open, run: {command}")
+    }));
 }
 
 /// Record one stale-sweep action's JSON row and single human line. Returns
@@ -419,6 +433,9 @@ fn record_action_outcome(
             row.set("result", JsonValue::from(result));
             row.set("code", JsonValue::from(err.code));
             row.set("message", JsonValue::from(err.message.as_str()));
+            if let Some(processes) = err.detail.get(activity::UNINSPECTABLE) {
+                row.set(activity::UNINSPECTABLE, processes.clone());
+            }
             let line = format!(
                 "  {:<11} {name}: {}: {}",
                 result.to_uppercase(),
@@ -595,15 +612,18 @@ fn judge(
         ));
     }
     let mut seen = activity::observe(Path::new(&record.path));
+    let mut scan = activity::SudoScan::Off;
     if sudo_scan {
+        scan = activity::SudoScan::Ran;
         if let Err(why) = activity::rescan_with_sudo(Path::new(&record.path), &mut seen) {
+            scan = activity::SudoScan::Failed;
             judged
                 .reasons
                 .push(Reason::unknown("stale/sudo-scan-failed", why));
         }
     }
     judged.idle_for = seen.idle_for(now);
-    activity_reasons(&seen, judged.idle_for, idle, sudo_scan, &mut judged.reasons);
+    activity_reasons(&seen, judged.idle_for, idle, scan, &mut judged.reasons);
     judged.activity = Some(seen);
     // The existing reclaim checks: uncommitted and unpushed work, stashes,
     // nested repositories, mounts, what is saved and what is freed. A plan
@@ -656,7 +676,7 @@ fn activity_reasons(
     seen: &Activity,
     idle_for: Option<Duration>,
     idle: Duration,
-    sudo_scan: bool,
+    scan: activity::SudoScan,
     reasons: &mut Vec<Reason>,
 ) {
     for holder in &seen.holders {
@@ -694,7 +714,7 @@ fn activity_reasons(
                  cannot be told ({}). {}",
                 seen.unreadable_processes.len(),
                 activity::name_processes(&seen.unreadable_processes),
-                activity::uninspectable_advice(sudo_scan)
+                activity::uninspectable_advice(scan)
             ),
         ));
     }

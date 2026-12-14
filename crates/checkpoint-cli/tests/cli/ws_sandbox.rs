@@ -137,6 +137,18 @@ impl Sandbox {
         }
     }
 
+    /// [`Self::ckpt`] with extra environment.
+    pub fn ckpt_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
+        let mut command = self.command(args);
+        command.envs(env.iter().copied());
+        let output = command.output().expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
     /// Run with a crash seam armed; the process is killed at the seam.
     pub fn ckpt_crash(&self, seam: &str, args: &[&str]) -> Out {
         let output = self

@@ -196,6 +196,27 @@ fn holder_scan_setup_names_a_helper_root_does_not_own() {
         stdout.contains("sudo runs the helper without a password: not checked"),
         "{stdout}"
     );
+    // A dangling link is something installed there, and wrong: not "missing".
+    let dir = project.join("dangling");
+    std::fs::create_dir(&dir).unwrap();
+    let link = dir.join("ckpt-holder-scan");
+    std::os::unix::fs::symlink(dir.join("nowhere"), &link).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(&project)
+        .env("CKPT_HOLDER_SCAN", &link)
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    assert!(
+        stdout.contains(&format!("helper installed at {}: ok", link.display())),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("writable by no one else: MISSING"),
+        "{stdout}"
+    );
 }
 
 /// The report, as JSON. A machine always has processes of the user that do
@@ -710,4 +731,134 @@ fn holder_scan_setup_refuses_a_helper_path_sudoers_cannot_hold_plainly() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("CKPT_HOLDER_SCAN"), "{stderr}");
+}
+
+/// `CKPT_SUDO_SCAN` is read by `ws reclaim --stale` (issue #104): `1` asks
+/// the helper (missing here, so sudo is never run, and the report says so
+/// and points at the setup), `0` is off, anything else is refused, and the
+/// flag wins over it. A plain `ws reclaim <workspace>` scans no processes
+/// and never reads it.
+#[test]
+fn ckpt_sudo_scan_is_read_by_stale_reclaim_only() {
+    let python = Command::new("python3").args(["-c", "pass"]).status();
+    if !python.is_ok_and(|s| s.success()) {
+        eprintln!("SKIPPED: python3 is not available to drop dumpability");
+        return;
+    }
+    let sb = Sandbox::new("stale-sudo-scan-env");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let ready = sb.0.join("undumpable.ready");
+    let _agent = Running(
+        Command::new("python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(concat!(
+                "import ctypes,sys,time\n",
+                "assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0\n", // PR_SET_DUMPABLE 0
+                "open(sys.argv[1],'w').close()\n",
+                "time.sleep(60)\n",
+            ))
+            .arg(&ready)
+            .current_dir(&tree)
+            .spawn()
+            .unwrap(),
+    );
+    let started = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let missing = sb.0.join("no-helper/ckpt-holder-scan");
+    let missing = missing.to_str().unwrap();
+    let look = [
+        "ws",
+        "reclaim",
+        "--stale",
+        "--dry-run",
+        "--json",
+        "--idle",
+        "0s",
+    ];
+    let next = |doc: &JsonValue| -> Vec<String> {
+        get(doc, &["next"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    let reasons = |doc: &JsonValue| -> Vec<(String, String)> {
+        get(row(doc, "w1"), &["reasons"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    text(r, &["code"]).to_string(),
+                    text(r, &["message"]).to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let on = sb.ckpt_env(
+        &[("CKPT_SUDO_SCAN", "1"), ("CKPT_HOLDER_SCAN", missing)],
+        &look,
+    );
+    assert_eq!(on.code, 3, "{}{}", on.stdout, on.stderr);
+    let doc = json(&on);
+    let why = reasons(&doc);
+    assert!(
+        why.iter().any(|(c, _)| c == "stale/sudo-scan-failed"),
+        "{why:?}"
+    );
+    let (_, unreadable) = why
+        .iter()
+        .find(|(c, _)| c == "stale/process-unreadable")
+        .expect("unreadable reason");
+    assert!(
+        unreadable.contains("could not run the helper"),
+        "{unreadable}"
+    );
+    assert!(!unreadable.contains("--sudo-scan ran"), "{unreadable}");
+    assert_eq!(next(&doc), ["ckpt ws setup-holder-scan"]);
+    assert!(on.stdout.contains("ckpt ws setup-holder-scan"));
+
+    let off = sb.ckpt_env(
+        &[("CKPT_SUDO_SCAN", "0"), ("CKPT_HOLDER_SCAN", missing)],
+        &look,
+    );
+    assert_eq!(off.code, 3, "{}{}", off.stdout, off.stderr);
+    let doc = json(&off);
+    assert!(!reasons(&doc)
+        .iter()
+        .any(|(c, _)| c == "stale/sudo-scan-failed"));
+    assert_eq!(
+        next(&doc),
+        [
+            "ckpt ws setup-holder-scan",
+            "ckpt ws reclaim --stale --dry-run --json --idle 0s --sudo-scan"
+        ]
+    );
+
+    let bad = [("CKPT_SUDO_SCAN", "yes"), ("CKPT_HOLDER_SCAN", missing)];
+    let refused = sb.ckpt_env(&bad, &look);
+    assert_eq!(refused.code, 2, "{}{}", refused.stdout, refused.stderr);
+    assert!(
+        refused.stdout.contains("CKPT_SUDO_SCAN"),
+        "{}",
+        refused.stdout
+    );
+    let mut flagged = look.to_vec();
+    flagged.push("--sudo-scan");
+    let flag_wins = sb.ckpt_env(&bad, &flagged);
+    assert_eq!(
+        flag_wins.code, 3,
+        "{}{}",
+        flag_wins.stdout, flag_wins.stderr
+    );
+    let plain = sb.ckpt_env(&bad, &["ws", "reclaim", "w1", "--dry-run", "--json"]);
+    assert_ne!(plain.code, 2, "{}{}", plain.stdout, plain.stderr);
+    assert!(!plain.stdout.contains("CKPT_SUDO_SCAN"), "{}", plain.stdout);
 }

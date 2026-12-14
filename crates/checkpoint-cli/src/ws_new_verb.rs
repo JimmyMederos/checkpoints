@@ -37,6 +37,7 @@ use checkpoint_workspace::registry::Registry;
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
 use crate::store::{resolve_store, CliError};
+use crate::ws_sudo_scan::Need;
 use crate::ws_verbs::short;
 
 fn usage(message: impl Into<String>, got: String) -> CliError {
@@ -212,8 +213,9 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         ));
     }
     let interrupted = resume != Resume::No && recycle::is_interrupted(&registry, &request.name)?;
-    // Only the recycle scans processes, so only it reads CKPT_SUDO_SCAN.
-    let sudo_scan = if recycle || interrupted {
+    // Only a recycle, or the --continue of one, scans processes, so only
+    // they read CKPT_SUDO_SCAN (--abandon does not).
+    let sudo_scan = if recycle || (interrupted && resume == Resume::Continue) {
         crate::ws_sudo_scan::sudo_scan_requested(parsed.flag_bool("sudo-scan"))?
     } else {
         parsed.flag_bool("sudo-scan")
@@ -225,7 +227,8 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             &request,
             resume == Resume::Abandon,
             sudo_scan,
-        )?;
+        )
+        .map_err(|err| with_next(parsed, sudo_scan, err))?;
         emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
         return Ok(0);
     }
@@ -241,10 +244,11 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             sudo_scan,
         };
         let planned = if dry_run {
-            recycle::preview(&registry, request)?
+            recycle::preview(&registry, request)
         } else {
-            recycle::plan(&registry, request)?
-        };
+            recycle::plan(&registry, request)
+        }
+        .map_err(|err| with_next(parsed, sudo_scan, err))?;
         match planned {
             recycle::Planned::Recycle(plan) => {
                 if dry_run {
@@ -260,7 +264,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             } => {
                 // A refusal writes nothing, so the same command can be run again.
                 let refused = parsed.flag_bool("no-fallback") || recycle_from.is_some();
-                let next = next_steps(&considered, sudo_scan, dry_run || refused);
+                let next = next_steps(parsed, &considered, sudo_scan, dry_run || refused);
                 if refused {
                     return Err(refusal(
                         "ws/recycle-none",
@@ -469,15 +473,35 @@ fn add_fallback(doc: &mut JsonValue, lines: &mut Vec<String>, fallback: &Option<
 /// made, so this very command line, plus `--sudo-scan`, is the one to run;
 /// otherwise the name is taken now and the next recycle needs a new one.
 fn next_steps(
+    parsed: &ParsedArgs,
     considered: &[recycle::Considered],
     sudo_scan: bool,
     same_command: bool,
 ) -> Vec<String> {
     let blocked = considered.iter().any(recycle::Considered::needs_sudo_scan);
-    crate::ws_sudo_scan::sudo_scan_next_steps(
-        blocked && !sudo_scan,
+    crate::ws_sudo_scan::next_steps(
+        &parsed.argv,
+        Need::of(blocked, sudo_scan),
         (!same_command).then_some("ckpt ws new <next-name> --recycle --sudo-scan"),
     )
+}
+
+/// A refusal of a recycle's plan or `--continue` that processes the holder
+/// scan could not inspect caused (`--recycle-from`'s `ws/cannot-tell`)
+/// gets `next` in its details. Nothing was made, so this command line, with
+/// `--sudo-scan`, is the one to run again.
+fn with_next(
+    parsed: &ParsedArgs,
+    sudo_scan: bool,
+    mut err: checkpoint_format::CheckpointError,
+) -> checkpoint_format::CheckpointError {
+    let seen = !checkpoint_workspace::activity::uninspectable_of(&err.detail).is_empty();
+    let next = crate::ws_sudo_scan::next_steps(&parsed.argv, Need::of(seen, sudo_scan), None);
+    if !next.is_empty() {
+        err.detail
+            .set("next", crate::ws_sudo_scan::strings_json(&next));
+    }
+    err
 }
 
 fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {

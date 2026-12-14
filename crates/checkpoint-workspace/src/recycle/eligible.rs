@@ -133,7 +133,7 @@ fn plan_inner(
                 if named {
                     return Err(err);
                 }
-                considered[index].uninspectable = uninspectable_of(&err);
+                considered[index].uninspectable = uninspectable_of(&err.detail);
                 considered[index].refusal = Some((err.code, err.message));
             }
         }
@@ -156,17 +156,24 @@ fn plan_inner(
         );
         let blocked: Vec<&Considered> = considered.iter().filter(|c| c.needs_sudo_scan()).collect();
         if let Some(first) = blocked.first() {
+            let names = blocked
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            // With --sudo-scan the first refusal says what went wrong with it
+            // (the helper's problem, or processes it did not answer for).
+            let why = match (&first.refusal, request.sudo_scan) {
+                (Some((_, message)), true) => format!("{}: {message}", first.name),
+                _ => format!(
+                    "{} of your processes cannot be inspected without privilege ({}). {}",
+                    first.uninspectable.len(),
+                    crate::activity::name_processes(&first.uninspectable),
+                    crate::activity::uninspectable_advice(SudoScan::Off)
+                ),
+            };
             reason.push_str(&format!(
-                ". Whether a process uses {} cannot be told: {} of your processes cannot be \
-                 inspected without privilege ({}). {}",
-                blocked
-                    .iter()
-                    .map(|c| c.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                first.uninspectable.len(),
-                crate::activity::name_processes(&first.uninspectable),
-                crate::activity::uninspectable_advice(request.sudo_scan)
+                ". Whether a process uses {names} cannot be told: {why}"
             ));
         }
         reason
@@ -454,11 +461,17 @@ pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), Checkpoi
     let mut seen = crate::activity::observe_holders(tree);
     if sudo_scan {
         if let Err(why) = crate::activity::rescan_with_sudo(tree, &mut seen) {
-            return Err(fail(
+            // `why` names the helper's problem and `ckpt ws setup-holder-scan`.
+            return Err(refusal(
                 "ws/cannot-tell",
                 format!(
-                    "--sudo-scan failed: {why}; whether a process uses the tree cannot be told"
+                    "--sudo-scan failed: {why}; whether any of {} of your processes ({}) uses \
+                     {} cannot be told",
+                    seen.unreadable_processes.len(),
+                    crate::activity::name_processes(&seen.unreadable_processes),
+                    tree.display()
                 ),
+                uninspectable_detail(&seen.unreadable_processes),
             ));
         }
     }
@@ -499,51 +512,20 @@ pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), Checkpoi
                 tree.display(),
                 seen.unreadable_processes.len(),
                 crate::activity::name_processes(&seen.unreadable_processes),
-                crate::activity::uninspectable_advice(sudo_scan)
+                crate::activity::uninspectable_advice(if sudo_scan {
+                    SudoScan::Ran
+                } else {
+                    SudoScan::Off
+                })
             ),
-            JsonObject::from([
-                (
-                    UNINSPECTABLE,
-                    uninspectable_json(&seen.unreadable_processes),
-                ),
-                ("sudo_scan", JsonValue::Bool(sudo_scan)),
-            ]),
+            uninspectable_detail(&seen.unreadable_processes),
         ));
     }
     Ok(())
 }
 
-/// The refusal detail key that lists the processes a holder scan could
-/// not inspect, as `[{pid, command}]`.
-pub(crate) const UNINSPECTABLE: &str = "uninspectable";
-
-pub(crate) fn uninspectable_json(processes: &[(u32, String)]) -> JsonValue {
-    JsonValue::Array(
-        processes
-            .iter()
-            .map(|(pid, command)| {
-                JsonValue::Object(JsonObject::from([
-                    ("pid", JsonValue::Int(i64::from(*pid))),
-                    ("command", JsonValue::from(command.as_str())),
-                ]))
-            })
-            .collect(),
-    )
-}
-
-/// The processes a refusal's detail says could not be inspected.
-pub(crate) fn uninspectable_of(err: &CheckpointError) -> Vec<(u32, String)> {
-    err.detail
-        .get(UNINSPECTABLE)
-        .and_then(JsonValue::as_array)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| {
-            let p = p.as_object()?;
-            let pid = u32::try_from(p.get("pid")?.as_int()?).ok()?;
-            Some((pid, p.get("command")?.as_str()?.to_string()))
-        })
-        .collect()
+fn uninspectable_detail(processes: &[(u32, String)]) -> JsonObject {
+    JsonObject::from([(UNINSPECTABLE, uninspectable_json(processes))])
 }
 
 /// Staged changes live only in the worktree's index, which a recycle

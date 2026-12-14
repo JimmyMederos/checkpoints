@@ -100,6 +100,7 @@ use checkpoint_reconcile::{fresh_plan, write_fresh_tree, Durability, FreshOption
 use checkpoint_store::seam::crash_point;
 use checkpoint_store::{HeadStore, Publisher};
 
+use crate::activity::{uninspectable_json, uninspectable_of, SudoScan, UNINSPECTABLE};
 use crate::classify::Policy;
 use crate::create::import::{self, GitTree, TreeVerdict};
 use crate::create::{index, Method, NewPlan, NewRequest};

@@ -53,7 +53,7 @@ pub struct HolderScanSetup {
 impl HolderScanSetup {
     /// Every check passed: `--sudo-scan` will run the helper.
     pub fn ready(&self) -> bool {
-        self.checks.iter().all(|c| c.state == SetupState::Ok)
+        !self.checks.is_empty() && self.checks.iter().all(|c| c.state == SetupState::Ok)
     }
 }
 
@@ -69,7 +69,9 @@ pub fn check_holder_scan_setup() -> HolderScanSetup {
         resolved: None,
         checks: Vec::new(),
     };
-    let installed = match std::fs::metadata(&configured) {
+    // `symlink_metadata`: a dangling link is something installed there, and
+    // the trust check says what is wrong with it.
+    let installed = match std::fs::symlink_metadata(&configured) {
         Ok(_) => SetupState::Ok,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => SetupState::Missing(format!(
             "no helper at {}: build and install it as printed above",
@@ -179,7 +181,7 @@ pub fn usable_helper() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     {
         let configured = super::helper::configured_helper();
-        if std::fs::metadata(&configured)
+        if std::fs::symlink_metadata(&configured)
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
         {
             return Err(format!(
@@ -195,32 +197,83 @@ pub fn usable_helper() -> Result<PathBuf, String> {
     }
 }
 
-/// What to run about `count` processes of the user that the holder scan
-/// could not inspect. `sudo_scan` says whether `--sudo-scan` already ran
-/// (and they are still uninspectable). Never runs sudo.
-pub fn uninspectable_advice(sudo_scan: bool) -> String {
-    advice_for(sudo_scan, usable_helper())
+/// How `--sudo-scan` went for the processes a holder scan could not
+/// inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SudoScan {
+    /// Not asked for.
+    Off,
+    /// Asked for, and the helper could not be run (its own reason is
+    /// reported beside this advice).
+    Failed,
+    /// The helper ran and did not answer for these processes.
+    Ran,
 }
 
-fn advice_for(sudo_scan: bool, helper: Result<PathBuf, String>) -> String {
-    if sudo_scan {
-        return "--sudo-scan ran, and the helper did not answer for them either (it answers \
-                only for a process all of whose user IDs are yours); `ckpt ws setup-holder-scan` \
-                checks the helper"
-            .to_string();
-    }
-    match helper {
-        Ok(path) => format!(
+/// What to run about processes of the user that the holder scan could not
+/// inspect. Never runs sudo: whether the helper is usable is judged from
+/// the helper file.
+pub fn uninspectable_advice(scan: SudoScan) -> String {
+    advice_for(scan, usable_helper())
+}
+
+fn advice_for(scan: SudoScan, helper: Result<PathBuf, String>) -> String {
+    match (scan, helper) {
+        (SudoScan::Ran, _) => "--sudo-scan ran, and the helper did not answer for them either \
+                               (it answers only for a process all of whose user IDs are yours); \
+                               `ckpt ws setup-holder-scan` checks the helper"
+            .to_string(),
+        (SudoScan::Failed, _) => "--sudo-scan could not run the helper, so they stay \
+                                  uninspected: `ckpt ws setup-holder-scan` says what is missing"
+            .to_string(),
+        (SudoScan::Off, Ok(path)) => format!(
             "Pass --sudo-scan (or set CKPT_SUDO_SCAN=1) to inspect them through the helper at \
              {}; if sudo refuses, `ckpt ws setup-holder-scan` says what is missing",
             path.display()
         ),
-        Err(why) => format!(
+        (SudoScan::Off, Err(why)) => format!(
             "The holder-scan helper is not set up ({why}): run `ckpt ws setup-holder-scan`, \
              do what it prints, then pass --sudo-scan (or set CKPT_SUDO_SCAN=1)"
         ),
     }
 }
+
+/// The processes a holder scan could not inspect, as `[{pid, command}]`
+/// (the `uninspectable` detail of a refusal they caused).
+pub fn uninspectable_json(processes: &[(u32, String)]) -> checkpoint_format::JsonValue {
+    use checkpoint_format::{JsonObject, JsonValue};
+    JsonValue::Array(
+        processes
+            .iter()
+            .map(|(pid, command)| {
+                JsonValue::Object(JsonObject::from([
+                    ("pid", JsonValue::Int(i64::from(*pid))),
+                    ("command", JsonValue::from(command.as_str())),
+                ]))
+            })
+            .collect(),
+    )
+}
+
+/// The processes a refusal's `uninspectable` detail names.
+pub fn uninspectable_of(detail: &checkpoint_format::JsonObject) -> Vec<(u32, String)> {
+    use checkpoint_format::JsonValue;
+    detail
+        .get(UNINSPECTABLE)
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| {
+            let p = p.as_object()?;
+            let pid = u32::try_from(p.get("pid")?.as_int()?).ok()?;
+            Some((pid, p.get("command")?.as_str()?.to_string()))
+        })
+        .collect()
+}
+
+/// The refusal detail key that lists the processes a holder scan could
+/// not inspect.
+pub const UNINSPECTABLE: &str = "uninspectable";
 
 /// `pid` and command of up to six uninspectable processes, then how many
 /// more: `systemd 812, (sd-pam) 813 and 5 more`.
@@ -250,7 +303,10 @@ mod tests {
 
     #[test]
     fn advice_names_setup_only_when_the_helper_is_not_usable() {
-        let missing = advice_for(false, Err("no helper at /x/ckpt-holder-scan".to_string()));
+        let missing = advice_for(
+            SudoScan::Off,
+            Err("no helper at /x/ckpt-holder-scan".to_string()),
+        );
         assert!(missing.contains("ckpt ws setup-holder-scan`"), "{missing}");
         assert!(
             missing.contains("no helper at /x/ckpt-holder-scan"),
@@ -259,7 +315,7 @@ mod tests {
         assert!(missing.contains("--sudo-scan"), "{missing}");
         assert!(missing.contains("CKPT_SUDO_SCAN=1"), "{missing}");
         let ready = advice_for(
-            false,
+            SudoScan::Off,
             Ok(PathBuf::from("/usr/local/libexec/ckpt-holder-scan")),
         );
         assert!(ready.starts_with("Pass --sudo-scan"), "{ready}");
@@ -271,9 +327,13 @@ mod tests {
             !ready.contains("run `ckpt ws setup-holder-scan`"),
             "{ready}"
         );
-        let tried = advice_for(true, Ok(PathBuf::from("/h")));
+        let tried = advice_for(SudoScan::Ran, Ok(PathBuf::from("/h")));
         assert!(tried.contains("--sudo-scan ran"), "{tried}");
         assert!(!tried.contains("Pass --sudo-scan"), "{tried}");
+        // A helper that never ran is not said to have run.
+        let failed = advice_for(SudoScan::Failed, Ok(PathBuf::from("/h")));
+        assert!(!failed.contains(" ran"), "{failed}");
+        assert!(failed.contains("ckpt ws setup-holder-scan"), "{failed}");
     }
 
     #[test]
@@ -305,6 +365,12 @@ mod tests {
             SetupState::Ok,
         ]);
         assert!(ok.ready());
+        let empty = HolderScanSetup {
+            configured: PathBuf::from("/h"),
+            resolved: None,
+            checks: Vec::new(),
+        };
+        assert!(!empty.ready());
         let slow = base([
             SetupState::Ok,
             SetupState::Ok,

@@ -289,8 +289,9 @@ mod setup;
 use helper::trusted_helper;
 pub use helper::{holder_scan_rule_path, HOLDER_SCAN_PATH};
 pub use setup::{
-    check_holder_scan_setup, name_processes, uninspectable_advice, usable_helper, HolderScanSetup,
-    SetupCheck, SetupState, SETUP_CHECKS,
+    check_holder_scan_setup, name_processes, uninspectable_advice, uninspectable_json,
+    uninspectable_of, usable_helper, HolderScanSetup, SetupCheck, SetupState, SudoScan,
+    SETUP_CHECKS, UNINSPECTABLE,
 };
 
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
@@ -404,20 +405,60 @@ pub fn rescan_with_sudo(_tree: &Path, _activity: &mut Activity) -> Result<(), St
     Err("process inspection is only available on Linux".to_string())
 }
 
+/// Why a stale reclaim's quarantine or purge stops: the message, the
+/// refusal code, and the processes that could not be inspected (empty
+/// unless they are why), which go into the refusal's detail.
+pub(crate) struct StaleBlock {
+    pub why: String,
+    pub code: &'static str,
+    pub uninspectable: Vec<(u32, String)>,
+}
+
+impl StaleBlock {
+    fn new(why: String, code: &'static str) -> Self {
+        StaleBlock {
+            why,
+            code,
+            uninspectable: Vec::new(),
+        }
+    }
+
+    /// `err` with the `uninspectable` detail, when processes are why.
+    pub(crate) fn attach(
+        &self,
+        mut err: checkpoint_format::CheckpointError,
+    ) -> checkpoint_format::CheckpointError {
+        if !self.uninspectable.is_empty() {
+            err.detail
+                .set(UNINSPECTABLE, uninspectable_json(&self.uninspectable));
+        }
+        err
+    }
+}
+
 /// Anything that says the tree at `path` is in use: a process of the user
 /// holding it, an entry another account owns, or a process of the user that
 /// could not be inspected. `None` when nothing does. The tree's change time
 /// is not looked at (a move into the trash changes it). What a stale
 /// reclaim's quarantine and purge ask before they act.
-pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'static str)> {
+pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<StaleBlock> {
     let mut seen = observe(path);
     if sudo_scan {
         if let Err(why) = rescan_with_sudo(path, &mut seen) {
-            return Some((format!("--sudo-scan failed: {why}"), "ws/cannot-tell"));
+            return Some(StaleBlock {
+                why: format!(
+                    "--sudo-scan failed: {why}; whether {} uninspectable processes ({}) use it \
+                     cannot be told",
+                    seen.unreadable_processes.len(),
+                    name_processes(&seen.unreadable_processes)
+                ),
+                code: "ws/cannot-tell",
+                uninspectable: seen.unreadable_processes,
+            });
         }
     }
     if let Some(holder) = seen.holders.first() {
-        return Some((
+        return Some(StaleBlock::new(
             format!(
                 "{} (pid {}) is using it ({} {})",
                 if holder.command.is_empty() {
@@ -433,7 +474,7 @@ pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'s
         ));
     }
     if seen.foreign_owned > 0 {
-        return Some((
+        return Some(StaleBlock::new(
             format!(
                 "{} entries in it are owned by another account",
                 seen.foreign_owned
@@ -445,18 +486,24 @@ pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'s
         let advice = if seen.unreadable_processes.is_empty() {
             String::new()
         } else {
-            format!(". {}", uninspectable_advice(sudo_scan))
+            let scan = if sudo_scan {
+                SudoScan::Ran
+            } else {
+                SudoScan::Off
+            };
+            format!(". {}", uninspectable_advice(scan))
         };
-        return Some((
-            format!(
+        return Some(StaleBlock {
+            why: format!(
                 "whether anything is using it cannot be told ({} uninspectable processes: {}; {} \
                  unreadable entries){advice}",
                 seen.unreadable_processes.len(),
                 name_processes(&seen.unreadable_processes),
                 seen.unreadable
             ),
-            "ws/cannot-tell",
-        ));
+            code: "ws/cannot-tell",
+            uninspectable: seen.unreadable_processes,
+        });
     }
     None
 }
@@ -464,6 +511,20 @@ pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_block_puts_the_uninspectable_processes_in_the_refusal_detail() {
+        let err = || checkpoint_format::error::refusal("ws/cannot-tell", "x", Default::default());
+        let block = StaleBlock {
+            why: "x".into(),
+            code: "ws/cannot-tell",
+            uninspectable: vec![(812, "systemd".into())],
+        };
+        let detail = block.attach(err()).detail;
+        assert_eq!(uninspectable_of(&detail), [(812, "systemd".to_string())]);
+        let plain = StaleBlock::new("y".into(), "ws/stale-in-use");
+        assert!(!plain.attach(err()).detail.contains_key(UNINSPECTABLE));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
