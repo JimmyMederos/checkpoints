@@ -440,7 +440,7 @@ fn a_late_mount_refuses_without_touching_the_mounted_tree() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + macos_support::seam_reach_deadline();
     while !signal.exists() {
         assert!(
             child.try_wait().unwrap().is_none(),

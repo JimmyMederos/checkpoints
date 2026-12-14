@@ -281,11 +281,17 @@ fn paused_status(scratch: &Path, project: &Path, seam: &str, change: impl FnOnce
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        // The change may attach a disk image, which can outlast the default
+        // release wait (issue #149).
+        .env(
+            "CHECKPOINT_PAUSE_TIMEOUT_MS",
+            macos_support::IMAGE_PAUSE_TIMEOUT_MS,
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let deadline = Instant::now() + macos_support::seam_reach_deadline();
     while !signal.exists() {
         assert!(
             child.try_wait().unwrap().is_none() && Instant::now() < deadline,

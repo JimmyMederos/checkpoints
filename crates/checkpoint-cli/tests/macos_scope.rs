@@ -304,7 +304,7 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn ckpt save");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let deadline = std::time::Instant::now() + macos_support::seam_reach_deadline();
     while !signal.exists() {
         assert!(
             std::time::Instant::now() < deadline,
