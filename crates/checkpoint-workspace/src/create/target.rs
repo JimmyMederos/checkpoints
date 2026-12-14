@@ -27,14 +27,15 @@ pub fn default_target(
     listing: &crate::registry::Listing,
 ) -> Option<PathBuf> {
     let dir = workspaces_dir(project_root)?;
-    let real_dir = checkpoint_fs::ntfs::canonicalize_plain(&dir).unwrap_or_else(|_| dir.clone());
+    let real_dir = checkpoint_fs::ntfs::real_path(&dir).unwrap_or_else(|_| dir.clone());
+    let same = checkpoint_fs::ntfs::same_path;
     let claimed = |path: &Path| {
         listing.records.iter().any(|r| {
             !crate::registry::is_history(&r.state)
-                && (Path::new(&r.path) == path
+                && (same(Path::new(&r.path), path)
                     || r.restore
                         .as_ref()
-                        .is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))
+                        .is_some_and(|op| op.in_progress() && same(Path::new(&op.target), path)))
         })
     };
     // A registration git still has (a locked one whose tree was deleted by
@@ -44,16 +45,16 @@ pub fn default_target(
     // its filesystem does (review round 6, finding 7c).
     let registered = crate::restore::git::registrations(common_dir);
     let ignorecase = !registered.is_empty() && crate::git::ignorecase(common_dir);
-    let registered: Vec<std::ffi::OsString> = registered
+    let registered: Vec<_> = registered
         .iter()
-        .flat_map(|r| crate::restore::git::place_keys(&r.tree, ignorecase))
+        .map(|r| crate::restore::git::Place::of(&r.tree, ignorecase))
         .collect();
     let held = |path: &Path| {
         claimed(path)
-            || (!registered.is_empty()
-                && crate::restore::git::place_keys(path, ignorecase)
-                    .iter()
-                    .any(|k| registered.contains(k)))
+            || (!registered.is_empty() && {
+                let here = crate::restore::git::Place::of(path, ignorecase);
+                registered.iter().any(|r| r.is(&here))
+            })
     };
     (1..10_000u32)
         .map(|n| format!("{SLOT_PREFIX}{n:02}"))

@@ -62,7 +62,10 @@ fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
     }
     let admin = PathBuf::from(&cleanup.admin_dir);
     let worktrees = Path::new(&cleanup.common_dir).join("worktrees");
-    if admin.parent() != Some(worktrees.as_path()) {
+    if !admin
+        .parent()
+        .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
+    {
         return Err(format!(
             "{} is not directly under {}",
             admin.display(),
@@ -159,7 +162,10 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
     let Some(name) = admin.file_name().and_then(|n| n.to_str()) else {
         return finished(cleanup, "skipped", "the recorded entry has no name");
     };
-    if admin.parent() != Some(worktrees.as_path()) {
+    if !admin
+        .parent()
+        .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
+    {
         return finished(
             cleanup,
             "skipped",

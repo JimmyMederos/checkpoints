@@ -415,13 +415,20 @@ fn components(path: &Path, fold: bool) -> Vec<String> {
 }
 
 /// `inner` is `outer` or lies beneath it, comparing names case-folded where
-/// the filesystem folds them.
+/// the filesystem folds them; on Windows as NTFS compares them, whatever
+/// `fold` says (docs/HAZARDS.md W31).
 fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
+    if cfg!(windows) {
+        return checkpoint_fs::ntfs::path_within(inner, outer);
+    }
     let (inner, outer) = (components(inner, fold), components(outer, fold));
     inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
 }
 
 fn same_path(a: &Path, b: &Path, fold: bool) -> bool {
+    if cfg!(windows) {
+        return checkpoint_fs::ntfs::same_path(a, b);
+    }
     components(a, fold) == components(b, fold)
 }
 

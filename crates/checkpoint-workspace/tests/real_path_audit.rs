@@ -47,9 +47,13 @@ fn raw_call(code: &str) -> bool {
     })
 }
 
-/// Whether an operand names a recorded path: `r.path`, `&op.target`.
+/// Whether an operand names a recorded path: `r.path`, `&op.target`, and
+/// the end of `Path::new(&r.path)` as the operand before an operator.
 fn recorded(operand: &str) -> bool {
-    let operand = operand.trim().trim_start_matches(['&', '*']);
+    let operand = operand
+        .trim()
+        .trim_start_matches(['&', '*'])
+        .trim_end_matches([')', ']']);
     operand.ends_with(".path") || operand.ends_with(".target")
 }
 
@@ -219,6 +223,10 @@ fn the_audit_sees_a_recorded_path_compared_byte_for_byte() {
         "op.in_progress() && op.target == record.path",
         "Path::new(&record.path).starts_with(&r.path)",
         "tree.starts_with(&r.path)",
+        // As `default_target` once spelled them.
+        "                && (Path::new(&r.path) == path",
+        ".is_some_and(|op| op.in_progress() && Path::new(&op.target) == path))",
+        "if path == Path::new(&r.path) {",
     ] {
         assert_eq!(unexplained(raw), vec![1], "{raw}");
     }

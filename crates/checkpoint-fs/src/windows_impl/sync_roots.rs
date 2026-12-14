@@ -11,43 +11,69 @@
 //!   <id>\UserSyncRoots`, one value per user (named by SID) whose data is
 //!   the root's path, under `HKEY_LOCAL_MACHINE` and, where a provider put it
 //!   there, `HKEY_CURRENT_USER`;
-//! - each OneDrive account's folder,
-//!   `HKEY_CURRENT_USER\Software\Microsoft\OneDrive\Accounts\<account>\UserFolder`,
-//!   which OneDrive records whether or not Files On-Demand is on.
+//! - OneDrive's own records for this user, which it keeps whether or not
+//!   Files On-Demand is on: each account's folder
+//!   (`HKEY_CURRENT_USER\Software\Microsoft\OneDrive\Accounts\<account>\UserFolder`),
+//!   each library a business account syncs beside it (SharePoint and Teams
+//!   libraries, `...\<account>\ScopeIdToMountPointPathCache`, one value per
+//!   library whose data is its folder), and each sync engine's folder
+//!   (`HKEY_CURRENT_USER\Software\SyncEngines\Providers\OneDrive\<scope>\MountPoint`).
+//!   These layouts are OneDrive's, not documented by Microsoft: they are
+//!   read as community tools read them, not measured here (no account on
+//!   the test machine).
 //!
-//! Every user's roots count, not only this user's: a folder another user
-//! syncs is still synced. A key that is not there is no root; any other
-//! failure to read is "cannot tell", and the caller refuses.
+//! Every user's Cloud Files roots count, not only this user's: a folder
+//! another user syncs is still synced. A path stored to be expanded
+//! (`REG_EXPAND_SZ`, `%USERPROFILE%\...`) means what it means in its own
+//! user's environment, and only this process's user's can be expanded here:
+//! another user's such path is skipped (it lies in that user's profile,
+//! which this user cannot normally write a workspace into). A key or value
+//! that is not there is no root; any other failure to read is "cannot
+//! tell", and the caller refuses.
 
 use std::io;
 use std::path::PathBuf;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
 };
+use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
+    RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
 const SYNC_ROOT_MANAGER: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
 const ONEDRIVE_ACCOUNTS: &str = r"Software\Microsoft\OneDrive\Accounts";
+const ONEDRIVE_ENGINES: &str = r"Software\SyncEngines\Providers\OneDrive";
+/// How often a value that grows while it is read is read again before the
+/// answer is "cannot tell".
+const READ_TRIES: usize = 8;
 
 /// A registered root, and what registered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SyncRoot {
     pub path: PathBuf,
     /// The sync root's registered id (`OneDrive!S-1-5-...!Personal`), or
-    /// `OneDrive account <name>`.
+    /// which OneDrive record named it.
     pub by: String,
 }
 
 /// Every registered sync root with an absolute path.
 pub(super) fn registered_sync_roots() -> io::Result<Vec<SyncRoot>> {
+    let me = super::owner::current_user()?;
     let mut roots = Vec::new();
-    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+    let mut push = |path: String, by: String| {
+        roots.push(SyncRoot {
+            path: PathBuf::from(path),
+            by,
+        })
+    };
+    for (hive, ours) in [(HKEY_LOCAL_MACHINE, false), (HKEY_CURRENT_USER, true)] {
         let Some(manager) = Key::open(hive, SYNC_ROOT_MANAGER)? else {
             continue;
         };
@@ -55,11 +81,11 @@ pub(super) fn registered_sync_roots() -> io::Result<Vec<SyncRoot>> {
             let Some(users) = Key::open(manager.0, &format!(r"{id}\UserSyncRoots"))? else {
                 continue;
             };
-            for (_user, path) in users.strings()? {
-                roots.push(SyncRoot {
-                    path: PathBuf::from(path),
-                    by: id.clone(),
-                });
+            for (user, value) in users.strings()? {
+                let mine = ours || user.eq_ignore_ascii_case(&me);
+                if let Some(path) = value.resolved(mine)? {
+                    push(path, id.clone());
+                }
             }
         }
     }
@@ -68,13 +94,25 @@ pub(super) fn registered_sync_roots() -> io::Result<Vec<SyncRoot>> {
             let Some(key) = Key::open(accounts.0, &account)? else {
                 continue;
             };
-            for (name, path) in key.strings()? {
-                if name.eq_ignore_ascii_case("UserFolder") {
-                    roots.push(SyncRoot {
-                        path: PathBuf::from(path),
-                        by: format!("OneDrive account {account}"),
-                    });
+            if let Some(folder) = key.string("UserFolder")? {
+                push(folder, format!("OneDrive account {account}"));
+            }
+            if let Some(cache) = Key::open(key.0, "ScopeIdToMountPointPathCache")? {
+                for (scope, value) in cache.strings()? {
+                    if let Some(path) = value.resolved(true)? {
+                        push(path, format!("OneDrive account {account}, library {scope}"));
+                    }
                 }
+            }
+        }
+    }
+    if let Some(engines) = Key::open(HKEY_CURRENT_USER, ONEDRIVE_ENGINES)? {
+        for scope in engines.subkeys()? {
+            let Some(key) = Key::open(engines.0, &scope)? else {
+                continue;
+            };
+            if let Some(folder) = key.string("MountPoint")? {
+                push(folder, format!("OneDrive sync engine {scope}"));
             }
         }
     }
@@ -83,33 +121,52 @@ pub(super) fn registered_sync_roots() -> io::Result<Vec<SyncRoot>> {
     Ok(roots)
 }
 
-/// `text` with each `%NAME%` replaced by that variable, as Windows expands
-/// a `REG_EXPAND_SZ` (a name it does not know stays as written).
-fn expand(text: &str, var: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find('%') {
-            Some(end) => match var(&after[..end]).filter(|_| end > 0) {
-                Some(value) => {
-                    out.push_str(&value);
-                    rest = &after[end + 1..];
-                }
-                None => {
-                    out.push('%');
-                    rest = after;
-                }
-            },
-            None => {
-                out.push('%');
-                rest = after;
-            }
+/// A string value as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stored {
+    text: String,
+    /// `REG_EXPAND_SZ`: `%NAME%` stands for that user's variable.
+    expand: bool,
+}
+
+impl Stored {
+    /// The path, expanded when it is this user's (`mine`); `None` for
+    /// another user's path that would need that user's environment.
+    fn resolved(&self, mine: bool) -> io::Result<Option<String>> {
+        if !self.expand || !self.text.contains('%') {
+            Ok(Some(self.text.clone()))
+        } else if mine {
+            expand_env(&self.text).map(Some)
+        } else {
+            Ok(None)
         }
     }
-    out.push_str(rest);
-    out
+}
+
+/// `text` with this process's environment variables expanded, as Windows
+/// expands them (`ExpandEnvironmentStringsW`).
+fn expand_env(text: &str) -> io::Result<String> {
+    let source = wide(text);
+    let mut out = vec![0u16; source.len() + 64];
+    for _ in 0..READ_TRIES {
+        // SAFETY: `source` is NUL-terminated; `out` holds `out.len()`
+        // characters, the size passed.
+        let needed = unsafe {
+            ExpandEnvironmentStringsW(source.as_ptr(), out.as_mut_ptr(), out.len() as u32)
+        } as usize;
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if needed <= out.len() {
+            return Ok(String::from_utf16_lossy(&out[..needed - 1]));
+        }
+        out = vec![0u16; needed];
+    }
+    Err(grew())
+}
+
+fn grew() -> io::Error {
+    io::Error::other("a registry value kept growing while it was read")
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -176,13 +233,14 @@ impl Key {
         Ok(out)
     }
 
-    /// Each string value, as (name, data).
-    fn strings(&self) -> io::Result<Vec<(String, String)>> {
+    /// Each string value, as (name, value).
+    fn strings(&self) -> io::Result<Vec<(String, Stored)>> {
         let mut out = Vec::new();
         // A value name is at most 16,383 characters.
         let mut name = vec![0u16; 16_384];
         let mut data = vec![0u16; 1024];
         let mut index = 0;
+        let mut tries = 0;
         loop {
             let mut name_len = name.len() as u32;
             let mut kind = 0u32;
@@ -204,31 +262,82 @@ impl Key {
             match status {
                 ERROR_SUCCESS => {}
                 // The data did not fit (the name always does): `size` is
-                // what it needs. Read this value again.
+                // what it needs. Read this value again, into more room each
+                // time and only so often.
                 ERROR_MORE_DATA => {
-                    data.resize((size as usize).div_ceil(2) + 1, 0);
+                    let needed = (size as usize).div_ceil(2) + 1;
+                    tries += 1;
+                    if needed <= data.len() || tries >= READ_TRIES {
+                        return Err(grew());
+                    }
+                    data.resize(needed, 0);
                     continue;
                 }
                 ERROR_NO_MORE_ITEMS => break,
                 other => return Err(failed(other)),
             }
             index += 1;
+            tries = 0;
             if kind == REG_SZ || kind == REG_EXPAND_SZ {
-                let units = &data[..(size as usize / 2).min(data.len())];
-                let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
-                let text = String::from_utf16_lossy(&units[..end]);
                 out.push((
                     String::from_utf16_lossy(&name[..name_len as usize]),
-                    if kind == REG_EXPAND_SZ {
-                        expand(&text, |name| std::env::var(name).ok())
-                    } else {
-                        text
+                    Stored {
+                        text: text_of(&data[..(size as usize / 2).min(data.len())]),
+                        expand: kind == REG_EXPAND_SZ,
                     },
                 ));
             }
         }
         Ok(out)
     }
+
+    /// The string value `name`, expanded as this user's; `None` when there
+    /// is none, or it is not a string.
+    fn string(&self, name: &str) -> io::Result<Option<String>> {
+        let value = wide(name);
+        let mut data = vec![0u16; 512];
+        for _ in 0..READ_TRIES {
+            let mut kind = 0u32;
+            let mut size = (data.len() * 2) as u32;
+            // SAFETY: `value` is NUL-terminated; `data` holds `size` bytes.
+            let status = unsafe {
+                RegGetValueW(
+                    self.0,
+                    ptr::null(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            match status {
+                ERROR_SUCCESS => {
+                    return Stored {
+                        text: text_of(&data[..(size as usize / 2).min(data.len())]),
+                        expand: kind == REG_EXPAND_SZ,
+                    }
+                    .resolved(true);
+                }
+                ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => return Ok(None),
+                ERROR_MORE_DATA => {
+                    let needed = (size as usize).div_ceil(2) + 1;
+                    if needed <= data.len() {
+                        return Err(grew());
+                    }
+                    data = vec![0u16; needed];
+                }
+                other => return Err(failed(other)),
+            }
+        }
+        Err(grew())
+    }
+}
+
+/// The text of a string value, up to its first NUL.
+fn text_of(units: &[u16]) -> String {
+    let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
 }
 
 impl Drop for Key {
@@ -246,15 +355,33 @@ mod tests {
 
     #[test]
     fn variables_are_expanded_as_windows_expands_them() {
-        let var = |name: &str| (name == "USERPROFILE").then(|| r"C:\Users\me".to_string());
+        let root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(expand_env(r"%SystemRoot%\x").unwrap(), format!(r"{root}\x"));
         assert_eq!(
-            expand(r"%USERPROFILE%\OneDrive", var),
-            r"C:\Users\me\OneDrive"
+            expand_env(r"%CKPT_NO_SUCH_VARIABLE%\x").unwrap(),
+            r"%CKPT_NO_SUCH_VARIABLE%\x"
         );
-        assert_eq!(expand(r"C:\plain", var), r"C:\plain");
-        assert_eq!(expand(r"%NOPE%\x", var), r"%NOPE%\x");
-        assert_eq!(expand(r"100%", var), r"100%");
-        assert_eq!(expand(r"%%USERPROFILE%", var), r"%C:\Users\me");
+        assert_eq!(expand_env("").unwrap(), "");
+        let long = "a".repeat(5000) + "%SystemRoot%";
+        assert_eq!(expand_env(&long).unwrap(), "a".repeat(5000) + &root);
+    }
+
+    /// Only this user's paths are expanded; another user's that would need
+    /// their environment is skipped, and a plain one is taken as written.
+    #[test]
+    fn another_users_path_is_expanded_only_when_it_needs_nothing() {
+        let stored = |text: &str, expand| Stored {
+            text: text.into(),
+            expand,
+        };
+        let root = std::env::var("SystemRoot").unwrap();
+        let theirs = stored(r"%SystemRoot%\x", true);
+        assert_eq!(theirs.resolved(false).unwrap(), None);
+        assert_eq!(theirs.resolved(true).unwrap(), Some(format!(r"{root}\x")));
+        let plain = stored(r"C:\Users\them\OneDrive", true);
+        assert_eq!(plain.resolved(false).unwrap(), Some(plain.text.clone()));
+        let literal = stored(r"C:\100%\x", false);
+        assert_eq!(literal.resolved(false).unwrap(), Some(literal.text.clone()));
     }
 
     /// The registry reads on this machine: no root, or roots with a path.

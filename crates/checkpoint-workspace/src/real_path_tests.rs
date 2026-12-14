@@ -184,3 +184,78 @@ fn a_registered_path_is_claimed_however_it_is_spelled() {
         "nothing was written"
     );
 }
+
+/// E: the default slot picker skips a slot a record holds, however the
+/// record and the project are spelled. A record at `...\proj.ws\SLOT-01`
+/// (its tree gone) once left `slot-01` free, and `ws new` then failed at
+/// its claim check.
+#[test]
+fn a_held_slot_is_skipped_however_it_is_spelled() {
+    use crate::registry::{AdoptRequest, Registry};
+
+    let scratch = Scratch::new("slot");
+    let project = scratch.0.join("Proj");
+    let slot = scratch.0.join("Proj.ws").join("slot-01");
+    let store = scratch.0.join("store");
+    for dir in [&project, &slot, &store] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let registry = Registry::open(&store);
+    let held = registry
+        .adopt(AdoptRequest {
+            tree: &slot,
+            name: None,
+            project_id: Some("demo"),
+        })
+        .unwrap()
+        .record;
+    std::fs::remove_dir_all(&slot).unwrap();
+    let no_repository = scratch.0.join("no-repository");
+    for spelled in spellings(Path::new(&held.path)) {
+        let mut record = held.clone();
+        record.path = spelled.to_str().unwrap().into();
+        registry.write_locked(&record).unwrap();
+        let listing = registry.list().unwrap();
+        for project in spellings(&project) {
+            let target = crate::create::default_target(&project, &no_repository, &listing).unwrap();
+            assert!(
+                target.ends_with("slot-02"),
+                "record at {}, project {}: {}",
+                spelled.display(),
+                project.display(),
+                target.display()
+            );
+        }
+    }
+}
+
+/// F: a place compared for git's registrations (`same_place`) is one
+/// place however it is spelled, there or not; on Windows that includes
+/// the verbatim spelling and any letter case, whatever the repository says.
+#[test]
+fn a_place_is_one_place_however_it_is_spelled() {
+    use crate::restore::git::same_place;
+
+    let scratch = Scratch::new("place");
+    std::fs::create_dir_all(scratch.0.join("dir")).unwrap();
+    for leaf in [&["dir"][..], &["dir", "gone"]] {
+        let plain = leaf.iter().fold(scratch.0.clone(), |p, n| p.join(n));
+        let mut all = spellings(&plain);
+        if cfg!(windows) {
+            all.push(PathBuf::from(format!(r"\\?\{}", plain.display())));
+        }
+        for spelled in all {
+            assert!(
+                same_place(&plain, &spelled, false),
+                "{} and {}",
+                plain.display(),
+                spelled.display()
+            );
+        }
+    }
+    assert!(!same_place(
+        &scratch.0.join("dir"),
+        &scratch.0.join("dir2"),
+        false
+    ));
+}

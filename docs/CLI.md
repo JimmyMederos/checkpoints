@@ -136,8 +136,9 @@ such a machine, put workspaces under your user profile.
   (`ws/new-cloud-sync`): the client would upload what the workspace writes,
   delete in the cloud what a later reclaim removes, and download what a rescue
   reads. ckpt asks the cloud files filter about the folder, compares it with
-  the sync roots registered with Windows and each OneDrive account's folder
-  (in the registry), and looks at the folder and every folder above it for a
+  the sync roots registered with Windows and the folders OneDrive records
+  that it syncs (each account's folder and each SharePoint or Teams library,
+  in the registry), and looks at the folder and every folder above it for a
   cloud file's reparse tag or attributes (offline, pinned, unpinned, recall on
   open or on data access). When the filter gives any answer other than "not
   a sync root" or "not on this volume", or the registry cannot be read, ckpt
