@@ -28,9 +28,16 @@
 //!   written when the volume was formatted. A pair of letters the system
 //!   folds but the volume does not (one added to Unicode since the format)
 //!   can name two siblings that NTFS keeps apart, and a bind link under one
-//!   of them to the other would pass: identity holds (same directory), so it
-//!   is an alias inside the tree, never a way out of it. A pair the volume
-//!   folds and the system does not fails closed (refused);
+//!   spelling to the other would pass. That is an OPEN residual, not a
+//!   harmless alias: a restore deleting or overwriting the link would reach
+//!   the sibling it shows (the hazard the name check exists for), and if the
+//!   backing is hard-linked both here (under the other spelling) and outside
+//!   the tree, unlinking the link would unlink the outside name. It needs a
+//!   volume formatted by an older Windows, a letter pair new to Unicode since
+//!   then, and an administrator-made bind link; Windows has no user-mode call
+//!   that compares with a volume's own `$UpCase`, so it stays open
+//!   (docs/HAZARDS.md W26). A pair the volume folds and the system does not
+//!   fails closed (refused);
 //! - the 8.3 alias (`RUNNER~1` for `runneradmin`, the CI runner's TEMP): the
 //!   link lists only the long name, so a name that is not the long name is
 //!   compared with the opened entry's short name
