@@ -91,9 +91,9 @@ pub(crate) fn cmd_materialize(
     let target = resolve_target(raw_target)?;
     let (parent_path, name) = split_target(&target, raw_target)?;
     refuse_unsafe_parent(&parent_path)?;
-    let store_root = std::fs::canonicalize(&store.paths.root)
+    let store_root = checkpoint_fs::ntfs::real_path(&store.paths.root)
         .unwrap_or_else(|_| lexical_resolve(&store.paths.root));
-    if target.starts_with(&store_root) {
+    if checkpoint_fs::ntfs::path_within(&target, &store_root) {
         return Err(refusal(
             "materialize/target-in-store",
             format!(
@@ -123,7 +123,8 @@ pub(crate) fn cmd_materialize(
     // with no link on the way: otherwise the tree would be placed somewhere
     // the path no longer names. Checked last, just before the rename.
     checkpoint_format::seam::pause_point("fresh-tree:staged-before-place");
-    let still = std::fs::canonicalize(&parent_path).ok().as_deref() == Some(parent_path.as_path())
+    let still = checkpoint_fs::ntfs::real_path(&parent_path)
+        .is_ok_and(|real| checkpoint_fs::ntfs::same_path(&real, &parent_path))
         && PlatformRootedDir::open(&parent_path)
             .map(|p| p.identity() == parent.identity())
             .unwrap_or(false);
@@ -167,6 +168,9 @@ fn resolve_target(raw: &str) -> Result<PathBuf, CliError> {
     };
     let lexical = lexical_resolve(&absolute);
     match (lexical.parent(), lexical.file_name()) {
+        // real-path: raw on purpose. The target is printed as resolved here
+        // (verbatim on Windows); every comparison with it goes through
+        // `checkpoint_fs::ntfs::{same_path, path_within}`.
         (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
             Ok(real) => Ok(real.join(name)),
             Err(err) => Err(refusal(

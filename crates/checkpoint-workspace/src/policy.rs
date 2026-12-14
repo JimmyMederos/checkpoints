@@ -320,6 +320,8 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
             candidate.display()
         ));
     }
+    // real-path: raw on purpose. `root_identity` hashes the canonical text a
+    // save recorded (verbatim on Windows); a plain form would hash otherwise.
     let canonical = std::fs::canonicalize(&candidate).ok();
     let matches = captured.is_some_and(|id| {
         id == root_identity(&candidate)
@@ -337,9 +339,10 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => a == b,
+    use checkpoint_fs::ntfs::{real_path, same_path};
+    same_path(a, b)
+        || match (real_path(a), real_path(b)) {
+            (Ok(a), Ok(b)) => same_path(&a, &b),
             _ => false,
         }
 }

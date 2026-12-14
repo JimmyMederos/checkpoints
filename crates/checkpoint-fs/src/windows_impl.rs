@@ -932,12 +932,7 @@ impl DirHandle for WinDir {
     }
 
     fn identity(&self) -> io::Result<HandleIdentity> {
-        // Volume serial + file index: the win32 witness shape (R2).
-        let info = file_information(self.raw())?;
-        Ok(HandleIdentity {
-            device: info.dwVolumeSerialNumber as u64,
-            inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-        })
+        identity::handle_identity(self.raw())
     }
 }
 

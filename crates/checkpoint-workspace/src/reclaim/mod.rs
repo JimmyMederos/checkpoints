@@ -188,9 +188,24 @@ fn new_op() -> Result<String, CheckpointError> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Where the store really is, for comparing with a tree's recorded path:
+/// resolved through the filesystem, in the plain form (on Windows,
+/// `canonicalize` alone answers `\\?\C:\...`, which no recorded path
+/// starts with, so a store inside the tree went unseen), else lexically.
+pub(crate) fn real_store(store: &Path) -> PathBuf {
+    checkpoint_fs::ntfs::real_path(store).unwrap_or_else(|_| checkpoint_fs::lexical_resolve(store))
+}
+
+/// The store's real path when it is `tree` or lies inside it (`tree` as
+/// the registry records it: real when it was recorded).
+pub(crate) fn store_inside(store: &Path, tree: &Path) -> Option<PathBuf> {
+    let real = real_store(store);
+    checkpoint_fs::ntfs::path_within(&real, tree).then_some(real)
+}
+
 fn paths_overlap_inside(tree: &Path, other: &str) -> bool {
     let other = Path::new(other);
-    other != tree && other.starts_with(tree)
+    !checkpoint_fs::ntfs::same_path(other, tree) && checkpoint_fs::ntfs::path_within(other, tree)
 }
 
 /// `ws/contains-workspace` when another live record (a `creating` one
@@ -484,9 +499,8 @@ pub fn plan(
     };
 
     // The store must not be inside what is about to be deleted.
-    let store_abs = checkpoint_fs::lexical_resolve(store);
-    let store_real = std::fs::canonicalize(store).unwrap_or(store_abs);
-    if store_real.starts_with(&tree) {
+    let store_real = real_store(store);
+    if store_inside(store, &tree).is_some() {
         blockers.push(Blocker::verdict(
             "ws/store-inside-tree",
             format!(
@@ -512,7 +526,7 @@ pub fn plan(
             !matches!(*p, ".git" | ".jj" | ".sl")
                 && Path::new(p).file_name().and_then(|n| n.to_str())
                     != Some(crate::registry::MARKER_FILE)
-                && !store_real.starts_with(tree.join(p))
+                && !checkpoint_fs::ntfs::path_within(&store_real, &tree.join(p))
         })
         .collect();
     if !nested.is_empty() {

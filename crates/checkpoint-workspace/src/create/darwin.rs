@@ -524,6 +524,7 @@ fn canonical(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
+        // real-path: macOS only.
         if let Ok(real) = std::fs::canonicalize(at) {
             return rest.iter().rev().fold(real, |whole, part| whole.join(part));
         }

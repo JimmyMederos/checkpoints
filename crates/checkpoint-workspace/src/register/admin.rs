@@ -542,7 +542,7 @@ pub(crate) fn branch_in_use(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Yes(None),
         Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    let canon = |p: &Path| checkpoint_fs::ntfs::real_path(p).ok();
     let ours = ours.and_then(canon);
     for entry in entries {
         let entry = match entry {
@@ -555,7 +555,9 @@ pub(crate) fn branch_in_use(
             Answer::No => continue,
             Answer::Unknown(why) => return Answer::Unknown(why),
         }
-        if ours.is_some() && canon(&path) == ours {
+        if ours.as_deref().is_some_and(|ours| {
+            canon(&path).is_some_and(|p| checkpoint_fs::ntfs::same_path(&p, ours))
+        }) {
             continue;
         }
         match gitio::read_head(&path.join("HEAD")) {

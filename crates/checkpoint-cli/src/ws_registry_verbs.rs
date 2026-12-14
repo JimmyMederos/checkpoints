@@ -76,8 +76,10 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
         .root
         .parent()
         .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"))
-        .and_then(|parent| std::fs::canonicalize(parent).ok());
-    if project_dir.is_some() && std::fs::canonicalize(&tree).ok() == project_dir {
+        .and_then(|parent| checkpoint_fs::ntfs::real_path(parent).ok());
+    let tree_real = checkpoint_fs::ntfs::real_path(&tree).ok();
+    if matches!((&project_dir, &tree_real), (Some(dir), Some(real)) if checkpoint_fs::ntfs::same_path(dir, real))
+    {
         return Err(refusal(
             "ws/adopt-project-root",
             format!(

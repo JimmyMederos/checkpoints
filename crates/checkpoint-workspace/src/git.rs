@@ -217,16 +217,15 @@ impl PreviewScratch {
         let git_dir =
             run(project, &["rev-parse", "--absolute-git-dir"]).map_err(|err| err.reason())?;
         let git_dir = std::path::PathBuf::from(crate::create::git_text(git_dir));
-        let parent = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|err| err.to_string())?;
+        let parent =
+            checkpoint_fs::ntfs::real_path(&std::env::temp_dir()).map_err(|err| err.to_string())?;
         for path in protected
             .iter()
             .copied()
             .chain([project, git_dir.as_path()])
         {
-            let path = path.canonicalize().map_err(|err| err.to_string())?;
-            if parent.starts_with(&path) {
+            let path = checkpoint_fs::ntfs::real_path(path).map_err(|err| err.to_string())?;
+            if checkpoint_fs::ntfs::path_within(&parent, &path) {
                 return Err(
                     "the system temp directory is inside the project, Git directory or store"
                         .to_string(),

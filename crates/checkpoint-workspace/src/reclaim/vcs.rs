@@ -255,7 +255,10 @@ fn count(root: &Path, args: &[&str]) -> Result<u64, String> {
         .map_err(|_| format!("git {} gave no number", args.join(" ")))
 }
 
-/// Resolve what git printed as a path (it may be relative to `root`).
+/// Resolve what git printed as a path (it may be relative to `root`), in
+/// the plain form [`checkpoint_fs::ntfs::real_path`] gives, so it compares
+/// with the tree's recorded path (git prints `C:/x`; `canonicalize` alone
+/// answers `\\?\C:\x`, and no comparison with a recorded path matched).
 fn resolved(root: &Path, printed: &str) -> PathBuf {
     let path = Path::new(printed);
     let joined = if path.is_absolute() {
@@ -263,7 +266,7 @@ fn resolved(root: &Path, printed: &str) -> PathBuf {
     } else {
         root.join(path)
     };
-    std::fs::canonicalize(&joined).unwrap_or(joined)
+    checkpoint_fs::ntfs::real_path(&joined).unwrap_or(joined)
 }
 
 /// Gather the facts about the tree at `root` (already canonical).
@@ -276,9 +279,11 @@ fn gitdir_inside_tree(root: &Path) -> Option<PathBuf> {
     }
     let text = std::fs::read_to_string(&dot_git).ok()?;
     let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let resolved = std::fs::canonicalize(root.join(target)).ok()?;
-    let root_real = std::fs::canonicalize(root).ok()?;
-    (resolved != root_real && resolved.starts_with(&root_real)).then_some(resolved)
+    let resolved = checkpoint_fs::ntfs::real_path(&root.join(target)).ok()?;
+    let root_real = checkpoint_fs::ntfs::real_path(root).ok()?;
+    (!checkpoint_fs::ntfs::same_path(&resolved, &root_real)
+        && checkpoint_fs::ntfs::path_within(&resolved, &root_real))
+    .then_some(resolved)
 }
 
 pub fn probe(root: &Path) -> VcsReclaim {
@@ -352,7 +357,8 @@ pub fn probe(root: &Path) -> VcsReclaim {
     let git_dir = resolved(root, git_dir);
     let common_dir = resolved(root, common_dir);
     let toplevel = resolved(root, toplevel);
-    if toplevel != root {
+    let root_real = checkpoint_fs::ntfs::real_path(root).unwrap_or_else(|_| root.to_path_buf());
+    if !checkpoint_fs::ntfs::same_path(&toplevel, &root_real) {
         return VcsReclaim::Unsupported {
             kind: "git (subdirectory)".to_string(),
             reason: format!(
@@ -362,12 +368,12 @@ pub fn probe(root: &Path) -> VcsReclaim {
             ),
         };
     }
-    let storage = if common_dir.starts_with(root) {
+    let storage = if checkpoint_fs::ntfs::path_within(&common_dir, &root_real) {
         Storage::InsideTree
     } else {
         Storage::Outside
     };
-    let linked = git_dir != common_dir;
+    let linked = !checkpoint_fs::ntfs::same_path(&git_dir, &common_dir);
 
     let unreadable = |what: &str, why: String| VcsReclaim::Unknown {
         reason: format!("{what}: {why}"),

@@ -299,7 +299,7 @@ impl LiveTreeAuthority {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if meta.dev() != identity.device || meta.ino() != identity.inode {
+            if meta.dev() != identity.device || u128::from(meta.ino()) != identity.inode {
                 return Err(std::io::Error::other(
                     "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
                 ));

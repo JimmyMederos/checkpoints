@@ -25,6 +25,9 @@
 //! mappings, which pairs everything NTFS pairs and, for a few code points
 //! (the Kelvin sign, dotless i, supplementary-plane letters), more.
 
+mod paths;
+pub use paths::{path_within, real_path, same_path};
+
 /// One code point's simple uppercase mapping: the mapping when it is a single
 /// code point, else the character itself (`ß` has only the full mapping `SS`,
 /// which is not a simple one, so it stays `ß`).

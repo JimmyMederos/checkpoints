@@ -1,0 +1,136 @@
+//! Paths compared as the filesystem compares them (docs/HAZARDS.md W29).
+//!
+//! Three comparisons read a path through `std::fs::canonicalize` and
+//! compared the answer, byte for byte, with a path the registry recorded. On
+//! Windows the answer is verbatim (`\\?\C:\...`), long-named and in the case
+//! found on disk, so it never equalled the recorded path:
+//!
+//! - A: the store inside the tree went unseen (reclaim would delete it);
+//! - B: every git tree read as a subdirectory of its own repository;
+//! - C: every restore to a tree's recorded path read as "the parent moved".
+//!
+//! Each place is reached through the system temp directory, as a command
+//! run from a shell would be: on the CI runner and on the test box its path
+//! holds an 8.3 alias (`RUNNER~1`), which `canonicalize` expands.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::reclaim::vcs::{probe, Storage, VcsReclaim};
+use crate::registry::canonical_tree;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ckpt-real-path-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Scratch(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The spellings of `path` a person could type: as given, and on Windows
+/// in upper and lower case too.
+fn spellings(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if cfg!(windows) {
+        let text = path.to_string_lossy();
+        out.push(PathBuf::from(text.to_uppercase()));
+        out.push(PathBuf::from(text.to_lowercase()));
+    }
+    out
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A.
+#[test]
+fn a_store_inside_the_tree_is_seen_however_its_path_is_spelled() {
+    let scratch = Scratch::new("store");
+    let typed = scratch.0.join("ws");
+    std::fs::create_dir_all(typed.join(".checkpoints")).unwrap();
+    let tree = canonical_tree(&typed).unwrap();
+    for spelled in spellings(&typed.join(".checkpoints")) {
+        assert!(
+            crate::reclaim::store_inside(&spelled, &tree).is_some(),
+            "{} inside {}",
+            spelled.display(),
+            tree.display()
+        );
+    }
+    std::fs::create_dir_all(scratch.0.join("elsewhere/.checkpoints")).unwrap();
+    assert_eq!(
+        crate::reclaim::store_inside(&scratch.0.join("elsewhere/.checkpoints"), &tree),
+        None
+    );
+}
+
+/// B: a standalone clone and a linked worktree, each at its recorded path.
+#[test]
+fn a_git_tree_is_its_own_top_level_and_its_storage_is_placed_right() {
+    let scratch = Scratch::new("git");
+    let repo = scratch.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let root = canonical_tree(&repo).unwrap();
+    match probe(&root) {
+        VcsReclaim::Git(facts) => {
+            assert_eq!(facts.storage, Storage::InsideTree, "{facts:?}");
+            assert!(!facts.linked, "{facts:?}");
+        }
+        other => panic!("{} read as {other:?}", root.display()),
+    }
+    git(&repo, &["worktree", "add", "-q", "--detach", "../linked"]);
+    let linked = canonical_tree(&scratch.0.join("linked")).unwrap();
+    match probe(&linked) {
+        VcsReclaim::Git(facts) => {
+            assert_eq!(facts.storage, Storage::Outside, "{facts:?}");
+            assert!(facts.linked, "{facts:?}");
+        }
+        other => panic!("{} read as {other:?}", linked.display()),
+    }
+}
+
+/// C: the real path of a recorded path is the recorded path itself, even
+/// when it is reached through an alias or in another case.
+#[test]
+fn a_recorded_path_leads_to_itself() {
+    let scratch = Scratch::new("restore");
+    let typed = scratch.0.join("parent");
+    std::fs::create_dir_all(&typed).unwrap();
+    let recorded = canonical_tree(&typed).unwrap().join("ws");
+    assert_eq!(crate::restore::real_path(&recorded), recorded);
+    for spelled in spellings(&typed.join("ws")) {
+        let real = crate::restore::real_path(&spelled);
+        assert!(
+            checkpoint_fs::ntfs::same_path(&real, &recorded),
+            "{} leads to {}, recorded {}",
+            spelled.display(),
+            real.display(),
+            recorded.display()
+        );
+    }
+}

@@ -101,7 +101,7 @@ fn meta_of_statx(stx: &rustix::fs::Statx) -> EntryMeta {
             mtime_ns: ns(stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec),
             ctime_ns: Some(ns(stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec)),
             birth_ns: has_btime.then(|| ns(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)),
-            inode: Some(stx.stx_ino),
+            inode: Some(u128::from(stx.stx_ino)),
             device: Some(rustix::fs::makedev(stx.stx_dev_major, stx.stx_dev_minor)),
             st_mode: Some(st_mode),
         }),
@@ -140,7 +140,7 @@ fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
             mtime_ns,
             ctime_ns: time(st.st_ctime, st.st_ctime_nsec),
             birth_ns: time(st.st_birthtime, st.st_birthtime_nsec),
-            inode: Some(st.st_ino),
+            inode: Some(u128::from(st.st_ino)),
             // `as`: the same conversion std's `MetadataExt::dev` makes, so
             // the two compare.
             device: Some(st.st_dev as u64),
@@ -853,7 +853,7 @@ impl DirHandle for StdDir {
         let md = self.file.metadata()?;
         Ok(HandleIdentity {
             device: md.dev(),
-            inode: md.ino(),
+            inode: u128::from(md.ino()),
         })
     }
 }

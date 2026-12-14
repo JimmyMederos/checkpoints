@@ -191,7 +191,7 @@ pub(super) fn acquire_store_root(
                 &parent_path.display().to_string(),
             )
         })?;
-        if (now.dev(), now.ino()) != (pinned_identity.device, pinned_identity.inode) {
+        if (now.dev(), u128::from(now.ino())) != (pinned_identity.device, pinned_identity.inode) {
             return Err(parent_swapped(root, &parent_path));
         }
     }

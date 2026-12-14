@@ -66,22 +66,30 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     } else {
         admin
     };
-    let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
-    let real = std::fs::canonicalize(&admin).ok()?;
-    if real.parent() != Some(worktrees.as_path()) || !real.is_dir() {
+    let worktrees = checkpoint_fs::ntfs::real_path(&common.join("worktrees")).ok()?;
+    let real = checkpoint_fs::ntfs::real_path(&admin).ok()?;
+    if !real
+        .parent()
+        .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
+        || !real.is_dir()
+    {
         return None;
     }
     let back = gitdir_of(&real)?;
     // The registration must name this very `.git` back (registrations
     // ckpt did not make are only read; its own are found by their lock).
-    (place_of(&back) == place_of(dotgit)).then_some(real)
+    let same_place = match (place_of(&back), place_of(dotgit)) {
+        (Some(a), Some(b)) => checkpoint_fs::ntfs::same_path(&a, &b),
+        (a, b) => a == b,
+    };
+    same_place.then_some(real)
 }
 
 /// Where `p` lies, for comparing paths: resolved lexically, its parent
 /// resolved through the filesystem (the leaf itself may be gone).
 pub(crate) fn place_of(p: &Path) -> Option<PathBuf> {
     let p = checkpoint_fs::lexical_resolve(p);
-    let parent = std::fs::canonicalize(p.parent()?).ok()?;
+    let parent = checkpoint_fs::ntfs::real_path(p.parent()?).ok()?;
     Some(parent.join(p.file_name()?))
 }
 
@@ -94,7 +102,7 @@ pub(crate) fn place_of(p: &Path) -> Option<PathBuf> {
 pub(crate) fn place_keys(p: &Path, ignorecase: bool) -> Vec<std::ffi::OsString> {
     let mut forms = vec![checkpoint_fs::lexical_resolve(p)];
     forms.extend(place_of(p));
-    forms.extend(std::fs::canonicalize(p).ok());
+    forms.extend(checkpoint_fs::ntfs::real_path(p).ok());
     forms
         .into_iter()
         .map(|f| {

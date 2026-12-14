@@ -29,6 +29,7 @@ pub(super) struct MountObservation {
 
 impl MountObservation {
     pub(super) fn start(root: &PlatformRootedDir, path: &Path) -> Result<Self, String> {
+        // real-path: macOS only; compared with the mount table's own paths.
         let canonical = std::fs::canonicalize(path).map_err(|e| os_code(&e))?;
         root.assert_path_binding(&canonical)
             .map_err(|e| e.code.to_string())?;

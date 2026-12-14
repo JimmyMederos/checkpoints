@@ -76,7 +76,7 @@ pub(crate) fn before_file_sync(file: &std::fs::File) -> io::Result<()> {
         let metadata = file.metadata()?;
         let identity = HandleIdentity {
             device: metadata.dev(),
-            inode: metadata.ino(),
+            inode: u128::from(metadata.ino()),
         };
         for hook in hooks {
             hook(identity, metadata.mode())?;

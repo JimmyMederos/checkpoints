@@ -11,6 +11,7 @@
 //!   the refusal carries the
 //!   already-measured announcement + assessment, never a reduced summary.
 
+use checkpoint_fs::ntfs::{path_within, real_path, same_path};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -519,9 +520,12 @@ fn save_root(
         .path
         .parent()
         .filter(|_| location.path.file_name().and_then(|n| n.to_str()) == Some(DEFAULT_STORE_DIR))
-        .and_then(|parent| std::fs::canonicalize(parent).ok());
-    let same_dir =
-        |tree: &Path| project_dir.is_some() && std::fs::canonicalize(tree).ok() == project_dir;
+        .and_then(|parent| real_path(parent).ok());
+    let same_dir = |tree: &Path| {
+        project_dir
+            .as_deref()
+            .is_some_and(|dir| real_path(tree).is_ok_and(|tree| same_path(&tree, dir)))
+    };
     let marked = found
         .and_then(|found| found.workspace_tree.clone())
         .or_else(|| {
@@ -623,17 +627,17 @@ fn registered_workspace(
     let listing = checkpoint_workspace::registry::Registry::open(&opened.root)
         .list()
         .ok()?;
-    let root = std::fs::canonicalize(root).ok();
+    let root = real_path(root).ok();
     let cwd = found
         .and(std::env::current_dir().ok())
-        .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+        .and_then(|cwd| real_path(&cwd).ok());
     listing.records.iter().find_map(|record| {
-        let tree = std::fs::canonicalize(&record.path).ok()?;
-        if Some(tree.as_path()) == project_dir {
+        let tree = real_path(Path::new(&record.path)).ok()?;
+        if project_dir.is_some_and(|dir| same_path(&tree, dir)) {
             return None;
         }
-        let is_root = root.as_deref() == Some(tree.as_path());
-        let inside = cwd.as_deref().is_some_and(|cwd| cwd.starts_with(&tree));
+        let is_root = root.as_deref().is_some_and(|root| same_path(root, &tree));
+        let inside = cwd.as_deref().is_some_and(|cwd| path_within(cwd, &tree));
         (is_root || inside).then_some(tree)
     })
 }

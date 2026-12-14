@@ -172,13 +172,14 @@ impl Registry {
             }
         }
         if allow_path {
-            let path = match std::fs::canonicalize(selector) {
-                Ok(canonical) => strip_verbatim(canonical),
-                Err(_) => checkpoint_fs::lexical_resolve(Path::new(selector)),
-            };
-            if let Some(text) = path.to_str() {
-                let mut matches: Vec<&Record> =
-                    listing.records.iter().filter(|r| r.path == text).collect();
+            let path = checkpoint_fs::ntfs::real_path(Path::new(selector))
+                .unwrap_or_else(|_| checkpoint_fs::lexical_resolve(Path::new(selector)));
+            if path.to_str().is_some() {
+                let mut matches: Vec<&Record> = listing
+                    .records
+                    .iter()
+                    .filter(|r| checkpoint_fs::ntfs::same_path(Path::new(&r.path), &path))
+                    .collect();
                 matches.sort_by_key(|r| is_history(&r.state));
                 if let Some(record) = matches.first() {
                     return Ok((*record).clone());
@@ -361,9 +362,8 @@ impl Registry {
         workspace_id: &str,
         nonce: &str,
     ) -> Result<Vec<u8>, CheckpointError> {
-        let store_real = std::fs::canonicalize(&self.store)
-            .map(strip_verbatim)
-            .unwrap_or_else(|_| self.store.clone());
+        let store_real =
+            checkpoint_fs::ntfs::real_path(&self.store).unwrap_or_else(|_| self.store.clone());
         Marker {
             workspace_id: workspace_id.to_string(),
             marker_nonce: nonce.to_string(),
@@ -672,10 +672,9 @@ impl Registry {
                 detail([("path", JsonValue::from(tree_text.as_str()))]),
             ));
         }
-        let store_real = std::fs::canonicalize(&self.store)
-            .map(strip_verbatim)
-            .unwrap_or_else(|_| self.store.clone());
-        if tree.starts_with(&store_real) {
+        let store_real =
+            checkpoint_fs::ntfs::real_path(&self.store).unwrap_or_else(|_| self.store.clone());
+        if checkpoint_fs::ntfs::path_within(&tree, &store_real) {
             return Err(refusal(
                 "ws/inside-store",
                 "a store's own directory cannot be registered as a workspace",

@@ -372,7 +372,8 @@ impl Run<'_> {
         }
         // The parent path still leads, with no link on the way, to the
         // directory held since the start: the record will name this path.
-        let still = std::fs::canonicalize(&parent_path).ok().as_deref() == Some(&parent_path)
+        let still = checkpoint_fs::ntfs::real_path(&parent_path)
+            .is_ok_and(|real| checkpoint_fs::ntfs::same_path(&real, &parent_path))
             && PlatformRootedDir::open(&parent_path)
                 .map(|p| p.identity() == parent.identity())
                 .unwrap_or(false);

@@ -148,13 +148,13 @@ pub(super) fn entry_stat(_meta: &std::fs::Metadata) -> index::EntryStat {
 #[cfg(unix)]
 pub(super) fn same_inode(
     meta: &std::fs::Metadata,
-    ino: u64,
+    ino: u128,
     size: u64,
     mtime: i128,
     ctime: i128,
 ) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.ino() == ino
+    u128::from(meta.ino()) == ino
         && meta.size() == size
         && i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()) == mtime
         && i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()) == ctime
@@ -163,7 +163,7 @@ pub(super) fn same_inode(
 #[cfg(not(unix))]
 pub(super) fn same_inode(
     _meta: &std::fs::Metadata,
-    _ino: u64,
+    _ino: u128,
     _size: u64,
     _mtime: i128,
     _ctime: i128,
@@ -213,7 +213,7 @@ pub(super) fn content_is(
         use std::os::unix::fs::MetadataExt;
         after
             == Some((
-                Some(before.ino()),
+                Some(u128::from(before.ino())),
                 i128::from(before.mtime()) * 1_000_000_000 + i128::from(before.mtime_nsec()),
                 Some(i128::from(before.ctime()) * 1_000_000_000 + i128::from(before.ctime_nsec())),
                 before.size(),

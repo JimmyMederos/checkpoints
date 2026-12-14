@@ -151,6 +151,8 @@ fn resolve_homes(raw: Vec<PathBuf>) -> Vec<Home> {
         if cfg!(windows) && !candidate.is_absolute() {
             continue;
         }
+        // real-path: raw on purpose. Discovery keeps the canonical spelling and
+        // compares both spellings itself (`windows_matches_any`, H182).
         match std::fs::canonicalize(&candidate) {
             Ok(real) => {
                 if real.is_dir() && !homes.iter().any(|home| home.path == real) {
@@ -201,13 +203,13 @@ fn windows_fallback_home(candidate: &Path) -> Option<PathBuf> {
 /// The identity of a directory. Used for Unix bind mount aliases and by
 /// the Windows fixture that verifies two spellings open different directories.
 #[cfg(any(not(windows), test))]
-fn identity(path: &Path) -> Option<(u64, u64)> {
+fn identity(path: &Path) -> Option<(u64, u128)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(path)
             .ok()
-            .map(|meta| (meta.dev(), meta.ino()))
+            .map(|meta| (meta.dev(), u128::from(meta.ino())))
     }
     #[cfg(not(unix))]
     {
@@ -420,6 +422,7 @@ pub(crate) fn search(start: &Path, homes: &[Home]) -> Result<Search, CliError> {
         let parent_canon = if home_parents.is_empty() && homes_with_parent.is_empty() {
             None
         } else {
+            // real-path: raw on purpose, compared by `windows_matches_any`.
             Some(std::fs::canonicalize(&parent).ok())
         };
         #[cfg(windows)]
@@ -444,6 +447,7 @@ pub(crate) fn search(start: &Path, homes: &[Home]) -> Result<Search, CliError> {
         #[cfg(windows)]
         if !homes_with_parent.is_empty() {
             let cur_canon = dir_canon
+                // real-path: raw on purpose, compared by `windows_matches_any`.
                 .get_or_insert_with(|| std::fs::canonicalize(&dir).ok())
                 .as_deref();
             if windows_matches_any(&dir, cur_canon, &homes_with_parent) {
@@ -473,6 +477,7 @@ pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[Home]) -> O
     #[cfg(windows)]
     let is_home = windows_holder_is_home(
         &found.holder,
+        // real-path: raw on purpose, compared by `windows_holder_is_home`.
         std::fs::canonicalize(&found.holder).ok().as_deref(),
         homes,
     );

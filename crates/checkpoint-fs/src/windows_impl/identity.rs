@@ -2,7 +2,7 @@
 //! itself (a link or junction is not followed).
 
 use super::{nt_open_reparse, Reparse, WinDir, FILE_OPEN, FILE_READ_ATTRIBUTES};
-use crate::backend::PublicationIdentity;
+use crate::backend::{HandleIdentity, PublicationIdentity};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -32,6 +32,19 @@ pub(super) fn id_info(handle: HANDLE) -> io::Result<FILE_ID_INFO> {
         return Err(io::Error::last_os_error());
     }
     Ok(info)
+}
+
+/// The witness of a live handle (R2): the 128-bit file id, which on NTFS is
+/// the 64-bit file index `GetFileInformationByHandle` reports (measured on
+/// C:, D: and E:), and the 32-bit volume serial, the low half of the 64-bit
+/// one (also measured), so identity strings recorded before (`device:inode`)
+/// still compare equal on NTFS.
+pub(super) fn handle_identity(handle: HANDLE) -> io::Result<HandleIdentity> {
+    let info = id_info(handle)?;
+    Ok(HandleIdentity {
+        device: u64::from(info.VolumeSerialNumber as u32),
+        inode: u128::from_le_bytes(info.FileId.Identifier),
+    })
 }
 
 /// Strong identity of one live Windows handle for publication verification.
