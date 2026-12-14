@@ -305,7 +305,11 @@ fn registered_root_of<'a>(real: &Path, roots: &'a [SyncRoot]) -> Option<&'a Sync
 /// answer (access denied, a provider not running, a buffer it wanted
 /// larger) is an error: the caller cannot tell, and refuses.
 fn sync_root_answer(dir: &File) -> io::Result<bool> {
-    let answer = filter_answer(dir);
+    filter_says(filter_answer(dir))
+}
+
+/// [`sync_root_answer`] for the filter's raw answer.
+fn filter_says(answer: i32) -> io::Result<bool> {
     match answer {
         0 => Ok(true),
         NOT_UNDER_SYNC_ROOT | NO_CLOUD_FILTER => Ok(false),
@@ -410,6 +414,31 @@ mod tests {
         );
         assert!(!sync_root_answer(&dir).unwrap());
         assert_eq!(cloud_sync(&dir).unwrap(), None);
+    }
+
+    /// Only two answers clear a folder; everything else is a sync root or
+    /// "cannot tell".
+    #[test]
+    fn only_not_a_sync_root_and_no_filter_clear_a_folder() {
+        assert!(filter_says(0).unwrap());
+        assert!(!filter_says(NOT_UNDER_SYNC_ROOT).unwrap());
+        assert!(!filter_says(NO_CLOUD_FILTER).unwrap());
+        // Access denied, the provider not running, a buffer too small, a
+        // path too long, more data, and the generic failure.
+        for answer in [
+            0x8007_0005_u32,
+            0x8007_016A,
+            0x8007_007A,
+            0x8007_00CE,
+            0x8007_00EA,
+            0x8000_4005,
+        ] {
+            let err = filter_says(answer as i32).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("{answer:#010x}")),
+                "{err}"
+            );
+        }
     }
 
     /// A folder at or under a registered root is in it, however either is
