@@ -177,7 +177,7 @@ fn plan_inner(
         };
         if plan.request.resume == Resume::Continue && plan.method == Method::Fast {
             let root = PlatformRootedDir::open(&plan.request.project_root)?;
-            let repo = GitRepo::open(&root, limits()).map_err(|e| {
+            let repo = GitRepo::open_following_alternates(&root, limits()).map_err(|e| {
                 fail(
                     "ws/new-resume-unreadable",
                     format!("the repository cannot be read to finish ({e})"),
@@ -246,7 +246,7 @@ fn plan_inner(
     let repo = match PlatformRootedDir::open(project)
         .map_err(|e| e.message)
         .and_then(|root| {
-            GitRepo::open(&root, limits()).map_err(|e| {
+            GitRepo::open_following_alternates(&root, limits()).map_err(|e| {
                 if e.reason == Reason::Sha256 {
                     "the repository uses SHA-256 object ids (extensions.objectFormat = sha256), \
                      which the in-process reader does not read"
@@ -644,34 +644,13 @@ pub(crate) fn manifest_for_checkout(
     manifest: &TreeManifest,
     umask: u32,
 ) -> Result<TreeManifest, CheckpointError> {
-    let entries = manifest
-        .entries()
-        .iter()
-        .map(|entry| match entry {
-            ManifestEntry::File {
-                path,
-                hash,
-                size,
-                mode,
-            } => ManifestEntry::File {
-                path: path.clone(),
-                hash: hash.clone(),
-                size: *size,
-                mode: Some(if mode.unwrap_or(0o644) & 0o111 != 0 {
-                    0o777 & !umask
-                } else {
-                    0o666 & !umask
-                }),
-            },
-            other => other.clone(),
+    Ok(manifest.with_file_modes(|mode| {
+        Some(if mode.unwrap_or(0o644) & 0o111 != 0 {
+            0o777 & !umask
+        } else {
+            0o666 & !umask
         })
-        .collect();
-    TreeManifest::new(
-        manifest.root_id().map(str::to_string),
-        Vec::new(),
-        None,
-        entries,
-    )
+    }))
 }
 
 /// What to say of `<parent>/<name>` when it is a `ws new` or `ws restore`

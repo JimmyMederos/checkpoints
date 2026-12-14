@@ -156,6 +156,10 @@ pub struct NewRequest {
     pub path: Option<PathBuf>,
     pub durability: Durability,
     pub threads: usize,
+    /// `threads` was asked for (`--threads`). Otherwise the fast path may
+    /// use more writers for a large tree ([`create::fast`]'s
+    /// `writer_threads`).
+    pub threads_explicit: bool,
     pub resume: Resume,
 }
 

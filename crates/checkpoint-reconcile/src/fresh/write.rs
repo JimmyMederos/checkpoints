@@ -121,6 +121,7 @@ where
         options.threads.max(1).min(units.len().max(1))
     };
     let gate = InFlight::new(options.bytes_in_flight);
+    let pacer = Pacer::new(options.commit_every);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let failure: Mutex<Option<(usize, CheckpointError)>> = Mutex::new(None);
@@ -163,6 +164,7 @@ where
                     options,
                     &gate,
                     sync_each,
+                    &pacer,
                     stat,
                 ) {
                     Ok(Written::File(bytes, meta)) => {
@@ -229,8 +231,53 @@ enum Written {
     Link,
 }
 
+/// Files at most this large are the ones [`Pacer`] syncs: the sync is for
+/// the journal, not for the file's data.
+const PACE_FILE_MAX: u64 = 64 * 1024;
+
+/// Hands out one sync of a small file per interval (see
+/// [`FreshOptions::commit_every`]), to whichever writer asks first once the
+/// interval has passed.
+struct Pacer {
+    every_ms: u64,
+    started: std::time::Instant,
+    /// Milliseconds since `started` at which the next sync is due.
+    due_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Pacer {
+    fn new(every: Option<std::time::Duration>) -> Pacer {
+        let every_ms = every.map_or(0, |d| d.as_millis().max(1) as u64);
+        Pacer {
+            every_ms,
+            started: std::time::Instant::now(),
+            due_ms: std::sync::atomic::AtomicU64::new(every_ms),
+        }
+    }
+
+    /// Whether this file (of `size` bytes) is to be synced now.
+    fn claim(&self, size: u64) -> bool {
+        if self.every_ms == 0 || size > PACE_FILE_MAX {
+            return false;
+        }
+        let now = self.started.elapsed().as_millis() as u64;
+        let due = self.due_ms.load(Ordering::Relaxed);
+        now >= due
+            && self
+                .due_ms
+                .compare_exchange(
+                    due,
+                    now + self.every_ms,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+}
+
 /// One creation: read, cap and re-hash the blob, then create the file at
 /// its final name; or create the link.
+#[allow(clippy::too_many_arguments)]
 fn write_one<D, S>(
     dir: &FreshDir<'_, D>,
     effect: &Effect,
@@ -238,6 +285,7 @@ fn write_one<D, S>(
     options: &FreshOptions,
     gate: &InFlight,
     sync_each: bool,
+    pacer: &Pacer,
     stat: bool,
 ) -> Result<Written, CheckpointError>
 where
@@ -286,6 +334,7 @@ where
                 return Err(size_mismatch(&hash, expected, bytes.len() as u64));
             }
             let mode = mode.filter(|_| options.mode_observable);
+            let sync_each = sync_each || pacer.claim(bytes.len() as u64);
             let meta = if stat {
                 Some(dir.write_file_at_stat(path, &bytes, mode, sync_each, options.mtime)?)
             } else {

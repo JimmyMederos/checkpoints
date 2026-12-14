@@ -241,6 +241,22 @@ impl GitRepo {
     /// store and ref store. Refuses repositories it does not fully understand
     /// (see [`Reason`]).
     pub fn open(tree: &PlatformRootedDir, limits: Limits) -> Result<GitRepo> {
+        Self::open_inner(tree, limits, false)
+    }
+
+    /// [`GitRepo::open`], also reading objects from the stores
+    /// `objects/info/alternates` names (absolute paths only, nested as deep
+    /// as git follows them) instead of refusing the repository.
+    /// Every object read is still verified against its id.
+    pub fn open_following_alternates(tree: &PlatformRootedDir, limits: Limits) -> Result<GitRepo> {
+        Self::open_inner(tree, limits, true)
+    }
+
+    fn open_inner(
+        tree: &PlatformRootedDir,
+        limits: Limits,
+        follow_alternates: bool,
+    ) -> Result<GitRepo> {
         let budget = Budget::new(&limits);
         let mut location_memory = budget.output();
         let work = Dir::from_tree(tree)?;
@@ -394,8 +410,8 @@ impl GitRepo {
         let Some(objects) = common.sub("objects")? else {
             return ct(Reason::NotARepository, "the git directory has no objects/");
         };
-        let odb = Odb::new(objects);
-        odb.check_shape(&budget)?;
+        let mut odb = Odb::new(objects);
+        odb.check_shape(follow_alternates, &budget)?;
 
         let repo = GitRepo {
             limits,

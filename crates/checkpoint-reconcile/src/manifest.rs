@@ -203,6 +203,38 @@ impl TreeManifest {
         })
     }
 
+    /// This manifest's entries, each file's mode replaced by `mode(old)`,
+    /// with its root id and no ignore patterns or scope. The paths are this
+    /// manifest's, already validated and indexed, so neither is done again.
+    pub fn with_file_modes(&self, mode: impl Fn(Option<u32>) -> Option<u32>) -> TreeManifest {
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                ManifestEntry::File {
+                    path,
+                    hash,
+                    size,
+                    mode: old,
+                } => ManifestEntry::File {
+                    path: path.clone(),
+                    hash: hash.clone(),
+                    size: *size,
+                    mode: mode(*old),
+                },
+                other => other.clone(),
+            })
+            .collect();
+        TreeManifest {
+            root_id: self.root_id.clone(),
+            ignore_patterns: Vec::new(),
+            scope: None,
+            resolved_selectors: None,
+            entries,
+            index: self.index.clone(),
+        }
+    }
+
     /// Build from a decoded FILES lane payload (`JsonValue`), re-running
     /// the codec's own decode validation so there is exactly one
     /// definition of "is this a files payload"

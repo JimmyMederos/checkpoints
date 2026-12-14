@@ -11,6 +11,8 @@
 # one that pays for any file git cannot trust by its stat):
 #
 #   git              git worktree add -b <branch> <dir> <rev>; git status
+#   git-parallel     git -c checkout.workers=0 worktree add ... (one checkout
+#                    worker per CPU: Git's fastest plain checkout); git status
 #   ckpt-cold        ckpt ws new <name> --rev <rev> into a brand-new store
 #                    (the import of the commit's tree is included); git status
 #   ckpt-warm        ckpt ws new <name> --rev <rev>, tree already imported;
@@ -37,6 +39,12 @@
 #
 # With BENCH_STRACE=1 it also retains `strace -f -c` syscall counts of one
 # warm `ckpt ws new` --no-sync and one synced, and of one `git worktree add`.
+#
+# BENCH_VARIANTS (space separated) selects variants, in this order, from
+# the full list below; the default runs all of them. BENCH_CLONE=shared clones
+# with `git clone --shared` (the clone borrows the source's objects through
+# objects/info/alternates, and the source is only read) instead of copying
+# every object, to measure repositories that use alternates.
 #
 # Requires Linux, Bash 4.4+, Git, Python 3 and GNU coreutils (plus strace
 # only when BENCH_STRACE=1).
@@ -122,21 +130,36 @@ sha256sum "$repo/scripts/bench-ws-new.sh" >"$scratch/driver.sha256"
   findmnt -T "$scratch" -o TARGET,SOURCE,FSTYPE,OPTIONS
   printf 'uptime_start=%s\n' "$(uptime)"
 } >"$scratch/metadata.txt"
-run git clone -q --no-local --no-checkout "$src_repo" "$scratch/src"
+all_variants=(git git-parallel cp-a ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm ckpt-incremental)
+read -r -a variants <<<"${BENCH_VARIANTS:-${all_variants[*]}}"
+for variant in "${variants[@]}"; do
+  [[ " ${all_variants[*]} " == *" $variant "* ]] || { echo "unknown variant: $variant" >&2; exit 1; }
+done
+printf 'variants=%s\nclone=%s\n' "${variants[*]}" "${BENCH_CLONE:-copy}" >>"$scratch/metadata.txt"
+case ${BENCH_CLONE:-copy} in
+  copy) run git clone -q --no-local --no-checkout "$src_repo" "$scratch/src" ;;
+  shared) run git clone -q --shared --no-checkout "$src_repo" "$scratch/src" ;;
+  *) echo "BENCH_CLONE must be copy or shared" >&2; exit 1 ;;
+esac
 src="$scratch/src"
 run git -C "$src" checkout -q --detach "$rev"
 commit=$(git -C "$src" rev-parse HEAD)
-old_rev=$(git -C "$src" rev-parse "${BENCH_OLD_REV:-$commit~20}")
+old_rev=-
+if [[ " ${variants[*]} " == *" ckpt-incremental"* ]]; then
+  old_rev=$(git -C "$src" rev-parse "${BENCH_OLD_REV:-$commit~20}")
+fi
 printf 'commit=%s\nold_commit=%s\n' "$commit" "$old_rev" >>"$scratch/metadata.txt"
 printf '/.checkpoints/\n/.ckptignore\n' >>"$src/.git/info/exclude"
 cd "$src"
 # cp-a reference: the commit's files, extracted once (untimed, not registered
 # with git), copied by `cp -a` each round.
-mkdir "$scratch/ref"
-run git archive -o "$scratch/ref.tar" "$commit"
-run tar -xf "$scratch/ref.tar" -C "$scratch/ref"
-rm -f "$scratch/ref.tar"
-printf 'ref_entries=%s\n' "$(find "$scratch/ref" ! -type d | wc -l)" >>"$scratch/metadata.txt"
+if [[ " ${variants[*]} " == *" cp-a "* ]]; then
+  mkdir "$scratch/ref"
+  run git archive -o "$scratch/ref.tar" "$commit"
+  run tar -xf "$scratch/ref.tar" -C "$scratch/ref"
+  rm -f "$scratch/ref.tar"
+  printf 'ref_entries=%s\n' "$(find "$scratch/ref" ! -type d | wc -l)" >>"$scratch/metadata.txt"
+fi
 printf 'round\tposition\tvariant\tmake_ms\tstatus_ms\tready_ms\tmake_log\tstatus_log\tload_before\tload_after\n' >"$scratch/samples.tsv"
 printf 'round\tvariant\tstage\tms\n' >"$scratch/stages.tsv"
 
@@ -153,7 +176,6 @@ discard() {
   done <<<"$branches"
   rm -f "$src/.checkpoints/workspaces/"ws-*.json
 }
-variants=(git cp-a ckpt-cold-no-sync ckpt-warm-no-sync ckpt-incremental-no-sync ckpt-cold ckpt-warm ckpt-incremental)
 n=0
 for ((round=0; round<=runs; round++)); do
   for ((position=0; position<${#variants[@]}; position++)); do
@@ -178,6 +200,8 @@ for ((round=0; round<=runs; round++)); do
     load_before=$(cut -d' ' -f1-3 /proc/loadavg)
     if [[ $variant == git ]]; then
       timed git worktree add -q -b "$name" "$out" "$commit"
+    elif [[ $variant == git-parallel ]]; then
+      timed git -c checkout.workers=0 worktree add -q -b "$name" "$out" "$commit"
     elif [[ $variant == cp-a ]]; then
       timed cp -a "$scratch/ref" "$out"
     else

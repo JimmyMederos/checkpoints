@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Faster `ws new` on large trees:** without `--threads`, a large tree gets
+  more writers (one per 64 MiB of content, up to 32 and the core count), and
+  on Linux the filesystem journal commits the new files as they are written,
+  so the syncs after the tree no longer wait for all of them at once.
+- **`ws new` keeps the fast path in repositories that borrow objects**
+  through `objects/info/alternates` (`git clone --shared`, `--reference`)
+  instead of falling back to a Git checkout.
+
 ## 0.1.0
 
 The first release. Linux is the main platform. Windows (NTFS) and macOS

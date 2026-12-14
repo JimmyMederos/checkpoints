@@ -191,6 +191,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         path: parsed.flag("path").map(PathBuf::from),
         durability: recycle_durability,
         threads,
+        threads_explicit: parsed.flag("threads").is_some(),
         resume,
     };
     let registry = Registry::open(&opened.root);

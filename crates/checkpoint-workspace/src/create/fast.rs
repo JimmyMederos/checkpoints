@@ -3,6 +3,41 @@
 
 use super::*;
 
+/// Content bytes per writer beyond the default number: every byte written
+/// is hashed as a git blob first (H146), so a large tree is bound by
+/// hashing, which more writers spread over more cores.
+const BYTES_PER_EXTRA_WRITER: u64 = 64 << 20;
+/// The most writers a large tree gets unasked.
+const MAX_SIZED_WRITERS: usize = 32;
+
+/// The writers for `manifest`: `--threads` when given; otherwise the
+/// default, plus one per [`BYTES_PER_EXTRA_WRITER`] of content, at most
+/// the machine's cores and [`MAX_SIZED_WRITERS`].
+fn writer_threads(request: &NewRequest, manifest: &TreeManifest) -> usize {
+    if request.threads_explicit {
+        return request.threads;
+    }
+    let bytes: u64 = manifest
+        .entries()
+        .iter()
+        .map(|e| match e {
+            ManifestEntry::File { size, .. } => size.unwrap_or(0),
+            ManifestEntry::Link { .. } => 0,
+        })
+        .sum();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let sized = request
+        .threads
+        .saturating_add((bytes / BYTES_PER_EXTRA_WRITER) as usize)
+        .min(cores)
+        .min(MAX_SIZED_WRITERS);
+    request.threads.max(sized)
+}
+
+/// How often the journal is made to commit while a tree is written
+/// ([`FreshOptions::commit_every`]).
+const COMMIT_EVERY_MS: u64 = 100;
+
 /// One index row to stat: path, git mode, blob id, the size written.
 pub(super) type StatRow = (Vec<u8>, u32, [u8; 20], Option<u64>);
 
@@ -388,8 +423,15 @@ pub(super) fn stage(
     let pinned = pinned_mtime(std::time::SystemTime::now());
     let options = FreshOptions {
         durability: run.plan.request.durability,
-        threads: run.plan.request.threads,
+        threads: writer_threads(&run.plan.request, &checkout),
         mtime: Some(pinned),
+        // The record, the registration and the marker are synced right
+        // after the tree is written: with the journal committed as the tree
+        // goes, the first of those syncs does not wait for the metadata of
+        // every new file at once (a whole second on a busy disk with a
+        // large tree). A synced tree's barrier covers everything anyway.
+        commit_every: (!durable && cfg!(target_os = "linux"))
+            .then(|| Duration::from_millis(COMMIT_EVERY_MS)),
         ..FreshOptions::default()
     };
     let sync_each = durable && !checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE;
