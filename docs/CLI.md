@@ -8,10 +8,12 @@ This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 commit, and exits 0, with no store needed. With `--json` it prints
 `{"version", "os", "arch", "commit"}`, where `commit` is `null` for a build
 that did not record one. Release builds record it. A build from a git
-checkout records the checkout's short commit, followed by `+dirty` when a
-tracked file differs from it; a build without git (a source tarball) records
-none. Setting `CKPT_BUILD_COMMIT` at build time overrides both (empty records
-none).
+checkout of this repository records the checkout's short commit, followed by
+`+dirty` when a source the binary is built from (the manifests, or a crate's
+`src`, `Cargo.toml` or `build.rs`) differs from it; a doc-only edit does not
+mark it. A build without git, or from a copy inside another repository (a
+source tarball, `cargo vendor`), records none. Setting `CKPT_BUILD_COMMIT` at
+build time overrides both (empty records none).
 
 ## Exit codes
 
@@ -65,7 +67,7 @@ On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc` and the reading commands (`heads`,
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes `ws status`, `ws list` with
-optional `--status`, `ws path
+optional `--status` and `--all`, `ws path
 <name|id>` and `ws release <name|id>` with optional `--undo`, a fresh unsynced `ws new`
 (no `--sync`, `--recycle`, `--continue` or `--abandon`) and `ws verify
 <name|id>` (`ws path`, `ws release` and `ws verify` select a workspace only by
@@ -745,7 +747,10 @@ A flag no verb reads is refused rather than ignored, so a misspelt
 command's own flag nearest the one typed, only when it is close (about one
 edit per three characters, or the same name but for dashes and case), plus a
 few names other tools use (`--base` for `--rev`); otherwise it only points to
-the command's options. `ckpt` with no command,
+the command's options. A flag that confirms a deletion or overwrite, overrides
+a safety check or refusal, or widens what a command acts on (`--yes`,
+`--force`, `--abort`, `--confirm-unusual`, `--accept-different-root`,
+`--purge-only`, ...) is never suggested, however close. `ckpt` with no command,
 `ckpt help` and `ckpt --help` print the usage and exit 0.
 
 ## Plain-text refusals (no `--json`)

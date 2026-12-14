@@ -352,7 +352,18 @@ fn imported_interrupted_workspace_reports_guidance_without_macos_recovery_comman
         row.state = state.into();
         write_record(&store, &row.workspace_id, &row.to_json());
         let before = listing(&store.join("workspaces"));
-        let text = ok(&scratch.0, &["ws", "list"]);
+        // Reclaimed and recycled records are counted, not listed, without
+        // --all; --all lists every state with its macOS guidance.
+        let plain = ok(&scratch.0, &["ws", "list"]);
+        let finished = matches!(state, "reclaimed" | "recycled");
+        assert_eq!(
+            plain.stdout.contains("1 finished workspace(s)"),
+            finished,
+            "{}",
+            plain.stdout
+        );
+        assert!(!plain.stdout.contains("ckpt ws"), "{}", plain.stdout);
+        let text = ok(&scratch.0, &["ws", "list", "--all"]);
         assert!(
             text.stdout
                 .contains("Workspace recovery is unavailable on macOS"),

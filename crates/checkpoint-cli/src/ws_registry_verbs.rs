@@ -455,8 +455,10 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
     ]))
 }
 
-/// A workspace whose tree is gone for good, its rescue or successor recorded:
-/// the text listing hides it unless `--all` (`--json` always lists it).
+/// A record the lifecycle is done with: reclaimed (the tree deleted, its
+/// rescue recorded) or recycled (the tree taken over by another workspace or,
+/// after an abandoned recycle, left on disk unregistered). The text listing
+/// counts it instead of listing it unless `--all`; `--json` always lists it.
 fn finished(record: &Record) -> bool {
     matches!(
         RecordState::parse(&record.state),
@@ -898,13 +900,26 @@ mod tests {
             };
             assert_eq!(row_health(&row), expected_json, "{state:?}");
 
-            let lines = list_lines(std::path::Path::new("/tmp/store"), &listing, &[row], true);
+            let store = std::path::Path::new("/tmp/store");
+            let lines = list_lines(store, &listing, std::slice::from_ref(&row), true);
             let expected_word = expected_json.to_ascii_uppercase();
             assert!(
                 lines[1].contains(&expected_word),
                 "{state:?}: expected {expected_word} in {:?}",
                 lines[1]
             );
+            // Without --all only reclaimed and recycled are hidden, and counted.
+            let short = list_lines(store, &listing, &[row], false);
+            let hidden = matches!(state, RecordState::Reclaimed | RecordState::Recycled);
+            if hidden {
+                assert_eq!(short.len(), 2, "{state:?}: {short:?}");
+                assert_eq!(
+                    short[1],
+                    "1 finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
+                );
+            } else {
+                assert_eq!(short, lines, "{state:?}");
+            }
         }
 
         let unknown = row_with_state("future-state", missing);

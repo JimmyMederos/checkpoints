@@ -17,7 +17,7 @@ containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
 (APFS, experimental) `init`, `save`, `load`, `restore-files`,
 `undo`, `redo`, `fork`, `delete`, `overwrite`, `gc`, the reading
-commands, `ws status`, `ws list` with optional `--status`, `ws path <name|id>`,
+commands, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name|id>`,
 `ws release` with optional `--undo`, fresh `ws new`, and `ws verify` run.
 Store writes and restore destinations require APFS. A project on exFAT can
 be saved to an APFS store. Other commands and workspace modes refuse with

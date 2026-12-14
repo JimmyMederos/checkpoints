@@ -7,13 +7,16 @@
   `--json` still lists every record. `ws reclaim` with nothing ignored says
   "nothing unsaved" instead of "0 files, 0 B NOT saved". The reclaim safety
   warning is one line naming what to do (stop writers first), what is not
-  proven, and where H76 and H101 are documented; the JSON `safety` fields are
-  unchanged.
+  proven, and where H76 and H101 are documented. The JSON `safety` object
+  keeps every field and value except `safety.warning`, which carries the new
+  text.
 - **`ckpt --version` names the commit for local builds too**: a build from a
-  git checkout records its short commit, with `+dirty` when a tracked file
-  differs. A build without git records none, as before.
+  git checkout of this repository records its short commit, with `+dirty`
+  when a source the binary is built from (manifests, `crates/*/src`) differs. A build without git records none, as before.
 - **Unknown flags get a suggestion** when one of the command's own flags is
-  close (`ws new --base` suggests `--rev`, `--revv` suggests `--rev`).
+  close (`ws new --base` suggests `--rev`, `--revv` suggests `--rev`). A flag
+  that confirms, overrides a safety check or widens what a command acts on
+  (`--yes`, `--force`, `--abort`, ...) is never suggested.
 
 - **Faster `ws new` on large trees:** without `--threads`, a large tree gets
   more writers (one per 64 MiB of content, up to 32 and the core count), and

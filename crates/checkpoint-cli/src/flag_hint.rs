@@ -8,6 +8,35 @@ use crate::args::ParsedArgs;
 /// job here. Offered only to a command that takes the target.
 const SYNONYMS: &[(&str, &str)] = &[("base", "rev")];
 
+/// Flags never offered as a guess, however close: each confirms a deletion or
+/// an overwrite, skips or overrides a safety check or refusal, widens what a
+/// command acts on, or runs something privileged (or, `--stale` on
+/// `ws list`, is a placeholder that refuses). A hint must not walk anyone
+/// across a gate: `--res` is not `--yes`, `--about` is not `--abort`. The
+/// refusal still points to the command's options.
+const NEVER_SUGGESTED: &[&str] = &[
+    "yes",
+    "force",
+    "abort",
+    "abandon",
+    "continue",
+    "escalate",
+    "confirm-unusual",
+    "accept-different-root",
+    "allow-unchanged",
+    "keep-branch",
+    "load",
+    "files-only",
+    "recycle",
+    "recycle-from",
+    "no-sync",
+    "sudo-scan",
+    "stale",
+    "move-back",
+    "purge-only",
+    "undo",
+];
+
 /// The command whose page lists the flags (`save`, `ws list`); `None` for a
 /// bare `ws`.
 pub(crate) fn command_name(parsed: &ParsedArgs) -> Option<String> {
@@ -32,12 +61,19 @@ pub(crate) fn hint(typed: &str, known: &[String], command: &str) -> String {
 /// the same name but for dashes, underscores and case, or the single nearest
 /// name within one edit per three typed characters (at least one): `--revv`
 /// is `--rev`, but `--stale` is not taken for `--store`. A tie suggests
-/// nothing.
+/// nothing; a flag listed twice is one flag; [`NEVER_SUGGESTED`] flags are
+/// never the answer.
 pub(crate) fn closest<'a>(
     typed: &str,
     known: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let known: Vec<&str> = known.into_iter().collect();
+    let mut known: Vec<&str> = known
+        .into_iter()
+        .filter(|flag| !NEVER_SUGGESTED.contains(flag))
+        .collect();
+    // The common flags can also be on a command's own list.
+    let mut seen = std::collections::HashSet::new();
+    known.retain(|flag| seen.insert(*flag));
     let lower = typed.to_ascii_lowercase();
     if let Some((_, target)) = SYNONYMS.iter().find(|(from, _)| *from == lower) {
         if let Some(flag) = known.iter().copied().find(|flag| flag == target) {
@@ -132,7 +168,6 @@ mod tests {
             ("dry_run", "dry-run"),
             ("Dry-Run", "dry-run"),
             ("detatch", "detach"),
-            ("recylce", "recycle"),
             ("thread", "threads"),
             ("brnach", "branch"),
         ] {
@@ -153,6 +188,39 @@ mod tests {
         assert_eq!(closest("base", ["json", "yes"]), None);
         // One edit from both: no guess.
         assert_eq!(closest("ab", ["aa", "bb"]), None);
+    }
+
+    #[test]
+    fn a_flag_listed_twice_is_not_a_tie() {
+        let save = ["store", "json", "help", "store", "message"];
+        assert_eq!(closest("stor", save), Some("store"));
+    }
+
+    #[test]
+    fn gates_are_never_guessed() {
+        for (typed, known) in [
+            ("res", &["yes", "dry-run", "json"][..]),
+            ("source", &["force", "json"]),
+            ("about", &["abort", "continue", "dry-run"]),
+            ("purge-all", &["purge-only", "stale", "yes"]),
+            ("accept-default-root", &["accept-different-root", "yes"]),
+            ("confirm-unusal", &["confirm-unusual"]),
+            ("recyle", &["recycle", "recycle-from"]),
+            ("stal", &["stale", "status"]),
+            ("YES", &["yes"]),
+            ("load", &["load"]),
+        ] {
+            assert_eq!(closest(typed, known.iter().copied()), None, "{typed}");
+        }
+        // Every name on the list is a real flag, so the list cannot rot.
+        let all: Vec<&str> = crate::args::TAKES_VALUE
+            .iter()
+            .chain(crate::args::BOOLEAN_FLAGS.iter())
+            .copied()
+            .collect();
+        for flag in NEVER_SUGGESTED {
+            assert!(all.contains(flag), "{flag}");
+        }
     }
 
     #[test]

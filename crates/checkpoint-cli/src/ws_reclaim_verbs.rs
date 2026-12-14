@@ -757,16 +757,18 @@ fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
             ),
         ));
     }
-    let ignored = info.map_or(0, |i| i.ignored_bytes);
+    // The plan's test: an ignored empty file is still something ignored.
+    let (ignored_files, ignored_bytes) =
+        info.map_or((0, 0), |i| (i.ignored_files, i.ignored_bytes));
     lines.push(row(
         "freed",
-        if ignored == 0 {
+        if ignored_files == 0 && ignored_bytes == 0 {
             format!("{} (none of it ignored)", bytes(report.bytes_freed as f64))
         } else {
             format!(
                 "{} ({} of it not saved: .ckptignore)",
                 bytes(report.bytes_freed as f64),
-                bytes(ignored as f64)
+                totals(ignored_files, ignored_bytes)
             )
         },
     ));
