@@ -1192,7 +1192,10 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   below, with an index `ws new` writes itself from the blob ids and the
   stat of every file it just wrote (taken on the file's own descriptor once
   it is written). `git status` right after is clean and
-  reads no file. No filter or hook of the repository runs. Every file carries
+  reads no file. No filter or hook of the repository runs. Files are written
+  on `--threads` writers; without it, the default (the machine's cores, at
+  most 8) grows by one writer per 64 MiB of the tree's content, up to 32 and
+  the number of cores, since every byte is hashed before it is written. Every file carries
   the last instant of the second before the write began as its modification
   time (so git's racy-clean rule never makes the first `git status` re-read
   the tree; HAZARDS.md H147).
@@ -1212,7 +1215,15 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   a repository the
   reader cannot read (a SHA-256 one, say), and a tree it cannot import.
   `text`, `text=auto`, `eol=lf`, `binary` and every attribute git does not use
-  for conversion keep the fast path. The output (`method`,
+  for conversion keep the fast path. A repository that borrows objects
+  through `objects/info/alternates` (`git clone --shared` or `--reference`)
+  keeps it too: the reader follows each absolute path there, and the stores
+  those name, as deep as git does (a relative or quoted entry, one holding a
+  carriage return, or `http-alternates`, is a repository the reader cannot
+  read). Its objects are verified like any other. The imported checkpoint
+  holds its own copy of the tree's file contents, but the workspace's git
+  still borrows from the same stores, and the next `ws new` reads the commit,
+  its trees and its links from them again. The output (`method`,
   `fallback_reason`) says which ran and why. On the fast path every blob is
   hashed as a git blob with collision-detecting SHA-1 before it is written
   and compared with the id the commit names for its path. A copy that fails
@@ -1255,7 +1266,11 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   program's unwritten data on the same disk: seconds on a busy shared disk,
   once over ten minutes. `--sync` runs that barrier over the staged tree
   before anything is published from it (both paths; `ws/new-not-durable`
-  when it fails). The record, the private registration, the `.git` file, the
+  when it fails). Without it, on Linux the fast path syncs one small file it
+  has just written every 100 ms while the tree is written: the filesystem's
+  journal then commits the new entries as they are made, and the syncs that
+  follow the tree do not wait for all of them at once. Nothing is promised of
+  those files or of the tree by it. The record, the private registration, the `.git` file, the
   marker, the `placing` sentinel and the parent directory after the rename
   are made durable in every mode. The record keeps whether the tree was
   synced (`create.tree_synced`) and the boot it was written in

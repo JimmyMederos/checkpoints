@@ -108,6 +108,54 @@ pub(crate) struct Odb {
     objects: Dir,
     packs: RefCell<Option<Rc<Charged<Vec<Pack>>>>>,
     cache: RefCell<Cache>,
+    /// The object stores `objects/info/alternates` names, nested ones
+    /// included, in git's search order (empty unless the repository was
+    /// opened to follow them). Each has no alternates of its own.
+    alternates: Vec<Odb>,
+}
+
+/// The deepest `info/alternates` git reads (the repository's own is depth
+/// 0; git's `link_alt_odb_entries` gives up past 5).
+const MAX_ALTERNATE_DEPTH: usize = 5;
+/// The most alternate object stores followed in all.
+const MAX_ALTERNATES: usize = 64;
+
+/// The entries of an `info/alternates` file as git's `parse_alternates`
+/// reads them: split on `\n` only, an empty entry or one starting with `#`
+/// skipped, nothing trimmed (a `\r` or a space is part of the path, and a
+/// line of spaces is a relative path to git).
+fn alternate_entries(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|c| *c == b'\n')
+        .filter(|entry| !entry.is_empty() && entry[0] != b'#')
+        .collect()
+}
+
+/// The path of an entry the reader follows: an absolute path, as `git clone
+/// --shared` and `--reference` write it. Anything git would read
+/// differently, or that names a path git would resolve against the store
+/// (relative, which includes a line of spaces), or quoted, or holding a
+/// `\r`, a NUL or bytes that are not UTF-8, is refused: git reads it.
+fn followed_entry(entry: &[u8]) -> Result<&str> {
+    let refuse = |why: &str| {
+        ct(
+            Reason::Alternates,
+            format!("objects/info/alternates names an entry {why}; git reads it"),
+        )
+    };
+    if entry.contains(&b'\r') || entry.contains(&0) {
+        return refuse("holding a carriage return or a NUL");
+    }
+    let Ok(text) = std::str::from_utf8(entry) else {
+        return refuse("that is not UTF-8");
+    };
+    if text.starts_with('"') {
+        return refuse("that is quoted");
+    }
+    if !std::path::Path::new(text).is_absolute() {
+        return refuse(&format!("{text:?}, which is not an absolute path"));
+    }
+    Ok(text)
 }
 
 impl Odb {
@@ -119,29 +167,88 @@ impl Odb {
                 map: HashMap::new(),
                 bytes: 0,
             }),
+            alternates: Vec::new(),
         }
     }
 
-    /// Refuse `objects/info/alternates` (and its http cousin) that name
-    /// anything; refuse promisor packs.
-    pub fn check_shape(&self, budget: &Budget) -> Result<()> {
-        for f in ["info/alternates", "info/http-alternates"] {
-            if let Some(b) = self.objects.read(f, 1 << 20, budget)? {
-                let useful = b
-                    .split(|c| *c == b'\n')
-                    .any(|l| !l.iter().all(u8::is_ascii_whitespace) && l.first() != Some(&b'#'));
-                if useful {
+    /// Refuse `objects/info/http-alternates` that names anything, and
+    /// promisor packs here or in any alternate. `objects/info/alternates`
+    /// is refused too unless `follow_alternates`; then every store it names
+    /// (an absolute path, as `git clone --shared` and `--reference` write
+    /// it; nested alternates followed as deep as git follows them) is
+    /// opened and searched after this one. Objects read from an alternate
+    /// are verified against their ids like any other.
+    pub fn check_shape(&mut self, follow_alternates: bool, budget: &Budget) -> Result<()> {
+        let mut seen = vec![self.objects.identity()?];
+        let mut found = Vec::new();
+        Self::shape_of(
+            &self.objects,
+            follow_alternates,
+            0,
+            &mut seen,
+            &mut found,
+            budget,
+        )?;
+        self.alternates = found;
+        Ok(())
+    }
+
+    fn shape_of(
+        objects: &Dir,
+        follow_alternates: bool,
+        depth: usize,
+        seen: &mut Vec<checkpoint_fs::HandleIdentity>,
+        found: &mut Vec<Odb>,
+        budget: &Budget,
+    ) -> Result<()> {
+        // Never followed (git reads it only for dumb-HTTP fetches): refused
+        // before anything it would sit beside is opened.
+        if let Some(b) = objects.read("info/http-alternates", 1 << 20, budget)? {
+            let useful = b
+                .split(|c| *c == b'\n')
+                .any(|l| !l.iter().all(u8::is_ascii_whitespace) && l.first() != Some(&b'#'));
+            if useful {
+                return ct(
+                    Reason::Alternates,
+                    "objects/info/http-alternates names another object store",
+                );
+            }
+        }
+        if let Some(b) = objects.read("info/alternates", 1 << 20, budget)? {
+            let entries = alternate_entries(&b);
+            if !entries.is_empty() {
+                if !follow_alternates {
                     return ct(
                         Reason::Alternates,
-                        format!("objects/{f} names another object store"),
+                        "objects/info/alternates names another object store",
+                    );
+                }
+                if depth > MAX_ALTERNATE_DEPTH {
+                    return ct(
+                        Reason::Alternates,
+                        "alternate object stores are nested deeper than git follows them",
                     );
                 }
             }
+            for entry in entries {
+                let dir = Dir::open_root(std::path::Path::new(followed_entry(entry)?))?;
+                let id = dir.identity()?;
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                if found.len() >= MAX_ALTERNATES {
+                    return ct(Reason::Alternates, "too many alternate object stores");
+                }
+                // This store first, then the ones it borrows from.
+                found.push(Odb::new(dir.reopen()?));
+                Self::shape_of(&dir, true, depth + 1, seen, found, budget)?;
+            }
         }
-        if let Some(entries) = self.objects.list("pack", MAX_PACKS as u64 * 8)? {
+        if let Some(entries) = objects.list("pack", MAX_PACKS as u64 * 8)? {
             if entries
                 .iter()
-                .any(|e| e.name.to_str().is_some_and(|n| n.ends_with(".promisor")))
+                .any(|e| e.name.as_encoded_bytes().ends_with(b".promisor"))
             {
                 return ct(Reason::PartialClone, "objects/pack holds a .promisor file");
             }
@@ -151,6 +258,18 @@ impl Odb {
 
     /// Whether the object exists (no hashing, no inflating).
     pub fn has(&self, oid: &Oid, budget: &Budget) -> Result<bool> {
+        if self.has_here(oid, budget)? {
+            return Ok(true);
+        }
+        for alternate in &self.alternates {
+            if alternate.has_here(oid, budget)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_here(&self, oid: &Oid, budget: &Budget) -> Result<bool> {
         for p in self.packs(budget)?.iter() {
             if p.find(oid)?.is_some() {
                 return Ok(true);
@@ -163,21 +282,30 @@ impl Odb {
         ))
     }
 
+    /// The object from this store alone (packs, then loose), unverified.
+    fn read_here(&self, oid: &Oid, budget: &Budget) -> Result<Option<Object>> {
+        let packs = self.packs(budget)?;
+        match self.locate(&packs, oid)? {
+            Some((pi, off)) => self.read_packed(&packs, pi, off, budget).map(Some),
+            None => self.read_loose(oid, budget),
+        }
+    }
+
     /// Read, inflate, resolve deltas and verify the hash.
     pub fn read(&self, oid: &Oid, budget: &Budget) -> Result<Object> {
         budget.tick()?;
-        let packs = self.packs(budget)?;
-        let obj = match self.locate(&packs, oid)? {
-            Some((pi, off)) => self.read_packed(&packs, pi, off, budget)?,
-            None => match self.read_loose(oid, budget)? {
-                Some(o) => o,
-                None => {
-                    return ct(
-                        Reason::MissingObject,
-                        format!("object {oid} does not exist"),
-                    )
-                }
-            },
+        let mut obj = self.read_here(oid, budget)?;
+        for alternate in &self.alternates {
+            if obj.is_some() {
+                break;
+            }
+            obj = alternate.read_here(oid, budget)?;
+        }
+        let Some(obj) = obj else {
+            return ct(
+                Reason::MissingObject,
+                format!("object {oid} does not exist"),
+            );
         };
         let got = hash_object(obj.kind.name(), &obj.data)?;
         if got != *oid {

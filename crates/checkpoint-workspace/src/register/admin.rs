@@ -102,15 +102,52 @@ fn fail(what: &str, path: &Path, e: impl std::fmt::Display) -> String {
 }
 
 fn write_file(path: &Path, text: &[u8]) -> Result<(), String> {
+    let file = write_file_unsynced(path, text)?;
+    file.sync_all().map_err(|e| fail("writing", path, e))
+}
+
+/// Create `path` (never replacing anything) holding `text`, not yet synced:
+/// the open file, for [`sync_all_of`].
+fn write_file_unsynced(path: &Path, text: &[u8]) -> Result<std::fs::File, String> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| fail("creating", path, e))?;
-    file.write_all(text)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| fail("writing", path, e))
+    file.write_all(text).map_err(|e| fail("writing", path, e))?;
+    Ok(file)
+}
+
+/// Sync every file, all at once: a journaling filesystem commits them
+/// together instead of once each. Every one is synced (or this fails)
+/// before it returns.
+fn sync_all_of(files: Vec<(std::path::PathBuf, std::fs::File)>) -> Result<(), String> {
+    let sync = |(path, file): &(std::path::PathBuf, std::fs::File)| {
+        file.sync_all().map_err(|e| fail("writing", path, e))
+    };
+    let Some((last, others)) = files.split_last() else {
+        return Ok(());
+    };
+    std::thread::scope(|scope| {
+        let synced: Vec<_> = others
+            .iter()
+            .map(|f| scope.spawn(move || sync(f)))
+            .collect();
+        // One on this thread; every result is waited for before any is
+        // answered.
+        let here = sync(last);
+        synced
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("a sync thread panicked".to_string()))
+            })
+            .chain(std::iter::once(here))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<(), String>>()
+    })
 }
 
 fn sync_dir(path: &Path) {
@@ -171,29 +208,35 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     let staging = b.private.parent().expect("P has a parent");
     std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
     std::fs::create_dir(b.private).map_err(|e| fail("creating", b.private, e))?;
-    write_file(&b.private.join("commondir"), b"../..\n")?;
-    write_file(
-        &b.private.join("gitdir"),
+    // Written first, then synced together (each before P's directory).
+    let mut written = Vec::new();
+    let mut write = |name: &str, text: &[u8]| -> Result<(), String> {
+        let path = b.private.join(name);
+        let file = write_file_unsynced(&path, text)?;
+        written.push((path, file));
+        Ok(())
+    };
+    write("commondir", b"../..\n")?;
+    write(
+        "gitdir",
         format!("{}\n", git_path_text(&b.target.join(".git"))).as_bytes(),
     )?;
-    write_file(&b.private.join("HEAD"), b.head.text().as_bytes())?;
-    write_file(
-        &b.private.join("locked"),
-        format!("{}\n", b.lock).as_bytes(),
-    )?;
+    write("HEAD", b.head.text().as_bytes())?;
+    write("locked", format!("{}\n", b.lock).as_bytes())?;
+    if let Some(bytes) = b.index {
+        write("index", bytes)?;
+    }
+    sync_all_of(written)?;
     if let Some(source) = &b.worktree_config {
         copy_worktree_config(source, &b.private.join("config.worktree"))?;
     }
-    match b.index {
-        Some(bytes) => write_file(&b.private.join("index"), bytes)?,
-        None => {
-            gitio::write(
-                b.common,
-                &[],
-                Some(&b.private.join("index")),
-                &["read-tree", b.commit],
-            )?;
-        }
+    if b.index.is_none() {
+        gitio::write(
+            b.common,
+            &[],
+            Some(&b.private.join("index")),
+            &["read-tree", b.commit],
+        )?;
     }
     // P's own entries are durable before it can be published. Its name in
     // `ckpt-staging` need not be: P is private until [`publish`] renames it

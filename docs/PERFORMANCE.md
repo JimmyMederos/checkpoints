@@ -16,8 +16,9 @@ older `restore-files --root <empty dir>`. It reports the median and minimum of
 command, so a synced variant pays only for its own writes.
 
 `scripts/bench-ws-new.sh <git repo> [runs] [rev]` compares a ready agent
-workspace: `git worktree add -b` then the first `git status --porcelain`,
-against `ckpt ws new` (cold: into a fresh store, the import of the commit's
+workspace: `git worktree add -b` (and `git -c checkout.workers=0 worktree
+add`, Git's fastest plain checkout, one worker per core) then the first
+`git status --porcelain`, against `ckpt ws new` (cold: into a fresh store, the import of the commit's
 tree included; warm: the tree already imported) then the same `git status`,
 each synced and `--no-sync`, under `nice`, with HOME in the scratch directory
 for both tools. It fails a run whose tree is not clean or that did not take
@@ -26,7 +27,10 @@ minimum and maximum. A `cp -a` arm copies an extracted tree of the same commit
 (no status): a one-thread copy reference for the filesystem, not a lower bound. ckpt runs with `--json`, so each
 run's `elapsed_ms` steps are kept in `stages.tsv` and summarized by median.
 `BENCH_STRACE=1` adds `strace -f -c` counts of one warm `ws new` (`--no-sync`
-and synced) and one `git worktree add`. Results from one machine are in
+and synced) and one `git worktree add`. `BENCH_VARIANTS` runs a subset (for a
+large tree, say `"git-parallel ckpt-cold-no-sync ckpt-warm-no-sync"`), and
+`BENCH_CLONE=shared` clones with `git clone --shared` to measure a repository
+that borrows its objects through `objects/info/alternates`. Results from one machine are in
 [bench/](bench/).
 
 `scripts/bench-ws-recycle.sh <git repo> <old rev> <new rev>` measures the

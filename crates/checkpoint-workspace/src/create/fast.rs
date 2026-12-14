@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// Content bytes per writer beyond the default number: every byte written
+/// is hashed as a git blob first (H146), so a large tree is bound by
+/// hashing, which more writers spread over more cores.
+const BYTES_PER_EXTRA_WRITER: u64 = 64 << 20;
+/// The most writers a large tree gets unasked.
+const MAX_SIZED_WRITERS: usize = 32;
+
+/// The writers for `manifest`: `--threads` when given; otherwise the
+/// default, plus one per [`BYTES_PER_EXTRA_WRITER`] of content, at most
+/// the machine's cores and [`MAX_SIZED_WRITERS`].
+fn writer_threads(request: &NewRequest, manifest: &TreeManifest) -> usize {
+    if request.threads_explicit {
+        return request.threads;
+    }
+    // The sizes may come from a damaged cache: never overflow on them.
+    let bytes = manifest.entries().iter().fold(0u64, |total, e| match e {
+        ManifestEntry::File { size, .. } => total.saturating_add(size.unwrap_or(0)),
+        ManifestEntry::Link { .. } => total,
+    });
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    sized_writers(request.threads, bytes, cores)
+}
+
+/// `default` writers plus one per [`BYTES_PER_EXTRA_WRITER`] of `bytes`, at
+/// most `cores` and [`MAX_SIZED_WRITERS`], never fewer than `default`.
+fn sized_writers(default: usize, bytes: u64, cores: usize) -> usize {
+    let extra = usize::try_from(bytes / BYTES_PER_EXTRA_WRITER).unwrap_or(usize::MAX);
+    let sized = default
+        .saturating_add(extra)
+        .min(cores)
+        .min(MAX_SIZED_WRITERS);
+    default.max(sized)
+}
+
+/// How often the journal is made to commit while a tree is written
+/// ([`FreshOptions::commit_every`]).
+const COMMIT_EVERY_MS: u64 = 100;
+
 /// One index row to stat: path, git mode, blob id, the size written.
 pub(super) type StatRow = (Vec<u8>, u32, [u8; 20], Option<u64>);
 
@@ -388,8 +426,15 @@ pub(super) fn stage(
     let pinned = pinned_mtime(std::time::SystemTime::now());
     let options = FreshOptions {
         durability: run.plan.request.durability,
-        threads: run.plan.request.threads,
+        threads: writer_threads(&run.plan.request, &checkout),
         mtime: Some(pinned),
+        // The record, the registration and the marker are synced right
+        // after the tree is written: with the journal committed as the tree
+        // goes, the first of those syncs does not wait for the metadata of
+        // every new file at once (a whole second on a busy disk with a
+        // large tree). A synced tree's barrier covers everything anyway.
+        commit_every: (!durable && cfg!(target_os = "linux"))
+            .then(|| Duration::from_millis(COMMIT_EVERY_MS)),
         ..FreshOptions::default()
     };
     let sync_each = durable && !checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE;
@@ -606,4 +651,28 @@ pub(super) fn pinned_mtime(now: std::time::SystemTime) -> std::time::SystemTime 
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     std::time::UNIX_EPOCH + Duration::from_secs(secs) - Duration::from_nanos(1)
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    #[test]
+    fn writers_grow_with_the_tree_within_the_cores_and_the_cap() {
+        const MIB: u64 = 1 << 20;
+        // A small tree keeps the default.
+        assert_eq!(sized_writers(8, 13 * MIB, 48), 8);
+        assert_eq!(sized_writers(8, 63 * MIB, 48), 8);
+        // One more per 64 MiB.
+        assert_eq!(sized_writers(8, 64 * MIB, 48), 9);
+        assert_eq!(sized_writers(8, 640 * MIB, 48), 18);
+        // At most the cap, and the cores.
+        assert_eq!(sized_writers(8, 1536 * MIB, 48), MAX_SIZED_WRITERS);
+        assert_eq!(sized_writers(8, 1536 * MIB, 12), 12);
+        // Never fewer than the default, even on fewer cores.
+        assert_eq!(sized_writers(8, 1536 * MIB, 4), 8);
+        // Sizes no store holds do not overflow.
+        assert_eq!(sized_writers(8, u64::MAX, 48), MAX_SIZED_WRITERS);
+        assert_eq!(sized_writers(usize::MAX, u64::MAX, 48), usize::MAX);
+    }
 }

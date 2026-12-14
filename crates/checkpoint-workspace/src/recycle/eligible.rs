@@ -294,7 +294,9 @@ pub(super) fn drift_of(
     new_rows: &HashMap<&str, (u32, Oid)>,
     new_tree: &GitTree,
 ) -> Option<u64> {
-    let head = crate::git_metadata::head(tree)?;
+    // The repository `repo` was opened following alternates (`ws new`'s
+    // reader); the tree's HEAD is read the same way.
+    let head = crate::git_metadata::head_following_alternates(tree)?;
     let oid = Oid::from_hex(head.as_bytes())?;
     let TreeVerdict::Ok(old) = import::read_tree(repo, oid).ok()? else {
         return None;
