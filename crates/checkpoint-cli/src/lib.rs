@@ -43,6 +43,7 @@ mod diff_verb;
 mod discover;
 pub mod emit;
 mod file_verbs;
+mod flag_hint;
 mod gc_verb;
 mod head_verbs;
 mod heads_view;

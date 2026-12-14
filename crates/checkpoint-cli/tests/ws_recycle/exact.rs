@@ -91,7 +91,7 @@ fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
     let marker = fs::read_to_string(ws.join(".checkpoint-workspace")).unwrap();
     assert!(marker.contains(text(&new, &["workspace_id"])), "{marker}");
     // ws list shows both for what they are.
-    let out = ck(&w, &["ws", "list"]);
+    let out = ck(&w, &["ws", "list", "--all"]);
     assert!(out.stdout.contains("RECYCLED"), "{}", out.stdout);
     // ws status of the new one is clean of anything unsaved but its own.
     let out = ck(&w, &["ws", "path", "agent-2"]);

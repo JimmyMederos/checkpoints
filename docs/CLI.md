@@ -7,7 +7,11 @@ This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 <arch>)`, or `ckpt <version> (<os> <arch>)` for a build that recorded no
 commit, and exits 0, with no store needed. With `--json` it prints
 `{"version", "os", "arch", "commit"}`, where `commit` is `null` for a build
-that did not record one. Release builds record it.
+that did not record one. Release builds record it. A build from a git
+checkout records the checkout's short commit, followed by `+dirty` when a
+tracked file differs from it; a build without git (a source tarball) records
+none. Setting `CKPT_BUILD_COMMIT` at build time overrides both (empty records
+none).
 
 ## Exit codes
 
@@ -586,7 +590,11 @@ an additive `safety` object: `availability: "experimental"`,
 `residual_hazards` (`["H76"]`).
 A plan's `verdict: "ok"` means its implemented checks found no blocker; it is
 not certification of quiescence or absence of these hazards. Human plans carry
-the same warning. No bypass or new deletion authority is introduced.
+the same warning, in one line: `EXPERIMENTAL: stop programs writing in the tree
+first. A write that lands during the delete can be lost, and neither --dry-run
+nor the rescue proves none will (H76, H101 in docs/HAZARDS.md).` The JSON
+`safety.warning` holds the same text. No bypass or new deletion authority is
+introduced.
 
 `ckpt --help` lists the commands. `ckpt help <command>` and `ckpt <command> --help`
 print a command's page (usage, flags, examples); `ckpt help ws` describes the
@@ -691,11 +699,18 @@ REFUSED [cli/unknown-command] unknown command: bogus
 hint: run `ckpt --help` to list the commands
 $ ckpt load main --dryrun --yes
 REFUSED [cli/unknown-flag] unknown flag: --dryrun
-hint: did you mean --dry-run? (`ckpt --help` lists the flags)
+hint: did you mean --dry-run? (`ckpt load --help` lists its options)
+$ ckpt ws new agent-2 --base origin/main
+REFUSED [cli/unknown-flag] unknown flag: --base
+hint: did you mean --rev? (`ckpt ws new --help` lists its options)
 ```
 
 A flag no verb reads is refused rather than ignored, so a misspelt
-`--dry-run` can never turn a preview into a real run. `ckpt` with no command,
+`--dry-run` can never turn a preview into a real run. The hint suggests the
+command's own flag nearest the one typed, only when it is close (about one
+edit per three characters, or the same name but for dashes and case), plus a
+few names other tools use (`--base` for `--rev`); otherwise it only points to
+the command's options. `ckpt` with no command,
 `ckpt help` and `ckpt --help` print the usage and exit 0.
 
 ## Plain-text refusals (no `--json`)
@@ -780,6 +795,12 @@ esac
 ```
 
 ## Workspace listing: `ws list --json`
+
+The text listing hides finished workspaces (`reclaimed` and `recycled`) and
+ends with one line counting them (`9 finished workspace(s) (reclaimed or
+recycled) hidden; --all shows them`); `--all` lists them too. The header still
+counts every record. `--json` always lists every record, with or without
+`--all`.
 
 Each entry in `workspaces` carries `state` (the recorded lifecycle state),
 `live` (`path` and `marker` liveness at the recorded path), and `health` (the

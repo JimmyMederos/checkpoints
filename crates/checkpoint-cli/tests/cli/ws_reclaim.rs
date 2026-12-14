@@ -17,6 +17,8 @@ use super::ws_sandbox::{
     dirty, files_under, get, git, git_available, int, json, repo, text, with_origin, write, Sandbox,
 };
 
+#[path = "ws_reclaim/quiet_output.rs"]
+mod quiet_output;
 #[path = "ws_reclaim/store_advice.rs"]
 mod store_advice;
 
@@ -204,8 +206,8 @@ fn dry_run_text_leads_with_the_consequence_and_changes_nothing() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     for want in [
         "ws reclaim plan for alpha",
-        "EXPERIMENTAL legacy reclaim",
-        "H101 (accepted: only a hostile same-user process reaches it)",
+        "EXPERIMENTAL: stop programs writing in the tree first",
+        "(H76, H101 in docs/HAZARDS.md)",
         "the first checkpoint on head",
         "3 files, 43 B saved",
         "2 files, 244.1 KiB NOT saved (.ckptignore)",
@@ -385,7 +387,7 @@ fn list_shows_a_reclaimed_workspace_distinctly_with_its_rescue_and_bytes_freed()
     let beta = rows.iter().find(|r| text(r, &["name"]) == "beta").unwrap();
     assert_eq!(text(beta, &["health"]), "ok");
 
-    let human = sb.ckpt(&["ws", "list", "--status"]);
+    let human = sb.ckpt(&["ws", "list", "--status", "--all"]);
     assert_eq!(human.code, 0, "{}", human.stderr);
     assert!(human.stdout.contains("RECLAIMED"), "{}", human.stdout);
     assert!(

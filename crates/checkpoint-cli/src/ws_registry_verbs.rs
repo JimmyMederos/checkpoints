@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! ckpt ws adopt [<path>] [--name <name>] [--store <dir>] [--json]
-//! ckpt ws list  [--status] [--store <dir>] [--json]
+//! ckpt ws list  [--status] [--all] [--store <dir>] [--json]
 //! ```
 //!
 //! The store is `--store`, else the workspace marker's, else the nearest; it
@@ -332,7 +332,7 @@ pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     emit(
         parsed,
         &list_json(&opened.root, &listing, &rows),
-        &list_lines(&opened.root, &listing, &rows),
+        &list_lines(&opened.root, &listing, &rows, parsed.flag_bool("all")),
         stdout,
     )?;
     Ok(if cannot_tell { 3 } else { 0 })
@@ -455,12 +455,30 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
     ]))
 }
 
-fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<String> {
+/// A workspace whose tree is gone for good, its rescue or successor recorded:
+/// the text listing hides it unless `--all` (`--json` always lists it).
+fn finished(record: &Record) -> bool {
+    matches!(
+        RecordState::parse(&record.state),
+        Some(RecordState::Reclaimed | RecordState::Recycled)
+    )
+}
+
+fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: bool) -> Vec<String> {
     let mut lines = vec![format!(
         "{} workspace(s) registered in {}",
         rows.len(),
         store.display()
     )];
+    let hidden = if all {
+        0
+    } else {
+        rows.iter().filter(|row| finished(&row.record)).count()
+    };
+    let rows: Vec<&Row> = rows
+        .iter()
+        .filter(|row| all || !finished(&row.record))
+        .collect();
     let name_width = rows
         .iter()
         .map(|r| r.record.name.chars().count())
@@ -585,6 +603,11 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
     }
     for d in &listing.damaged {
         lines.push(format!("  DAMAGED {}: {}", d.file, d.reason));
+    }
+    if hidden > 0 {
+        lines.push(format!(
+            "{hidden} finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
+        ));
     }
     lines
 }
@@ -875,7 +898,7 @@ mod tests {
             };
             assert_eq!(row_health(&row), expected_json, "{state:?}");
 
-            let lines = list_lines(std::path::Path::new("/tmp/store"), &listing, &[row]);
+            let lines = list_lines(std::path::Path::new("/tmp/store"), &listing, &[row], true);
             let expected_word = expected_json.to_ascii_uppercase();
             assert!(
                 lines[1].contains(&expected_word),

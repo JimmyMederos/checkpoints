@@ -10,8 +10,9 @@ use checkpoint_format::{JsonObject, JsonValue};
 /// The release version, from the workspace manifest.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The commit the binary was built from, when the build named one (release
-/// builds set `CKPT_BUILD_COMMIT`; a local `cargo build` does not).
+/// The commit the binary was built from, when the build named one: release
+/// builds set `CKPT_BUILD_COMMIT`; otherwise `build.rs` records the checkout's
+/// short commit (`+dirty` when a tracked file differs), or nothing without git.
 pub(crate) const BUILD_COMMIT: Option<&str> = option_env!("CKPT_BUILD_COMMIT");
 
 /// `Some(exit code)` when `argv` asks for the version, alone or with
