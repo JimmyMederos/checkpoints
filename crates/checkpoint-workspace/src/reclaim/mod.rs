@@ -87,8 +87,11 @@ pub const TRASH_DIR: &str = ".ckpt-trash";
 pub const RECLAIM_SCHEMA: i64 = 1;
 
 /// Availability is not a concurrency guarantee. Kept in machine receipts as
-/// well as human plans so embeddings cannot confuse this executor with the broker.
-pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H101 (accepted: only a hostile same-user process reaches it) and H76 have documented residual limits. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
+/// well as human plans so embeddings cannot confuse this executor with the
+/// protected broker (archived, not on main; the JSON still says
+/// `implementation: "legacy"`). One line: what to do, what is not proven, and
+/// where the residuals are written down (docs/HAZARDS.md H76, H101).
+pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL: stop programs writing in the tree first. A write that lands during the delete can be lost, and neither --dry-run nor the rescue proves none will (H76, H101 in docs/HAZARDS.md).";
 
 pub fn legacy_safety() -> JsonValue {
     JsonValue::Object(JsonObject::from([

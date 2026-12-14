@@ -697,10 +697,11 @@ tree.",
         name: "ws list",
         group: Group::Workspaces,
         summary: "every registered workspace, with a health check",
-        usage: &["ckpt ws list [--status] [--store <dir>] [--json]"],
+        usage: &["ckpt ws list [--status] [--all] [--store <dir>] [--json]"],
         about: workspace::LIST_ABOUT,
         flags: &[
             ("--status", "include each tree's full status"),
+            ("--all", "also list reclaimed and recycled workspaces"),
             ("--stale", "not available yet"),
         ],
         exit: "3 when a registry file was unreadable or a status could not be completed.",
@@ -1057,13 +1058,8 @@ fn flag_names(left: &str) -> Vec<String> {
 pub(crate) fn reject_flags_the_command_does_not_take(
     parsed: &crate::args::ParsedArgs,
 ) -> Result<bool, CliError> {
-    let name = if parsed.command == "ws" {
-        match parsed.positional.first() {
-            Some(sub) => format!("ws {sub}"),
-            None => return Ok(false),
-        }
-    } else {
-        parsed.command.clone()
+    let Some(name) = crate::flag_hint::command_name(parsed) else {
+        return Ok(false);
     };
     let Some(taken) = flags_of(&name) else {
         return Ok(false);
@@ -1078,7 +1074,7 @@ pub(crate) fn reject_flags_the_command_does_not_take(
                     ("command", JsonValue::from(name.as_str())),
                     (
                         "hint",
-                        JsonValue::from(format!("`ckpt help {name}` lists its options")),
+                        JsonValue::from(crate::flag_hint::hint(flag, &taken, &name)),
                     ),
                 ]),
             )

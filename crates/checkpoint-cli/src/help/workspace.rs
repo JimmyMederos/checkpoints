@@ -16,8 +16,9 @@ including under ignored paths.";
 
 pub(super) const LIST_ABOUT: &str = "\
 Lists registered workspaces with a cheap health check (path present, marker
-agrees). A vanished tree stays listed as MISSING. --status adds the full
-`ckpt ws status` of each present tree. Configured Git clean or process
+agrees). A vanished tree stays listed as MISSING. Reclaimed and recycled
+workspaces are counted, not listed, unless --all (--json lists every one).
+--status adds the full `ckpt ws status` of each present tree. Configured Git clean or process
 filters may run and write when Git rechecks files.";
 
 /// macOS selects a workspace to release only by exact name or id (#79).

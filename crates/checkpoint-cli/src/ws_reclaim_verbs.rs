@@ -556,10 +556,14 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
         ));
         lines.push(row(
             "freed",
-            format!(
-                "{} NOT saved (.ckptignore), freed without rescue",
-                totals(class.ignored.files, class.ignored.bytes)
-            ),
+            if class.ignored.files == 0 && class.ignored.bytes == 0 {
+                "nothing unsaved: no file here is ignored".to_string()
+            } else {
+                format!(
+                    "{} NOT saved (.ckptignore), freed without rescue",
+                    totals(class.ignored.files, class.ignored.bytes)
+                )
+            },
         ));
         lines.push(row(
             "policy",
@@ -753,13 +757,20 @@ fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
             ),
         ));
     }
+    // The plan's test: an ignored empty file is still something ignored.
+    let (ignored_files, ignored_bytes) =
+        info.map_or((0, 0), |i| (i.ignored_files, i.ignored_bytes));
     lines.push(row(
         "freed",
-        format!(
-            "{} ({} of it not saved: .ckptignore)",
-            bytes(report.bytes_freed as f64),
-            bytes(info.map_or(0, |i| i.ignored_bytes) as f64)
-        ),
+        if ignored_files == 0 && ignored_bytes == 0 {
+            format!("{} (none of it ignored)", bytes(report.bytes_freed as f64))
+        } else {
+            format!(
+                "{} ({} of it not saved: .ckptignore)",
+                bytes(report.bytes_freed as f64),
+                totals(ignored_files, ignored_bytes)
+            )
+        },
     ));
     if let Some(cleanup) = info.and_then(|i| i.vcs_cleanup.as_ref()) {
         lines.push(row(
