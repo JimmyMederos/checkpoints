@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use super::open_dir_for_sync;
+use super::files::open_dir_for_sync;
 
 /// W30: the directory flush really runs (on Windows the plain open
 /// failed, so it never did), read-only directory included.
