@@ -6,6 +6,19 @@ use std::process::Command;
 #[allow(dead_code)]
 pub(super) const IMAGE_PAUSE_TIMEOUT_MS: &str = "180000";
 
+/// How long a test waits for ckpt to REACH a pause point before calling it
+/// a hang. The Intel macOS runner was slow enough to miss a fixed 25 s on
+/// most runs (issue #149: the child was still working when it was killed),
+/// so the default is 120 s and `CKPT_TEST_SEAM_REACH_SECS` overrides it.
+#[allow(dead_code)]
+pub(super) fn seam_reach_deadline() -> std::time::Duration {
+    let secs = std::env::var("CKPT_TEST_SEAM_REACH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
 pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {

@@ -210,13 +210,19 @@ pub(super) fn paused(repo: &Repo, args: &[&str], seam: &str, change: impl FnOnce
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(25);
+    let wait = super::macos_support::seam_reach_deadline();
+    let deadline = Instant::now() + wait;
     while !signal.exists() {
-        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+        let exited = child.try_wait().unwrap();
+        if exited.is_some() || Instant::now() >= deadline {
+            let how = match exited {
+                Some(status) => format!("ckpt exited first ({status})"),
+                None => format!("ckpt was still running after {wait:?} and was killed"),
+            };
             let _ = child.kill();
             let out = child.wait_with_output().unwrap();
             panic!(
-                "never reached {seam}: {}{}",
+                "never reached {seam}: {how}\nstdout: {}\nstderr: {}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr),
             );
