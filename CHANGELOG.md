@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Faster `ws new` on large trees:** without `--threads`, a large tree gets
+  more writers (one per 64 MiB of content, up to 32 and the core count), and
+  on Linux the filesystem journal commits the new files as they are written,
+  so the syncs after the tree no longer wait for all of them at once.
+- **`ws new` keeps the fast path in repositories that borrow objects**
+  through `objects/info/alternates` (`git clone --shared`, `--reference`)
+  instead of falling back to a Git checkout.
 - **Recycling on a machine people log into** (issue #104). When the holder
   scan cannot inspect some of your processes (`systemd --user`, `ssh-agent`,
   `sshd-session` are not dumpable), `ws new --recycle` still makes a fresh

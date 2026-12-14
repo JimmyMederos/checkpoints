@@ -174,6 +174,13 @@ pub struct FreshOptions {
     /// write began, so the git index written after it is never "racily
     /// clean" (HAZARDS H147).
     pub mtime: Option<std::time::SystemTime>,
+    /// While the tree is written, sync one small file just written at most
+    /// this often. Syncing a file makes the filesystem's journal commit
+    /// every entry created so far (ext4, XFS), so a sync the caller makes
+    /// after the tree is written finds little left to commit, instead of
+    /// waiting for the whole tree's metadata at once. Only ever syncs more
+    /// than `durability` asks; `None` (the default) never does.
+    pub commit_every: Option<std::time::Duration>,
 }
 
 impl Default for FreshOptions {
@@ -185,6 +192,7 @@ impl Default for FreshOptions {
             mode_observable: MODE_OBSERVABLE,
             bytes_in_flight: DEFAULT_BYTES_IN_FLIGHT,
             mtime: None,
+            commit_every: None,
         }
     }
 }

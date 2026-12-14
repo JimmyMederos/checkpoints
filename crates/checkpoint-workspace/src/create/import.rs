@@ -187,20 +187,27 @@ pub fn read_tree(repo: &GitRepo, commit: Oid) -> Result<TreeVerdict, CheckpointE
     }))
 }
 
+/// A row's content address (`link` for a link) and size, asked by the
+/// row's position in `tree.rows`.
+type RowContent<'c> = dyn Fn(usize, &Row) -> Option<(&'c str, u64)> + 'c;
+
 /// One binding line per entry; see the module docs.
-fn binding(tree: &GitTree, content: &dyn Fn(&Row) -> Option<(String, u64)>) -> Option<String> {
+fn binding<'c>(tree: &GitTree, content: &RowContent<'c>) -> Option<String> {
+    use std::fmt::Write;
     let mut text = String::with_capacity(tree.rows.len() * 140);
-    for row in &tree.rows {
-        let (address, size) = content(row)?;
-        text.push_str(&format!(
-            "{:o} {} {address} {size} {}\n",
-            row.mode,
-            row.oid.to_hex(),
-            row.path
-        ));
+    for (at, row) in tree.rows.iter().enumerate() {
+        let (address, size) = content(at, row)?;
+        // `Oid`'s Display is its 40 lowercase hex digits, as `to_hex`.
+        let _ = writeln!(
+            text,
+            "{:o} {} {address} {size} {}",
+            row.mode, row.oid, row.path
+        );
     }
     for gitlink in &tree.gitlinks {
-        text.push_str(&format!("160000 - - 0 {gitlink}\n"));
+        text.push_str("160000 - - 0 ");
+        text.push_str(gitlink);
+        text.push('\n');
     }
     Some(checkpoint_format::sha256_hex(text.as_bytes()))
 }
@@ -240,7 +247,8 @@ pub fn lookup(store: &Path, repo: &GitRepo, tree: &GitTree) -> Option<(String, T
     if lines.len() != tree.rows.len() {
         return None;
     }
-    let mut parsed: HashMap<&str, (String, u64)> = HashMap::with_capacity(lines.len());
+    // Per row, in order: the content address and size the binding names.
+    let mut parsed: Vec<(&str, u64)> = Vec::with_capacity(lines.len());
     let mut entries = Vec::with_capacity(lines.len());
     for (row, line) in tree.rows.iter().zip(&lines) {
         if row.mode == MODE_LINK {
@@ -248,7 +256,7 @@ pub fn lookup(store: &Path, repo: &GitRepo, tree: &GitTree) -> Option<(String, T
                 return None;
             }
             let target = String::from_utf8(repo.read_blob(&row.oid).ok()?).ok()?;
-            parsed.insert(row.path.as_str(), ("link".to_string(), target.len() as u64));
+            parsed.push(("link", target.len() as u64));
             entries.push(ManifestEntry::Link {
                 path: row.path.clone(),
                 target,
@@ -260,7 +268,7 @@ pub fn lookup(store: &Path, repo: &GitRepo, tree: &GitTree) -> Option<(String, T
         if hash.len() != 64 || !hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
         }
-        parsed.insert(row.path.as_str(), (hash.to_string(), size));
+        parsed.push((hash, size));
         entries.push(ManifestEntry::File {
             path: row.path.clone(),
             hash: Some(hash.to_string()),
@@ -268,7 +276,7 @@ pub fn lookup(store: &Path, repo: &GitRepo, tree: &GitTree) -> Option<(String, T
             mode: Some(manifest_mode(row.mode)),
         });
     }
-    let got = binding(tree, &|row| parsed.get(row.path.as_str()).cloned())?;
+    let got = binding(tree, &|at, _| parsed.get(at).copied())?;
     if got != want {
         return None;
     }
@@ -338,7 +346,7 @@ fn read_blobs(
                             e.message,
                         )
                     })
-                    .and_then(|root| GitRepo::open(&root, super::limits()));
+                    .and_then(|root| GitRepo::open_following_alternates(&root, super::limits()));
                 let repo = match opened {
                     Ok(repo) => repo,
                     Err(err) => {
@@ -597,7 +605,11 @@ pub fn publish(
     let id = saved.record.id().to_string();
     // The cache entry last: until it is written, the next run imports again
     // (and finds every object already stored).
-    if let Some(digest) = binding(tree, &|row| content.get(&row.path).cloned()) {
+    if let Some(digest) = binding(tree, &|_, row| {
+        content
+            .get(&row.path)
+            .map(|(address, size)| (address.as_str(), *size))
+    }) {
         let mut contents = String::with_capacity(tree.rows.len() * 72);
         for row in &tree.rows {
             match content.get(&row.path) {
@@ -625,4 +637,50 @@ pub fn publish(
     report.checkpoint = id;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The binding is part of every cache file already written: a change
+    /// to its text would turn every cached import into a miss.
+    #[test]
+    fn the_binding_text_is_stable() {
+        let oid = |b: u8| Oid([b; 20]);
+        let tree = GitTree {
+            commit: oid(0),
+            tree: oid(0),
+            rows: vec![
+                Row {
+                    path: "a.txt".into(),
+                    mode: MODE_FILE,
+                    oid: oid(0xab),
+                },
+                Row {
+                    path: "l".into(),
+                    mode: MODE_LINK,
+                    oid: oid(0xef),
+                },
+                Row {
+                    path: "x/y".into(),
+                    mode: MODE_EXEC,
+                    oid: oid(0x01),
+                },
+            ],
+            gitlinks: vec!["sub".into()],
+            gitlink_oids: Vec::new(),
+            attributes: Vec::new(),
+        };
+        let cd = "cd".repeat(32);
+        let two_three = "23".repeat(32);
+        let content = [(cd.as_str(), 12), ("link", 5), (two_three.as_str(), 0)];
+        // sha256 of "100644 abab..ab cdcd..cd 12 a.txt\n120000 efef..ef link 5 l\n
+        // 100755 0101..01 2323..23 0 x/y\n160000 - - 0 sub\n".
+        assert_eq!(
+            binding(&tree, &|at, _| Some(content[at])).as_deref(),
+            Some("da112e60aa52c4a4e2240811ee2b71cab679cac98781ef71482ac0b81dfefc54")
+        );
+        assert_eq!(binding(&tree, &|_, _| None), None);
+    }
 }

@@ -113,7 +113,10 @@ pub fn resume(
     // checkpoint, every blob id computed from the stored bytes.
     let from_repo = PlatformRootedDir::open(&request.project_root)
         .ok()
-        .and_then(|root| GitRepo::open(&root, crate::create::limits()).ok())
+        // Read as the plan read it (`create::plan_source`), alternates
+        // included, or a run begun in a `git clone --shared` could never
+        // be continued.
+        .and_then(|root| GitRepo::open_following_alternates(&root, crate::create::limits()).ok())
         .and_then(|repo| match import::read_tree(&repo, commit) {
             Ok(TreeVerdict::Ok(tree)) => Some(tree),
             _ => None,

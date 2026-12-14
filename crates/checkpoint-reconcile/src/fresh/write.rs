@@ -121,6 +121,7 @@ where
         options.threads.max(1).min(units.len().max(1))
     };
     let gate = InFlight::new(options.bytes_in_flight);
+    let pacer = Pacer::new(options.commit_every);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let failure: Mutex<Option<(usize, CheckpointError)>> = Mutex::new(None);
@@ -163,6 +164,7 @@ where
                     options,
                     &gate,
                     sync_each,
+                    &pacer,
                     stat,
                 ) {
                     Ok(Written::File(bytes, meta)) => {
@@ -229,8 +231,104 @@ enum Written {
     Link,
 }
 
+/// Files at most this large are the ones [`Pacer`] syncs: the sync is for
+/// the journal, not for the file's data.
+const PACE_FILE_MAX: u64 = 64 * 1024;
+
+/// Hands out one sync of a small file per interval (see
+/// [`FreshOptions::commit_every`]), to whichever writer asks first once the
+/// interval has passed.
+struct Pacer {
+    every_ms: u64,
+    started: std::time::Instant,
+    /// Milliseconds since `started` at which the next sync is due.
+    due_ms: std::sync::atomic::AtomicU64,
+}
+
+/// Whole milliseconds of `d`, saturating.
+fn millis(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Pacer {
+    fn new(every: Option<std::time::Duration>) -> Pacer {
+        // 0 is "never"; any interval asked for is at least 1 ms.
+        let every_ms = every.map_or(0, |d| millis(d).max(1));
+        Pacer {
+            every_ms,
+            started: std::time::Instant::now(),
+            due_ms: std::sync::atomic::AtomicU64::new(every_ms),
+        }
+    }
+
+    /// Whether this file (of `size` bytes) is to be synced now.
+    fn claim(&self, size: u64) -> bool {
+        self.claim_at(millis(self.started.elapsed()), size)
+    }
+
+    /// [`Self::claim`] at `now` milliseconds since the pacer started.
+    fn claim_at(&self, now: u64, size: u64) -> bool {
+        if self.every_ms == 0 || size > PACE_FILE_MAX {
+            return false;
+        }
+        let due = self.due_ms.load(Ordering::Relaxed);
+        now >= due
+            && self
+                .due_ms
+                .compare_exchange(
+                    due,
+                    now.saturating_add(self.every_ms),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn no_interval_never_syncs() {
+        let pacer = Pacer::new(None);
+        assert!(!pacer.claim_at(0, 1));
+        assert!(!pacer.claim_at(u64::MAX, 1));
+    }
+
+    #[test]
+    fn one_small_file_per_interval() {
+        let pacer = Pacer::new(Some(Duration::from_millis(100)));
+        // Not before the first interval has passed.
+        assert!(!pacer.claim_at(99, 1));
+        // A large file is never the one synced, and does not use the turn.
+        assert!(!pacer.claim_at(100, PACE_FILE_MAX + 1));
+        assert!(pacer.claim_at(100, PACE_FILE_MAX));
+        // Once per interval, whoever asks first.
+        assert!(!pacer.claim_at(150, 1));
+        assert!(!pacer.claim_at(199, 1));
+        assert!(pacer.claim_at(250, 1));
+        assert!(!pacer.claim_at(349, 1));
+        assert!(pacer.claim_at(350, 0));
+    }
+
+    #[test]
+    fn extreme_intervals_and_times_do_not_overflow() {
+        // Below a millisecond is one millisecond, not "never".
+        let pacer = Pacer::new(Some(Duration::from_nanos(1)));
+        assert!(pacer.claim_at(1, 1));
+        let pacer = Pacer::new(Some(Duration::MAX));
+        assert!(!pacer.claim_at(u64::MAX - 1, 1));
+        assert!(pacer.claim_at(u64::MAX, 1));
+        // The next turn saturates instead of wrapping around to 0.
+        assert_eq!(pacer.due_ms.load(Ordering::Relaxed), u64::MAX);
+    }
+}
+
 /// One creation: read, cap and re-hash the blob, then create the file at
 /// its final name; or create the link.
+#[allow(clippy::too_many_arguments)]
 fn write_one<D, S>(
     dir: &FreshDir<'_, D>,
     effect: &Effect,
@@ -238,6 +336,7 @@ fn write_one<D, S>(
     options: &FreshOptions,
     gate: &InFlight,
     sync_each: bool,
+    pacer: &Pacer,
     stat: bool,
 ) -> Result<Written, CheckpointError>
 where
@@ -286,6 +385,7 @@ where
                 return Err(size_mismatch(&hash, expected, bytes.len() as u64));
             }
             let mode = mode.filter(|_| options.mode_observable);
+            let sync_each = sync_each || pacer.claim(bytes.len() as u64);
             let meta = if stat {
                 Some(dir.write_file_at_stat(path, &bytes, mode, sync_each, options.mtime)?)
             } else {
