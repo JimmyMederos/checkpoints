@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Quieter everyday output** (from dogfooding). `ws list` hides reclaimed and
+  recycled workspaces behind a one-line count; `--all` lists them, and
+  `--json` still lists every record. `ws reclaim` with nothing ignored says
+  "nothing unsaved" instead of "0 files, 0 B NOT saved". The reclaim safety
+  warning is one line naming what to do (stop writers first), what is not
+  proven, and where H76 and H101 are documented; the JSON `safety` fields are
+  unchanged.
+- **`ckpt --version` names the commit for local builds too**: a build from a
+  git checkout records its short commit, with `+dirty` when a tracked file
+  differs. A build without git records none, as before.
+- **Unknown flags get a suggestion** when one of the command's own flags is
+  close (`ws new --base` suggests `--rev`, `--revv` suggests `--rev`).
+
 - **Faster `ws new` on large trees:** without `--threads`, a large tree gets
   more writers (one per 64 MiB of content, up to 32 and the core count), and
   on Linux the filesystem journal commits the new files as they are written,
