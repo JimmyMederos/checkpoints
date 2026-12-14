@@ -366,15 +366,26 @@ enum HandleKind {
     Special,
 }
 
+/// A reparse point counts as a link here only when it names another place
+/// (std's `is_symlink`: a name-surrogate tag, as `IsReparseTagNameSurrogate`
+/// says: junction, symbolic link, mount point) or is not a directory. A
+/// DIRECTORY whose tag describes the directory itself (a cloud-files
+/// placeholder, WOF, dedup) is a directory: unlinking it "as a link" would
+/// delete a folder the sync engine has not brought down yet, and with it the
+/// copy in the cloud.
 #[cfg(windows)]
 fn handle_kind(file: &std::fs::File) -> io::Result<HandleKind> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     let stat = file.metadata()?;
+    let attributes = stat.file_attributes();
     Ok(
-        if stat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && (stat.file_type().is_symlink() || attributes & FILE_ATTRIBUTE_DIRECTORY == 0)
+        {
             HandleKind::Reparse
-        } else if stat.is_dir() {
+        } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             HandleKind::Directory
         } else if stat.is_file() {
             HandleKind::Regular

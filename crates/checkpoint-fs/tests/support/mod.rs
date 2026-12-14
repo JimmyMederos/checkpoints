@@ -5,6 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
+pub mod bindlink;
+
 /// A disposable directory, removed on drop.
 pub struct TempDir {
     path: PathBuf,
