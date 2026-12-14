@@ -66,6 +66,7 @@ mod ws_reclaim_verbs;
 mod ws_registry_verbs;
 mod ws_restore_verbs;
 mod ws_stale_verbs;
+mod ws_sudo_scan;
 mod ws_verbs;
 
 use std::io::Write;

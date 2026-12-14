@@ -203,3 +203,26 @@ fn every_cannot_tell_code_at_action_time_sets_cannot_tell_and_exits_three() {
         assert!(line.starts_with("  REFUSED     w1:"), "{code}: {line}");
     }
 }
+
+/// A quarantine or purge stopped by processes the scan could not inspect
+/// (issue #104 review): the row names them, which is what makes the run's
+/// `next` name `--sudo-scan` after the actions.
+#[test]
+fn an_action_stopped_by_uninspectable_processes_names_them_in_its_row() {
+    let processes = checkpoint_workspace::activity::uninspectable_json(&[(812, "systemd".into())]);
+    let err = refusal(
+        "ws/cannot-tell",
+        "whether anything is using it cannot be told",
+        JsonObject::from([(activity::UNINSPECTABLE, processes.clone())]),
+    );
+    let (row, _, unknown) = record_action_outcome("w1", "quarantine", Err(err));
+    assert!(unknown);
+    assert_eq!(row.get(activity::UNINSPECTABLE), Some(&processes));
+    let err = refusal(
+        "ws/cannot-tell",
+        "a path could not be read",
+        JsonObject::new(),
+    );
+    let (row, _, _) = record_action_outcome("w1", "purge", Err(err));
+    assert!(!row.contains_key(activity::UNINSPECTABLE));
+}

@@ -658,7 +658,7 @@ A command the journal marks (not reversible) cannot be undone.",
             ),
             (
                 "--sudo-scan",
-                "read processes the holder scan cannot inspect, through sudo -n",
+                "read uninspectable processes through sudo -n (on by CKPT_SUDO_SCAN=1)",
             ),
             ("--continue", "finish a ws new that stopped part way"),
             (
@@ -823,7 +823,7 @@ cannot-tell unless --sudo-scan reads them through sudo -n.",
             ),
             (
                 "--sudo-scan",
-                "with --stale: inspect your uninspectable processes (sudo -n)",
+                "with --stale: read uninspectable processes (sudo -n; on by CKPT_SUDO_SCAN=1)",
             ),
             (
                 "--move-back",

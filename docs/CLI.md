@@ -952,7 +952,17 @@ only when none of these apply:
   `/usr/bin/sudo -n`. It requires a trusted helper at
   `/usr/local/libexec/ckpt-holder-scan` or at the absolute path in
   `CKPT_HOLDER_SCAN` (see "Installing the holder-scan helper"). If the helper
-  is missing, the scan stays cannot tell.
+  is missing, the scan stays cannot tell. The `stale/process-unreadable`
+  message names the processes and what to run. When such processes kept a
+  verdict open, or stopped a quarantine or purge of a `--yes` run (that
+  action's row then carries `uninspectable: [{pid, command}]`), the
+  document's top-level `next` lists the commands: without `--sudo-scan`,
+  `ckpt ws setup-holder-scan` when the helper is not usable yet (judged from
+  the helper file alone; sudo is not run), then the same command line with
+  `--sudo-scan` added (before a bare `--`; left out when an argument holds a
+  control character); with `--sudo-scan`, which could not run the helper or
+  got no answer for them, `ckpt ws setup-holder-scan` alone. The text ends
+  with the same lines, after the actions. `next` is empty otherwise.
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
   sizes the row also carries. A stale reclaim never keeps a branch: a linked
   worktree with unpushed commits stays `ws/unpushed-commits` until they are
@@ -1501,10 +1511,28 @@ path, or a slot folder of `<project>.ws`).
   `--recycle` takes the eligible tree whose commit differs from the new one
   in the fewest paths (the warmest), and passes over the others with their
   reason (the document's `considered`). When none qualifies, a fresh `ws
-  new` is made and the output says why (`recycle: {fallback, reason,
-  considered}`); `--no-fallback`, or `--recycle-from`, refuses instead
-  (`ws/recycle-none`, or that workspace's own refusal). `--path` is refused:
-  a recycled tree stays where it is.
+  new` is made and the output says why (`recycle: {fallback,
+  warm_build_lost, reason, next, considered}`); `--no-fallback`, or
+  `--recycle-from`, refuses instead (`ws/recycle-none`, with `considered` and
+  `next` in its details, or that workspace's own refusal). `warm_build_lost`
+  is `true` when released trees were there and none was taken: the new
+  workspace starts without their build output, and the text line says so
+  (`NOT recycled: ... the warm build ... is lost`). A tree refused only
+  because some of your processes could not be inspected carries them in its
+  `considered` row (`uninspectable: [{pid, command}]`), the reason names
+  them, and `next` lists what to run: `ckpt ws setup-holder-scan` when the
+  helper is not usable yet (judged from the helper file; sudo is not run),
+  then the recycle with `--sudo-scan` (this command line itself for a
+  `--dry-run` or a refusal, which made nothing, with the flag before a bare
+  `--` and left out when an argument holds a control character; `ckpt ws new
+  <next-name> --recycle --sudo-scan` once the fresh workspace has taken the
+  name). With `--sudo-scan` on, the reason says why it did not settle them
+  (the helper could not be run, or did not answer for them) and `next` is
+  `ckpt ws setup-holder-scan` alone. `next` is empty when no tree was refused
+  for uninspectable processes. The `ws/cannot-tell` such processes cause
+  for `--recycle-from` or `--continue` carries the same `uninspectable` and
+  `next` in its details (`next` only when it is not empty). `--path` is
+  refused: a recycled tree stays where it is.
 - **What happens.** (1) Everything in the tree `.ckptignore` does not name is
   saved onto the old workspace's head and proven, as a reclaim's rescue is:
   every object read back and re-hashed, the tree walked again and compared.
@@ -1641,7 +1669,8 @@ path, or a slot folder of `<project>.ws`).
   (`recycle`), `commit`, `branch`, `resumed`, `removed`, `written`, `kept`,
   `rehashed` (kept files whose content was read again because their stat had
   moved), `rescue_checkpoints`, `carried {files, bytes, roots}`,
-  `considered [{workspace_id, name, path, drift, eligible, code, reason}]`,
+  `considered [{workspace_id, name, path, drift, eligible, code, reason,
+  uninspectable}]`,
   `git`, `elapsed_ms`, `tool_state`, `notes`. `--dry-run` prints the plan
   (`recycle_from`, `drift`, `rescue`, `carried`, `policy`, `considered`,
   `tool_state`) and writes nothing. Exit 0, 1 for a refusal, 3 when the holder
@@ -1872,7 +1901,13 @@ instructions from a checkpoints source checkout, then run the setup command
 again. It checks the helper selected for scanning (`CKPT_HOLDER_SCAN` when set,
 otherwise the default path) with `sudo -n -l` and verifies passwordless
 invocation without using cached credentials. It exits 3 if setup cannot be
-confirmed. After it succeeds, pass `--sudo-scan` to stale reclaim or recycle.
+confirmed. Each check is printed with its outcome (`ok`, `MISSING`,
+`cannot tell (...)`, or `not checked` after an earlier one failed), in order:
+the helper is installed at the configured path; it and every directory on
+its path are owned by root and writable by no one else; `sudo -n -l` lists
+it; sudo runs it without a password. The `Setup check failed (...)` line
+names the first that did not pass. After it succeeds, pass `--sudo-scan` to
+stale reclaim or recycle.
 
 The helper answers only for a canonical directory owned by the caller. For
 each requested PID whose `/proc/<pid>` directory and four UID fields belong
@@ -1888,6 +1923,20 @@ followed symlink must be owned by root, and the resolved final
 `ckpt-holder-scan` must be a root-owned regular file with no group or other
 write access. `sudo` is then invoked with that fully resolved path. Upgrade
 an installed helper by rebuilding and reinstalling it with the commands printed by setup.
+
+### Making `--sudo-scan` the default
+
+`CKPT_SUDO_SCAN=1` in the environment is a standing opt-in to `--sudo-scan`
+for the verbs that scan for holders (`ws new --recycle`, `--recycle-from`,
+`--continue` of an interrupted recycle, and `ws reclaim --stale`), on Linux
+only. Unset, empty or `0` leaves it off; any other value is refused by those
+verbs (`cli/usage`, exit 2) and ignored by every other verb (`--abandon`, a
+plain `ws new`, `ws reclaim <workspace>`). `--sudo-scan` on the command line
+wins over the variable, even over a value that would be refused. sudo is never run
+without the flag or this variable, and with either it is only ever
+`sudo -n` (no password prompt) of the trusted helper. Set it once
+`ckpt ws setup-holder-scan` passes, for example in the environment of an
+agent fleet or of the hourly stale run.
 
 ## Root identity
 
