@@ -152,6 +152,50 @@ fn holder_scan_setup_checks_the_overridden_helper_path() {
         .find(|line| line.starts_with("Setup check failed"))
         .expect("setup check should fail");
     assert!(failed.contains(&helper.display().to_string()), "{failed}");
+    // Each check says how it came out; sudo is never reached.
+    assert!(
+        stdout.contains(&format!(
+            "  helper installed at {}: MISSING\n",
+            helper.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("`sudo -n -l` lists the helper: not checked"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn holder_scan_setup_names_a_helper_root_does_not_own() {
+    if checkpoint_fs::account::effective_uid() == Some(0) {
+        return;
+    }
+    let sb = Sandbox::bare("holder-setup-untrusted");
+    let project = sb.project();
+    let helper = project.join("ckpt-holder-scan");
+    std::fs::write(&helper, "#!/bin/sh\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .current_dir(&project)
+        .env("CKPT_HOLDER_SCAN", &helper)
+        .args(["ws", "setup-holder-scan"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    assert!(
+        stdout.contains(&format!("helper installed at {}: ok", helper.display())),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .contains("helper and its directories owned by root, writable by no one else: MISSING"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("sudo runs the helper without a password: not checked"),
+        "{stdout}"
+    );
 }
 
 /// The report, as JSON. A machine always has processes of the user that do
@@ -562,7 +606,24 @@ fn an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_fin
         .find(|r| text(r, &["code"]) == "stale/process-unreadable")
         .expect("unreadable reason");
     assert!(text(unreadable, &["message"]).contains("--sudo-scan"));
-    assert!(text(unreadable, &["message"]).contains("ckpt ws setup-holder-scan"));
+    assert!(text(unreadable, &["message"]).contains("CKPT_SUDO_SCAN=1"));
+    // What to run: this very command with --sudo-scan (after the setup
+    // command, when the helper is not installed here).
+    let next: Vec<&str> = get(&doc, &["next"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        next.last().copied(),
+        Some("ckpt ws reclaim --stale --dry-run --json --idle 0s --sudo-scan"),
+        "{next:?}"
+    );
+    assert!(
+        next.len() == 1 || next[0] == "ckpt ws setup-holder-scan",
+        "{next:?}"
+    );
     let listed = get(w1, &["uninspectable"])
         .as_array()
         .unwrap()

@@ -217,7 +217,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let idle = age_flag("idle", DEFAULT_IDLE)?;
     let grace = age_flag("grace", DEFAULT_GRACE)?;
     let released_only = parsed.flag_bool("released-only");
-    let sudo_scan = parsed.flag_bool("sudo-scan");
+    let sudo_scan = crate::ws_sudo_scan::sudo_scan_requested(parsed.flag_bool("sudo-scan"))?;
     // Only finish quarantines that exist (a timer's run): no new tree is taken.
     let opened = resolve_store(parsed)?;
     // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
@@ -241,6 +241,21 @@ pub(crate) fn cmd_ws_reclaim_stale(
         !listing.damaged.is_empty() || judged.iter().any(|j| j.verdict() == "cannot_tell");
     let mut doc = stale_json(&judged, idle, released_only, listing.damaged.len());
     let mut lines = stale_lines(&judged, idle, listing.damaged.len(), !yes);
+    let next = crate::ws_sudo_scan::sudo_scan_next_steps(
+        !sudo_scan
+            && judged.iter().any(|j| {
+                j.activity
+                    .as_ref()
+                    .is_some_and(|a| !a.unreadable_processes.is_empty())
+            }),
+        None,
+    );
+    if let JsonValue::Object(o) = &mut doc {
+        o.set("next", crate::ws_sudo_scan::strings_json(&next));
+    }
+    lines.extend(next.iter().map(|command| {
+        format!("To inspect the processes that kept a verdict open, run: {command}")
+    }));
     if !yes {
         emit(parsed, &doc, &lines, stdout)?;
         if !dry_run {
@@ -588,7 +603,7 @@ fn judge(
         }
     }
     judged.idle_for = seen.idle_for(now);
-    activity_reasons(&seen, judged.idle_for, idle, &mut judged.reasons);
+    activity_reasons(&seen, judged.idle_for, idle, sudo_scan, &mut judged.reasons);
     judged.activity = Some(seen);
     // The existing reclaim checks: uncommitted and unpushed work, stashes,
     // nested repositories, mounts, what is saved and what is freed. A plan
@@ -641,6 +656,7 @@ fn activity_reasons(
     seen: &Activity,
     idle_for: Option<Duration>,
     idle: Duration,
+    sudo_scan: bool,
     reasons: &mut Vec<Reason>,
 ) {
     for holder in &seen.holders {
@@ -671,18 +687,14 @@ fn activity_reasons(
         ));
     }
     if !seen.unreadable_processes.is_empty() {
-        let shown: Vec<String> = seen
-            .unreadable_processes
-            .iter()
-            .take(6)
-            .map(|(pid, command)| format!("{command} {pid}"))
-            .collect();
         reasons.push(Reason::unknown(
             "stale/process-unreadable",
             format!(
-                "{} of your processes do not allow inspection, so whether they use this tree cannot be told ({}). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
+                "{} of your processes do not allow inspection, so whether they use this tree \
+                 cannot be told ({}). {}",
                 seen.unreadable_processes.len(),
-                shown.join(", ")
+                activity::name_processes(&seen.unreadable_processes),
+                activity::uninspectable_advice(sudo_scan)
             ),
         ));
     }
@@ -746,8 +758,13 @@ fn activity_reasons(
 ///       "plan_verdict": "ok" | "refused" | "cannot_tell" | null,
 ///       "saves": { "files", "bytes" } | null,
 ///       "frees": { "files", "bytes" } | null } ],
-///   "totals": { "candidates", "skipped", "cannot_tell", "saves_bytes", "frees_bytes" } }
+///   "totals": { "candidates", "skipped", "cannot_tell", "saves_bytes", "frees_bytes" },
+///   "next": [ command ] }
 /// ```
+///
+/// `next` is empty unless a run without `--sudo-scan` met uninspectable
+/// processes: then it names `ckpt ws setup-holder-scan` (when the helper is
+/// not usable yet) and this command line with `--sudo-scan`.
 ///
 /// With `--yes`, `dry_run` is false and the document adds `grace_seconds`
 /// and `actions`: `[ { "workspace", "action": "quarantine" | "purge",

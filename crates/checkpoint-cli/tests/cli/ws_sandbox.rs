@@ -123,7 +123,8 @@ impl Sandbox {
             .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
-            .env_remove("CHECKPOINT_CRASH_AT");
+            .env_remove("CHECKPOINT_CRASH_AT")
+            .env_remove("CKPT_SUDO_SCAN");
         command
     }
 

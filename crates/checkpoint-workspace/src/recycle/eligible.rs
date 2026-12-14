@@ -79,6 +79,7 @@ fn plan_inner(
             path: record.path.clone(),
             drift: None,
             refusal: None,
+            uninspectable: Vec::new(),
         };
         if let Err(err) = quick_check(record, &source, &project_real) {
             if named {
@@ -132,6 +133,7 @@ fn plan_inner(
                 if named {
                     return Err(err);
                 }
+                considered[index].uninspectable = uninspectable_of(&err);
                 considered[index].refusal = Some((err.code, err.message));
             }
         }
@@ -140,7 +142,7 @@ fn plan_inner(
         "no workspace of this project is released (`ckpt ws release <name>` releases one)"
             .to_string()
     } else {
-        format!(
+        let mut reason = format!(
             "none of the {} released workspace(s) can be recycled: {}",
             considered.len(),
             considered
@@ -151,7 +153,23 @@ fn plan_inner(
                     .map(|(code, _)| format!("{} ({code})", c.name)))
                 .collect::<Vec<_>>()
                 .join(", ")
-        )
+        );
+        let blocked: Vec<&Considered> = considered.iter().filter(|c| c.needs_sudo_scan()).collect();
+        if let Some(first) = blocked.first() {
+            reason.push_str(&format!(
+                ". Whether a process uses {} cannot be told: {} of your processes cannot be \
+                 inspected without privilege ({}). {}",
+                blocked
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                first.uninspectable.len(),
+                crate::activity::name_processes(&first.uninspectable),
+                crate::activity::uninspectable_advice(request.sudo_scan)
+            ));
+        }
+        reason
     };
     nothing(reason, considered, source.notes.clone())
 }
@@ -463,24 +481,69 @@ pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), Checkpoi
         ));
     }
     if !seen.process_scan || !seen.unreadable_processes.is_empty() {
-        let names: Vec<String> = seen
-            .unreadable_processes
-            .iter()
-            .take(6)
-            .map(|(pid, command)| format!("{command} {pid}"))
-            .collect();
-        return Err(fail(
+        if seen.unreadable_processes.is_empty() {
+            return Err(fail(
+                "ws/cannot-tell",
+                format!(
+                    "whether any process uses {} cannot be told: the processes could not be \
+                     listed (no /proc)",
+                    tree.display()
+                ),
+            ));
+        }
+        return Err(refusal(
             "ws/cannot-tell",
             format!(
                 "whether any process uses {} cannot be told ({} of your processes cannot be \
-                 inspected without privilege: {}). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
+                 inspected without privilege: {}). {}",
                 tree.display(),
                 seen.unreadable_processes.len(),
-                names.join(", ")
+                crate::activity::name_processes(&seen.unreadable_processes),
+                crate::activity::uninspectable_advice(sudo_scan)
             ),
+            JsonObject::from([
+                (
+                    UNINSPECTABLE,
+                    uninspectable_json(&seen.unreadable_processes),
+                ),
+                ("sudo_scan", JsonValue::Bool(sudo_scan)),
+            ]),
         ));
     }
     Ok(())
+}
+
+/// The refusal detail key that lists the processes a holder scan could
+/// not inspect, as `[{pid, command}]`.
+pub(crate) const UNINSPECTABLE: &str = "uninspectable";
+
+pub(crate) fn uninspectable_json(processes: &[(u32, String)]) -> JsonValue {
+    JsonValue::Array(
+        processes
+            .iter()
+            .map(|(pid, command)| {
+                JsonValue::Object(JsonObject::from([
+                    ("pid", JsonValue::Int(i64::from(*pid))),
+                    ("command", JsonValue::from(command.as_str())),
+                ]))
+            })
+            .collect(),
+    )
+}
+
+/// The processes a refusal's detail says could not be inspected.
+pub(crate) fn uninspectable_of(err: &CheckpointError) -> Vec<(u32, String)> {
+    err.detail
+        .get(UNINSPECTABLE)
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| {
+            let p = p.as_object()?;
+            let pid = u32::try_from(p.get("pid")?.as_int()?).ok()?;
+            Some((pid, p.get("command")?.as_str()?.to_string()))
+        })
+        .collect()
 }
 
 /// Staged changes live only in the worktree's index, which a recycle

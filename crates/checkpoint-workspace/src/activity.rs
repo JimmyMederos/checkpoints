@@ -283,45 +283,15 @@ fn command_of(dir: &Path) -> String {
 const SUDO_PATH: &str = "/usr/bin/sudo";
 
 mod helper;
+mod setup;
 
 #[cfg(target_os = "linux")]
 use helper::trusted_helper;
 pub use helper::{holder_scan_rule_path, HOLDER_SCAN_PATH};
-
-/// Check the configured helper and its sudo authorization without prompting.
-#[cfg(target_os = "linux")]
-pub fn check_holder_scan_setup() -> Result<(), String> {
-    let path = trusted_helper()?;
-    // Listing depends on sudoers' list policy. Also verify the helper runs
-    // without a password, ignoring any cached sudo credentials.
-    for (flags, check) in [
-        (&["-n", "-l", "--"][..], "sudo -n -l"),
-        (&["-n", "-k", "--"][..], "passwordless helper invocation"),
-    ] {
-        let mut command = std::process::Command::new(SUDO_PATH);
-        command
-            .args(flags)
-            .arg(&path)
-            .arg("--help")
-            .stdin(std::process::Stdio::null());
-        let output = crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
-            .map_err(|err| err.reason(check))?;
-        if !output.status.success() {
-            let why = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "{check} failed ({}): {}",
-                output.status,
-                why.trim()
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn check_holder_scan_setup() -> Result<(), String> {
-    Err("process inspection is only available on Linux".to_string())
-}
+pub use setup::{
+    check_holder_scan_setup, name_processes, uninspectable_advice, usable_helper, HolderScanSetup,
+    SetupCheck, SetupState, SETUP_CHECKS,
+};
 
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
 /// password prompt). Each one inspected leaves `unreadable_processes`, and
@@ -333,7 +303,7 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
     if activity.unreadable_processes.is_empty() {
         return Ok(());
     }
-    let setup = |why| format!("{why}. See `ckpt ws setup-holder-scan`.");
+    let setup = |why| format!("{why}. `ckpt ws setup-holder-scan` says what is missing");
     let helper = trusted_helper().map_err(setup)?;
     let mut command = std::process::Command::new(SUDO_PATH);
     command
@@ -472,18 +442,17 @@ pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<(String, &'s
         ));
     }
     if !seen.process_scan || !seen.unreadable_processes.is_empty() || seen.unreadable > 0 {
-        let names: Vec<String> = seen
-            .unreadable_processes
-            .iter()
-            .take(6)
-            .map(|(pid, command)| format!("{command} {pid}"))
-            .collect();
+        let advice = if seen.unreadable_processes.is_empty() {
+            String::new()
+        } else {
+            format!(". {}", uninspectable_advice(sudo_scan))
+        };
         return Some((
             format!(
                 "whether anything is using it cannot be told ({} uninspectable processes: {}; {} \
-                 unreadable entries). Run `ckpt ws setup-holder-scan` for setup instructions, then pass --sudo-scan",
+                 unreadable entries){advice}",
                 seen.unreadable_processes.len(),
-                names.join(", "),
+                name_processes(&seen.unreadable_processes),
                 seen.unreadable
             ),
             "ws/cannot-tell",

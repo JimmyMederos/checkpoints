@@ -178,9 +178,17 @@ pub struct Considered {
     pub drift: Option<u64>,
     /// `None`: eligible. Else the refusal code and why.
     pub refusal: Option<(&'static str, String)>,
+    /// Refused `ws/cannot-tell` because the holder scan could not inspect
+    /// these processes of the user (pid, command): `--sudo-scan` reads them.
+    pub uninspectable: Vec<(u32, String)>,
 }
 
 impl Considered {
+    /// Refused only because processes of the user could not be inspected.
+    pub fn needs_sudo_scan(&self) -> bool {
+        !self.uninspectable.is_empty()
+    }
+
     fn to_json(&self) -> JsonValue {
         JsonValue::Object(JsonObject::from([
             ("workspace_id", JsonValue::from(self.workspace_id.as_str())),
@@ -204,6 +212,7 @@ impl Considered {
                     .as_ref()
                     .map_or(JsonValue::Null, |(_, m)| JsonValue::from(m.as_str())),
             ),
+            (UNINSPECTABLE, uninspectable_json(&self.uninspectable)),
         ]))
     }
 }

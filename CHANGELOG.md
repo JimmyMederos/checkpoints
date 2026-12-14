@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- **Recycling on a machine people log into** (issue #104). When the holder
+  scan cannot inspect some of your processes (`systemd --user`, `ssh-agent`,
+  `sshd-session` are not dumpable), `ws new --recycle` still makes a fresh
+  workspace, but now says the warm build was lost, names the processes, and
+  lists what to run: `ckpt ws setup-holder-scan` when the helper is not
+  usable yet, then the recycle with `--sudo-scan` (`recycle.warm_build_lost`,
+  `recycle.next` and `considered[].uninspectable` in `--json`;
+  `details.next` on `ws/recycle-none`). `ws reclaim --stale` gives the same
+  advice and a top-level `next`.
+- **`CKPT_SUDO_SCAN=1`** makes `--sudo-scan` the default for recycle and
+  stale reclaim, for a user who has set up the helper. Any other value than
+  `1`, `0` or empty is refused by those verbs. sudo is still never run
+  without the flag or the variable.
+- **`ws setup-holder-scan`** prints each check it makes (helper installed,
+  owned by root, listed by `sudo -n -l`, runs without a password) and which
+  one is missing.
+- **`ws reclaim` of a linked worktree** no longer counts the main
+  repository's stashes: `vcs.stashes` is 0 there, since reclaiming the
+  worktree leaves them where they are.
+
 ## 0.1.0
 
 The first release. Linux is the main platform. Windows (NTFS) and macOS
