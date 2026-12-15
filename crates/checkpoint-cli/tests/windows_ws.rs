@@ -12,6 +12,8 @@
 //!   folder a cloud sync client keeps.
 //! - W28 (B5): `ws new` builds the tree in private staging, so nobody but
 //!   this user and SYSTEM can rename or delete it while it is written.
+//!   `ckpt materialize` is not a workspace: its folder has its parent's
+//!   permissions.
 
 #![cfg(windows)]
 
@@ -373,5 +375,43 @@ fn ws_new_builds_the_tree_in_private_staging() {
         let mut want = vec![me.as_str(), "SY", "LS"];
         want.sort();
         assert_eq!(sids, want, "{}: {sddl}", path.display());
+    }
+}
+
+/// `ckpt materialize` makes an ordinary folder, not a workspace: it and what
+/// is in it have the permissions its parent gives a new folder (CLI.md), so
+/// an account that may read the parent may read it. Making its staging
+/// private, as a workspace's is, would shut that account out.
+#[test]
+fn materialize_keeps_the_permissions_of_the_parent_folder() {
+    let scratch = Scratch::new("mat-acl");
+    let project = git_project(&scratch);
+    must_succeed(ckpt(&project, &["save", "-m", "one"]));
+    let shared = scratch.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let granted = Command::new("icacls")
+        .arg(&shared)
+        .args(["/grant", "*S-1-5-19:(OI)(CI)(RX)"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let out = shared.join("out");
+    must_succeed(ckpt(
+        &project,
+        &["materialize", "main", out.to_str().unwrap()],
+    ));
+    for path in [out.clone(), out.join("a.txt")] {
+        let sddl = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()))
+            .output()
+            .unwrap();
+        assert!(sddl.status.success(), "{sddl:?}");
+        let sddl = String::from_utf8_lossy(&sddl.stdout).trim().to_string();
+        assert!(
+            sddl.contains(";;;LS)"),
+            "{}: Local Service may read the parent: {sddl}",
+            path.display()
+        );
     }
 }

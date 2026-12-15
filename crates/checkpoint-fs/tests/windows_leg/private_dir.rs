@@ -74,11 +74,12 @@ fn icacls(path: &Path, args: &[&str]) {
 fn a_private_directory_is_the_users_and_systems_only() {
     let tmp = TempDir::new("private-dir");
     let root = WinRootedDir::open(tmp.path()).unwrap();
-    let (name, child) = root
-        .create_private_dir(".stage-")
+    let name = ".stage-1";
+    let child = root
+        .create_private_child_root(name)
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
     let me = my_sid();
-    let (owner, dacl) = owner_and_dacl(&tmp.path().join(&name));
+    let (owner, dacl) = owner_and_dacl(&tmp.path().join(name));
     assert_eq!(owner, me);
     let mut want = vec![format!("A;OICI;FA;;;{me}"), "A;OICI;FA;;;SY".to_string()];
     want.sort();
@@ -88,7 +89,7 @@ fn a_private_directory_is_the_users_and_systems_only() {
     child
         .durable_write("inner/f.txt", b"x", checkpoint_fs::PublishOptions::DURABLE)
         .unwrap();
-    let (_, inner) = owner_and_dacl(&tmp.path().join(&name).join("inner").join("f.txt"));
+    let (_, inner) = owner_and_dacl(&tmp.path().join(name).join("inner").join("f.txt"));
     let mut want = vec![format!("A;ID;FA;;;{me}"), "A;ID;FA;;;SY".to_string()];
     want.sort();
     let (flags, aces) = dacl_parts(&inner);
@@ -96,7 +97,7 @@ fn a_private_directory_is_the_users_and_systems_only() {
     assert!(!flags.contains('P'), "{inner}");
 
     // Reopening checks it and finds it unchanged.
-    root.open_private_child_root(&name)
+    root.open_private_child_root(name)
         .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
 }
 
@@ -113,10 +114,11 @@ fn a_changed_private_directory_is_refused_on_reopen() {
     for change in changes {
         let tmp = TempDir::new("private-changed");
         let root = WinRootedDir::open(tmp.path()).unwrap();
-        let (name, child) = root.create_private_dir(".stage-").unwrap();
+        let name = ".stage-1";
+        let child = root.create_private_child_root(name).unwrap();
         drop(child);
-        icacls(&tmp.path().join(&name), change);
-        let refused = match root.open_private_child_root(&name) {
+        icacls(&tmp.path().join(name), change);
+        let refused = match root.open_private_child_root(name) {
             Ok(_) => panic!("{change:?}: the changed directory was accepted"),
             Err(e) => e,
         };
