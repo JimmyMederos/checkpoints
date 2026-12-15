@@ -406,12 +406,13 @@ cross-check against the crate (the "legacy" implementations in the test names).
 
 **`windows-sys`** is the FFI surface itself. It is consumed only inside
 `checkpoint-fs/src/windows_impl.rs`, the Windows unsafe exception
-([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
-`Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
-`Win32_System_Kernel`, `Win32_System_Registry` (read the local installation
-GUID for lock-owner locality), `Win32_System_SystemInformation` (uptime, to
-date this boot for lock-owner liveness), `Win32_System_Threading`, `Wdk_Foundation`,
-`Wdk_Storage_FileSystem`. Transitives: `windows-targets` and the per-architecture
+([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: the list in
+`checkpoint-fs/Cargo.toml`, among them `Win32_System_Registry` (read the local
+installation GUID for lock-owner locality), `Win32_System_SystemInformation`
+(uptime, to date this boot for lock-owner liveness), and
+`Win32_System_RemoteDesktop` and `Win32_System_WindowsProgramming` (the account,
+name and session of a process that holds a workspace tree).
+Transitives: `windows-targets` and the per-architecture
 target crates. Microsoft-owned and continuously published. Removal boundary:
 delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
 `DirHandle` trait is the seam.

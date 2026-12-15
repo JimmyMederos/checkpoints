@@ -237,3 +237,36 @@ fn a_workspace_unlink_refuses_instead_of_falling_back() {
         }
     }
 }
+
+/// Which processes hold a tree is asked of the volume. One that does not know
+/// the question (or a Windows before it) refuses it, and the tree is then
+/// neither held nor free, with a holder in it or without.
+#[test]
+fn a_volume_that_cannot_name_holders_cannot_tell() {
+    use checkpoint_fs::{HolderAnswer, HolderOptions, RemovalCheck, WinRootedDir};
+    let tmp = TempDir::new("fb-holders");
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub").join("f.txt"), "bytes").unwrap();
+    let options = HolderOptions {
+        retry: std::time::Duration::ZERO,
+        ..HolderOptions::default()
+    };
+    for code in [1, 50, 87] {
+        let spec = format!("process-ids={code}");
+        let (full, removal) = with_forced(Some(&spec), true, || {
+            let rooted = WinRootedDir::open(&root).unwrap();
+            (rooted.holders(options), rooted.removal_blockers(options))
+        });
+        // Every entry asked is an entry without an answer: the two folders
+        // and the file, which the removal check does not have to ask.
+        match full {
+            HolderAnswer::CannotTell(why) => assert_eq!(why.entries, 3, "{why:?}"),
+            other => panic!("code {code}: {other:?}"),
+        }
+        match removal {
+            RemovalCheck::CannotTell(why) => assert_eq!(why.entries, 2, "{why:?}"),
+            other => panic!("code {code}: {other:?}"),
+        }
+    }
+}

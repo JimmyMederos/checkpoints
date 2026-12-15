@@ -1,5 +1,6 @@
 //! What only the Windows backend can say about an entry of a rooted tree:
-//! its NTFS facts with the change journal's word (B3), and its owner (B4).
+//! its NTFS facts with the change journal's word (B3), and its owner (B4);
+//! and which processes hold the tree (B7, B13).
 //! Reached through the same validated, handle-relative walk as every other
 //! read, so a link, junction or bind link on the way is refused as it is
 //! there.
@@ -10,7 +11,10 @@ use std::io;
 use checkpoint_format::CheckpointError;
 
 use super::{is_absent, RootedDir};
-use crate::backend::windows_impl::{NtfsFacts, WinDir};
+use crate::backend::windows_impl::{
+    scan_everything, scan_removal_blockers, HolderAnswer, HolderOptions, NtfsFacts, RemovalCheck,
+    WinDir,
+};
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
@@ -31,6 +35,26 @@ impl RootedDir<WinDir> {
     /// [`crate::windows_owner_is_mine`].
     pub fn owner_sid(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
         self.entry_answer(rel, "owner", WinDir::owner_sid, WinDir::entry_owner_sid)
+    }
+
+    /// Which processes hold this tree (B7): every entry is asked. Costs
+    /// milliseconds an entry, spread over `options.workers` threads, and
+    /// leaves no handle behind. This process is not looked for.
+    ///
+    /// Evidence, not a lock: a process may open the tree right after. Follow
+    /// it with the rename, which Windows refuses while anything beneath the
+    /// tree is open.
+    pub fn holders(&self, options: HolderOptions) -> HolderAnswer {
+        scan_everything(&self.root, options)
+    }
+
+    /// Would a process stop a removal of this tree half way (B13): a program
+    /// that writes to a file, has one mapped for writing, or runs or has
+    /// loaded one, or uses a directory? A few microseconds a file. A program
+    /// that only reads is not found: its answer is never
+    /// [`HolderAnswer::Free`].
+    pub fn removal_blockers(&self, options: HolderOptions) -> RemovalCheck {
+        scan_removal_blockers(&self.root, options)
     }
 
     fn entry_answer<T>(

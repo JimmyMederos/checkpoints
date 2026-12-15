@@ -87,9 +87,9 @@ use std::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileFullDirectoryInformation, NtCreateFile, NtQueryDirectoryFile, FILE_CREATE,
-    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT,
+    FileFullDirectoryInformation, FileIdFullDirectoryInformation, NtCreateFile,
+    NtQueryDirectoryFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
@@ -127,6 +127,8 @@ mod directory_entries;
 
 #[path = "windows_impl/facts.rs"]
 mod facts;
+#[path = "windows_impl/holders.rs"]
+mod holders;
 #[path = "windows_impl/owner.rs"]
 mod owner;
 #[path = "windows_impl/private_dir.rs"]
@@ -144,6 +146,8 @@ mod volume;
 #[path = "windows_impl/workspace.rs"]
 mod workspace;
 pub use facts::{NtfsFacts, UsnJournal};
+pub(crate) use holders::{scan_everything, scan_removal_blockers};
+pub use holders::{HeldAs, Holder, HolderAnswer, HolderOptions, Holders, RemovalCheck, Unanswered};
 pub use owner::owner_is_mine;
 pub use process::{
     process_probe, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
@@ -219,6 +223,30 @@ impl WinDir {
     /// With `Some(limit)`, the walk stops the moment a `(limit + 1)`-th entry
     /// shows up: incremental, never a slurp.
     fn find_entries(&self, limit: Option<u64>) -> io::Result<Vec<DirEntryInfo>> {
+        let mut out = Vec::new();
+        self.list(FileFullDirectoryInformation, |bytes, written| {
+            directory_entries::append_entries(bytes, written, limit, &mut out)
+        })?;
+        Ok(out)
+    }
+
+    /// [`Self::find_entries`] with each entry's 64-bit file reference (all of
+    /// its id on NTFS).
+    fn entries_with_ids(&self) -> io::Result<Vec<(DirEntryInfo, u64)>> {
+        let mut out = Vec::new();
+        self.list(FileIdFullDirectoryInformation, |bytes, written| {
+            directory_entries::append_entries_with_ids(bytes, written, &mut out)
+        })?;
+        Ok(out)
+    }
+
+    /// The listing itself: hand `take` each batch of `class` records (the
+    /// buffer, and how much of it the kernel wrote) until the directory ends.
+    fn list(
+        &self,
+        class: i32,
+        mut take: impl FnMut(&[u8], usize) -> io::Result<()>,
+    ) -> io::Result<()> {
         let cursor = nt_open_self(
             self.raw(),
             FILE_LIST_DIRECTORY | SYNCHRONIZE,
@@ -227,7 +255,6 @@ impl WinDir {
         checkpoint_format::seam::pause_point("fs:enumerate-opened-before-read");
         // 64 KiB, 8-aligned (the entries are 8-aligned within the buffer).
         let mut buffer = vec![0u64; 8192];
-        let mut out = Vec::new();
         let mut restart: u8 = 1;
         loop {
             let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
@@ -242,7 +269,7 @@ impl WinDir {
                     &mut iosb,
                     buffer.as_mut_ptr().cast(),
                     (buffer.len() * 8) as u32,
-                    FileFullDirectoryInformation,
+                    class,
                     0,
                     ptr::null(),
                     restart,
@@ -251,7 +278,7 @@ impl WinDir {
             restart = 0;
             let code = status as u32;
             if code == STATUS_NO_MORE_FILES || code == STATUS_NO_SUCH_FILE {
-                return Ok(out);
+                return Ok(());
             }
             if status < 0 {
                 return Err(nt_err(status));
@@ -261,7 +288,7 @@ impl WinDir {
             let bytes = unsafe {
                 std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 8)
             };
-            directory_entries::append_entries(bytes, iosb.Information, limit, &mut out)?;
+            take(bytes, iosb.Information)?;
         }
     }
 }
