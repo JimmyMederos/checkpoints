@@ -328,12 +328,14 @@ fn icacls(path: &Path, args: &[&str]) {
 
 /// Where the one tree under `parent`'s trash area stands.
 pub fn trash_of(parent: &Path) -> PathBuf {
-    fs::read_dir(parent.join(".ckpt-trash"))
-        .expect("the tree is in the trash area")
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
+    only_entry(&parent.join(".ckpt-trash"))
+}
+
+/// What the folder `dir` holds, which is one entry.
+pub fn only_entry(dir: &Path) -> PathBuf {
+    let entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(entries.len(), 1, "in {}: {entries:?}", dir.display());
+    entries[0].path()
 }
 
 /// A writer that acts at an exact point instead of sleeping and hoping:

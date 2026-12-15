@@ -1,7 +1,5 @@
 //! A program that uses the tree: refused, named, nothing touched.
 
-use std::path::Path;
-
 use super::holder::{Break, Hold, Holder, Lease, GENERIC_READ, READ_WRITE};
 use super::*;
 

@@ -50,6 +50,11 @@ impl Registry {
             }
             Ok(())
         })?;
+        // From here on the tree is to be left alone, and a stale reclaim must
+        // be able to show that it was (Windows).
+        if released {
+            crate::activity::journal::note(self, Path::new(&record.path));
+        }
         Ok(record)
     }
 }

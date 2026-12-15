@@ -103,24 +103,6 @@ const WS_COMMANDS: &[&[&str]] = &[
     &["ws", "new", "agent", "--sync"],
     &["ws", "save", "agent"],
     &["ws", "run", "agent", "--", "cmd"],
-    &["ws", "reclaim", "--stale"],
-    &["ws", "reclaim", "--stale", "--dry-run"],
-    &["ws", "reclaim", "--stale", "--yes"],
-    &["ws", "reclaim", "--stale", "--yes", "--purge-only"],
-    &["ws", "reclaim", "some-dir", "--stale", "--yes", "--json"],
-    &["ws", "reclaim", "some-dir", "--move-back"],
-    &[
-        "ws",
-        "reclaim",
-        "some-dir",
-        "--move-back",
-        "--yes",
-        "--json",
-    ],
-    &["ws", "reclaim", "some-dir", "--yes", "--sudo-scan"],
-    &["ws", "reclaim", "some-dir", "--yes", "--idle", "0s"],
-    &["ws", "reclaim", "some-dir", "--yes", "--grace", "0s"],
-    &["ws", "reclaim", "some-dir", "--yes", "--released-only"],
     &["ws", "restore", "agent"],
 ];
 
@@ -135,6 +117,13 @@ const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "reclaim", "agent"],
     &["ws", "reclaim", "agent", "--dry-run"],
     &["ws", "reclaim", "agent", "--yes", "--keep-branch", "--json"],
+    &["ws", "reclaim", "agent", "--move-back"],
+    &["ws", "reclaim", "--stale"],
+    &["ws", "reclaim", "--stale", "--dry-run", "--sudo-scan"],
+    &["ws", "reclaim", "--stale", "--yes", "--purge-only"],
+    &["ws", "reclaim", "--stale", "--yes", "--idle", "7d"],
+    &["ws", "reclaim", "--stale", "--yes", "--grace", "7d"],
+    &["ws", "reclaim", "--stale", "--yes", "--released-only"],
 ];
 
 #[test]
@@ -242,7 +231,7 @@ fn the_supported_verbs_are_not_affected() {
 }
 
 #[test]
-fn the_create_only_verbs_and_a_named_reclaim_are_not_refused() {
+fn the_create_only_verbs_and_reclaim_are_not_refused() {
     let scratch = Scratch::new("create-only");
     std::fs::create_dir_all(scratch.0.join("some-dir")).unwrap();
     for args in COMMANDS_THAT_RUN {

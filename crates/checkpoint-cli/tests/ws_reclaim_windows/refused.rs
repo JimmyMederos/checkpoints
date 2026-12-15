@@ -157,8 +157,6 @@ fn a_record_that_only_linux_can_go_on_with_says_so() {
     let path = path.join(format!("{}.json", w.id));
     let ready = std::fs::read_to_string(&path).unwrap();
     for (state, code) in [
-        ("quarantined", "ws/quarantined"),
-        ("held", "ws/stale-held"),
         ("recycling", "ws/recycling"),
         ("recycled", "ws/recycled"),
         ("restoring", "ws/restoring"),
@@ -189,20 +187,11 @@ fn a_record_that_only_linux_can_go_on_with_says_so() {
 /// What Windows does not do yet is refused as that, before anything is read,
 /// and changes nothing.
 #[test]
-fn the_other_ways_to_reclaim_are_still_refused() {
+fn the_other_verbs_that_change_a_tree_are_still_refused() {
     let w = World::new("refused-verbs");
     let before = everything(&w.tree);
     for args in [
-        &["ws", "reclaim", "--stale"][..],
-        &["ws", "reclaim", "--stale", "--yes"],
-        &["ws", "reclaim", "--stale", "--dry-run"],
-        &["ws", "reclaim", "alpha", "--move-back"],
-        &["ws", "reclaim", "alpha", "--move-back", "--yes"],
-        &["ws", "reclaim", "alpha", "--yes", "--sudo-scan"],
-        &["ws", "reclaim", "alpha", "--yes", "--grace", "0s"],
-        &["ws", "reclaim", "alpha", "--yes", "--idle", "0s"],
-        &["ws", "reclaim", "alpha", "--purge-only", "--yes"],
-        &["ws", "restore", "alpha", "--yes"],
+        &["ws", "restore", "alpha", "--yes"][..],
         &["ws", "new", "beta", "--recycle"],
         &["ws", "save", "alpha"],
         &["ws", "adopt", "."],

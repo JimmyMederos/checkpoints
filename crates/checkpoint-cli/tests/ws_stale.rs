@@ -1,26 +1,46 @@
 //! `ckpt ws release` and `ckpt ws reclaim --stale --dry-run` (docs/HAZARDS.md,
 //! "Agent-box reclaim"): the report says which workspaces a stale reclaim
 //! would take and why every other one is left alone, and writes nothing.
-//! Linux only, like every `ws` command (Windows refuses the family: W12).
-#![cfg(target_os = "linux")]
+//! Linux and Windows; what needs `sudo`, `/proc` or the holder-scan helper is
+//! Linux only, and what only Windows does is in `ws_stale_windows.rs`.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
-use std::process::{Child, Command};
+#[cfg(windows)]
+#[path = "../../checkpoint-fs/tests/support/holder.rs"]
+mod holder;
+
+/// The child's side of [`holder`]: nothing in a normal run.
+#[cfg(windows)]
+#[test]
+fn holder_child() {
+    holder::child(|_| unreachable!());
+}
+
+#[cfg(unix)]
+use std::process::Child;
+use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
 use checkpoint_format::JsonValue;
 use ws_sandbox::{get, git, git_available, int, json, snapshot, text, Out, Sandbox};
 
 fn sudo_ok() -> bool {
+    // Windows needs no sudo, and takes the flag.
+    if cfg!(windows) {
+        return true;
+    }
     Command::new("sudo")
         .args(["-n", "true"])
         .status()
         .is_ok_and(|s| s.success())
 }
 
+#[cfg(target_os = "linux")]
 fn find_visudo() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("CKPT_TEST_VISUDO") {
         let path = std::path::PathBuf::from(path);
@@ -46,6 +66,7 @@ fn find_visudo() -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn extract_sudoers_rule(stdout: &str, uid: u32) -> String {
     let header = format!("# Account UID: {uid}");
     let mut lines = stdout.lines();
@@ -56,6 +77,7 @@ fn extract_sudoers_rule(stdout: &str, uid: u32) -> String {
     format!("{header}\n{rule}\n")
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() {
     let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
@@ -96,6 +118,7 @@ fn holder_scan_setup_prints_installation_and_reports_the_noninteractive_check() 
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holder_scan_setup_emitted_sudoers_rule_passes_visudo() {
     let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
@@ -131,6 +154,7 @@ fn holder_scan_setup_emitted_sudoers_rule_passes_visudo() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holder_scan_setup_checks_the_overridden_helper_path() {
     if checkpoint_fs::account::effective_uid() == Some(0) {
@@ -166,6 +190,7 @@ fn holder_scan_setup_checks_the_overridden_helper_path() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holder_scan_setup_names_a_helper_root_does_not_own() {
     if checkpoint_fs::account::effective_uid() == Some(0) {
@@ -282,8 +307,10 @@ fn verdict(row: &JsonValue) -> String {
 }
 
 /// A process kept alive for the test, killed on drop.
+#[cfg(unix)]
 struct Running(Child);
 
+#[cfg(unix)]
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -323,34 +350,45 @@ fn a_process_in_the_tree_or_holding_a_file_keeps_it_out() {
     sb.adopt(&tree);
     let quiet = sb.tree("w2");
     sb.adopt(&quiet);
-    let _cwd = Running(
-        Command::new("sleep")
+    #[cfg(unix)]
+    let (_cwd, fd, pid) = {
+        let cwd = Command::new("sleep")
             .arg("60")
             .current_dir(tree.join("src"))
-            .spawn()
-            .unwrap(),
-    );
-    let fd = Running(
-        Command::new("sh")
+            .spawn();
+        let fd = Command::new("sh")
             .arg("-c")
             .arg("exec 3<\"$0\"; exec sleep 60")
             .arg(quiet.join("docs/notes.md"))
             .current_dir(&sb.0)
-            .spawn()
-            .unwrap(),
-    );
-    std::thread::sleep(Duration::from_millis(200));
+            .spawn();
+        std::thread::sleep(Duration::from_millis(200));
+        let fd = Running(fd.unwrap());
+        let pid = fd.0.id();
+        (Running(cwd.unwrap()), fd, pid)
+    };
+    #[cfg(windows)]
+    let (_cwd, fd, pid) = {
+        use holder::{Hold, Holder, GENERIC_READ};
+        let cwd = Holder::new(Hold::Cwd, &tree.join("src"));
+        // Shares everything, so nothing but the tree's move would meet it.
+        let fd = Holder::new(Hold::Open(GENERIC_READ, 7), &quiet.join("docs/notes.md"));
+        let pid = fd.pid;
+        (cwd, fd, pid)
+    };
+    // The plan of a named reclaim sees the first on Windows; the second is seen
+    // by a stale one alone.
+    let (in_use, cwd, file) = match cfg!(windows) {
+        true => ("ws/in-use", "directory", "file"),
+        false => ("stale/in-use", "cwd", "fd"),
+    };
     let (_, doc) = stale(&sb, &["--idle", "0s"]);
     let w1 = row(&doc, "w1");
     assert_eq!(verdict(w1), "skip");
-    assert!(
-        codes(w1).contains(&"stale/in-use".to_string()),
-        "{:?}",
-        codes(w1)
-    );
+    assert!(codes(w1).contains(&in_use.to_string()), "{:?}", codes(w1));
     assert_eq!(
         text(&get(w1, &["holders"]).as_array().unwrap()[0], &["how"]),
-        "cwd"
+        cwd
     );
     let w2 = row(&doc, "w2");
     assert!(
@@ -358,9 +396,10 @@ fn a_process_in_the_tree_or_holding_a_file_keeps_it_out() {
         "{:?}",
         codes(w2)
     );
-    let held = &get(w2, &["holders"]).as_array().unwrap()[0];
-    assert_eq!(text(held, &["how"]), "fd");
-    assert_eq!(int(held, &["pid"]), i64::from(fd.0.id()));
+    let held = get(w2, &["holders"]).as_array().unwrap();
+    let held = held.iter().find(|h| int(h, &["pid"]) == i64::from(pid));
+    assert_eq!(text(held.expect("the program is named"), &["how"]), file);
+    drop(fd);
     assert_eq!(int(&doc, &["totals", "candidates"]), 0);
 }
 
@@ -457,7 +496,12 @@ fn keep_branch_is_refused_with_stale_and_the_row_does_not_offer_it() {
         "a stale run does not take the flag: {message}"
     );
     assert!(
-        message.contains("ckpt ws reclaim wt1 --keep-branch"),
+        if cfg!(windows) {
+            // With the store, so that it works from any folder.
+            message.contains("ckpt ws reclaim wt1 --store='") && message.contains("' --keep-branch")
+        } else {
+            message.contains("ckpt ws reclaim wt1 --keep-branch")
+        },
         "{message}"
     );
 }
@@ -490,8 +534,7 @@ fn an_untracked_file_under_an_ignored_path_keeps_the_tree_out() {
 
 #[test]
 fn files_owned_by_another_account_keep_the_tree_out() {
-    let sudo = Command::new("sudo").args(["-n", "true"]).status();
-    if !sudo.is_ok_and(|s| s.success()) {
+    if !sudo_ok() {
         eprintln!("SKIPPED: needs passwordless sudo to leave a root-owned file");
         return;
     }
@@ -499,6 +542,7 @@ fn files_owned_by_another_account_keep_the_tree_out() {
     let tree = sb.tree("w1");
     sb.adopt(&tree);
     let file = tree.join("target/debug/root.o");
+    #[cfg(unix)]
     let status = Command::new("sudo")
         .args(["-n", "sh", "-c"])
         .arg(format!(
@@ -506,9 +550,18 @@ fn files_owned_by_another_account_keep_the_tree_out() {
             file.display(),
             file.display()
         ))
-        .status()
-        .unwrap();
-    assert!(status.success());
+        .status();
+    // SYSTEM's. This user is an administrator, who may give a file away.
+    #[cfg(windows)]
+    let status = {
+        std::fs::write(&file, "x").unwrap();
+        Command::new("icacls")
+            .arg(&file)
+            .args(["/setowner", "*S-1-5-18"])
+            .stdout(std::process::Stdio::null())
+            .status()
+    };
+    assert!(status.unwrap().success());
     let (_, doc) = stale(&sb, &["--idle", "0s"]);
     let w1 = row(&doc, "w1");
     assert!(
@@ -516,6 +569,7 @@ fn files_owned_by_another_account_keep_the_tree_out() {
         "{:?}",
         codes(w1)
     );
+    #[cfg(unix)]
     let _ = Command::new("sudo")
         .args(["-n", "rm", "-f"])
         .arg(&file)
@@ -573,6 +627,7 @@ fn stale_takes_no_name_and_idle_needs_a_unit() {
 /// The Codex case: an agent that marks itself not dumpable while it works in
 /// its tree. Without privilege it cannot be inspected, so the tree is
 /// "cannot tell", never a candidate; `--sudo-scan` sees it in the tree.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_finds_it() {
     let python = Command::new("python3").args(["-c", "pass"]).status();
@@ -678,6 +733,7 @@ fn an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_fin
         .any(|r| text(r, &["code"]) == "stale/process-unreadable"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holder_scan_setup_names_the_overridden_helper_in_the_rule_and_install_steps() {
     let Some(uid) = checkpoint_fs::account::effective_uid().filter(|uid| *uid != 0) else {
@@ -708,6 +764,7 @@ fn holder_scan_setup_names_the_overridden_helper_in_the_rule_and_install_steps()
     assert!(!stdout.contains("/usr/local/libexec"), "{stdout}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holder_scan_setup_refuses_a_helper_path_sudoers_cannot_hold_plainly() {
     if checkpoint_fs::account::effective_uid()
@@ -738,6 +795,7 @@ fn holder_scan_setup_refuses_a_helper_path_sudoers_cannot_hold_plainly() {
 /// and points at the setup), `0` is off, anything else is refused, and the
 /// flag wins over it. A plain `ws reclaim <workspace>` scans no processes
 /// and never reads it.
+#[cfg(target_os = "linux")]
 #[test]
 fn ckpt_sudo_scan_is_read_by_stale_reclaim_only() {
     let python = Command::new("python3").args(["-c", "pass"]).status();

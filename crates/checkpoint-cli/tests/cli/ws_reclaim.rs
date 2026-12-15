@@ -5,7 +5,7 @@
 //!
 //! Linux and Windows, whose rooted filesystem authorities are certified for
 //! reclaim (macOS refuses at run time until its own is). What Windows still
-//! refuses (`ws save`, `--stale`) is tested on Linux only.
+//! refuses (`ws save`) is tested on Linux only.
 #![cfg(any(target_os = "linux", windows))]
 
 use std::fs;
@@ -273,15 +273,13 @@ fn without_yes_the_plan_is_printed_and_the_run_refuses() {
     assert_eq!(both.code, 2);
     assert!(both.stderr.contains("cli/usage"), "{}", both.stderr);
     // --stale without --dry-run or --yes prints its report and refuses.
-    // Windows refuses the flag itself (`platform_scope.rs`).
     let stale = sb.ckpt(&["ws", "reclaim", "--stale"]);
-    let code = if cfg!(windows) {
-        "cli/unsupported-on-windows"
-    } else {
-        "ws/reclaim-needs-yes"
-    };
     assert_ne!(stale.code, 0);
-    assert!(stale.stderr.contains(code), "{}", stale.stderr);
+    assert!(
+        stale.stderr.contains("ws/reclaim-needs-yes"),
+        "{}",
+        stale.stderr
+    );
     assert!(sb.ckpt(&["ws", "reclaim"]).stderr.contains("cli/usage"));
     assert!(sb
         .ckpt(&["ws", "reclaim", "nobody", "--yes"])

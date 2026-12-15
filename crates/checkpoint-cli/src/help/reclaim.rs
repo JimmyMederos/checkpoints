@@ -13,39 +13,35 @@ pub(super) const RECLAIM: Verb = Verb {
     examples: EXAMPLES,
 };
 
-const USAGE: &[&str] = if cfg!(windows) {
-    &["ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]"]
-} else {
-    &[
-        "ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]",
-        "ckpt ws reclaim --stale [--dry-run | --yes [--purge-only]] [--idle <age>] [--grace <age>]",
-        "    [--released-only] [--sudo-scan]",
-        "ckpt ws reclaim <name|id|path> --move-back",
-    ]
-};
+const USAGE: &[&str] = &[
+    "ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]",
+    "ckpt ws reclaim --stale [--dry-run | --yes [--purge-only]] [--idle <age>] [--grace <age>]",
+    "    [--released-only] [--sudo-scan]",
+    "ckpt ws reclaim <name|id|path> --move-back",
+];
 
 const ABOUT: &str = if cfg!(windows) {
     "\
-Deletes a workspace's whole tree. First its project data is saved on the
-workspace's rescue head and verified (every object read back and hashed,
-the tree compared again) BEFORE anything is deleted. What .ckptignore names
-(build output) is freed without a rescue and its size is printed first.
---dry-run prints the plan; without --yes it is printed and refused. It
-refuses on unreadable paths (exit 3), unpushed commits (push, or
+Deletes a workspace's whole tree, after its project data is saved on its
+rescue head and verified. What .ckptignore names (build output) is freed
+without a rescue. --dry-run prints the plan; without --yes it is printed and
+refused. It refuses on unreadable paths (exit 3), unpushed commits (push, or
 --keep-branch for a linked worktree), stashes, a merge or rebase, nested
-repositories. The tree is renamed into a trash area beside it, then
-deleted; rerun to finish a reclaim that stopped.
+repositories. Rerun to finish a reclaim that stopped.
 
-Windows does not move or delete a folder that a program uses. The programs
-in the way are named, and nothing is changed until they are closed: a
-terminal or editor opened in the workspace counts. It also refuses a tree
-in OneDrive or another sync folder, and one with a cloud placeholder, a
-case-sensitive folder or a bind link in it. Named data streams (alternate
-data) are not saved; the plan counts them.
+A tree that a program uses (a terminal opened in it counts) is left as it is
+and the programs are named. So is one in a sync folder (OneDrive), or with a
+cloud placeholder, a case-sensitive folder or a bind link. Named data streams
+are not saved; the plan counts them. The files come back with `ckpt
+restore-files`, as the output prints it; `ws restore` does not run here yet.
 
-The files come back with `ckpt restore-files <rescue head> --root=<empty
-dir> --accept-different-root`, which the output prints for PowerShell. `ws
-restore`, --stale and --move-back do not run on Windows yet."
+--stale takes every workspace that is idle (no change for --idle, 24h), used
+by no program and all yours (with --released-only, also `ws release`d). It is
+rescued, moved into quarantine and its build output freed; after --grace (24h)
+a run deletes it if it matches the rescue, and holds it if not. --move-back
+returns it. What is not certain is left alone. Idle must also show in the
+volume's change journal, since `ws new`, `ws release` or a --stale --yes. One
+with named data streams is never taken."
 } else {
     "\
 Deletes a workspace's whole tree. First its project data is saved on the
@@ -68,67 +64,53 @@ quarantined or held tree. Uninspectable processes of yours mean
 cannot-tell unless --sudo-scan reads them through sudo -n."
 };
 
-const NOT_ON_WINDOWS: &str = "not on Windows yet";
-
-const FLAGS: &[(&str, &str)] = if cfg!(windows) {
-    &[
-        ("--dry-run", "print the plan and change nothing"),
-        ("--yes", "go ahead (after reading the plan)"),
-        (
-            "--keep-branch",
-            "leave the branch of a linked git worktree in the shared repository",
-        ),
-        ("--stale", NOT_ON_WINDOWS),
-        ("--idle <age>", NOT_ON_WINDOWS),
-        ("--grace <age>", NOT_ON_WINDOWS),
-        ("--released-only", NOT_ON_WINDOWS),
-        ("--sudo-scan", NOT_ON_WINDOWS),
-        ("--move-back", NOT_ON_WINDOWS),
-        ("--purge-only", NOT_ON_WINDOWS),
-    ]
-} else {
-    &[
-        ("--dry-run", "print the plan and change nothing"),
-        ("--yes", "go ahead (after reading the plan)"),
-        (
-            "--keep-branch",
-            "leave the branch of a linked git worktree in the shared repository",
-        ),
-        (
-            "--stale",
-            "every workspace: quarantine the stale, purge the due",
-        ),
-        (
-            "--idle <age>",
-            "with --stale: no change for this long (24h, 90m, 7d)",
-        ),
-        (
-            "--grace <age>",
-            "with --stale: how long quarantine lasts (24h)",
-        ),
-        (
-            "--released-only",
-            "with --stale: only workspaces marked `ws release`",
-        ),
-        (
-            "--sudo-scan",
-            "with --stale: read uninspectable processes (sudo -n; on by CKPT_SUDO_SCAN=1)",
-        ),
-        (
-            "--move-back",
-            "return a quarantined or held tree to its path",
-        ),
-        (
-            "--purge-only",
-            "with --stale --yes: only purge due quarantines (for a timer)",
-        ),
-    ]
-};
+const FLAGS: &[(&str, &str)] = &[
+    ("--dry-run", "print the plan and change nothing"),
+    ("--yes", "go ahead (after reading the plan)"),
+    (
+        "--keep-branch",
+        "leave the branch of a linked git worktree in the shared repository",
+    ),
+    (
+        "--stale",
+        "every workspace: quarantine the stale, purge the due",
+    ),
+    (
+        "--idle <age>",
+        "with --stale: no change for this long (24h, 90m, 7d)",
+    ),
+    (
+        "--grace <age>",
+        "with --stale: how long quarantine lasts (24h)",
+    ),
+    (
+        "--released-only",
+        "with --stale: only workspaces marked `ws release`",
+    ),
+    (
+        "--sudo-scan",
+        if cfg!(windows) {
+            "does nothing on Windows, which does not need it"
+        } else {
+            "with --stale: read uninspectable processes (sudo -n; on by CKPT_SUDO_SCAN=1)"
+        },
+    ),
+    (
+        "--move-back",
+        "return a quarantined or held tree to its path",
+    ),
+    (
+        "--purge-only",
+        "with --stale --yes: only purge due quarantines (for a timer)",
+    ),
+];
 
 const EXAMPLES: &[&str] = if cfg!(windows) {
     &[
         "ckpt ws reclaim agent-2 --dry-run",
         "ckpt ws reclaim agent-2 --yes",
+        "ckpt ws reclaim --stale --dry-run --idle 48h",
+        "ckpt ws reclaim --stale --yes",
     ]
 } else {
     &[

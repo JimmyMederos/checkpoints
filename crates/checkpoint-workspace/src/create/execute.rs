@@ -125,6 +125,7 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
         err
     });
     let mut report = report?;
+    crate::activity::journal::note(registry, Path::new(&report.record.path));
     report.timings.push((
         "total",
         started.elapsed().as_millis() as u64 + run.plan.plan_ms,

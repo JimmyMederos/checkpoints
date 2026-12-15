@@ -138,10 +138,13 @@ impl Run<'_> {
             format!(
                 "could not move {} into the trash area: {}. The tree that was checked {here}, \
                  so its record was not put back to ready (it says {state}). Look with `ckpt ws \
-                 list`; a reclaiming record is finished or reported by `ckpt ws reclaim {} --yes`",
+                 list`; {}",
                 record.path,
                 err.message,
-                advice::word(&record.name)
+                self.stale_retry().unwrap_or_else(|| format!(
+                    "a reclaiming record is finished or reported by `ckpt ws reclaim {} --yes`",
+                    advice::word(&record.name)
+                ))
             ),
             JsonObject::from([("code", JsonValue::from(err.code))]),
         ))

@@ -6,8 +6,7 @@
 //! changes a file leaves the tree matching its rescue, so the purge (or the
 //! resumed reclaim) used to delete it and strand the record. Every delete now
 //! reads the record through the held restore guard, at the path the tree
-//! stands at, and refuses. The cases that begin with `--stale`
-//! need Linux: the verb is refused on Windows.
+//! stands at, and refuses.
 #![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
@@ -22,6 +21,10 @@ use checkpoint_format::JsonValue;
 use ws_sandbox::{get, json, snapshot, text, Out, Sandbox};
 
 fn sudo_ok(test: &str) -> bool {
+    // Windows needs no sudo, and takes the flag.
+    if cfg!(windows) {
+        return true;
+    }
     let ok = Command::new("sudo")
         .args(["-n", "true"])
         .status()
@@ -104,8 +107,6 @@ fn quarantined(sb: &Sandbox) -> (String, PathBuf) {
     (id, trashed_tree(sb))
 }
 
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_purge_refuses_an_interrupted_restore_into_the_quarantined_tree() {
     if !sudo_ok("purge-restore-record") {
@@ -166,8 +167,6 @@ fn a_purge_refuses_an_interrupted_restore_into_the_quarantined_tree() {
     assert!(!held.exists());
 }
 
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_purge_refuses_a_torn_restore_record_as_cannot_tell() {
     if !sudo_ok("purge-torn-record") {
@@ -295,8 +294,6 @@ fn the_delete_reads_the_restore_record_again_after_its_pause() {
     assert_eq!(snapshot(&trashed), before, "nothing was deleted");
 }
 
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_resumed_quarantine_preserves_ignored_output_with_an_interrupted_restore() {
     if !sudo_ok("resume-quarantine-restore") {
@@ -468,8 +465,6 @@ fn a_history_blocker_cannot_move_back_a_tree_with_an_interrupted_restore() {
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }
 
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn ws_list_json_reports_quarantined_and_held_health() {
     if !sudo_ok("list-json-quarantined-held") {
@@ -524,8 +519,6 @@ fn ws_list_json_reports_quarantined_and_held_health() {
 /// An action-time cannot-tell refusal other than `ws/cannot-tell` (here
 /// `ws/policy-unreadable`) must classify as `cannot_tell` and exit 3, never 0.
 /// Exercises the interrupted-quarantine path without needing sudo.
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn stale_sweep_exits_cannot_tell_on_action_time_policy_unreadable() {
     let sb = Sandbox::new("stale-action-policy-unreadable");
@@ -580,8 +573,6 @@ fn stale_sweep_exits_cannot_tell_on_action_time_policy_unreadable() {
 /// Same contract on the real due-purge path: an unreadable `.ckptignore`
 /// inside a quarantined tree causes `ws/policy-unreadable`, `cannot_tell`
 /// and exit 3.
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_purge_exits_cannot_tell_on_unreadable_policy() {
     if !sudo_ok("purge-policy-unreadable") {

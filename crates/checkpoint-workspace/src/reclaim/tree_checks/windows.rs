@@ -95,6 +95,25 @@ pub(in crate::reclaim) fn still_free(tree: &Path) -> Option<Blocker> {
     }
 }
 
+/// Any program that uses the tree, or an entry that gave no answer. `None` is
+/// the one answer that says nobody does: every entry answered one fresh look,
+/// and none was in use (`HolderAnswer::Free`).
+pub(in crate::reclaim) fn who_uses(tree: &Path) -> Option<Blocker> {
+    if let Some(blocker) = own_directory(tree) {
+        return Some(blocker);
+    }
+    let _step = progress::step("looking for programs that use the tree");
+    let root = match PlatformRootedDir::open(tree) {
+        Ok(root) => root,
+        Err(error) => return Some(unopened(tree, &error)),
+    };
+    match root.holders(HolderOptions::default()) {
+        HolderAnswer::Free => None,
+        HolderAnswer::Held { by, unanswered } => Some(held(by, unanswered)),
+        HolderAnswer::CannotTell(why) => Some(not_told(why)),
+    }
+}
+
 pub(in crate::reclaim) fn last_look(
     tree: &Path,
     disposable: &(dyn Fn(&str) -> bool + Sync),

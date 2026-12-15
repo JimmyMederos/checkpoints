@@ -21,6 +21,11 @@ pub(in crate::reclaim) fn still_free(_tree: &Path) -> Option<Blocker> {
     None
 }
 
+/// The processes are looked at by `activity::observe` here.
+pub(in crate::reclaim) fn who_uses(_tree: &Path) -> Option<Blocker> {
+    None
+}
+
 pub(in crate::reclaim) fn last_look(
     _tree: &Path,
     _disposable: &(dyn Fn(&str) -> bool + Sync),

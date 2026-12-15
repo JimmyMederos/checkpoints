@@ -73,9 +73,14 @@ use crate::status::workspace_status_under;
 mod facts;
 mod last_checks;
 mod phase;
+mod stale;
 use facts::{cleanup_for, git_record_for, iso_after};
 pub(crate) use facts::{manifest_totals, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
+pub use stale::{
+    finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine, undisclosed_streams,
+    MovedBack,
+};
 
 /// How many times a rescue is repeated for a tree that keeps changing under
 /// it before the reclaim gives up (and, once the tree is in the trash,
@@ -236,6 +241,8 @@ struct Run<'a> {
     stale: Option<StaleOptions>,
     /// A purge that has passed its checks and goes on to the delete.
     purging: bool,
+    /// Nobody reads what this run says (a stale run's `finish`).
+    unattended: bool,
 }
 
 /// How a stale reclaim runs (docs/HAZARDS.md, Agent-box reclaim).
@@ -247,6 +254,9 @@ pub struct StaleOptions {
     pub sudo_scan: bool,
     /// Only released workspaces are taken (`--released-only`).
     pub released_only: bool,
+    /// How long a tree must have been idle (`--idle`). Asked again by the
+    /// engine on Windows only.
+    pub idle: std::time::Duration,
 }
 
 /// Phases of a stale reclaim, in `reclaim.phase` (the record's state says
@@ -290,15 +300,17 @@ impl<'a> Run<'a> {
     fn stopped(&self, why: impl Into<String>, code: &'static str) -> CheckpointError {
         use checkpoint_reconcile::restore_command::{render, with_recovery_store, Destination};
         let name = &self.record.name;
-        let retry = with_recovery_store(&self.store, || {
-            render(
-                "ws reclaim",
-                Some(name),
-                None,
-                &["--yes"],
-                Destination::default(),
-            )
-            .describe(|command| format!("Run {command} to finish or report it."))
+        let retry = self.stale_retry().unwrap_or_else(|| {
+            with_recovery_store(&self.store, || {
+                render(
+                    "ws reclaim",
+                    Some(name),
+                    None,
+                    &["--yes"],
+                    Destination::default(),
+                )
+                .describe(|command| format!("Run {command} to finish or report it."))
+            })
         });
         refusal(
             code,
@@ -331,6 +343,7 @@ impl<'a> Run<'a> {
             keep_branch: record.reclaim.as_ref().is_some_and(|i| i.keep_branch),
             stale: None,
             purging: false,
+            unattended: false,
         }
     }
 
@@ -375,7 +388,7 @@ impl<'a> Run<'a> {
                     "recover",
                     JsonValue::from(format!(
                         "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `{}` and run `ckpt ws reclaim {} --dry-run` to plan afresh under the policy now in force",
-                        advice::move_back(trash, &self.record.path), advice::word(&self.record.name)
+                        self.way_back(trash), advice::word(&self.record.name)
                     )),
                 )]),
             ));
@@ -501,10 +514,7 @@ impl<'a> Run<'a> {
         // 2. rescue in place, verified.
         let (tip, files, bytes) = self.rescue(&canonical)?;
         crash_point("ws-reclaim:rescue-verified-intent-unwritten");
-        // Windows: a program may have begun to use the tree meanwhile.
-        if let Some(blocker) = tree_checks::still_free(&canonical) {
-            return Err(blocker.refuse("The tree was left in place and nothing was deleted"));
-        }
+        self.ready_to_move(&canonical)?;
 
         // 3. intent.
         let totals = plan.status.as_ref().map(|s| s.classification.ignored);
@@ -596,11 +606,10 @@ impl<'a> Run<'a> {
                 ));
             }
             if let Some(blocker) = tree_checks::who_stopped_the_rename(&canonical) {
-                return Err(blocker.refuse(if rolled.is_ok() {
-                    "The tree was left in place and nothing was deleted"
+                return Err(blocker.refuse(&if rolled.is_ok() {
+                    "The tree was left in place and nothing was deleted".to_string()
                 } else {
-                    "The tree was left in place; its record could not be reset. Retry ws \
-                     reclaim with --yes and the original absolute --store"
+                    format!("The tree was left in place{}", self.not_reset())
                 }));
             }
             return Err(refusal(
@@ -611,9 +620,9 @@ impl<'a> Run<'a> {
                     record.path,
                     err.message,
                     if rolled.is_ok() {
-                        ""
+                        String::new()
                     } else {
-                        "; its record could not be reset. Retry ws reclaim with --yes and the original absolute --store"
+                        self.not_reset()
                     },
                     tree_checks::RENAME_HINT
                 ),
@@ -868,7 +877,7 @@ impl<'a> Run<'a> {
             || (resumed_deleting && now.reclaim.as_ref().is_some_and(purge_not_begun));
         if quarantine && !self.purging && (phase == PHASE_INTENT || purge_pending) {
             if self.stale.is_none() || purge_pending {
-                return Err(quarantine_pending(&self.record));
+                return Err(quarantine_pending(&self.store, &self.record));
             }
             self.check_trash_restore(&trash)?;
             return self.quarantine(trash, recorded_tip);
@@ -1518,6 +1527,10 @@ impl<'a> Run<'a> {
     /// delete. The tree stays in the trash, whole or with only its `.git`
     /// left, and the record says why.
     fn stopped_history(&self, err: &CheckpointError) -> CheckpointError {
+        // Windows: the purge has deleted nothing, and can be had back.
+        if self.purging && self.stale_retry().is_some() {
+            return self.stopped(format!("{}. Nothing was deleted", err.message), err.code);
+        }
         let note = format!("the delete stopped: {}", err.message);
         let op = self.op.clone();
         let _ = self
@@ -1911,139 +1924,6 @@ impl<'a> Run<'a> {
         Ok(report)
     }
 
-    // ---- stale reclaim: quarantine, purge, hold --------------------
-
-    /// Steps 2-4 of a stale reclaim, with the tree just moved into the trash
-    /// area: prove it against the rescue, look for anything still using it
-    /// (moving it back if something is), free its ignored output, and record
-    /// it quarantined until `due_at`.
-    fn quarantine(
-        mut self,
-        trash: Trash,
-        recorded_tip: String,
-    ) -> Result<ReclaimReport, CheckpointError> {
-        let stale = self.stale.clone().unwrap_or(StaleOptions {
-            grace: std::time::Duration::from_secs(24 * 60 * 60),
-            sudo_scan: false,
-            released_only: false,
-        });
-        self.recheck_history(&trash)?;
-        let settled = self.settle(&trash, false, &recorded_tip)?;
-        if settled.tip != recorded_tip {
-            // Written to between the rescue and the move: that is activity.
-            // The delta rescue keeps what was written; the tree goes back.
-            return Err(self.undo_rename_as(
-                &trash,
-                "the tree changed while it was being moved into quarantine (the change is saved \
-                 on the rescue head)",
-                "ws/stale-changed",
-            ));
-        }
-        // Step 3: look again, now that no new process can open the tree by
-        // its old path. (Its change time is not looked at: the move itself
-        // changed it.)
-        if let Some(b) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
-            return Err(b.attach(self.undo_rename_as(&trash, &b.why, b.code)));
-        }
-        // Step 4: free only what `.ckptignore` designates disposable.
-        let tree = trash.take_tree()?;
-        let freed =
-            match super::delete::remove_known(&tree, &settled.known.ignored_only(), &mut |_| {}) {
-                Ok(removed) => removed,
-                Err(err) => {
-                    return Err(self.hold(&format!(
-                    "freeing its ignored output stopped ({}); the rest of the tree is untouched",
-                    err.message
-                )));
-                }
-            };
-        drop(tree);
-        let tip = settled.tip;
-        let quarantined_totals = manifest_totals(&self.store, &tip);
-        let now = now_iso();
-        let (record, ()) = self
-            .registry
-            .update("ws-reclaim", &self.record.workspace_id, |r| {
-                match r.reclaim.as_mut() {
-                    Some(info)
-                        if info.op == self.op
-                            && r.state == STATE_RECLAIMING
-                            && info.phase == PHASE_INTENT =>
-                    {
-                        info.phase = PHASE_QUARANTINED.to_string();
-                        info.record_rescue_tip(&tip, true, quarantined_totals);
-                        info.bytes_freed = Some(freed.bytes);
-                        facts::streams_finished(info, Some(freed.with_streams));
-                        r.state = STATE_QUARANTINED.to_string();
-                        r.last_seen_at = now.clone();
-                        Ok(())
-                    }
-                    _ => Err(refusal(
-                        "ws/busy",
-                        "the reclaim record changed under this run",
-                        JsonObject::new(),
-                    )),
-                }
-            })?;
-        Ok(ReclaimReport {
-            rescue_head: self.head.clone(),
-            rescue_checkpoint: Some(tip),
-            bytes_freed: freed.bytes,
-            record,
-            already_reclaimed: false,
-            resumed: false,
-            wrote_checkpoint: self.wrote_checkpoint,
-            delta_rescues: self.delta_rescues,
-            objects_verified: self.objects_verified,
-            bytes_verified: self.bytes_verified,
-        })
-    }
-
-    /// Keep the tree where it is in the trash area and mark the workspace
-    /// held: nothing deletes it, `--move-back` returns it.
-    fn hold(&self, why: &str) -> CheckpointError {
-        let op = self.op.clone();
-        let note = why.to_string();
-        let written = self
-            .registry
-            .update("ws-reclaim", &self.record.workspace_id, |r| {
-                let holdable = r.state == STATE_RECLAIMING || r.state == STATE_QUARANTINED;
-                if let Some(info) = r
-                    .reclaim
-                    .as_mut()
-                    .filter(|i| i.op == op && holdable && !i.delete_started)
-                {
-                    info.phase = PHASE_HELD.to_string();
-                    info.add_note(&note);
-                    r.state = STATE_HELD.to_string();
-                }
-                Ok(())
-            });
-        let trash = self
-            .current()
-            .reclaim
-            .as_ref()
-            .map_or(String::new(), |i| i.trash_path.clone());
-        refusal(
-            "ws/stale-held",
-            format!(
-                "{why}. {} is held at {trash}: nothing will delete it; `ckpt ws reclaim {} \
-                 --move-back` returns it{}",
-                self.record.name,
-                self.record.name,
-                if written.is_ok() {
-                    ""
-                } else {
-                    " (its record could not be updated)"
-                }
-            ),
-            JsonObject::from([(
-                "workspace_id",
-                JsonValue::from(self.record.workspace_id.as_str()),
-            )]),
-        )
-    }
-
     fn reopen_trash(&self, record: &Record, info: &ReclaimInfo) -> Result<Trash, CheckpointError> {
         let path = PathBuf::from(&info.trash_path);
         let parent_path = Path::new(&record.path).parent().ok_or_else(|| {
@@ -2081,310 +1961,4 @@ impl<'a> Run<'a> {
             tree: RefCell::default(),
         })
     }
-}
-
-/// Run a stale reclaim: quarantine a fresh candidate, or finish the
-/// quarantine of one a crashed run began. Never deletes project data.
-pub fn quarantine(
-    registry: &Registry,
-    ident: &StoreIdentity,
-    plan: Plan,
-    stale: &StaleOptions,
-) -> Result<ReclaimReport, CheckpointError> {
-    match plan {
-        Plan::Fresh(plan) => {
-            if let Some(blocker) = plan.blockers.first() {
-                return Err(refusal(
-                    blocker.code,
-                    blocker.message.clone(),
-                    JsonObject::new(),
-                ));
-            }
-            let mut run = Run::new(registry, ident, &plan.record, &plan.op);
-            run.stale = Some(stale.clone());
-            run.fresh(&plan)
-        }
-        Plan::Resume(resume)
-            if resume
-                .record
-                .reclaim
-                .as_ref()
-                .is_some_and(|i| i.due_at.is_some() && i.phase == PHASE_INTENT) =>
-        {
-            let op = resume
-                .record
-                .reclaim
-                .as_ref()
-                .map(|i| i.op.clone())
-                .unwrap_or_default();
-            let mut run = Run::new(registry, ident, &resume.record, &op);
-            run.stale = Some(stale.clone());
-            run.resume(&resume)
-        }
-        _ => Err(refusal(
-            "ws/not-ready",
-            "only a ready workspace, or one whose quarantine was interrupted, can be quarantined",
-            JsonObject::new(),
-        )),
-    }
-}
-
-/// Steps 5-6 of a stale reclaim, for a quarantined workspace whose
-/// `due_at` has passed: look for activity again, compare every remaining
-/// file's CONTENT with the rescue, and delete only a tree that matches
-/// exactly. Something using it, a difference, or a tree that cannot be shown
-/// to be the one quarantined holds it (`ws/stale-held`); a look that cannot
-/// be completed leaves it quarantined (`ws/cannot-tell`).
-pub fn purge(
-    registry: &Registry,
-    ident: &StoreIdentity,
-    record: Record,
-    stale: &StaleOptions,
-) -> Result<ReclaimReport, CheckpointError> {
-    let crashed_purge =
-        record.state == STATE_RECLAIMING && record.reclaim.as_ref().is_some_and(purge_not_begun);
-    if record.state != STATE_QUARANTINED && !crashed_purge {
-        return Err(refusal(
-            "ws/not-quarantined",
-            format!("{} is {}, not quarantined", record.name, record.state),
-            JsonObject::new(),
-        ));
-    }
-    let Some(info) = record.reclaim.clone() else {
-        return Err(refusal(
-            "ws/reclaim-record-damaged",
-            format!(
-                "{} is quarantined but its record names no operation",
-                record.name
-            ),
-            JsonObject::new(),
-        ));
-    };
-    let due = info
-        .due_at
-        .as_deref()
-        .and_then(checkpoint_format::parse_iso_ms_utc);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    match due {
-        Some(due) if due <= now_ms => {}
-        _ => return Err(quarantine_pending(&record)),
-    }
-    let mut run = Run::new(registry, ident, &record, &info.op);
-    run.stale = Some(stale.clone());
-    let trash = run.reopen_trash(&record, &info)?;
-    let in_trash = match trash.root.open_child_root(&trash.op) {
-        Ok(dir) => dir,
-        Err(err) => {
-            return Err(run.hold(&format!(
-                "its quarantined tree at {} could not be opened ({})",
-                trash.path.display(),
-                err.message
-            )))
-        }
-    };
-    if info.dir_identity.as_deref() != Some(identity_text(in_trash.identity()).as_str()) {
-        return Err(run.hold(&format!(
-            "{} is not the directory that was quarantined (its identity changed)",
-            trash.path.display()
-        )));
-    }
-    run.identity = Some(in_trash.identity());
-    super::refuse_restore_in(registry, &trash.path, |b| {
-        refusal(
-            b.code,
-            format!("{} It stays quarantined.", b.message),
-            JsonObject::new(),
-        )
-    })?;
-    if let Some(b) = crate::activity::stale_blocker(&trash.path, stale.sudo_scan) {
-        if b.code == "ws/cannot-tell" {
-            return Err(b.attach(refusal(
-                b.code,
-                format!("{}; it stays quarantined", b.why),
-                JsonObject::new(),
-            )));
-        }
-        return Err(b.attach(run.hold(&b.why)));
-    }
-    let tip = info.rescue_checkpoint.clone().unwrap_or_default();
-    let policy = run.trash_policy(&trash.path)?;
-    let check = check_tree(&run.store, &trash.path, &run.head, run.identity, &policy)?;
-    match &check.saved {
-        Saved::Saved { checkpoint, .. } if *checkpoint == tip => {}
-        Saved::CannotTell { reason } => {
-            return Err(refusal(
-                "ws/cannot-tell",
-                format!("its quarantined tree could not be compared with its rescue ({reason}); it stays quarantined"),
-                JsonObject::new(),
-            ));
-        }
-        Saved::Unsaved(unsaved) => {
-            return Err(run.hold(&format!(
-                "it no longer matches its rescue ({} added, {} changed, {} removed: {})",
-                unsaved.added,
-                unsaved.modified,
-                unsaved.removed,
-                unsaved
-                    .sample
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        other => {
-            return Err(run.hold(&format!(
-                "its rescue head no longer holds the quarantined checkpoint ({other:?})"
-            )));
-        }
-    }
-    // Matches: from here on it is an ordinary reclaim finishing in the trash
-    // (history re-checked, proven, stamped, last look, delete). A change in
-    // the instant since the comparison is the accepted H108 window.
-    let now = now_iso();
-    let (updated, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
-        match r.reclaim.as_mut() {
-            Some(i)
-                if i.op == info.op
-                    && (r.state == STATE_QUARANTINED
-                        || (r.state == STATE_RECLAIMING && purge_not_begun(i))) =>
-            {
-                i.phase = PHASE_PURGING.to_string();
-                r.state = STATE_RECLAIMING.to_string();
-                r.last_seen_at = now.clone();
-                Ok(())
-            }
-            _ => Err(refusal(
-                "ws/busy",
-                "the record changed while the purge was checking it",
-                JsonObject::new(),
-            )),
-        }
-    })?;
-    run.record = updated;
-    run.purging = true;
-    let mut report = run.in_trash(trash, in_trash, PHASE_PURGING, tip)?;
-    report.resumed = true;
-    Ok(report)
-}
-
-/// A stale purge that stopped before its delete began: `purging`, or the
-/// `deleting` an older binary recorded before its last look, with
-/// `delete_started` still false. It is purged again with every check, or
-/// moved back; never finished as an ordinary reclaim (H116).
-pub fn purge_not_begun(info: &ReclaimInfo) -> bool {
-    info.due_at.is_some()
-        && !info.delete_started
-        && (info.phase == PHASE_PURGING || info.phase == PHASE_DELETING)
-}
-
-/// Return a quarantined or held tree to its own path, as a ready workspace.
-/// Its ignored output, freed when it was quarantined, does not come back.
-pub fn move_back(registry: &Registry, record: Record) -> Result<Record, CheckpointError> {
-    let interrupted = record.state == STATE_RECLAIMING
-        && record
-            .reclaim
-            .as_ref()
-            .is_some_and(|i| i.due_at.is_some() && (i.phase == PHASE_INTENT || purge_not_begun(i)));
-    if record.state != STATE_QUARANTINED && record.state != STATE_HELD && !interrupted {
-        return Err(refusal(
-            "ws/not-quarantined",
-            format!(
-                "{} is {}: only a quarantined or held workspace can be moved back",
-                record.name, record.state
-            ),
-            JsonObject::new(),
-        ));
-    }
-    let Some(info) = record.reclaim.clone() else {
-        return Err(refusal(
-            "ws/reclaim-record-damaged",
-            format!("{} names no reclaim operation", record.name),
-            JsonObject::new(),
-        ));
-    };
-    // The identity is only used to save; moving back saves nothing.
-    let ident = StoreIdentity {
-        project_id: String::new(),
-        root_id: String::new(),
-    };
-    let run = Run::new(registry, &ident, &record, &info.op);
-    let trash = run.reopen_trash(&record, &info)?;
-    let in_trash_now = trash.root.metadata(&trash.op)?.is_some();
-    if in_trash_now {
-        let in_trash = trash.root.open_child_root(&trash.op)?;
-        if info.dir_identity.as_deref() != Some(identity_text(in_trash.identity()).as_str()) {
-            return Err(refusal(
-                "ws/trash-mismatch",
-                format!(
-                    "{} is not the directory that was quarantined; it was not moved",
-                    trash.path.display()
-                ),
-                JsonObject::new(),
-            ));
-        }
-        super::refuse_restore_in(registry, &trash.path, |b| {
-            refusal(b.code, b.message, JsonObject::new())
-        })?;
-        drop(in_trash);
-        trash
-            .parent
-            .rename_noreplace(&trash.rel(), &trash.name)
-            .map_err(|err| {
-                refusal(
-                    "ws/move-back-failed",
-                    format!(
-                        "could not move {} back to {}: {} (is something at that path now?)",
-                        trash.path.display(),
-                        record.path,
-                        err.message
-                    ),
-                    JsonObject::new(),
-                )
-            })?;
-    } else {
-        // A stale reclaim interrupted before its move: the tree must still
-        // be at its path, and be the one the reclaim began with.
-        let here = PlatformRootedDir::open(Path::new(&record.path)).map_err(|err| {
-            refusal(
-                "ws/move-back-failed",
-                format!(
-                    "{} is neither in the trash area nor at {} ({})",
-                    record.name, record.path, err.message
-                ),
-                JsonObject::new(),
-            )
-        })?;
-        if !interrupted
-            || info.dir_identity.as_deref() != Some(identity_text(here.identity()).as_str())
-        {
-            return Err(refusal(
-                "ws/move-back-failed",
-                format!(
-                    "{} is not in the trash area, and {} is not the tree that was quarantined",
-                    record.name, record.path
-                ),
-                JsonObject::new(),
-            ));
-        }
-    }
-    if let Some(cleanup) = &info.vcs_cleanup {
-        super::cleanup::quarantine_unlock(cleanup, &record.workspace_id, &info.op);
-    }
-    let now = now_iso();
-    let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
-        if r.reclaim.as_ref().is_some_and(|i| i.op == info.op) {
-            r.state = STATE_READY.to_string();
-            r.reclaim = None;
-            // Taken back: no longer released, or a later run would take it
-            // again as soon as it is idle.
-            r.released_at = None;
-            r.last_seen_at = now.clone();
-        }
-        Ok(())
-    })?;
-    Ok(record)
 }

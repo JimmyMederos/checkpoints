@@ -93,6 +93,13 @@ impl Blocker {
         self
     }
 
+    /// Could this be over by itself: a look that got no answer, or programs
+    /// none of which is shown to be this user's (a virus scanner)?
+    pub(crate) fn passing(&self) -> bool {
+        let others = |in_use: &InUse| in_use.holders.iter().all(|h| h.mine != Some(true));
+        self.cannot_tell || self.in_use.as_deref().is_some_and(others)
+    }
+
     /// What `--json` says besides the code and the message: nothing, but for
     /// a tree in use.
     pub fn detail(&self) -> JsonObject {
@@ -112,7 +119,7 @@ impl Blocker {
     }
 
     /// The refusal this blocker is, with `what_now` after its message.
-    pub(crate) fn refuse(&self, what_now: &str) -> CheckpointError {
+    pub fn refuse(&self, what_now: &str) -> CheckpointError {
         checkpoint_format::error::refusal(
             self.code,
             format!("{}. {what_now}", self.message),
