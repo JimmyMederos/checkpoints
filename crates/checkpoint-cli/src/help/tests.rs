@@ -257,7 +257,11 @@ fn the_ws_overview_names_every_ws_subcommand_and_every_flag_they_take() {
         );
         assert!(text.contains(verb.summary), "{}", verb.name);
         assert!(line.contains(sub), "the overview's ws line omits {sub}");
-        for (left, _) in verb.flags {
+        for (left, about) in verb.flags {
+            // Listed on the verb's own page only, as refused.
+            if cfg!(windows) && *about == "not on Windows yet" {
+                continue;
+            }
             for flag in names_in(left) {
                 // `ws list --stale` is a placeholder that refuses.
                 if verb.name == "ws list" && flag == "stale" {

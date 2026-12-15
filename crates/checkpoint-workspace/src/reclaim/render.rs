@@ -169,17 +169,26 @@ impl ReclaimPlan {
             JsonValue::from(self.trash_path.to_string_lossy().as_ref()),
         );
         o.set("keep_branch", JsonValue::Bool(self.keep_branch));
+        if let Some(streams) = &self.named_streams {
+            o.set("named_streams", streams.to_json());
+        }
         o.set(
             "blockers",
             JsonValue::Array(
                 self.blockers
                     .iter()
                     .map(|b| {
-                        JsonValue::Object(JsonObject::from([
+                        let mut o = JsonObject::from([
                             ("code", JsonValue::from(b.code)),
                             ("message", JsonValue::from(b.message.as_str())),
                             ("cannot_tell", JsonValue::Bool(b.cannot_tell)),
-                        ]))
+                        ]);
+                        // Only on Windows, only when a program is why:
+                        // `holders` and `unanswered`.
+                        if let Some(in_use) = &b.in_use {
+                            in_use.describe_into(&mut o);
+                        }
+                        JsonValue::Object(o)
                     })
                     .collect(),
             ),

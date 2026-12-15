@@ -54,7 +54,7 @@ use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_SYNCHRONOU
 
 /// What the handle a removal holds is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// A regular file (or a file whose attributes say nothing else).
     File,
     /// A reparse point that names another place: a junction, a symbolic
@@ -92,7 +92,7 @@ fn kind_of(file: &File) -> io::Result<Kind> {
     kind_from(attributes, tag)
 }
 
-fn kind_from(attributes: u32, tag: u32) -> io::Result<Kind> {
+pub(super) fn kind_from(attributes: u32, tag: u32) -> io::Result<Kind> {
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         if is_name_surrogate(tag) {
             return Ok(Kind::Link);

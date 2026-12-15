@@ -37,13 +37,16 @@
 //! own refuses before anything is written), so the rename is atomic and the
 //! original path is free the moment it lands.
 
+mod advice;
 pub mod cleanup;
 pub mod delete;
 mod engine;
 pub mod mounts;
+pub mod progress;
 mod quarantine_status;
 mod rescue;
 mod restore_record;
+mod tree_checks;
 pub mod vcs;
 
 use std::path::{Path, PathBuf};
@@ -63,6 +66,7 @@ pub(crate) use rescue::{
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
+pub use tree_checks::{Holding, InUse, NamedStreams, NoAnswer};
 pub use vcs::{
     blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim, CANNOT_TELL_CODES,
 };
@@ -157,6 +161,9 @@ pub struct ReclaimPlan {
     pub status: Option<WorkspaceStatus>,
     pub rescue: RescueState,
     pub vcs: VcsReclaim,
+    /// Entries with named data streams, which are not rescued. `None` where
+    /// that is not looked at (every platform but Windows).
+    pub named_streams: Option<NamedStreams>,
     pub trash_path: PathBuf,
     pub blockers: Vec<Blocker>,
 }
@@ -184,6 +191,13 @@ pub enum Plan {
     Fresh(Box<ReclaimPlan>),
     Resume(Box<ResumePlan>),
     AlreadyReclaimed(Box<Record>),
+}
+
+/// On Windows a file system call can wait for a program that never answers;
+/// a reclaim refuses then, and need not wait as long as other commands do.
+fn limit_waits() -> checkpoint_fs::wait_limit::LimitedWaits {
+    use std::time::Duration;
+    checkpoint_fs::wait_limit::limit_waits(Duration::from_secs(5), Duration::from_secs(1))
 }
 
 fn new_op() -> Result<String, CheckpointError> {
@@ -280,6 +294,8 @@ pub fn plan(
             JsonObject::new(),
         ));
     }
+    // No step of a reclaim waits long for another program (Windows).
+    let _waits = limit_waits();
     match record.state.as_str() {
         STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
         STATE_DAMAGED => {
@@ -331,9 +347,9 @@ pub fn plan(
             return Err(refusal(
                 "ws/creating",
                 format!(
-                    "{} is still being created (`ckpt ws new`); finish it with `ckpt ws new {} \
-                     --continue` (or undo it with `--abandon`) before reclaiming it",
-                    record.name, record.name
+                    "{} is still being created (`ckpt ws new`); {}",
+                    record.name,
+                    advice::unfinished_new(&record.name)
                 ),
                 JsonObject::from([(
                     "workspace_id",
@@ -434,6 +450,7 @@ pub fn plan(
             reason: "not looked at".to_string(),
         },
         vcs: VcsReclaim::None,
+        named_streams: None,
         trash_path,
         blockers: Vec::new(),
         op,
@@ -446,6 +463,7 @@ pub fn plan(
         return Ok(Plan::Fresh(Box::new(plan)));
     }
     let store = registry.store();
+    let looking = progress::step("looking at the tree and its repository");
     let status = workspace_status_against(&tree, store, Some(&head))?;
 
     // Cannot tell: any unreadable path (or a head that cannot be compared).
@@ -568,6 +586,14 @@ pub fn plan(
     let (history, vcs_facts) = history_blockers(&tree, &status, options.keep_branch);
     plan.vcs = vcs_facts;
     blockers.extend(history);
+    drop(looking);
+    // Windows: what the removal would refuse part way, and who uses the tree.
+    let ignored = &status.classification.ignored_roots;
+    // real-path: both are relative to the tree, in the spelling its folders list.
+    let is_root = |path: &str| ignored.iter().any(|root| root.path == path);
+    let checks = tree_checks::plan_checks(&tree, &is_root);
+    plan.named_streams = checks.streams;
+    blockers.extend(checks.blockers);
 
     plan.status = Some(status);
     plan.blockers = blockers;
@@ -755,13 +781,43 @@ fn inside_a_repository(tree: &Path) -> bool {
         .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
 }
 
+/// `Err`, unless `error` says that nothing is at `path`.
+#[cfg(windows)]
+fn unless_gone(record: &Record, path: &str, error: &std::io::Error) -> Result<(), CheckpointError> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    if matches!(error.kind(), NotFound | NotADirectory) {
+        return Ok(());
+    }
+    Err(cannot_find(record, path, &error.to_string()))
+}
+
+#[cfg(windows)]
+fn cannot_find(record: &Record, path: &str, why: &str) -> CheckpointError {
+    refusal(
+        "ws/cannot-tell",
+        format!(
+            "whether the tree of {} is at {path} could not be found out ({why}); nothing was \
+             changed",
+            record.name
+        ),
+        JsonObject::new(),
+    )
+}
+
 /// For a `reclaiming` record: where the tree is. `None` means it is still at
 /// its own path (resume as a fresh reclaim, re-planned).
 fn resume_location(record: &Record) -> Result<Option<ResumePlan>, CheckpointError> {
     let Some(info) = &record.reclaim else {
         return Ok(None);
     };
-    let in_trash = std::fs::symlink_metadata(&info.trash_path).is_ok();
+    let looked = std::fs::symlink_metadata(&info.trash_path);
+    // Windows: "it is there and I may not look" is not "it is gone", which
+    // would finish the record over a tree nobody deleted.
+    #[cfg(windows)]
+    if let Err(error) = &looked {
+        unless_gone(record, &info.trash_path, error)?;
+    }
+    let in_trash = looked.is_ok();
     if in_trash {
         return Ok(Some(ResumePlan {
             record: record.clone(),
@@ -775,9 +831,21 @@ fn resume_location(record: &Record) -> Result<Option<ResumePlan>, CheckpointErro
     // Not in the trash: is the original path still the tree this reclaim
     // started with?
     let original = Path::new(&record.path);
-    if let Ok(meta) = std::fs::symlink_metadata(original) {
+    let looked = std::fs::symlink_metadata(original);
+    #[cfg(windows)]
+    if let Err(error) = &looked {
+        unless_gone(record, &record.path, error)?;
+    }
+    if let Ok(meta) = looked {
         if meta.is_dir() {
-            let same = match (&info.dir_identity, PlatformRootedDir::open(original)) {
+            let opened = PlatformRootedDir::open(original);
+            #[cfg(windows)]
+            if let Err(error) = &opened {
+                if error.code != "ENOENT" {
+                    return Err(cannot_find(record, &record.path, &error.message));
+                }
+            }
+            let same = match (&info.dir_identity, opened) {
                 (Some(want), Ok(dir)) => &engine::identity_text(dir.identity()) == want,
                 (None, Ok(_)) => true,
                 (_, Err(_)) => false,

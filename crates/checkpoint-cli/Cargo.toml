@@ -60,3 +60,18 @@ checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-sea
 checkpoint-salvage = { path = "../checkpoint-salvage" }
 checkpoint-store = { path = "../checkpoint-store", features = ["test-seams"] }
 checkpoint-workspace = { path = "../checkpoint-workspace", features = ["test-seams"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The reclaim tests share checkpoint-fs's test children that hold a tree
+# (tests/support/holder.rs): programs that map, load, lease or watch a file in
+# it. Test-only; the version and the features are checkpoint-fs's own.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_AppLocker",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

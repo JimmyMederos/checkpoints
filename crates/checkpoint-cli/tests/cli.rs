@@ -26,10 +26,10 @@ mod size_report;
 mod support;
 #[path = "cli/travel_verbs.rs"]
 mod travel_verbs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "cli/ws_policy.rs"]
 mod ws_policy;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "cli/ws_reclaim.rs"]
 mod ws_reclaim;
 // The ws_* modules drive `ckpt ws ...`, which refuses on Windows (see
@@ -37,7 +37,7 @@ mod ws_reclaim;
 #[cfg(not(windows))]
 #[path = "cli/ws_registry.rs"]
 mod ws_registry;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 #[cfg(not(windows))]

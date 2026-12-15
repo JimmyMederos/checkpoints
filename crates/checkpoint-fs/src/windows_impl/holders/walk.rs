@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
+use super::super::pool::{drain, lock};
 use super::super::root::is_name_surrogate;
 use super::super::{nt_open_self, workspace, WinDir, ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY};
 use super::ask::{open_entry, reference, removal_opens, users_of, vouched, Use, Users};
@@ -151,12 +152,6 @@ struct Listed {
     reparse: bool,
 }
 
-#[derive(Default)]
-struct Queue {
-    jobs: Vec<Job>,
-    running: usize,
-}
-
 /// An entry as it was asked: its id, and whether it was a reparse point.
 type Asked = (u64, bool);
 
@@ -177,14 +172,6 @@ pub(super) struct Walk<'a> {
     failed: Mutex<Failures>,
     /// This pass met something no earlier one asked, or that changed under it.
     news: AtomicBool,
-    queue: Mutex<Queue>,
-    wake: Condvar,
-}
-
-/// A worker that panicked already fails the scan (the scope passes the
-/// panic on); the data a lock guards is whole between any two statements here.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The name is no longer there.
@@ -203,8 +190,6 @@ impl<'a> Walk<'a> {
             found: Mutex::default(),
             failed: Mutex::default(),
             news: AtomicBool::new(false),
-            queue: Mutex::default(),
-            wake: Condvar::new(),
         }
     }
 
@@ -245,61 +230,17 @@ impl<'a> Walk<'a> {
     }
 
     fn pass(&self) {
-        lock(&self.queue).jobs.push(Job::Top);
-        std::thread::scope(|scope| {
-            for _ in 1..self.workers {
-                // Fewer threads, if the system has no more to give, is slower
-                // and not wrong: this one works too.
-                let _ = std::thread::Builder::new().spawn_scoped(scope, || self.work());
+        drain(self.workers, Job::Top, &|job| match job {
+            Job::Top => self.directory(Vec::new(), None, self.root.try_clone()),
+            Job::Directory(parent, name, id) => {
+                let opened = parent.dir.open_subdir_read(&name);
+                self.directory(parent.child(&name), Some(id), opened)
             }
-            self.work();
+            Job::Entry(parent, entry) => {
+                self.entry(&parent, &entry);
+                Vec::new()
+            }
         });
-    }
-
-    fn work(&self) {
-        /// Counts a job out even when it panics, so no other thread waits for
-        /// its children for ever.
-        struct Running<'w, 'a>(&'w Walk<'a>);
-        impl Drop for Running<'_, '_> {
-            fn drop(&mut self) {
-                lock(&self.0.queue).running -= 1;
-                self.0.wake.notify_all();
-            }
-        }
-        loop {
-            let job = {
-                let mut queue = lock(&self.queue);
-                loop {
-                    // Last in, first out: few directories are open at a time.
-                    if let Some(job) = queue.jobs.pop() {
-                        queue.running += 1;
-                        break job;
-                    }
-                    if queue.running == 0 {
-                        return;
-                    }
-                    queue = self
-                        .wake
-                        .wait(queue)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            };
-            let _running = Running(self);
-            let children = match job {
-                Job::Top => self.directory(Vec::new(), None, self.root.try_clone()),
-                Job::Directory(parent, name, id) => {
-                    let opened = parent.dir.open_subdir_read(&name);
-                    self.directory(parent.child(&name), Some(id), opened)
-                }
-                Job::Entry(parent, entry) => {
-                    self.entry(&parent, &entry);
-                    Vec::new()
-                }
-            };
-            if !children.is_empty() {
-                lock(&self.queue).jobs.extend(children);
-            }
-        }
     }
 
     /// Ask a directory, once, and list it, on every pass. The jobs for what it

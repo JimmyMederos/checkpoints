@@ -237,9 +237,10 @@ pub(crate) fn require_live(record: &Record) -> Result<(), CheckpointError> {
         (PathState::Missing, _) => Err(refusal(
             "ws/tree-missing",
             format!(
-                "{} is not at its registered path {}; if it moved, `ckpt ws adopt <new path>` \
-                 follows it",
-                record.name, record.path
+                "{} is not at its registered path {}; {}",
+                record.name,
+                record.path,
+                super::advice::tree_moved(&record.path)
             ),
             details(&[]),
         )),
@@ -258,10 +259,10 @@ pub(crate) fn require_live(record: &Record) -> Result<(), CheckpointError> {
             "ws/marker-missing",
             format!(
                 "{} has no {} marker, so it cannot be shown to be the workspace the registry \
-                 means; `ckpt ws adopt {}` repairs it",
+                 means; {}",
                 record.path,
                 crate::registry::MARKER_FILE,
-                record.path
+                super::advice::marker_missing(&record.path)
             ),
             details(&[]),
         )),

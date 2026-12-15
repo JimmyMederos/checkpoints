@@ -7,8 +7,9 @@
 //! Each test names a way data was lost, or could have been, and states what
 //! is expected instead.
 //!
-//! Linux only, like the rest of the reclaim tests.
-#![cfg(target_os = "linux")]
+//! Linux and Windows. What is different on Windows is in the helpers of
+//! `cli/ws_sandbox.rs` and said there.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -19,7 +20,8 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::JsonValue;
 use ws_sandbox::{
-    get, git, git_available, int, json, repo, snapshot, text, with_origin, write, Sandbox,
+    fake_git, get, git, git_available, int, json, path_with, repo, snapshot, text, trash_of,
+    unreadable, with_origin, write, FakeGit, Sandbox, Writer,
 };
 
 fn blocker_codes(doc: &JsonValue) -> Vec<String> {
@@ -418,52 +420,10 @@ fn a_plan_with_nothing_ignored_says_there_is_no_policy_to_name() {
 // H5: writes after the last verification
 // ---------------------------------------------------------------------
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PAUSE: &str = "ws-reclaim:deleting-recorded-before-delete";
-
-/// A process that holds the tree as its working directory and does what it
-/// is told when it is told, so a test can play "a writer that kept running"
-/// at an exact point instead of sleeping and hoping. `script` runs in `sh`
-/// after one line arrives on its stdin; it prints `done` when finished.
-struct Writer {
-    child: Child,
-    lines: BufReader<std::process::ChildStdout>,
-}
-
-impl Writer {
-    fn start(tree: &Path, script: &str) -> Writer {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(format!("read go; {script}; echo done"))
-            .current_dir(tree)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn the writer");
-        let lines = BufReader::new(child.stdout.take().unwrap());
-        Writer { child, lines }
-    }
-
-    /// Release the writer and wait until it has finished writing.
-    fn go(&mut self) {
-        let stdin = self.child.stdin.as_mut().unwrap();
-        writeln!(stdin, "go").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        self.lines.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "done", "the writer did not finish");
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// Run `ws reclaim alpha --yes` paused at the point after the last
 /// verification and before the first removal; `during` runs there.
@@ -511,12 +471,7 @@ fn the_declared_ws_pause_points_are_exactly_the_one_these_suites_arm() {
 }
 
 fn trash_tree(sb: &Sandbox) -> PathBuf {
-    fs::read_dir(sb.ws_dir().join(".ckpt-trash"))
-        .expect("the tree is in the trash area")
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
+    trash_of(&sb.ws_dir())
 }
 
 #[test]
@@ -635,7 +590,10 @@ fn a_nested_repository_that_appears_late_in_an_ignored_root_stops_the_delete() {
 
 /// A shared, writable memory mapping of a file, held by the test process
 /// ("a program that keeps a database open"). A store into a page that is
-/// already dirty makes no system call and moves neither time.
+/// already dirty makes no system call and moves neither time. Windows does
+/// not rename a tree that a program has a file of mapped, so the reclaim
+/// refuses before this can happen (`ws_reclaim_windows.rs`).
+#[cfg(unix)]
 mod mapped {
     use std::os::fd::AsRawFd;
 
@@ -691,6 +649,7 @@ mod mapped {
 /// `db.bin` gone with `SECOND` in it). The delete now compares every saved
 /// file's content, on the handle it removes, with the digest the rescue
 /// manifest holds (the restore executor's last look, H74), and stops.
+#[cfg(unix)]
 #[test]
 fn a_write_through_a_memory_mapping_after_the_last_verification_stops_the_delete() {
     let sb = Sandbox::new("late-mmap");
@@ -1110,16 +1069,6 @@ fn tracked_files_git_was_told_not_to_watch_under_an_ignored_path_are_refused() {
 // ---------------------------------------------------------------------
 // H29: git facts are checked again after the tree has moved
 // ---------------------------------------------------------------------
-
-/// Where the tree of a stopped reclaim sits in the trash area.
-fn trash_of(parent: &Path) -> PathBuf {
-    fs::read_dir(parent.join(".ckpt-trash"))
-        .expect("the tree is in the trash area")
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-}
 
 // ---------------------------------------------------------------------
 // H136: a file left at a private name by a stopped guarded removal
@@ -1549,18 +1498,15 @@ fn another_vcs_directory_at_the_root_is_cannot_tell_not_ignored() {
 
 #[test]
 fn a_marker_that_cannot_be_read_is_cannot_tell_exit_3() {
-    use std::os::unix::fs::PermissionsExt;
     let sb = Sandbox::new("marker-unreadable");
     let tree = sb.tree("alpha");
     sb.adopt(&tree);
-    let marker = tree.join(".checkpoint-workspace");
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(&marker).is_ok() {
+    let Some(guard) = unreadable(&tree.join(".checkpoint-workspace")) else {
         return; // running as root: permissions do not apply
-    }
+    };
     let dry = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
     let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(guard);
     assert_eq!(dry.code, 3, "{}{}", dry.stdout, dry.stderr);
     assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
     assert!(tree.join("src/lib.rs").exists());
@@ -1621,8 +1567,7 @@ fn ckpt_env(
         command.env(k, v);
     }
     if let Some(prefix) = path_prefix {
-        let path = std::env::var("PATH").unwrap_or_default();
-        command.env("PATH", format!("{}:{path}", prefix.display()));
+        command.env("PATH", path_with(prefix));
     }
     let output = command.output().expect("spawn ckpt");
     ws_sandbox::Out {
@@ -1639,13 +1584,7 @@ fn a_git_that_never_answers_is_killed_and_the_facts_are_cannot_tell() {
     }
     let (sb, _dir, _) = tracked_vendor("git-hang");
     // A `git` that hangs, ahead of the real one on PATH.
-    let fake = sb.0.join("fakebin");
-    fs::create_dir_all(&fake).unwrap();
-    fs::write(fake.join("git"), "#!/bin/sh\nexec sleep 300\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(fake.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let fake = fake_git(&sb, FakeGit::Hangs);
     let started = Instant::now();
     let out = ckpt_env(
         &sb,
@@ -1658,6 +1597,11 @@ fn a_git_that_never_answers_is_killed_and_the_facts_are_cannot_tell() {
     assert!(out.stdout.contains("did not answer"), "{}", out.stdout);
 }
 
+/// A path as `sh` reads it.
+fn for_sh(path: &Path) -> String {
+    path.to_str().unwrap().replace('\\', "/")
+}
+
 #[test]
 fn a_repositorys_fsmonitor_hook_is_never_run() {
     if !git_available() {
@@ -1668,14 +1612,12 @@ fn a_repositorys_fsmonitor_hook_is_never_run() {
     let hook = sb.0.join("hook.sh");
     fs::write(
         &hook,
-        format!("#!/bin/sh\ntouch {}\nsleep 40\n", marker.display()),
+        format!("#!/bin/sh\ntouch {}\nsleep 40\n", for_sh(&marker)),
     )
     .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    git(&dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    #[cfg(unix)]
+    ws_sandbox::set_mode(&hook, 0o755);
+    git(&dir, &["config", "core.fsmonitor", &for_sh(&hook)]);
     let started = Instant::now();
     let out = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
     assert!(
@@ -2075,18 +2017,6 @@ fn killed_at_the_gate(tag: &str) -> (Sandbox, PathBuf, PathBuf, String) {
     (sb, trash, parent, id)
 }
 
-/// A `git` ahead of the real one that does `body`.
-fn fake_git(sb: &Sandbox, body: &str) -> PathBuf {
-    let bin = sb.0.join("fakegit");
-    fs::create_dir_all(&bin).unwrap();
-    fs::write(bin.join("git"), format!("#!/bin/sh\n{body}\n")).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bin
-}
-
 #[test]
 fn a_repository_that_cannot_be_read_and_compared_is_never_deleted_whatever_the_record_says() {
     if !git_available() {
@@ -2105,13 +2035,13 @@ fn a_repository_that_cannot_be_read_and_compared_is_never_deleted_whatever_the_r
         let out = match case {
             "no-git" => ckpt_env(&sb, &[("PATH", "")], None, &args),
             "git-times-out" => {
-                let bin = fake_git(&sb, "exec sleep 300");
+                let bin = fake_git(&sb, FakeGit::Hangs);
                 ckpt_env(&sb, &[("CKPT_GIT_TIMEOUT_SECS", "1")], Some(&bin), &args)
             }
             "dubious-ownership" => {
                 let bin = fake_git(
                     &sb,
-                    "echo 'fatal: detected dubious ownership in repository at /x' >&2; exit 128",
+                    FakeGit::Fails("fatal: detected dubious ownership in repository at /x"),
                 );
                 ckpt_env(&sb, &[], Some(&bin), &args)
             }
@@ -2129,10 +2059,15 @@ fn a_repository_that_cannot_be_read_and_compared_is_never_deleted_whatever_the_r
         let message = text(&json(&out), &["message"]).to_string();
         // The way forward is spelled out, with what is at risk.
         let git_dir = trash.join(".git");
-        assert!(
-            message.contains(&format!("rm -rf -- '{}'", git_dir.display())),
-            "{case}: {message}"
-        );
+        let remove = if cfg!(windows) {
+            format!(
+                "Remove-Item -Recurse -Force -LiteralPath '{}'",
+                git_dir.display()
+            )
+        } else {
+            format!("rm -rf -- '{}'", git_dir.display())
+        };
+        assert!(message.contains(&remove), "{case}: {message}");
         assert!(
             message.contains(&format!(
                 "git --git-dir '{}' log --all --oneline",
@@ -2306,6 +2241,8 @@ fn a_restore_interrupted_in_the_workspace_after_the_plan_stops_the_reclaim_befor
 
 /// R8 for `ws save`: a restore that starts while a workspace is being saved is
 /// refused (the save holds the restore guard for its whole run).
+// Linux: `ws save` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn a_restore_cannot_begin_while_a_workspace_is_being_saved() {
     let sb = Sandbox::new("ws-save-guard");

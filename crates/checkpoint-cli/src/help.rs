@@ -770,79 +770,7 @@ session). Exits with the command's exit code.",
         exit: "0 verified or nothing to do; 1 files differ; 3 files changed while being checked.",
         examples: &["ckpt ws verify agent-2"],
     },
-    Verb {
-        name: "ws reclaim",
-        group: Group::Workspaces,
-        summary: "delete a workspace's tree (experimental; see known limits)",
-        usage: &[
-            "ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]",
-            "ckpt ws reclaim --stale [--dry-run | --yes [--purge-only]] [--idle <age>] [--grace <age>]",
-            "    [--released-only] [--sudo-scan]",
-            "ckpt ws reclaim <name|id|path> --move-back",
-        ],
-        about: "\
-Deletes a workspace's whole tree. First its project data is saved on the
-workspace's rescue head and verified (every object read back and hashed,
-the tree compared again) BEFORE anything is deleted. What .ckptignore names
-(build output) is freed without a rescue and its size is printed first.
---dry-run prints the plan; without --yes it is printed and refused. It
-refuses on unreadable paths (exit 3), unpushed commits (push, or
---keep-branch for a linked worktree), stashes, a merge or rebase, nested
-repositories. The tree is renamed into a trash area beside it, then
-deleted; rerun to finish a reclaim that stopped.
-
---stale works on every workspace. A ready one is taken when it is idle
-(no change for --idle, 24h), no process uses it, all of it is yours (and,
-with --released-only, it was `ws release`d): rescued, moved into
-quarantine, looked at again, its build output freed. After --grace (24h)
-a run compares every remaining file with the rescue and deletes the tree
-only if it matches; otherwise it is held. --move-back returns a
-quarantined or held tree. Uninspectable processes of yours mean
-cannot-tell unless --sudo-scan reads them through sudo -n.",
-        flags: &[
-            ("--dry-run", "print the plan and change nothing"),
-            ("--yes", "go ahead (after reading the plan)"),
-            (
-                "--keep-branch",
-                "leave the branch of a linked git worktree in the shared repository",
-            ),
-            (
-                "--stale",
-                "every workspace: quarantine the stale, purge the due",
-            ),
-            (
-                "--idle <age>",
-                "with --stale: no change for this long (24h, 90m, 7d)",
-            ),
-            (
-                "--grace <age>",
-                "with --stale: how long quarantine lasts (24h)",
-            ),
-            (
-                "--released-only",
-                "with --stale: only workspaces marked `ws release`",
-            ),
-            (
-                "--sudo-scan",
-                "with --stale: read uninspectable processes (sudo -n; on by CKPT_SUDO_SCAN=1)",
-            ),
-            (
-                "--move-back",
-                "return a quarantined or held tree to its path",
-            ),
-            (
-                "--purge-only",
-                "with --stale --yes: only purge due quarantines (for a timer)",
-            ),
-        ],
-        exit: "3 when something could not be read or compared.",
-        examples: &[
-            "ckpt ws reclaim agent-2 --dry-run",
-            "ckpt ws reclaim agent-2 --yes",
-            "ckpt ws reclaim --stale --dry-run --idle 48h",
-            "ckpt ws reclaim --stale --yes --sudo-scan",
-        ],
-    },
+    reclaim::RECLAIM,
     Verb {
         name: "ws restore",
         group: Group::Workspaces,
@@ -1244,6 +1172,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 }
 
 mod options;
+mod reclaim;
 mod workspace;
 use options::OPTIONS_PAGE;
 

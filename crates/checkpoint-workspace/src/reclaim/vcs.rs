@@ -31,6 +31,9 @@
 
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::{CheckpointError, JsonObject};
+
+use super::tree_checks::InUse;
 use crate::git::{in_progress, run, GitError};
 
 /// The refusal codes that mean "could not find out", not "found a problem":
@@ -51,6 +54,8 @@ pub struct Blocker {
     pub message: String,
     /// `true` when the refusal is "cannot tell" (exit 3), not a verdict.
     pub cannot_tell: bool,
+    /// Who uses the tree, when that is what refuses (Windows).
+    pub in_use: Option<Box<InUse>>,
 }
 
 impl Blocker {
@@ -69,6 +74,7 @@ impl Blocker {
             code,
             message: message.into(),
             cannot_tell: false,
+            in_use: None,
         }
     }
 
@@ -77,7 +83,41 @@ impl Blocker {
             code,
             message: message.into(),
             cannot_tell: true,
+            in_use: None,
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_in_use(mut self, in_use: InUse) -> Blocker {
+        self.in_use = Some(Box::new(in_use));
+        self
+    }
+
+    /// What `--json` says besides the code and the message: nothing, but for
+    /// a tree in use.
+    pub fn detail(&self) -> JsonObject {
+        let mut detail = JsonObject::new();
+        if let Some(in_use) = &self.in_use {
+            in_use.describe_into(&mut detail);
+        }
+        detail
+    }
+
+    /// `error` with what [`Self::detail`] says added.
+    pub(crate) fn attach_to(&self, mut error: CheckpointError) -> CheckpointError {
+        if let Some(in_use) = &self.in_use {
+            in_use.describe_into(&mut error.detail);
+        }
+        error
+    }
+
+    /// The refusal this blocker is, with `what_now` after its message.
+    pub(crate) fn refuse(&self, what_now: &str) -> CheckpointError {
+        checkpoint_format::error::refusal(
+            self.code,
+            format!("{}. {what_now}", self.message),
+            self.detail(),
+        )
     }
 }
 
@@ -277,7 +317,8 @@ fn gitdir_inside_tree(root: &Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
+    // Bounded: on Windows a program's lease on the file could hold it up.
+    let text = checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&dot_git)).ok()?;
     let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     let resolved = checkpoint_fs::ntfs::real_path(&root.join(target)).ok()?;
     let root_real = checkpoint_fs::ntfs::real_path(root).ok()?;

@@ -131,6 +131,8 @@ mod facts;
 mod holders;
 #[path = "windows_impl/owner.rs"]
 mod owner;
+#[path = "windows_impl/pool.rs"]
+mod pool;
 #[path = "windows_impl/private_dir.rs"]
 mod private_dir;
 #[path = "windows_impl/probe.rs"]
@@ -139,6 +141,8 @@ mod probe;
 mod process;
 #[path = "windows_impl/root.rs"]
 mod root;
+#[path = "windows_impl/survey.rs"]
+mod survey;
 #[path = "windows_impl/sync_roots.rs"]
 mod sync_roots;
 #[path = "windows_impl/volume.rs"]
@@ -155,6 +159,8 @@ pub use process::{
     process_probe, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
     windows_uptime_ms, ProcessProbe,
 };
+pub(crate) use survey::survey;
+pub use survey::TreeSurvey;
 pub use volume::{volume_facts, workspace_admission, Unadmitted, VolumeFacts};
 pub(crate) use wait_limit::{bounded, set_wait_limits};
 

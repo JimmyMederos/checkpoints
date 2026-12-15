@@ -41,8 +41,14 @@ fn reclaim_preview_uses_the_original_store_from_another_project() {
             "'<empty dir>'",
             &checkpoint_format::shell_quote(target.to_str().unwrap()),
         );
-    let out = std::process::Command::new("sh")
-        .args(["-c", &format!("{command} --json")])
+    // Pasted into the shell the platform's users have.
+    let (shell, pasted) = if cfg!(windows) {
+        ("powershell", format!("& {command} --json"))
+    } else {
+        ("sh", format!("{command} --json"))
+    };
+    let out = std::process::Command::new(shell)
+        .args([if cfg!(windows) { "-Command" } else { "-c" }, &pasted])
         .current_dir(other.project())
         .env_remove("CHECKPOINT_ENV_KEY")
         .output()

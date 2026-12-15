@@ -7,7 +7,7 @@
 //! is its own `.ckptignore`, else the project's at the store's project root.
 //! These tests prove the one policy drives status, save, the reclaim plan,
 //! the rescue and the freed-bytes measurement alike.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,19 @@ impl World {
             self.sb.store().to_str().unwrap(),
             "--json",
         ])
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
     }
 }
 
@@ -127,6 +140,8 @@ fn an_empty_own_policy_is_a_decision_not_an_absence() {
     assert_eq!(ignored_bytes(&doc), 0);
 }
 
+// Linux: `ws save` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn ws_save_keeps_build_output_out_of_the_store_and_records_the_effective_hash() {
     let w = World::new("policy-save");
@@ -217,13 +232,7 @@ fn a_store_that_is_not_the_projects_does_not_lend_its_neighbour_policy() {
     let elsewhere = w.sb.0.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     write(&elsewhere, ".ckptignore", "everything-here/\ntarget/\n");
-    let copy = std::process::Command::new("cp")
-        .args(["-R"])
-        .arg(w.sb.store())
-        .arg(elsewhere.join(".checkpoints"))
-        .status()
-        .unwrap();
-    assert!(copy.success());
+    copy_dir(&w.sb.store(), &elsewhere.join(".checkpoints"));
     let tree = w.bare_tree("zeta");
     let out = w.sb.ckpt(&[
         "ws",
@@ -254,11 +263,13 @@ fn an_unreadable_project_policy_is_cannot_tell_never_an_empty_policy() {
     let doc = json(&out);
     assert_eq!(text(&doc, &["verdict"]), "cannot_tell");
     let id = w.sb.adopt(&tree);
-    let saved = w.sb.ckpt(&["ws", "save", "eta"]);
-    assert_ne!(
-        saved.code, 0,
-        "a policy that cannot be read must not save everything"
-    );
+    if !cfg!(windows) {
+        let saved = w.sb.ckpt(&["ws", "save", "eta"]);
+        assert_ne!(
+            saved.code, 0,
+            "a policy that cannot be read must not save everything"
+        );
+    }
     assert!(
         w.sb.head(&id).is_none(),
         "nothing may be written to the workspace head"
@@ -389,9 +400,14 @@ fn a_resumed_reclaim_refuses_when_the_inherited_policy_changed_since_it_began() 
     // The refusal says how to get out: put the policy back, or move the tree
     // back to its path and reclaim afresh under the policy now in force.
     assert!(
-        refused
-            .stderr
-            .contains(&format!("mv {trash} {}", tree.display())),
+        refused.stderr.contains(&if cfg!(windows) {
+            format!(
+                "Move-Item -LiteralPath '{trash}' -Destination '{}'",
+                tree.display()
+            )
+        } else {
+            format!("mv {trash} {}", tree.display())
+        }),
         "{}",
         refused.stderr
     );
@@ -423,13 +439,7 @@ fn a_case_variant_sibling_is_not_the_project_root() {
         return; // case-insensitive volume
     }
     fs::remove_dir(&upper).unwrap();
-    let copy = std::process::Command::new("cp")
-        .arg("-a")
-        .arg(w.sb.project())
-        .arg(&upper)
-        .status()
-        .unwrap();
-    assert!(copy.success());
+    copy_dir(&w.sb.project(), &upper);
     fs::write(
         upper.join(".ckptignore"),
         "src/
@@ -494,12 +504,7 @@ fn the_other_way_out_of_a_policy_change_moves_the_tree_back_and_reclaims_afresh(
     );
 
     // Follow the message: move the tree back, then reclaim again.
-    let moved = std::process::Command::new("mv")
-        .arg(&trash)
-        .arg(&tree)
-        .status()
-        .unwrap();
-    assert!(moved.success());
+    fs::rename(&trash, &tree).unwrap();
     let dry = w.sb.ckpt(&["ws", "reclaim", "nu", "--dry-run", "--json"]);
     assert_eq!(dry.code, 0, "{}{}", dry.stdout, dry.stderr);
     // The new policy ignores docs/ only, so target/ and node_modules/ are rescued.
@@ -548,12 +553,7 @@ fn every_crash_before_the_first_unlink_keeps_the_policy_change_way_out() {
         );
 
         // Follow the message: move the tree back, look, then reclaim again.
-        let moved = std::process::Command::new("mv")
-            .arg(&trash)
-            .arg(&tree)
-            .status()
-            .unwrap();
-        assert!(moved.success(), "{seam}");
+        fs::rename(&trash, &tree).unwrap_or_else(|err| panic!("{seam}: {err}"));
         let dry = w.sb.ckpt(&["ws", "reclaim", "nu", "--dry-run", "--json"]);
         assert_eq!(dry.code, 0, "{seam}: {}{}", dry.stdout, dry.stderr);
         // The fresh plan is made under the new policy (docs/ only).

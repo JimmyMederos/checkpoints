@@ -12,8 +12,8 @@ use checkpoint_format::CheckpointError;
 
 use super::{is_absent, RootedDir};
 use crate::backend::windows_impl::{
-    scan_everything, scan_removal_blockers, HolderAnswer, HolderOptions, NtfsFacts, RemovalCheck,
-    WinDir,
+    scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions, NtfsFacts,
+    RemovalCheck, TreeSurvey, WinDir,
 };
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
@@ -58,6 +58,18 @@ impl RootedDir<WinDir> {
     /// So the answer is never [`HolderAnswer::Free`].
     pub fn removal_blockers(&self, options: HolderOptions) -> RemovalCheck {
         scan_removal_blockers(&self.root, options)
+    }
+
+    /// What a workspace removal of this tree would refuse or lose (DESIGN B6),
+    /// asked of every entry while the tree is whole. `disposable` says whether
+    /// a path (relative, `/`-separated) is the top of something removed
+    /// without rescue.
+    pub fn survey_for_removal(
+        &self,
+        disposable: &(dyn Fn(&str) -> bool + Sync),
+        workers: usize,
+    ) -> TreeSurvey {
+        survey(&self.root, disposable, workers)
     }
 
     fn entry_answer<T>(

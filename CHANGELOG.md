@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws reclaim <workspace>` runs**, with `--dry-run`, `--yes`
+  and `--keep-branch`: it saves the workspace's files, checks the save, and
+  deletes the folder and its Git worktree registration (HAZARDS W39-W42). It
+  refuses a tree that a program uses, naming the program (`ws/in-use`), and
+  refuses in the plan, with the tree whole, whatever Windows would stop on half
+  way. The plan says how many files carry named data streams, which are not
+  saved. The files come back with `ckpt restore-files`, as the output spells
+  out; `ws restore`, `ws reclaim --stale` and `--move-back` still refuse.
+- **Windows: a program that never answers cannot hang ckpt** (W41). Deleting or
+  replacing a file that another program asked to be told about, and whose
+  program is stuck, now refuses after 40 seconds instead of waiting for ever.
 - **Windows: `ws new` builds the tree in private staging** (HAZARDS W28). The
   staging folder is owned by you and open to you and the system only from the
   moment it is created, whatever the parent folder lets others do; the placed

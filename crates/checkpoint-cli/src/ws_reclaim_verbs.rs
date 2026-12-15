@@ -319,6 +319,10 @@ fn reclaim_in_store(
         stale: false,
     };
     let name = record.name.clone();
+    // Windows: a reclaim asks every entry of the tree who uses it, which takes
+    // seconds for a large one.
+    let _progress = (cfg!(windows) && !parsed.flag_bool("json"))
+        .then(|| reclaim::progress::show(|line| eprintln!("ckpt: {line}")));
     let plan = reclaim::plan(&registry, record, &options)?;
 
     match &plan {
@@ -379,7 +383,7 @@ fn reclaim_in_store(
                         return Ok(3);
                     }
                     return Err(
-                        refusal(blocker.code, blocker.message.clone(), JsonObject::new()).into(),
+                        refusal(blocker.code, blocker.message.clone(), blocker.detail()).into(),
                     );
                 }
                 return Err(needs_yes(&name));
@@ -596,6 +600,9 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
         }
     }
     lines.extend(vcs_lines(plan));
+    if let Some(lost) = plan.named_streams.as_ref().and_then(|s| s.sentence()) {
+        lines.push(row("NOT saved", lost));
+    }
     lines.push(row(
         "trash",
         format!(
@@ -686,6 +693,17 @@ fn restore_lines(record: &Record) -> Vec<String> {
     };
     use checkpoint_reconcile::restore_command::{preview_in_empty_dir, render, Destination};
     let files = preview_in_empty_dir(head);
+    // `ws restore` does not run on Windows yet: the files come back with
+    // `restore-files`, into any empty folder.
+    if cfg!(windows) {
+        return vec![
+            row("rescue head", head.to_string()),
+            row(
+                "files back",
+                format!("{files}; then the same command with --yes instead of --dry-run"),
+            ),
+        ];
+    }
     let workspace = render(
         "ws restore",
         Some(&record.name),
@@ -913,15 +931,24 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
         )),
         STATE_RECLAIMED => {
             let info = record.reclaim.as_ref();
+            let head = record.rescue_head.as_deref().unwrap_or("none");
+            let back = if cfg!(windows) {
+                format!(
+                    "`ckpt restore-files {head} --root=<empty dir> --accept-different-root \
+                     --dry-run` shows how its files come back"
+                )
+            } else {
+                format!(
+                    "`ckpt ws restore {} --dry-run` shows how it comes back",
+                    record.name
+                )
+            };
             Some(format!(
-                "reclaimed{}: rescue head {}, freed {}; `ckpt ws restore {} --dry-run` shows \
-                 how it comes back",
+                "reclaimed{}: rescue head {head}, freed {}; {back}",
                 info.and_then(|i| i.reclaimed_at.as_deref())
                     .map(|t| format!(" {t}"))
                     .unwrap_or_default(),
-                record.rescue_head.as_deref().unwrap_or("none"),
                 bytes(info.and_then(|i| i.bytes_freed).unwrap_or(0) as f64),
-                record.name
             ))
         }
         STATE_CREATING if cfg!(windows) => Some(format!(

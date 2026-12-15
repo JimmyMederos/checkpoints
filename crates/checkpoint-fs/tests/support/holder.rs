@@ -470,6 +470,11 @@ impl ForeignPoint {
         foreign_reparse_point(path, true);
         ForeignPoint(path.to_path_buf())
     }
+
+    /// Take it away now; the entry may have moved to `path`.
+    pub fn remove_at(mut self, path: &Path) {
+        self.0 = path.to_path_buf();
+    }
 }
 
 impl Drop for ForeignPoint {

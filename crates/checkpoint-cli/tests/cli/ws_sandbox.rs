@@ -73,7 +73,7 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("project")).unwrap();
         fs::create_dir_all(dir.join("ws")).unwrap();
-        let sb = Sandbox(dir);
+        let sb = Sandbox(long_path(&dir));
         let root = sb.project();
         let out = sb.ckpt(&[
             "init",
@@ -164,7 +164,25 @@ impl Sandbox {
         }
     }
 
+    /// Adopt `tree` and return its workspace id. On Windows `ws adopt` is
+    /// still refused, so the registry (what the verb calls) is used directly.
+    #[cfg(windows)]
+    pub fn adopt(&self, tree: &Path) -> String {
+        use checkpoint_workspace::registry::{AdoptRequest, Registry};
+        let config = fs::read_to_string(self.store().join("store.json")).unwrap();
+        let config = checkpoint_format::parse_json(&config).unwrap();
+        let adopted = Registry::open(self.store())
+            .adopt(AdoptRequest {
+                tree,
+                name: None,
+                project_id: get(&config, &["project_id"]).as_str(),
+            })
+            .unwrap_or_else(|err| panic!("adopt {}: {err:?}", tree.display()));
+        adopted.record.workspace_id.to_string()
+    }
+
     /// Adopt `tree` and return its workspace id.
+    #[cfg(not(windows))]
     pub fn adopt(&self, tree: &Path) -> String {
         let out = self.ckpt(&["ws", "adopt", tree.to_str().unwrap(), "--json"]);
         assert_eq!(out.code, 0, "{}", out.stderr);
@@ -207,12 +225,233 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         // Read-only directories left by a failing test must not leak.
+        #[cfg(unix)]
         let _ = Command::new("chmod")
             .args(["-R", "u+rwx"])
             .arg(&self.0)
             .output();
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// `dir` as ckpt reports it. Windows may hand out TEMP in its 8.3 spelling;
+/// `ws_reclaim_windows.rs` covers that spelling, these suites compare paths.
+fn long_path(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let full = fs::canonicalize(dir).unwrap();
+        let full = full.to_str().unwrap();
+        PathBuf::from(full.strip_prefix(r"\\?\").unwrap_or(full))
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// `bin` ahead of everything else on PATH.
+pub fn path_with(bin: &Path) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)))
+        .unwrap()
+}
+
+/// Make `path` a directory link to `target`: a symlink, or on Windows a
+/// junction, which needs no privilege.
+pub fn link_dir(target: &Path, path: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, path).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(path)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(out.status.success(), "mklink /J: {out:?}");
+    }
+}
+
+/// Remove a link [`link_dir`] made, and never what it leads to.
+pub fn unlink_dir(path: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(path).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(path).unwrap();
+}
+
+/// Nobody may read `path` until the guard is dropped. `None` when that does
+/// not bind this user (root).
+pub fn unreadable(path: &Path) -> Option<Unreadable> {
+    let guard = Unreadable(path.to_path_buf());
+    #[cfg(unix)]
+    set_mode(path, 0o000);
+    #[cfg(windows)]
+    icacls(path, &["/deny", "*S-1-1-0:(RD)"]);
+    // Windows denies ckpt, whoever runs it: ckpt asks for no backup right. The
+    // look below would not show that, because the standard library's does.
+    let readable = !cfg!(windows)
+        && if path.is_dir() {
+            fs::read_dir(path).is_ok()
+        } else {
+            fs::read(path).is_ok()
+        };
+    (!readable).then_some(guard)
+}
+
+pub struct Unreadable(PathBuf);
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        set_mode(&self.0, 0o755);
+        #[cfg(windows)]
+        icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+    }
+}
+
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) {
+    let out = Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .expect("run icacls");
+    assert!(out.status.success(), "icacls {args:?}: {out:?}");
+}
+
+/// Where the one tree under `parent`'s trash area stands.
+pub fn trash_of(parent: &Path) -> PathBuf {
+    fs::read_dir(parent.join(".ckpt-trash"))
+        .expect("the tree is in the trash area")
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+/// A writer that acts at an exact point instead of sleeping and hoping:
+/// `script` runs in `sh` when [`Writer::go`] is called.
+///
+/// On Unix it holds the tree as its working directory from the start, so it
+/// goes on writing in the same directory after the tree is renamed into the
+/// trash. Windows refuses that rename while a program sits in the tree
+/// (`ws_reclaim_windows.rs`), so there the program starts at `go`, in the
+/// trash.
+#[cfg(unix)]
+pub struct Writer {
+    child: std::process::Child,
+    lines: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(unix)]
+impl Writer {
+    pub fn start(tree: &Path, script: &str) -> Writer {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("read go; {script}; echo done"))
+            .current_dir(tree)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the writer");
+        let lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        Writer { child, lines }
+    }
+
+    /// Release the writer and wait until it has finished writing.
+    pub fn go(&mut self) {
+        use std::io::{BufRead, Write};
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "go").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        self.lines.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "done", "the writer did not finish");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+pub struct Writer {
+    parent: PathBuf,
+    script: String,
+}
+
+#[cfg(windows)]
+impl Writer {
+    pub fn start(tree: &Path, script: &str) -> Writer {
+        Writer {
+            parent: tree.parent().unwrap().to_path_buf(),
+            script: script.to_string(),
+        }
+    }
+
+    pub fn go(&mut self) {
+        // The `sh` of Git for Windows, which is not on PATH itself.
+        let exec = Command::new("git").arg("--exec-path").output().unwrap();
+        let exec = PathBuf::from(String::from_utf8(exec.stdout).unwrap().trim());
+        let sh = exec.ancestors().nth(3).unwrap().join("bin/sh.exe");
+        let out = Command::new(&sh)
+            .args(["-c", &self.script])
+            .current_dir(trash_of(&self.parent))
+            .output()
+            .unwrap_or_else(|err| panic!("{}: {err}", sh.display()));
+        assert!(out.status.success(), "{:?}: {out:?}", self.script);
+    }
+}
+
+/// What a stand-in `git` does.
+#[derive(Clone, Copy)]
+pub enum FakeGit<'a> {
+    /// Never answers.
+    Hangs,
+    /// Exits 128 with this on stderr.
+    Fails(&'a str),
+}
+
+/// A directory holding a `git` that does `what`, to put ahead on PATH.
+#[cfg(unix)]
+pub fn fake_git(sb: &Sandbox, what: FakeGit) -> PathBuf {
+    let bin = sb.0.join("fakegit");
+    let body = match what {
+        FakeGit::Hangs => "exec sleep 300".to_string(),
+        FakeGit::Fails(message) => format!("echo '{message}' >&2; exit 128"),
+    };
+    write(&bin, "git", &format!("#!/bin/sh\n{body}\n"));
+    set_mode(&bin.join("git"), 0o755);
+    bin
+}
+
+/// The same. Windows starts only a real program under the name `git`, so a
+/// tiny one is compiled, with the compiler that built this test.
+#[cfg(windows)]
+pub fn fake_git(sb: &Sandbox, what: FakeGit) -> PathBuf {
+    let bin = sb.0.join("fakegit");
+    let body = match what {
+        FakeGit::Hangs => "std::thread::sleep(std::time::Duration::from_secs(300))".to_string(),
+        FakeGit::Fails(message) => format!("eprintln!({message:?}); std::process::exit(128)"),
+    };
+    write(&bin, "git.rs", &format!("fn main() {{ {body} }}\n"));
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .args(["git.rs", "-o", "git.exe"])
+        .current_dir(&bin)
+        .output()
+        .expect("run rustc");
+    assert!(out.status.success(), "{out:?}");
+    bin
+}
+
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 pub fn write(root: &Path, rel: &str, body: &str) {
@@ -236,6 +475,11 @@ pub fn files_under(dir: &Path) -> Vec<(String, String)> {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
+                let rel = if cfg!(windows) {
+                    rel.replace('\\', "/")
+                } else {
+                    rel
+                };
                 out.push((rel, fs::read_to_string(entry.path()).unwrap_or_default()));
             }
         }
@@ -317,8 +561,7 @@ pub fn dirty(tree: &Path) {
 pub fn hanging(sb: &Sandbox, name: &str) -> PathBuf {
     let bin = sb.0.join("hangbin");
     write(&bin, name, "#!/bin/sh\nexec sleep 300\n");
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    set_mode(&bin.join(name), 0o755);
     bin
 }
 
@@ -332,15 +575,10 @@ pub fn ckpt_bounded(
     args: &[&str],
     limit: std::time::Duration,
 ) -> Out {
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let mut child = sb
         .command(args)
         .envs(env.iter().copied())
-        .env("PATH", path)
+        .env("PATH", path_with(bin))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

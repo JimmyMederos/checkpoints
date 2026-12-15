@@ -50,7 +50,7 @@ fn lock_reason(workspace_id: &str, op: &str) -> String {
 /// Is the registration at `admin` locked by a stale reclaim's quarantine
 /// (any workspace, any operation)? A lock of anyone else's is not.
 pub(crate) fn is_quarantine_lock(admin: &Path) -> bool {
-    std::fs::read_to_string(admin.join("locked"))
+    checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(admin.join("locked")))
         .is_ok_and(|text| text.starts_with(&format!("{QUARANTINE_LOCK} ")))
 }
 
@@ -205,7 +205,8 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             crate::restore::git::remove_command(common, tree, None)
         )
     };
-    let said = match std::fs::read_to_string(admin.join("gitdir")) {
+    let gitdir = admin.join("gitdir");
+    let said = match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&gitdir)) {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
             return finished(
@@ -234,9 +235,14 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         // disk not mounted (review round 7, finding 4).
         let reason = crate::restore::git::lock_reason_of(admin).unwrap_or_default();
         let whose = if crate::restore::git::is_ckpt_lock(&reason) {
-            "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
-             finish or `--abandon` it first)"
-                .to_string()
+            if cfg!(windows) {
+                "by an unfinished `ckpt ws new` (`ckpt ws list` shows it), which Windows cannot \
+                 finish or undo yet"
+            } else {
+                "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
+                 finish or `--abandon` it first)"
+            }
+            .to_string()
         } else {
             "by someone else: a lock usually means its tree is on removable media or a disk \
              not mounted, and git keeps it for that; whether to drop it is yours to decide"

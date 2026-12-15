@@ -83,6 +83,7 @@ use checkpoint_fs::{
     ChildName, EntryKind, EntryMeta, Existing, HandleIdentity, PlatformRootedDir, Unlinked,
 };
 
+use super::tree_checks::patiently;
 use crate::observe::{is_aside_name, Walked};
 
 /// What the delete may remove.
@@ -113,7 +114,8 @@ impl Removed {
         parent: &PlatformRootedDir,
         name: &str,
     ) -> Result<(), CheckpointError> {
-        let unlinked = parent.remove_empty_workspace_child_dir(ChildName::Checked(name))?;
+        let unlinked =
+            patiently(|| parent.remove_empty_workspace_child_dir(ChildName::Checked(name)))?;
         self.count_streams(unlinked);
         Ok(())
     }
@@ -259,6 +261,12 @@ impl Known {
             only_ignored: false,
             selected: Some(Selection { remove, keep_dirs }),
         }
+    }
+
+    /// Is `rel` the top of something removed without rescue by the name its
+    /// folder lists (an ignored root)?
+    pub(super) fn ignores(&self, rel: &str) -> bool {
+        self.ignored.contains(rel)
     }
 
     /// Does an ignored root lie at or beneath `rel`?
@@ -830,7 +838,7 @@ fn remove_into(
                 (w.after_each)(w.removed.files + w.removed.dirs);
                 continue;
             }
-            match dir.remove_empty_workspace_child_dir(child) {
+            match patiently(|| dir.remove_empty_workspace_child_dir(child)) {
                 Ok(unlinked) => {
                     w.removed.dirs += 1;
                     w.removed.count_streams(unlinked);
@@ -899,25 +907,25 @@ fn remove_into(
                 // content, on the entry the unlink removes (H75).
                 Some(witness) => {
                     let seen = Cell::new(false);
-                    let unlinked = dir
-                        .remove_workspace_child_guarded(name, &|existing| {
+                    let unlinked = patiently(|| {
+                        dir.remove_workspace_child_guarded(name, &|existing| {
                             held_is_rescued(rel, existing, witness, &seen)
                         })
-                        .map_err(|err| {
-                            if err.code == "ws/changed-after-verify" {
-                                err
-                            } else {
-                                refused(err, &here)
-                            }
-                        })?;
+                    })
+                    .map_err(|err| {
+                        if err.code == "ws/changed-after-verify" {
+                            err
+                        } else {
+                            refused(err, &here)
+                        }
+                    })?;
                     if !seen.get() {
                         // Gone since the listing: that is the goal.
                         continue;
                     }
                     unlinked
                 }
-                None => dir
-                    .remove_workspace_child(child)
+                None => patiently(|| dir.remove_workspace_child(child))
                     .map_err(|err| refused(err, &here))?,
             };
             w.removed.count_streams(unlinked);
