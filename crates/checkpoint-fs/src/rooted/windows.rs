@@ -12,8 +12,8 @@ use checkpoint_format::CheckpointError;
 
 use super::{is_absent, ChildName, RootedDir};
 use crate::backend::windows_impl::{
-    scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions, NtfsFacts,
-    RemovalCheck, TreeSurvey, WinDir,
+    changes, scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions,
+    NtfsFacts, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal, WinDir,
 };
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
@@ -70,6 +70,22 @@ impl RootedDir<WinDir> {
         workers: usize,
     ) -> TreeSurvey {
         survey(&self.root, disposable, workers)
+    }
+
+    /// When the tree last changed, and how far the volume's change journal
+    /// was (DESIGN B8), with the entries another account owns.
+    pub fn tree_changes(&self, workers: usize) -> TreeChanges {
+        changes(&self.root, workers)
+    }
+
+    /// The volume this directory is on, and its change journal, if it keeps
+    /// one.
+    pub fn change_journal(&self) -> Result<(u64, Option<UsnJournal>), CheckpointError> {
+        let facts = self
+            .root
+            .ntfs_facts()
+            .map_err(|e| io_err(e, "ask the volume's change journal", "."))?;
+        Ok((facts.volume, facts.journal))
     }
 
     /// [`Self::remove_empty_workspace_child_dir`] for the direct child `name`

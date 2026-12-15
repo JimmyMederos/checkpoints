@@ -5,6 +5,7 @@
 use super::super::delete::REFUSED_AS_IT_IS;
 use super::super::tree_checks::NamedStreams;
 use super::*;
+use crate::registry::StreamRecord;
 
 impl Trash {
     /// The held tree, for the one step that takes it.
@@ -31,6 +32,9 @@ impl Run<'_> {
     ) -> Result<(), CheckpointError> {
         let look = tree_checks::last_look(&trash.path, &|rel| known.ignores(rel));
         if let Some(blocker) = look.blocker {
+            if self.purging && blocker.passing() {
+                return Err(self.purge_later(&blocker));
+            }
             let stopped = self.give_up_as(trash, deleting, &blocker.message, blocker.code);
             return Err(blocker.attach_to(stopped));
         }
@@ -69,8 +73,22 @@ impl Run<'_> {
             format!("named data streams were added or changed since the plan: now {sentence}")
         };
         if !deleting {
-            let why = format!("{why}. Copy what you need of them, or run it again to accept that");
+            let why = if self.stale.is_some() {
+                format!("{why}. A stale reclaim deletes no tree with any")
+            } else {
+                format!("{why}. Copy what you need of them, or run it again to accept that")
+            };
             return Err(self.undo_rename_as(trash, &why, "ws/streams-changed"));
+        }
+        if self.unattended {
+            return Err(self.stopped(
+                format!(
+                    "{why}. They are at {}, and a stale reclaim deletes none that nobody was \
+                     told of: copy what you need of them",
+                    trash.path.display()
+                ),
+                "ws/streams-changed",
+            ));
         }
         // It cannot go back, and nothing but this message can tell the user.
         // So it counts as told, and the next run goes on.
@@ -89,13 +107,17 @@ impl Run<'_> {
 
     /// Nothing but the record tells a later run what this one deleted, so it
     /// says that a delete begins, and how it ended ([`Self::streams_deleted`],
-    /// or the last record). Where there are no streams it is not written.
+    /// or the last record). Where there are no streams it is not written, but
+    /// by a stale reclaim, which nobody watches.
     pub(super) fn streams_deleting(&self) -> Result<(), CheckpointError> {
         if !cfg!(windows) {
             return Ok(());
         }
         let told = self.current().reclaim.and_then(|info| info.streams);
-        if told.is_none_or(|told| told.entries == 0) {
+        let silent = |told: &StreamRecord| {
+            told.entries == 0 && !told.deleting && self.stale.is_none() && !self.unattended
+        };
+        if told.is_none_or(|told| silent(&told)) {
             return Ok(());
         }
         self.streams_update(|info| {

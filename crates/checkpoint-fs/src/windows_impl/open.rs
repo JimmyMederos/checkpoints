@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_SHARE_MODE,
-    FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE,
+    FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -108,10 +108,12 @@ pub(super) fn nt_open_unchecked_with(
         Ok(file)
     };
     // An open for anything but attributes breaks another program's oplock,
-    // and waits for that program (measured): see `wait_limit::open`. A caller
-    // that asks not to wait has its answer as it comes.
+    // and waits for that program (measured; reading the owner, READ_CONTROL,
+    // is such an open too: a batch lease makes it wait): see
+    // `wait_limit::open`. A caller that asks not to wait has its answer as it
+    // comes.
     const WAITS_FOR_NOBODY: FILE_ACCESS_RIGHTS =
-        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
     if access & !WAITS_FOR_NOBODY == 0 || options & FILE_COMPLETE_IF_OPLOCKED != 0 {
         return open(options);
     }

@@ -248,6 +248,8 @@ fn render_with_invocation(
         shell.push(' ');
         if !reference.is_empty()
             && !reference.starts_with('-')
+            // PowerShell takes `@name` for the variable `$name`, spread out.
+            && !(cfg!(windows) && reference.starts_with('@'))
             && reference
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-/@".contains(&byte))

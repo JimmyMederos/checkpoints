@@ -12,6 +12,8 @@
 //!   half way (`RootedDir::removal_blockers`), ckpt's own working directory,
 //!   the trash area. The plan and the dry run ask this.
 //! - [`still_free`]: the programs again, after the rescue, which takes long.
+//! - [`who_uses`]: every program, also one that only reads. The unattended
+//!   reclaim (`--stale`) asks this before and after it moves a tree.
 //! - [`rename`]: the move to the trash and back. It is the one check without
 //!   a window: Windows refuses it while anything beneath the tree is open. A
 //!   virus scanner may be passing through, so it is tried for two seconds.
@@ -38,7 +40,7 @@ mod platform;
 
 pub(super) use platform::{
     last_look, open_trash, patiently, plan_checks, remove_trash, rename, still_free,
-    who_stopped_the_delete, who_stopped_the_rename,
+    who_stopped_the_delete, who_stopped_the_rename, who_uses,
 };
 
 /// A program that uses the tree.

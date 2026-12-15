@@ -30,7 +30,7 @@ UNSAFE_COUNTS = {
     "crates/checkpoint-fs/src/windows_impl/volume.rs": 7,
     "crates/checkpoint-fs/src/windows_impl/wait_limit.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/workspace.rs": 6,
-    "crates/checkpoint-fs/tests/support/holder.rs": 9,
+    "crates/checkpoint-fs/tests/support/holder.rs": 10,
     "crates/checkpoint-fs/tests/windows_leg/sharing.rs": 2,
     "crates/checkpoint-fs/tests/windows_placeholders.rs": 2,
     "crates/checkpoint-capture/tests/ignore_alloc.rs": 5,

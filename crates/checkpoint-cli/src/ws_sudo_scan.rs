@@ -19,7 +19,9 @@ pub(crate) const SUDO_SCAN_ENV: &str = "CKPT_SUDO_SCAN";
 /// scan, so a stray value does not stop the others. sudo is never run
 /// without one of the two.
 pub(crate) fn sudo_scan_requested(flag: bool) -> Result<bool, CliError> {
-    if flag {
+    // Windows needs no helper to look at a program: the flag is taken, and the
+    // verb says that it does nothing.
+    if flag && !cfg!(windows) {
         return Ok(true);
     }
     if !cfg!(target_os = "linux") {

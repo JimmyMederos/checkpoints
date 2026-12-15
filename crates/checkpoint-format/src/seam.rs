@@ -128,6 +128,12 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
     "ws-reclaim:vcs-cleaned-record-unfinished",
+    // `ws reclaim --stale`'s own windows, and `--move-back`'s. Proven in
+    // checkpoint-cli's `ws_stale_crash.rs` (see WS_STALE_CRASH_POINTS).
+    "ws-reclaim:quarantine-freeing-nothing-freed",
+    "ws-reclaim:quarantine-mid-free",
+    "ws-reclaim:quarantine-freed-record-unwritten",
+    "ws-reclaim:moved-back-record-unwritten",
     // `ws restore`: the windows between the intent and the ready record.
     // Proven in checkpoint-cli's `ws_restore_crash.rs` (see
     // WS_RESTORE_CRASH_POINTS).
@@ -287,6 +293,18 @@ pub const WS_CRASH_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
     "ws-reclaim:vcs-cleaned-record-unfinished",
+];
+
+/// The slice of [`CRASH_POINTS`] that only a stale reclaim and its
+/// `--move-back` have, proven through the compiled binary in
+/// `crates/checkpoint-cli/tests/ws_stale_crash.rs`.
+pub const WS_STALE_CRASH_POINTS: &[&str] = &[
+    // The tree is in the trash and checked, and the record says that its
+    // ignored output is about to be freed.
+    "ws-reclaim:quarantine-freeing-nothing-freed",
+    "ws-reclaim:quarantine-mid-free",
+    "ws-reclaim:quarantine-freed-record-unwritten",
+    "ws-reclaim:moved-back-record-unwritten",
 ];
 
 /// The batched-durability slice of [`CRASH_POINTS`]: the four group-commit
@@ -475,6 +493,8 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-git-standing",
     "ws-reclaim:intent-recorded-before-rename",
     "ws-reclaim:locked-before-plan",
+    "ws-reclaim:moved-before-second-look",
+    "ws-reclaim:move-back-before-rename",
     // `ws new --recycle`: the tree is proven and staged; the last checks and
     // the clearing are next. Proven through the compiled CLI in
     // `crates/checkpoint-cli/tests/ws_recycle.rs` (see WS_RECYCLE_PAUSE_POINTS).
@@ -629,6 +649,17 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
     // second reclaim, a stale reclaim or a `--move-back` here proves each
     // refuses `ws/busy` and changes nothing (docs/HAZARDS.md H170).
     "ws-reclaim:locked-before-plan",
+];
+
+/// The stale reclaim's pause-seam slice of [`PAUSE_POINTS`], proven through
+/// the compiled CLI in `crates/checkpoint-cli/tests/ws_stale_crash.rs`.
+pub const WS_STALE_PAUSE_POINTS: &[&str] = &[
+    // The tree has just been moved into the trash area and has not been
+    // looked at there. What a program did to it since the last look is found
+    // by the second one, which moves it back.
+    "ws-reclaim:moved-before-second-look",
+    // `--move-back` has checked the tree and its path, and moves it next.
+    "ws-reclaim:move-back-before-rename",
 ];
 
 /// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file
@@ -876,110 +907,11 @@ pub fn seams_armed() -> bool {
     }
 }
 
-/// Test-only GC receipt cap (`CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT`, bytes,
-/// gated behind `CHECKPOINT_ALLOW_CRASH_POINTS=1`), so crash tests can force a
-/// bounded sweep on a small store. Compiled only under `test-seams`; callers
-/// may only lower the real cap with it.
-pub fn test_gc_receipt_limit() -> Option<usize> {
-    #[cfg(feature = "test-seams")]
-    {
-        if crash_points_armed() {
-            return std::env::var("CHECKPOINT_RS_TEST_GC_RECEIPT_LIMIT")
-                .ok()
-                .and_then(|text| text.trim().parse().ok());
-        }
-    }
-    None
-}
-
-/// Test-only limit on how long a Windows file system call may wait for
-/// another program (`CHECKPOINT_TEST_WAIT_LIMIT_MS`, gated behind
-/// `CHECKPOINT_ALLOW_TEST_HOOKS=1`). Compiled only under `test-seams`.
-pub fn test_wait_limit_ms() -> Option<u64> {
-    #[cfg(feature = "test-seams")]
-    {
-        if std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_some_and(|gate| gate == "1") {
-            return std::env::var("CHECKPOINT_TEST_WAIT_LIMIT_MS")
-                .ok()
-                .and_then(|text| text.trim().parse().ok());
-        }
-    }
-    None
-}
-
-/// Test-only boot-id override (`CHECKPOINT_TEST_BOOT_ID`, gated behind
-/// `CHECKPOINT_ALLOW_CRASH_POINTS=1`). Compiled only under `test-seams`.
-pub fn test_boot_id() -> Option<String> {
-    #[cfg(feature = "test-seams")]
-    {
-        if crash_points_armed() {
-            return std::env::var("CHECKPOINT_TEST_BOOT_ID").ok();
-        }
-    }
-    None
-}
-
-/// Test-only Windows fallback hook (`CHECKPOINT_RS_FORCE_WIN32_ERROR=<op>=<code>`,
-/// gated behind `CHECKPOINT_ALLOW_TEST_HOOKS=1`). Compiled only under
-/// `test-seams`.
-pub fn forced_win32_error(op: &str) -> Option<i32> {
-    #[cfg(feature = "test-seams")]
-    {
-        if std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_none_or(|gate| gate != "1") {
-            return None;
-        }
-        let spec = std::env::var("CHECKPOINT_RS_FORCE_WIN32_ERROR").ok()?;
-        let (name, code) = spec.split_once('=')?;
-        if name != op {
-            return None;
-        }
-        code.parse().ok()
-    }
-    #[cfg(not(feature = "test-seams"))]
-    {
-        let _ = op;
-        None
-    }
-}
-
-/// Test-only stand-in for a cloud placeholder that shows no reparse tag,
-/// which only a file system filter can make: with
-/// `CHECKPOINT_TEST_OFFLINE_IS_RECALLED=1`, gated behind
-/// `CHECKPOINT_ALLOW_TEST_HOOKS=1`, an entry with FILE_ATTRIBUTE_OFFLINE
-/// (which any program can set) reads as FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.
-/// It can only make a removal refuse. Compiled only under `test-seams`.
-pub fn recalled_for_test(attributes: u32) -> u32 {
-    #[cfg(feature = "test-seams")]
-    {
-        const OFFLINE: u32 = 0x1000;
-        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-        let on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
-        if attributes & OFFLINE != 0
-            && on("CHECKPOINT_ALLOW_TEST_HOOKS")
-            && on("CHECKPOINT_TEST_OFFLINE_IS_RECALLED")
-        {
-            return attributes | RECALL_ON_DATA_ACCESS;
-        }
-    }
-    attributes
-}
-
-/// Test-only account-database override (`CHECKPOINT_RS_PASSWD_FILE`, gated
-/// behind `CHECKPOINT_ALLOW_TEST_HOOKS=1`). Compiled only under `test-seams`.
-pub fn test_passwd_file() -> Option<std::path::PathBuf> {
-    #[cfg(feature = "test-seams")]
-    {
-        let enabled = std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_some_and(|v| v == "1");
-        match std::env::var_os("CHECKPOINT_RS_PASSWD_FILE") {
-            Some(path) if enabled => Some(std::path::PathBuf::from(path)),
-            _ => None,
-        }
-    }
-    #[cfg(not(feature = "test-seams"))]
-    {
-        None
-    }
-}
+mod values;
+pub use values::{
+    forced_win32_error, recalled_for_test, test_boot_id, test_gc_receipt_limit, test_passwd_file,
+    test_wait_limit_ms,
+};
 
 #[cfg(test)]
 mod tests;

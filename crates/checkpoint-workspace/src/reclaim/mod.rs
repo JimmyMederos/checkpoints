@@ -56,17 +56,29 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
-pub use advice::{elsewhere_only, word as advised_word};
+pub use advice::{
+    elsewhere_only, keep_branch_command, move_back_command, named_command, release_command,
+    sweep_command,
+};
 pub use engine::{
-    execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
+    execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
+    undisclosed_streams, MovedBack, ReclaimReport, StaleOptions,
 };
 pub(crate) use engine::{identity_text, manifest_totals, SPLIT_RESCUE_NOTE};
+#[cfg(windows)]
+pub(crate) use progress::step as progress_step;
 pub(crate) use rescue::{
     check_tree, marker_agrees, require_live, require_project_head, save_and_tag, verify_objects,
 };
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
+/// The programs that use `tree`, or that it cannot be told (Windows; `None`
+/// there says that nobody does, and elsewhere nothing: the processes are in
+/// [`crate::activity::Activity`]).
+pub fn who_uses(tree: &Path) -> Option<Blocker> {
+    tree_checks::who_uses(tree)
+}
 pub use tree_checks::{Holding, InUse, NamedStreams, NoAnswer};
 pub use vcs::{
     blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim, CANNOT_TELL_CODES,
@@ -318,21 +330,23 @@ pub fn plan(
         // A stale reclaim's quarantine is finished by its purge, never by
         // an ordinary reclaim (docs/HAZARDS.md, Agent-box reclaim).
         crate::registry::STATE_QUARANTINED => {
-            return Err(quarantine_status::quarantine_pending(&record))
+            return Err(quarantine_status::quarantine_pending(
+                registry.store(),
+                &record,
+            ))
         }
         crate::registry::STATE_HELD => {
             return Err(refusal(
                 "ws/stale-held",
                 format!(
-                    "{} is held in the trash area ({}); nothing deletes it. `ckpt ws reclaim {} \
-                     --move-back` returns it",
+                    "{} is held in the trash area ({}); nothing deletes it. {} returns it",
                     record.name,
                     record
                         .reclaim
                         .as_ref()
                         .and_then(|i| i.note.as_deref())
                         .unwrap_or("no reason was recorded"),
-                    record.name
+                    advice::move_back_command(registry.store(), &record.name)
                 ),
                 JsonObject::from([(
                     "workspace_id",
@@ -418,7 +432,10 @@ pub fn plan(
             // In place, with a stale reclaim's `due_at`: its quarantine was
             // interrupted before the move. Only a stale run continues it.
             if !options.stale && record.reclaim.as_ref().is_some_and(|i| i.due_at.is_some()) {
-                return Err(quarantine_status::quarantine_pending(&record));
+                return Err(quarantine_status::quarantine_pending(
+                    registry.store(),
+                    &record,
+                ));
             }
         }
         _ => {}

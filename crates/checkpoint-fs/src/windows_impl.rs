@@ -112,6 +112,8 @@ use super::{
 
 #[path = "windows_impl/acl.rs"]
 mod acl;
+#[path = "windows_impl/changes.rs"]
+mod changes;
 #[path = "windows_impl/crossing.rs"]
 mod crossing;
 #[path = "windows_impl/disposition.rs"]
@@ -147,6 +149,8 @@ mod volume;
 mod wait_limit;
 #[path = "windows_impl/workspace.rs"]
 mod workspace;
+pub(crate) use changes::changes;
+pub use changes::{Newest, TreeChanges};
 pub use facts::{NtfsFacts, UsnJournal};
 pub(crate) use holders::{scan_everything, scan_removal_blockers};
 pub use holders::{HeldAs, Holder, HolderAnswer, HolderOptions, RemovalCheck, Unanswered};
@@ -156,7 +160,7 @@ pub use process::{
     windows_uptime_ms, ProcessProbe,
 };
 pub(crate) use survey::survey;
-pub use survey::{TreeSurvey, STREAM_MARKS};
+pub use survey::{Sampled, TreeSurvey, STREAM_MARKS};
 pub use volume::{volume_facts, workspace_admission, Unadmitted, VolumeFacts};
 pub(crate) use wait_limit::{bounded, charge_wait, next_wait, with_reserve, within_limits};
 

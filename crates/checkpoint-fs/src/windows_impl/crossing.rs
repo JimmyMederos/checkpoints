@@ -418,7 +418,7 @@ fn open_parent(path: &Path) -> io::Result<File> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
     };
-    // waits: no, it reads attributes or the access list.
+    // waits: no, it reads attributes only (the access list would wait).
     std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(super::SHARE_ALL)

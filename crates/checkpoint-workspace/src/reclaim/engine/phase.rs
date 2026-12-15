@@ -10,7 +10,13 @@ impl Run<'_> {
     /// been deleted ([`may_roll_back`]): a record another run moved on
     /// (`deleting`, `reclaimed`, quarantined, held, ready again) is left as
     /// it is and the answer is `ws/busy` (H170).
+    ///
+    /// It may wait when nothing else may any more: the tree is in its place.
     pub(super) fn rollback_intent(&self) -> Result<(), CheckpointError> {
+        wait_limit::with_reserve(|| self.rollback_intent_now())
+    }
+
+    fn rollback_intent_now(&self) -> Result<(), CheckpointError> {
         let op = self.op.clone();
         let stale = self.stale.is_some();
         let (_, cleanup) = self
@@ -118,7 +124,8 @@ impl Run<'_> {
         record: &Record,
         err: &CheckpointError,
     ) -> Option<CheckpointError> {
-        let here = match trash.parent.open_child_root(&trash.name) {
+        let look = || trash.parent.open_child_root(&trash.name);
+        let here = match wait_limit::with_reserve(look) {
             Ok(dir) if dir.identity() == identity => return None,
             Ok(_) => format!("is no longer at {}", record.path),
             Err(look) if look.code == "ENOENT" => format!("is no longer at {}", record.path),
@@ -138,13 +145,66 @@ impl Run<'_> {
             format!(
                 "could not move {} into the trash area: {}. The tree that was checked {here}, \
                  so its record was not put back to ready (it says {state}). Look with `ckpt ws \
-                 list`; a reclaiming record is finished or reported by `ckpt ws reclaim {} --yes`",
+                 list`; {}",
                 record.path,
                 err.message,
-                advice::word(&record.name)
+                self.stale_retry().unwrap_or_else(|| format!(
+                    "a reclaiming record is finished or reported by {}",
+                    advice::named_command(&self.store, &record.name, "--yes")
+                ))
             ),
             JsonObject::from([("code", JsonValue::from(err.code))]),
         ))
+    }
+
+    /// The trash area that the record names, opened again. `None`: there is
+    /// none in the folder the workspace was in, so no tree of this operation is
+    /// in one either (another reclaim removes the trash area when it has
+    /// emptied it). One that is there and cannot be opened, or is not as ckpt
+    /// makes it, is an error.
+    pub(super) fn reopen_trash(
+        &self,
+        record: &Record,
+        info: &ReclaimInfo,
+    ) -> Result<Option<Trash>, CheckpointError> {
+        let path = PathBuf::from(&info.trash_path);
+        let parent_path = Path::new(&record.path).parent().ok_or_else(|| {
+            refusal(
+                "ws/trash-mismatch",
+                "the recorded path has no parent",
+                JsonObject::new(),
+            )
+        })?;
+        let expect = parent_path.join(TRASH_DIR).join(&info.op);
+        if path != expect {
+            return Err(refusal(
+                "ws/trash-mismatch",
+                format!(
+                    "the recorded trash path {} is not {}",
+                    path.display(),
+                    expect.display()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        let name = Path::new(&record.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let parent = PlatformRootedDir::open(parent_path)?;
+        if parent.metadata(TRASH_DIR)?.is_none() {
+            return Ok(None);
+        }
+        let root = tree_checks::open_trash(&parent, parent_path, false)?;
+        Ok(Some(Trash {
+            parent,
+            name,
+            root,
+            op: info.op.clone(),
+            path,
+            tree: RefCell::default(),
+        }))
     }
 }
 

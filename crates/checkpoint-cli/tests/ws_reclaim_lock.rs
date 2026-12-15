@@ -4,8 +4,7 @@
 //! one completes. Proven through the compiled binary at the reclaim's pause
 //! seams.
 //!
-//! Linux and Windows; the `--stale` and `--move-back` cases are Linux only
-//! because Windows refuses those flags.
+//! Linux and Windows.
 #![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
@@ -17,9 +16,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(not(windows))]
-use ws_sandbox::get;
-use ws_sandbox::{json, snapshot, text, Sandbox};
+use ws_sandbox::{get, json, snapshot, text, Sandbox};
 
 const PAUSE_BEFORE_RENAME: &str = "ws-reclaim:intent-recorded-before-rename";
 const PAUSE_LOCKED: &str = "ws-reclaim:locked-before-plan";
@@ -93,6 +90,10 @@ fn ckpt_paused_at(
 }
 
 fn sudo_ok(test: &str) -> bool {
+    // Windows needs no sudo, and takes the flag.
+    if cfg!(windows) {
+        return true;
+    }
     let ok = Command::new("sudo")
         .args(["-n", "true"])
         .status()
@@ -194,8 +195,6 @@ fn a_reclaim_started_before_the_first_plans_is_busy() {
 /// `--move-back` while an ordinary reclaim runs: refused `ws/busy` (it took
 /// only the stale-run lock, which an ordinary reclaim does not hold), and the
 /// reclaim completes.
-// Linux: `--move-back` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_move_back_while_a_reclaim_runs_is_busy() {
     let sb = Sandbox::new("reclaim-move-back");
@@ -217,8 +216,6 @@ fn a_move_back_while_a_reclaim_runs_is_busy() {
 /// its row is refused `ws/busy`, nothing of the workspace changes (its
 /// session is not ended, its tree not quarantined), and the reclaim
 /// completes.
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_stale_run_refuses_a_candidate_a_reclaim_holds() {
     if !sudo_ok("a_stale_run_refuses_a_candidate_a_reclaim_holds") {
@@ -263,8 +260,6 @@ fn a_stale_run_refuses_a_candidate_a_reclaim_holds() {
 /// workspace a stale run is quarantining. The reclaim refuses `ws/busy`
 /// (before the lock, its plan refused `ws/quarantined`); the move-back meets
 /// the stale-run lock first. The quarantine completes.
-// Linux: `--stale` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_reclaim_of_a_workspace_a_stale_run_is_quarantining_is_busy() {
     if !sudo_ok("a_reclaim_of_a_workspace_a_stale_run_is_quarantining_is_busy") {

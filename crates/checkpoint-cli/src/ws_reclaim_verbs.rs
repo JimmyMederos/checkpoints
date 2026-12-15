@@ -853,7 +853,9 @@ fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
 }
 
 /// The state words `ws list` uses for a record that is not simply `ready`.
-pub(crate) fn state_note(record: &Record) -> Option<String> {
+pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<String> {
+    let sweep = reclaim::sweep_command(store);
+    let back = reclaim::move_back_command(store, &record.name);
     if let Some((_, why)) = reclaim::elsewhere_only(record) {
         return Some(why);
     }
@@ -881,22 +883,20 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
             };
             Some(match phase {
                 "deleting" => format!(
-                    "RECLAIMING: its purge matched the rescue and the delete stopped part way; `ckpt ws reclaim --stale --yes` (or `ckpt ws reclaim {} --yes`) finishes it",
-                    record.name
+                    "RECLAIMING: its purge matched the rescue and the delete stopped part way; {sweep} (or {}) finishes it",
+                    reclaim::named_command(store, &record.name, "--yes")
                 ),
                 "purging" => format!(
-                    "RECLAIMING: a purge stopped part way; `ckpt ws reclaim --stale --yes` purges it again (every check repeated), `ckpt ws reclaim {} --move-back` returns it",
-                    record.name
+                    "RECLAIMING: a purge stopped part way; {sweep} purges it again (every check repeated), {back} returns it"
                 ),
                 _ => format!(
-                    "RECLAIMING: a stale reclaim stopped before its quarantine; `ckpt ws reclaim --stale --yes` continues it, `ckpt ws reclaim {} --move-back` returns it",
-                    record.name
+                    "RECLAIMING: a stale reclaim stopped before its quarantine; {sweep} continues it, {back} returns it"
                 ),
             })
         }
         STATE_RECLAIMING => Some(format!(
-            "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
-            reclaim::advised_word(&record.name)
+            "RECLAIMING: finish it with {}",
+            reclaim::named_command(store, &record.name, "--yes")
         )),
         STATE_RECYCLING => {
             let info = record.recycle.as_ref();
@@ -920,21 +920,19 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
         STATE_QUARANTINED => {
             let info = record.reclaim.as_ref();
             Some(format!(
-                "quarantined in {} until {}; then `ckpt ws reclaim --stale --yes` deletes it if it still matches its rescue; `ckpt ws reclaim {} --move-back` returns it now",
+                "quarantined in {} until {}; then {sweep} deletes it if it still matches its rescue; {back} returns it now",
                 info.map_or("", |i| i.trash_path.as_str()),
                 info.and_then(|i| i.due_at.as_deref()).unwrap_or("?"),
-                record.name
             ))
         }
         STATE_HELD => Some(format!(
-            "HELD in {}: {}; nothing deletes it; `ckpt ws reclaim {} --move-back` returns it",
+            "HELD in {}: {}; nothing deletes it; {back} returns it",
             record.reclaim.as_ref().map_or("", |i| i.trash_path.as_str()),
             record
                 .reclaim
                 .as_ref()
                 .and_then(|i| i.note.as_deref())
                 .unwrap_or("no reason recorded"),
-            record.name
         )),
         STATE_DAMAGED => Some(format!(
             "DAMAGED: {}",

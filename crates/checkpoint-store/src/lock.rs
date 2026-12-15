@@ -477,7 +477,14 @@ impl StoreLock {
     /// ownership. `Ok(false)` = nothing was removed (never held, or the stamp
     /// on disk is somebody else's now); the `lock-not-ours-at-release` notice
     /// records it either way.
+    ///
+    /// It may wait for other programs when nothing else may any more: what is
+    /// put right after that takes this lock again, and would find it held.
     pub fn release(&mut self) -> Result<bool, CheckpointError> {
+        checkpoint_fs::wait_limit::with_reserve(|| self.release_now())
+    }
+
+    fn release_now(&mut self) -> Result<bool, CheckpointError> {
         if !self.held {
             return Ok(false);
         }

@@ -491,3 +491,104 @@ fn a_record_that_cannot_be_read_is_unreadable_not_missing() {
     fs::remove_file(&file).unwrap();
     assert!(run.reread().unwrap().is_none());
 }
+
+/// A command that has used up the time it may wait still leaves things whole:
+/// the tree goes back to its path, its record to `ready`, the lock on its Git
+/// registration goes, and a tree that is held is recorded so. (Every file that
+/// another program may have open is opened under those limits, so without a
+/// reserve none of it could be done.)
+#[cfg(windows)]
+#[test]
+fn what_leaves_things_whole_is_done_with_no_time_left() {
+    use checkpoint_fs::wait_limit::{within, Limits};
+    let spent = Limits {
+        one: std::time::Duration::from_secs(40),
+        all: std::time::Duration::ZERO,
+    };
+    let ident = identity();
+    for what in ["rollback", "undo", "hold", "move back"] {
+        let sb = Sandbox::new("no-time-left");
+        let (registry, record) = sb.workspace(STATE_READY, None);
+        let tree = PathBuf::from(&record.path);
+        let parent = tree.parent().unwrap().to_path_buf();
+        // A registration like Git's, locked as a quarantine locks it.
+        let common = parent.join("repo.git");
+        let admin = common.join("worktrees/alpha");
+        fs::create_dir_all(&admin).unwrap();
+        let text = |path: &Path| path.to_str().unwrap().to_string();
+        fs::write(admin.join("gitdir"), text(&tree.join(".git"))).unwrap();
+        let cleanup = VcsCleanup {
+            kind: "git-worktree".into(),
+            admin_dir: text(&admin),
+            common_dir: text(&common),
+            gitdir_expect: text(&tree.join(".git")),
+            state: "pending".into(),
+            detail: None,
+        };
+        super::super::super::cleanup::quarantine_lock(&cleanup, &record.workspace_id, OP).unwrap();
+
+        let dir = PlatformRootedDir::open(&parent).unwrap();
+        let root = tree_checks::open_trash(&dir, &parent, true).unwrap();
+        let number = PlatformRootedDir::open(&tree).unwrap().identity();
+        let trash = Trash {
+            parent: dir,
+            name: "alpha".to_string(),
+            root,
+            op: OP.to_string(),
+            path: parent.join(TRASH_DIR).join(OP),
+            tree: RefCell::new(None),
+        };
+        let mut info = info(OP, PHASE_INTENT, false);
+        info.trash_path = text(&trash.path);
+        info.dir_identity = Some(identity_text(number));
+        info.vcs_cleanup = Some(cleanup);
+        let (record, ()) = registry
+            .update("test", &record.workspace_id, |r| {
+                r.state = if what == "move back" {
+                    STATE_HELD.to_string()
+                } else {
+                    STATE_RECLAIMING.to_string()
+                };
+                r.reclaim = Some(info.clone());
+                Ok(())
+            })
+            .unwrap();
+        if what != "rollback" {
+            fs::rename(&tree, &trash.path).unwrap();
+        }
+        let run = Run::new(&registry, &ident, &record, OP);
+        within(spent, || {
+            // Nothing else is done any more.
+            let other = registry.update("test", &record.workspace_id, |_| Ok(()));
+            assert!(other.is_err(), "{what}: the limits are not asked");
+            match what {
+                "rollback" => run.rollback_intent().unwrap(),
+                "undo" => {
+                    let said = run.undo_rename_as(&trash, "something", "ws/stale-changed");
+                    assert!(said.message.contains("was moved back"), "{}", said.message);
+                }
+                "hold" => {
+                    let said = run.hold("something");
+                    assert!(!said.message.contains("could not"), "{}", said.message);
+                }
+                _ => {
+                    // Its own steps need time; the record after the move has it.
+                    let info = record.reclaim.as_ref().unwrap();
+                    fs::rename(&trash.path, &tree).unwrap();
+                    let done = stale::called_back(&registry, &record, info).unwrap();
+                    assert_eq!(done.note, None);
+                }
+            }
+        });
+        let now = registry.resolve("alpha").unwrap();
+        let state = if what == "hold" {
+            STATE_HELD
+        } else {
+            STATE_READY
+        };
+        assert_eq!(now.state, state, "{what}");
+        assert_eq!(tree.join("file.txt").exists(), what != "hold", "{what}");
+        assert_eq!(admin.join("locked").exists(), what == "hold", "{what}");
+        assert_eq!(trash.path.exists(), what == "hold", "{what}");
+    }
+}

@@ -508,7 +508,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
             row.record.name, row.record.path
         );
         lines.push(line);
-        if let Some(note) = crate::ws_reclaim_verbs::state_note(&row.record) {
+        if let Some(note) = crate::ws_reclaim_verbs::state_note(store, &row.record) {
             lines.push(format!("      {note}"));
         }
         if let Some(risk) = row.record.torn_risk() {

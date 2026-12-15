@@ -217,7 +217,7 @@ pub const RESTORE_ABANDONED: &str = "abandoned";
 /// waiting for two reads that agree.
 const LIST_READS: usize = 8;
 
-const RECORD_BUDGET: ByteBudget = ByteBudget {
+pub(crate) const RECORD_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-record",
     bytes: 256 * 1024,
 };

@@ -62,7 +62,7 @@ impl StreamRecord {
     }
 
     /// What the record says when the tree is gone; `None`: there were none.
-    pub(crate) fn sentence(&self) -> Option<String> {
+    pub fn sentence(&self) -> Option<String> {
         let entries =
             match (self.deleted, self.at_least) {
                 (0, true) => return Some(

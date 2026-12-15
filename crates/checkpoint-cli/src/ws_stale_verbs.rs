@@ -29,7 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_workspace::activity::{self, Activity};
+use checkpoint_workspace::activity::{self, age, Activity};
 use checkpoint_workspace::reclaim::{
     self, public_record, Plan, ReclaimOptions, StaleOptions, VcsReclaim,
 };
@@ -42,6 +42,7 @@ use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
 use crate::store::{resolve_store, CliError};
 
+mod on_windows;
 mod run;
 pub(crate) use run::cmd_ws_run;
 
@@ -95,21 +96,6 @@ pub(crate) fn parse_age(text: &str) -> Option<Duration> {
     n.checked_mul(seconds).map(Duration::from_secs)
 }
 
-/// `3d 4h`, `5h 12m`, `40s`: the two largest units, for people.
-fn age(duration: Duration) -> String {
-    let s = duration.as_secs();
-    let (d, h, m) = (s / 86_400, s % 86_400 / 3_600, s % 3_600 / 60);
-    if d > 0 {
-        format!("{d}d {h}h")
-    } else if h > 0 {
-        format!("{h}h {m}m")
-    } else if m > 0 {
-        format!("{m}m {}s", s % 60)
-    } else {
-        format!("{s}s")
-    }
-}
-
 // ---------------------------------------------------------------------
 // ws reclaim --stale
 // ---------------------------------------------------------------------
@@ -156,6 +142,8 @@ struct Judged {
     /// Its `ws run` session's scope, which systemd shows has ended: the
     /// workspace counts as released, and an acting run records that.
     ended_session: Option<String>,
+    /// Who was seen using it (Windows).
+    in_use: Option<Box<reclaim::InUse>>,
 }
 
 impl Judged {
@@ -246,6 +234,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
             .as_ref()
             .is_some_and(|a| !a.unreadable_processes.is_empty())
     });
+    on_windows::note_sudo_scan(parsed, &mut doc, &mut lines);
     if !yes {
         add_next(parsed, &mut doc, &mut lines, uninspected, sudo_scan);
         emit(parsed, &doc, &lines, stdout)?;
@@ -260,10 +249,12 @@ pub(crate) fn cmd_ws_reclaim_stale(
         return Ok(if cannot_tell { 3 } else { 0 });
     }
     // --yes: act on the report.
+    on_windows::note_journals(&registry, &judged);
     let stale = StaleOptions {
         grace,
         sudo_scan,
         released_only,
+        idle,
     };
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let mut actions = Vec::new();
@@ -279,7 +270,10 @@ pub(crate) fn cmd_ws_reclaim_stale(
         // One run per workspace: its reclaim lock is taken before anything
         // is written to it, and held until this action returns; under it the
         // record must still be the one judged (HAZARDS H170).
-        let held = crate::ws_reclaim_lock::hold_judged(&registry, &j.record);
+        let held = match reclaim::no_wait_left() {
+            Some(blocker) => Err(blocker.refuse("It was left as it is")),
+            None => crate::ws_reclaim_lock::hold_judged(&registry, &j.record),
+        };
         let result = match held {
             Err(err) => Err(err),
             Ok(_lock) => {
@@ -315,7 +309,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
                     "due" => reclaim::purge(&registry, &ident, j.record.clone(), &stale),
                     "finish" => {
                         reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
-                            .and_then(|plan| reclaim::execute(&registry, &ident, plan))
+                            .and_then(|plan| reclaim::finish_purge(&registry, &ident, plan))
                     }
                     // "interrupted"
                     _ => reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
@@ -409,6 +403,7 @@ fn record_action_outcome(
             };
             row.set("result", JsonValue::from(done));
             row.set("bytes_freed", count(report.bytes_freed));
+            let line = line + &on_windows::streams_deleted(&report, &mut row);
             row.set(
                 "rescue_checkpoint",
                 report
@@ -436,8 +431,9 @@ fn record_action_outcome(
             if let Some(processes) = err.detail.get(activity::UNINSPECTABLE) {
                 row.set(activity::UNINSPECTABLE, processes.clone());
             }
+            let recover = on_windows::refused(&err, &mut row);
             let line = format!(
-                "  {:<11} {name}: {}: {}",
+                "  {:<11} {name}: {}: {}{recover}",
                 result.to_uppercase(),
                 err.code,
                 err.message
@@ -461,20 +457,20 @@ pub(crate) fn cmd_ws_move_back(
     let _run_lock = registry.stale_run_lock()?;
     let record = registry.resolve(selector)?;
     let (_lock, record) = crate::ws_reclaim_lock::hold(&registry, &record.workspace_id)?;
-    let record = reclaim::move_back(&registry, record)?;
+    let reclaim::MovedBack { record, note } = reclaim::move_back(&registry, record)?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(SCHEMA));
     doc.set("action", JsonValue::from("moved-back"));
     doc.set("workspace", JsonValue::Object(public_record(&record)));
-    emit(
-        parsed,
-        &JsonValue::Object(doc),
-        &[format!(
-            "moved {} back to {}: it is a ready workspace again (its ignored output, freed in quarantine, is not restored)",
-            record.name, record.path
-        )],
-        stdout,
-    )?;
+    let mut lines = vec![format!(
+        "moved {} back to {}: it is a ready workspace again (its ignored output, freed in quarantine, is not restored)",
+        record.name, record.path
+    )];
+    if let Some(note) = note {
+        doc.set("note", JsonValue::from(note.as_str()));
+        lines.push(note);
+    }
+    emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(0)
 }
 
@@ -495,6 +491,7 @@ fn judge(
         plan_verdict: None,
         stage: None,
         ended_session: None,
+        in_use: None,
     };
     if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
         let info = record.reclaim.as_ref();
@@ -504,11 +501,11 @@ fn judge(
             judged.reasons.push(Reason::skip(
                 "ws/stale-held",
                 format!(
-                    "held in {}: {}; `ckpt ws reclaim {} --move-back` returns it",
+                    "held in {}: {}; {} returns it",
                     info.map_or("", |i| i.trash_path.as_str()),
                     info.and_then(|i| i.note.as_deref())
                         .unwrap_or("no reason recorded"),
-                    record.name
+                    reclaim::move_back_command(registry.store(), &record.name)
                 ),
             ));
         } else {
@@ -606,12 +603,12 @@ fn judge(
         judged.reasons.push(Reason::skip(
             "stale/not-released",
             format!(
-                "it has not been released: `ckpt ws release {}` approves it",
-                record.name
+                "it has not been released: {} approves it",
+                reclaim::release_command(registry.store(), &record.name)
             ),
         ));
     }
-    let mut seen = activity::observe(Path::new(&record.path));
+    let mut seen = activity::observe(registry, Path::new(&record.path));
     let mut scan = activity::SudoScan::Off;
     if sudo_scan {
         scan = activity::SudoScan::Ran;
@@ -622,8 +619,9 @@ fn judge(
                 .push(Reason::unknown("stale/sudo-scan-failed", why));
         }
     }
+    let now = on_windows::after_the_look(now);
     judged.idle_for = seen.idle_for(now);
-    activity_reasons(&seen, judged.idle_for, idle, scan, &mut judged.reasons);
+    activity_reasons(&seen, now, idle, scan, &mut judged.reasons);
     judged.activity = Some(seen);
     // The existing reclaim checks: uncommitted and unpushed work, stashes,
     // nested repositories, mounts, what is saved and what is freed. A plan
@@ -636,19 +634,22 @@ fn judge(
                 let ignored = &status.classification.ignored;
                 judged.sizes = Some((saved_files, saved_bytes, ignored.files, ignored.bytes));
             }
+            if let Some(b) = reclaim::undisclosed_streams(registry.store(), &plan) {
+                judged.reasons.push(Reason::skip(b.code, b.message));
+            }
+            judged.in_use = plan.blockers.iter().find_map(|b| b.in_use.clone());
             for blocker in &plan.blockers {
                 // The plan's own text offers --keep-branch, which a stale
                 // run does not take.
                 let message = match (&plan.vcs, blocker.code) {
                     (VcsReclaim::Git(git), "ws/unpushed-commits") => format!(
                         "{} commit(s) on {} are not on any remote, and a stale reclaim never \
-                         keeps a branch: push them, or reclaim it by hand with \
-                         `ckpt ws reclaim {} --keep-branch`",
+                         keeps a branch: push them, or reclaim it by hand with {}",
                         git.unpushed_head,
                         git.branch
                             .as_deref()
                             .map_or("its detached HEAD".to_string(), |b| format!("branch {b}")),
-                        record.name
+                        reclaim::keep_branch_command(registry.store(), &record.name)
                     ),
                     _ => blocker.message.clone(),
                 };
@@ -665,6 +666,7 @@ fn judge(
         )),
         Err(err) => judged.reasons.push(Reason::unknown(err.code, err.message)),
     }
+    on_windows::look_for_programs(&mut judged);
     // (c): everything but a release says it may go. `ws release` approves.
     if judged.reasons.len() == 1 && judged.reasons[0].code == "stale/not-released" {
         judged.stage = Some("approve");
@@ -674,7 +676,7 @@ fn judge(
 
 fn activity_reasons(
     seen: &Activity,
-    idle_for: Option<Duration>,
+    now: SystemTime,
     idle: Duration,
     scan: activity::SudoScan,
     reasons: &mut Vec<Reason>,
@@ -700,7 +702,7 @@ fn activity_reasons(
             ),
         ));
     }
-    if !seen.process_scan {
+    if !seen.process_scan && !cfg!(windows) {
         reasons.push(Reason::unknown(
             "stale/process-scan-unavailable",
             "the processes using it could not be listed (no /proc)".to_string(),
@@ -722,7 +724,7 @@ fn activity_reasons(
         let sample: Vec<String> = seen
             .foreign_sample
             .iter()
-            .map(|(path, uid)| format!("{path} (uid {uid})"))
+            .map(|(path, owner)| format!("{path} ({owner})"))
             .collect();
         reasons.push(Reason::skip(
             "stale/foreign-owned",
@@ -743,20 +745,12 @@ fn activity_reasons(
             ),
         ));
     }
-    match (idle_for, &seen.newest_change) {
-        (Some(quiet), Some((_, path))) if quiet < idle => reasons.push(Reason::skip(
-            "stale/recent-change",
-            format!(
-                "changed {} ago ({path}); idle needs {}",
-                age(quiet),
-                age(idle)
-            ),
-        )),
-        (None, Some((_, path))) => reasons.push(Reason::skip(
-            "stale/recent-change",
-            format!("{path} has a change time in the future"),
-        )),
-        _ => {}
+    if let Some(b) = activity::age_blocker(seen, idle, now) {
+        reasons.push(Reason {
+            code: b.code,
+            message: b.message,
+            cannot_tell: b.cannot_tell,
+        });
     }
 }
 
@@ -790,6 +784,11 @@ fn activity_reasons(
 /// and `actions`: `[ { "workspace", "action": "quarantine" | "purge",
 /// "result": "quarantined" | "purged" | "held" | "cannot_tell" | "refused",
 /// "bytes_freed"?, "rescue_checkpoint"?, "code"?, "message"? } ]`.
+///
+/// On Windows a row has `holders` of another shape (the programs `ws reclaim
+/// <name>` names, with `mine` and `entries`), `unanswered` and `quiet_since`;
+/// an action has `named_streams_deleted` and `named_streams_deleted_at_least`.
+/// Other platforms have none of these.
 ///
 /// `saves` and `frees` are the reclaim plan's: what a rescue would hold and
 /// what `.ckptignore` designates disposable. Totals count candidates only.
@@ -869,6 +868,7 @@ fn stale_json(judged: &[Judged], idle: Duration, released_only: bool, damaged: u
                 .collect()
         });
         o.set("uninspectable", JsonValue::Array(uninspectable));
+        on_windows::describe(j, &mut o);
         o.set(
             "plan_verdict",
             j.plan_verdict.map_or(JsonValue::Null, JsonValue::from),

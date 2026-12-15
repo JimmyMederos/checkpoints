@@ -54,6 +54,16 @@ pub(crate) fn is_quarantine_lock(admin: &Path) -> bool {
         .is_ok_and(|text| text.starts_with(&format!("{QUARANTINE_LOCK} ")))
 }
 
+/// Is the registration at `admin` still locked by this operation? A lock that
+/// is there and cannot be read is taken for it: nobody else could have locked
+/// the registration while that one was on it.
+pub(crate) fn is_lock_of(admin: &Path, workspace_id: &str, op: &str) -> bool {
+    match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(admin.join("locked"))) {
+        Ok(text) => text == lock_reason(workspace_id, op),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The recorded registration, shown to be this tree's: directly under
 /// `<common>/worktrees/`, a directory, its `gitdir` naming the tree's `.git`.
 fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {

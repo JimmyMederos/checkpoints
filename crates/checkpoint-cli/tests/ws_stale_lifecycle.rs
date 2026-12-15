@@ -6,21 +6,41 @@
 //! (`ssh-agent`, `systemd --user`), and a stale reclaim never acts on a tree
 //! it cannot clear of them, so these tests need `--sudo-scan` and therefore
 //! passwordless sudo; without it each one says SKIPPED loudly and passes.
-#![cfg(target_os = "linux")]
+//!
+//! On Windows the same cases run without any of that: the flag is taken and
+//! does nothing. What Windows does besides is in `ws_stale_windows.rs`.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[cfg(windows)]
+#[path = "../../checkpoint-fs/tests/support/holder.rs"]
+mod holder;
+
+/// The child's side of [`holder`]: nothing in a normal run.
+#[cfg(windows)]
+#[test]
+fn holder_child() {
+    holder::child(|_| unreachable!());
+}
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use checkpoint_format::JsonValue;
 use ws_sandbox::{files_under, get, int, json, snapshot, text, Out, Sandbox};
 
 fn sudo_ok(test: &str) -> bool {
+    // Windows needs no sudo, and takes the flag.
+    if cfg!(windows) {
+        return true;
+    }
     let ok = Command::new("sudo")
         .args(["-n", "true"])
         .status()
@@ -94,13 +114,28 @@ fn project_files(tree: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(unix)]
 struct Running(Child);
 
+#[cfg(unix)]
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A program whose working directory is `dir`, until this is dropped.
+#[cfg(unix)]
+fn working_in(dir: &Path) -> Running {
+    let child = Command::new("sleep").arg("60").current_dir(dir).spawn();
+    std::thread::sleep(Duration::from_millis(200));
+    Running(child.unwrap())
+}
+
+#[cfg(windows)]
+fn working_in(dir: &Path) -> holder::Holder {
+    holder::Holder::new(holder::Hold::Cwd, dir)
 }
 
 #[test]
@@ -237,18 +272,18 @@ fn a_process_in_a_quarantined_tree_when_its_purge_comes_holds_it() {
     sb.adopt(&tree);
     stale_yes(&sb, &["--grace", "0s"]);
     let held = quarantined_tree(&sb);
-    let _agent = Running(
-        Command::new("sleep")
-            .arg("60")
-            .current_dir(held.join("src"))
-            .spawn()
-            .unwrap(),
-    );
-    std::thread::sleep(Duration::from_millis(200));
+    let _agent = working_in(&held.join("src"));
     let (_, doc) = stale_yes(&sb, &[]);
     let act = action(&doc, "w1").unwrap();
-    assert_eq!(text(act, &["result"]), "held", "{act:?}");
-    assert!(text(act, &["message"]).contains("sleep"), "{act:?}");
+    let message = text(act, &["message"]);
+    if cfg!(windows) && message.contains("the next stale reclaim looks at it again") {
+        // Windows did not say that the program is this user's.
+        assert_eq!(text(act, &["result"]), "refused", "{act:?}");
+    } else {
+        assert_eq!(text(act, &["result"]), "held", "{act:?}");
+    }
+    let program = if cfg!(windows) { "(pid " } else { "sleep" };
+    assert!(message.contains(program), "{act:?}");
     assert!(held.join("src/lib.rs").exists());
 }
 
@@ -294,20 +329,20 @@ fn an_agent_that_starts_in_the_tree_just_before_the_move_sends_it_back_untouched
         assert!(Instant::now() < deadline, "the pause never engaged");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let _agent = Running(
-        Command::new("sleep")
-            .arg("60")
-            .current_dir(&tree)
-            .spawn()
-            .unwrap(),
-    );
-    std::thread::sleep(Duration::from_millis(200));
+    let agent = working_in(&tree.join("src"));
     fs::write(&release, "go").unwrap();
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let doc = checkpoint_format::parse_json(&stdout).unwrap();
     let act = action(&doc, "w1").expect("w1 was attempted");
-    assert_eq!(text(act, &["code"]), "ws/stale-in-use", "{act:?}");
+    // Windows does not even move it.
+    let code = if cfg!(windows) {
+        "ws/in-use"
+    } else {
+        "ws/stale-in-use"
+    };
+    assert_eq!(text(act, &["code"]), code, "{act:?}");
+    drop(agent);
     assert_eq!(
         snapshot(&tree),
         before,
