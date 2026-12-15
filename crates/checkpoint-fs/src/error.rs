@@ -90,6 +90,12 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
     {
         return workspace_refusal(refused, op, path);
     }
+    if let Some(held_up) = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::backend::HeldUp>())
+    {
+        return held_up_error(*held_up, op, path);
+    }
     // A backend that cannot read a link's target (Windows: symbolic links,
     // junctions and every other reparse point) says so; name the path and
     // what to do instead of a bare "readlink failed".
@@ -191,6 +197,28 @@ pub fn name_crossing_unknown(path: &str, why: &str) -> CheckpointError {
         "fs/mount-guard-unavailable",
         format!("{path:?}: this volume cannot show that the name is the directory's own entry and not a bind link, so ckpt will not open it ({why}); ckpt supports NTFS volumes on Windows"),
         JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
+/// `fs/held-open`, `why` "no-answer": a call that waited for another program
+/// to let go of the entry was given up, and did nothing. The message says no
+/// more than is known (see [`crate::backend::HeldUp`]).
+fn held_up_error(held_up: crate::backend::HeldUp, op: &'static str, path: &str) -> CheckpointError {
+    refusal(
+        "fs/held-open",
+        format!(
+            "{op} gave up on {path:?}: {held_up}. ckpt left it exactly as it is. Close the program \
+             that has it open and run the command again"
+        ),
+        JsonObject::from([
+            ("op", JsonValue::from(op)),
+            ("path", JsonValue::from(path)),
+            ("why", JsonValue::from("no-answer")),
+            (
+                "waited_ms",
+                JsonValue::from(i64::try_from(held_up.waited().as_millis()).unwrap_or(i64::MAX)),
+            ),
+        ]),
     )
 }
 

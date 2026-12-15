@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
 };
 
+use super::super::pool::{drain, lock};
 use super::super::root::is_name_surrogate;
 use super::super::{nt_open_self, workspace, WinDir, ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY};
 use super::ask::{open_entry, reference, removal_opens, users_of, vouched, Use, Users};
@@ -151,11 +152,8 @@ struct Listed {
     reparse: bool,
 }
 
-#[derive(Default)]
-struct Queue {
-    jobs: Vec<Job>,
-    running: usize,
-}
+/// An entry as it was asked: its id, and whether it was a reparse point.
+type Asked = (u64, bool);
 
 /// One look at the tree. A new one has asked nothing.
 pub(super) struct Walk<'a> {
@@ -163,22 +161,17 @@ pub(super) struct Walk<'a> {
     look: Look,
     pub(super) workers: usize,
     hook: &'a Hook<'a>,
-    /// The files asked, by id: a file that moves, or has two names, is asked
-    /// once. A thread claims an id before it asks, so two never open the same
-    /// file against each other in the removal check.
-    asked: Mutex<HashSet<u64>>,
+    /// What was asked, by id and by whether it was a reparse point then: a
+    /// file that moves, or has two names, is asked once. A thread claims an
+    /// entry before it asks, so two never open the same file against each
+    /// other in the removal check. An entry that became a reparse point since
+    /// (same id) is another one: a folder that turned into a placeholder holds
+    /// entries the walk cannot list any more, and has to be refused.
+    asked: Mutex<HashSet<Asked>>,
     found: Mutex<BTreeMap<u64, Found>>,
     failed: Mutex<Failures>,
     /// This pass met something no earlier one asked, or that changed under it.
     news: AtomicBool,
-    queue: Mutex<Queue>,
-    wake: Condvar,
-}
-
-/// A worker that panicked already fails the scan (the scope passes the
-/// panic on); the data a lock guards is whole between any two statements here.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The name is no longer there.
@@ -197,8 +190,6 @@ impl<'a> Walk<'a> {
             found: Mutex::default(),
             failed: Mutex::default(),
             news: AtomicBool::new(false),
-            queue: Mutex::default(),
-            wake: Condvar::new(),
         }
     }
 
@@ -233,66 +224,23 @@ impl<'a> Walk<'a> {
         let mut asked = lock(&self.asked);
         let found = answers.found.iter().map(|entry| &entry.id);
         for id in found.chain(&answers.failed.ids) {
-            asked.remove(id);
+            asked.remove(&(*id, false));
+            asked.remove(&(*id, true));
         }
     }
 
     fn pass(&self) {
-        lock(&self.queue).jobs.push(Job::Top);
-        std::thread::scope(|scope| {
-            for _ in 1..self.workers {
-                // Fewer threads, if the system has no more to give, is slower
-                // and not wrong: this one works too.
-                let _ = std::thread::Builder::new().spawn_scoped(scope, || self.work());
+        drain(self.workers, Job::Top, &|job| match job {
+            Job::Top => self.directory(Vec::new(), None, self.root.try_clone()),
+            Job::Directory(parent, name, id) => {
+                let opened = parent.dir.open_subdir_read(&name);
+                self.directory(parent.child(&name), Some(id), opened)
             }
-            self.work();
+            Job::Entry(parent, entry) => {
+                self.entry(&parent, &entry);
+                Vec::new()
+            }
         });
-    }
-
-    fn work(&self) {
-        /// Counts a job out even when it panics, so no other thread waits for
-        /// its children for ever.
-        struct Running<'w, 'a>(&'w Walk<'a>);
-        impl Drop for Running<'_, '_> {
-            fn drop(&mut self) {
-                lock(&self.0.queue).running -= 1;
-                self.0.wake.notify_all();
-            }
-        }
-        loop {
-            let job = {
-                let mut queue = lock(&self.queue);
-                loop {
-                    // Last in, first out: few directories are open at a time.
-                    if let Some(job) = queue.jobs.pop() {
-                        queue.running += 1;
-                        break job;
-                    }
-                    if queue.running == 0 {
-                        return;
-                    }
-                    queue = self
-                        .wake
-                        .wait(queue)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            };
-            let _running = Running(self);
-            let children = match job {
-                Job::Top => self.directory(Vec::new(), None, self.root.try_clone()),
-                Job::Directory(parent, name, id) => {
-                    let opened = parent.dir.open_subdir_read(&name);
-                    self.directory(parent.child(&name), Some(id), opened)
-                }
-                Job::Entry(parent, entry) => {
-                    self.entry(&parent, &entry);
-                    Vec::new()
-                }
-            };
-            if !children.is_empty() {
-                lock(&self.queue).jobs.extend(children);
-            }
-        }
     }
 
     /// Ask a directory, once, and list it, on every pass. The jobs for what it
@@ -318,7 +266,7 @@ impl<'a> Walk<'a> {
             // Another directory has the name; the one listed may be elsewhere.
             self.changed();
         }
-        if self.claim(id) {
+        if self.claim(id, false) {
             match self.ask_directory(&dir) {
                 Ok(users) => self.record(&place, true, id, users),
                 Err(e) => self.no_answer(Some(id), place.clone(), e),
@@ -335,10 +283,13 @@ impl<'a> Walk<'a> {
         let node = Arc::new(Node { dir, place });
         let job = |(entry, id): (crate::DirEntryInfo, u64)| match entry.kind {
             EntryKind::Dir => Some(Job::Directory(node.clone(), entry.name, id)),
-            kind => self.claim(id).then(|| {
-                let (name, reparse) = (entry.name, kind == EntryKind::Symlink);
-                Job::Entry(node.clone(), Listed { name, id, reparse })
-            }),
+            kind => {
+                let reparse = kind == EntryKind::Symlink;
+                self.claim(id, reparse).then(|| {
+                    let name = entry.name;
+                    Job::Entry(node.clone(), Listed { name, id, reparse })
+                })
+            }
         };
         entries.into_iter().filter_map(job).collect()
     }
@@ -359,8 +310,8 @@ impl<'a> Walk<'a> {
         if self.look == Look::RemovalBlockers && !entry.reparse {
             match removal_opens(&parent.dir, name).and_then(|file| reference(&file)) {
                 Ok(id) if id == listed => return,
-                Ok(_) => return self.replaced(listed),
-                Err(e) if is_gone(&e) => return self.replaced(listed),
+                Ok(_) => return self.replaced(entry),
+                Err(e) if is_gone(&e) => return self.replaced(entry),
                 Err(e) => refused = Some(e),
             }
         }
@@ -368,11 +319,13 @@ impl<'a> Walk<'a> {
             .and_then(|file| Ok((reference(&file)?, workspace::attribute_tag(&file)?, file)));
         let (id, (attributes, tag), file) = match opened {
             Ok(opened) => opened,
-            Err(e) if is_gone(&e) => return self.replaced(listed),
+            Err(e) if is_gone(&e) => return self.replaced(entry),
             Err(e) => return self.no_answer(Some(listed), parent.child(name), e),
         };
-        if id != listed {
-            return self.replaced(listed);
+        // Another entry has the name, or this one became (or is no longer) a
+        // reparse point since it was listed: the next listing says which.
+        if id != listed || (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0) != entry.reparse {
+            return self.replaced(entry);
         }
         let place = parent.child(name);
         let mut users = users_of(&file);
@@ -385,31 +338,30 @@ impl<'a> Walk<'a> {
                 users.failed.get_or_insert(refused);
             }
         }
-        self.record(&place, false, id, users);
+        // A link to a folder is a directory to the program that holds it.
+        let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        self.record(&place, directory, id, users);
         // A folder under a reparse point that is not a link (a cloud or other
         // placeholder) holds entries the walk does not open.
-        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-            && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            && !is_name_surrogate(tag)
-        {
+        if directory && entry.reparse && !is_name_surrogate(tag) {
             let why = WorkspaceRefusal::ReparseTag(tag).into_io();
             self.no_answer(Some(id), place, why);
         }
     }
 
-    /// Is `id` this thread's to ask?
-    pub(super) fn claim(&self, id: u64) -> bool {
-        let new = lock(&self.asked).insert(id);
+    /// Is the entry `id`, a reparse point or not, this thread's to ask?
+    pub(super) fn claim(&self, id: u64, reparse: bool) -> bool {
+        let new = lock(&self.asked).insert((id, reparse));
         if new {
             self.changed();
         }
         new
     }
 
-    /// The name no longer holds the file `listed`: nothing was asked, and the
-    /// file may be elsewhere in the tree.
-    fn replaced(&self, listed: u64) {
-        lock(&self.asked).remove(&listed);
+    /// The name no longer holds the entry `listed` as it was listed: nothing
+    /// was asked, and it may be elsewhere in the tree, or be something else.
+    fn replaced(&self, listed: &Listed) {
+        lock(&self.asked).remove(&(listed.id, listed.reparse));
         self.changed();
     }
 

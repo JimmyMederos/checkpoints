@@ -10,10 +10,10 @@ use std::io;
 
 use checkpoint_format::CheckpointError;
 
-use super::{is_absent, RootedDir};
+use super::{is_absent, ChildName, RootedDir};
 use crate::backend::windows_impl::{
-    scan_everything, scan_removal_blockers, HolderAnswer, HolderOptions, NtfsFacts, RemovalCheck,
-    WinDir,
+    scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions, NtfsFacts,
+    RemovalCheck, TreeSurvey, WinDir,
 };
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
@@ -58,6 +58,28 @@ impl RootedDir<WinDir> {
     /// So the answer is never [`HolderAnswer::Free`].
     pub fn removal_blockers(&self, options: HolderOptions) -> RemovalCheck {
         scan_removal_blockers(&self.root, options)
+    }
+
+    /// What a workspace removal of this tree would refuse or lose (DESIGN B6),
+    /// asked of every entry while the tree is whole. `disposable` says whether
+    /// a path (relative, `/`-separated) is the top of something removed
+    /// without rescue.
+    pub fn survey_for_removal(
+        &self,
+        disposable: &(dyn Fn(&str) -> bool + Sync),
+        workers: usize,
+    ) -> TreeSurvey {
+        survey(&self.root, disposable, workers)
+    }
+
+    /// [`Self::remove_empty_workspace_child_dir`] for the direct child `name`
+    /// that [`Self::create_private_child_root`] made: it goes only if it is
+    /// still private, which the handle that deletes it is asked.
+    pub fn remove_empty_private_child_dir(&self, name: &str) -> Result<(), CheckpointError> {
+        let os = ChildName::Checked(name).name()?;
+        self.root
+            .remove_private_dir(os)
+            .map_err(|e| io_err(e, "rmdir", name))
     }
 
     fn entry_answer<T>(

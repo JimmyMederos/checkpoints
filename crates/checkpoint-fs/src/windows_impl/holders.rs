@@ -83,9 +83,11 @@ pub struct HolderOptions {
     /// gave no answer. None is ever allowed: one still there at the end
     /// holds the tree. A process of this user's is reported at once.
     ///
-    /// The clock starts when the first look at the tree ends. The whole scan
-    /// takes at most two looks, this long, and one more question to the
-    /// entries waited for. A tree nobody uses takes one look.
+    /// The clock starts when the first look at the tree ends. With `look` the
+    /// time one look takes, a scan ends within `look` (nobody uses the tree),
+    /// and at the latest within `3 * look + retry`: the first look, the wait,
+    /// one more question to what was waited for (every entry, when one account
+    /// holds them all), and the fresh look that alone can say nobody does.
     pub retry: Duration,
 }
 
@@ -222,9 +224,10 @@ fn scan(root: &WinDir, look: Look, options: HolderOptions) -> Outcome {
 /// the rest was asked before that wait, so a process may have moved there, and
 /// when the wait ends well the whole tree is looked at afresh.
 ///
-/// Time: at most two whole looks, `options.retry`, and one more question to
-/// the entries waited for. The clock starts when the first look ends, and once
-/// it has run out nothing is begun but the one look that could say "nothing".
+/// Time: at most three times one look's, plus `options.retry` (see
+/// [`HolderOptions::retry`]). The clock starts when the first look ends, and
+/// once it has run out nothing is begun but the one look that could say
+/// "nothing".
 fn scan_as(
     me: Option<&str>,
     root: &WinDir,
@@ -232,7 +235,8 @@ fn scan_as(
     options: HolderOptions,
     hook: &Hook,
 ) -> Outcome {
-    // First: on a volume that fails this, an empty answer means nothing.
+    // First, and it has this process shown placeholders: on a volume that
+    // fails this, an empty answer means nothing.
     if let Err(error) = workspace::check_root(root) {
         return Outcome::CannotTell(unanswered(Failures::whole_tree(error)));
     }
@@ -246,8 +250,12 @@ fn scan_as(
         }
         let since = *waiting.get_or_insert_with(Instant::now);
         while !answers.is_clean() {
-            // Names only: without them every holder stays, nameless.
-            let running = processes::snapshot().unwrap_or_default();
+            // Names only: without them every holder stays, nameless. Nothing
+            // to name when no process was seen, only entries without an answer.
+            let running = match answers.found.is_empty() {
+                true => Default::default(),
+                false => processes::snapshot().unwrap_or_default(),
+            };
             let (by, settled) = attribute(&answers.found, &running, me);
             let left = options.retry.saturating_sub(since.elapsed());
             if settled || left.is_zero() {

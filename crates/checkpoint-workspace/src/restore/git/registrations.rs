@@ -24,7 +24,7 @@ fn read_small(path: &Path) -> Option<String> {
     if !meta.is_file() || meta.len() > 64 * 1024 {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(path)).ok()
 }
 
 /// The `.git` path a registration's admin directory names (its `gitdir`
@@ -234,7 +234,7 @@ pub(crate) fn unlock_admin(admin: &Path, reason: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let lock = admin.join("locked");
-    match std::fs::remove_file(&lock) {
+    match checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock)) {
         Ok(()) => {}
         // Removed meanwhile (another ckpt clearing the same leftover lock).
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -259,6 +259,12 @@ pub(crate) fn unlock_command(admin: &Path) -> String {
 pub(crate) fn remove_command(common: &Path, tree: &Path, unlock: Option<&Path>) -> String {
     let c = q(&common.to_string_lossy());
     let t = q(&tree.to_string_lossy());
+    if cfg!(windows) {
+        // For PowerShell. `unlock` is for `ws restore`, which Windows refuses.
+        return format!(
+            "if (-not (Test-Path -LiteralPath {t})) {{ git -C {c} worktree remove {t} }}"
+        );
+    }
     match unlock {
         Some(admin) => format!(
             "[ ! -e {t} ] && {} && git -C {c} worktree remove {t}",

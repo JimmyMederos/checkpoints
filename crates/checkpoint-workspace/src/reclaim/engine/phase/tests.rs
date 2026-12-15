@@ -83,6 +83,7 @@ fn info(op: &str, phase: &str, delete_started: bool) -> ReclaimInfo {
         bytes_freed: None,
         vcs_cleanup: None,
         note: None,
+        streams: None,
         due_at: None,
         git: None,
         rescue_checkpoints: vec!["c".repeat(64)],
@@ -312,6 +313,7 @@ fn a_failed_rename_rolls_back_only_a_tree_confirmed_in_place() {
             root,
             op: OP.to_string(),
             path: sb.0.join(TRASH_DIR).join(OP),
+            tree: RefCell::new(None),
         }
     };
     let checked = PlatformRootedDir::open(&tree).unwrap().identity();

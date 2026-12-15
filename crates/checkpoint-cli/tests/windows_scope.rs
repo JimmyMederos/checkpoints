@@ -1,19 +1,19 @@
-//! `ckpt ws ...` verbs that delete or replace trees, and the `ws new` flags
-//! that recycle, resume, undo or `--sync`, refuse on Windows, early and
-//! without touching anything.
+//! The `ckpt ws ...` verbs that replace trees, every way to delete one but
+//! `ws reclaim <name>`, and the `ws new` flags that recycle, resume, undo or
+//! `--sync`, refuse on Windows, early and without touching anything.
 //!
 //! Those verbs' safeguards are proven on Linux only (see
 //! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). The create-only
-//! verbs (a plain `ws new`, `list`, `status`, `path`, `release`) are not
-//! refused. These run the real binary and prove, for every refused
+//! verbs (a plain `ws new`, `list`, `status`, `path`, `release`) and a plain
+//! `ws reclaim <name>` (`ws_reclaim_windows.rs`) are not refused. These run the real binary and prove, for every refused
 //! subcommand, that:
 //!
 //! - it exits 1 with the refusal code `cli/unsupported-on-windows`, in plain
 //!   text and as the `--json` envelope;
 //! - it does so before store discovery: no store is needed, none is created,
 //!   and no lock is taken;
-//! - nothing on disk changes, a directory handed to `ws reclaim --yes`
-//!   included;
+//! - nothing on disk changes, a directory handed to a refused `ws
+//!   reclaim` included;
 //! - help still works.
 //!
 //! The decision itself is also unit-tested on every platform in
@@ -103,14 +103,28 @@ const WS_COMMANDS: &[&[&str]] = &[
     &["ws", "new", "agent", "--sync"],
     &["ws", "save", "agent"],
     &["ws", "run", "agent", "--", "cmd"],
-    &["ws", "reclaim", "agent"],
-    &["ws", "reclaim", "agent", "--yes"],
-    &["ws", "reclaim", "some-dir", "--yes", "--json"],
+    &["ws", "reclaim", "--stale"],
+    &["ws", "reclaim", "--stale", "--dry-run"],
     &["ws", "reclaim", "--stale", "--yes"],
+    &["ws", "reclaim", "--stale", "--yes", "--purge-only"],
+    &["ws", "reclaim", "some-dir", "--stale", "--yes", "--json"],
+    &["ws", "reclaim", "some-dir", "--move-back"],
+    &[
+        "ws",
+        "reclaim",
+        "some-dir",
+        "--move-back",
+        "--yes",
+        "--json",
+    ],
+    &["ws", "reclaim", "some-dir", "--yes", "--sudo-scan"],
+    &["ws", "reclaim", "some-dir", "--yes", "--idle", "0s"],
+    &["ws", "reclaim", "some-dir", "--yes", "--grace", "0s"],
+    &["ws", "reclaim", "some-dir", "--yes", "--released-only"],
     &["ws", "restore", "agent"],
 ];
 
-const CREATE_ONLY_COMMANDS: &[&[&str]] = &[
+const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "new", "agent", "--dry-run"],
     &["ws", "list"],
     &["ws", "status"],
@@ -118,6 +132,9 @@ const CREATE_ONLY_COMMANDS: &[&[&str]] = &[
     &["ws", "path", "agent"],
     &["ws", "release", "agent"],
     &["ws", "verify", "agent"],
+    &["ws", "reclaim", "agent"],
+    &["ws", "reclaim", "agent", "--dry-run"],
+    &["ws", "reclaim", "agent", "--yes", "--keep-branch", "--json"],
 ];
 
 #[test]
@@ -225,10 +242,10 @@ fn the_supported_verbs_are_not_affected() {
 }
 
 #[test]
-fn the_create_only_verbs_are_not_refused() {
+fn the_create_only_verbs_and_a_named_reclaim_are_not_refused() {
     let scratch = Scratch::new("create-only");
     std::fs::create_dir_all(scratch.0.join("some-dir")).unwrap();
-    for args in CREATE_ONLY_COMMANDS {
+    for args in COMMANDS_THAT_RUN {
         let outcome = ckpt(&scratch.0, args);
         assert!(
             !outcome.stderr.contains("unsupported-on-windows"),

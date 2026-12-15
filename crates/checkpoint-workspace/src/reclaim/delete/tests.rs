@@ -66,11 +66,13 @@ fn ignored_only_frees_the_ignored_roots_and_leaves_everything_else() {
     };
     let dir = PlatformRootedDir::open(&root).unwrap();
     let mut gate_asked = false;
-    let removed = remove_known_gated(&dir, &full.ignored_only(), &mut |_| {}, &mut || {
+    let mut removed = Removed::default();
+    let mut gate = || {
         gate_asked = true;
         Ok(())
-    })
-    .unwrap();
+    };
+    let known = full.ignored_only();
+    remove_known_gated(&dir, &known, &mut |_| {}, &mut gate, &mut removed).unwrap();
     assert!(
         !gate_asked,
         "the repository is not touched, so its gate is not asked"

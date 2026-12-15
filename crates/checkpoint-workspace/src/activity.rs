@@ -274,6 +274,7 @@ fn scan_processes(_tree: &Path, _activity: &mut Activity) {}
 
 /// `/proc/<pid>/comm`, which stays readable for a process that is not.
 fn command_of(dir: &Path) -> String {
+    // waits: no, Linux only.
     std::fs::read_to_string(dir.join("comm"))
         .map(|c| c.trim().to_string())
         .unwrap_or_default()

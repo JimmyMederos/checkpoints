@@ -16,24 +16,10 @@
 //! naming `test`, to its closing brace), and so are files named `tests.rs` or
 //! `*_tests.rs` or under a `tests` directory.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            if path.file_name().is_some_and(|n| n != "tests") {
-                rust_files(&path, out);
-            }
-        } else if path.extension().is_some_and(|e| e == "rs")
-            && path
-                .file_name()
-                .is_some_and(|n| n != "tests.rs" && !n.to_string_lossy().ends_with("_tests.rs"))
-        {
-            out.push(path);
-        }
-    }
-}
+mod source_audit;
+use source_audit::{rust_files, unexplained_lines};
 
 /// A call of `canonicalize` itself, however imported: `fs::canonicalize(`,
 /// a bare `canonicalize(` or `.canonicalize()`, but not
@@ -90,65 +76,11 @@ fn raw_compare(code: &str) -> bool {
     equality || prefix
 }
 
-/// The code of a line, before any `//` comment, without string literals.
-fn code_of(line: &str) -> String {
-    let mut out = String::new();
-    let mut chars = line.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if quoted => {
-                chars.next();
-            }
-            '"' => quoted = !quoted,
-            '/' if !quoted && chars.peek() == Some(&'/') => break,
-            _ if quoted => {}
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// The unexplained raw calls in `text`, as line numbers.
 fn unexplained(text: &str) -> Vec<usize> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::new();
-    // Inside a test module: its brace depth so far.
-    let mut skipping: Option<i64> = None;
-    for (at, line) in lines.iter().enumerate() {
-        let code = code_of(line);
-        if let Some(depth) = skipping.as_mut() {
-            *depth += code.matches('{').count() as i64 - code.matches('}').count() as i64;
-            if *depth <= 0 {
-                skipping = None;
-            }
-            continue;
-        }
-        let trimmed = line.trim();
-        let test_cfg = trimmed.starts_with("#[cfg(")
-            && trimmed
-                .trim_start_matches("#[cfg(")
-                .split(['(', ',', ')', ' '])
-                .any(|w| w == "test");
-        if test_cfg
-            && lines
-                .get(at + 1)
-                .is_some_and(|next| next.trim_start().starts_with("mod ") && next.ends_with('{'))
-        {
-            skipping = Some(0);
-            continue;
-        }
-        if !raw_call(&code) && !raw_compare(&code) {
-            continue;
-        }
-        let explained = lines[at.saturating_sub(3)..=at]
-            .iter()
-            .any(|l| l.contains("real-path:"));
-        if !explained {
-            out.push(at + 1);
-        }
-    }
-    out
+    unexplained_lines(text, &["real-path:"], None, |code| {
+        raw_call(code) || raw_compare(code)
+    })
 }
 
 #[test]

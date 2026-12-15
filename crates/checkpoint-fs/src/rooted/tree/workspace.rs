@@ -48,7 +48,7 @@ pub enum ChildName<'a> {
 
 impl<'a> ChildName<'a> {
     /// The name to hand the backend, once it is known to be one component.
-    fn name(self) -> Result<&'a OsStr, CheckpointError> {
+    pub(crate) fn name(self) -> Result<&'a OsStr, CheckpointError> {
         match self {
             ChildName::Checked(name) => {
                 if validate_rel_path(name)?.len() != 1 {
@@ -88,6 +88,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// case-sensitive folder (D7) and one that is a reparse point other than
     /// a link. Elsewhere there is nothing to refuse.
     pub fn check_workspace_root(&self) -> Result<(), CheckpointError> {
+        self.root.begin_workspace_removal();
         self.root
             .check_workspace_root()
             .map_err(|e| io_err(e, "check the tree for a workspace removal", "<root>"))
@@ -99,6 +100,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// case-sensitive, not a reparse point other than a link. The volume and
     /// the sync root are not asked about.
     pub fn check_workspace_dir(&self) -> Result<(), CheckpointError> {
+        self.root.begin_workspace_removal();
         self.root
             .check_workspace_dir()
             .map_err(|e| io_err(e, "check the directory for a workspace removal", "<root>"))
@@ -110,6 +112,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: ChildName<'_>,
     ) -> Result<Option<EntryMeta>, CheckpointError> {
         let os = name.name()?;
+        self.root.begin_workspace_removal();
         let shown = name.shown();
         #[cfg(feature = "test-dt-unknown")]
         if let Err(e) = crate::dt_unknown_test::before_metadata(&shown) {
@@ -134,6 +137,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: ChildName<'_>,
     ) -> Result<RootedDir<D>, CheckpointError> {
         let os = name.name()?;
+        self.root.begin_workspace_removal();
         let shown = name.shown();
         let root = self
             .root
@@ -186,6 +190,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// done.
     pub fn remove_workspace_child(&self, name: ChildName<'_>) -> Result<Unlinked, CheckpointError> {
         let os = name.name()?;
+        self.root.begin_workspace_removal();
         let shown = name.shown();
         match self.root.symlink_metadata(os) {
             Ok(meta) if meta.kind == EntryKind::Dir => Err(type_mismatch(
@@ -214,6 +219,7 @@ impl<D: DirHandle> RootedDir<D> {
         guard: ExistingGuard<'_>,
     ) -> Result<Unlinked, CheckpointError> {
         let os = ChildName::Checked(name).name()?;
+        self.root.begin_workspace_removal();
         match self.root.symlink_metadata(os) {
             Ok(meta) if meta.kind == EntryKind::Dir => {
                 return Err(type_mismatch(
@@ -240,6 +246,7 @@ impl<D: DirHandle> RootedDir<D> {
         name: ChildName<'_>,
     ) -> Result<Unlinked, CheckpointError> {
         let os = name.name()?;
+        self.root.begin_workspace_removal();
         let shown = name.shown();
         self.root
             .remove_dir_for_workspace(os)

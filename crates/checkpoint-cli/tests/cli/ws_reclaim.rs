@@ -3,10 +3,10 @@
 //! promises, what a real reclaim leaves behind, and what git state it will
 //! and will not delete. Crash windows are in `ws_reclaim_crash.rs`.
 //!
-//! Linux only: the rooted filesystem authority behind reclaim is certified
-//! there (Windows has its own backend, macOS refuses at run time until one is
-//! certified), and these tests use POSIX permissions and `git`.
-#![cfg(target_os = "linux")]
+//! Linux and Windows, whose rooted filesystem authorities are certified for
+//! reclaim (macOS refuses at run time until its own is). What Windows still
+//! refuses (`ws save`, `--stale`) is tested on Linux only.
+#![cfg(any(target_os = "linux", windows))]
 
 use std::fs;
 use std::path::Path;
@@ -14,9 +14,12 @@ use std::path::Path;
 use checkpoint_format::JsonValue;
 
 use super::ws_sandbox::{
-    dirty, files_under, get, git, git_available, int, json, repo, text, with_origin, write, Sandbox,
+    dirty, files_under, get, git, git_available, int, json, link_dir, repo, text, unreadable,
+    with_origin, write, Sandbox,
 };
 
+#[path = "ws_reclaim/interrupted_restore.rs"]
+mod interrupted_restore;
 #[path = "ws_reclaim/quiet_output.rs"]
 mod quiet_output;
 #[path = "ws_reclaim/store_advice.rs"]
@@ -51,6 +54,7 @@ fn count_files(dir: &Path) -> usize {
     walk(dir)
 }
 
+#[cfg(not(windows))]
 fn names(files: &[(String, String)]) -> Vec<&str> {
     files.iter().map(|(name, _)| name.as_str()).collect()
 }
@@ -59,6 +63,8 @@ fn names(files: &[(String, String)]) -> Vec<&str> {
 // ws save
 // ---------------------------------------------------------------------
 
+// Linux: `ws save` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn save_captures_the_tree_onto_its_own_head_and_an_unchanged_tree_writes_nothing() {
     let sb = Sandbox::new("save");
@@ -119,6 +125,8 @@ fn save_captures_the_tree_onto_its_own_head_and_an_unchanged_tree_writes_nothing
     );
 }
 
+// Linux: `ws save` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn save_refuses_a_store_with_no_project_head_and_unknown_or_unready_workspaces() {
     let sb = Sandbox::bare("save-refusals");
@@ -186,7 +194,9 @@ fn dry_run_json_names_what_is_saved_and_what_is_freed() {
     let largest = get(&doc, &["ignored", "largest"]).as_array().unwrap();
     assert_eq!(text(&largest[0], &["path"]), "target");
     assert_eq!(int(&largest[0], &["bytes"]), 250_000);
-    assert!(text(&doc, &["trash"]).contains("/.ckpt-trash/"));
+    assert!(text(&doc, &["trash"])
+        .replace('\\', "/")
+        .contains("/.ckpt-trash/"));
     assert!(get(&doc, &["blockers"]).as_array().unwrap().is_empty());
     // Dry-run is repeatable and does not move the plan's numbers.
     let again = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
@@ -214,7 +224,11 @@ fn dry_run_text_leads_with_the_consequence_and_changes_nothing() {
         "ignored       target",
         "policy        ",
         "no git repository here",
-        ".ckpt-trash/",
+        if cfg!(windows) {
+            ".ckpt-trash\\"
+        } else {
+            ".ckpt-trash/"
+        },
         "this was a dry run: nothing was written or deleted",
     ] {
         assert!(
@@ -259,13 +273,15 @@ fn without_yes_the_plan_is_printed_and_the_run_refuses() {
     assert_eq!(both.code, 2);
     assert!(both.stderr.contains("cli/usage"), "{}", both.stderr);
     // --stale without --dry-run or --yes prints its report and refuses.
+    // Windows refuses the flag itself (`platform_scope.rs`).
     let stale = sb.ckpt(&["ws", "reclaim", "--stale"]);
-    assert_eq!(stale.code, 1);
-    assert!(
-        stale.stderr.contains("ws/reclaim-needs-yes"),
-        "{}",
-        stale.stderr
-    );
+    let code = if cfg!(windows) {
+        "cli/unsupported-on-windows"
+    } else {
+        "ws/reclaim-needs-yes"
+    };
+    assert_ne!(stale.code, 0);
+    assert!(stale.stderr.contains(code), "{}", stale.stderr);
     assert!(sb.ckpt(&["ws", "reclaim"]).stderr.contains("cli/usage"));
     assert!(sb
         .ckpt(&["ws", "reclaim", "nobody", "--yes"])
@@ -282,7 +298,9 @@ fn reclaim_rescues_verifies_deletes_records_and_the_rescue_restores() {
     let sb = Sandbox::new("reclaim");
     let tree = sb.tree("alpha");
     let id = sb.adopt(&tree);
-    assert_eq!(sb.ckpt(&["ws", "save", "alpha"]).code, 0);
+    if !cfg!(windows) {
+        assert_eq!(sb.ckpt(&["ws", "save", "alpha"]).code, 0);
+    }
     // Work after the last save: an edit and a new file the rescue must catch.
     write(&tree, "src/lib.rs", "pub fn a() { 42 }\n");
     write(&tree, "docs/new.md", "written after the last save\n");
@@ -438,21 +456,22 @@ fn a_tree_without_its_marker_is_refused_and_left_alone() {
 
 #[test]
 fn an_unreadable_path_is_cannot_tell_and_nothing_is_deleted() {
-    use std::os::unix::fs::PermissionsExt;
-    if running_as_root() {
-        return;
-    }
     let sb = Sandbox::new("cannot-tell");
     let tree = sb.tree("alpha");
     let id = sb.adopt(&tree);
     write(&tree, "locked/secret.txt", "hidden\n");
-    fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let Some(guard) = unreadable(&tree.join("locked")) else {
+        return; // running as root: permissions do not apply
+    };
 
     let dry = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
     assert_eq!(dry.code, 3, "{}{}", dry.stdout, dry.stderr);
     let doc = json(&dry);
     assert_eq!(text(&doc, &["verdict"]), "cannot_tell");
-    assert_eq!(blocker_codes(&doc), ["ws/cannot-tell"]);
+    // Windows looks twice: who uses the tree is asked of every entry too.
+    let mut codes = blocker_codes(&doc);
+    codes.dedup();
+    assert_eq!(codes, ["ws/cannot-tell"]);
 
     let real = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
     assert_eq!(real.code, 3, "{}{}", real.stdout, real.stderr);
@@ -460,15 +479,7 @@ fn an_unreadable_path_is_cannot_tell_and_nothing_is_deleted() {
     assert!(tree.join("src/lib.rs").exists());
     assert_eq!(text(&sb.record(&id), &["state"]), "ready");
     assert!(!sb.ws_dir().join(".ckpt-trash").exists());
-    fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-fn running_as_root() -> bool {
-    std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-        .unwrap_or(false)
+    drop(guard);
 }
 
 #[test]
@@ -503,7 +514,11 @@ fn a_nested_repository_a_store_inside_the_tree_and_an_inner_workspace_all_refuse
     let record = fs::read_to_string(&record_file).unwrap();
     fs::write(
         &record_file,
-        record.replace(stray.to_str().unwrap(), sb.project().to_str().unwrap()),
+        // As JSON spells them: Windows paths have escaped backslashes.
+        record.replace(
+            &stray.to_str().unwrap().replace('\\', "\\\\"),
+            &sb.project().to_str().unwrap().replace('\\', "\\\\"),
+        ),
     )
     .unwrap();
     fs::copy(
@@ -851,147 +866,4 @@ fn a_tree_that_git_cannot_place_in_a_repository_of_its_own_is_refused() {
     let doc = json(&sb.ckpt(&["ws", "reclaim", "jj-tree", "--dry-run", "--json"]));
     assert!(blocker_codes(&doc).contains(&"ws/vcs-unsupported".to_string()));
     assert!(files_under(&sub).iter().any(|(n, _)| n == "a.txt"));
-}
-
-// ---------------------------------------------------------------------
-// ws reclaim and an interrupted restore into the workspace (PR #4 review 1,
-// item 2; HAZARDS R7)
-// ---------------------------------------------------------------------
-
-/// A restore of the project's `main` into the workspace (or a directory in it)
-/// that was killed part way, so its record is in the project's store.
-fn interrupt_a_restore_into(sb: &Sandbox, root: &Path) {
-    let out = sb.ckpt_crash(
-        "restore:mid-write",
-        &[
-            "restore-files",
-            "main",
-            "--root",
-            root.to_str().unwrap(),
-            "--accept-different-root",
-            "--yes",
-            "--confirm-unusual",
-        ],
-    );
-    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(sb.store().join("restore/restore-intent.json").exists());
-}
-
-/// The reviewer's repro: reclaiming a workspace that a restore was interrupted
-/// in deleted the directory and left the record pointing at nothing, blocking
-/// `ckpt save` and every restore from the store for good. It now refuses, in
-/// the dry run too, naming the record, the commands that resolve it and the
-/// by-hand step; once the restore is resolved the reclaim goes ahead.
-#[test]
-fn a_workspace_with_an_interrupted_restore_in_it_is_not_reclaimed() {
-    for inside in [false, true] {
-        let sb = Sandbox::new(if inside {
-            "restore-below"
-        } else {
-            "restore-in"
-        });
-        let tree = sb.tree("alpha");
-        sb.adopt(&tree);
-        let root = if inside {
-            let sub = tree.join("sub");
-            write(&tree, "sub/keep.txt", "keep\n");
-            sub
-        } else {
-            tree.clone()
-        };
-        interrupt_a_restore_into(&sb, &root);
-        write(&tree, "precious.txt", "written after the failure\n");
-        let before = files_under(&tree);
-
-        let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
-        assert!(
-            blocker_codes(&doc).contains(&"ws/restore-interrupted-here".to_string()),
-            "inside={inside}: {:?}",
-            blocker_codes(&doc)
-        );
-        let refused = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
-        assert_ne!(refused.code, 0, "{}", refused.stdout);
-        assert!(
-            refused.stderr.contains("ws/restore-interrupted-here"),
-            "{}",
-            refused.stderr
-        );
-        // Names the record, what resolves it and the by-hand step.
-        assert!(
-            refused.stderr.contains("restore-intent.json"),
-            "{}",
-            refused.stderr
-        );
-        assert!(
-            refused.stderr.contains("restore-files --abort"),
-            "{}",
-            refused.stderr
-        );
-        assert!(refused.stderr.contains("rename"), "{}", refused.stderr);
-        assert_eq!(files_under(&tree), before, "nothing was touched");
-        assert!(!sb.ws_dir().join(".ckpt-trash").exists());
-
-        // Resolve the restore; the reclaim then goes ahead.
-        let abort = sb.ckpt(&[
-            "restore-files",
-            "--abort",
-            "--accept-different-root",
-            "--yes",
-            "--confirm-unusual",
-        ]);
-        assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
-        let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
-        assert!(
-            !blocker_codes(&doc).contains(&"ws/restore-interrupted-here".to_string()),
-            "{:?}",
-            blocker_codes(&doc)
-        );
-    }
-}
-
-/// PR #4 review 2, mutation L6. The blocker compares the directory the record
-/// names (spelled as the restore found it: symlinks resolved) with the
-/// workspace's registered path. The registry stores that path resolved too, but
-/// a directory above the workspace can become a link LATER: the registered path
-/// then reaches the same directory by a different spelling. Without resolving
-/// it again, the record is not seen to be inside the workspace and the reclaim
-/// deletes the directory the restore needs.
-#[test]
-fn an_interrupted_restore_is_found_when_the_workspace_is_now_reached_through_a_link() {
-    let sb = Sandbox::new("restore-via-link");
-    let tree = sb.tree("alpha");
-    sb.adopt(&tree);
-    // The directory holding the workspaces moves and a link takes its place.
-    let moved = sb.0.join("ws-moved");
-    fs::rename(sb.ws_dir(), &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, sb.ws_dir()).unwrap();
-    let real_root = moved.join("alpha");
-    interrupt_a_restore_into(&sb, &real_root);
-
-    let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
-    assert!(
-        blocker_codes(&doc).contains(&"ws/restore-interrupted-here".to_string()),
-        "the registered path {} reaches the restored directory {} only through the link: {:?}",
-        tree.display(),
-        real_root.display(),
-        blocker_codes(&doc)
-    );
-}
-
-/// A record for a directory that is NOT in the workspace does not stop its
-/// reclaim, and neither does a finished restore.
-#[test]
-fn a_restore_record_elsewhere_or_finished_does_not_block_a_reclaim() {
-    let sb = Sandbox::new("restore-elsewhere");
-    let tree = sb.tree("alpha");
-    sb.adopt(&tree);
-    let other = sb.ws_dir().join("other");
-    fs::create_dir_all(&other).unwrap();
-    interrupt_a_restore_into(&sb, &other);
-    let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
-    assert!(
-        !blocker_codes(&doc).contains(&"ws/restore-interrupted-here".to_string()),
-        "{:?}",
-        blocker_codes(&doc)
-    );
 }

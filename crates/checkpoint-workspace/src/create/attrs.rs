@@ -366,8 +366,9 @@ impl AttrCheck {
                 new_hex(8).map_err(|e| e.message)?
             ));
             let result = Self::check_index(&project, &index, &tree_hex, rx, false);
-            let _ = std::fs::remove_file(&index);
-            let _ = std::fs::remove_file(index.with_extension("tmp.lock"));
+            for left in [&index, &index.with_extension("tmp.lock")] {
+                let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(left));
+            }
             result
         });
         AttrCheck {

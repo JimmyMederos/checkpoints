@@ -38,11 +38,13 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const READ_WRITE: u32 = 0xC000_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// FILE_FLAG_OPEN_REPARSE_POINT: the entry itself.
+const OPEN_THE_LINK: u32 = 0x0020_0000;
 const READY: &str = "HOLDER-SAYS ";
 
 /// What a child does with each path it is given.
@@ -52,6 +54,8 @@ pub enum Hold {
     Cwd,
     /// Opens it (a file, a directory or a stream): access, share mode.
     Open(u32, u32),
+    /// Opens the link itself, for its attributes, sharing everything.
+    OpenLink,
     /// Waits for changes in it.
     Watch,
     /// Maps it and closes the file and mapping handles.
@@ -60,11 +64,35 @@ pub enum Hold {
     Load,
     /// Runs, and does nothing: the path is the program itself.
     Run,
-    /// Opens a file, shares everything, and has an oplock on it whose break it
-    /// never answers: a writer's batch oplock, or a reader's filter oplock.
-    Oplock { writer: bool },
+    /// Opens it, shares everything, and has a lease on it.
+    Lease(Lease, Break),
+    /// The same, but it allows others only to read.
+    ReadersLease(Lease, Break),
     /// Scans the tree there and says what it found.
     Scan,
+}
+
+/// What a program asks to be told before anyone else opens or removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lease {
+    /// A writer's batch oplock.
+    Batch,
+    /// A reader's filter oplock.
+    Filter,
+    /// A reader's read-handle lease; on a directory too.
+    ReadHandle,
+    /// A writer's read-write-handle lease, as the file server has for a
+    /// client.
+    ReadWriteHandle,
+}
+
+/// What it does when it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Break {
+    /// Nothing, ever.
+    Ignored,
+    /// Closes the file after so many milliseconds.
+    Closes(u32),
 }
 
 impl Hold {
@@ -72,11 +100,27 @@ impl Hold {
         match self {
             Hold::Cwd => "cwd".into(),
             Hold::Open(access, share) => format!("open:{access}:{share}"),
+            Hold::OpenLink => "link".into(),
             Hold::Watch => "watch".into(),
             Hold::View { writable } => format!("view:{writable}"),
             Hold::Load => "load".into(),
             Hold::Run => "run".into(),
-            Hold::Oplock { writer } => format!("oplock:{writer}"),
+            Hold::Lease(lease, at_break) | Hold::ReadersLease(lease, at_break) => {
+                let kind = match self {
+                    Hold::Lease(..) => "lease",
+                    _ => "readers",
+                };
+                let lease = match lease {
+                    Lease::Batch => 0,
+                    Lease::Filter => 1,
+                    Lease::ReadHandle => 2,
+                    Lease::ReadWriteHandle => 3,
+                };
+                match at_break {
+                    Break::Ignored => format!("{kind}:{lease}:0:0"),
+                    Break::Closes(after) => format!("{kind}:{lease}:1:{after}"),
+                }
+            }
             Hold::Scan => "scan".into(),
         }
     }
@@ -88,15 +132,29 @@ impl Hold {
         match kind {
             "cwd" => Hold::Cwd,
             "open" => Hold::Open(number(), number()),
+            "link" => Hold::OpenLink,
             "watch" => Hold::Watch,
             "view" => Hold::View {
                 writable: text.ends_with("true"),
             },
             "load" => Hold::Load,
             "run" => Hold::Run,
-            "oplock" => Hold::Oplock {
-                writer: text.ends_with("true"),
-            },
+            "lease" | "readers" => {
+                let lease = [
+                    Lease::Batch,
+                    Lease::Filter,
+                    Lease::ReadHandle,
+                    Lease::ReadWriteHandle,
+                ][number() as usize];
+                let at_break = match (number(), number()) {
+                    (0, _) => Break::Ignored,
+                    (_, after) => Break::Closes(after),
+                };
+                match kind {
+                    "lease" => Hold::Lease(lease, at_break),
+                    _ => Hold::ReadersLease(lease, at_break),
+                }
+            }
             "scan" => Hold::Scan,
             _ => panic!("{text}"),
         }
@@ -282,11 +340,15 @@ pub fn child(scan: impl Fn(&Path) -> String) {
         match Hold::read(&hold) {
             Hold::Cwd => std::env::set_current_dir(path).unwrap(),
             Hold::Open(access, share) => held.push(open(path, access, share, BACKUP_SEMANTICS)),
+            Hold::OpenLink => held.push(open(path, 0x80, 7, BACKUP_SEMANTICS | OPEN_THE_LINK)),
             Hold::Watch => held.push(watch(path)),
             Hold::View { writable } => map(path, writable),
             Hold::Load => load(path),
             Hold::Run => {}
-            Hold::Oplock { writer } => held.push(oplock(path, writer)),
+            Hold::Lease(lease, at_break) => held.extend(take_lease(path, 7, lease, at_break)),
+            Hold::ReadersLease(lease, at_break) => {
+                held.extend(take_lease(path, 1, lease, at_break))
+            }
             Hold::Scan => said = scan(path),
         }
     }
@@ -365,37 +427,81 @@ fn watch(path: &Path) -> File {
     directory
 }
 
-/// A granted oplock. Nobody waits for its break, so it is never
-/// acknowledged.
-fn oplock(path: &Path, writer: bool) -> File {
+/// A granted lease on `path`: the file to keep open, or none when a thread
+/// waits for the break and closes it then.
+fn take_lease(path: &Path, share: u32, lease: Lease, at_break: Break) -> Option<File> {
     const FSCTL_REQUEST_BATCH_OPLOCK: u32 = 0x0009_0008;
     const FSCTL_REQUEST_FILTER_OPLOCK: u32 = 0x0009_005c;
+    const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
     const ERROR_IO_PENDING: i32 = 997;
-    let (access, request) = if writer {
-        (READ_WRITE, FSCTL_REQUEST_BATCH_OPLOCK)
-    } else {
-        (GENERIC_READ, FSCTL_REQUEST_FILTER_OPLOCK)
+    // REQUEST_OPLOCK_INPUT_BUFFER: version and length, the level, "request".
+    let input = |level: u32| {
+        [1 | (12 << 16), level, 1]
+            .map(u32::to_le_bytes)
+            .concat()
+            .leak()
     };
-    let file = open(path, access, 7, FILE_FLAG_OVERLAPPED);
-    // Written when the oplock breaks: it lives as long as the child.
+    let (access, request, input): (u32, u32, &[u8]) = match lease {
+        Lease::Batch => (READ_WRITE, FSCTL_REQUEST_BATCH_OPLOCK, &[]),
+        Lease::Filter => (GENERIC_READ, FSCTL_REQUEST_FILTER_OPLOCK, &[]),
+        Lease::ReadHandle => (GENERIC_READ, FSCTL_REQUEST_OPLOCK, input(1 | 2)),
+        Lease::ReadWriteHandle => (READ_WRITE, FSCTL_REQUEST_OPLOCK, input(1 | 2 | 4)),
+    };
+    let file = open(path, access, share, FILE_FLAG_OVERLAPPED | BACKUP_SEMANTICS);
+    // Written when the lease breaks: it lives as long as the child.
     // SAFETY: plain data, for which zero is valid.
     let overlapped: &'static mut OVERLAPPED = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
-    let error = control(&file, request, &[], overlapped).unwrap_err();
+    let overlapped: *mut OVERLAPPED = overlapped;
+    let error = control(&file, request, input, overlapped).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(ERROR_IO_PENDING), "{error}");
-    file
+    let Break::Closes(after) = at_break else {
+        return Some(file);
+    };
+    let overlapped = overlapped as usize;
+    std::thread::spawn(move || {
+        let mut written = 0;
+        // SAFETY: the request made above on this handle, whose OVERLAPPED is
+        // never freed.
+        unsafe { GetOverlappedResult(file.as_raw_handle(), overlapped as _, &mut written, 1) };
+        std::thread::sleep(std::time::Duration::from_millis(after.into()));
+        drop(file);
+    });
+    None
 }
 
 /// A reparse tag that is nobody's and no link's, with the bit that lets a
 /// folder which carries it hold entries, as a cloud placeholder's has.
 pub const FOREIGN_TAG: u32 = 0x1000_c0de;
 
-/// Give the file or folder at `path` a reparse point with [`FOREIGN_TAG`], or
-/// take it away.
-pub fn foreign_reparse_point(path: &Path, set: bool) {
+/// A file or folder with a [`FOREIGN_TAG`] reparse point, which is taken away
+/// again when this is dropped, so a failed test leaves nothing that cannot be
+/// removed. An entry that is gone by then needs nothing.
+pub struct ForeignPoint(std::path::PathBuf);
+
+impl ForeignPoint {
+    pub fn set(path: &Path) -> ForeignPoint {
+        foreign_reparse_point(path, true);
+        ForeignPoint(path.to_path_buf())
+    }
+
+    /// Take it away now; the entry may have moved to `path`.
+    pub fn remove_at(mut self, path: &Path) {
+        self.0 = path.to_path_buf();
+    }
+}
+
+impl Drop for ForeignPoint {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.0).is_ok() {
+            foreign_reparse_point(&self.0, false);
+        }
+    }
+}
+
+fn foreign_reparse_point(path: &Path, set: bool) {
     const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
     const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00ac;
-    // FILE_FLAG_OPEN_REPARSE_POINT: the entry itself.
-    let file = open(path, READ_WRITE, 7, BACKUP_SEMANTICS | 0x0020_0000);
+    let file = open(path, READ_WRITE, 7, BACKUP_SEMANTICS | OPEN_THE_LINK);
     // REPARSE_GUID_DATA_BUFFER: the tag, the data's length, reserved, a GUID,
     // and no data.
     let mut point = FOREIGN_TAG.to_le_bytes().to_vec();
@@ -409,7 +515,8 @@ pub fn foreign_reparse_point(path: &Path, set: bool) {
     control(&file, code, &point, null_mut()).unwrap();
 }
 
-/// `overlapped`: null, or live until the request completes.
+/// `overlapped`: null, or live until the request completes; the count of
+/// bytes is then the system's to write there and not asked for here.
 fn control(
     file: &File,
     code: u32,
@@ -417,17 +524,31 @@ fn control(
     overlapped: *mut OVERLAPPED,
 ) -> std::io::Result<()> {
     let mut returned = 0;
-    // SAFETY: `input` is live for the length passed and there is no output;
-    // both callers keep to what is said of `overlapped`.
+    // Written when an overlapped request completes: it lives as long as the
+    // process, which is short (a child, or a test).
+    let output: &'static mut [u32] = Vec::leak(vec![0; 6]);
+    // Only FSCTL_REQUEST_OPLOCK takes one; the others refuse it.
+    let room = if overlapped.is_null() || input.is_empty() {
+        0
+    } else {
+        24
+    };
+    // SAFETY: `input` is live for the length passed (the callers that pass an
+    // OVERLAPPED leak it) and `output` for ever; the callers keep to what is
+    // said of `overlapped`.
     let ok = unsafe {
         DeviceIoControl(
             file.as_raw_handle(),
             code,
             input.as_ptr().cast(),
             input.len() as u32,
-            null_mut(),
-            0,
-            &mut returned,
+            output.as_mut_ptr().cast(),
+            room,
+            if overlapped.is_null() {
+                &mut returned
+            } else {
+                null_mut()
+            },
             overlapped,
         )
     };

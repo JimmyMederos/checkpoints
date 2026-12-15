@@ -39,6 +39,7 @@ fn sample_record(state: &str, due_at: Option<&str>) -> Record {
             bytes_freed: Some(100),
             vcs_cleanup: None,
             note: None,
+            streams: None,
             due_at: Some(due.to_string()),
             git: None,
             rescue_checkpoints: vec!["a".repeat(64)],

@@ -6,8 +6,9 @@
 //! changes a file leaves the tree matching its rescue, so the purge (or the
 //! resumed reclaim) used to delete it and strand the record. Every delete now
 //! reads the record through the held restore guard, at the path the tree
-//! stands at, and refuses. Linux only, like every `ws` command.
-#![cfg(target_os = "linux")]
+//! stands at, and refuses. The cases that begin with `--stale`
+//! need Linux: the verb is refused on Windows.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -103,6 +104,8 @@ fn quarantined(sb: &Sandbox) -> (String, PathBuf) {
     (id, trashed_tree(sb))
 }
 
+// Linux: `--stale` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn a_purge_refuses_an_interrupted_restore_into_the_quarantined_tree() {
     if !sudo_ok("purge-restore-record") {
@@ -163,6 +166,8 @@ fn a_purge_refuses_an_interrupted_restore_into_the_quarantined_tree() {
     assert!(!held.exists());
 }
 
+// Linux: `--stale` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn a_purge_refuses_a_torn_restore_record_as_cannot_tell() {
     if !sudo_ok("purge-torn-record") {
@@ -290,6 +295,8 @@ fn the_delete_reads_the_restore_record_again_after_its_pause() {
     assert_eq!(snapshot(&trashed), before, "nothing was deleted");
 }
 
+// Linux: `--stale` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn a_resumed_quarantine_preserves_ignored_output_with_an_interrupted_restore() {
     if !sudo_ok("resume-quarantine-restore") {
@@ -371,7 +378,7 @@ fn reclaim_refuses_a_restore_root_relocated_into_the_tree_behind_a_symlink() {
     fs::create_dir_all(&root).unwrap();
     interrupt_a_restore_before_any_change(&sb, &root);
     fs::rename(&outside, tree.join("incoming")).unwrap();
-    std::os::unix::fs::symlink(tree.join("incoming"), &outside).unwrap();
+    ws_sandbox::link_dir(&tree.join("incoming"), &outside);
     let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(
@@ -383,7 +390,7 @@ fn reclaim_refuses_a_restore_root_relocated_into_the_tree_behind_a_symlink() {
     assert!(root.is_dir());
 
     // With the link removed, the record no longer tells where its root is.
-    fs::remove_file(&outside).unwrap();
+    ws_sandbox::unlink_dir(&outside);
     let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
     assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
     assert!(
@@ -400,13 +407,15 @@ fn reclaim_preserves_the_recorded_path_through_an_outward_symlink() {
     let sb = Sandbox::new("restore-root-outward-symlink");
     let tree = sb.tree("alpha");
     let id = sb.adopt(&tree);
-    let root = tree.join("data");
+    // Windows saves no tree with a link in it, so there the link has to be in
+    // the part that is not saved for the record to be what refuses.
+    let root = tree.join(if cfg!(windows) { "target/data" } else { "data" });
     ws_sandbox::write(&root, "original", "restore input\n");
     interrupt_a_restore_before_any_change(&sb, &root);
 
     let outside = sb.0.join("recovery");
     fs::rename(&root, &outside).unwrap();
-    std::os::unix::fs::symlink(&outside, &root).unwrap();
+    ws_sandbox::link_dir(&outside, &root);
 
     let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
@@ -459,6 +468,8 @@ fn a_history_blocker_cannot_move_back_a_tree_with_an_interrupted_restore() {
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }
 
+// Linux: `--stale` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn ws_list_json_reports_quarantined_and_held_health() {
     if !sudo_ok("list-json-quarantined-held") {
@@ -513,6 +524,8 @@ fn ws_list_json_reports_quarantined_and_held_health() {
 /// An action-time cannot-tell refusal other than `ws/cannot-tell` (here
 /// `ws/policy-unreadable`) must classify as `cannot_tell` and exit 3, never 0.
 /// Exercises the interrupted-quarantine path without needing sudo.
+// Linux: `--stale` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn stale_sweep_exits_cannot_tell_on_action_time_policy_unreadable() {
     let sb = Sandbox::new("stale-action-policy-unreadable");
@@ -567,6 +580,8 @@ fn stale_sweep_exits_cannot_tell_on_action_time_policy_unreadable() {
 /// Same contract on the real due-purge path: an unreadable `.ckptignore`
 /// inside a quarantined tree causes `ws/policy-unreadable`, `cannot_tell`
 /// and exit 3.
+// Linux: `--stale` is refused on Windows.
+#[cfg(not(windows))]
 #[test]
 fn a_purge_exits_cannot_tell_on_unreadable_policy() {
     if !sudo_ok("purge-policy-unreadable") {

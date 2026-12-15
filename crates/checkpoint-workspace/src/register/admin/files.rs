@@ -16,11 +16,13 @@ pub(super) fn write_file(path: &Path, text: &[u8]) -> Result<(), String> {
 /// the open file, for [`sync_all_of`].
 pub(super) fn write_file_unsynced(path: &Path, text: &[u8]) -> Result<std::fs::File, String> {
     use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| fail("creating", path, e))?;
+    let mut file = checkpoint_fs::wait_limit::bounded(|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    })
+    .map_err(|e| fail("creating", path, e))?;
     file.write_all(text).map_err(|e| fail("writing", path, e))?;
     Ok(file)
 }

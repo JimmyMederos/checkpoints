@@ -121,6 +121,7 @@ fn display(sid: &str) -> String {
 /// How the directory at `path` lets someone other than the current user
 /// rename or delete its entries, or `None` when nobody else can.
 pub fn directory_shared_with(path: &Path) -> io::Result<Option<String>> {
+    // waits: no, it reads attributes or the access list.
     let dir = OpenOptions::new()
         .access_mode(READ_CONTROL)
         .share_mode(SHARE_ALL)

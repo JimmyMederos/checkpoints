@@ -83,6 +83,7 @@ use checkpoint_fs::{
     ChildName, EntryKind, EntryMeta, Existing, HandleIdentity, PlatformRootedDir, Unlinked,
 };
 
+use super::tree_checks::patiently;
 use crate::observe::{is_aside_name, Walked};
 
 /// What the delete may remove.
@@ -113,11 +114,21 @@ impl Removed {
         parent: &PlatformRootedDir,
         name: &str,
     ) -> Result<(), CheckpointError> {
-        let unlinked = parent.remove_empty_workspace_child_dir(ChildName::Checked(name))?;
+        let unlinked =
+            patiently(|| parent.remove_empty_workspace_child_dir(ChildName::Checked(name)))?;
         self.count_streams(unlinked);
         Ok(())
     }
 }
+
+/// What a removal refuses for what the entry or its volume is (Windows).
+pub(super) const REFUSED_AS_IT_IS: [&str; 5] = [
+    "fs/case-sensitive-directory",
+    "fs/reparse-point-refused",
+    "fs/delete-semantics-unavailable",
+    "fs/unsupported-volume",
+    "fs/cloud-sync-root",
+];
 
 /// How a verified file is recognised again right before it is unlinked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +272,12 @@ impl Known {
         }
     }
 
+    /// Is `rel` the top of something removed without rescue by the name its
+    /// folder lists (an ignored root)?
+    pub(super) fn ignores(&self, rel: &str) -> bool {
+        self.ignored.contains(rel)
+    }
+
     /// Does an ignored root lie at or beneath `rel`?
     fn leads_to_ignored(&self, rel: &str) -> bool {
         self.ignored.iter().any(|root| {
@@ -307,14 +324,7 @@ enum Region {
 /// `fs/unsupported-volume`, `fs/cloud-sync-root`): kept as it is, with the
 /// tree path; anything else is `ws/delete-failed`.
 fn refused(err: CheckpointError, here: &str) -> CheckpointError {
-    const OWN: [&str; 5] = [
-        "fs/case-sensitive-directory",
-        "fs/reparse-point-refused",
-        "fs/delete-semantics-unavailable",
-        "fs/unsupported-volume",
-        "fs/cloud-sync-root",
-    ];
-    if OWN.contains(&err.code) {
+    if REFUSED_AS_IT_IS.contains(&err.code) {
         let mut err = err;
         let path = here.trim_start_matches('/');
         err.detail.set(
@@ -383,7 +393,9 @@ pub fn remove_known(
     known: &Known,
     after_each: &mut dyn FnMut(u64),
 ) -> Result<Removed, CheckpointError> {
-    remove_known_gated(dir, known, after_each, &mut || Ok(()))
+    let mut removed = Removed::default();
+    remove_known_gated(dir, known, after_each, &mut || Ok(()), &mut removed)?;
+    Ok(removed)
 }
 
 /// [`remove_known`] that removes the root `.git` LAST and asks `before_git`
@@ -391,19 +403,22 @@ pub fn remove_known(
 /// touched; then `before_git` takes one more look at the history (a commit or
 /// a stash made while the rest was being deleted lives in `.git`, which is
 /// still whole), and an error from it stops the delete with `.git` standing.
-/// The one window left is the deletion of `.git` itself.
+/// The one window left is the deletion of `.git` itself. What was removed is
+/// added to `removed`, also when the delete stops.
 pub fn remove_known_gated(
     dir: &PlatformRootedDir,
     known: &Known,
     after_each: &mut dyn FnMut(u64),
     before_git: &mut dyn FnMut() -> Result<(), CheckpointError>,
-) -> Result<Removed, CheckpointError> {
+    removed: &mut Removed,
+) -> Result<(), CheckpointError> {
     remove_with(
         dir,
         known,
         after_each,
         &|parent, child| parent.device == child.device,
         before_git,
+        removed,
     )
 }
 
@@ -416,7 +431,8 @@ fn remove_with(
     after_each: &mut dyn FnMut(u64),
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
     before_git: &mut dyn FnMut() -> Result<(), CheckpointError>,
-) -> Result<Removed, CheckpointError> {
+    removed: &mut Removed,
+) -> Result<(), CheckpointError> {
     // The top of a workspace tree (Windows: a local NTFS volume, not in a
     // cloud sync root, not case-sensitive, not a reparse point other than a
     // link). Disposable contents (`remove_contents`: a staging container, a
@@ -430,13 +446,12 @@ fn remove_with(
     }
     .map_err(|err| refused(err, ""))?;
     let mut walk = Walk {
-        removed: Removed::default(),
+        removed,
         after_each,
         same_volume,
         before_git,
     };
-    remove_into(dir, "", Region::Data, known, &mut walk)?;
-    Ok(walk.removed)
+    remove_into(dir, "", Region::Data, known, &mut walk)
 }
 
 /// Is this root entry the repository's own (`.git`, compared without ASCII
@@ -449,7 +464,7 @@ fn is_git_name(name: &std::ffi::OsStr) -> bool {
 /// What a delete carries down the tree: its running count and the three
 /// callbacks (progress, the volume comparison, the gate before `.git`).
 struct Walk<'a> {
-    removed: Removed,
+    removed: &'a mut Removed,
     after_each: &'a mut dyn FnMut(u64),
     same_volume: &'a dyn Fn(HandleIdentity, HandleIdentity) -> bool,
     before_git: &'a mut dyn FnMut() -> Result<(), CheckpointError>,
@@ -474,13 +489,16 @@ pub fn remove_contents_with(
     after_each: &mut dyn FnMut(u64),
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
 ) -> Result<Removed, CheckpointError> {
+    let mut removed = Removed::default();
     remove_with(
         dir,
         &Known::unrestricted(),
         after_each,
         same_volume,
         &mut || Ok(()),
-    )
+        &mut removed,
+    )?;
+    Ok(removed)
 }
 
 /// Can `meta` (the entry's stat right now, by name) still be the one
@@ -830,7 +848,7 @@ fn remove_into(
                 (w.after_each)(w.removed.files + w.removed.dirs);
                 continue;
             }
-            match dir.remove_empty_workspace_child_dir(child) {
+            match patiently(|| dir.remove_empty_workspace_child_dir(child)) {
                 Ok(unlinked) => {
                     w.removed.dirs += 1;
                     w.removed.count_streams(unlinked);
@@ -899,25 +917,25 @@ fn remove_into(
                 // content, on the entry the unlink removes (H75).
                 Some(witness) => {
                     let seen = Cell::new(false);
-                    let unlinked = dir
-                        .remove_workspace_child_guarded(name, &|existing| {
+                    let unlinked = patiently(|| {
+                        dir.remove_workspace_child_guarded(name, &|existing| {
                             held_is_rescued(rel, existing, witness, &seen)
                         })
-                        .map_err(|err| {
-                            if err.code == "ws/changed-after-verify" {
-                                err
-                            } else {
-                                refused(err, &here)
-                            }
-                        })?;
+                    })
+                    .map_err(|err| {
+                        if err.code == "ws/changed-after-verify" {
+                            err
+                        } else {
+                            refused(err, &here)
+                        }
+                    })?;
                     if !seen.get() {
                         // Gone since the listing: that is the goal.
                         continue;
                     }
                     unlinked
                 }
-                None => dir
-                    .remove_workspace_child(child)
+                None => patiently(|| dir.remove_workspace_child(child))
                     .map_err(|err| refused(err, &here))?,
             };
             w.removed.count_streams(unlinked);

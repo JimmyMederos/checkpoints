@@ -50,7 +50,7 @@ fn lock_reason(workspace_id: &str, op: &str) -> String {
 /// Is the registration at `admin` locked by a stale reclaim's quarantine
 /// (any workspace, any operation)? A lock of anyone else's is not.
 pub(crate) fn is_quarantine_lock(admin: &Path) -> bool {
-    std::fs::read_to_string(admin.join("locked"))
+    checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(admin.join("locked")))
         .is_ok_and(|text| text.starts_with(&format!("{QUARANTINE_LOCK} ")))
 }
 
@@ -77,7 +77,7 @@ fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
         Ok(_) => return Err("the registration is not a directory".to_string()),
         Err(err) => return Err(format!("the registration cannot be inspected: {err}")),
     }
-    let said = std::fs::read_to_string(admin.join("gitdir"))
+    let said = checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(admin.join("gitdir")))
         .map_err(|err| format!("its gitdir file cannot be read: {err}"))?;
     if !checkpoint_fs::ntfs::same_path(
         &normalized(said.trim()),
@@ -103,11 +103,13 @@ pub(crate) fn quarantine_lock(
 ) -> Result<(), String> {
     let admin = proven_entry(cleanup)?;
     let reason = lock_reason(workspace_id, op);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(admin.join("locked"))
-    {
+    // It may be there, with a lease on it: `create_new` waits for that too.
+    match checkpoint_fs::wait_limit::bounded(|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(admin.join("locked"))
+    }) {
         Ok(mut file) => {
             use std::io::Write as _;
             file.write_all(reason.as_bytes())
@@ -115,7 +117,9 @@ pub(crate) fn quarantine_lock(
                 .map_err(|err| format!("the lock could not be written: {err}"))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            match std::fs::read_to_string(admin.join("locked")) {
+            match checkpoint_fs::wait_limit::bounded(|| {
+                std::fs::read_to_string(admin.join("locked"))
+            }) {
                 Ok(text) if text == reason => Ok(()),
                 _ => {
                     Err("the worktree is locked by someone else (`git worktree lock`)".to_string())
@@ -133,8 +137,10 @@ pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &s
         return;
     };
     let lock = admin.join("locked");
-    if std::fs::read_to_string(&lock).is_ok_and(|text| text == lock_reason(workspace_id, op)) {
-        let _ = std::fs::remove_file(&lock);
+    if checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock))
+        .is_ok_and(|text| text == lock_reason(workspace_id, op))
+    {
+        let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock));
     }
 }
 
@@ -205,7 +211,8 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             crate::restore::git::remove_command(common, tree, None)
         )
     };
-    let said = match std::fs::read_to_string(admin.join("gitdir")) {
+    let gitdir = admin.join("gitdir");
+    let said = match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&gitdir)) {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
             return finished(
@@ -234,9 +241,14 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         // disk not mounted (review round 7, finding 4).
         let reason = crate::restore::git::lock_reason_of(admin).unwrap_or_default();
         let whose = if crate::restore::git::is_ckpt_lock(&reason) {
-            "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
-             finish or `--abandon` it first)"
-                .to_string()
+            if cfg!(windows) {
+                "by an unfinished `ckpt ws new` (`ckpt ws list` shows it), which Windows cannot \
+                 finish or undo yet"
+            } else {
+                "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
+                 finish or `--abandon` it first)"
+            }
+            .to_string()
         } else {
             "by someone else: a lock usually means its tree is on removable media or a disk \
              not mounted, and git keeps it for that; whether to drop it is yours to decide"

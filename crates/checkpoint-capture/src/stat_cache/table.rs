@@ -351,7 +351,7 @@ fn read_entries(path: &Path, root_identity: &str) -> Option<HashMap<String, Entr
         return None;
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    std::fs::File::open(path)
+    checkpoint_fs::wait_limit::bounded(|| std::fs::File::open(path))
         .ok()?
         .take(MAX_CACHE_BYTES + 1)
         .read_to_end(&mut bytes)

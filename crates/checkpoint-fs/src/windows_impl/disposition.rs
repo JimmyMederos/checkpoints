@@ -96,9 +96,11 @@ pub(super) fn mark_deleted(file: &File, ignore_readonly: bool) -> io::Result<()>
     let extended = FILE_DISPOSITION_INFO_EX { Flags: flags };
     let first: io::Result<()> = match forced_win32_error("posix-unlink") {
         Some(code) => Err(io::Error::from_raw_os_error(code)),
-        // Safety: `extended` is a live struct of the declared size and `file`
-        // owns a valid handle for the call.
-        None => {
+        // The delete breaks a read-handle lease on the entry, and waits for
+        // the program that has it (measured).
+        None => super::bounded(|| {
+            // Safety: `extended` is a live struct of the declared size and
+            // `file` owns a valid handle for the call.
             if unsafe {
                 SetFileInformationByHandle(
                     file.as_raw_handle() as HANDLE,
@@ -112,7 +114,7 @@ pub(super) fn mark_deleted(file: &File, ignore_readonly: bool) -> io::Result<()>
             } else {
                 Err(io::Error::last_os_error())
             }
-        }
+        }),
     };
     match first {
         Ok(()) => return Ok(()),
@@ -125,17 +127,19 @@ pub(super) fn mark_deleted(file: &File, ignore_readonly: bool) -> io::Result<()>
         let _ = set_readonly_on_handle(file, false);
     }
     let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // Safety: `legacy` is a live struct of the declared size.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileDispositionInfo,
-            &legacy as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    super::bounded(|| {
+        // Safety: `legacy` is a live struct of the declared size.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as HANDLE,
+                FileDispositionInfo,
+                &legacy as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
 }

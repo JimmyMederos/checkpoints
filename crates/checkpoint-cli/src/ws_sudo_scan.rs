@@ -123,7 +123,7 @@ fn shell_word(word: &str) -> String {
     if plain {
         word.to_string()
     } else {
-        checkpoint_format::shell_quote(word)
+        checkpoint_format::posix_quote(word)
     }
 }
 

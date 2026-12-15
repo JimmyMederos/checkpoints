@@ -677,10 +677,13 @@ pub(super) fn root_not_ignored_by(
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| cannot(e.to_string()))?;
                 }
+                // waits: no, `ws new --recycle` is refused on Windows.
                 std::fs::write(&path, bytes).map_err(|e| cannot(e.to_string()))?;
             }
         }
+        // waits: no, `ws new --recycle` is refused on Windows.
         if let Ok(exclude) = std::fs::read(common.join("info/exclude")) {
+            // waits: no, `ws new --recycle` is refused on Windows.
             std::fs::write(scratch.join(".git/info/exclude"), exclude)
                 .map_err(|e| cannot(e.to_string()))?;
         }
@@ -708,6 +711,7 @@ pub(super) fn root_not_ignored_by(
         Ok(None)
     })();
     if preview_scratch.is_none() {
+        // waits: no, `ws new --recycle` is refused on Windows.
         let _ = std::fs::remove_dir_all(&scratch);
     }
     result

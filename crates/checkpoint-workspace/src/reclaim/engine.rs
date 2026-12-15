@@ -43,13 +43,14 @@
 //!    (`...:vcs-cleaned-record-unfinished`).
 //! 10. Record `state: reclaimed` with the bytes freed.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::WalkEntryKind;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{HandleIdentity, PlatformRootedDir};
+use checkpoint_fs::{wait_limit, HandleIdentity, PlatformRootedDir};
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_store::seam::{crash_point, pause_point};
@@ -58,8 +59,7 @@ use checkpoint_store::{HeadStore, Publisher};
 use super::delete::{remove_known_gated, Known, Removed};
 use super::quarantine_status::quarantine_pending;
 use super::rescue::{check_tree, marker_agrees, save_and_tag, verify_objects, StoreIdentity};
-use super::vcs::{Storage, VcsReclaim};
-use super::{Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
+use super::{advice, progress, tree_checks, Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
 use crate::observe::Walked;
 use crate::policy::{self, ResolvedPolicy};
 use crate::registry::{
@@ -70,7 +70,11 @@ use crate::registry::{
 use crate::saved::{load_manifest, Saved};
 use crate::status::workspace_status_under;
 
+mod facts;
+mod last_checks;
 mod phase;
+use facts::{cleanup_for, git_record_for, iso_after};
+pub(crate) use facts::{manifest_totals, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
 
 /// How many times a rescue is repeated for a tree that keeps changing under
@@ -120,6 +124,15 @@ impl ReclaimReport {
         o.set("objects_verified", count(self.objects_verified));
         o.set("bytes_verified", count(self.bytes_verified));
         o.set("bytes_freed", count(self.bytes_freed));
+        if cfg!(windows) {
+            let streams = info.and_then(|i| i.streams.as_ref());
+            o.set(
+                "named_streams_deleted",
+                count(streams.map_or(0, |s| s.deleted)),
+            );
+            let least = streams.is_some_and(|s| s.at_least);
+            o.set("named_streams_deleted_at_least", JsonValue::Bool(least));
+        }
         o.set("resumed", JsonValue::Bool(self.resumed));
         o.set("already_reclaimed", JsonValue::Bool(self.already_reclaimed));
         o.set(
@@ -176,7 +189,7 @@ pub fn execute(
         ));
     }
     match plan {
-        Plan::AlreadyReclaimed(record) => Ok(already(*record)),
+        Plan::AlreadyReclaimed(record) => Ok(facts::already(*record)),
         Plan::Fresh(plan) => {
             if let Some(blocker) = plan.blockers.first() {
                 return Err(refusal(
@@ -197,22 +210,6 @@ pub fn execute(
                 .unwrap_or_default();
             Run::new(registry, ident, &plan.record, &op).resume(&plan)
         }
-    }
-}
-
-fn already(record: Record) -> ReclaimReport {
-    let info = record.reclaim.clone();
-    ReclaimReport {
-        rescue_head: record.rescue_head.clone().unwrap_or_default(),
-        rescue_checkpoint: info.as_ref().and_then(|i| i.rescue_checkpoint.clone()),
-        bytes_freed: info.as_ref().and_then(|i| i.bytes_freed).unwrap_or(0),
-        record,
-        already_reclaimed: true,
-        resumed: false,
-        wrote_checkpoint: false,
-        delta_rescues: 0,
-        objects_verified: 0,
-        bytes_verified: 0,
     }
 }
 
@@ -278,6 +275,9 @@ struct Trash {
     root: PlatformRootedDir,
     op: String,
     path: PathBuf,
+    /// The moved tree, held while it is checked and deleted; let go before it
+    /// is moved back.
+    tree: RefCell<Option<PlatformRootedDir>>,
 }
 
 impl Trash {
@@ -374,8 +374,8 @@ impl<'a> Run<'a> {
                 JsonObject::from([(
                     "recover",
                     JsonValue::from(format!(
-                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `mv {trash} {}` and run `ckpt ws reclaim {} --dry-run` to plan afresh under the policy now in force",
-                        self.record.path, self.record.name
+                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `{}` and run `ckpt ws reclaim {} --dry-run` to plan afresh under the policy now in force",
+                        advice::move_back(trash, &self.record.path), advice::word(&self.record.name)
                     )),
                 )]),
             ));
@@ -457,13 +457,7 @@ impl<'a> Run<'a> {
         if canonical.to_str() != Some(record.path.as_str()) {
             return Err(refusal(
                 "ws/path-moved",
-                format!(
-                    "{} now resolves to {}, not the registered {}; `ckpt ws adopt` the new \
-                     location first",
-                    record.path,
-                    canonical.display(),
-                    record.path
-                ),
+                advice::path_resolves_elsewhere(&record.path, &canonical),
                 JsonObject::new(),
             ));
         }
@@ -507,6 +501,10 @@ impl<'a> Run<'a> {
         // 2. rescue in place, verified.
         let (tip, files, bytes) = self.rescue(&canonical)?;
         crash_point("ws-reclaim:rescue-verified-intent-unwritten");
+        // Windows: a program may have begun to use the tree meanwhile.
+        if let Some(blocker) = tree_checks::still_free(&canonical) {
+            return Err(blocker.refuse("The tree was left in place and nothing was deleted"));
+        }
 
         // 3. intent.
         let totals = plan.status.as_ref().map(|s| s.classification.ignored);
@@ -532,7 +530,8 @@ impl<'a> Run<'a> {
             ignored_bytes: totals.map_or(0, |t| t.bytes),
             bytes_freed: None,
             vcs_cleanup: cleanup_for(&plan.vcs, &canonical),
-            note: None,
+            note: facts::streams_planned(plan),
+            streams: plan.named_streams.as_ref().map(|s| s.told()),
             // Recorded BEFORE the tree moves, so a run that resumes this
             // reclaim after a crash quarantines it and never deletes early.
             due_at: self.stale.as_ref().map(|stale| iso_after(stale.grace)),
@@ -577,7 +576,7 @@ impl<'a> Run<'a> {
             }
         }
         drop(tree);
-        if let Err(err) = trash.parent.rename_noreplace(&trash.name, &trash.rel()) {
+        if let Err(err) = tree_checks::rename(&trash.parent, &trash.name, &trash.rel()) {
             // A mount point cannot be renamed, and is still there.
             let is_mount = checkpoint_fs::mounts::is_mount_point(&canonical).unwrap_or(false);
             let gone = (!is_mount).then(|| self.not_in_place(&trash, identity, &record, &err));
@@ -596,26 +595,36 @@ impl<'a> Run<'a> {
                     JsonObject::new(),
                 ));
             }
+            if let Some(blocker) = tree_checks::who_stopped_the_rename(&canonical) {
+                return Err(blocker.refuse(if rolled.is_ok() {
+                    "The tree was left in place and nothing was deleted"
+                } else {
+                    "The tree was left in place; its record could not be reset. Retry ws \
+                     reclaim with --yes and the original absolute --store"
+                }));
+            }
             return Err(refusal(
                 "ws/trash-rename-failed",
                 format!(
                     "could not move {} into the trash area: {}. The tree was left in place{}. \
-                     (On Windows a process holding files open in the tree is the usual cause: \
-                     close it and retry.)",
+                     {}",
                     record.path,
                     err.message,
                     if rolled.is_ok() {
                         ""
                     } else {
                         "; its record could not be reset. Retry ws reclaim with --yes and the original absolute --store"
-                    }
+                    },
+                    tree_checks::RENAME_HINT
                 ),
                 JsonObject::from([("code", JsonValue::from(err.code))]),
             ));
         }
         let in_trash = match trash.root.open_child_root(&trash.op) {
             Ok(dir) if dir.identity() == identity => dir,
-            Ok(_) => {
+            Ok(other) => {
+                // Windows renames no folder that is held open in it.
+                drop(other);
                 return Err(self.undo_rename(
                     &trash,
                     "the directory in the trash area is not the one that was checked",
@@ -640,6 +649,7 @@ impl<'a> Run<'a> {
     /// changed in between. Returns the tip and what it covers.
     fn rescue(&mut self, tree: &Path) -> Result<(String, u64, u64), CheckpointError> {
         let policy = self.policy()?.clone();
+        let _step = progress::step("saving the tree and reading the save back");
         for round in 0..MAX_ROUNDS {
             let receipt = save_and_tag(
                 self.registry,
@@ -804,24 +814,14 @@ impl<'a> Run<'a> {
                 JsonObject::new(),
             ));
         }
-        parent.ensure_dir_all(TRASH_DIR).map_err(|err| {
-            refusal(
-                "ws/trash-unavailable",
-                format!(
-                    "cannot create {TRASH_DIR} in {}: {}",
-                    parent_path.display(),
-                    err.message
-                ),
-                JsonObject::new(),
-            )
-        })?;
-        let root = parent.open_child_root(TRASH_DIR)?;
+        let root = tree_checks::open_trash(&parent, parent_path, true)?;
         let trash = Trash {
             path: parent_path.join(TRASH_DIR).join(&self.op),
             parent,
             name,
             root,
             op: self.op.clone(),
+            tree: RefCell::default(),
         };
         if trash.root.metadata(&trash.op)?.is_some() {
             return Err(refusal(
@@ -846,6 +846,7 @@ impl<'a> Run<'a> {
         recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let resumed_deleting = phase == PHASE_DELETING;
+        trash.tree.replace(Some(tree));
         // The record as it stands now, not as the plan saw it: it must still
         // be this run's operation at the phase the run planned with. Anything
         // else is another run's doing, and this one stops with the tree where
@@ -870,7 +871,7 @@ impl<'a> Run<'a> {
                 return Err(quarantine_pending(&self.record));
             }
             self.check_trash_restore(&trash)?;
-            return self.quarantine(trash, tree, recorded_tip);
+            return self.quarantine(trash, recorded_tip);
         }
         // The history checks the plan made were made BEFORE the tree moved
         // and BEFORE the rescue was written; a commit or an edit can have
@@ -883,6 +884,9 @@ impl<'a> Run<'a> {
         // process added. The walk that proves it is the delete's accounting.
         let settled = self.settle(&trash, resumed_deleting, &recorded_tip)?;
         let (tip, known) = (settled.tip, settled.known);
+        // Windows: what would stop the delete part way stops it here, with
+        // the tree whole (moved back, when nothing was deleted before).
+        self.look_before_delete(&trash, resumed_deleting, &known)?;
         if !resumed_deleting {
             crash_point("ws-reclaim:trash-verified-rescue-unstamped");
         }
@@ -982,7 +986,12 @@ impl<'a> Run<'a> {
             snapshot
         };
 
-        let removed = self.delete(&trash, tree, &known, snapshot)?;
+        self.streams_deleting()?;
+        let mut removed = Removed::default();
+        if let Err(stopped) = self.delete(&trash, &known, snapshot, &mut removed) {
+            self.streams_deleted(removed.with_streams);
+            return Err(stopped);
+        }
         crash_point("ws-reclaim:tree-gone-record-unfinished");
 
         // A resumed deletion only saw what was left; the figure measured
@@ -992,7 +1001,7 @@ impl<'a> Run<'a> {
         } else {
             removed.bytes
         };
-        self.finish(measured)
+        self.finish(measured, Some(removed.with_streams))
     }
 
     /// The live workspace `tree` lies inside, if any (`ws adopt` allows
@@ -1049,6 +1058,7 @@ impl<'a> Run<'a> {
         } else {
             self.trash_policy(&trash.path)?
         };
+        let _step = progress::step("comparing the moved tree with the save");
         for _ in 0..MAX_ROUNDS {
             let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
             // A file left at a private name by a removal or a restore that
@@ -1189,6 +1199,7 @@ impl<'a> Run<'a> {
         // project), never one re-derived from the trashed tree's own files.
         // A changed policy is the policy-changed refusal as it stands (the
         // tree stays in the trash, with its way out); not a reason to move it.
+        let _step = progress::step("looking at the moved tree and its repository");
         let policy = self.trash_policy(&trash.path)?;
         let status =
             match workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
@@ -1251,7 +1262,10 @@ impl<'a> Run<'a> {
         if let Err(err) = self.check_trash_restore(trash) {
             return err;
         }
-        let back = trash.parent.rename_noreplace(&trash.rel(), &trash.name);
+        drop(trash.tree.take());
+        let back = wait_limit::with_reserve(|| {
+            tree_checks::rename(&trash.parent, &trash.rel(), &trash.name)
+        });
         match back {
             Ok(()) => match self.rollback_intent() {
                 Ok(()) => refusal(
@@ -1324,6 +1338,7 @@ impl<'a> Run<'a> {
     /// `.git`. A refusal here leaves the tree in the trash under the
     /// reclaiming record (the rescue is already final) and says so.
     fn last_look(&self, trash: &Trash) -> Result<Option<String>, CheckpointError> {
+        let _step = progress::step("looking at the tree and its repository again");
         let policy = self.trash_policy(&trash.path)?;
         let status =
             workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
@@ -1528,7 +1543,7 @@ impl<'a> Run<'a> {
         let intact = git.join("HEAD").is_file()
             || std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_file());
         let cannot_read = super::CANNOT_TELL_CODES.contains(&err.code);
-        let qgit = crate::restore::git::q(&git.to_string_lossy());
+        let qgit = advice::quoted(&git.to_string_lossy());
         let state = if cannot_read || !intact {
             // A repository that cannot be read and compared is NEVER removed
             // on a guess, whatever an earlier run recorded.
@@ -1536,16 +1551,16 @@ impl<'a> Run<'a> {
                 "The repository in the trash could not be read and compared, so it was NOT \
                  deleted{}. At risk is any commit, stash or ref in it that exists nowhere \
                  else. Look first: `git --git-dir {qgit} log --all --oneline` (or move the tree \
-                 back: `mv {} {}`). When you have saved what you need, remove it by hand \
-                 (`rm -rf -- {qgit}`) and retry the reclaim of {name} with --yes and the original absolute --store, which then finishes \
+                 back: `{}`). When you have saved what you need, remove it by hand \
+                 (`{}`) and retry the reclaim of {name} with --yes and the original absolute --store, which then finishes \
                  the record (there is nothing left to delete)",
                 if began_removal {
                     " (an earlier run had started to remove it)"
                 } else {
                     ""
                 },
-                crate::restore::git::q(trash),
-                crate::restore::git::q(&self.record.path),
+                advice::move_back(&advice::posix(trash), &advice::posix(&self.record.path)),
+                advice::remove_folder(&git.to_string_lossy()),
             )
         } else {
             "Nothing in the repository was deleted. Deal with it (push or save what is in \
@@ -1675,23 +1690,27 @@ impl<'a> Run<'a> {
     fn delete(
         &self,
         trash: &Trash,
-        tree: PlatformRootedDir,
         known: &Known,
         snapshot: Option<String>,
-    ) -> Result<Removed, CheckpointError> {
+        removed: &mut Removed,
+    ) -> Result<(), CheckpointError> {
         let mut before_git = || -> Result<(), CheckpointError> {
             pause_point("ws-reclaim:contents-deleted-git-standing");
             self.git_gate(&trash.path, snapshot.as_deref())
         };
-        let mut removed = remove_known_gated(
+        let tree = trash.take_tree()?;
+        let deleting = progress::step("deleting the tree");
+        remove_known_gated(
             &tree,
             known,
             &mut |n| {
+                progress::done(n);
                 if n == 1 {
                     crash_point("ws-reclaim:mid-delete");
                 }
             },
             &mut before_git,
+            removed,
         )
         .map_err(|err| {
             // The history gate's own refusals pass through unchanged: they
@@ -1717,21 +1736,18 @@ impl<'a> Run<'a> {
             if err.code == "ws/delete-failed" && !mounts.mounts.is_empty() {
                 return self.stopped_by_mount(&err.message, &mounts.mounts, "ws/delete-failed");
             }
-            self.stopped(
-                format!("deleting the tree failed: {}", err.message),
-                "ws/delete-failed",
-            )
+            let why = format!("deleting the tree failed: {}", err.message);
+            self.delete_failed(trash, &why, &err)
         })?;
+        drop(deleting);
         crash_point("ws-reclaim:contents-deleted-root-standing");
         drop(tree);
         // Another run finishing the same reclaim may have removed the
         // root first: absence is the goal either way.
         if let Err(err) = removed.remove_root(&trash.root, &trash.op) {
             if trash.root.metadata(&trash.op)?.is_some() {
-                return Err(self.stopped(
-                    format!("removing the emptied tree failed: {}", err.message),
-                    "ws/delete-failed",
-                ));
+                let why = format!("removing the emptied tree failed: {}", err.message);
+                return Err(self.delete_failed(trash, &why, &err));
             }
         }
         if trash.root.metadata(&trash.op)?.is_some() {
@@ -1740,11 +1756,16 @@ impl<'a> Run<'a> {
                 "ws/delete-failed",
             ));
         }
-        Ok(removed)
+        Ok(())
     }
 
-    /// Steps 9 and 10: the VCS bookkeeping and the final record.
-    fn finish(self, measured_freed: u64) -> Result<ReclaimReport, CheckpointError> {
+    /// Steps 9 and 10: the VCS bookkeeping and the final record. `streams`:
+    /// the entries this run deleted with named data streams, if it deleted.
+    fn finish(
+        self,
+        measured_freed: u64,
+        streams: Option<u64>,
+    ) -> Result<ReclaimReport, CheckpointError> {
         // The stamp is idempotent; a run resumed after the tree is gone
         // still owes it.
         self.stamp()?;
@@ -1766,6 +1787,7 @@ impl<'a> Run<'a> {
                         info.reclaimed_at = Some(now.clone());
                         info.bytes_freed = Some(freed);
                         info.vcs_cleanup = cleanup.clone();
+                        facts::streams_finished(info, streams);
                         r.state = STATE_RECLAIMED.to_string();
                         r.last_seen_at = now.clone();
                         Ok(())
@@ -1818,7 +1840,7 @@ impl<'a> Run<'a> {
                 // hand: the rescue must be whole before this is `reclaimed`.)
                 self.require_rescue_whole(&info)?;
                 let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
-                let mut report = self.finish(measured)?;
+                let mut report = self.finish(measured, None)?;
                 report.resumed = true;
                 return Ok(report);
             }
@@ -1883,7 +1905,7 @@ impl<'a> Run<'a> {
             // only a rescue that reads back whole earns `reclaimed`.
             self.require_rescue_whole(&info)?;
             let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
-            self.finish(measured)?
+            self.finish(measured, None)?
         };
         report.resumed = true;
         Ok(report)
@@ -1898,7 +1920,6 @@ impl<'a> Run<'a> {
     fn quarantine(
         mut self,
         trash: Trash,
-        tree: PlatformRootedDir,
         recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let stale = self.stale.clone().unwrap_or(StaleOptions {
@@ -1925,6 +1946,7 @@ impl<'a> Run<'a> {
             return Err(b.attach(self.undo_rename_as(&trash, &b.why, b.code)));
         }
         // Step 4: free only what `.ckptignore` designates disposable.
+        let tree = trash.take_tree()?;
         let freed =
             match super::delete::remove_known(&tree, &settled.known.ignored_only(), &mut |_| {}) {
                 Ok(removed) => removed,
@@ -1951,6 +1973,7 @@ impl<'a> Run<'a> {
                         info.phase = PHASE_QUARANTINED.to_string();
                         info.record_rescue_tip(&tip, true, quarantined_totals);
                         info.bytes_freed = Some(freed.bytes);
+                        facts::streams_finished(info, Some(freed.with_streams));
                         r.state = STATE_QUARANTINED.to_string();
                         r.last_seen_at = now.clone();
                         Ok(())
@@ -2048,26 +2071,16 @@ impl<'a> Run<'a> {
             .unwrap_or_default()
             .to_string();
         let parent = PlatformRootedDir::open(parent_path)?;
-        let root = parent.open_child_root(TRASH_DIR)?;
+        let root = tree_checks::open_trash(&parent, parent_path, false)?;
         Ok(Trash {
             parent,
             name,
             root,
             op: info.op.clone(),
             path,
+            tree: RefCell::default(),
         })
     }
-}
-
-/// `now` plus `after`, as the registry writes times.
-fn iso_after(after: std::time::Duration) -> String {
-    let ms = std::time::SystemTime::now()
-        .checked_add(after)
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(i64::MAX, |d| {
-            i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
-        });
-    checkpoint_store::iso_ms_utc(ms)
 }
 
 /// Run a stale reclaim: quarantine a fresh candidate, or finish the
@@ -2374,66 +2387,4 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
         Ok(())
     })?;
     Ok(record)
-}
-
-/// Files and bytes the manifest of `checkpoint` holds (what `saved_files`
-/// and `saved_bytes` count).
-pub(crate) fn manifest_totals(store: &Path, checkpoint: &str) -> Option<(u64, u64)> {
-    let manifest = load_manifest(&StoreReader::new(store), checkpoint).ok()?;
-    let mut files = 0_u64;
-    let mut bytes = 0_u64;
-    for entry in manifest.entries() {
-        files += 1;
-        if let ManifestEntry::File { size, .. } = entry {
-            bytes = bytes.saturating_add(size.unwrap_or(0));
-        }
-    }
-    Some((files, bytes))
-}
-
-/// How the note on a reclaim whose rescue is split over two checkpoints
-/// begins (`ws restore` refuses such a rescue rather than restore half).
-pub(crate) const SPLIT_RESCUE_NOTE: &str = "files changed after the rescue was verified and";
-
-/// The git facts `ws restore` needs to put version control back: the
-/// layout, the branch and commit, the shared repository, and for a
-/// standalone clone the URL of `origin` (best effort).
-fn git_record_for(vcs: &VcsReclaim, root: &Path) -> Option<crate::registry::GitRecord> {
-    let VcsReclaim::Git(git) = vcs else {
-        return None;
-    };
-    let layout = match (git.storage, git.linked) {
-        (Storage::InsideTree, _) => "standalone_clone",
-        (Storage::Outside, true) => "linked_worktree",
-        (Storage::Outside, false) => "external_repository",
-    };
-    let remote = (git.storage == Storage::InsideTree)
-        .then(|| crate::git::run(root, &["config", "--get", "remote.origin.url"]).ok())
-        .flatten()
-        .map(|out| String::from_utf8_lossy(&out).trim().to_string())
-        .filter(|url| !url.is_empty());
-    Some(crate::registry::GitRecord {
-        layout: layout.to_string(),
-        branch: git.branch.clone(),
-        head: git.head.clone(),
-        common_dir: Some(git.common_dir.to_string_lossy().into_owned()),
-        remote,
-    })
-}
-
-fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {
-    let VcsReclaim::Git(git) = vcs else {
-        return None;
-    };
-    if git.storage != Storage::Outside || !git.linked {
-        return None;
-    }
-    Some(VcsCleanup {
-        kind: "git-worktree".to_string(),
-        admin_dir: git.git_dir.to_string_lossy().into_owned(),
-        common_dir: git.common_dir.to_string_lossy().into_owned(),
-        gitdir_expect: root.join(".git").to_string_lossy().into_owned(),
-        state: "pending".to_string(),
-        detail: None,
-    })
 }

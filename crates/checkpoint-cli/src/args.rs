@@ -168,6 +168,25 @@ pub(crate) const TAKES_VALUE: [&str; 24] = [
     "recycle-from",
 ];
 
+/// Those of them that are a folder or a file.
+const PATHS: [&str; 5] = ["store", "root", "to", "path", "key-file"];
+
+/// No Windows path holds a `"`, but Windows PowerShell passes one: of `'C:\a
+/// b\'` it makes `"C:\a b\"`, where the `\` takes the end of the quotes away,
+/// and the rest of the line becomes part of the path (measured, 5.1). What was
+/// meant is not known then, so nothing is done.
+fn quote_in_a_path(name: &str, value: &str) -> CheckpointError {
+    refusal(
+        "cli/usage",
+        format!(
+            "--{name} has a double quote in it, which no Windows path can: {value}. Windows \
+             PowerShell passes a path that has a space in it and ends in \\ like that, with what \
+             follows it on the line; write it without the last \\"
+        ),
+        JsonObject::from([("flag", JsonValue::from(name))]),
+    )
+}
+
 /// Every boolean flag some verb reads. `parse_args` still accepts any flag
 /// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
@@ -333,11 +352,11 @@ pub(crate) fn parse_for_dispatch(
             if inline.is_none() {
                 index += 1; // consume the value token
             }
-            set_flag(
-                &mut flags,
-                name,
-                FlagValue::Value(value.expect("checked above").to_string()),
-            );
+            let value = value.expect("checked above");
+            if cfg!(windows) && PATHS.contains(&name) && value.contains('"') {
+                return Err(quote_in_a_path(name, value));
+            }
+            set_flag(&mut flags, name, FlagValue::Value(value.to_string()));
         } else {
             if inline.is_some() && BOOLEAN_FLAGS.contains(&name) {
                 boolean_error.get_or_insert_with(|| {
@@ -501,6 +520,39 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.flag("root"), Some("--dest=x"));
         assert_eq!(parsed.flag("store"), Some("./store=other/.checkpoints"));
+    }
+
+    /// As PowerShell 5.1 passes `--store='C:\s t\' --root='C:\a b\' --yes`, and
+    /// the last one alone.
+    #[test]
+    fn a_path_with_a_swallowed_quote_is_refused_on_windows() {
+        for (flag, argv) in [
+            ("root", &["load", "x", "--root=C:\\a b\" --dry-run"][..]),
+            ("root", &["load", "x", "--root", "C:\\a b\""]),
+            (
+                "store",
+                &[
+                    "load",
+                    "x",
+                    "--store=C:\\s t\" --root=C:\\a",
+                    "b\"",
+                    "--yes",
+                ],
+            ),
+        ] {
+            let parsed = args(argv);
+            if !cfg!(windows) {
+                assert!(parsed.unwrap().flag(flag).unwrap().contains('"'));
+                continue;
+            }
+            let error = parsed.unwrap_err();
+            assert_eq!(error.code, "cli/usage");
+            assert_eq!(error.detail.get("flag"), Some(&JsonValue::from(flag)));
+            assert!(error.message.ends_with("without the last \\"), "{error:?}");
+        }
+        // Other text may hold one.
+        let said = args(&["save", "--message=say \"hi\""]).unwrap();
+        assert_eq!(said.flag("message"), Some("say \"hi\""));
     }
 
     #[test]

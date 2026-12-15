@@ -105,6 +105,7 @@ pub(super) fn host_name() -> Result<String, CheckpointError> {
     #[cfg(target_os = "linux")]
     {
         let read = |path: &str| -> Option<String> {
+            // waits: no, Linux only.
             std::fs::read_to_string(path)
                 .ok()
                 .map(|text| text.trim().to_string())
@@ -269,6 +270,7 @@ fn read_machine_id() -> Option<String> {
         .iter()
         .find_map(|path| {
             let mut text = String::new();
+            // waits: no, Linux only.
             std::fs::File::open(path)
                 .ok()?
                 .take(128)
@@ -466,6 +468,7 @@ impl Procfs {
         let path = rel
             .iter()
             .fold(self.root.clone(), |path, part| path.join(part));
+        // waits: no, Linux only.
         std::fs::read_to_string(path).ok()
     }
 
@@ -524,6 +527,7 @@ impl Procfs {
     /// not hiding other users' processes, and this pid's entry is missing.
     /// Anything else that goes wrong is `Unknown`.
     fn probe(&self, pid: i64) -> Probe {
+        // waits: no, Linux only.
         match std::fs::read_to_string(self.root.join(pid.to_string()).join("stat")) {
             // Field 22 (starttime, clock ticks since boot). The command name
             // is field 2 and may hold spaces and parentheses, so count from

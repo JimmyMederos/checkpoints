@@ -37,6 +37,7 @@ use checkpoint_format::{CheckpointError, JsonValue};
 
 use crate::backend::{DirHandle, Unlinked};
 use crate::error::{io as io_err, type_mismatch};
+use crate::wait_limit::with_reserve;
 
 #[cfg(not(windows))]
 use super::is_absent;
@@ -517,7 +518,7 @@ impl<D: DirHandle> Aside<'_, D> {
         } = self;
         drop(held);
         let aside_name = OsStr::new(&aside);
-        if let Ok(()) = dir.rename_noreplace(aside_name, dir, name) {
+        if let Ok(()) = with_reserve(|| dir.rename_noreplace(aside_name, dir, name)) {
             append_sentence(
                 &mut error,
                 &format!(
@@ -540,7 +541,7 @@ impl<D: DirHandle> Aside<'_, D> {
             .map(|n| format!("{}-{original}", n.trim_end_matches(".tmp")))
             .unwrap_or_else(|_| format!("ckpt-recovered-{original}"));
         let (kept_as, sentence) =
-            match dir.rename_noreplace(aside_name, dir, OsStr::new(&recovered)) {
+            match with_reserve(|| dir.rename_noreplace(aside_name, dir, OsStr::new(&recovered))) {
                 Ok(()) => {
                     let kept_rel = sibling_rel(rel, &recovered);
                     (

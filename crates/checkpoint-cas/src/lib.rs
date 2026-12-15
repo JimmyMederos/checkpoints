@@ -383,7 +383,7 @@ impl BlobReader {
             Ok(m) if !m.file_type().is_file() => {
                 Err((UnreadablePackCause::NotRegular, "not a regular file".into()))
             }
-            Ok(_) => match File::open(&path) {
+            Ok(_) => match checkpoint_fs::wait_limit::bounded(|| File::open(&path)) {
                 Ok(file) => Ok(Some(file)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err((UnreadablePackCause::Io, format!("i/o error: {e}"))),
@@ -693,7 +693,8 @@ impl BlobReader {
     }
 
     fn open_loose(&self, hash: &ContentHash) -> Result<File, CheckpointError> {
-        File::open(self.path_for(hash)).map_err(|error| {
+        let path = self.path_for(hash);
+        checkpoint_fs::wait_limit::bounded(|| File::open(&path)).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 // Removed between inspection and open: reads as missing.
                 missing(hash)

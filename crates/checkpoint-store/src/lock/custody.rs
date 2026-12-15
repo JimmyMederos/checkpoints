@@ -215,6 +215,7 @@ impl StoreLock {
                 return Err(error);
             }
         };
+        // waits: no, a new name breaks no lease, and the file is ckpt's own.
         let claimed = std::fs::hard_link(&staging_path, &self.file);
         match claimed {
             Ok(()) => {

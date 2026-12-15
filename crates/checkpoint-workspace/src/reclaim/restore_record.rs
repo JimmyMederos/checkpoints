@@ -209,7 +209,7 @@ fn contains_restore_root(tree: &Path, root: &Path, root_id: &str) -> Result<bool
 pub(super) fn tidy(registry: &Registry, parent: &Path) {
     if interrupted_restore_blocker(registry, &parent.join(TRASH_DIR)).is_none() {
         if let Ok(dir) = PlatformRootedDir::open(parent) {
-            let _ = dir.remove_empty_dir(TRASH_DIR);
+            let _ = super::tree_checks::remove_trash(&dir);
         }
     }
 }

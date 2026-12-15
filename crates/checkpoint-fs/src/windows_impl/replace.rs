@@ -49,6 +49,7 @@ use super::{
     ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, SHARE_ALL, STATUS_FILE_IS_A_DIRECTORY,
 };
 use crate::backend::{file_id, DirHandle, FileId, ReplaceVerified, SharingConflict, SyncVerified};
+use crate::wait_limit::with_reserve;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
@@ -192,7 +193,7 @@ pub(super) fn replace_verified(
             }
         }
         Err(e) => {
-            let _ = rename_handle(&target, dest_dir, to, false);
+            let _ = with_reserve(|| rename_handle(&target, dest_dir, to, false));
             Err(e)
         }
     }
@@ -390,7 +391,7 @@ fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> i
     } else {
         0
     };
-    let mut set = |class: FILE_INFORMATION_CLASS, flags: u32| -> NTSTATUS {
+    let mut set_now = |class: FILE_INFORMATION_CLASS, flags: u32| -> NTSTATUS {
         // Safety: `buf` is aligned and holds the header plus the counted name;
         // every field is written before the call and the name copy stays
         // inside the allocation; the handles are live for the call.
@@ -414,17 +415,19 @@ fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> i
             )
         }
     };
+    // A rename breaks the leases other programs have on the entry, on what it
+    // replaces, and on anything beneath a directory, and waits for those
+    // programs (measured).
+    let mut set = |class, flags| {
+        super::bounded(|| match set_now(class, flags) {
+            status if status < 0 => Err(rename_err(status)),
+            _ => Ok(()),
+        })
+    };
     checkpoint_format::seam::pause_point("fs:rename-prepared-before-call");
     let first: io::Result<()> = match forced_win32_error("posix-rename") {
         Some(code) => Err(io::Error::from_raw_os_error(code)),
-        None => {
-            let status = set(FileRenameInformationEx, extended_flags);
-            if status >= 0 {
-                Ok(())
-            } else {
-                Err(rename_err(status))
-            }
-        }
+        None => set(FileRenameInformationEx, extended_flags),
     };
     match first {
         Ok(()) => return Ok(()),
@@ -432,9 +435,5 @@ fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> i
         Err(_) => {}
     }
     // The legacy rename: the first byte of the union is `ReplaceIfExists`.
-    let status = set(FileRenameInformation, u32::from(replace));
-    if status < 0 {
-        return Err(rename_err(status));
-    }
-    Ok(())
+    set(FileRenameInformation, u32::from(replace))
 }

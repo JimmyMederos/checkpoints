@@ -302,8 +302,8 @@ pub(crate) fn manifest(dir: &Path) -> Result<Manifest, String> {
             .symlink_metadata()
             .map_err(|e| fail("looking at", &entry.path(), e))?;
         let digest = if meta.is_file() {
-            let bytes =
-                std::fs::read(entry.path()).map_err(|e| fail("reading", &entry.path(), e))?;
+            let bytes = checkpoint_fs::wait_limit::bounded(|| std::fs::read(entry.path()))
+                .map_err(|e| fail("reading", &entry.path(), e))?;
             checkpoint_format::canonical::sha256_hex(&bytes)
         } else {
             String::new()
@@ -454,7 +454,7 @@ pub(crate) fn release_lock(admin: &Path, lock: &str) -> Result<bool, String> {
         Some(text) if is_lock(&text, lock) => {}
         _ => return Ok(false),
     }
-    match std::fs::remove_file(&path) {
+    match checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&path)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(fail("removing", &path, e)),
@@ -464,10 +464,12 @@ pub(crate) fn release_lock(admin: &Path, lock: &str) -> Result<bool, String> {
 /// The command that removes ckpt's own lock by hand, for when ckpt could
 /// not (the only shell command any of this prints).
 pub(crate) fn release_lock_command(admin: &Path) -> String {
-    format!(
-        "rm -- {}",
-        crate::restore::git::q(&admin.join("locked").to_string_lossy())
-    )
+    let lock = checkpoint_format::shell_quote(&admin.join("locked").to_string_lossy());
+    if cfg!(windows) {
+        format!("Remove-Item -LiteralPath {lock}")
+    } else {
+        format!("rm -- {lock}")
+    }
 }
 
 /// Is A exactly the P this operation published (R2.1, R3.2): its entries
@@ -580,9 +582,10 @@ pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(),
         git_path_text(&common.join("worktrees").join(wid))
     );
     let temp = tree.join(GITFILE_TEMP);
-    let _ = std::fs::remove_file(&temp);
+    let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&temp));
     write_file(&temp, text.as_bytes())?;
-    std::fs::rename(&temp, &path).map_err(|e| fail("writing", &path, e))?;
+    checkpoint_fs::wait_limit::bounded(|| std::fs::rename(&temp, &path))
+        .map_err(|e| fail("writing", &path, e))?;
     sync_dir(tree);
     Ok(())
 }
@@ -659,15 +662,17 @@ pub(crate) fn exclude_marker(common: &Path) -> Result<(), String> {
     } else {
         "\n"
     };
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| {
-            f.write_all(format!("{lead}{marker}\n").as_bytes())
-                .and_then(|()| f.sync_all())
-        })
-        .map_err(|e| fail("writing", &path, e))
+    checkpoint_fs::wait_limit::bounded(|| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    })
+    .and_then(|mut f| {
+        f.write_all(format!("{lead}{marker}\n").as_bytes())
+            .and_then(|()| f.sync_all())
+    })
+    .map_err(|e| fail("writing", &path, e))
 }
 
 #[cfg(all(test, unix))]

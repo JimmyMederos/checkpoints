@@ -136,6 +136,7 @@ pub(crate) fn home_dirs() -> Vec<Home> {
         raw.push(PathBuf::from(joined));
     }
     if let Some(uid) = checkpoint_fs::account::effective_uid() {
+        // waits: no, only Unix has a uid.
         if let Ok(text) = std::fs::read_to_string(passwd_path()) {
             raw.extend(checkpoint_fs::account::home_in_passwd(&text, uid));
         }

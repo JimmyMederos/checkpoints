@@ -128,7 +128,50 @@ pub use sha256::Sha256;
 pub use time::{iso_ms_utc, iso_utc_parts, parse_iso_ms_utc};
 pub use value::{ApiNumber, JsonObject, JsonValue};
 
-/// Quote an argument for a POSIX shell.
+/// Quote an argument for the shell a person pastes a printed command into: a
+/// POSIX shell, and on Windows PowerShell. Never for `cmd.exe`: it has no
+/// quoting that takes every path, and ignores single quotes, so that what
+/// follows an `&` in a path runs as a command (docs/CLI.md).
 pub fn shell_quote(text: &str) -> String {
+    if cfg!(windows) {
+        powershell_quote(text)
+    } else {
+        posix_quote(text)
+    }
+}
+
+/// Quote an argument for a POSIX shell.
+pub fn posix_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Quote an argument for PowerShell: nothing is special between single quotes
+/// but a single quote, written twice. The typographic ones count as such too.
+pub fn powershell_quote(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn a_quote_ends_neither_shells_argument() {
+        assert_eq!(posix_quote("O'Brien x"), r"'O'\''Brien x'");
+        assert_eq!(powershell_quote("O'Brien x"), "'O''Brien x'");
+        assert_eq!(
+            powershell_quote("O\u{2019}B $x`"),
+            "'O\u{2019}\u{2019}B $x`'"
+        );
+        let here = shell_quote("a'b");
+        assert_eq!(here, if cfg!(windows) { "'a''b'" } else { r"'a'\''b'" });
+    }
 }

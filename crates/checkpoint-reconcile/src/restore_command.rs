@@ -347,7 +347,13 @@ pub fn preview_in_empty_dir(reference: &str) -> String {
             ..Destination::default()
         },
     );
-    command.describe(|code| format!("replace the --root value with the absolute path of an empty directory, then run {code}"))
+    // What follows an `&` in a path would be a command of its own there.
+    let shell = if cfg!(windows) {
+        " in PowerShell (never in cmd.exe)"
+    } else {
+        ""
+    };
+    command.describe(|code| format!("replace the --root value with the absolute path of an empty directory, then run {code}{shell}"))
 }
 
 pub fn preview_in_store_empty_dir(store: &Path, reference: &str) -> String {

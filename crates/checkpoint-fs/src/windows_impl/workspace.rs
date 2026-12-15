@@ -20,7 +20,9 @@
 //! - a reparse point whose tag is not a name surrogate (a cloud files
 //!   placeholder, WOF, dedup, an AF_UNIX socket, a container layer) is
 //!   refused: it is the entry itself, not a link, and deleting a cloud
-//!   placeholder deletes it in the cloud;
+//!   placeholder deletes it in the cloud. So is an entry whose attributes say
+//!   that its content is elsewhere, tag or not, and both are read from the
+//!   handle that deletes;
 //! - a directory that compares names exactly (case-sensitive) is refused
 //!   before anything in it is touched (D7).
 //!
@@ -36,11 +38,11 @@ use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileDispositionInfoEx, FileStreamInfo, FlushFileBuffers,
-    GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ADD_FILE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE, FILE_ACCESS_RIGHTS,
+    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, SYNCHRONIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, READ_CONTROL, SYNCHRONIZE,
 };
 
 use super::disposition::{extended_unsupported, forced_win32_error};
@@ -50,11 +52,13 @@ use super::{
     SHARE_ALL,
 };
 use crate::backend::{Unlinked, WorkspaceRefusal};
-use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT};
+use windows_sys::Wdk::Storage::FileSystem::{
+    RtlSetProcessPlaceholderCompatibilityMode, FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
+};
 
 /// What the handle a removal holds is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// A regular file (or a file whose attributes say nothing else).
     File,
     /// A reparse point that names another place: a junction, a symbolic
@@ -62,6 +66,23 @@ enum Kind {
     Link,
     /// A directory that is not a link.
     Directory,
+}
+
+/// FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the
+/// content is not on this disk. Only a filter sets them, and it need not show
+/// a reparse tag with them.
+const RECALL: u32 = 0x0004_0000 | 0x0040_0000;
+
+/// Windows can hide from a program that a file is a cloud placeholder (it then
+/// looks like any other), depending on what it takes the program for. From
+/// here on this process is shown them. Called before a workspace removal, or a
+/// look at what one would do, opens anything; no other command calls it, so
+/// what they see of a tree is what it was.
+pub(super) fn see_placeholders() {
+    /// PHCM_EXPOSE_PLACEHOLDERS (ntifs.h).
+    const EXPOSE_PLACEHOLDERS: i8 = 2;
+    // Safety: takes a value and changes only this process's own setting.
+    unsafe { RtlSetProcessPlaceholderCompatibilityMode(EXPOSE_PLACEHOLDERS) };
 }
 
 /// The attributes and reparse tag of the entry `file` is open on.
@@ -83,21 +104,28 @@ pub(super) fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((info.FileAttributes, info.ReparseTag))
+    Ok((
+        checkpoint_format::seam::recalled_for_test(info.FileAttributes),
+        info.ReparseTag,
+    ))
 }
 
-/// What `file` is, or the refusal of a reparse point that is not a link.
+/// What `file` is, or the refusal of a reparse point that is not a link, and
+/// of any other entry whose content is elsewhere.
 fn kind_of(file: &File) -> io::Result<Kind> {
     let (attributes, tag) = attribute_tag(file)?;
     kind_from(attributes, tag)
 }
 
-fn kind_from(attributes: u32, tag: u32) -> io::Result<Kind> {
+pub(super) fn kind_from(attributes: u32, tag: u32) -> io::Result<Kind> {
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         if is_name_surrogate(tag) {
             return Ok(Kind::Link);
         }
         return Err(WorkspaceRefusal::ReparseTag(tag).into_io());
+    }
+    if attributes & RECALL != 0 {
+        return Err(WorkspaceRefusal::ReparseTag(0).into_io());
     }
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Ok(Kind::Directory);
@@ -116,7 +144,9 @@ fn mark_deleted(file: &File) -> io::Result<()> {
     };
     let result = match forced_win32_error("posix-unlink") {
         Some(code) => Err(io::Error::from_raw_os_error(code)),
-        None => {
+        // The delete breaks a read-handle lease on the entry, and waits for
+        // the program that has it (measured).
+        None => super::bounded(|| {
             // Safety: `extended` is a live struct of the declared size and
             // `file` owns a valid handle with DELETE access for the call.
             let ok = unsafe {
@@ -132,7 +162,7 @@ fn mark_deleted(file: &File) -> io::Result<()> {
             } else {
                 Err(io::Error::last_os_error())
             }
-        }
+        }),
     };
     match result {
         Err(error) if extended_unsupported(error.raw_os_error()) => {
@@ -255,6 +285,7 @@ fn unlink(file: &File, kind: Kind) -> io::Result<Unlinked> {
 
 /// The workspace form of `remove_file`: see the module docs.
 pub(super) fn remove_file(dir: &WinDir, name: &OsStr) -> io::Result<Unlinked> {
+    see_placeholders();
     let open = |share| {
         nt_open_shared(
             dir.raw(),
@@ -284,7 +315,8 @@ pub(super) fn remove_file(dir: &WinDir, name: &OsStr) -> io::Result<Unlinked> {
 
 /// The workspace form of `remove_opened_file`: `opened` came from
 /// `open_file_for_removal` (writers already kept out) or
-/// `open_entry_for_removal` (a link). Its kind is read again from it.
+/// `open_entry_for_removal` (a link), both after `begin_workspace_removal`.
+/// Its kind is read again from it.
 pub(super) fn remove_opened_file(opened: &File) -> io::Result<Unlinked> {
     unlink(opened, kind_of(opened)?)
 }
@@ -292,10 +324,32 @@ pub(super) fn remove_opened_file(opened: &File) -> io::Result<Unlinked> {
 /// The workspace form of `remove_dir`: an EMPTY directory, read-only or not;
 /// one carrying a reparse point that is not a link is refused.
 pub(super) fn remove_dir(dir: &WinDir, name: &OsStr) -> io::Result<Unlinked> {
+    remove_dir_if(dir, name, 0, |_| Ok(()))
+}
+
+/// [`remove_dir`] for a directory that is still private (`private_dir`),
+/// asked of the handle that deletes it.
+pub(super) fn remove_private_dir(dir: &WinDir, name: &OsStr) -> io::Result<Unlinked> {
+    remove_dir_if(dir, name, READ_CONTROL, super::private_dir::check_opened)
+}
+
+impl WinDir {
+    pub(crate) fn remove_private_dir(&self, name: &OsStr) -> io::Result<()> {
+        remove_private_dir(self, name).map(drop)
+    }
+}
+
+fn remove_dir_if(
+    dir: &WinDir,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    may: impl Fn(&File) -> io::Result<()>,
+) -> io::Result<Unlinked> {
+    see_placeholders();
     let file = nt_open_reparse(
         dir.raw(),
         name,
-        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE | access,
         FILE_OPEN,
         FILE_DIRECTORY_FILE,
         Reparse::NoFollow,
@@ -303,19 +357,20 @@ pub(super) fn remove_dir(dir: &WinDir, name: &OsStr) -> io::Result<Unlinked> {
     if kind_of(&file)? != Kind::Directory {
         return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
     }
+    may(&file)?;
     let named_streams = named_streams(&file)?.len() as u32;
     mark_deleted(&file)?;
     Ok(Unlinked { named_streams })
 }
 
 /// May a workspace removal empty the directory `dir` holds? Not when it is a
-/// reparse point that is not a link (a cloud placeholder folder) or compares
-/// names exactly.
+/// reparse point that is not a link or is a placeholder in another way (a
+/// cloud folder), or compares names exactly.
 pub(super) fn check_dir(dir: &WinDir) -> io::Result<()> {
-    let (attributes, tag) = attribute_tag(&dir.file)?;
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !is_name_surrogate(tag) {
-        return Err(WorkspaceRefusal::ReparseTag(tag).into_io());
-    }
+    see_placeholders();
+    // `dir` may have been opened before this process was shown placeholders;
+    // a handle opened now was not.
+    kind_of(&nt_open_self(dir.raw(), FILE_READ_ATTRIBUTES, 0)?)?;
     if super::volume::case_sensitive(&dir.file)? {
         return Err(WorkspaceRefusal::CaseSensitive.into_io());
     }
@@ -455,5 +510,21 @@ mod tests {
         }
         assert_eq!(kind_from(DIR, 0).unwrap(), Kind::Directory);
         assert_eq!(kind_from(0x20, 0).unwrap(), Kind::File);
+    }
+
+    /// Only a filter can set these attributes, so no test file has them.
+    #[test]
+    fn an_entry_whose_content_is_elsewhere_is_refused_without_a_tag_too() {
+        const REPARSE: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+        for recall in [0x0004_0000, 0x0040_0000] {
+            for ordinary in [0x80, FILE_ATTRIBUTE_DIRECTORY] {
+                let refused = kind_from(ordinary | recall, 0).unwrap_err();
+                let refused = refused.get_ref().unwrap();
+                assert!(refused.downcast_ref::<WorkspaceRefusal>().is_some());
+            }
+            // A link is what it names, wherever that is.
+            let link = kind_from(REPARSE | recall, 0xa000_000c).unwrap();
+            assert_eq!(link, Kind::Link);
+        }
     }
 }

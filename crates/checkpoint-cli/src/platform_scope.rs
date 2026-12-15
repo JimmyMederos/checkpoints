@@ -1,20 +1,28 @@
 //! What this build refuses because the platform's safety case is not made yet.
 //!
-//! Workspace verbs that free or replace directory trees (`ws reclaim`,
-//! `ws restore`, `ws save`, `ws new --recycle`) lean on safeguards proven on
-//! Linux only: mount and bind-mount detection, delete-through-handles with no
-//! cross-mount guarantee, the rename-into-trash and resume protocol, git state
-//! checks, the holder scan. On Windows those have not been reviewed against
-//! junctions, sharing violations, case and 8.3 aliases or reserved names, so
-//! they refuse there before they open a store, take a lock or read the tree.
+//! Workspace verbs that free or replace directory trees lean on safeguards
+//! that were first proven on Linux only: mount and bind-mount detection,
+//! delete-through-handles with no cross-mount guarantee, the
+//! rename-into-trash and resume protocol, git state checks, the holder scan.
+//! On Windows each verb runs once its own were reviewed against junctions,
+//! sharing violations, case and 8.3 aliases and reserved names. The rest
+//! refuse there before they open a store, take a lock or read the tree.
 //! Nothing is changed.
 //!
-//! What runs on Windows is the set that never deletes anything it did not
-//! make itself in the same run: a plain `ws new` (it removes only the
-//! staging it just made, a tree never placed), `ws list`, `ws status`,
-//! `ws path`, `ws release` (a registry flag) and `ws verify` (it reads the
-//! tree and syncs files; it never changes one). Everything else is refused,
-//! so a verb added later is refused on Windows until it is listed here. So
+//! What runs on Windows:
+//!
+//! - the set that never deletes anything it did not make itself in the same
+//!   run: a plain `ws new` (it removes only the staging it just made, a tree
+//!   never placed), `ws list`, `ws status`, `ws path`, `ws release` (a
+//!   registry flag) and `ws verify` (it reads the tree and syncs files; it
+//!   never changes one);
+//! - `ws reclaim <workspace>`, with `--dry-run`, `--yes` (a resume is the same
+//!   command again) and `--keep-branch`: the one that deletes a tree, after
+//!   it is saved (docs/HAZARDS.md W12). `--stale`, the flags that go with it,
+//!   and `--move-back` are refused.
+//!
+//! Everything else is refused, so a verb or a `ws reclaim` flag added later is
+//! refused on Windows until it is listed here. So
 //! are the `ws new` flags that recycle a tree, that resume or undo an
 //! interrupted run (`--continue`, `--abandon`: they remove staging found by
 //! name, and on Windows a directory's ACL is inherited, so the private
@@ -135,7 +143,13 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
 ];
 
 /// The `ws` subcommands Windows runs.
-const WINDOWS_WS_SUBCOMMANDS: &[&str] = &["new", "list", "status", "path", "release", "verify"];
+const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
+    "new", "list", "status", "path", "release", "verify", "reclaim",
+];
+
+/// The `ws reclaim` flags Windows runs, besides the common ones: an allow
+/// list, because what is not on it may choose, move or delete a tree.
+const WINDOWS_RECLAIM_FLAGS: &[&str] = &["dry-run", "yes", "keep-branch"];
 
 /// The `ws new` flags Windows refuses, each with why.
 const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[
@@ -266,6 +280,27 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 None => return Ok(()),
             }
         }
+        Some("reclaim") => {
+            let refused = parsed
+                .flags
+                .iter()
+                .map(|(flag, _)| flag.as_str())
+                .find(|flag| {
+                    !crate::help::COMMON_FLAGS.contains(flag)
+                        && *flag != "help"
+                        && !WINDOWS_RECLAIM_FLAGS.contains(flag)
+                });
+            match refused {
+                Some(flag) => (
+                    format!("`ckpt ws reclaim --{flag}`"),
+                    "only `ckpt ws reclaim <workspace>` runs there, for one workspace you name: \
+                     choosing idle workspaces, quarantine and moving a tree back are proven on \
+                     Linux only",
+                    Some(flag),
+                ),
+                None => return Ok(()),
+            }
+        }
         Some(_) => return Ok(()),
     };
     Err(refusal(
@@ -280,8 +315,9 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 "hint",
                 JsonValue::from(
                     "on Windows, `ckpt ws new` (without --recycle, --continue, --abandon or \
-                     --sync), `list`, `status`, `path` and `release` run; save and restore \
-                     the project with `ckpt save`, `ckpt load` and `ckpt restore-files`; run \
+                     --sync), `list`, `status`, `path`, `release`, `verify` and `ws reclaim \
+                     <workspace>` (with --dry-run, --yes or --keep-branch) run; save and \
+                     restore the project with `ckpt save`, `ckpt load` and `ckpt restore-files`; run \
                      the other workspace verbs on Linux",
                 ),
             ),
@@ -306,9 +342,12 @@ mod tests {
             &["ws", "adopt", "some-dir"],
             &["ws", "save", "name"],
             &["ws", "run", "name", "--", "true"],
-            &["ws", "reclaim", "name", "--yes"],
             &["ws", "reclaim", "--stale"],
+            &["ws", "reclaim", "--stale", "--yes"],
+            &["ws", "reclaim", "--stale", "--dry-run"],
+            &["ws", "reclaim", "name", "--move-back"],
             &["ws", "restore", "name"],
+            &["ws", "restore", "name", "--dry-run"],
             &["ws", "no-such-verb"],
         ] {
             let error = refuse_unsupported_verbs_on(Platform::Windows, &parsed(words)).unwrap_err();
@@ -357,10 +396,62 @@ mod tests {
         }
     }
 
+    /// Every flag `ws reclaim` takes, each alone: exactly the listed ones
+    /// and the common ones run on Windows, also one added later.
     #[test]
-    fn create_only_verbs_run_on_windows() {
+    fn only_a_plain_reclaim_of_one_workspace_runs_on_windows() {
+        let spec = crate::help::VERBS
+            .iter()
+            .find(|verb| verb.name == "ws reclaim")
+            .unwrap();
+        let mut refused = Vec::new();
+        for (left, _) in spec.flags {
+            let (name, value) = left.split_once(' ').unwrap_or((left, ""));
+            let name = name.trim_start_matches('-');
+            let mut words = vec!["ws".to_string(), "reclaim".into(), "a".into()];
+            words.push(format!("--{name}"));
+            if !value.is_empty() {
+                words.push("1h".into());
+            }
+            let answer =
+                refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
+            if crate::help::COMMON_FLAGS.contains(&name) || WINDOWS_RECLAIM_FLAGS.contains(&name) {
+                assert!(answer.is_ok(), "{name}");
+                continue;
+            }
+            let error = answer.expect_err(name);
+            assert_eq!(error.code, UNSUPPORTED_ON_PLATFORM, "{name}");
+            let what = format!("`ckpt ws reclaim --{name}`");
+            assert!(error.message.contains(&what), "{}", error.message);
+            assert_eq!(
+                error.detail.get("flag").and_then(JsonValue::as_str),
+                Some(name)
+            );
+            refused.push(name);
+        }
+        refused.sort_unstable();
+        assert_eq!(
+            refused,
+            [
+                "grace",
+                "idle",
+                "move-back",
+                "purge-only",
+                "released-only",
+                "stale",
+                "sudo-scan"
+            ]
+        );
+    }
+
+    #[test]
+    fn create_only_verbs_and_a_named_reclaim_run_on_windows() {
         for words in [
-            &["ws", "new", "agent-1"][..],
+            &["ws", "reclaim", "agent-1"][..],
+            &["ws", "reclaim", "agent-1", "--dry-run", "--json"],
+            &["ws", "reclaim", "agent-1", "--yes", "--keep-branch"],
+            &["ws", "reclaim", "agent-1", "--yes", "--store", "s"],
+            &["ws", "new", "agent-1"],
             &["ws", "new", "agent-1", "--rev", "HEAD~1", "--detach"],
             &["ws", "new", "agent-1", "--branch", "b", "--path", "p"],
             &["ws", "new", "agent-1", "--dry-run", "--json"],

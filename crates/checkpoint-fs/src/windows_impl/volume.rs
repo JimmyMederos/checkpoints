@@ -126,6 +126,7 @@ fn open_dir(path: &Path, link_itself: bool) -> io::Result<File> {
         } else {
             0
         };
+    // waits: no, it reads attributes or the access list.
     OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(SHARE_ALL)

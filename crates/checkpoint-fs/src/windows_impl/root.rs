@@ -6,6 +6,8 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
+use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -16,17 +18,26 @@ use super::{ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, SHARE_ALL};
 
 pub(super) fn open(path: &Path) -> io::Result<File> {
     // std handles long paths. A normal directory open lets Windows resolve
-    // junctions and symlinks in the user-supplied path.
-    let file = OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+    // junctions and symlinks in the user-supplied path. waits: no, it reads
+    // attributes. The path may name a file, where the right to list is the
+    // right to read, and a program with a lease on it could answer never.
+    let found = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .share_mode(SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    let attributes = file.metadata()?.file_attributes();
-    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+    if found.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
     }
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    // The same object, whatever the path names by now, as a folder to list.
+    // However long that takes: a folder can carry only a read-handle lease,
+    // and an open that shares everything breaks none (measured, tested).
+    let file = super::nt_open_self(
+        found.as_raw_handle() as HANDLE,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         validate_reparse_tag(reparse_tag(&file)?)?;
     }
     // A bind link AT the root (its virtual path is the root) is found only

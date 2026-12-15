@@ -75,7 +75,7 @@ fn read_key_file(path: &str) -> Result<Zeroizing<Vec<u8>>, CliError> {
         )
     };
     #[cfg(not(unix))]
-    let file = File::open(path)?;
+    let file = checkpoint_fs::wait_limit::bounded(|| File::open(path))?;
 
     let metadata = file.metadata()?;
     if !metadata.is_file() {

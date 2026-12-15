@@ -16,7 +16,7 @@ use crate::backend::DirHandle;
 
 #[path = "../../../tests/support/holder.rs"]
 mod holder;
-use holder::{Hold, Holder as Child, GENERIC_READ, READ_WRITE};
+use holder::{ForeignPoint, Hold, Holder as Child, GENERIC_READ, READ_WRITE};
 
 /// The child's side of [`holder`]: nothing in a normal run.
 #[test]
@@ -215,8 +215,8 @@ fn a_holder_that_moves_to_an_entry_already_asked_is_seen() {
 fn a_slow_first_look_does_not_use_up_the_wait() {
     let retry = Duration::from_millis(500);
     // Again when a virus scanner is in the way for longer than that.
-    for _ in 0..20 {
-        let scratch = Scratch::new("slow");
+    for attempt in 0..20 {
+        let scratch = Scratch::new(&format!("slow-{attempt}"));
         let file = scratch.file("held.txt");
         let child = Child::new(Hold::Open(GENERIC_READ, ALL), &file);
         let pid = child.pid;
@@ -290,6 +290,35 @@ fn a_folder_whose_name_another_one_took_is_looked_for() {
     assert_seen(outcome, child.pid, "p/moved/held.txt");
 }
 
+/// A folder asked, and then turned into a placeholder where it stands: the
+/// walk cannot list it any more, and must say so. It has the id it was asked
+/// by, so a walk that knows entries by their id alone passes it by.
+#[test]
+fn a_folder_that_becomes_a_placeholder_after_it_was_asked_is_not_passed_by() {
+    for look in [Look::Everything, Look::RemovalBlockers] {
+        let scratch = Scratch::new("turns");
+        let folder = scratch.0.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let point = Mutex::new(None);
+        let order = Mutex::new(Vec::new());
+        let me = owner::current_user().unwrap();
+        let outcome = scan_for(&me, &scratch.0, look, Duration::ZERO, |number, place| {
+            order.lock().unwrap().push(place.to_string());
+            // The first pass has listed and asked both folders, and the
+            // second has listed none: it meets the placeholder.
+            if number == 1 {
+                *point.lock().unwrap() = Some(ForeignPoint::set(&folder));
+            }
+        });
+        assert_eq!(order.into_inner().unwrap()[..3], [".", "folder", "."]);
+        let Outcome::CannotTell(why) = outcome else {
+            panic!("{look:?}: the placeholder was passed by");
+        };
+        assert_eq!((why.entries, why.sample[0].0.as_str()), (1, "folder"));
+        assert_eq!(why.sample[0].1.code, "fs/reparse-point-refused", "{why:?}");
+    }
+}
+
 /// What failed is asked again by its id, whatever else failed under the same
 /// name, and only the first few are kept by name.
 #[test]
@@ -300,7 +329,7 @@ fn every_failure_is_counted_and_asked_again() {
     assert_eq!(walk.workers, 64);
     let error = || io::Error::from_raw_os_error(5);
     let place = |name: &str| vec![OsString::from(name)];
-    assert!((0..100).all(|id| walk.claim(id)));
+    assert!((0..100).all(|id| walk.claim(id, false)));
     // One entry twice, and another one that came to have its name.
     walk.no_answer(Some(0), place("same"), error());
     walk.no_answer(Some(0), place("same"), error());
@@ -316,9 +345,9 @@ fn every_failure_is_counted_and_asked_again() {
         .map(|(at, _)| walk::shown(at))
         .collect();
     assert_eq!(shown, [".", "same", "same", "z10", "z11"]);
-    assert!((0..100).all(|id| !walk.claim(id)));
+    assert!((0..100).all(|id| !walk.claim(id, false)));
     walk.forget(&answers);
-    assert!((0..100).all(|id| walk.claim(id)));
+    assert!((0..100).all(|id| walk.claim(id, false)));
 }
 
 /// Through a share the question is answered, without the holders on this
