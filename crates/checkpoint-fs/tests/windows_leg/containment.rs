@@ -86,8 +86,9 @@ fn chmod_clears_readonly_when_it_is_the_only_attribute() {
     let tmp = TempDir::new("win-chmod");
     let path = tmp.path().join("plain");
     std::fs::write(&path, b"plain").unwrap();
+    // "Not content indexed" too: a file inherits it where the volume has it.
     let cleared = std::process::Command::new("attrib")
-        .arg("-A")
+        .args(["-A", "-I"])
         .arg(&path)
         .output()
         .unwrap();

@@ -36,11 +36,17 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
         .unwrap_or("its owner or access list changed")
         .to_string();
     let path = path.display().to_string();
+    // `--abandon` only: `--continue` cannot go on once the tree was about to
+    // be placed and is gone, and `ws restore` has none.
+    let finish = if cfg!(windows) {
+        "Look at it, then remove it yourself. Windows cannot resume or undo the command yet \
+         (`--continue` and `--abandon` run on Linux only), so the workspace name stays taken"
+    } else {
+        "Look at it, remove it yourself, then run the command again with `--abandon`"
+    };
     err.message = format!(
         "the staging folder {path} is not as private as ckpt makes it ({why}), because someone \
-         changed it or an older ckpt made it. Nothing in it was used or removed. Look at it, \
-         remove it yourself, then run the command again with `--abandon` or `--continue`, which \
-         finishes without it"
+         changed it or an older ckpt made it. Nothing in it was used or removed. {finish}"
     );
     err.detail.set("path", JsonValue::from(path));
     err

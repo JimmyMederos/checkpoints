@@ -366,6 +366,9 @@ fn ws_new_builds_the_tree_in_private_staging() {
     for path in [tree.clone(), tree.join("a.txt")] {
         let sddl = ps(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()));
         let dacl = sddl.split_once("D:").map(|(_, d)| d.to_string()).unwrap();
+        // Still protected, whatever the parent's own list holds.
+        let flags = dacl.split('(').next().unwrap();
+        assert_eq!(flags.contains('P'), path == tree, "{sddl}");
         let mut sids: Vec<&str> = dacl
             .split('(')
             .skip(1)
@@ -396,10 +399,13 @@ fn materialize_keeps_the_permissions_of_the_parent_folder() {
         .unwrap();
     assert!(granted.status.success(), "{granted:?}");
     let out = shared.join("out");
-    must_succeed(ckpt(
+    let made = must_succeed(ckpt(
         &project,
-        &["materialize", "main", out.to_str().unwrap()],
+        &["materialize", "main", out.to_str().unwrap(), "--json"],
     ));
+    // NTFS flushes directories, so the new tree is reported durable.
+    let report = parse_json(made.stdout.trim()).unwrap();
+    assert_eq!(get(&report, &["synced"]), &JsonValue::Bool(true));
     for path in [out.clone(), out.join("a.txt")] {
         let sddl = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command"])

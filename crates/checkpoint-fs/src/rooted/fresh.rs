@@ -177,7 +177,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// fsync THIS directory through the held handle, with no path resolved
     /// and no binding check: for a rename into it that has already happened
     /// and must be made durable whatever its name now is. `false` where
-    /// directories cannot be synced (Windows).
+    /// the directory cannot be synced (some volumes on Windows; NTFS can).
     pub fn sync_held_directory(&self) -> Result<bool, CheckpointError> {
         self.root
             .sync_dir()

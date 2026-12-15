@@ -185,8 +185,9 @@ than deletes:
 - a private staging folder whose owner or access list is not what ckpt gives
   one, because it was changed or an older ckpt made it
   (`fs/private-dir-changed`): nothing in it is removed, nor placed as a
-  workspace. The message gives its full path; look at it, remove it yourself,
-  then run the command again with `--abandon` or `--continue`.
+  workspace. The message gives its full path; look at it, then remove it
+  yourself. `--abandon`, which then frees the workspace's name, does not run on
+  Windows yet.
 
 Under an ignored folder, names a checkpoint path cannot hold (`CON`,
 `trail.`) are deleted by the name Windows lists.
@@ -1187,8 +1188,8 @@ rescue: there is nothing to rescue.
   reported). Nothing else changes with it. If the parent cannot be synced
   after the rename, the tree is in place but the run refuses
   `materialize/placed-not-durable` (`details.placed: true`). On Windows files
-  are flushed one by one and directories cannot be synced, so `synced` is
-  `false` there even without `--no-sync`.
+  and directories are flushed one by one; where the volume cannot flush a
+  directory (NTFS can), `synced` is `false` even without `--no-sync`.
 - **Crashes.** A run killed before the rename leaves only its
   `.ckpt-materialize-*` directory, which nothing reads; remove it. After the
   rename the whole tree is at the target (HAZARDS.md H144). `ws reclaim`

@@ -114,7 +114,7 @@ where
         if durable {
             // Without a filesystem barrier every file was synced as it was
             // written and the directories are synced here; where directories
-            // cannot be synced at all (Windows) the answer is the honest
+            // cannot be synced (some volumes on Windows) the answer is the honest
             // `false` (R5), the files having been flushed one by one.
             report.synced = if barrier {
                 tree.sync_filesystem()

@@ -327,14 +327,15 @@ mod tests {
             assert!(verdict(ME, true, Some(&changed), ME).unwrap().is_some());
         }
         // An object entry (type 5): its SID is not where a plain entry's is,
-        // so it is a change, not a list ckpt cannot read.
+        // so it is a change, not a list ckpt cannot read. (Its flags, 3, are
+        // where the SID's revision would be, which is 1.)
         let object = acl(&[
             ace(0, OI_CI, FULL_CONTROL, &ME_BYTES),
             ace(
                 5,
                 OI_CI,
                 FULL_CONTROL,
-                &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+                &[3, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
             ),
         ]);
         let why = verdict(ME, true, Some(&object), ME).unwrap().unwrap();
