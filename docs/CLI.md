@@ -56,9 +56,8 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws verify` and `ws reclaim <workspace>` (with `--dry-run`,
-`--yes` and `--keep-branch`) run; every other `ckpt ws ...` command, `ws reclaim`
-with `--stale`, `--move-back` or any other flag, and `ws new` with
+`ws release`, `ws verify` and `ws reclaim` (with every flag; `--sudo-scan`
+does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
 `--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
 lock or reads a tree. `ws new` there always checks out with git (the slower
@@ -169,7 +168,7 @@ account that signs in to the machine change and delete the workspace's files
 `save` and `diff` do not apply these rules: they read a OneDrive folder as
 any other.
 
-When ckpt deletes a workspace's files on Windows (`ws reclaim <workspace>`,
+When ckpt deletes a workspace's files on Windows (`ws reclaim`,
 and the cleanup of a failed `ws new`'s staging), it deletes read-only files and folders too, and refuses rather
 than deletes:
 
@@ -1193,6 +1192,50 @@ when the path is taken). An interrupted restore rooted in the trash tree
 blocks the move (`ws/restore-interrupted-here`), and an unreadable or
 unresolvable record gives `ws/cannot-tell`. Build output freed in quarantine
 does not come back.
+
+On Windows `--stale` and `--move-back` do the same, with these differences
+(HAZARDS.md W43 to W46):
+
+- **Idle is shown, not read from the files.** Every time of a file can be set
+  back on NTFS, so an old time proves nothing. NTFS gives each change the next
+  number of the volume's change journal, and ckpt writes down how far the
+  journal is at `ws new`, at `ws release` and at each `--stale --yes` (in
+  `workspaces/change-journal.json`). A tree is idle when its newest change time
+  is older than `--idle` and no entry has a higher number than one written down
+  that long ago (`quiet_since` in its row). `stale/recent-change` also names an
+  entry that says it is older than the journal shows. When there is nothing
+  to compare with, the row is `stale/age-unproven` (cannot tell, exit 3): the
+  first run on a store made by an older ckpt, a volume without a journal, a
+  journal that was made anew. The message says when a run can tell. `--idle 0s`
+  asks for no idle time and needs no proof.
+- **Every program counts**, one that only reads or has only mapped a file
+  included, whoever runs it: `stale/in-use` with `holders` as `ws reclaim
+  <workspace>` lists them. An entry that gives no answer is
+  `stale/use-unknown` (cannot tell) and is in `unanswered`. `--sudo-scan` (and
+  `CKPT_SUDO_SCAN`) does nothing, and the flag says so.
+- **The same is asked again** right before the tree is moved and once it is in
+  the trash area. If a program came in between, the tree is moved back
+  (`ws/stale-in-use`); if it was changed in between, `ws/stale-changed`.
+- **A workspace with named data streams is never taken** (`ws/named-streams`;
+  the `Zone.Identifier` mark of a download does not count). No checkpoint holds
+  them, and nobody reads a plan before a stale run. Take it by its name, where
+  the plan counts them. A stream that is added later sends the tree back
+  (`ws/streams-changed`), or holds it once it is in quarantine. One added after
+  the very last look is deleted and counted (`named_streams_deleted` and
+  `named_streams_deleted_at_least` in the action).
+- **A purge that cannot be sure waits**: with an entry that gives no answer, or
+  a program whose owner is another account or not known, the tree stays in
+  quarantine, whole, and the next run looks again. A program of yours in it
+  holds it, as on Linux.
+- **The 120 seconds** that a command waits for programs which do not let go are
+  for all its workspaces together. Once they are used up it begins no other
+  workspace, and the action says so (`ws/cannot-tell`).
+- **A recorded `ws run` session** cannot be judged on Windows:
+  `stale/session-unknown`, never ended.
+- **`--move-back`** looks at the path first, and names the programs when
+  Windows refuses the move (`ws/in-use`, nothing changed). A run that was
+  stopped after the move is finished by running it again. If the Git lock could
+  not be removed, `note` gives the command that does.
 
 Exit 0, or 3 when any row or action is `cannot_tell`, a registry file is
 damaged, or an interrupted restore blocks a quarantine or purge
