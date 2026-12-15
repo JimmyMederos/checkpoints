@@ -239,7 +239,15 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         // Another lock is never removed here, and none is offered for
         // removal: a lock usually means the tree is on removable media or a
         // disk not mounted (review round 7, finding 4).
-        let reason = crate::restore::git::lock_reason_of(admin).unwrap_or_default();
+        let Some(reason) = crate::restore::git::lock_reason_of(admin) else {
+            return finished(
+                cleanup,
+                "skipped",
+                "the registration is locked, and its `locked` file could not be read; it is \
+                 left alone"
+                    .to_string(),
+            );
+        };
         let whose = if crate::restore::git::is_ckpt_lock(&reason) {
             if cfg!(windows) {
                 "by an unfinished `ckpt ws new` (`ckpt ws list` shows it), which Windows cannot \

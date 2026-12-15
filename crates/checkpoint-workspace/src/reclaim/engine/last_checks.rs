@@ -110,6 +110,9 @@ impl Run<'_> {
     /// or the last record). Where there are no streams it is not written, but
     /// by a stale reclaim, which nobody watches.
     pub(super) fn streams_deleting(&self) -> Result<(), CheckpointError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         let told = self.current().reclaim.and_then(|info| info.streams);
         let silent = |told: &StreamRecord| {
             told.entries == 0 && !told.deleting && self.stale.is_none() && !self.unattended

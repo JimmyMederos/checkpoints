@@ -35,6 +35,12 @@
 - **Windows: a path with a `"` in it is refused** (`cli/usage`). Windows
   PowerShell 5.1 makes one of `--root='C:\a b\'`, and the options after it
   became part of the path.
+- **`ws new` refuses when a Git worktree registration cannot be read**
+  (`ws/cannot-tell`, exit 3): its file is there, and permissions or a program
+  that holds it keep ckpt out. It was taken for no registration, and the path
+  could be registered twice.
+- **Windows: a session recorded on Linux is reported as unknown** by `ws list`
+  and `ws release --undo`, as on macOS, and no `systemctl` is looked for.
 - **Windows: `ws new` builds the tree in private staging** (HAZARDS W28). The
   staging folder is owned by you and open to you and the system only from the
   moment it is created, whatever the parent folder lets others do; the placed

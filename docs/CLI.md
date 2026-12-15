@@ -1092,7 +1092,7 @@ On macOS, release and undo write only the APFS store's workspace registry.
 Git worktree locks stay in place. macOS cannot establish whether an imported
 systemd session ended, so undo keeps the session and sets its `keep` field.
 The JSON listing and undo receipt report `session_state: "unknown"` when
-such a session is present.
+such a session is present. Windows says the same of such a session.
 
 `ckpt ws reclaim --stale --dry-run` judges every registered workspace and
 writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,

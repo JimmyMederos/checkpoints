@@ -169,7 +169,7 @@ pub(crate) const TAKES_VALUE: [&str; 24] = [
 ];
 
 /// Those of them that are a folder or a file.
-const PATHS: [&str; 5] = ["store", "root", "to", "path", "key-file"];
+const PATHS: [&str; 6] = ["store", "root", "to", "into", "path", "key-file"];
 
 /// No Windows path holds a `"`, but Windows PowerShell passes one: of `'C:\a
 /// b\'` it makes `"C:\a b\"`, where the `\` takes the end of the quotes away,
@@ -529,6 +529,7 @@ mod tests {
         for (flag, argv) in [
             ("root", &["load", "x", "--root=C:\\a b\" --dry-run"][..]),
             ("root", &["load", "x", "--root", "C:\\a b\""]),
+            ("into", &["prove", "--into=C:\\a b\" --no-tree"]),
             (
                 "store",
                 &[

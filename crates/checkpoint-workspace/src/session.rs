@@ -52,14 +52,24 @@ fn runner_alive(runner: &str) -> bool {
         .is_some_and(|now| now == runner)
 }
 
+/// This system, when it has no systemd: a record from Linux may still name a
+/// session, and nothing here can tell its state.
+pub const NO_SESSIONS_ON: Option<&str> = if cfg!(target_os = "linux") {
+    None
+} else if cfg!(target_os = "macos") {
+    Some("macOS")
+} else {
+    Some("Windows")
+};
+
 /// The session's state: in session while the `ckpt ws run` that started it
 /// lives (from before its scope exists until its command returns), and
 /// after that while its scope holds a process.
 pub fn session_state(session: &Session) -> ScopeState {
-    if cfg!(target_os = "macos") {
-        return ScopeState::CannotTell(
-            "macOS cannot establish whether a systemd session ended".into(),
-        );
+    if let Some(os) = NO_SESSIONS_ON {
+        return ScopeState::CannotTell(format!(
+            "{os} cannot establish whether a systemd session ended"
+        ));
     }
     if session.runner.as_deref().is_some_and(runner_alive) {
         return ScopeState::Running { processes: 1 };
@@ -345,6 +355,23 @@ mod tests {
             "{a}"
         );
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn only_linux_is_asked_about_a_session() {
+        let session = Session {
+            unit: "ckpt-ws-test-never-created.scope".into(),
+            started_at: "now".into(),
+            runner: Some("1:1".into()),
+            keep: false,
+        };
+        assert_eq!(NO_SESSIONS_ON.is_none(), cfg!(target_os = "linux"));
+        if let Some(os) = NO_SESSIONS_ON {
+            let ScopeState::CannotTell(why) = session_state(&session) else {
+                panic!("{os} told the state of a session");
+            };
+            assert!(why.starts_with(os), "{why}");
+        }
     }
 
     // Process identities come from /proc.

@@ -872,6 +872,41 @@ fn review_r5_explicit_path_attaches_to_a_stale_registration() {
     assert_eq!(w.git(&at, &["status", "--porcelain"]), "");
 }
 
+/// A registration whose `gitdir` is there and cannot be read may be the one
+/// at the new path: it was taken for none, and the path was registered twice.
+#[test]
+fn a_registration_that_cannot_be_read_refuses_and_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = World::new("unread-registration");
+    let proj = w.proj();
+    let at = w.base.join("wt");
+    let path = at.to_str().unwrap();
+    w.git(&proj, &["worktree", "add", "-q", path, "-b", "old"]);
+    fs::remove_dir_all(&at).unwrap();
+    let gitdir = proj.join(".git/worktrees/wt/gitdir");
+    let mode = |bits| fs::set_permissions(&gitdir, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o000);
+    if fs::read(&gitdir).is_ok() {
+        return; // root reads it all the same
+    }
+    let out = w.ckpt(&["ws", "new", "agent", "--path", path]);
+    mode(0o644);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        (out.code, out.code_word().as_str()),
+        (3, "ws/cannot-tell"),
+        "{said}"
+    );
+    assert!(
+        said.contains("worktrees/wt/gitdir cannot be read"),
+        "{said}"
+    );
+    assert!(!at.exists());
+    assert_eq!(w.git(&proj, &["branch", "--list", "agent"]), "");
+    let again = w.ckpt(&["ws", "new", "agent", "--path", path]);
+    assert_eq!(again.code_word(), "ws/new-target-registered");
+}
+
 /// R6 (wording, `prune`): a stale (unlocked) registration where the new
 /// tree is to go. The refusal said `git worktree prune` drops it. `prune`
 /// drops EVERY registration whose tree is not there right now, not only

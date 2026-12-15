@@ -35,7 +35,8 @@ fn a_program_that_only_keeps_the_tree_from_moving_is_named() {
         let row = holder_row(get(&refusal, &["details"]), program.pid);
         assert_eq!(text(row, &["how"]), how, "{held}");
         assert_eq!(text(row, &["path"]), path, "{held}");
-        assert_eq!(get(row, &["mine"]), &JsonValue::Bool(true), "{held}");
+        // Windows does not always say whose program it is (`null`).
+        assert_ne!(get(row, &["mine"]), &JsonValue::Bool(false), "{held}");
         let message = text(&refusal, &["message"]);
         assert!(
             message.contains(&format!("(pid {})", program.pid))
