@@ -65,7 +65,7 @@ enum Kind {
 }
 
 /// The attributes and reparse tag of the entry `file` is open on.
-fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
+pub(super) fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO {
         FileAttributes: 0,
         ReparseTag: 0,
@@ -146,6 +146,12 @@ fn mark_deleted(file: &File) -> io::Result<()> {
 /// unnamed one and `Zone.Identifier` (which the browser that downloaded a
 /// file adds). A directory or file without any answers none.
 pub(super) fn named_streams(file: &File) -> io::Result<Vec<String>> {
+    Ok(unsaved(stream_names(file)?))
+}
+
+/// Every data stream of the entry `file` is open on, the unnamed one
+/// included, each as the kernel spells it (`:name:$DATA`).
+pub(super) fn stream_names(file: &File) -> io::Result<Vec<Vec<u16>>> {
     let mut buffer = vec![0u64; 512];
     loop {
         // Safety: `buffer` is a live, 8-aligned allocation of the size passed.
@@ -181,7 +187,7 @@ pub(super) fn named_streams(file: &File) -> io::Result<Vec<String>> {
 
 /// FILE_STREAM_INFO records: NextEntryOffset (u32), StreamNameLength (u32,
 /// bytes), StreamSize (i64), StreamAllocationSize (i64), StreamName (UTF-16).
-fn parse_streams(bytes: &[u8]) -> io::Result<Vec<String>> {
+fn parse_streams(bytes: &[u8]) -> io::Result<Vec<Vec<u16>>> {
     let malformed = || io::Error::new(io::ErrorKind::InvalidData, "malformed stream information");
     let mut out = Vec::new();
     let mut at = 0usize;
@@ -207,15 +213,21 @@ fn parse_streams(bytes: &[u8]) -> io::Result<Vec<String>> {
             .iter()
             .map(|pair| u16::from_le_bytes(*pair))
             .collect();
-        let name = String::from_utf16_lossy(&units);
-        if !is_unsaved_stream_exempt(&name) {
-            out.push(name);
-        }
+        out.push(units);
         if next == 0 {
             return Ok(out);
         }
         at = at.checked_add(next).ok_or_else(malformed)?;
     }
+}
+
+/// The streams a removal loses that no checkpoint holds.
+fn unsaved(streams: Vec<Vec<u16>>) -> Vec<String> {
+    streams
+        .iter()
+        .map(|units| String::from_utf16_lossy(units))
+        .filter(|name| !is_unsaved_stream_exempt(name))
+        .collect()
 }
 
 /// The unnamed data stream (`::$DATA`) is the file's content; the
@@ -385,7 +397,9 @@ mod tests {
         bytes.extend(a);
         bytes.extend(b);
         bytes.extend(third);
-        assert_eq!(parse_streams(&bytes).unwrap(), vec![":side:$DATA"]);
+        let streams = parse_streams(&bytes).unwrap();
+        assert_eq!(streams.len(), 3);
+        assert_eq!(unsaved(streams), vec![":side:$DATA"]);
     }
 
     #[test]

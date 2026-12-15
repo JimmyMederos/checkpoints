@@ -110,7 +110,7 @@ pub fn windows_uptime_ms() -> u64 {
 }
 
 /// FILETIME ticks (100 ns) between 1601-01-01 and 1970-01-01.
-const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+pub(super) const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 
 /// When this boot started, as the kernel keeps it
 /// (`SystemTimeOfDayInformation.BootTime`): FILETIME ticks, 100 ns since
