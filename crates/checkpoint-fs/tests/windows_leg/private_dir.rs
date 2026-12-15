@@ -16,9 +16,15 @@ fn powershell(script: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// The user SID of this process, as `whoami` says.
+/// This process's user as the system spells it in SDDL: the SID, or its
+/// two-letter alias where it has one (the built-in Administrator, which the
+/// hosted runner runs as, is `LA`).
 fn my_sid() -> String {
-    powershell("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
+    powershell(
+        "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+         (New-Object System.Security.AccessControl.RawSecurityDescriptor('O:' + $me))\
+         .GetSddlForm('Owner').Substring(2)",
+    )
 }
 
 /// The owner and the access list of `path` in SDDL (`O:` and `D:` parts).

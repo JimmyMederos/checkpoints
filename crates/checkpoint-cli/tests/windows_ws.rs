@@ -319,7 +319,14 @@ fn ws_new_builds_the_tree_in_private_staging() {
         assert!(out.status.success(), "{script}: {out:?}");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
-    let me = ps("[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value".into());
+    // As the system spells it in SDDL: the SID, or its alias where it has one
+    // (the built-in Administrator, the hosted runner's user, is `LA`).
+    let me = ps(
+        "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+         (New-Object System.Security.AccessControl.RawSecurityDescriptor('O:' + $me))\
+         .GetSddlForm('Owner').Substring(2)"
+            .into(),
+    );
     // (path, the access list's flags, each entry's flags)
     for (path, protected, entry_flags) in [
         (tree.clone(), true, "OICI"),
