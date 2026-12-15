@@ -891,6 +891,21 @@ pub fn test_gc_receipt_limit() -> Option<usize> {
     None
 }
 
+/// Test-only limit on how long a Windows file system call may wait for
+/// another program (`CHECKPOINT_TEST_WAIT_LIMIT_MS`, gated behind
+/// `CHECKPOINT_ALLOW_TEST_HOOKS=1`). Compiled only under `test-seams`.
+pub fn test_wait_limit_ms() -> Option<u64> {
+    #[cfg(feature = "test-seams")]
+    {
+        if std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_some_and(|gate| gate == "1") {
+            return std::env::var("CHECKPOINT_TEST_WAIT_LIMIT_MS")
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+        }
+    }
+    None
+}
+
 /// Test-only boot-id override (`CHECKPOINT_TEST_BOOT_ID`, gated behind
 /// `CHECKPOINT_ALLOW_CRASH_POINTS=1`). Compiled only under `test-seams`.
 pub fn test_boot_id() -> Option<String> {

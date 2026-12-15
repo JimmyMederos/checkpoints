@@ -111,3 +111,25 @@ impl WorkspaceRefusal {
         std::io::Error::other(self)
     }
 }
+
+/// A DISTINGUISHED marker error type for a file system call that waited for
+/// another program longer than it may ([`crate::wait_limit`]) and was ended:
+/// what it was to do has not happened. The error layer maps it to
+/// `fs/held-open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldUp {
+    /// How long it waited.
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for HeldUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Windows waited {:.1} s for another program to let go of it, and the program did not answer",
+            self.waited.as_secs_f64()
+        )
+    }
+}
+
+impl std::error::Error for HeldUp {}

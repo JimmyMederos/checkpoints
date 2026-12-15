@@ -157,16 +157,22 @@ struct Queue {
     running: usize,
 }
 
+/// An entry as it was asked: its id, and whether it was a reparse point.
+type Asked = (u64, bool);
+
 /// One look at the tree. A new one has asked nothing.
 pub(super) struct Walk<'a> {
     root: &'a WinDir,
     look: Look,
     pub(super) workers: usize,
     hook: &'a Hook<'a>,
-    /// The files asked, by id: a file that moves, or has two names, is asked
-    /// once. A thread claims an id before it asks, so two never open the same
-    /// file against each other in the removal check.
-    asked: Mutex<HashSet<u64>>,
+    /// What was asked, by id and by whether it was a reparse point then: a
+    /// file that moves, or has two names, is asked once. A thread claims an
+    /// entry before it asks, so two never open the same file against each
+    /// other in the removal check. An entry that became a reparse point since
+    /// (same id) is another one: a folder that turned into a placeholder holds
+    /// entries the walk cannot list any more, and has to be refused.
+    asked: Mutex<HashSet<Asked>>,
     found: Mutex<BTreeMap<u64, Found>>,
     failed: Mutex<Failures>,
     /// This pass met something no earlier one asked, or that changed under it.
@@ -233,7 +239,8 @@ impl<'a> Walk<'a> {
         let mut asked = lock(&self.asked);
         let found = answers.found.iter().map(|entry| &entry.id);
         for id in found.chain(&answers.failed.ids) {
-            asked.remove(id);
+            asked.remove(&(*id, false));
+            asked.remove(&(*id, true));
         }
     }
 
@@ -318,7 +325,7 @@ impl<'a> Walk<'a> {
             // Another directory has the name; the one listed may be elsewhere.
             self.changed();
         }
-        if self.claim(id) {
+        if self.claim(id, false) {
             match self.ask_directory(&dir) {
                 Ok(users) => self.record(&place, true, id, users),
                 Err(e) => self.no_answer(Some(id), place.clone(), e),
@@ -335,10 +342,13 @@ impl<'a> Walk<'a> {
         let node = Arc::new(Node { dir, place });
         let job = |(entry, id): (crate::DirEntryInfo, u64)| match entry.kind {
             EntryKind::Dir => Some(Job::Directory(node.clone(), entry.name, id)),
-            kind => self.claim(id).then(|| {
-                let (name, reparse) = (entry.name, kind == EntryKind::Symlink);
-                Job::Entry(node.clone(), Listed { name, id, reparse })
-            }),
+            kind => {
+                let reparse = kind == EntryKind::Symlink;
+                self.claim(id, reparse).then(|| {
+                    let name = entry.name;
+                    Job::Entry(node.clone(), Listed { name, id, reparse })
+                })
+            }
         };
         entries.into_iter().filter_map(job).collect()
     }
@@ -359,8 +369,8 @@ impl<'a> Walk<'a> {
         if self.look == Look::RemovalBlockers && !entry.reparse {
             match removal_opens(&parent.dir, name).and_then(|file| reference(&file)) {
                 Ok(id) if id == listed => return,
-                Ok(_) => return self.replaced(listed),
-                Err(e) if is_gone(&e) => return self.replaced(listed),
+                Ok(_) => return self.replaced(entry),
+                Err(e) if is_gone(&e) => return self.replaced(entry),
                 Err(e) => refused = Some(e),
             }
         }
@@ -368,11 +378,13 @@ impl<'a> Walk<'a> {
             .and_then(|file| Ok((reference(&file)?, workspace::attribute_tag(&file)?, file)));
         let (id, (attributes, tag), file) = match opened {
             Ok(opened) => opened,
-            Err(e) if is_gone(&e) => return self.replaced(listed),
+            Err(e) if is_gone(&e) => return self.replaced(entry),
             Err(e) => return self.no_answer(Some(listed), parent.child(name), e),
         };
-        if id != listed {
-            return self.replaced(listed);
+        // Another entry has the name, or this one became (or is no longer) a
+        // reparse point since it was listed: the next listing says which.
+        if id != listed || (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0) != entry.reparse {
+            return self.replaced(entry);
         }
         let place = parent.child(name);
         let mut users = users_of(&file);
@@ -385,31 +397,30 @@ impl<'a> Walk<'a> {
                 users.failed.get_or_insert(refused);
             }
         }
-        self.record(&place, false, id, users);
+        // A link to a folder is a directory to the program that holds it.
+        let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        self.record(&place, directory, id, users);
         // A folder under a reparse point that is not a link (a cloud or other
         // placeholder) holds entries the walk does not open.
-        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-            && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            && !is_name_surrogate(tag)
-        {
+        if directory && entry.reparse && !is_name_surrogate(tag) {
             let why = WorkspaceRefusal::ReparseTag(tag).into_io();
             self.no_answer(Some(id), place, why);
         }
     }
 
-    /// Is `id` this thread's to ask?
-    pub(super) fn claim(&self, id: u64) -> bool {
-        let new = lock(&self.asked).insert(id);
+    /// Is the entry `id`, a reparse point or not, this thread's to ask?
+    pub(super) fn claim(&self, id: u64, reparse: bool) -> bool {
+        let new = lock(&self.asked).insert((id, reparse));
         if new {
             self.changed();
         }
         new
     }
 
-    /// The name no longer holds the file `listed`: nothing was asked, and the
-    /// file may be elsewhere in the tree.
-    fn replaced(&self, listed: u64) {
-        lock(&self.asked).remove(&listed);
+    /// The name no longer holds the entry `listed` as it was listed: nothing
+    /// was asked, and it may be elsewhere in the tree, or be something else.
+    fn replaced(&self, listed: &Listed) {
+        lock(&self.asked).remove(&(listed.id, listed.reparse));
         self.changed();
     }
 

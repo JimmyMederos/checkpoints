@@ -97,6 +97,8 @@ pub(super) fn probe_replace(dir: &WinDir, name: &OsStr) -> io::Result<Option<Rep
         // ERROR_SHARING_VIOLATION: another handle without FILE_SHARE_DELETE
         // or FILE_SHARE_WRITE, or a mapped image.
         Err(e) if e.raw_os_error() == Some(32) => Ok(Some(ReplaceProbe::HeldOpen)),
+        // A program that never answers the system holds it all the same.
+        Err(e) if crate::wait_limit::is_held_up(&e) => Ok(Some(ReplaceProbe::HeldOpen)),
         // ERROR_ACCESS_DENIED.
         Err(e) if e.raw_os_error() == Some(5) => Ok(Some(ReplaceProbe::Denied)),
         Err(e) => Err(e),

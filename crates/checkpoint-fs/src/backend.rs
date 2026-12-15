@@ -927,7 +927,7 @@ pub struct Unlinked {
 }
 
 mod markers;
-pub use markers::{NameCrossing, PlatformGap, WorkspaceRefusal};
+pub use markers::{HeldUp, NameCrossing, PlatformGap, WorkspaceRefusal};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_nofollow_or_dir(e: &io::Error) -> bool {

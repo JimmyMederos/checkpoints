@@ -19,7 +19,7 @@ use checkpoint_fs::{HeldAs, HolderAnswer, HolderOptions, RemovalCheck, Unanswere
 #[path = "support/holder.rs"]
 mod holder;
 mod support;
-use holder::{foreign_reparse_point, Hold, Holder, GENERIC_READ, READ_WRITE};
+use holder::{Break, ForeignPoint, Hold, Holder, Lease, GENERIC_READ, READ_WRITE};
 use support::bindlink::bind_or_skip;
 use support::TempDir;
 
@@ -580,9 +580,9 @@ fn a_folder_that_is_a_foreign_reparse_point_cannot_be_told() {
     let tree = Tree::new("holders-placeholder");
     let folder = tree.at("sub/deep");
     let hidden = Holder::new(Hold::Open(READ_WRITE, 3), &folder.join("file.txt"));
-    foreign_reparse_point(&folder, true);
+    let point = ForeignPoint::set(&folder);
     let why = cannot_tell(&tree.root);
-    foreign_reparse_point(&folder, false);
+    drop(point);
     assert_eq!((why.entries, why.sample[0].0.as_str()), (1, "sub/deep"));
     assert_eq!(why.sample[0].1.code, "fs/reparse-point-refused", "{why:?}");
     tree.row(hidden, HeldAs::File, "sub/deep/file.txt", true);
@@ -590,9 +590,32 @@ fn a_folder_that_is_a_foreign_reparse_point_cannot_be_told() {
     // A file that is one hides nothing: it is asked as itself.
     let file = tree.at("sub/placeholder.bin");
     std::fs::write(&file, b"").unwrap();
-    foreign_reparse_point(&file, true);
+    let point = ForeignPoint::set(&file);
     tree.assert_free();
-    std::fs::remove_file(&file).unwrap();
+    drop(point);
+}
+
+/// A program that holds a link to a folder holds a directory.
+#[test]
+fn a_held_folder_link_is_reported_as_a_directory() {
+    let tree = Tree::new("holders-held-link");
+    let outside = tree.tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let junction = tree.at("junction");
+    run(
+        "cmd",
+        &[
+            OsStr::new("/C"),
+            OsStr::new("mklink"),
+            OsStr::new("/J"),
+            junction.as_os_str(),
+            outside.as_os_str(),
+        ],
+    );
+    let holder = Holder::new(Hold::OpenLink, &junction);
+    tree.assert_held(holder.pid, HeldAs::Directory, "junction");
+    holder.release();
+    std::fs::remove_dir(&junction).unwrap();
 }
 
 /// One file under two names is one entry, whichever name it was opened by,
@@ -696,8 +719,8 @@ fn a_refused_open_that_no_process_explains_is_not_clear() {
 fn a_program_that_never_answers_an_oplock_break_does_not_hang_the_scan() {
     let tree = Tree::new("holders-oplock");
     let path = "sub/b.txt";
-    for writer in [true, false] {
-        let holder = Holder::new(Hold::Oplock { writer }, &tree.at(path));
+    for lease in [Lease::Batch, Lease::Filter] {
+        let holder = Holder::new(Hold::Lease(lease, Break::Ignored), &tree.at(path));
         let pid = holder.pid;
         let (tell, told) = std::sync::mpsc::channel();
         let root = tree.root.clone();
@@ -712,7 +735,7 @@ fn a_program_that_never_answers_an_oplock_break_does_not_hang_the_scan() {
                 tree.assert_seen(&full, pid, HeldAs::File, path);
                 tree.assert_seen(&removal, pid, HeldAs::File, path);
             }
-            other => panic!("writer={writer}: the holder was not seen: {other:?}"),
+            other => panic!("{lease:?}: the holder was not seen: {other:?}"),
         }
         tree.assert_free();
     }

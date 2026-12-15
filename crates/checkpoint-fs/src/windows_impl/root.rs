@@ -17,11 +17,13 @@ use super::{ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, SHARE_ALL};
 pub(super) fn open(path: &Path) -> io::Result<File> {
     // std handles long paths. A normal directory open lets Windows resolve
     // junctions and symlinks in the user-supplied path.
-    let file = OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-        .share_mode(SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
+    let file = super::bounded(|| {
+        OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    })?;
     let attributes = file.metadata()?.file_attributes();
     if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));

@@ -38,6 +38,7 @@ pub mod ntfs;
 pub mod path;
 pub mod process;
 pub mod rooted;
+pub mod wait_limit;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),

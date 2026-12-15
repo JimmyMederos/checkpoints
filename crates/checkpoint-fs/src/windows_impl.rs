@@ -103,7 +103,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_WRITE_ATTRIBUTES, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
@@ -143,6 +143,8 @@ mod root;
 mod sync_roots;
 #[path = "windows_impl/volume.rs"]
 mod volume;
+#[path = "windows_impl/wait_limit.rs"]
+mod wait_limit;
 #[path = "windows_impl/workspace.rs"]
 mod workspace;
 pub use facts::{NtfsFacts, UsnJournal};
@@ -154,6 +156,7 @@ pub use process::{
     windows_uptime_ms, ProcessProbe,
 };
 pub use volume::{volume_facts, workspace_admission, Unadmitted, VolumeFacts};
+pub(crate) use wait_limit::{bounded, set_wait_limits};
 
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // Safety: all fields allow zero, even for partial results, and the caller holds the handle.
@@ -510,7 +513,7 @@ fn nt_open_unchecked_with(
     // the callee; sizes follow the NT API contract.
     let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
     let mut handle: HANDLE = ptr::null_mut();
-    let status = unsafe {
+    let mut open = || unsafe {
         NtCreateFile(
             &mut handle,
             access,
@@ -528,9 +531,19 @@ fn nt_open_unchecked_with(
             0,
         )
     };
-    if status < 0 {
-        return Err(nt_err(status));
-    }
+    // An open for anything but attributes breaks another program's oplock,
+    // and waits for that program (measured): bound the wait.
+    const WAITS_FOR_NOBODY: FILE_ACCESS_RIGHTS =
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    let mut answered = || match open() {
+        status if status < 0 => Err(nt_err(status)),
+        status => Ok(status),
+    };
+    let status = if access & !WAITS_FOR_NOBODY == 0 {
+        answered()?
+    } else {
+        bounded(answered)?
+    };
     // Safety: success means `handle` is a valid open handle whose ownership
     // transfers to the File.
     let file = unsafe { File::from_raw_handle(handle) };
