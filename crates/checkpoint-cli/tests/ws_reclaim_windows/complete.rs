@@ -70,31 +70,35 @@ fn the_files_come_back_with_the_command_the_output_gives() {
     // As the person fills it in, between the quotes that are there.
     let filled = target.to_str().unwrap().replace('\'', "''");
     assert!(command.contains("'<empty dir>'"), "{command}");
-    // In cmd.exe, which knows no single quotes, it fails and changes nothing
-    // (docs/CLI.md says so).
-    let in_cmd = {
-        use std::os::windows::process::CommandExt;
-        let line = command
-            .replacen("ckpt", &format!("\"{}\"", ws_sandbox::BIN), 1)
-            .replace("<empty dir>", &filled)
-            .replace("--dry-run", "--yes");
-        Command::new("cmd")
-            .raw_arg(format!("/d /s /c \"{line}\""))
-            .current_dir(&w.sb.0)
-            .env_remove("CHECKPOINT_ENV_KEY")
-            .output()
-            .unwrap()
-    };
-    assert!(!in_cmd.status.success(), "{in_cmd:?}");
-    assert!(everything(&target).is_empty(), "cmd wrote something");
-    let pasted = |command: &str| {
+    // It is for PowerShell alone, and says so right beside it.
+    assert!(
+        out.stdout
+            .contains(&format!("`{command}` in PowerShell (never in cmd.exe)")),
+        "{}",
+        out.stdout
+    );
+    let pasted_as = |command: &str, filled: &str| {
         let ckpt = format!("& '{}'", ws_sandbox::BIN.replace('\'', "''"));
         let command = command
             .replacen("ckpt", &ckpt, 1)
-            .replace("<empty dir>", &filled);
+            .replace("<empty dir>", filled);
         // From another folder than the project's: the command names the store.
         powershell(&w.sb.0, &format!("{command}; exit $LASTEXITCODE"))
     };
+    let pasted = |command: &str| pasted_as(command, &filled);
+    // Completion ends a folder with a `\`, and PowerShell 5.1 then passes the
+    // rest of the line as part of the path: refused, whatever comes after it.
+    for rest in ["--dry-run", "--yes"] {
+        let command = command.replace("--dry-run", rest);
+        let out = pasted_as(&command, &format!("{filled}\\"));
+        assert_eq!(out.code, 2, "{command}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("without the last \\"),
+            "{command}: {}",
+            out.stderr
+        );
+        assert!(everything(&target).is_empty(), "{command} wrote something");
+    }
     let preview = pasted(command);
     assert_eq!(
         preview.code, 0,
@@ -294,7 +298,8 @@ fn a_stream_added_to_a_stopped_reclaim_is_told_before_it_goes_on() {
     }
     w.finishes(&before);
 
-    // With the streams it was told of, one that had begun just goes on.
+    // With the streams it was told of, one that had begun just goes on, and
+    // does not claim to know what the killed run deleted.
     let w = World::new("complete-stopped-told");
     // Whichever file went first, it had one.
     for (path, entry) in everything(&w.tree) {
@@ -303,9 +308,87 @@ fn a_stream_added_to_a_stopped_reclaim_is_told_before_it_goes_on() {
         }
     }
     let before = everything(&w.tree);
+    let files = before.values().filter(|entry| entry.0 == "file").count() as i64;
     w.killed("ws-reclaim:mid-delete");
     assert!(everything(&w.trashed()).len() < before.len());
+    let out = w.reclaim(&["--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let done = json(&out);
+    let count = ws_sandbox::int(&done, &["named_streams_deleted"]);
+    assert!((1..files).contains(&count), "{count} of {files}");
+    let least = get(&done, &["named_streams_deleted_at_least"]);
+    assert_eq!(least, &JsonValue::Bool(true));
+    let note = text(&done, &["note"]);
+    assert!(
+        note.contains(&format!("at least {count} entr")) && note.contains("before the delete, "),
+        "{note}"
+    );
+    w.rescue_holds(&before);
+}
+
+/// One has gone with its file, and another came on a file that is left: as
+/// many as were told, or fewer, and still not the ones that were told.
+#[test]
+fn a_stream_added_after_the_delete_began_is_told_before_it_goes_on() {
+    let w = World::new("complete-swapped-stream");
+    for (path, entry) in everything(&w.tree) {
+        if entry.0 == "file" {
+            std::fs::write(w.at(&format!("{path}:old")), "mine\n").unwrap();
+        }
+    }
+    let before = everything(&w.tree);
+    w.killed("ws-reclaim:mid-delete");
+    let left = everything(&w.trashed());
+    let mut files = left.iter().filter(|(_, entry)| entry.0 == "file");
+    let (path, _) = files.next().unwrap();
+    std::fs::remove_file(w.trashed().join(format!("{path}:old"))).unwrap();
+    add_stream(&w.trashed().join(path));
+    let left = everything(&w.trashed());
+    let out = w.reclaim(&["--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let refusal = json(&out);
+    assert_eq!(text(&refusal, &["code"]), STREAMS_CHANGED);
+    let trashed = w.trashed();
+    let message = text(&refusal, &["message"]);
+    assert!(message.contains(trashed.to_str().unwrap()), "{message}");
+    same(&everything(&trashed), &left);
+    assert!(trashed.join(format!("{path}:late")).exists());
     w.finishes(&before);
+}
+
+/// A run that a program stopped says how many it had deleted, so the one that
+/// finishes gives the number of both.
+#[test]
+fn the_count_of_streams_goes_on_after_a_run_that_stopped() {
+    let w = World::new("complete-summed");
+    super::in_use::dll(&w.at("build/lib.dll"));
+    for (path, entry) in everything(&w.tree) {
+        if entry.0 == "file" {
+            std::fs::write(w.at(&format!("{path}:old")), "mine\n").unwrap();
+        }
+    }
+    let before = everything(&w.tree);
+    let files = before.values().filter(|entry| entry.0 == "file").count() as i64;
+    let mut program = None;
+    let out = w.paused("ws-reclaim:deleting-recorded-before-delete", &[], || {
+        let lib = w.trashed().join("build/lib.dll");
+        program = Some(super::holder::Holder::new(super::holder::Hold::Load, &lib));
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let left = everything(&w.trashed());
+    let left = left.values().filter(|entry| entry.0 == "file").count() as i64;
+    let record = w.sb.record(&w.id);
+    let counted = ws_sandbox::int(&record, &["reclaim", "streams", "deleted"]);
+    assert_eq!(counted, files - left);
+    program.unwrap().release();
+    let out = w.reclaim(&["--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let done = json(&out);
+    let count = ws_sandbox::int(&done, &["named_streams_deleted"]);
+    assert_eq!(count, files, "{}", out.stdout);
+    let least = get(&done, &["named_streams_deleted_at_least"]);
+    assert_eq!(least, &JsonValue::Bool(false));
+    w.rescue_holds(&before);
 }
 
 /// Who may use `path`, as SIDs.
@@ -314,7 +397,7 @@ fn allowed(path: &Path) -> Vec<String> {
         "(Get-Acl -LiteralPath '{}').GetAccessRules($true, $true, \
          [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {{ \
          \"$($_.AccessControlType) $($_.IdentityReference.Value)\" }}",
-        path.display()
+        path.to_str().unwrap().replace('\'', "''")
     );
     let out = powershell(path, &script);
     assert_eq!(out.code, 0, "{}", out.stderr);
@@ -357,6 +440,8 @@ fn an_older_workspace_goes_through_a_private_trash() {
     seen.sort();
     let mut mine = mine.to_vec();
     mine.sort();
+    // Run as SYSTEM, they are one.
+    mine.dedup();
     assert_eq!(seen, mine);
     assert_eq!(w.state(), "reclaimed");
     assert!(!w.tree.exists() && !w.trash().exists());

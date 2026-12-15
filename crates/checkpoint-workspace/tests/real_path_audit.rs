@@ -78,7 +78,7 @@ fn raw_compare(code: &str) -> bool {
 
 /// The unexplained raw calls in `text`, as line numbers.
 fn unexplained(text: &str) -> Vec<usize> {
-    unexplained_lines(text, &["real-path:"], |code| {
+    unexplained_lines(text, &["real-path:"], None, |code| {
         raw_call(code) || raw_compare(code)
     })
 }

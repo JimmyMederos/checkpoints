@@ -122,6 +122,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs) -> Result<i32, CliError> {
         .root
         .join(REGISTRY_DIR)
         .join(format!(".{unit}.started"));
+    // waits: no, `ws run` is refused on Windows.
     let _ = std::fs::remove_file(&started);
     sweep_start_markers(&opened.root);
     // Probe and launch systemd-run from the same directory, so relative
@@ -153,6 +154,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs) -> Result<i32, CliError> {
     let status = loop {
         if !began && std::fs::symlink_metadata(&started).is_ok() {
             began = true;
+            // waits: no, `ws run` is refused on Windows.
             let _ = std::fs::remove_file(&started);
         }
         if let Some(status) = child.try_wait().map_err(|err| {
@@ -162,6 +164,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs) -> Result<i32, CliError> {
         })? {
             if !began && std::fs::symlink_metadata(&started).is_ok() {
                 began = true;
+                // waits: no, `ws run` is refused on Windows.
                 let _ = std::fs::remove_file(&started);
             }
             break status;
@@ -301,6 +304,7 @@ fn sweep_start_markers(store: &Path) {
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > Duration::from_secs(60 * 60));
         if old {
+            // waits: no, `ws run` is refused on Windows.
             let _ = std::fs::remove_file(entry.path());
         }
     }

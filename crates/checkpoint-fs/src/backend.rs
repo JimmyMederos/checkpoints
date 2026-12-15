@@ -811,8 +811,7 @@ pub trait DirHandle: Sized {
         self.remove_file(name).map(|()| Unlinked::default())
     }
 
-    /// [`Self::remove_opened_file`] for a workspace removal (see
-    /// [`Self::remove_file_for_workspace`]).
+    /// [`Self::remove_opened_file`], as [`Self::remove_file_for_workspace`].
     fn remove_opened_file_for_workspace(
         &self,
         name: &OsStr,
@@ -822,12 +821,15 @@ pub trait DirHandle: Sized {
             .map(|()| Unlinked::default())
     }
 
-    /// [`Self::remove_dir`] for a workspace removal (see
-    /// [`Self::remove_file_for_workspace`]): a read-only empty directory
-    /// goes too.
+    /// [`Self::remove_dir`] for a workspace removal, as
+    /// [`Self::remove_file_for_workspace`]: a read-only one goes too.
     fn remove_dir_for_workspace(&self, name: &OsStr) -> io::Result<Unlinked> {
         self.remove_dir(name).map(|()| Unlinked::default())
     }
+
+    /// Called before a workspace removal opens anything: Windows has this
+    /// process shown cloud placeholders, as any handle opened later sees them.
+    fn begin_workspace_removal(&self) {}
 
     /// May a workspace removal empty THIS directory? Windows refuses a
     /// case-sensitive directory and one carrying a reparse point that is not

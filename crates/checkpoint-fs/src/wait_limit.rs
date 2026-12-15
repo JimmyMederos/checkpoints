@@ -20,6 +20,10 @@
 //!   160. Waits that were answered cost nothing. After that nothing waits any
 //!   more: an open that another program would have to allow is refused at
 //!   once, and a call that cannot be made without the risk is not made.
+//! - A quarter of one wait, 10 seconds, is kept back for the step that leaves
+//!   things whole ([`with_reserve`]): the rename back of what was moved, and the
+//!   placing of a new file whose old one has gone. All of those together get it
+//!   once, so the totals are 130 and 170 at the very most.
 //! - Until then a later wait gets its 40 seconds too: that one program did
 //!   not answer says nothing about the next one, which a virus scanner or a
 //!   share may hold for ten.
@@ -84,9 +88,15 @@ impl Account {
         self.spent.iter().map(|(from, to)| *to - *from).sum()
     }
 
-    /// How long the next wait may be; `None` when none may.
-    pub(crate) fn next(&self) -> Option<Duration> {
-        let left = self.limits.all.saturating_sub(self.total());
+    /// How long the next wait may be; `None` when none may. `reserve`: what
+    /// is kept back counts too.
+    pub(crate) fn next(&self, reserve: bool) -> Option<Duration> {
+        let kept = if reserve {
+            self.limits.one / 4
+        } else {
+            Duration::ZERO
+        };
+        let left = (self.limits.all + kept).saturating_sub(self.total());
         (!left.is_zero()).then(|| left.min(self.limits.one))
     }
 
@@ -114,6 +124,16 @@ impl Account {
 pub fn bounded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     #[cfg(windows)]
     return crate::backend::windows_impl::bounded(call);
+    #[cfg(not(windows))]
+    call()
+}
+
+/// Run `call`, a step that leaves things whole after another one failed or
+/// before anything else can: it may still wait when the command otherwise may
+/// not, for what is kept back for that (see the module's documentation).
+pub fn with_reserve<T>(call: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    return crate::backend::windows_impl::with_reserve(call);
     #[cfg(not(windows))]
     call()
 }
@@ -202,27 +222,41 @@ mod tests {
 
     #[test]
     fn one_wait_that_ran_out_does_not_shorten_the_next() {
-        assert_eq!(account(&[]).next(), Some(40 * SECOND));
-        assert_eq!(account(&[(0, 40)]).next(), Some(40 * SECOND));
-        assert_eq!(account(&[(0, 40), (50, 90)]).next(), Some(40 * SECOND));
+        assert_eq!(account(&[]).next(false), Some(40 * SECOND));
+        assert_eq!(account(&[(0, 40)]).next(false), Some(40 * SECOND));
+        assert_eq!(account(&[(0, 40), (50, 90)]).next(false), Some(40 * SECOND));
     }
 
     #[test]
     fn all_the_waits_together_have_a_fixed_bound() {
-        assert_eq!(account(&[(0, 40), (50, 90), (90, 120)]).next(), {
+        assert_eq!(account(&[(0, 40), (50, 90), (90, 120)]).next(false), {
             Some(10 * SECOND)
         });
-        assert_eq!(account(&[(0, 40), (50, 90), (90, 130)]).next(), None);
+        assert_eq!(account(&[(0, 40), (50, 90), (90, 130)]).next(false), None);
         // A thousand files, one after another.
         let start = Instant::now();
         let mut account = Account::new(Limits::COMMAND);
         let mut now = start;
         for _ in 0..1000 {
-            let Some(wait) = account.next() else { continue };
+            let Some(wait) = account.next(false) else {
+                continue;
+            };
             account.ran_out(now, now + wait);
             now += wait;
         }
         assert_eq!(now - start, 120 * SECOND);
+    }
+
+    #[test]
+    fn what_is_kept_back_is_there_once() {
+        let spent = account(&[(0, 40), (50, 90), (90, 130)]);
+        assert_eq!((spent.next(false), spent.next(true)), {
+            (None, Some(10 * SECOND))
+        });
+        let gone = account(&[(0, 40), (50, 90), (90, 130), (130, 140)]);
+        assert_eq!(gone.next(true), None);
+        // And no one wait is longer for it.
+        assert_eq!(account(&[]).next(true), Some(40 * SECOND));
     }
 
     #[test]

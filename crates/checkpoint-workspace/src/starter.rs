@@ -132,11 +132,13 @@ pub fn write_starter(root: &Path) -> Starter {
         return Starter::NothingDetected;
     }
     let body = render(&detected);
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)
-        .and_then(|mut file| file.write_all(body.as_bytes()));
+    let created = checkpoint_fs::wait_limit::bounded(|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+    })
+    .and_then(|mut file| file.write_all(body.as_bytes()));
     match created {
         Ok(()) => Starter::Written {
             path: target,

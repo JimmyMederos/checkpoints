@@ -209,7 +209,7 @@ pub use backend::windows_impl::{
     windows_boot_time, windows_boot_time_ms, windows_machine_guid, windows_uptime_ms,
     workspace_admission as windows_workspace_admission, HeldAs, Holder, HolderAnswer,
     HolderOptions, NtfsFacts, ProcessProbe, RemovalCheck, TreeSurvey, Unadmitted, Unanswered,
-    UsnJournal, VolumeFacts,
+    UsnJournal, VolumeFacts, STREAM_MARKS,
 };
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).

@@ -2,6 +2,7 @@
 //! is named when the delete stops all the same (Windows; elsewhere there is
 //! nothing to look at).
 
+use super::super::delete::REFUSED_AS_IT_IS;
 use super::super::tree_checks::NamedStreams;
 use super::*;
 
@@ -40,12 +41,8 @@ impl Run<'_> {
     }
 
     /// Are the named data streams in the tree the ones the user was told of
-    /// when they said yes? No checkpoint holds them, so a new one is not
-    /// deleted without a word.
-    ///
-    /// While nothing is deleted they must be the same. Once files have gone,
-    /// fewer are to be expected and no more is asked than that there are not
-    /// more of them: what was deleted is counted in the report.
+    /// when they said yes ([`StreamRecord::allows`])? No checkpoint holds
+    /// them, so a new one is not deleted without a word.
     fn streams_as_told(
         &mut self,
         trash: &Trash,
@@ -55,37 +52,32 @@ impl Run<'_> {
         let Some(sentence) = found.sentence() else {
             return Ok(());
         };
+        let found = found.told();
         let info = self.current().reclaim;
-        let told = info.as_ref().and_then(|info| info.streams.clone());
-        let began = info.is_some_and(|info| info.delete_started);
-        let as_told = match &told {
-            Some(told) if began => {
-                let entries = told.split(':').next().and_then(|n| n.parse::<u64>().ok());
-                entries.is_some_and(|entries| found.entries <= entries)
-            }
-            Some(told) => *told == found.told(),
-            None => false,
-        };
-        if as_told {
+        let began = info.as_ref().is_some_and(|info| info.delete_started);
+        let told = info.and_then(|info| info.streams).unwrap_or_default();
+        if told.allows(&found, began) {
             return Ok(());
         }
-        let why =
-            format!("named data streams were added or changed since the plan: now {sentence}");
+        let cannot_tell = began && (told.marks.is_none() || found.marks.is_none());
+        let why = if cannot_tell {
+            format!(
+                "there are too many named data streams to tell whether one was added since the \
+                 delete began: now {sentence}"
+            )
+        } else {
+            format!("named data streams were added or changed since the plan: now {sentence}")
+        };
         if !deleting {
             let why = format!("{why}. Copy what you need of them, or run it again to accept that");
             return Err(self.undo_rename_as(trash, &why, "ws/streams-changed"));
         }
         // It cannot go back, and nothing but this message can tell the user.
         // So it counts as told, and the next run goes on.
-        let (op, told) = (self.op.clone(), found.told());
-        self.registry
-            .update("ws-reclaim", &self.record.workspace_id, |r| {
-                if let Some(info) = r.reclaim.as_mut().filter(|info| info.op == op) {
-                    info.streams = Some(told.clone());
-                    info.add_note(&sentence);
-                }
-                Ok(())
-            })?;
+        self.streams_update(|info| {
+            info.streams.get_or_insert_default().tell(found.clone());
+            info.add_note(&sentence);
+        })?;
         Err(self.stopped(
             format!(
                 "{why}. They are at {}: copy what you need of them first",
@@ -95,8 +87,56 @@ impl Run<'_> {
         ))
     }
 
-    /// The delete stopped at something a program may explain.
-    pub(super) fn delete_failed(&self, trash: &Trash, why: &str) -> CheckpointError {
+    /// Nothing but the record tells a later run what this one deleted, so it
+    /// says that a delete begins, and how it ended ([`Self::streams_deleted`],
+    /// or the last record). Where there are no streams it is not written.
+    pub(super) fn streams_deleting(&self) -> Result<(), CheckpointError> {
+        let told = self.current().reclaim.and_then(|info| info.streams);
+        if told.is_none_or(|told| told.entries == 0) {
+            return Ok(());
+        }
+        self.streams_update(|info| {
+            if let Some(streams) = info.streams.as_mut() {
+                streams.begin();
+            }
+        })
+    }
+
+    /// The delete stopped after `entries` with streams had gone. If this
+    /// cannot be written, the record says that a run did not tell.
+    pub(super) fn streams_deleted(&self, entries: u64) {
+        let streams = self.current().reclaim.and_then(|info| info.streams);
+        if streams.is_some_and(|streams| streams.deleting || entries > 0) {
+            let _ = self.streams_update(|info| {
+                if let Some(streams) = info.streams.as_mut() {
+                    streams.end(Some(entries));
+                }
+            });
+        }
+    }
+
+    fn streams_update(&self, change: impl Fn(&mut ReclaimInfo)) -> Result<(), CheckpointError> {
+        self.registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut().filter(|info| info.op == self.op) {
+                    change(info);
+                }
+                Ok(())
+            })
+            .map(drop)
+    }
+
+    /// The delete stopped at `err`, which a program may explain. What ckpt
+    /// itself refuses to delete is no program's doing, so none is looked for.
+    pub(super) fn delete_failed(
+        &self,
+        trash: &Trash,
+        why: &str,
+        err: &CheckpointError,
+    ) -> CheckpointError {
+        if REFUSED_AS_IT_IS.contains(&err.code) {
+            return self.stopped(why, "ws/delete-failed");
+        }
         let Some(who) = tree_checks::who_stopped_the_delete(&trash.path) else {
             return self.stopped(why, "ws/delete-failed");
         };

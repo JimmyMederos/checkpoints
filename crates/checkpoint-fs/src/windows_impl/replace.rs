@@ -49,6 +49,7 @@ use super::{
     ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, SHARE_ALL, STATUS_FILE_IS_A_DIRECTORY,
 };
 use crate::backend::{file_id, DirHandle, FileId, ReplaceVerified, SharingConflict, SyncVerified};
+use crate::wait_limit::with_reserve;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
@@ -192,7 +193,7 @@ pub(super) fn replace_verified(
             }
         }
         Err(e) => {
-            let _ = rename_handle(&target, dest_dir, to, false);
+            let _ = with_reserve(|| rename_handle(&target, dest_dir, to, false));
             Err(e)
         }
     }

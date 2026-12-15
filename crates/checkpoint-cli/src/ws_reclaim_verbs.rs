@@ -896,7 +896,7 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
         }
         STATE_RECLAIMING => Some(format!(
             "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
-            record.name
+            reclaim::advised_word(&record.name)
         )),
         STATE_RECYCLING => {
             let info = record.recycle.as_ref();
@@ -949,8 +949,8 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
             let head = record.rescue_head.as_deref().unwrap_or("none");
             let back = if cfg!(windows) {
                 format!(
-                    "`ckpt restore-files {head} --root=<empty dir> --accept-different-root \
-                     --dry-run` shows how its files come back"
+                    "`ckpt restore-files {head} --root='<empty dir>' --accept-different-root \
+                     --dry-run` in PowerShell shows how its files come back"
                 )
             } else {
                 format!(

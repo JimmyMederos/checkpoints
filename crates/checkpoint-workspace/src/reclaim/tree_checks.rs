@@ -23,7 +23,11 @@
 //! `ws/cannot-tell`, and refuses. On Linux and macOS every function here does
 //! what the engine did without it.
 
+use std::collections::BTreeSet;
+
 use checkpoint_format::{JsonObject, JsonValue};
+
+use crate::registry::StreamRecord;
 
 #[cfg(not(windows))]
 #[path = "tree_checks/elsewhere.rs"]
@@ -80,6 +84,8 @@ pub struct NamedStreams {
     pub sample: Vec<(String, Vec<String>)>,
     /// All of them, to compare with another look ([`NamedStreams::told`]).
     pub seen: [u64; 4],
+    /// One mark for each; `None`: there are too many to keep.
+    pub marks: Option<BTreeSet<u64>>,
 }
 
 /// What [`plan_checks`] found.
@@ -152,9 +158,14 @@ impl InUse {
 impl NamedStreams {
     /// What the record keeps of them, so that a later look can be compared
     /// with what the user was told.
-    pub(super) fn told(&self) -> String {
+    pub(super) fn told(&self) -> StreamRecord {
         let [a, b, c, d] = self.seen;
-        format!("{}:{a:016x}{b:016x}{c:016x}{d:016x}", self.entries)
+        StreamRecord {
+            entries: self.entries,
+            seen: format!("{a:016x}{b:016x}{c:016x}{d:016x}"),
+            marks: self.marks.clone(),
+            ..StreamRecord::default()
+        }
     }
 
     pub fn to_json(&self) -> JsonValue {

@@ -129,9 +129,9 @@ pub use time::{iso_ms_utc, iso_utc_parts, parse_iso_ms_utc};
 pub use value::{ApiNumber, JsonObject, JsonValue};
 
 /// Quote an argument for the shell a person pastes a printed command into: a
-/// POSIX shell, and on Windows PowerShell. `cmd.exe` has no quoting that takes
-/// every path, and knows no single quotes: there the command fails, or names a
-/// path that does not exist, and changes nothing (docs/CLI.md).
+/// POSIX shell, and on Windows PowerShell. Never for `cmd.exe`: it has no
+/// quoting that takes every path, and ignores single quotes, so that what
+/// follows an `&` in a path runs as a command (docs/CLI.md).
 pub fn shell_quote(text: &str) -> String {
     if cfg!(windows) {
         powershell_quote(text)

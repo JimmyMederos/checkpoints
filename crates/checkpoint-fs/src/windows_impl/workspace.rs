@@ -315,9 +315,9 @@ pub(super) fn remove_file(dir: &WinDir, name: &OsStr) -> io::Result<Unlinked> {
 
 /// The workspace form of `remove_opened_file`: `opened` came from
 /// `open_file_for_removal` (writers already kept out) or
-/// `open_entry_for_removal` (a link). Its kind is read again from it.
+/// `open_entry_for_removal` (a link), both after `begin_workspace_removal`.
+/// Its kind is read again from it.
 pub(super) fn remove_opened_file(opened: &File) -> io::Result<Unlinked> {
-    see_placeholders();
     unlink(opened, kind_of(opened)?)
 }
 
@@ -368,7 +368,9 @@ fn remove_dir_if(
 /// cloud folder), or compares names exactly.
 pub(super) fn check_dir(dir: &WinDir) -> io::Result<()> {
     see_placeholders();
-    kind_of(&dir.file)?;
+    // `dir` may have been opened before this process was shown placeholders;
+    // a handle opened now was not.
+    kind_of(&nt_open_self(dir.raw(), FILE_READ_ATTRIBUTES, 0)?)?;
     if super::volume::case_sensitive(&dir.file)? {
         return Err(WorkspaceRefusal::CaseSensitive.into_io());
     }
@@ -381,9 +383,6 @@ pub(super) fn check_dir(dir: &WinDir) -> io::Result<()> {
 /// every ancestor's attributes exactly as `ws new` asks it.
 pub(super) fn check_root(dir: &WinDir) -> io::Result<()> {
     check_dir(dir)?;
-    // `dir` may have been opened before this process was shown placeholders;
-    // a handle opened now was not.
-    kind_of(&nt_open_self(dir.raw(), FILE_READ_ATTRIBUTES, 0)?)?;
     let volume = super::volume::volume_facts(&dir.file)?;
     if let Some(why) = super::volume::unsupported_volume(&volume) {
         return Err(WorkspaceRefusal::Volume(why).into_io());

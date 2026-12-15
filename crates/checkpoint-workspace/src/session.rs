@@ -186,6 +186,7 @@ fn ask_scope(unit: &str, gone: &mut bool) -> ScopeState {
         ));
     }
     judge(&String::from_utf8_lossy(&out.stdout), |group| {
+        // waits: no, not Windows: there is no systemd to have answered.
         std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.procs"))
             .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count() as u64)
             .map_err(|err| {

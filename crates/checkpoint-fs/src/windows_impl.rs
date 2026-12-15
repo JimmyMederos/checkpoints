@@ -156,9 +156,9 @@ pub use process::{
     windows_uptime_ms, ProcessProbe,
 };
 pub(crate) use survey::survey;
-pub use survey::TreeSurvey;
+pub use survey::{TreeSurvey, STREAM_MARKS};
 pub use volume::{volume_facts, workspace_admission, Unadmitted, VolumeFacts};
-pub(crate) use wait_limit::{bounded, charge_wait, next_wait, within_limits};
+pub(crate) use wait_limit::{bounded, charge_wait, next_wait, with_reserve, within_limits};
 
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // Safety: all fields allow zero, even for partial results, and the caller holds the handle.
@@ -438,8 +438,8 @@ fn nt_open_shared(
 
 /// Open the directory `root` ITSELF, as a fresh handle with its own cursor
 /// (an empty `ObjectName` relative to a handle names that handle's object).
-/// The only caller is the listing; no entry point that takes a name from a
-/// caller can reach this (see [`check_component`]).
+/// No entry point that takes a name from a caller can reach this (see
+/// [`check_component`]).
 fn nt_open_self(root: HANDLE, access: FILE_ACCESS_RIGHTS, options: u32) -> io::Result<File> {
     nt_open_unchecked(
         root,
@@ -795,6 +795,10 @@ impl DirHandle for WinDir {
 
     fn remove_dir_for_workspace(&self, name: &OsStr) -> io::Result<crate::backend::Unlinked> {
         workspace::remove_dir(self, name)
+    }
+
+    fn begin_workspace_removal(&self) {
+        workspace::see_placeholders();
     }
 
     fn check_workspace_dir(&self) -> io::Result<()> {

@@ -103,12 +103,13 @@ pub(crate) fn quarantine_lock(
 ) -> Result<(), String> {
     let admin = proven_entry(cleanup)?;
     let reason = lock_reason(workspace_id, op);
-    // waits: no, nobody has a lease on a file that is not there yet.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(admin.join("locked"))
-    {
+    // It may be there, with a lease on it: `create_new` waits for that too.
+    match checkpoint_fs::wait_limit::bounded(|| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(admin.join("locked"))
+    }) {
         Ok(mut file) => {
             use std::io::Write as _;
             file.write_all(reason.as_bytes())

@@ -14,6 +14,17 @@ pub(crate) fn quoted(text: &str) -> String {
     checkpoint_format::shell_quote(text)
 }
 
+/// `name` in a command given as advice: on Windows quoted when PowerShell
+/// would not take it as it is; elsewhere as it has always been printed.
+pub fn word(name: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if cfg!(windows) && !name.chars().all(plain) {
+        quoted(name)
+    } else {
+        name.to_string()
+    }
+}
+
 /// `text` as [`move_back`] takes it where it has always been quoted: for a
 /// POSIX shell here, by `move_back` itself on Windows.
 pub(super) fn posix(text: &str) -> String {
@@ -140,6 +151,8 @@ mod tests {
     #[test]
     fn windows_is_told_powershell_commands_and_no_verb_it_refuses() {
         assert_eq!(quoted(r"C:\it's"), r"'C:\it''s'");
+        assert_eq!(word("agent-5.x_y"), "agent-5.x_y");
+        assert_eq!(word("O'Brien & x"), "'O''Brien & x'");
         let all = [
             move_back(r"C:\a b", r"C:\c"),
             remove_folder(r"C:\a b"),
@@ -167,6 +180,7 @@ mod tests {
     #[test]
     fn the_other_platforms_keep_their_words() {
         assert_eq!(move_back("/t/x", "/w"), "mv /t/x /w");
+        assert_eq!(word("my tree"), "my tree");
         assert_eq!(remove_folder("/a b"), "rm -rf -- '/a b'");
         assert_eq!(remove_empty_folder("/a'b"), r"rmdir -- '/a'\''b'");
         assert_eq!(

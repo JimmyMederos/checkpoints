@@ -352,6 +352,7 @@ pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> O
 pub(super) fn replace_index(admin: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let lock = admin.join("index.lock");
+    // waits: no, `ws new --recycle` is refused on Windows.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -359,9 +360,11 @@ pub(super) fn replace_index(admin: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = written {
+        // waits: no, `ws new --recycle` is refused on Windows.
         let _ = std::fs::remove_file(&lock);
         return Err(err);
     }
+    // waits: no, `ws new --recycle` is refused on Windows.
     std::fs::rename(&lock, admin.join("index"))?;
     sync_path(admin)
 }
@@ -400,6 +403,7 @@ pub(super) fn sync_path(path: &Path) -> std::io::Result<()> {
             .sync_all()
     }
     #[cfg(not(windows))]
+    // waits: no, not Windows.
     std::fs::File::open(path)?.sync_all()
 }
 

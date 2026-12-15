@@ -12,11 +12,12 @@
 //! (measured: the delete of a file under a read-handle lease, the rename of a
 //! tree with one anywhere beneath it), and have no such question.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
@@ -46,6 +47,10 @@ thread_local! {
     static THREAD: io::Result<Arc<OwnedHandle>> = this_thread();
     /// The account of the innermost [`within_limits`] on this thread.
     static OWN: RefCell<Option<Shared>> = const { RefCell::new(None) };
+    /// Inside [`answer_now`]: an open is the plain one, and only that.
+    static PLAIN: Cell<bool> = const { Cell::new(false) };
+    /// Inside [`with_reserve`].
+    static RESERVE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A thread that is inside [`bounded`].
@@ -179,7 +184,24 @@ pub(crate) fn within_limits<T>(limits: Limits, call: impl FnOnce() -> T) -> T {
 
 /// The longest wait that may begin now; `None`: none may.
 pub(crate) fn next_wait() -> Option<Duration> {
-    lock(&account()).next()
+    lock(&account()).next(RESERVE.get())
+}
+
+/// `call` with `flag` set, however it ends.
+fn flagged<T>(flag: &'static LocalKey<Cell<bool>>, call: impl FnOnce() -> T) -> T {
+    struct Before(&'static LocalKey<Cell<bool>>, bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _before = Before(flag, flag.replace(true));
+    call()
+}
+
+/// See [`crate::wait_limit::with_reserve`].
+pub(crate) fn with_reserve<T>(call: impl FnOnce() -> T) -> T {
+    flagged(&RESERVE, call)
 }
 
 /// A wait that began at `from` was given up at `to`.
@@ -291,6 +313,9 @@ pub(crate) fn bounded<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<T> 
 /// (measured: no hint of one comes with it). The plain open tells the two
 /// apart: it waits only for a lease.
 pub(super) fn open<T>(open: impl Fn(bool) -> io::Result<T>) -> io::Result<T> {
+    if PLAIN.get() {
+        return open(false);
+    }
     let first = open(true);
     let asked = match &first {
         Err(e) if e.raw_os_error() == Some(BREAK_IN_PROGRESS) => true,
@@ -311,8 +336,10 @@ fn is_not_waited(error: &io::Error) -> bool {
 
 /// What the plain open `call` would do: its answer, or `None` when it does
 /// not come at once because it waits for another program, who was asked.
+/// `call` is that one open and nothing else, which could be what is slow.
+/// Whether the command may still wait does not matter: this is no wait.
 pub(super) fn answer_now<T>(call: impl FnOnce() -> io::Result<T>) -> io::Result<Option<T>> {
-    match at_most(A_MOMENT, call)? {
+    match flagged(&PLAIN, || at_most(A_MOMENT, call))? {
         (_, Some(_)) => Ok(None),
         (answer, None) => answer.map(Some),
     }

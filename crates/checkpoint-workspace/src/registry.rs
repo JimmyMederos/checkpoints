@@ -83,8 +83,10 @@ mod reclaim_lock;
 mod records;
 mod release;
 mod state;
+mod streams;
 
 pub use state::RecordState;
+pub use streams::StreamRecord;
 
 use records::*;
 
@@ -600,9 +602,9 @@ pub struct ReclaimInfo {
     pub bytes_freed: Option<u64>,
     pub vcs_cleanup: Option<VcsCleanup>,
     pub note: Option<String>,
-    /// The named data streams the user was told go with the tree: how many
-    /// entries carry any, and a digest of all (Windows; `None` elsewhere).
-    pub streams: Option<String>,
+    /// The named data streams the user was told go with the tree, and how
+    /// many were deleted (Windows; `None` elsewhere).
+    pub streams: Option<StreamRecord>,
     /// Set for a stale reclaim, BEFORE the tree moves: when its quarantine
     /// ends. A run that resumes this reclaim finishes the quarantine and
     /// never deletes before this time (`None` for an ordinary reclaim).

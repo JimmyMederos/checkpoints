@@ -56,7 +56,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
-pub use advice::elsewhere_only;
+pub use advice::{elsewhere_only, word as advised_word};
 pub use engine::{
     execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
 };

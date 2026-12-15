@@ -303,11 +303,20 @@ fn a_placeholder_that_comes_after_the_last_look_stays_and_stops_the_run() {
             "" => w.trashed(),
             late => w.trashed().join(late),
         };
+        let mut reader = None;
         let out = w.paused(BEFORE_DELETE, &env, || {
             run("attrib", &[&"+O", &place()]);
+            // One that is in nobody's way, and is not the reason either.
+            let reads = Hold::Open(GENERIC_READ, 7);
+            reader = (late == "notes/todo.md").then(|| Holder::new(reads, &place()));
         });
+        drop(reader);
         assert_eq!(out.code, 1, "{late}: {}{}", out.stdout, out.stderr);
-        let message = text(&json(&out), &["message"]).to_string();
+        let refusal = json(&out);
+        let details = get(&refusal, &["details"]).as_object();
+        let named = details.and_then(|details| details.get("holders"));
+        assert!(named.is_none(), "{late}: {}", out.stdout);
+        let message = text(&refusal, &["message"]).to_string();
         assert!(
             message.contains("content is not on this disk"),
             "{late}: {message}"

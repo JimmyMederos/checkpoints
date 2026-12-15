@@ -8,6 +8,7 @@
 //! It opens each for its attributes only, so it disturbs no program and reads
 //! no file.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,9 @@ use crate::path::validate_rel_path;
 
 /// The most entries of a kind that are kept by name.
 const SAMPLES: usize = 5;
+
+/// The most streams of a tree that are kept one by one.
+pub const STREAM_MARKS: usize = 1000;
 
 /// Some of a tree's entries: how many, and the first few by path.
 #[derive(Debug)]
@@ -69,6 +73,10 @@ pub struct TreeSurvey {
     /// Two surveys that saw the same streams on the same paths have the same
     /// one, in whatever order they went: the sum of one digest for each.
     pub streams_seen: [u64; 4],
+    /// The first word of each of those digests, to tell whether another look
+    /// saw a stream that this one did not. With more than [`STREAM_MARKS`]
+    /// there are too many, and this is not all of them.
+    pub stream_marks: BTreeSet<u64>,
 }
 
 struct Node {
@@ -206,8 +214,12 @@ impl Survey<'_> {
             for stream in &streams {
                 // No path and no stream name holds a `:`.
                 let digest = checkpoint_format::Sha256::digest(format!("{path}:{stream}"));
-                for (sum, word) in found.streams_seen.iter_mut().zip(digest.as_chunks::<8>().0) {
+                let words = digest.as_chunks::<8>().0;
+                for (sum, word) in found.streams_seen.iter_mut().zip(words) {
                     *sum = sum.wrapping_add(u64::from_le_bytes(*word));
+                }
+                if found.stream_marks.len() <= STREAM_MARKS {
+                    found.stream_marks.insert(u64::from_le_bytes(words[0]));
                 }
             }
             found.streams.add(path, streams);

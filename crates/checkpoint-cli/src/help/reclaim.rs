@@ -44,8 +44,8 @@ case-sensitive folder or a bind link in it. Named data streams (alternate
 data) are not saved; the plan counts them.
 
 The files come back with `ckpt restore-files <rescue head> --root=<empty
-dir> --accept-different-root`, which the output prints. `ws restore`,
---stale and --move-back do not run on Windows yet."
+dir> --accept-different-root`, which the output prints for PowerShell. `ws
+restore`, --stale and --move-back do not run on Windows yet."
 } else {
     "\
 Deletes a workspace's whole tree. First its project data is saved on the

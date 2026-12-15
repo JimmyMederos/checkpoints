@@ -6,42 +6,27 @@
 //!
 //! The scan reads lines, not Rust: it is a tripwire for the usual spellings,
 //! not a proof. Test modules and files are skipped (see `source_audit`), and
-//! so is what never runs on Windows ([`NOT_ON_WINDOWS`]).
+//! so is what Windows does not compile ([`NOT_ON_WINDOWS`]). A call that only
+//! a verb refused on Windows makes says so where it is, so that moving or
+//! sharing the code shows the claim.
 
 use std::path::Path;
 
 mod source_audit;
 use source_audit::{rust_files, unexplained_lines};
 
-/// Below `crates/`: files and folders whose direct opens Windows never makes.
-/// One that begins to run there comes off this list.
+/// Below `crates/`: what Windows does not compile, whole files only.
 const NOT_ON_WINDOWS: &[(&str, &str)] = &[
-    ("checkpoint-holder-scan/", "reads /proc, Linux only"),
+    (
+        "checkpoint-holder-scan/",
+        "what reads /proc is compiled on Linux only",
+    ),
     ("checkpoint-fs/src/cap_impl.rs", "the Linux backend"),
     ("checkpoint-fs/src/std_impl.rs", "the Unix backend"),
-    ("checkpoint-fs/src/mounts.rs", "reads /proc"),
-    ("checkpoint-workspace/src/activity.rs", "reads /proc"),
-    ("checkpoint-workspace/src/session.rs", "reads /proc"),
-    (
-        "checkpoint-workspace/src/recycle/",
-        "`ws new --recycle` is refused on Windows",
-    ),
-    (
-        "checkpoint-workspace/src/restore/",
-        "`ws restore` is refused on Windows",
-    ),
-    (
-        "checkpoint-workspace/src/starter.rs",
-        "`ws run` is refused on Windows",
-    ),
-    (
-        "checkpoint-cli/src/ws_stale_verbs/",
-        "`ws reclaim --stale` is refused on Windows",
-    ),
-    ("checkpoint-store/src/lock/owner.rs", "reads /proc and /etc"),
-    ("checkpoint-cli/src/discover.rs", "reads the passwd file"),
 ];
-const REASONS: &[&str] = &["waits:", "wait_limit::bounded(", "/proc/", "cfg(unix)"];
+const REASONS: &[&str] = &["waits:", "/proc/", "cfg(unix)"];
+/// A call whose arguments may open what they like.
+const BOUNDED: &str = "wait_limit::bounded(";
 
 /// A direct open, delete or rename, however `fs` and `File` are imported.
 fn direct_open(code: &str) -> bool {
@@ -72,7 +57,7 @@ fn direct_open(code: &str) -> bool {
 }
 
 fn unexplained(text: &str) -> Vec<usize> {
-    unexplained_lines(text, REASONS, direct_open)
+    unexplained_lines(text, REASONS, Some(BOUNDED), direct_open)
 }
 
 #[test]
@@ -125,9 +110,18 @@ fn the_audit_sees_a_direct_open_and_accepts_a_reason() {
     ] {
         assert_eq!(unexplained(raw), vec![1], "{raw}");
     }
+    // What is bounded or explained is that call, not the one after it.
+    for (second, line) in [
+        ("wait_limit::bounded(|| fs::read(a))?;\nfs::read(b)?;", 2),
+        ("wait_limit::bounded(|| fs::read(a))?; fs::read(b)?;", 1),
+        ("// waits: no\nfs::read(a)?;\nfs::read(b)?;", 3),
+        ("// waits: no\nfs::read(a)?;\nlet b = 1;\nfs::read(b)?;", 4),
+    ] {
+        assert_eq!(unexplained(second), vec![line], "{second}");
+    }
     for fine in [
         "wait_limit::bounded(|| std::fs::read(path))?",
-        "checkpoint_fs::wait_limit::bounded(|| {\n    std::fs::OpenOptions::new()\n",
+        "checkpoint_fs::wait_limit::bounded(|| {\n    fs::OpenOptions::new()\n})",
         "// waits: no, attributes only\nlet f = File::open(p)?;",
         "rustix::fs::open(p)",
         "std::fs::read_dir(p)",

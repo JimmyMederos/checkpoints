@@ -214,10 +214,18 @@ Under an ignored folder, names a checkpoint path cannot hold (`CON`,
 - **Named data streams are not saved.** The plan says how many files and
   folders carry one, and which first (`named_streams` in `--json`; the
   `Zone.Identifier` mark of a download is not counted), before `--yes` deletes
-  them. Streams that were added or changed after the plan refuse
-  (`ws/streams-changed`, exit 1) with the tree moved back; run it again to
-  accept them. The result says how many files and folders with streams were
-  deleted (`named_streams_deleted`).
+  them. Streams that were added after the plan refuse (`ws/streams-changed`,
+  exit 1), so that none is deleted that you were not told of. While nothing
+  has been deleted the tree is moved back, and any change counts. Once the
+  delete has begun (a run that was stopped and is run again) the tree stays in
+  the trash, where the message says it is, and only a stream that the plan did
+  not name refuses; above 1,000 streams ckpt cannot tell which those are, and
+  refuses once. Copy what you need, then run the same command again: it goes on
+  with the streams as it has just listed them. Changed content of a stream that
+  was named is not noticed. The result says how many files and folders with
+  streams were deleted, by all runs together (`named_streams_deleted`); after a
+  run that was killed this is the least it can be
+  (`named_streams_deleted_at_least` is `true`, and the text says "at least").
 - **`.ckpt-trash` is yours and the system's only.** One that is there already
   with another owner or access list is refused (`fs/private-dir-changed`) and
   left alone: look at it, then rename or remove it.
@@ -237,14 +245,20 @@ and the command then waits until it lets go. One that does so within 40 seconds
 is not noticed. After that the command refuses instead of waiting for ever:
 `fs/held-open` with `details.why` `no-answer` and `details.waited_ms`, or the
 verb's own refusal. Waits that run out take at most 120 seconds of one command
-together, however many files it meets (160 when it works on several at once).
+together, however many files it meets (160 when it works on several at once),
+and 10 more to put back what had been moved or to finish a replacement.
 After that it refuses such a file at once. On a network share the server
 decides, and takes about 35 seconds for each file.
 
 The commands that ckpt prints on Windows are for PowerShell, with paths in
-single quotes (an apostrophe is doubled: `'C:\Users\O''Brien\x'`). `cmd.exe`
-does not know single quotes: there such a command fails, or names a path that
-does not exist, and changes nothing. Use double quotes there.
+single quotes (an apostrophe is doubled: `'C:\Users\O''Brien\x'`). **Never
+paste them into `cmd.exe`.** It ignores single quotes: in a path with an `&`,
+what follows the `&` runs as a command of its own, and `%NAME%` is replaced.
+
+Write a path with a space in it without a `\` at its end. Windows PowerShell 5.1
+passes `--root='C:\a b\'` to a program with the closing quote inside the path and
+the rest of the line behind it. ckpt refuses such a path (`cli/usage`, exit 2)
+and does nothing.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses

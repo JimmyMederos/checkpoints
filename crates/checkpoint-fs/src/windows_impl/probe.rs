@@ -18,7 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::wait_limit::answer_now;
 use super::{
-    file_information, nt_open_reparse, nt_open_shared, Reparse, WinDir, FILE_OPEN, SHARE_ALL,
+    file_information, nt_open_reparse, nt_open_shared, nt_open_unchecked, Reparse, WinDir,
+    FILE_OPEN, SHARE_ALL,
 };
 use crate::backend::ReplaceProbe;
 
@@ -27,6 +28,10 @@ const HELD: i32 = 32;
 /// ERROR_OPLOCK_BREAK_IN_PROGRESS.
 const ASKED: i32 = 742;
 
+/// A read-handle lease passes as `Free`: nothing here conflicts with it, only
+/// the delete or the rename itself does. That one waits for the program, for
+/// the limit of `wait_limit` at most, and a restore it stops can be resumed.
+///
 /// `settle`: find out whether a sharing violation is a lease, which can take a
 /// tenth of a second when it is one. Without it such a lease is `HeldOpen`.
 pub(super) fn probe_replace(
@@ -82,11 +87,29 @@ pub(super) fn probe_replace(
             )
             .map(drop)
         };
-        match open(FILE_COMPLETE_IF_OPLOCKED) {
-            Err(e) if settle && e.raw_os_error() == Some(HELD) => {
-                answer_now(|| open(0))?.ok_or_else(|| io::Error::from_raw_os_error(ASKED))
-            }
-            answer => answer,
+        let first = open(FILE_COMPLETE_IF_OPLOCKED);
+        match &first {
+            Err(e) if settle && e.raw_os_error() == Some(HELD) => {}
+            _ => return first,
+        }
+        // The one open by itself: what it looked at was vetted by the first.
+        let plain = answer_now(|| {
+            nt_open_unchecked(
+                dir.raw(),
+                name,
+                access | SYNCHRONIZE,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                Reparse::OpenTheLink,
+                share,
+            )
+            .map(drop)
+        });
+        match plain {
+            Ok(None) => Err(io::Error::from_raw_os_error(ASKED)),
+            // It let go meanwhile: ask again, with every check.
+            Ok(Some(())) => open(FILE_COMPLETE_IF_OPLOCKED),
+            Err(e) => Err(e),
         }
     };
     // A DELETE open SUCCEEDS on a running program's image (and on a loaded

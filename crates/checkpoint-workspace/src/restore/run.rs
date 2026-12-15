@@ -554,8 +554,10 @@ impl Run<'_> {
         for path in &op.staging {
             let here = Path::new(path);
             if std::fs::symlink_metadata(here.join("tree")).is_err() {
+                // waits: no, `ws restore` is refused on Windows.
                 let _ = std::fs::remove_file(here.join(SENTINEL));
             }
+            // waits: no, `ws restore` is refused on Windows.
             let _ = std::fs::remove_dir(path);
         }
         // An earlier attempt's container is named only as the plan named it

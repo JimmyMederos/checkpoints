@@ -43,15 +43,51 @@ fn code_of(line: &str) -> String {
     out
 }
 
+/// `lines` without what the parentheses of every `call` (which ends in its
+/// opening one) hold, on however many lines.
+fn without_arguments_of(lines: &mut [String], call: &str) {
+    let mut depth = 0usize;
+    for line in lines {
+        let mut out = String::new();
+        let mut rest = line.as_str();
+        while !rest.is_empty() {
+            if depth == 0 {
+                let Some(at) = rest.find(call) else { break };
+                let (before, after) = rest.split_at(at + call.len());
+                out.push_str(before);
+                rest = after;
+                depth = 1;
+                continue;
+            }
+            let c = rest.chars().next().unwrap();
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        out.push_str(rest);
+        *line = out;
+    }
+    assert_eq!(depth, 0, "the arguments of `{call}` do not end");
+}
+
 /// The lines of `text` whose code is `wanted` and that have none of `reasons`
-/// on them or on the three lines above, as line numbers. Test modules are
-/// skipped.
+/// on them or on the three lines above, as line numbers. A reason is for the
+/// next such call only, and what is inside the parentheses of `excused` needs
+/// none. Test modules are skipped.
 pub fn unexplained_lines(
     text: &str,
     reasons: &[&str],
+    excused: Option<&str>,
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<usize> {
     let lines: Vec<&str> = text.lines().collect();
+    let mut asked: Vec<String> = lines.iter().map(|line| code_of(line)).collect();
+    if let Some(call) = excused {
+        without_arguments_of(&mut asked, call);
+    }
     let mut out = Vec::new();
     // Inside a test module: its brace depth so far.
     let mut skipping: Option<i64> = None;
@@ -78,10 +114,14 @@ pub fn unexplained_lines(
             skipping = Some(0);
             continue;
         }
-        if !wanted(&code) {
+        if !wanted(&asked[at]) {
             continue;
         }
-        let explained = lines[at.saturating_sub(3)..=at]
+        let first = (at.saturating_sub(3)..at)
+            .rev()
+            .find(|above| wanted(&code_of(lines[*above])))
+            .map_or(at.saturating_sub(3), |above| above + 1);
+        let explained = lines[first..=at]
             .iter()
             .any(|line| reasons.iter().any(|reason| line.contains(reason)));
         if !explained {

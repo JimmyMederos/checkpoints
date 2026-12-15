@@ -566,6 +566,35 @@ fn a_refused_file_that_could_not_be_moved_back_names_the_private_name() {
     assert_eq!(std::fs::read(dir.path().join(&kept)).unwrap(), b"old");
 }
 
+/// The old file has gone and the command may wait for nobody any more: the new
+/// one is still placed, with what is kept back for that.
+#[cfg(windows)]
+#[test]
+fn a_replacement_is_finished_when_nothing_may_wait_any_more() {
+    use crate::wait_limit::{next_wait, within, Limits};
+    let dir = TempDir::new("spent");
+    std::fs::write(dir.path().join("f.txt"), b"old").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let spent = || {
+        let now = std::time::Instant::now();
+        crate::backend::windows_impl::charge_wait(now, now + Limits::COMMAND.all);
+        assert!(next_wait().is_zero());
+    };
+    let _gap = Gap::play(spent);
+    within(Limits::COMMAND, || {
+        root.durable_write_replacing(
+            "f.txt",
+            b"new",
+            None,
+            PublishOptions::ATOMIC_ONLY,
+            &accepts_only_old,
+        )
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"new");
+    assert_eq!(names(dir.path()), ["f.txt"]);
+}
+
 /// The ordinary case: the new entry is in place and nothing else is left (no
 /// moved-aside copy, no staged file), for a file and for a link.
 #[test]

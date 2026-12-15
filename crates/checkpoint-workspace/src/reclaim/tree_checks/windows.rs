@@ -129,7 +129,9 @@ fn as_one(mut blockers: Vec<Blocker>) -> Option<Blocker> {
 }
 
 fn streams_of(survey: TreeSurvey) -> NamedStreams {
+    let kept = survey.stream_marks.len() <= checkpoint_fs::STREAM_MARKS;
     NamedStreams {
+        marks: kept.then_some(survey.stream_marks),
         entries: survey.streams.entries,
         sample: survey.streams.sample,
         seen: survey.streams_seen,
@@ -161,6 +163,7 @@ pub(in crate::reclaim) fn who_stopped_the_rename(tree: &Path) -> Option<Blocker>
 /// program that only reads and has a lease, or uses a stream, is seen by the
 /// other one only.
 pub(in crate::reclaim) fn who_stopped_the_delete(tree: &Path) -> Option<Blocker> {
+    let _step = progress::step("looking for the program that stopped the delete");
     let root = PlatformRootedDir::open(tree).ok()?;
     let options = HolderOptions {
         retry: Duration::ZERO,

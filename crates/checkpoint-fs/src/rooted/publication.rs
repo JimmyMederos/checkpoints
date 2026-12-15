@@ -7,6 +7,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use crate::backend::DirHandle;
 use crate::error::io as io_err;
 use crate::path::{validate_child_name, validate_rel_path};
+use crate::wait_limit::with_reserve;
 
 use super::displace::{displace, settle, sibling_rel, Placement, Waiting, REPLACED_HALF_DONE};
 use super::{
@@ -894,7 +895,7 @@ fn replace_checked<D: DirHandle>(
         }
     };
     super::displace::in_the_gap();
-    let placed = dir.rename_noreplace(staging_name, dir, name);
+    let placed = with_reserve(|| dir.rename_noreplace(staging_name, dir, name));
     settle(
         dir,
         name,

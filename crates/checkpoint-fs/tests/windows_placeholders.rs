@@ -87,6 +87,24 @@ const REMOVALS: &[(&str, Step)] = &[
         let empty = ChildName::Checked("empty");
         dir.remove_empty_workspace_child_dir(empty).unwrap();
     }),
+    // Nothing has been opened yet when there is nothing to open.
+    ("open no child", |dir| {
+        assert!(dir
+            .open_workspace_child(ChildName::Checked("gone"))
+            .is_err());
+    }),
+    ("look at a child", |dir| {
+        let gone = ChildName::Checked("gone");
+        assert_eq!(dir.workspace_child_metadata(gone).unwrap(), None);
+    }),
+    ("remove no file", |dir| {
+        dir.remove_workspace_child(ChildName::Checked("gone"))
+            .unwrap();
+    }),
+    ("remove no file it compared", |dir| {
+        dir.remove_workspace_child_guarded("gone", &|_| Ok(()))
+            .unwrap();
+    }),
     ("survey", |dir| drop(dir.survey_for_removal(&|_| false, 2))),
     ("holder scan", |dir| drop(dir.holders(options()))),
     ("removal blockers", |dir| {

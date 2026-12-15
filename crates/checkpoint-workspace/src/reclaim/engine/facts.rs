@@ -4,6 +4,23 @@
 use super::super::vcs::{Storage, VcsReclaim};
 use super::*;
 
+/// The report of a reclaim that had finished before.
+pub(super) fn already(record: Record) -> ReclaimReport {
+    let info = record.reclaim.clone();
+    ReclaimReport {
+        rescue_head: record.rescue_head.clone().unwrap_or_default(),
+        rescue_checkpoint: info.as_ref().and_then(|i| i.rescue_checkpoint.clone()),
+        bytes_freed: info.as_ref().and_then(|i| i.bytes_freed).unwrap_or(0),
+        record,
+        already_reclaimed: true,
+        resumed: false,
+        wrote_checkpoint: false,
+        delta_rescues: 0,
+        objects_verified: 0,
+        bytes_verified: 0,
+    }
+}
+
 /// Files and bytes the manifest of `checkpoint` holds (what `saved_files`
 /// and `saved_bytes` count).
 pub(crate) fn manifest_totals(store: &Path, checkpoint: &str) -> Option<(u64, u64)> {
@@ -66,14 +83,22 @@ pub(super) fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {
     })
 }
 
-/// What the record says of named data streams that were really deleted.
-pub(super) fn streams_deleted(entries: u64) -> Option<String> {
-    (entries > 0).then(|| {
-        format!(
-            "{entries} entr{} deleted with named data streams, which no checkpoint holds",
-            if entries == 1 { "y was" } else { "ies were" }
-        )
-    })
+/// What the record says of the named data streams the plan told of.
+pub(super) fn streams_planned(plan: &ReclaimPlan) -> Option<String> {
+    let told = plan.named_streams.as_ref()?.sentence()?;
+    Some(format!("before the delete, {told}"))
+}
+
+/// The record says how many entries were deleted with named data streams, by
+/// every run of this reclaim (`now`: by this one, if it deleted).
+pub(super) fn streams_finished(info: &mut ReclaimInfo, now: Option<u64>) {
+    let Some(streams) = info.streams.as_mut() else {
+        return;
+    };
+    streams.end(now);
+    if let Some(note) = streams.sentence() {
+        info.add_note(&note);
+    }
 }
 
 /// `now` plus `after`, as the registry writes times.

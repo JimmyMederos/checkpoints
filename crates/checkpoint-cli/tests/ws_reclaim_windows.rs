@@ -188,7 +188,7 @@ impl World {
         let release = self.sb.0.join("pause.release");
         let _ = std::fs::remove_file(&signal);
         let _ = std::fs::remove_file(&release);
-        let child = Command::new(ws_sandbox::BIN)
+        let mut child = Command::new(ws_sandbox::BIN)
             .current_dir(self.sb.project())
             .args(["ws", "reclaim", "alpha"])
             .args(flags)
@@ -203,7 +203,11 @@ impl World {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while !signal.exists() {
-            assert!(Instant::now() < deadline, "{seam} never engaged");
+            let ended = child.try_wait().unwrap().is_some() && !signal.exists();
+            if ended || Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("{seam} never engaged: {:?}", child.wait_with_output());
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         during();

@@ -11,7 +11,8 @@ use std::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN_REPARSE_POINT,
+    NtCreateFile, FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_FILENAME_EXCED_RANGE, HANDLE, STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
@@ -39,6 +40,11 @@ pub(super) fn nt_open_unchecked_with(
     share: FILE_SHARE_MODE,
     descriptor: PSECURITY_DESCRIPTOR,
 ) -> io::Result<File> {
+    // An open waits for nobody's answer but a lease's, and one that is cut
+    // short has done nothing: not so if it replaced the file or deleted it
+    // when the handle closes. No caller asks for either.
+    debug_assert!(matches!(disposition, FILE_OPEN | FILE_CREATE));
+    debug_assert_eq!(options & FILE_DELETE_ON_CLOSE, 0);
     // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
     let name_wide: Vec<u16> = name.encode_wide().collect();
     // `Length` is a u16 count of BYTES: a longer name would wrap, and the

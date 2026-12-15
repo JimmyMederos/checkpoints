@@ -22,7 +22,7 @@
 //! On Linux (and any backend with nothing to say) every probe answers `None`
 //! and this module does nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use checkpoint_format::{CheckpointError, ErrorKind, JsonObject, JsonValue};
@@ -86,7 +86,12 @@ pub(crate) fn blocked_files(
 /// (`look`) until each has an answer or the one wait they share is over: the
 /// time does not grow with their number, every program has all of it, and a
 /// slow answer blocks nothing. What is left then is blocked too, and every
-/// file that can be listed is.
+/// file that can be listed is. A lease that never showed itself as one, since
+/// the time was over before its file was looked at, is `HeldOpen`.
+///
+/// A program that has a read-handle lease is not noticed here: no open
+/// conflicts with it, only the delete or the replace does, which then waits
+/// for it within its own limit (`checkpoint_fs::wait_limit`).
 fn blocked_among<'a>(
     paths: &[&'a str],
     ask: impl Fn(&str) -> Result<Option<ReplaceProbe>, CheckpointError>,
@@ -106,6 +111,7 @@ fn blocked_among<'a>(
     if !open.is_empty() {
         let patience = patience();
         let mut given_up = false;
+        let mut asked: BTreeSet<&str> = BTreeSet::new();
         while !open.is_empty() {
             let mut later = Vec::new();
             for path in open {
@@ -114,9 +120,16 @@ fn blocked_among<'a>(
                 let over = patience.is_over();
                 match if over { ask(path)? } else { look(path)? } {
                     None | Some(ReplaceProbe::Free) => {}
-                    Some(ReplaceProbe::Asked) if !over => later.push(path),
+                    Some(ReplaceProbe::Asked) if !over => {
+                        asked.insert(path);
+                        later.push(path);
+                    }
                     Some(why) => {
                         given_up |= over;
+                        // Without the closer look a lease whose program does
+                        // not share the file is no more than a holder.
+                        let known = why == ReplaceProbe::HeldOpen && asked.contains(path);
+                        let why = if known { ReplaceProbe::Asked } else { why };
                         blocked.insert(path, why);
                     }
                 }
@@ -568,6 +581,8 @@ mod tests {
             ("d", Program::Holds),
             ("e", Program::Never),
             ("f", Program::HiddenAfter(250)),
+            // Known for what it is, whatever the last look takes it for.
+            ("g", Program::HiddenAfter(60_000)),
         ];
         let (blocked, _, took) = among(&files, 900);
         assert_eq!(
@@ -576,6 +591,7 @@ mod tests {
                 ("a", ReplaceProbe::Asked),
                 ("d", ReplaceProbe::HeldOpen),
                 ("e", ReplaceProbe::Asked),
+                ("g", ReplaceProbe::Asked),
             ]
         );
         assert!(took >= Duration::from_millis(900), "{took:?}");

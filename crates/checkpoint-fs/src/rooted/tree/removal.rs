@@ -7,6 +7,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use crate::backend::{same_file, DirHandle, EntryKind};
 use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
+use crate::wait_limit::with_reserve;
 
 use super::super::displace::{displace_as, unlink_named, unlink_opened, Displaced, Unlink};
 use super::super::{
@@ -232,15 +233,17 @@ impl<D: DirHandle> RootedDir<D> {
             // The witness still pins the inode. Release the redundant handle
             // so recovery can reopen the staged name even after EMFILE.
             drop(current);
-            let (message, recovery, moved_back) = match undo_incomplete_removal(
-                &dir,
-                name,
-                rel,
-                &staged_dir,
-                staged_name,
-                staged_rel,
-                witness,
-            ) {
+            let (message, recovery, moved_back) = match with_reserve(|| {
+                undo_incomplete_removal(
+                    &dir,
+                    name,
+                    rel,
+                    &staged_dir,
+                    staged_name,
+                    staged_rel,
+                    witness,
+                )
+            }) {
                 Ok(()) => return error,
                 Err(RollbackError::MoveBack(recovery)) => (
                     format!(

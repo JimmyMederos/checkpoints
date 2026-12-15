@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use checkpoint_format::CheckpointError;
-use checkpoint_fs::wait_limit::{bounded, is_held_up, next_wait, within, Limits, Patience};
+use checkpoint_fs::wait_limit::{
+    bounded, is_held_up, next_wait, with_reserve, within, Limits, Patience,
+};
 use checkpoint_fs::{ByteBudget, ChildName, PublishOptions, ReplaceProbe, WinRootedDir};
 
 #[path = "support/holder.rs"]
@@ -501,7 +503,15 @@ fn the_replace_probe_tells_a_program_that_was_asked_from_a_holder() {
                 let first = root.ask_replace("sub/file.txt").unwrap();
                 let started = Instant::now();
                 let then = root.probe_replace("sub/file.txt").unwrap();
-                (first, then, started.elapsed())
+                let took = started.elapsed();
+                // A command that may wait no more can still tell them apart.
+                let spent = Limits {
+                    all: Duration::ZERO,
+                    ..SHORT
+                };
+                let late = within(spent, || root.probe_replace("sub/file.txt").unwrap());
+                assert_eq!(late, then, "{what}");
+                (first, then, took)
             });
             // What shows as a sharing violation is told apart by the second.
             match hold {
@@ -553,6 +563,25 @@ fn a_leased_folder_is_opened_at_once() {
     }
 }
 
+/// For a file the right to list is the right to read, which a lease stops: a
+/// root that is no folder is refused before anything asks for that.
+#[test]
+fn a_leased_file_given_as_a_root_is_refused_at_once() {
+    let tree = Tree::new("waits-file-root");
+    let file = tree.at("tree/sub/file.txt");
+    for lease in [Lease::Batch, Lease::Filter, Lease::ReadWriteHandle] {
+        for hold in holds(lease, Break::Ignored) {
+            let holder = Holder::new(hold, &file);
+            let (took, _) = ends(&format!("{hold:?}"), vec![holder], || {
+                let started = Instant::now();
+                assert!(WinRootedDir::open(&file).is_err(), "{hold:?}");
+                started.elapsed()
+            });
+            assert!(took < SHORT.one, "{hold:?}: {took:?}");
+        }
+    }
+}
+
 /// The limit ends the wait for a program, not work: a call that runs longer
 /// than the limit without waiting keeps its answer, and nothing that comes
 /// after it on the thread is cancelled.
@@ -583,6 +612,39 @@ fn a_call_that_is_merely_slow_is_left_alone() {
         for _ in 0..200 {
             assert_eq!(std::fs::read(&file).unwrap(), b"content");
         }
+    });
+}
+
+/// A command that may wait no more is refused a rename, but not the one that
+/// puts things back; and all of those together get a quarter of a wait, once.
+#[test]
+fn what_is_put_back_has_a_little_kept_for_it() {
+    let tree = Tree::new("waits-reserve");
+    let spent = Limits {
+        one: 2 * SECOND,
+        all: Duration::ZERO,
+    };
+    let leased = Holder::new(
+        Hold::Lease(Lease::ReadHandle, Break::Ignored),
+        &tree.at("tree/sub/file.txt"),
+    );
+    let (took, holders) = ends("reserve", vec![leased], || {
+        within(spent, || {
+            assert!(rename_of_the_tree(&tree).is_err());
+            let started = Instant::now();
+            with_reserve(|| {
+                assert_eq!(next_wait(), Duration::from_millis(500));
+                assert_eq!(rename_of_the_tree(&tree).unwrap_err().code, "fs/held-open");
+                assert!(next_wait().is_zero());
+            });
+            started.elapsed()
+        })
+    });
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+    drop(holders);
+    within(spent, || {
+        rename_of_the_tree(&tree).unwrap_err();
+        with_reserve(|| rename_of_the_tree(&tree)).unwrap();
     });
 }
 
